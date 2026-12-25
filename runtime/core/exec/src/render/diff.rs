@@ -1,6 +1,7 @@
 //! Stable mount identities and ordered-list changes.
 
 use super::*;
+use crate::{Reference, RowKey};
 
 #[derive(Clone)]
 pub(crate) struct Mounted {
@@ -75,6 +76,18 @@ impl Mounted {
         nodes.push((&self.instance, self));
         for child in self.children() {
             child.collect_nodes(nodes);
+        }
+    }
+
+    /// Collects each drawn value that is this row. A relation's number has its
+    /// meaning only in its own plan.
+    pub(crate) fn shown<'a>(&'a self, plan: PlanHash, row: &RowKey, found: &mut Vec<&'a Datum>) {
+        if self.plan == plan {
+            let is_row = |value: &&Datum| matches!(&*value.value, Value::Reference(Reference::Row(shown)) if shown == row);
+            found.extend(self.holes.values().filter(is_row));
+        }
+        for child in self.children() {
+            child.shown(plan, row, found);
         }
     }
 

@@ -559,6 +559,91 @@ export default pattern((s: PatternState<State>) => ({
     app.shutdown().await;
 }
 
+/// A person moves a row to a zone in another part of the page. The page of the
+/// second person shows the rows only after they ask for them.
+#[tokio::test]
+async fn a_drop_takes_only_a_row_that_this_page_shows() {
+    let source = r#"
+import {
+  type Default, handler, pattern, type PatternState, type PerSession, type PerSpace, UI,
+} from "@commonfabric/pattern-language";
+interface Thing { name: string; moved: Default<number, 0> }
+interface Note { name: string; moved: Default<number, 0> }
+interface State {
+  things: PerSpace<Default<Thing[], []>>;
+  notes: PerSpace<Default<Note[], []>>;
+  all: PerSession<Default<boolean, false>>;
+}
+const add = handler<void, State>((_, s) => {
+  s.things.push({ name: "Pear" });
+  s.notes.push({ name: "Letter" });
+});
+const show = handler<void, State>((_, s) => { s.all = !s.all; });
+const move = handler<{ detail: { sourceCell: Thing } }, State>(({ detail }) => {
+  detail.sourceCell.moved = detail.sourceCell.moved + 1;
+});
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <button onClick={add(s)}>Add</button>
+    <button onClick={show(s)}>All</button>
+    <h2>{s.things.map((thing) => <b>{thing.name} {thing.moved}</b>)}</h2>
+    {s.all && <section>
+      {s.things.map((thing) => <cf-drag-source $cell={thing}>{thing.name}</cf-drag-source>)}
+      {s.notes.map((note) => <cf-drag-source $cell={note}>{note.name}</cf-drag-source>)}
+    </section>}
+    <cf-drop-zone oncf-drop={move(s)}>Here</cf-drop-zone>
+  </main>,
+}));"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    app.fire(0, click("Add")).await;
+    app.fire(0, click("All")).await;
+    let cells: Vec<_> = app
+        .view(0)
+        .all("cf-drag-source")
+        .map(|source| (source.text.clone(), source.cell.clone()))
+        .collect();
+    let [(pear, thing), (letter, note)] = cells.as_slice() else {
+        panic!("{cells:?}")
+    };
+    assert_eq!([pear, letter], ["Pear", "Letter"]);
+    let drop = |row: &serde_json::Value| on("cf-drop-zone", "cf-drop", json!({"sourceCell": row}));
+
+    let result = app.fire(0, drop(thing)).await;
+    assert!(
+        matches!(result.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        result.outcome
+    );
+    assert_eq!(app.view(1).one("b").text, "Pear 1");
+
+    // The same answer to a row that is there and one that never was.
+    let mut unknown = thing.clone();
+    unknown["id"] = "ab".repeat(32).into();
+    for (viewer, row) in [
+        (0, note),
+        (0, &unknown),
+        (1, thing),
+        (1, note),
+        (1, &unknown),
+    ] {
+        let result = app.fire(viewer, drop(row)).await;
+        assert!(result.submission.predicted.refused, "{viewer} {row}");
+        assert!(result.submission.event.is_none(), "{viewer} {row}");
+    }
+    app.fire(1, click("All")).await;
+    let result = app.fire(1, drop(thing)).await;
+    assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+    // Without the list, the page shows the name and not the row.
+    app.fire(0, click("All")).await;
+    let result = app.fire(0, drop(thing)).await;
+    assert!(result.submission.predicted.refused);
+    for viewer in [0, 1] {
+        app.reload(viewer).await;
+        assert_eq!(app.view(viewer).one("b").text, "Pear 2");
+    }
+    app.shutdown().await;
+}
+
 #[tokio::test]
 async fn unions_reach_text_attributes_and_reviews_as_the_characters_they_name() {
     let source = r#"

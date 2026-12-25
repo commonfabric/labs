@@ -1585,21 +1585,33 @@ impl BrowserCore {
         );
         evaluator.origin = EventOrigin::Session;
         // A deadline may pass between the last paint and this gesture.
-        if row.as_ref().is_some_and(|row| {
-            self.snapshots[&id]
-                .deadlines
-                .rows
-                .iter()
-                .any(|(key, end)| *key == row.id && (*end < 0 || (*end as u64) < policy.time))
-        }) {
+        let deadlines = &self.snapshots[&id].deadlines.rows;
+        let expired = |id: &Id| {
+            let mut deadlines = deadlines.iter();
+            deadlines.any(|(key, end)| key == id && (*end < 0 || (*end as u64) < policy.time))
+        };
+        if row.as_ref().is_some_and(|row| expired(&row.id)) {
             return Err(Refusal::Refused);
+        }
+        let mut dropped = PlanTable::new();
+        for argument in binding.arguments.values() {
+            if let EventArgument::Handle { name } = argument
+                && let Some(crate::Reference::Row(key)) = gesture.handles.get(name)
+                && let Some(value) = self.shown_row(id, made, plan, key)
+                && !expired(&key.id)
+            {
+                dropped.insert(name.clone(), value);
+            }
         }
         let mut observed = crate::runtime::Observations::default();
         let fields = prediction::arguments(
             &browser,
             &gesture,
             binding,
-            row.as_ref(),
+            prediction::Place {
+                row: row.as_ref(),
+                dropped: &dropped,
+            },
             &evaluator,
             &mut self.labels,
             &mut observed,
@@ -2027,6 +2039,22 @@ impl BrowserCore {
         let earlier = &self.earlier[&id];
         let known = earlier.shown.contains(&made);
         known.then_some((&earlier.mounts, &earlier.trees))
+    }
+
+    /// The reference and its label where the page shows a row, in any part of
+    /// it, to the person who made a gesture. Another row gets the same answer
+    /// as one that does not exist. A row that the page shows as a public value
+    /// is public, although another part shows it as a private one.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn shown_row(&self, id: u32, made: u32, plan: PlanHash, row: &crate::RowKey) -> Option<Datum> {
+        let (mounts, trees) = self.page(id, made)?;
+        let mut found = vec![];
+        if let Some(root) = mounts.root(id) {
+            root.shown(plan, row, &mut found);
+        }
+        trees.shown(id, plan, row, &mut found);
+        let public = found.iter().find(|v| self.labels.is_public(&v.label));
+        public.or(found.first()).map(|&value| value.clone())
     }
 
     /// Finds the view and the row that the page showed at `instance` to the

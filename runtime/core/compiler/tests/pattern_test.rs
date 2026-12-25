@@ -216,6 +216,51 @@ fn rejected_before_execution() {
 }
 
 #[test]
+fn a_press_has_a_place_inside_the_control() {
+    use commonfabric_core_ir::pattern_test::{Action, Activation, Expr};
+    let press = |place: &str| {
+        let step = format!("ada.presses(button(\"Add flavor\"), {place}),\n    wait(");
+        let source = SOURCE.replacen("wait(", &step, 1);
+        compile_test_bundle(&request(source))
+    };
+    let actions = |place: &str| {
+        let plan = press(place).unwrap();
+        let steps = plan.tests.into_iter().next().unwrap().steps;
+        steps
+            .into_iter()
+            .map(|step| step.action)
+            .collect::<Vec<_>>()
+    };
+    assert!(actions("{ at: [0.25, 1] }").iter().any(|action| matches!(
+        action,
+        Action::Activate(_, _, Activation::Press(Some([x, y]))) if (*x, *y) == (0.25, 1.0)
+    )));
+    // A press that is refused goes with the control's selector.
+    let refused = actions("{ at: [0, 0.5] }).refused(\"handler\"");
+    assert!(refused.iter().any(|action| matches!(
+        action,
+        Action::Send(_, _, Expr::Record(selector), ..)
+            if selector.contains_key("x") && selector.contains_key("y")
+    )));
+    for place in [
+        "0.5",
+        "{}",
+        "{ at: 0.5 }",
+        "{ at: [0.5] }",
+        "{ at: [0.5, 1.5] }",
+        "{ at: [0.5, half] }",
+        "{ from: [0.5, 0.5] }",
+        "{ at: [0.5, 0.5], count: 2 }",
+    ] {
+        let errors = press(place).unwrap_err();
+        assert!(
+            errors[0].message.contains("write the place"),
+            "{place}: {errors:?}"
+        );
+    }
+}
+
+#[test]
 fn a_mocked_answer_has_a_status_and_headers() {
     use commonfabric_core_ir::pattern_test::{Action, Reply};
     let mocked = |answer: &str| {

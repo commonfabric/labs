@@ -302,6 +302,18 @@ impl BrowserMounts {
         self.entries.get(&id)?.mounted.as_deref()
     }
 
+    /// Collects each drawn value of every root that is this row.
+    pub(crate) fn shown<'a>(
+        &'a self,
+        plan: PlanHash,
+        row: &crate::RowKey,
+        found: &mut Vec<&'a Datum>,
+    ) {
+        for root in self.entries.values().filter_map(|e| e.mounted.as_ref()) {
+            root.shown(plan, row, found);
+        }
+    }
+
     /// Index one root once for a pass that resolves many child slots.
     pub(crate) fn nodes(&self, id: u32) -> PlanTable<&render::InstanceRef, &Mounted> {
         let mut nodes = Vec::new();

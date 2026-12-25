@@ -5921,7 +5921,8 @@ interface Change {detail:{value:string}}
 const nested=handler<Change,State>((e,s)=>{s.text=e.detail.value;});
 const ticked=handler<{checked:boolean},State>((e,s)=>{s.text=e.checked?"yes":"no";});
 const kind=handler<{type:string},State>((e,s)=>{s.text=e.type;});
-const moved=handler<{x:number;y:number},State>((e,s)=>{s.text=`${e.x},${e.y}`;});
+const moved=handler<{fractionX?:number;fractionY?:number},State>((e,s)=>{s.text=`${e.fractionX??0},${e.fractionY??0}`;});
+const windowed=handler<{x?:number},State>((e,s)=>{s.text=`${e.x??0}`;});
 const key=handler<{key:string;shiftKey:boolean},State>((e,s)=>{s.text=e.key;});
 const copy=handler<{textContent:string},State>((e,s)=>{s.text=e.textContent;});
 const echo=handler<{oldValue?:string},State>((e,s)=>{s.text=e.oldValue??"";});
@@ -5942,6 +5943,9 @@ export default pattern((s:PatternState<State>)=>({[UI]:<div onPointerMove={moved
         r#"<input type={s.text} onInput={typed(s)}/>"#,
         r#"<input type={s.text} onChange={ticked(s)}/>"#,
         "<div onPointerMove={copy(s)}/>",
+        "<div onPointerMove={windowed(s)}/>",
+        "<input onPointerDown={typed(s)}/>",
+        "<input onPointerUp={typed(s)}/>",
         "<div onInput={typed(s)}/>",
         "<cf-card onClick={copy(s)}/>",
         "<cf-button onClick={copy(s)}/>",
@@ -5966,8 +5970,8 @@ export default pattern((s:PatternState<State>)=>({[UI]:<div onPointerMove={moved
         "onFocus",
         "onBlur",
         "onKeyDown",
-        "onPointerDown",
-        "onPointerUp",
+        "onPointerEnter",
+        "onPointerCancel",
     ] {
         let bad = source.replace("</div>", &format!("<input {name}={{typed(s)}}/></div>"));
         let diagnostic = refused(&request(&bad), "Type error");
@@ -6604,11 +6608,12 @@ interface State {round:Default<number,47>;text:Default<string,"">;body:Text;file
 const note=handler<{round:number;text:string},State>((e,s)=>{s.round=e.round;s.text=e.text;});
 const tick=handler<{round:number;on:boolean},State>((e,s)=>{s.round=e.round;s.text=e.on?"on":"off";});
 const at=handler<{round:number;x:number},State>((e,s)=>{s.round=e.round+e.x;});
+const near=handler<{round:number;x?:number},State>((e,s)=>{s.round=e.round+(e.x??0);});
 const attach=handler<{round:number;files:{file:BlobRef;name:string}[]},State>((e,s)=>{
   s.round=e.round;s.file=e.files[0]?.file;});
 const pick=handler<{round:number;who:Principal},State>((e,s)=>{s.round=e.round;s.who=e.who;});
 export default pattern((s:PatternState<State>)=>{
-  const send=note(s);const ticks=tick(s);const place=at(s);const add=attach(s);const choose=pick(s);
+  const send=note(s);const ticks=tick(s);const place=at(s);const point=near(s);const add=attach(s);const choose=pick(s);
   return {[UI]:<div>VIEW</div>};
 });"#;
 
@@ -6636,7 +6641,7 @@ fn event_arguments(plan: &ExecutablePlan) -> (Vec<String>, usize) {
             .flat_map(|(_, e)| e.arguments.values())
         {
             match argument {
-                EventArgument::Payload { name } => {
+                EventArgument::Payload { name } | EventArgument::Handle { name } => {
                     names.push(String::from_utf16(&name.to_utf16()).unwrap());
                 }
                 EventArgument::Column { .. } => computed += 1,
@@ -6707,13 +6712,125 @@ fn an_event_arrow_joins_what_the_event_sends_with_values_of_the_view() {
             "to",
         ),
         (
-            "<div onPointerMove={(e)=>place({round:s.round,x:e.x})}/>",
-            "x",
+            "<div onPointerMove={(e)=>point({round:s.round,x:e.fractionX})}/>",
+            "fractionX",
         ),
     ] {
         let (_, plan) = accepted(&request(&EVENT_ARROW.replace("VIEW", view)));
         assert_eq!(event_arguments(&plan), (vec![sent.to_owned()], 1), "{view}");
     }
+}
+
+#[test]
+fn a_drop_sends_the_row_that_the_person_dropped() {
+    let source = r#"import {handler,pattern,UI,type Default,type PatternState} from "@commonfabric/pattern-language";
+interface Thing {name:string;at:Default<number,0>}
+interface State {things:Default<Thing[],[]>;name:Default<string,"">}
+const plain=handler<{sourceCell:Thing},State>((e,_)=>{e.sourceCell.at=1;});
+const inside=handler<{detail:{sourceCell:Thing}},State>(({detail},_)=>{detail.sourceCell.at=1;});
+const maybe=handler<{detail:{sourceCell?:Thing}},State>((e,s)=>{if(e.detail.sourceCell===undefined)s.name="";});
+const nothing=handler<{sourceCell:Thing|null},State>((_,s)=>{s.name="";});
+const hidden=handler<{detail:{sourceCell:Thing|null}},State>((_,s)=>{s.name="";});
+const kept=handler<{thing:Thing|null},State>((_,s)=>{s.name="";});
+const placed=handler<{detail:{sourceCell:Thing};fractionX?:number},State>((e,_)=>{e.detail.sourceCell.at=e.fractionX??0;});
+const put=handler<{to:number;thing:Thing;x?:number},State>((e,_)=>{e.thing.at=e.to+(e.x??0);});
+const named=handler<{name:string},State>((e,s)=>{s.name=e.name;});
+const typed=handler<{detail:{sourceCell:Thing;type:string}},State>((e,_)=>{e.detail.sourceCell.at=1;});
+export default pattern((s:PatternState<State>)=>{
+  const a=put(s);
+  const b=named(s);
+  const c=kept(s);
+  return {[UI]:<main>
+    {s.things.map((thing)=><cf-drag-source $cell={thing}>{thing.name}</cf-drag-source>)}
+    <cf-drop-zone oncf-drop={EVENT}>Here</cf-drop-zone>
+  </main>};
+});"#;
+    for (event, sent) in [
+        ("plain(s)", &["sourceCell"][..]),
+        ("inside(s)", &["sourceCell"]),
+        ("maybe(s)", &["sourceCell"]),
+        ("placed(s)", &["fractionX", "sourceCell"]),
+        ("(e)=>a({to:1,thing:e.sourceCell})", &["sourceCell"]),
+        (
+            "({detail,fractionX})=>a({to:1,thing:detail.sourceCell,x:fractionX})",
+            &["fractionX", "sourceCell"],
+        ),
+    ] {
+        let (_, plan) = accepted(&request(&source.replace("EVENT", event)));
+        let mut names = event_arguments(&plan).0;
+        names.sort();
+        assert_eq!(names, sent, "{event}");
+    }
+    for (event, message) in [
+        // The row is no text and no number.
+        ("(e)=>b({name:e.sourceCell})", "not assignable to String"),
+        ("typed(s)", "the event sends no type"),
+        ("nothing(s)", "Dropped row is not assignable to"),
+        ("hidden(s)", "Dropped row is not assignable to"),
+        (
+            "(e)=>c({thing:e.sourceCell})",
+            "Dropped row is not assignable to",
+        ),
+        ("(e)=>a({to:1,thing:e.row})", "`e.sourceCell`"),
+    ] {
+        refused_with(&request(&source.replace("EVENT", event)), message, event);
+    }
+}
+
+#[test]
+fn a_press_sends_its_place_where_it_has_one() {
+    let source = r#"import {handler,pattern,UI,type Default,type PatternState} from "@commonfabric/pattern-language";
+interface State {round:Default<number,0>;x:Default<number,0>;}
+const pin=handler<{round:number;x?:number;y?:number},State>((e,s)=>{s.x=e.x??0.5;});
+const bound=handler<{fractionX?:number},State>((e,s)=>{s.x=e.fractionX??0.5;});
+const always=handler<{fractionX:number},State>((e,s)=>{s.x=e.fractionX;});
+const strict=handler<{round:number;x:number},State>((e,s)=>{s.x=e.x;});
+export default pattern((s:PatternState<State>)=>{
+  const a=pin(s);
+  const b=strict(s);
+  return {[UI]:<main>VIEW</main>};
+});"#;
+    let both = vec!["fractionX".to_owned(), "fractionY".to_owned()];
+    for event in ["onClick", "onPointerDown", "onPointerUp", "onPointerMove"] {
+        for tag in ["button", "div", "input", "a"] {
+            let view = format!(
+                "<{tag} {event}={{(e)=>a({{round:s.round,x:e.fractionX,y:e.fractionY}})}}/>"
+            );
+            let (_, plan) = accepted(&request(&source.replace("VIEW", &view)));
+            assert_eq!(event_arguments(&plan), (both.clone(), 1), "{view}");
+        }
+        let view = format!("<button {event}={{bound(s)}}/>");
+        let (_, plan) = accepted(&request(&source.replace("VIEW", &view)));
+        assert_eq!(event_arguments(&plan), (both[..1].to_vec(), 0), "{view}");
+        let view = format!("<button {event}={{(e)=>b({{round:s.round,x:e.fractionX}})}}/>");
+        refused_with(
+            &request(&source.replace("VIEW", &view)),
+            "such as `x?: number`",
+            &view,
+        );
+        let view = format!("<button {event}={{always(s)}}/>");
+        refused_with(
+            &request(&source.replace("VIEW", &view)),
+            "such as `x?: number`",
+            &view,
+        );
+        // The size of an element follows from the text in it, and from the
+        // places in the window of two presses.
+        for name in ["width", "height", "x", "y"] {
+            let view = format!("<button {event}={{(e)=>a({{round:s.round,x:e.{name}}})}}/>");
+            refused_with(
+                &request(&source.replace("VIEW", &view)),
+                &format!("the event sends no {name}"),
+                &view,
+            );
+        }
+    }
+    let view = "<cf-card onClick={(e)=>a({round:s.round,x:e.fractionX})}/>";
+    refused_with(
+        &request(&source.replace("VIEW", view)),
+        "sends no data",
+        view,
+    );
 }
 
 /// The form is for text that the person types. What the arrow takes from the
@@ -6854,6 +6971,10 @@ fn an_event_arrow_says_what_it_cannot_do() {
             "without a default",
         ),
         (
+            "<cf-message-input oncf-send={({...e})=>send({round:s.round,text:e.message})}/>",
+            "name the event, or its fields",
+        ),
+        (
             "<cf-message-input oncf-send={(e,other)=>send({round:s.round,text:e.message})}/>",
             "take only the event",
         ),
@@ -6866,11 +6987,15 @@ fn an_event_arrow_says_what_it_cannot_do() {
             "name the field of the event",
         ),
         (
+            "<cf-message-input oncf-send={(e:{note:string})=>send({round:s.round,text:e.note})}/>",
+            "can use `e.message`",
+        ),
+        (
             "<cf-message-input oncf-send={([text])=>send({round:s.round,text})}/>",
             "or its fields without a default",
         ),
         (
-            "<button onClick={(e)=>send({round:s.round,text:\"\"})}>Send</button>",
+            "<form onSubmit={(e)=>send({round:s.round,text:\"\"})}/>",
             "`oncf-send` of a `<cf-message-input>`",
         ),
         (
@@ -9805,14 +9930,14 @@ fn t_lang_28_closed_presence_region_keeps_the_durable_projection() {
 fn t_lang_28_presence_event_reference_sets_the_field() {
     let source = r#"
         import {pattern,present,type Presence,type PatternState,UI} from '@commonfabric/pattern-language';
-        interface State { pointer:Presence<{x:number;y:number}>; name:Presence<string> }
+        interface State { pointer:Presence<{fractionX?:number;fractionY?:number}>; name:Presence<string> }
         export const Board=pattern((s:PatternState<State>)=>({
-            [UI]:<div onPointerMove={s.pointer}><input onInput={s.name}/>{present(s.pointer).map(e=><span>{e.value.x}</span>)}</div>
+            [UI]:<div onPointerMove={s.pointer}><input onInput={s.name}/>{present(s.pointer).map(e=><span>{e.value.fractionX??0}</span>)}</div>
         }));
     "#;
     accepted(&request(source));
     for bad in [
-        source.replace("y:number", "y:number;value?:string"),
+        source.replace("fractionY?:number", "fractionY?:number;value?:string"),
         source.replace("onInput", "onClick"),
     ] {
         let diagnostic = refused(&request(&bad), "Type error");
@@ -9866,7 +9991,7 @@ fn t_lang_28_pointer_can_join_a_stored_item_by_reference() {
         r#"
         import {pattern,present,type Presence,type Default,type PatternState,UI} from '@commonfabric/pattern-language';
         interface Item { x:number; y:number }
-        interface Pointer { x:number; y:number; dragging?:Item }
+        interface Pointer { fractionX?:number; fractionY?:number; dragging?:Item }
         interface State { items:Default<Item[],[]>; pointer:Presence<Pointer> }
         export default pattern((s:PatternState<State>)=>({
           [UI]:<div onPointerMove={s.pointer}>{s.items.map(item=>

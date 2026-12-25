@@ -84,6 +84,7 @@ function paint(batch: SubmitResult) {
       attributes: Object.fromEntries(element.attributes),
       value: element.value,
       events: [...element.listeners.keys()],
+      cell: Reflect.get(element, "cell"),
     })),
   };
   write(new TextEncoder().encode(JSON.stringify(view)));

@@ -131,11 +131,11 @@ export default pattern((s: PatternState<State>) => {
 
 - The parameter has the fields that a handler bound directly to this event can
   read, and needs no type. An `input`, a `textarea` and a `select` send
-  `e.value` with `onInput` and `onChange`, and a checkbox sends `e.checked`. The
-  text components send `e.value` when their text changes or is submitted.
-  `cf-message-input` sends `e.message` with `oncf-send`, and `cf-file` sends
-  `e.files` with `oncf-files`. The compiler lists the fields if you name another
-  one.
+  `e.value` with `onInput` and `onChange`, and a checkbox and a radio button send
+  `e.checked`. The text components send `e.value` when their text changes or is
+  submitted. `cf-message-input` sends `e.message` with `oncf-send`, and
+  `cf-file` sends `e.files` with `oncf-files`. The compiler lists the fields if
+  you name another one.
 - Pass each value unchanged. The compiler refuses `e.message.trim()` in the
   arrow, so compute with the value in the handler.
 - `<cf-code-editor>` sends the selected text's place with
@@ -144,8 +144,52 @@ export default pattern((s: PatternState<State>) => {
   pass one of them, as in `(e) => end(s)({ to: e.detail.to })`. Bind a handler
   without an arrow, as in `oncf-selection-change={select(s)}`, if it takes
   `detail` with all four fields.
-- An event that sends nothing, such as a click, takes an arrow without a
-  parameter.
+- An event that sends nothing, such as the submission of a form, takes an arrow
+  without a parameter.
+
+**Learn where the person pressed.** `onClick`, `onPointerDown`, `onPointerUp`
+and `onPointerMove` on a native element send `e.fractionX` and `e.fractionY`:
+the place inside the element that has the handler, from 0 at the left and top
+edges to 1 at the right and bottom ones. They are right too when the person
+presses a child of the element, and when the element is turned or scaled.
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+  UI,
+} from "@commonfabric/pattern-language";
+
+interface State {
+  pins: Default<{ x: number; y: number }[], []>;
+}
+
+const add = handler<{ x?: number; y?: number }, State>((e, s) => {
+  s.pins.push({ x: e.x ?? 0.5, y: e.y ?? 0.5 });
+});
+
+export default pattern((s: PatternState<State>) => {
+  const pin = add(s);
+  return {
+    [UI]: (
+      <button
+        aria-label="Map. Press where the pin belongs."
+        onClick={(e) => pin({ x: e.fractionX, y: e.fractionY })}
+      />
+    ),
+  };
+});
+```
+
+- A press with the keyboard or by a screen reader has no place, and sends
+  neither field. Take them in optional fields of the handler.
+- Offer a second way to choose the place, such as two number fields or arrow
+  buttons, to people who do not use a pointer.
+- In a test, `ada.presses(button("Map"), { at: [0.25, 0.8] })` presses at a
+  place. Without `at`, the press has none.
 
 A handler refuses an action with a `throw` inside an `if`, as in
 `if (loaves > s.left) throw new Error("Not enough loaves are left.")`. Nothing
@@ -2374,10 +2418,70 @@ confirmed result separate.
 ## Move a row by dragging it
 
 A `cf-drag-source` identifies the row with `$cell` and names the kind of drag
-with `type`. A `cf-drop-zone` accepts that kind with `accept`. Bind the
-destination to the zone's `oncf-drop` handler. The handler receives the source
-row in `detail.sourceCell`. Check permission to move that row to the destination
-inside the handler, even when the source is disabled in the view.
+with `type`. A `cf-drop-zone` accepts that kind with `accept`. Its `oncf-drop`
+sends the row that the person dropped as `e.sourceCell`, and the place inside
+the zone as `e.fractionX` and `e.fractionY`, as a press does:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+  UI,
+} from "@commonfabric/pattern-language";
+
+interface Card {
+  title: string;
+  x: Default<number, 0>;
+}
+
+interface State {
+  cards: Default<Card[], []>;
+}
+
+const place = handler<{ card: Card; x?: number }, State>(({ card, x }) => {
+  card.x = x ?? 0.5;
+});
+
+export default pattern((s: PatternState<State>) => {
+  const put = place(s);
+  return {
+    [UI]: (
+      <main>
+        {s.cards.map((card) => (
+          <section>
+            <cf-drag-source $cell={card} type="card">{card.title}</cf-drag-source>
+            <button type="button" onClick={() => put({ card, x: 0 })}>
+              Move {card.title} to the start
+            </button>
+          </section>
+        ))}
+        <cf-drop-zone
+          accept="card"
+          oncf-drop={(e) => put({ card: e.sourceCell, x: e.fractionX })}
+        >
+          <p>Drop a card here</p>
+        </cf-drop-zone>
+      </main>
+    ),
+  };
+});
+```
+
+- The handler's field says which rows it takes. A handler that is bound without
+  an arrow takes the row in a field named `sourceCell`, or in
+  `detail.sourceCell`.
+- The person can drop a row that this page shows, in any part of it. A drop of
+  any other row, or of a row of another type, is refused.
+- The row keeps its label. A drop of a private row does not release it.
+- Check permission to move that row to the destination inside the handler, even
+  when the source is disabled in the view.
+- On a touch screen the person holds the row for a moment and then drags it. A
+  finger that moves at once scrolls the page.
+- Offer a second way, such as the button above, to people who do not use a
+  pointer.
 
 The [board example](../../../base/pattern-language/survey/mixed-board/main.tsx)
 uses `board-card` for both `type` and `accept`.

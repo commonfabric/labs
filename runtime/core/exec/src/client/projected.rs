@@ -375,6 +375,16 @@ pub(super) struct Windows {
 }
 
 impl Windows {
+    /// Collects each value of the embedded views that is this row.
+    pub(super) fn shown<'a>(
+        &'a self,
+        plan: PlanHash,
+        row: &crate::RowKey,
+        found: &mut Vec<&'a Datum>,
+    ) {
+        self.renderer.shown(plan, row, found);
+    }
+
     pub(super) fn event(
         &self,
         gesture: &Gesture,

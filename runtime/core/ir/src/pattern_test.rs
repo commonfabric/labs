@@ -109,7 +109,9 @@ pub enum Outcome {
 #[derive(Debug)]
 pub enum Activation {
     Fill(Expr),
-    Press,
+    /// A press at a place in the control, each coordinate from 0 to 1. Without
+    /// one, as the keyboard does it.
+    Press(Option<[f64; 2]>),
     Lacks,
 }
 

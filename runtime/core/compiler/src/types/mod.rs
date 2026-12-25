@@ -113,6 +113,9 @@ pub(crate) enum Ty {
     Headers(Rc<Fields>),
     Row(Key, Rc<Fields>),
     Ref(Key),
+    /// A row that a person dropped. The handler says which rows it takes, and
+    /// the kernel refuses a row of another type.
+    Dropped,
     Tuple(Rc<Vec<Ty>>),
     Array(Rc<Ty>, Mode),
     Union(Rc<Vec<Ty>>),
@@ -463,6 +466,7 @@ impl Ty {
             Self::Union(_) => "Union",
             Self::Record(_) | Self::Headers(_) | Self::Tuple(_) => "Record",
             Self::Row(..) | Self::Ref(_) => "Row",
+            Self::Dropped => "Dropped row",
             Self::Array(_, Mode::Collection) => "Collection",
             Self::Array(..) => "Array",
             Self::Optional(_) => "Optional",
@@ -1388,6 +1392,8 @@ impl<'a> Checker<'a, '_> {
                 (T::Available(x), T::Available(y))
                 | (T::Optional(x), T::Optional(y))
                 | (T::Nullable(x), T::Nullable(y)) => c.assignable(x, y)?,
+                // The host sends the row itself, so a choice of types has no use.
+                (T::Dropped, T::Nullable(_) | T::Union(_)) => false,
                 (_, T::Optional(y) | T::Nullable(y) | T::Available(y)) => c.assignable(a, y)?,
                 (T::Union(xs), _) => {
                     for x in xs.iter() {
@@ -1464,6 +1470,7 @@ impl<'a> Checker<'a, '_> {
                 }
                 (T::Verb(actual), T::Verb(required)) => c.assignable(required, actual)?,
                 (T::Row(k, _), T::Ref(l)) | (T::Ref(k), T::Row(l, _)) => k == l,
+                (T::Dropped, T::Row(..) | T::Ref(_)) => true,
                 (T::Handler(event, state), T::Function(params, result, _)) => {
                     matches!(params.as_slice(), [input] if input.fields() == state.fields())
                         && matches!(&**result, T::Verb(e) if e==event)

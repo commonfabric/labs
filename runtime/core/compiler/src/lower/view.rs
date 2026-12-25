@@ -157,6 +157,7 @@ impl<'a> Lower<'a, '_> {
         p: &mut Projection,
         m: &'a StaticMemberExpression<'a>,
         call: Option<&'a CallExpression<'a>>,
+        event: &Text,
     ) -> Result<EventBinding> {
         let v = self.expr(f, &m.object)?;
         let (member, interface, verb, ty) = self.member_verb(f, v, m.property.name.as_str())?;
@@ -169,7 +170,7 @@ impl<'a> Lower<'a, '_> {
         if let Some(c) = call {
             for (field, value) in self.event_expressions(f, interface, verb, c)? {
                 let want = self.read_type(&fields[&field]);
-                let argument = match self.sent(f, value, &fields[&field])? {
+                let argument = match self.sent(f, event, value, &fields[&field])? {
                     Some(sent) => sent,
                     None => EventArgument::Column {
                         field: p.column(self.expected(f, value, want)?),
@@ -179,12 +180,8 @@ impl<'a> Lower<'a, '_> {
             }
         } else {
             for (i, n) in self.event_names[&(interface, verb)].iter().enumerate() {
-                arguments.insert(
-                    FieldId(i as u32),
-                    EventArgument::Payload {
-                        name: n.as_str().into(),
-                    },
-                );
+                let id = FieldId(i as u32);
+                arguments.insert(id, self.host_argument(event, n, &fields[&id]));
             }
         }
         fields.insert(receiver, field_type(member.ty));
@@ -405,6 +402,7 @@ impl<'a> Lower<'a, '_> {
     fn sent(
         &self,
         f: &Frame,
+        event: &Text,
         value: &Expression,
         field: &FieldType,
     ) -> Result<Option<EventArgument>> {
@@ -420,9 +418,35 @@ impl<'a> Lower<'a, '_> {
                  it without `?`",
             ));
         }
-        Ok(Some(EventArgument::Payload {
-            name: name.as_str().into(),
-        }))
+        Ok(Some(self.host_argument(event, name, field)))
+    }
+
+    /// The host names a dropped row by its handle, which the kernel looks up on
+    /// the page. It supplies the value of every other field, and a guest supplies
+    /// all of them.
+    fn host_argument(&self, event: &Text, name: &str, field: &FieldType) -> EventArgument {
+        if event.index_key() != b"cf-drop" {
+            return EventArgument::Payload { name: name.into() };
+        }
+        let is_row = |ty: TypeId| {
+            matches!(
+                self.plan.types[ty.0 as usize],
+                TypeDef::Reference {
+                    kind: RefKind::RowRef { .. }
+                }
+            )
+        };
+        let in_detail = match &self.plan.types[field.ty.0 as usize] {
+            TypeDef::Record { fields } => fields.values().any(|field| is_row(field.ty)),
+            _ => false,
+        };
+        if is_row(field.ty) || in_detail {
+            // `detail` holds nothing else (CLIENT-30).
+            return EventArgument::Handle {
+                name: "sourceCell".into(),
+            };
+        }
+        EventArgument::Payload { name: name.into() }
     }
 
     /// A direct event binding uses the same local write path as a handler.
@@ -583,10 +607,10 @@ impl<'a> Lower<'a, '_> {
                 };
                 let mut arguments = Map::new();
                 let call = invocation.ok_or_else(|| f.fail("supply the verb arguments"))?;
-                let Ty::Verb(event) = self.graph.operation(&f.file, call)? else {
+                let Ty::Verb(accepted) = self.graph.operation(&f.file, call)? else {
                     return Err(f.fail("expected a verb"));
                 };
-                let names = event
+                let names = accepted
                     .fields()
                     .ok_or_else(|| f.fail("expected a record event"))?
                     .keys()
@@ -611,7 +635,7 @@ impl<'a> Lower<'a, '_> {
                             as u32,
                     );
                     let want = self.read_type(&fields[&id]);
-                    let argument = match self.sent(f, &prop.value, &fields[&id])? {
+                    let argument = match self.sent(f, event, &prop.value, &fields[&id])? {
                         Some(sent) => sent,
                         None => EventArgument::Column {
                             field: p.column(self.expected(f, &prop.value, want)?),
@@ -638,7 +662,7 @@ impl<'a> Lower<'a, '_> {
                 )
             {
                 self.unpredicted(f, e.span());
-                return self.member_event(f, p, m, invocation.map(|v| &**v));
+                return self.member_event(f, p, m, invocation.map(|v| &**v), event);
             }
         }
         let handler = handler.ok_or_else(|| {
@@ -705,7 +729,9 @@ impl<'a> Lower<'a, '_> {
                     else {
                         return Err(f.fail("invalid event row"));
                     };
-                    let argument = if let Some(sent) = self.sent(f, &prop.value, &fields[&id])? {
+                    let argument = if let Some(sent) =
+                        self.sent(f, event, &prop.value, &fields[&id])?
+                    {
                         sent
                     } else {
                         let want = self.read_type(&fields[&id].clone());
@@ -730,13 +756,11 @@ impl<'a> Lower<'a, '_> {
                 return Err(f.fail("use a record literal for the event"));
             }
         } else {
+            let TypeDef::Row { fields } = &self.plan.types[argument_row_type.0 as usize] else {
+                return Err(f.fail("invalid event row"));
+            };
             for (name, id) in event_fields {
-                arguments.insert(
-                    id,
-                    EventArgument::Payload {
-                        name: name.as_str().into(),
-                    },
-                );
+                arguments.insert(id, self.host_argument(event, &name, &fields[&id]));
             }
         }
         if prediction == Prediction::ConfirmedOnly {

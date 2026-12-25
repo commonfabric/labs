@@ -1,6 +1,7 @@
 import { parseDid } from "@commonfabric/identity/peer";
 import { takeActivation } from "@commonfabric/ui-handles";
 
+import { eventPlace } from "./place.ts";
 import { ownsActivationPath, ReviewPresses } from "./review-press.ts";
 import { PendingDisplays } from "./pending.ts";
 import { PendingSigns } from "./signs.ts";
@@ -1786,15 +1787,18 @@ function payloadValue(
   name: string,
 ) {
   if (!element.localName.includes("-")) {
-    if (
-      event.type === "pointermove" && (name === "x" || name === "y") &&
-      typeof PointerEvent !== "undefined" && event instanceof PointerEvent
-    ) return event[name];
+    if (name === "fractionX" || name === "fractionY") {
+      return eventPlace(element, event)?.[name];
+    }
     return enteredValue(element, event, name);
   }
   if (!Object.is(event.target, element) || !(event instanceof CustomEvent)) {
     return;
   }
+  if (
+    event.type === "cf-drop" && element.localName === "cf-drop-zone" &&
+    (name === "fractionX" || name === "fractionY")
+  ) return eventPlace(element, event)?.[name];
   // The core wraps a scalar for a handler taking { detail: { value } }.
   const field = name === "detail" ? "value" : name;
   if (!EVENT_DATA.get(element.localName)?.get(event.type)?.includes(field)) {
