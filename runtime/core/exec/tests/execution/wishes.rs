@@ -30,7 +30,7 @@ impl Root for Source {
     fn identity(&self) -> &SpaceIdentity {
         &self.identity
     }
-    fn materialize(&self, _time: u64, labels: &mut LabelDictionary) -> Result<World, Refusal> {
+    fn materialize(&self, _: &Session, labels: &mut LabelDictionary) -> Result<World, Refusal> {
         let mut data = world(labels);
         if let Some((n, label)) = &self.value {
             let mut row = key(&self.identity, 1);

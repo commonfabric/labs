@@ -995,6 +995,7 @@ fn t_share_10_accepted_prefix_counts_once_and_replay_keeps_sender_origins() {
     assert_eq!(batch.outcomes[1].1, budget);
     assert_eq!(batch.accepted, 3);
     assert_eq!(batch.changed, [(R, [4; 32])]);
+    assert_eq!(batch.reshaped, [R].into());
     let mut replay = setup(&dir.path().join("replay"));
     store
         .read(|source| {

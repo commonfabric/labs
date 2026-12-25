@@ -175,7 +175,7 @@ impl<'a> Walk<'a, '_> {
             Some(self.source.1)
         } else {
             self.miss.targets.push(key.clone());
-            self.world.rows.get(key)
+            self.world.target(key)
         };
         self.trace.relations.push(key.relation);
         self.trace.labels.push(row.map(|r| r.existence.clone()));

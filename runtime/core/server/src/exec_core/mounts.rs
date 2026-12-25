@@ -986,6 +986,7 @@ pub(crate) fn captured_world(
         policies: Default::default(),
         rows: Default::default(),
         tombstones: parent.tombstones.clone(),
+        partial: parent.partial,
         existence: parent.existence.clone(),
         existence_ceilings: parent.existence_ceilings.clone(),
         omitted: Default::default(),
@@ -1277,7 +1278,7 @@ mod tests {
             &self.identity
         }
 
-        fn materialize(&self, _: u64, labels: &mut LabelDictionary) -> Result<World, Refusal> {
+        fn materialize(&self, _: &Session, labels: &mut LabelDictionary) -> Result<World, Refusal> {
             self.reads.fetch_add(1, Ordering::Relaxed);
             Ok(public_world(&self.plan(), labels))
         }

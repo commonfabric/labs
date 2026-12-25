@@ -15,7 +15,7 @@ use crate::{
         routing::{Publication, RuleWriter},
         views::InstancePlan,
     },
-    exec_core::{ExecSpaceCore, Retry},
+    exec_core::{ExecSpaceCore, Retry, columns},
     lifecycle::now,
     plans::verified::{SpacePlans, declared},
     protocol::{Disposition, EventMessage, Outcome, ReasonClass, SettledState, call},
@@ -438,6 +438,7 @@ impl Live {
         let delta = BatchReport {
             durable: report.durable.clone(),
             changed: report.changed.clone(),
+            reshaped: report.reshaped.clone(),
             ..Default::default()
         };
         let (queue, store, state, frame) = queue.committed(
@@ -1236,7 +1237,7 @@ impl Live {
                     )
                 };
                 let prepared = prepared.and_then(|writes| {
-                    crate::exec_core::columns::fits(&peer.columns, [&writes.2.session_columns])
+                    columns::fits(&peer.columns, [&writes.2.session_columns])
                         .then_some(writes)
                         .ok_or(ReasonClass::Budget)
                 });
@@ -2601,6 +2602,7 @@ impl Execution<'_> {
             mut origins,
             policy,
             session,
+            complete,
             mut world,
             home_inputs,
             mut external_fields,
@@ -3049,6 +3051,7 @@ impl Execution<'_> {
             evaluator.seek = Some(&seek);
         }
         let mut values = BTreeMap::new();
+        let gone;
         let allocations = Default::default();
         if installed.ui.is_some()
             && let Input::Verb(_, m, ..) = input
@@ -3093,7 +3096,16 @@ impl Execution<'_> {
                     return Err(ReasonClass::Invalid);
                 }
             }
+            gone = client::settle_session_inputs(
+                &world,
+                plan,
+                &mut values,
+                caller.clearance(),
+                &|relation| complete.contains(&relation),
+                &mut labels,
+            )?;
             evaluator.session_inputs = Some(&values);
+            evaluator.gone = Some(&gone);
             evaluator.allocations = Some(&allocations);
         }
         let mut fuel = 1_000_000;
@@ -3967,6 +3979,22 @@ impl Execution<'_> {
                     && plan.interface.field_scopes.get(&FieldUse {relation:key.relation, field:*field}) == Some(&Scope::PerSession)));
         let singletons: std::collections::BTreeSet<_> =
             policy.inputs.values().map(|f| f.relation).collect();
+        let written: std::collections::BTreeSet<_> = run
+            .changes
+            .iter()
+            .filter_map(|entry| match &entry.change {
+                Change::Set(key, field, _) => Some((key, *field)),
+                _ => None,
+            })
+            .collect();
+        let created: std::collections::BTreeSet<_> = run
+            .changes
+            .iter()
+            .filter_map(|entry| match &entry.change {
+                Change::Create(key, _) => Some(key),
+                _ => None,
+            })
+            .collect();
         let wished = super::wish_columns(plan, installed.lock.as_deref());
         let mut tables = BTreeMap::new();
         for k in changed {
@@ -4069,13 +4097,7 @@ impl Execution<'_> {
                 })
                 .map(|field| field.0)
                 .collect();
-            // An instance on an earlier plan leaves the fields as they are
-            // that only a later plan has.
-            let unknown = |id: &u32| !def.fields.contains_key(&FieldId(*id));
-            let fields = std::mem::take(&mut stored.fields).into_iter();
-            let mut before: BTreeMap<_, _>;
-            (stored.fields, before) = fields.partition(|(id, _)| unknown(id));
-            stored.field_labels.retain(|id, _| unknown(id));
+            stored.rewrite(def, created.contains(&k));
             stored.labels.existence = class(&row.existence)?;
             for (&field, v) in &row.fields {
                 let column = FieldUse {
@@ -4090,6 +4112,8 @@ impl Execution<'_> {
                     {
                         return Err(ReasonClass::Policy);
                     }
+                    stored.fields.remove(&field.0);
+                    stored.field_labels.remove(&field.0);
                     continue;
                 }
                 if def.scope == Scope::PerSpace
@@ -4098,13 +4122,7 @@ impl Execution<'_> {
                 {
                     // The shared occurrence stores only the declared default.
                     let def = &def.fields[&field];
-                    let constant = def.default.ok_or(ReasonClass::Policy)?;
-                    let Constant::Value { value, .. } = &plan.constants[constant.0 as usize] else {
-                        return Err(ReasonClass::Invalid);
-                    };
-                    let default =
-                        commonfabric_core_exec::eval::constant_datum(value, &labels.public());
-                    let default = client::encode_field(plan, def.ty.ty, &default)?;
+                    let default = columns::default(plan, def)?;
                     let written = run
                         .changes
                         .iter()
@@ -4115,7 +4133,7 @@ impl Execution<'_> {
                         .any(|s| matches!(&s.change,Change::Create(row,_) if *row==k));
                     if written || created {
                         let value = commonfabric_core_store::instances::Labeled {
-                            value: client::encode_field(plan, def.ty.ty, v)?,
+                            value: columns::encode(plan, def, v)?,
                             label: class(&v.label)?,
                         };
                         // Everyone reads the default, so a new row that has it
@@ -4151,10 +4169,19 @@ impl Execution<'_> {
                             _ => return Err(ReasonClass::Policy),
                         }
                     }
-                    stored.fields.insert(field.0, default);
-                    stored.field_labels.insert(field.0, stored.labels.existence);
+                    let existence = stored.labels.existence;
+                    let stored = (&mut stored.fields, &mut stored.field_labels);
+                    columns::share((field, def), stored, default, existence);
                     continue;
                 }
+                // The event may have read less than is stored: it reads a
+                // reference to a removed row as absent (DATA-15).
+                if !written.contains(&(&k, field))
+                    && stored.has_stored(field.0, def.fields[&field].ty.optional)
+                {
+                    continue;
+                }
+                stored.fields.remove(&field.0);
                 stored.field_labels.insert(field.0, class(&v.label)?);
                 if let Some(original) = originals.remove(&(k.clone(), field)) {
                     stored.fields.insert(field.0, original);
@@ -4165,15 +4192,6 @@ impl Execution<'_> {
                     bindings,
                 }) = &*v.value
                 {
-                    let written = run.changes.iter().any(|entry| {
-                        matches!(&entry.change, Change::Set(row, f, _) if *row == k && *f == field)
-                    });
-                    // An event that writes another field of the row keeps the
-                    // reference, whether or not its pattern can be used.
-                    if !written && let Some(reference) = before.remove(&field.0) {
-                        stored.fields.insert(field.0, reference);
-                        continue;
-                    }
                     let reference = origins.get(*use_id).ok_or(ReasonClass::Policy)?;
                     if let Some(digest) = reference.digest
                         && reference.bindings == *bindings
@@ -4207,7 +4225,15 @@ impl Execution<'_> {
             if session_only {
                 continue;
             }
-            super::label_absent(def, &mut stored, |field| elsewhere.contains(&field.0));
+            super::label_absent(def, &mut stored, |field| {
+                // The value of one person or session is not in the shared row.
+                let scope = plan.interface.field_scopes.get(&FieldUse {
+                    relation: k.relation,
+                    field,
+                });
+                let own = def.scope == Scope::PerSpace && scope.is_some_and(|s| *s != def.scope);
+                elsewhere.contains(&field.0) || own
+            });
             let layout = match tables.entry(relation) {
                 std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::btree_map::Entry::Vacant(e) => {
