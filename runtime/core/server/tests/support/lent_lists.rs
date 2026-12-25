@@ -2,7 +2,7 @@
 
 use super::{
     cross_space_verbs::refused,
-    instance_bindings::{bind_input, database, instance, pattern},
+    instance_bindings::{database, instance, pattern},
     part_lookups::{Tab, attempt, call, times},
     *,
 };
@@ -219,7 +219,7 @@ impl Desk {
         let db = self.store();
         let tables = "SELECT m.name FROM sqlite_schema m WHERE m.type='table'
             AND EXISTS (SELECT 1 FROM pragma_table_info(m.name) WHERE name='owner')
-            AND EXISTS (SELECT 1 FROM pragma_table_info(m.name) WHERE name='created_at_position')";
+            AND EXISTS (SELECT 1 FROM pragma_table_info(m.name) WHERE name='occurrence')";
         let mut tables = db.prepare(tables).unwrap();
         let tables = tables.query_map([], |row| row.get::<_, String>(0)).unwrap();
         let count = |table: rusqlite::Result<String>| {
@@ -357,8 +357,8 @@ async fn a_card_writes_an_owners_list_for_the_owner_of_the_page_only() {
     }
 }
 
-/// A page whose list, or a field of it, only its team may read. The card has a team of
-/// its own.
+/// A page whose list, or a field of it, only its team may read. A card gets its team
+/// from the page, or another one.
 const TEAM: &str = r#"
 import {handler,pattern,UI,type Confidential,type Default,type InstanceRef,type JSX,type PatternState,type Principal,type UserRole} from "@commonfabric/pattern-language";
 interface Line {text:FIELD}
@@ -366,13 +366,17 @@ type Lines = {team:Principal[];lines:LIST};
 interface Shown {[UI]:JSX.Element}
 const add = handler<{text:string},Lines>(({text},s)=>{s.lines.push({text});});
 const Card = pattern((s:PatternState<Lines>)=>({add:add(s), texts:s.lines.map(l=>({text:l.text})), [UI]:<ul>{s.lines.map(l=><li>{l.text}</li>)}</ul>}));
-type State = {team:Principal[];lines:LIST;cards:Default<{card:InstanceRef<Shown>}[],[]>};
+type State = {team:Principal[];others:Principal[];lines:LIST;cards:Default<{card:InstanceRef<Shown>}[],[]>};
 const own = handler<{text:string},State>(({text},s)=>{s.lines.push({text});});
 const make = handler<void,State>((_,s)=>{
     const card:InstanceRef<Shown> = Card({team:s.team,lines:s.lines});
     s.cards.push({card});
 });
-export const Page = pattern((s:PatternState<State>)=>({own:own(s),make:make(s),texts:s.lines.map(l=>({text:l.text})),[UI]:<main>{s.cards.map(c=><div>{c.card}</div>)}</main>}));
+const mix = handler<void,State>((_,s)=>{
+    const card:InstanceRef<Shown> = Card({team:s.others,lines:s.lines});
+    s.cards.push({card});
+});
+export const Page = pattern((s:PatternState<State>)=>({own:own(s),make:make(s),mix:mix(s),texts:s.lines.map(l=>({text:l.text})),[UI]:<main>{s.cards.map(c=><div>{c.card}</div>)}</main>}));
 "#;
 
 /// LABEL-46. The page says who may read its list. Another team of the card adds nobody.
@@ -389,7 +393,8 @@ async fn a_card_shows_the_list_to_the_team_of_its_page_only() {
         ("string".to_owned(), secret("Line[]")),
     ] {
         let source = TEAM.replace("FIELD", &field).replace("LIST", &list);
-        let mut desk = Desk::with(&source, &[("team", team(&[1, 2]))]).await;
+        let teams = [("team", team(&[1, 2])), ("others", team(&[1, 3]))];
+        let mut desk = Desk::with(&source, &teams).await;
         let page = desk.page;
         let card = desk.make(page, "make").await;
         assert_eq!(desk.press(1, card, "add", "Milk").await, None);
@@ -399,10 +404,8 @@ async fn a_card_shows_the_list_to_the_team_of_its_page_only() {
                 assert_eq!(shown, reads, "{list} for {person}");
             }
         }
-        let input = desk.lock.exports.active["input:entry#Card.team"];
-        let n = desk.next();
-        bind_input(&mut desk.owner, page, card.1, input, n, team(&[1, 3])).await;
-        assert_eq!(desk.shown(3, card, "Milk").await, 0);
+        let other = desk.make(page, "mix").await;
+        assert_eq!(desk.shown(3, other, "Milk").await, 0);
         assert_eq!(desk.shown(2, page, "Milk").await, 1);
     }
 }

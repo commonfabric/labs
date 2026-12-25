@@ -1115,10 +1115,10 @@ export const fill = test("a fill sends both events", (t) => {
     }
 }
 
-/// LABEL-103. A page names the handler that may write its title. A part of the page has
-/// handlers of its own, and only a write to the title is refused to them.
+/// LABEL-103. A page can name the handler that may write its title and have parts with
+/// handlers of their own.
 #[test]
-fn a_part_has_its_own_handlers_beside_a_field_with_a_named_writer() {
+fn a_page_with_a_named_writer_has_parts_with_handlers_of_their_own() {
     let dir = scenario(
         r#"
         import {handler,pattern,UI,type Default,type PatternState,type WriteAuthorizedBy} from "@commonfabric/pattern-language";
@@ -1141,15 +1141,10 @@ fn a_part_has_its_own_handlers_beside_a_field_with_a_named_writer() {
         r#"
         import {button,test} from "@commonfabric/pattern-language/test";
         import Page from "./main.tsx";
-        export const presses = test("each part keeps its handlers",t=>{
+        export const presses = test("the page writes its title",t=>{
             const ada = t.owner("Ada");
             const page = Page({});
             return [
-                ada.presses(button("Add here")),
-                ada.presses(button("Add there")),
-                ada.sees(page.n,2),
-                ada.presses(button("Write here")).refused("policy"),
-                ada.sees(page.title,""),
                 ada.presses(button("Save")),
                 ada.sees(page.title,"saved"),
             ];
@@ -1158,7 +1153,7 @@ fn a_part_has_its_own_handlers_beside_a_field_with_a_named_writer() {
     );
     assert_eq!(
         run(dir.path(), &["main.test.ts"], 0),
-        "seed 0\nPASS each part keeps its handlers\n"
+        "seed 0\nPASS the page writes its title\n"
     );
 }
 

@@ -1839,7 +1839,7 @@ impl Live {
             .ok_or(ReasonClass::Invalid)?;
         let mut edges = Default::default();
         let mut external = BTreeMap::new();
-        let ty = p.plan.handlers.get(&handler).ok_or(ReasonClass::NotFound)?;
+        let ty = p.plan.handlers.get(&handler).ok_or_else(|| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::NotFound })?;
         super::inputs::instance_arguments(
             &p.plan,
             ty.argument_row_type,
@@ -2442,7 +2442,7 @@ impl Execution<'_> {
             Input::Verb(peer, m, required, _) => {
                 let definition = verified
                     .session_handler(handler)
-                    .ok_or(ReasonClass::NotFound)?;
+                    .ok_or_else(|| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::NotFound })?;
                 if m.plan.is_some_and(|hash| hash != installed.hash.0) {
                     return declined(Disposition::PlanChanged);
                 }
@@ -2450,17 +2450,17 @@ impl Execution<'_> {
             }
             Input::Issue(peer, _, _, _, _) => (
                 peer,
-                plan.handlers.get(&handler).ok_or(ReasonClass::NotFound)?,
+                plan.handlers.get(&handler).ok_or_else(|| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::NotFound })?,
                 verb_role(plan, handler).max(Role::Writer),
             ),
             Input::Response(_) | Input::Member(..) | Input::Demand(..) | Input::Notice(..) => (
                 None,
-                plan.handlers.get(&handler).ok_or(ReasonClass::NotFound)?,
+                plan.handlers.get(&handler).ok_or_else(|| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::NotFound })?,
                 verb_role(plan, handler).max(Role::Writer),
             ),
             Input::Call(call) => (
                 call.session.or(unlimited.as_deref()),
-                plan.handlers.get(&handler).ok_or(ReasonClass::NotFound)?,
+                plan.handlers.get(&handler).ok_or_else(|| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::NotFound })?,
                 verb_role(plan, handler),
             ),
         };
@@ -2527,7 +2527,7 @@ impl Execution<'_> {
                 self.project_with(actor, peer, instance, installed, false, labels, named)
             }
         }
-        .ok_or(ReasonClass::NotFound)?;
+        .ok_or_else(|| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::NotFound })?;
         if let Some(rows) = prefix {
             if !projection.seeks.is_empty()
                 || !projection.borrowed.is_empty()
@@ -2555,12 +2555,12 @@ impl Execution<'_> {
                 {
                     let label = super::cursor::resolved_class(&projection.classes, id)
                         .and_then(super::bindings::portable)
-                        .ok_or(ReasonClass::Policy)?;
+                        .ok_or_else(|| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy })?;
                     slot.insert(
                         projection
                             .labels
                             .intern(label)
-                            .map_err(|_| ReasonClass::Policy)?,
+                            .map_err(|_| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy })?,
                     );
                 }
             }
@@ -2609,7 +2609,7 @@ impl Execution<'_> {
         if let Some(request) = &self.request {
             request
                 .bind(&mut world, &mut labels)
-                .ok_or(ReasonClass::Policy)?;
+                .ok_or_else(|| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy })?;
         }
         if let Some(peer) = peer {
             let changed = prefix.is_some_and(|rows| !rows.is_empty());
@@ -2636,7 +2636,7 @@ impl Execution<'_> {
                         confidentiality: sink.ceiling.clone(),
                         ..Default::default()
                     })
-                    .map_err(|_| ReasonClass::Policy)?;
+                    .map_err(|_| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy })?;
                 world.destinations.insert(
                     Destination::Effect(id),
                     WritePolicy {
@@ -2743,7 +2743,7 @@ impl Execution<'_> {
                 .get(index)
                 .and_then(|a| classes.class_shape(a.label))
                 .and_then(super::bindings::portable)
-                .ok_or(ReasonClass::Policy)
+                .ok_or_else(|| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy })
         };
         let mut external = BTreeMap::new();
         let mut supplied = None;
@@ -2751,7 +2751,7 @@ impl Execution<'_> {
             let class = logged_label(0)?;
             let mut argument = commonfabric_core_abi::Core::pending_arguments(
                 &m.arguments,
-                &labels.intern(class).map_err(|_| ReasonClass::Policy)?,
+                &labels.intern(class).map_err(|_| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy })?,
             )
             .ok_or(ReasonClass::Invalid)?;
             let mut edges = std::collections::BTreeSet::new();
@@ -2805,7 +2805,7 @@ impl Execution<'_> {
                             wished.insert((id, interface));
                         },
                     )
-                    .map_err(|_| ReasonClass::Policy)?;
+                    .map_err(|_| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy })?;
                 }
                 for &(id, _) in &wished {
                     if let Some(target) = self.application.homes.external(
@@ -2822,7 +2822,7 @@ impl Execution<'_> {
                 let live = self
                     .live
                     .filter(|_| installed.branch.is_none())
-                    .ok_or(ReasonClass::NotFound)?;
+                    .ok_or_else(|| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::NotFound })?;
                 let mut host = crate::exec_core::composition::Frame::directory(
                     installed.hash,
                     commonfabric_core_ir::identity::Id::from_bytes(instance),
@@ -2870,7 +2870,7 @@ impl Execution<'_> {
                                 || !edges.contains(&(id, interface))
                                 || labels.is_public(&audience)
                         })
-                        .ok_or(ReasonClass::NotFound)
+                        .ok_or_else(|| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::NotFound })
                         .and_then(|projected| projected.map_err(|_| ReasonClass::Invalid));
                     if let Err(class) = projected {
                         self.application.remote.borrow_mut().missing.clear();
@@ -3062,11 +3062,11 @@ impl Execution<'_> {
                     .as_deref()
                     .is_some_and(|id| !evaluator.may_name_owner(id, &mut labels))
             {
-                return Err(ReasonClass::NotFound);
+                return Err({ eprintln!("DBG event.rs:{}", line!()); ReasonClass::NotFound });
             }
             let supplied = labels
                 .intern(logged_label(1)?)
-                .map_err(|_| ReasonClass::Policy)?;
+                .map_err(|_| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy })?;
             values = commonfabric_core_abi::Core::session_inputs(
                 &m.session_values,
                 &supplied,
@@ -3121,11 +3121,11 @@ impl Execution<'_> {
             Input::Issue(peer, id, _, arg, source) => {
                 let rule = &plan.rules[&id];
                 fuel = rule.budget.fuel;
-                let live = self.live.ok_or(ReasonClass::Policy)?;
+                let live = self.live.ok_or_else(|| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy })?;
                 let creator = live
                     .core
                     .instance_creator(commonfabric_core_ir::identity::Id::from_bytes(instance))
-                    .ok_or(ReasonClass::Policy)?;
+                    .ok_or_else(|| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy })?;
                 if !live.core.role(creator).is_some_and(Role::can_write)
                     || !live.core.admits_verb(actor, Some(required))
                     || plan.interface.trusted_actions.contains_key(&handler)
@@ -3136,12 +3136,12 @@ impl Execution<'_> {
                             || peer.verified.live(now()).is_err()
                     })
                 {
-                    return Err(ReasonClass::Policy);
+                    return Err({ eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy });
                 }
                 self.used.begin();
                 let arg = commonfabric_core_exec::across::transfer(arg, source, &mut labels)?;
                 trigger = commonfabric_core_exec::outbox::native::disclosure(&arg, &mut labels)
-                    .ok_or(ReasonClass::Policy)?;
+                    .ok_or_else(|| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy })?;
                 evaluator.trigger = Some(&trigger);
                 evaluator.used = Some(&self.used);
                 arg
@@ -3158,7 +3158,7 @@ impl Execution<'_> {
                     .rows
                     .into_iter()
                     .find(|row| row.id == key)
-                    .ok_or(ReasonClass::NotFound)?
+                    .ok_or_else(|| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::NotFound })?
                     .record
             }
             Input::Demand(reader, activation) => {
@@ -3208,7 +3208,7 @@ impl Execution<'_> {
                 // the handler ran shows it, even if it reads no argument.
                 let caused = labels
                     .resolve(&argument.label)
-                    .map_err(|_| ReasonClass::Policy)?
+                    .map_err(|_| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy })?
                     .confidentiality()
                     .to_vec();
                 if !caused.is_empty() {
@@ -3217,7 +3217,7 @@ impl Execution<'_> {
                             confidentiality: caused,
                             ..Default::default()
                         })
-                        .map_err(|_| ReasonClass::Policy)?;
+                        .map_err(|_| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy })?;
                     evaluator.trigger = Some(&trigger);
                 }
                 argument
@@ -3226,13 +3226,13 @@ impl Execution<'_> {
                 let shape = classes
                     .class_shape(response.label)
                     .filter(|l| l.exchange_units().is_empty())
-                    .ok_or(ReasonClass::Policy)?;
+                    .ok_or_else(|| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy })?;
                 let label = labels
                     .intern(commonfabric_core_kernel::Label {
                         confidentiality: shape.confidentiality().to_vec(),
                         integrity: shape.integrity().to_vec(),
                     })
-                    .map_err(|_| ReasonClass::Policy)?;
+                    .map_err(|_| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy })?;
                 let (status, bytes) = match &response.response {
                     OutboxResponse::Ok(bytes) => (0, bytes.clone()),
                     OutboxResponse::Error(_) => (1, vec![]),
@@ -3327,7 +3327,7 @@ impl Execution<'_> {
                 .iter()
                 .any(|entry| !matches!(&entry.change, Change::Set(key, ..) | Change::Remove(key) if key == &request.row))
         {
-            return Err(ReasonClass::Policy);
+            return Err({ eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy });
         }
         let refuse_foreign_files = |run: &Run,
                                     plan: &ExecutablePlan,
@@ -3393,7 +3393,7 @@ impl Execution<'_> {
             && let Some((value, label)) =
                 commonfabric_core_exec::firing::returned(plan, rule, &run, &mut labels)?
         {
-            let label = labels.resolve(&label).map_err(|_| ReasonClass::Policy)?;
+            let label = labels.resolve(&label).map_err(|_| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy })?;
             effects.issue_result = Some((value, label.clone()));
         }
 
@@ -3434,10 +3434,10 @@ impl Execution<'_> {
                 return Ok(refused);
             }
             let (Some(live), Some(peer)) = (self.live, peer) else {
-                return Err(ReasonClass::Policy);
+                return Err({ eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy });
             };
             if installed.branch.is_some() {
-                return Err(ReasonClass::Policy);
+                return Err({ eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy });
             }
             let Value::Reference(commonfabric_core_exec::Reference::Handle(id)) = *target.value
             else {
@@ -3472,7 +3472,7 @@ impl Execution<'_> {
                 refused.0.commit_decision.record_observation(observation);
                 return Ok(refused);
             }
-            let (id, owner) = passed.owner.ok_or(ReasonClass::NotFound)?;
+            let (id, owner) = passed.owner.ok_or_else(|| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::NotFound })?;
             let forwarded = forwarded.insert(owner);
             let mut routed = entry.clone();
             let Change::SendMember(member, ..) = &mut routed.change else {
@@ -3487,7 +3487,7 @@ impl Execution<'_> {
             if self.application.supplied.contains(forwarded.hash)
                 || registry.harness_target(id).is_some()
             {
-                return Err(ReasonClass::Policy);
+                return Err({ eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy });
             }
             let origin =
                 super::compose::Program::load(live, installed).ok_or(ReasonClass::Invalid)?;
@@ -3497,8 +3497,8 @@ impl Execution<'_> {
             let mut recipient = live
                 .execution()
                 .composed(peer, forwarded, false, &mut labels, &Trail::new(id))
-                .ok_or(ReasonClass::Policy)?;
-            let mut frame = recipient.frame(forwarded.hash).ok_or(ReasonClass::Policy)?;
+                .ok_or_else(|| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy })?;
+            let mut frame = recipient.frame(forwarded.hash).ok_or_else(|| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy })?;
             if let Input::Call(call) = input {
                 frame.session.bind_session_key(call.session_key.into());
             } else if peer.detached {
@@ -3517,12 +3517,12 @@ impl Execution<'_> {
             borrowed = recipient.borrowed;
             let receiver = destination
                 .receiver(&origin.declaration(), *interface, *verb)
-                .ok_or(ReasonClass::Policy)?;
+                .ok_or_else(|| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy })?;
             let verb = forwarded.plan.handlers[&receiver.export.handler]
                 .exported_verb
-                .ok_or(ReasonClass::NotFound)?;
+                .ok_or_else(|| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::NotFound })?;
             let (_, role) =
-                verb_access(peer, verb.0, &forwarded.plan, self.core).ok_or(ReasonClass::Policy)?;
+                verb_access(peer, verb.0, &forwarded.plan, self.core).ok_or_else(|| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy })?;
             if peer.access(live).is_none_or(|r| r < role)
                 || !live.core.admits_verb(actor, Some(role))
             {
@@ -3533,7 +3533,7 @@ impl Execution<'_> {
             }
             let (handler, argument) = frame
                 .receive(&origin.declaration(), &destination, &routed, &mut labels)
-                .map_err(|_| ReasonClass::Policy)?;
+                .map_err(|_| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy })?;
             if forwarded
                 .plan
                 .interface
@@ -3541,7 +3541,7 @@ impl Execution<'_> {
                 .contains_key(&handler)
                 || !forwarded.plan.effects.is_empty()
             {
-                return Err(ReasonClass::Policy);
+                return Err({ eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy });
             }
             // The call does not carry the evidence of the press that caused it.
             if self.application.reviewed.contains(&(forwarded.hash, verb)) {
@@ -3645,7 +3645,7 @@ impl Execution<'_> {
             .iter()
             .map(|e| labels.resolve(&e.label))
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| ReasonClass::Policy)?;
+            .map_err(|_| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy })?;
         // The core merge callback admits only current writers. Senders
         // can enter through the ordinary space writer alone.
         if let Some(core) = self.core {
@@ -3677,17 +3677,17 @@ impl Execution<'_> {
             }
             // Branches record rows without installing staged classes.
             if installed.branch.is_some() {
-                return Err(ReasonClass::Policy);
+                return Err({ eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy });
             }
             let mut staged = staged_labels.borrow_mut();
             let index = staged.iter().position(|v| v == shape).unwrap_or_else(|| {
                 staged.push(shape.clone());
                 staged.len() - 1
             });
-            classes.next_class(index).map_err(|_| ReasonClass::Policy)
+            classes.next_class(index).map_err(|_| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy })
         };
         let class = |label: &commonfabric_core_kernel::TimedLabel| {
-            stage(labels.resolve(label).map_err(|_| ReasonClass::Policy)?)
+            stage(labels.resolve(label).map_err(|_| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy })?)
         };
         let mut ordinals = BTreeMap::<EffectId, u64>::new();
         let mut requests = Vec::new();
@@ -3702,10 +3702,10 @@ impl Execution<'_> {
                     changed.insert(key.clone());
                 }
                 Change::CreateInstance { .. } if installed.branch.is_none() => {
-                    let live = self.live.ok_or(ReasonClass::Policy)?;
+                    let live = self.live.ok_or_else(|| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy })?;
                     if effects.child.is_some() || !matches!(input, Input::Verb(..) | Input::Call(_))
                     {
-                        return Err(ReasonClass::Policy);
+                        return Err({ eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy });
                     }
                     // The instance can keep a label that the space has not
                     // stored yet, as a row can.
@@ -3727,7 +3727,7 @@ impl Execution<'_> {
                         );
                         super::compose::capture(
                             live,
-                            peer.ok_or(ReasonClass::Policy)?,
+                            peer.ok_or_else(|| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy })?,
                             installed,
                             entry,
                             &frame,
@@ -3735,13 +3735,13 @@ impl Execution<'_> {
                             class,
                         )
                     };
-                    let child = child.map_err(|_| ReasonClass::Policy)?;
+                    let child = child.map_err(|_| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy })?;
                     first_rows = child.has_rows();
                     effects.child = Some(child);
                 }
                 Change::Enqueue(id, payload) => {
                     let effect = &plan.effects[id];
-                    let (sink, binding) = binding(*id).ok_or(ReasonClass::Policy)?;
+                    let (sink, binding) = binding(*id).ok_or_else(|| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy })?;
                     let ordinal = ordinals.entry(*id).or_default();
                     requests.push(OutboxRequest {
                         sink_id: sink.sink_id,
@@ -3795,18 +3795,18 @@ impl Execution<'_> {
                                     commonfabric_core_exec::outbox::native::Request::public(
                                         payload, &labels, false,
                                     )
-                                    .ok_or(ReasonClass::Policy)?
+                                    .ok_or_else(|| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy })?
                                 }
                                 Value::Record(_) => {
                                     let Input::Demand(_, activation) = input else {
-                                        return Err(ReasonClass::Policy);
+                                        return Err({ eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy });
                                     };
                                     if id.0 != activation.id.0
                                         || entry.label != payload.label
                                             && entry.label != labels.public()
                                         || event.target != activation.site.target().encode()
                                     {
-                                        return Err(ReasonClass::Policy);
+                                        return Err({ eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy });
                                     }
                                     activation.payload(payload, &labels)?
                                 }
@@ -3827,19 +3827,19 @@ impl Execution<'_> {
                                 ..
                             } = plan.rules[&rule].principal
                         {
-                            let bound = world.policies.get(&policy).ok_or(ReasonClass::Policy)?;
+                            let bound = world.policies.get(&policy).ok_or_else(|| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy })?;
                             let portable = |l: &commonfabric_core_kernel::TimedLabel| {
                                 labels
                                     .resolve(l)
                                     .ok()
                                     .and_then(super::bindings::portable)
-                                    .ok_or(ReasonClass::Policy)
+                                    .ok_or_else(|| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy })
                             };
                             if !commonfabric_core_kernel::can_write(
                                 &portable(&payload.label)?,
                                 &portable(bound)?,
                             ) {
-                                return Err(ReasonClass::Policy);
+                                return Err({ eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy });
                             }
                             class(bound)?
                         } else {
@@ -3864,7 +3864,7 @@ impl Execution<'_> {
                     });
                     *ordinal += 1;
                 }
-                _ => return Err(ReasonClass::Policy),
+                _ => return Err({ eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy }),
             }
         }
         let mut originals = BTreeMap::new();
@@ -3875,7 +3875,7 @@ impl Execution<'_> {
             ) = (&entry.change, &entry.text)
             {
                 if installed.branch.is_some() {
-                    return Err(ReasonClass::Policy);
+                    return Err({ eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy });
                 }
                 let address = commonfabric_core_store::sequencer::text::Field {
                     relation: RelationKey {
@@ -3948,7 +3948,7 @@ impl Execution<'_> {
                 .core
                 .ok_or(ReasonClass::Invalid)?
                 .branch_rows(actor, view.branch_id, &clearance, keys)
-                .map_err(|_| ReasonClass::NotFound)?;
+                .map_err(|_| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::NotFound })?;
             contextual.extend(rows.into_iter().map(|(key, row)| ((key, row.id), row)));
             Some(contextual)
         } else {
@@ -3978,7 +3978,7 @@ impl Execution<'_> {
                         "a rule, a member event or a branch cannot write to a list of another \
                          instance yet",
                     );
-                    return Err(ReasonClass::Policy);
+                    return Err({ eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy });
                 }
                 None => None,
             };
@@ -3986,7 +3986,6 @@ impl Execution<'_> {
             // the types of the plan that ran.
             let known = &plan.relations[&k.relation];
             let holder = lender.map_or(&**plan, |lender| &*lender.installed.plan);
-            let ceiling = |id: Option<PolicyId>| id.and_then(|id| holder.policies.get(&id));
             let set = |field: FieldId| {
                 let sets = |s: &commonfabric_core_exec::runtime::Staged| matches!(&s.change, Change::Set(row, f, _) if *row == k && *f == field);
                 run.changes.iter().any(sets)
@@ -4002,7 +4001,7 @@ impl Execution<'_> {
                     user = true;
                     policy.partition
                 }
-                Scope::PerSession => return Err(ReasonClass::Policy),
+                Scope::PerSession => return Err({ eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy }),
             };
             let id = *k.id.as_bytes();
             // A row of a configured collection or of a person's state carries
@@ -4030,7 +4029,7 @@ impl Execution<'_> {
                 (r.owner != owner && !(configured && def.scope == Scope::PerSpace))
                     || r.partition != partition
             }) {
-                return Err(ReasonClass::NotFound);
+                return Err({ eprintln!("DBG event.rs:{}", line!()); ReasonClass::NotFound });
             }
             let Some(row) = world.rows.get(&k) else {
                 if previous.is_some() {
@@ -4097,7 +4096,7 @@ impl Execution<'_> {
                             "it is linked to a field of another instance, and such a write \
                              does not reach that instance yet",
                         );
-                        return Err(ReasonClass::Policy);
+                        return Err({ eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy });
                     }
                     continue;
                 }
@@ -4107,7 +4106,7 @@ impl Execution<'_> {
                 {
                     // The shared occurrence stores only the declared default.
                     let def = &def.fields[&field];
-                    let constant = def.default.ok_or(ReasonClass::Policy)?;
+                    let constant = def.default.ok_or_else(|| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy })?;
                     let Constant::Value { value, .. } = &holder.constants[constant.0 as usize]
                     else {
                         return Err(ReasonClass::Invalid);
@@ -4143,7 +4142,7 @@ impl Execution<'_> {
                             {
                                 effects.session_columns.insert(
                                     (
-                                        self.core.ok_or(ReasonClass::Policy)?.space_id(),
+                                        self.core.ok_or_else(|| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy })?.space_id(),
                                         instance,
                                         installed.hash,
                                         id,
@@ -4165,7 +4164,7 @@ impl Execution<'_> {
                                          owns cannot be written yet",
                                     );
                                 }
-                                return Err(ReasonClass::Policy);
+                                return Err({ eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy });
                             }
                         }
                     }
@@ -4190,9 +4189,9 @@ impl Execution<'_> {
                         else {
                             return Err(ReasonClass::Invalid);
                         };
-                        let source = origins.get(use_id).ok_or(ReasonClass::Policy)?;
+                        let source = origins.get(use_id).ok_or_else(|| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy })?;
                         if !world.configured.values().any(|item| item.value == v.value) {
-                            return Err(ReasonClass::Policy);
+                            return Err({ eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy });
                         }
                         stored.fields.insert(
                             field.0,
@@ -4201,8 +4200,8 @@ impl Execution<'_> {
                         continue;
                     }
                     let config = super::pattern::Configuration::new(
-                        self.live.ok_or(ReasonClass::Policy)?,
-                        peer.ok_or(ReasonClass::Policy)?,
+                        self.live.ok_or_else(|| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy })?,
+                        peer.ok_or_else(|| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy })?,
                         origin.1,
                         origin.0,
                         v,
@@ -4250,7 +4249,7 @@ impl Execution<'_> {
                 },
                 &self.application.unmatched,
             )?;
-            let first = classes.next_class(0).map_err(|_| ReasonClass::Policy)?;
+            let first = classes.next_class(0).map_err(|_| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy })?;
             for &index in &layout.indexes {
                 let shape = {
                     let staged = staged_labels.borrow();
@@ -4260,7 +4259,7 @@ impl Execution<'_> {
                                 .class_shape(id)
                                 .or_else(|| staged.get(id.checked_sub(first)? as usize))
                         })
-                        .ok_or(ReasonClass::Policy)?
+                        .ok_or_else(|| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy })?
                 };
                 stored.visibility.insert(index, stage(&shape)?);
             }
@@ -4310,16 +4309,16 @@ impl Execution<'_> {
                 let denied = |_| ReasonClass::Policy;
                 let left = classes
                     .label(request.request_label)
-                    .ok_or(ReasonClass::Policy)?
+                    .ok_or_else(|| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy })?
                     .clone();
                 let right = classes
                     .label(request.branch_label)
-                    .ok_or(ReasonClass::Policy)?
+                    .ok_or_else(|| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy })?
                     .clone();
                 let joined = classes.join(&left, &right).map_err(denied)?;
                 let label = classes
                     .class_id(joined.class_id())
-                    .ok_or(ReasonClass::Policy)?;
+                    .ok_or_else(|| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy })?;
                 if !classes.grant(&request.grant).is_some_and(|grant| {
                     grant.kind == "send"
                         && grant.resource == request.sink_id
@@ -5610,11 +5609,11 @@ impl super::Worker {
             }
             installed.ui = Some(
                 Ui::load(store, &installed.plan, installed.hash, instance)
-                    .ok_or(ReasonClass::NotFound)?,
+                    .ok_or_else(|| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::NotFound })?,
             );
             (handler, Role::Owner)
         } else {
-            verb_access(peer, verb, &installed.plan, None).ok_or(ReasonClass::Policy)?
+            verb_access(peer, verb, &installed.plan, None).ok_or_else(|| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy })?
         };
         if !role(store.members(), actor, false).is_some_and(|r| r.can_write() && r >= required)
             || !peer.active()

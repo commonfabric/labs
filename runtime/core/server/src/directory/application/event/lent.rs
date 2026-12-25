@@ -108,7 +108,7 @@ impl Execution<'_> {
         let row = reader
             .read(|s| s.instance(id))
             .map_err(|_| ReasonClass::Unavailable)?
-            .ok_or(ReasonClass::NotFound)?;
+            .ok_or_else(|| { eprintln!("DBG event_lent.rs:{}", line!()); ReasonClass::NotFound })?;
         let Ok(Delayed::Ready(installed)) = installed_plan(&mut reader, store, plans, id, row.plan)
         else {
             return Err(ReasonClass::Unavailable);
@@ -141,16 +141,16 @@ impl Execution<'_> {
                     inputs::policy_roles(s, &mut classes, &policies, &bindings, plan)
                 })
                 .map_err(|_| ReasonClass::Unavailable)?
-                .ok_or(ReasonClass::Policy)?
+                .ok_or_else(|| { eprintln!("DBG event_lent.rs:{}", line!()); ReasonClass::Policy })?
         };
         let person = did(&actor.0);
         for definition in plan.policies.values() {
             let shape = crate::exec_core::audience(definition, &person, &roles)
-                .map_err(|_| ReasonClass::Policy)?;
-            let shape = shape.try_into().map_err(|_| ReasonClass::Policy)?;
+                .map_err(|_| { eprintln!("DBG event_lent.rs:{}", line!()); ReasonClass::Policy })?;
+            let shape = shape.try_into().map_err(|_| { eprintln!("DBG event_lent.rs:{}", line!()); ReasonClass::Policy })?;
             classes
                 .stage_class(&shape)
-                .map_err(|_| ReasonClass::Policy)?;
+                .map_err(|_| { eprintln!("DBG event_lent.rs:{}", line!()); ReasonClass::Policy })?;
         }
         let mut policy = BrowserPolicy {
             instance,
@@ -160,13 +160,13 @@ impl Execution<'_> {
             ..policy.clone()
         };
         inputs::bind_roster(plan, &roles, &mut policy, &classes, actor)
-            .ok_or(ReasonClass::Policy)?;
+            .ok_or_else(|| { eprintln!("DBG event_lent.rs:{}", line!()); ReasonClass::Policy })?;
         let mut resolved = PlanTable::new();
         for &class in policy.bindings.values() {
             let label = crate::exec_core::cursor::resolved_class(&classes, class)
                 .and_then(crate::directory::application::bindings::portable)
-                .ok_or(ReasonClass::Policy)?;
-            let label = labels.intern(label).map_err(|_| ReasonClass::Policy)?;
+                .ok_or_else(|| { eprintln!("DBG event_lent.rs:{}", line!()); ReasonClass::Policy })?;
+            let label = labels.intern(label).map_err(|_| { eprintln!("DBG event_lent.rs:{}", line!()); ReasonClass::Policy })?;
             resolved.insert(class, label);
         }
         let creator = self.core.and_then(|core| core.instance_creator(id));
