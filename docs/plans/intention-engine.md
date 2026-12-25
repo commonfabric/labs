@@ -206,13 +206,14 @@ one before you start.
    runs. The harness that claims them is still Ana's.
    _Done when_ a rule in Ana's Home starts a run in her own harness, on a server
    with nothing but its usual setup.
-3. [ ] **Several profiles for one person.** A harness follows the requests of a
-   person with one profile. It refuses a second queue for the same person, and a
-   request that names another profile stays pending with no reason. The engine
-   has at least two: one that only reads and writes the instructions, and one
-   for the work. Ana's other patterns use a third. A queue should list profiles.
-   A request names one of them or gets the first. A request for a profile that
-   is not in the list ends with an error that names it.
+3. [x] **Several profiles for one person.** A harness follows the requests of a
+   person with a list of profiles. The engine has at least two: one that only
+   reads and writes the instructions, and one for the work. Ana's other patterns
+   use a third. A request names one of them or gets the first. Ana can have a
+   second harness with another list. So a request for a profile that is not in
+   the list waits, for a minute unless the configuration says otherwise. If no
+   other harness claims it in that time, it ends with an error. The log of the
+   harness names the profile, and the pattern gets the reason with item 4.
    _Done when_ one harness serves two requests of one person with two profiles,
    and a wrong name reaches the pattern as an error.
 4. [ ] **The reason of a failure.** The worker records a failed run as an empty
