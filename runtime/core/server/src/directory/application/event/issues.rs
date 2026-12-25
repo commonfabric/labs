@@ -385,7 +385,7 @@ impl Live {
             if !admitted && !held.is_empty() {
                 let calls = restore::held_calls(self.core.store().path(), &held)?;
                 let refusals;
-                (self, refusals) = self.refuse_issues(&scan.writer, calls, settings)?;
+                (self, refusals) = self.refuse_issues(&scan.writer, None, calls, settings)?;
                 // The scan waits for a plan that this build accepts.
                 if !refusals.unloaded.is_empty() {
                     continue;
@@ -609,7 +609,8 @@ impl Live {
         // What the refusals of earlier changes record says nothing about this one.
         let unrecorded = unrun && left.iter().all(|target| earlier.contains(target));
         let refusals;
-        (self, refusals) = self.refuse_issues(&cause.writer, left, settings)?;
+        let change = Some(cause.cut);
+        (self, refusals) = self.refuse_issues(&cause.writer, change, left, settings)?;
         waiting.extend(&refusals.unloaded);
         if !refusals.instances.is_empty() {
             for instance in refusals.instances {
@@ -790,19 +791,27 @@ impl Live {
     /// `writer` for those without a record. A call whose event is refused reads
     /// as an error, and its event is not sent any more (LANG-136). A refusal uses
     /// the allowance of the rule as a run does, and waits for it too (VIEW-69).
+    /// A target without an owning row stands for a rule as a whole, which can be
+    /// evaluated many times for one `change`. The refusal is recorded once.
     fn refuse_issues(
         mut self,
         writer: &RuleWriter,
+        change: Option<RuleCut>,
         targets: Vec<EventTarget>,
         settings: &CreationPolicy,
     ) -> HostResult<(Self, Refusals)> {
         let mut refusals = Refusals::default();
+        let change = change.map(|cut| {
+            let numbers = [cut.generation, cut.position].map(u64::to_le_bytes);
+            let bytes = [&cut.source[..], &numbers.concat()].concat();
+            commonfabric_core_ir::bundle::content_hash(&bytes)
+        });
         // The events of this interval by rule, instance and label class, and the
         // allowances that these have used up.
         let mut used = BTreeMap::new();
         let mut spent = HashSet::new();
         let pins = restore::issue_pins(self.core.store().path(), &targets)?;
-        for (target, pin) in targets.into_iter().zip(pins) {
+        'targets: for (target, pin) in targets.into_iter().zip(pins) {
             let charge = |call: &HeldCall| {
                 let (rule, label) = call.charge();
                 (target.instance, rule, label.to_vec())
@@ -874,7 +883,7 @@ impl Live {
             };
             self = self.with_ingress()?;
             let time = self.issue_time()?;
-            let mut key = target.owning_row.map(|key| key.to_vec());
+            let mut key = target.owning_row.or(change).map(|key| key.to_vec());
             let entry = loop {
                 let first = key.is_some();
                 match self.application.reserved()?.admit(
@@ -885,6 +894,12 @@ impl Live {
                     now() as i64,
                 )? {
                     Some(Admission::New(entry)) => break entry,
+                    // An earlier evaluation recorded it, in this admission or before.
+                    Some(Admission::InFlight { .. } | Admission::Redelivery { .. })
+                        if target.owning_row.is_none() =>
+                    {
+                        continue 'targets;
+                    }
                     // The server stopped between this refusal and the record of
                     // the call's error.
                     Some(Admission::Redelivery { .. }) if first => (),
