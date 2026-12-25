@@ -2137,10 +2137,10 @@ export const Profile = pattern((s: PatternState<State>) => ({
             assert_eq!(answer(&before), answer(&after), "{scope} {value}");
             assert!(!contains_value(&after, Value::text(&"unpublished".into())));
             // The control reads the field, which comes beside the rows of the view.
-            assert_value(
-                &read_bytes(&mut full, app, view, vec![], None).await,
-                Value::text(&"unpublished".into()),
-            );
+            // The tab keeps a `PerSession` text, and the server has none to send.
+            let own = read_bytes(&mut full, app, view, vec![], None).await;
+            let text = Value::text(&"unpublished".into());
+            assert_eq!(contains_value(&own, text), scope == "PerUser", "{value}");
             server.stop().await;
         }
     }
