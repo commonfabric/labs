@@ -2,12 +2,13 @@
 //!
 //! A row of a page often calls a function that other rows have called with the
 //! same arguments. The later calls then use the result of the first one, if
-//! computing them would leave the machine in the same state: the value
-//! and its labels, the control label, the label and the amount of the work, and
-//! the allocation. Where that is not certain, the call is computed.
+//! computing them would leave the machine in the same state: the value and its
+//! labels, the control label, the label and the amount of the work, and the
+//! allocation. Where that is not certain, the call is computed.
 //!
 //! This decides nothing about who may read a value. Each label is the one that
-//! the computed call gives, and the kernel sees the same questions.
+//! the computed call gives, and a function that checks a label or a role is
+//! computed each time.
 
 use super::*;
 use crate::runtime::Reference;
