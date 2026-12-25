@@ -605,9 +605,26 @@ fn input_fits(old: &PlanSchema<'_>, new: &VerifiedPlan<'_>, edge: &RetainedBindi
                 && crate::space_instance::compatible(new, b, binding)
                 && old.accepts_export(a.ty, new, b.ty)
         }
-        Source::Instance(_) | Source::Verb(_) => old.accepts_export(a.ty, new, b.ty),
+        // `handle_fits` compares the new type with what is bound, which can give
+        // more than the old type asked for.
+        Source::Instance(_) | Source::Verb(_) => handle_kind(old, a.ty) == handle_kind(new, b.ty),
         Source::Value(_) => true,
     }
+}
+
+/// The kind of handle that an input takes, and whether it can be absent.
+fn handle_kind(
+    plan: &PlanSchema<'_>,
+    ty: TypeId,
+) -> Option<(std::mem::Discriminant<RefKind>, bool)> {
+    let (ty, optional) = match plan.types[ty.0 as usize] {
+        TypeDef::Optional { value } => (value, true),
+        _ => (ty, false),
+    };
+    let TypeDef::Reference { kind } = &plan.types[ty.0 as usize] else {
+        return None;
+    };
+    Some((std::mem::discriminant(kind), optional))
 }
 
 fn handle_identity_fits(stored: &PlanSchema<'_>, edge: &RetainedBinding) -> bool {
@@ -713,9 +730,8 @@ fn handle_fits(
                         || scope == own_scope(bound, *id, field))
                 });
         }
-        (Source::Instance(t), RefKind::Instance { interface }) if t.interface == interface.0 => {
-            interface
-        }
+        // The number of the contract belongs to the plan that made the binding.
+        (Source::Instance(_), RefKind::Instance { interface }) => interface,
         _ => return false,
     };
     let id = *id;

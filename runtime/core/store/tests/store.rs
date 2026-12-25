@@ -10,9 +10,10 @@ use std::{
 };
 
 use commonfabric_core_ir::plan::{
-    Direction, ExecutablePlan, FieldDef, FieldId, FieldType, Header, IndexDef, LineageId,
-    NestedMember, NestedPath, OrderColumn, OrderKey, ProfileHash, RefKind, RelationDef, RelationId,
-    RelationSource, RowKind, Scope, SearchIndexId, StorageClass, TypeDef, TypeId, executable_hash,
+    Direction, ExecutablePlan, FieldDef, FieldId, FieldType, Header, IndexDef, InterfaceId,
+    LineageId, NestedMember, NestedPath, OrderColumn, OrderKey, ProfileHash, RefKind, RelationDef,
+    RelationId, RelationSource, RowKind, Scope, SearchIndexId, StorageClass, TypeDef, TypeId,
+    executable_hash,
 };
 use commonfabric_core_oplib::text::Text;
 use commonfabric_core_store::{
@@ -1531,6 +1532,35 @@ fn semantic_types_survive_reopen_and_reject_incompatible_changes() {
             .unwrap(),
         [original]
     );
+}
+
+#[test]
+fn a_new_plan_can_number_the_contracts_of_stored_references_differently() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("contracts")).unwrap();
+    let kinds = |pattern, instance| {
+        let mut plan = plan();
+        let fields = &mut plan.relations.get_mut(&RELATION.relation).unwrap().fields;
+        for (id, kind) in [(FieldId(61), pattern), (FieldId(62), instance)] {
+            fields.insert(id, field(plan.types.len() as u32, StorageClass::Column));
+            plan.types.push(TypeDef::Reference { kind });
+        }
+        plan
+    };
+    let pattern = |id| RefKind::PatternRef {
+        interface: InterfaceId(id),
+    };
+    let instance = |id| RefKind::Instance {
+        interface: InterfaceId(id),
+    };
+    store.install_plan(&kinds(pattern(1), instance(2))).unwrap();
+    store.install_plan(&kinds(pattern(4), instance(3))).unwrap();
+    assert!(matches!(
+        store.install_plan(&kinds(instance(4), instance(3))),
+        Err(Error::Format(
+            "Removing fields or changing their semantic type requires a lifecycle migration"
+        ))
+    ));
 }
 
 #[test]

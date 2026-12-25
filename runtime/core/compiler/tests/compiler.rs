@@ -821,6 +821,36 @@ fn a_check_reports_each_rename_and_addition_with_its_id() {
     );
 }
 
+/// The compiler makes these names from the members of the contract.
+#[test]
+fn a_changed_contract_needs_no_decision() {
+    let asks = |contract: &str| Declarations {
+        exports: vec![
+            format!("interface:{contract}"),
+            format!("member:Page.peer.{contract}"),
+            "title".into(),
+        ],
+        // The verbs of the contract.
+        handlers: vec![
+            format!("interface:{contract}.open"),
+            format!("provide:interface:{contract}.open"),
+            "add".into(),
+        ],
+        ..Default::default()
+    };
+    let lock = initial(&asks("a"));
+    let (next, _) = reconciled(LockMode::Update, Some(&lock), &asks("b"), &[]).unwrap();
+    let mut retired = ["interface:a", "member:Page.peer.a"].map(|name| lock.exports.active[name]);
+    retired.sort();
+    assert_eq!(next.exports.retired, retired);
+    assert_eq!(next.exports.active["title"], lock.exports.active["title"]);
+    let mut retired =
+        ["interface:a.open", "provide:interface:a.open"].map(|name| lock.handlers.active[name]);
+    retired.sort();
+    assert_eq!(next.handlers.retired, retired);
+    assert_eq!(next.handlers.active["add"], lock.handlers.active["add"]);
+}
+
 #[test]
 fn a_replaced_field_needs_a_rename_or_a_retirement() {
     let items = |field: &str| Declarations {

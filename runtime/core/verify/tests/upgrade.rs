@@ -567,6 +567,128 @@ fn type_identity_uses_the_verified_shape_across_separate_type_tables() {
     );
 }
 
+/// XSPACE-37. A stored reference says which instance or pattern it names. Each use of it
+/// checks the contract, so the next version can declare another one.
+#[test]
+fn a_stored_reference_can_have_another_contract_in_the_next_version() {
+    let interface = InterfaceId(8);
+    let instance = RefKind::Instance { interface };
+    let pattern = RefKind::PatternRef { interface };
+    let with = |kind: &RefKind, output: Option<&str>| {
+        let mut plan = plan();
+        let outputs = output.map(|output| {
+            let field = ContractField {
+                name: name(output),
+                ty: field(INT),
+            };
+            (ExportFieldId(9), field)
+        });
+        let contract = MinimumInterface {
+            inputs: Default::default(),
+            outputs: outputs.into_iter().collect(),
+            queries: Default::default(),
+            verbs: Default::default(),
+            allow_skip: false,
+        };
+        plan.interface.requires.insert(interface, contract);
+        plan.types.push(TypeDef::Reference { kind: kind.clone() });
+        stored(&mut plan, &[(F, field(TypeId(3)))]);
+        plan
+    };
+    let lock = lock(&[]);
+    for kind in [&instance, &pattern] {
+        for (before, after) in [(None, Some("title")), (Some("title"), Some("text"))] {
+            let (before, after) = (with(kind, before), with(kind, after));
+            assert_eq!(
+                compare(&before, &after, &lock, &lock).unwrap(),
+                UpgradePlan::default()
+            );
+        }
+    }
+    let (instance, pattern) = (with(&instance, None), with(&pattern, None));
+    assert_eq!(
+        compare(&instance, &pattern, &lock, &lock),
+        Err(IncompatibleTypeWithoutMigration(FIELD))
+    );
+}
+
+/// LIFE-11. A stored reference to a row follows the relation, whose own fields the
+/// comparison checks. So a new or a removed field of the row does not change the
+/// reference, and another type of a field is refused for that field.
+#[test]
+fn a_row_that_a_stored_reference_names_can_get_a_field() {
+    const LISTS: [RelationId; 2] = [RelationId(20), RelationId(21)];
+    const ENTRY: FieldId = FieldId(22);
+    // The relation of the test refers to a row of the first or the second list. `name`
+    // is the type of the first field of the first list.
+    let with = |name: Option<TypeId>, added: bool, target: usize| {
+        let mut plan = plan();
+        for (relation, number) in LISTS.into_iter().zip([23, 24]) {
+            let name = if relation == LISTS[0] {
+                name
+            } else {
+                Some(INT)
+            };
+            let name = name.map(|ty| (FieldId(number), field(ty)));
+            let mut fields: PlanTable<_, _> = name.into_iter().collect();
+            if added && relation == LISTS[0] {
+                let optional = FieldType {
+                    optional: true,
+                    ..field(INT)
+                };
+                fields.insert(FieldId(25), optional);
+            }
+            let row_type = TypeId(plan.types.len() as u32);
+            plan.types.push(TypeDef::Row {
+                fields: fields.clone(),
+            });
+            let mut def = plan.relations[&R].clone();
+            let stored = def.fields[&F].clone();
+            def.row_type = row_type;
+            let field = |(id, ty)| {
+                let field = FieldDef {
+                    ty,
+                    ..stored.clone()
+                };
+                (id, field)
+            };
+            def.fields = fields.into_iter().map(field).collect();
+            plan.relations.insert(relation, def);
+        }
+        let row_type = plan.relations[&LISTS[target]].row_type;
+        let reference = TypeId(plan.types.len() as u32);
+        plan.types.push(TypeDef::Reference {
+            kind: RefKind::RowRef { row_type },
+        });
+        stored(&mut plan, &[(F, field(INT)), (ENTRY, field(reference))]);
+        plan
+    };
+    let entries = [
+        (20, LockScope::Relation, Some("first")),
+        (21, LockScope::Relation, Some("second")),
+        (22, LockScope::Fields(R), Some("entry")),
+        (23, LockScope::Fields(LISTS[0]), Some("name")),
+        (24, LockScope::Fields(LISTS[1]), Some("name")),
+        (25, LockScope::Fields(LISTS[0]), Some("color")),
+    ];
+    let (before, after) = (lock(&entries[..5]), lock(&entries));
+    let old = with(Some(INT), false, 0);
+    assert!(compare(&old, &with(Some(INT), true, 0), &before, &after).is_ok());
+    let mut retired = entries;
+    retired[3].2 = None;
+    assert!(compare(&old, &with(None, true, 0), &before, &lock(&retired)).is_ok());
+    let name = Target::Field(LISTS[0], FieldId(23));
+    assert_eq!(
+        compare(&old, &with(Some(BOOL), false, 0), &before, &before),
+        Err(IncompatibleTypeWithoutMigration(name))
+    );
+    // A reference to a row of another list is not one to the first.
+    assert_eq!(
+        compare(&old, &with(Some(INT), true, 1), &before, &after),
+        Err(IncompatibleTypeWithoutMigration(Target::Field(R, ENTRY)))
+    );
+}
+
 #[test]
 fn life_7_rejects_invalid_impure_mistyped_and_under_labeled_functions() {
     let a = plan();
