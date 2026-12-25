@@ -9047,12 +9047,13 @@ async fn a_text_for_one_person_reaches_the_sessions_of_that_person() {
         seen.push(format!("{name}: {owner} | {agent} | {reader} | {profile}"));
     }
     // The sessions in the order above. A session that acts or reads for the owner does
-    // not find what the main page exports for the owner, and a page that shows a value
-    // beyond the limit of its session is refused as a whole. Change 8.1 of
-    // docs/plans/runtime-layers gives such a session the lookup and the rest of the page.
+    // not find what the main page exports for the owner, so only the rest of the page is
+    // there. A page that shows a value of its own space beyond the limit of its session
+    // is refused as a whole. Change 8.1 of docs/plans/runtime-layers gives such a session
+    // the lookup and the rest of the page.
     let expected = [
         "main page: secret refused secret | secret refused secret | refused | secret refused",
-        "lookup: secret refused refused | refused refused refused | none | none none",
+        "lookup: secret nothing nothing | nothing nothing nothing | none | none none",
         "near: secret withheld secret | secret withheld secret | withheld | secret withheld",
         "far: secret refused secret | secret refused secret | withheld | withheld withheld",
     ];
