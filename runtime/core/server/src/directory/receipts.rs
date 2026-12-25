@@ -786,8 +786,7 @@ impl Live {
                 };
                 // Nothing is recorded for a provider that cannot be read, so
                 // the client can send the same event again.
-                if class == ReasonClass::Unavailable
-                    && !self.application.busy_sources.borrow().is_empty()
+                if class == ReasonClass::Unavailable && !self.notes.busy_sources.borrow().is_empty()
                 {
                     return Ok((self.before_admission(peer, class), previous));
                 }

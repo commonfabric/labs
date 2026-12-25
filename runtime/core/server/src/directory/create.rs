@@ -145,6 +145,8 @@ pub(super) struct Live {
     pub core: SpaceInstance,
     /// In a box, because each step of an evaluation moves this value.
     pub application: Box<super::application::Worker>,
+    /// What the reads of the current turn found outside this space.
+    pub notes: Box<super::application::ReadNotes>,
 
     pub reader: std::cell::RefCell<commonfabric_core_store::binding::Reader>,
     pub instance: SpaceId,
@@ -200,6 +202,7 @@ impl Live {
         Self {
             core,
             application: Box::new(application),
+            notes: Default::default(),
 
             reader: std::cell::RefCell::new(reader),
             instance,
@@ -224,6 +227,7 @@ impl Live {
         drop(self.engine);
         drop(self.reader);
         drop(self.application);
+        drop(self.notes);
         self.core.into_store()?.park()?;
         Ok(dirty)
     }

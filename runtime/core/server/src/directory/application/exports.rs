@@ -120,10 +120,10 @@ impl Basis {
     }
 }
 
-/// Gives a worker the reading state of one outside read, and restores the
-/// worker's own afterwards.
+/// Gives a space the reading state of one outside read, and restores its own
+/// afterwards.
 pub(in crate::directory) struct Isolated<'a> {
-    worker: &'a Worker,
+    notes: &'a ReadNotes,
     state: ReadingState,
 }
 
@@ -138,30 +138,30 @@ struct ReadingState {
 }
 
 impl ReadingState {
-    fn swap(&mut self, worker: &Worker) {
-        std::mem::swap(&mut self.held, &mut worker.held.borrow_mut());
-        std::mem::swap(&mut self.observed, &mut worker.observed.borrow_mut());
-        self.attempt.swap(worker);
-        std::mem::swap(&mut self.cuts, &mut worker.cuts.borrow_mut());
-        std::mem::swap(&mut self.sources, &mut worker.sources.borrow_mut());
-        std::mem::swap(&mut self.remote, &mut worker.remote.borrow_mut());
+    fn swap(&mut self, notes: &ReadNotes) {
+        std::mem::swap(&mut self.held, &mut notes.held.borrow_mut());
+        std::mem::swap(&mut self.observed, &mut notes.observed.borrow_mut());
+        self.attempt.swap(notes);
+        std::mem::swap(&mut self.cuts, &mut notes.cuts.borrow_mut());
+        std::mem::swap(&mut self.sources, &mut notes.sources.borrow_mut());
+        std::mem::swap(&mut self.remote, &mut notes.remote.borrow_mut());
     }
 }
 
 impl<'a> Isolated<'a> {
-    pub(in crate::directory) fn new(worker: &'a Worker, path: &[SpaceId]) -> Self {
+    pub(in crate::directory) fn new(notes: &'a ReadNotes, path: &[SpaceId]) -> Self {
         let mut state = ReadingState {
             held: path.to_vec(),
             ..Default::default()
         };
-        state.swap(worker);
-        Self { worker, state }
+        state.swap(notes);
+        Self { notes, state }
     }
 
     /// Takes what the read recorded so far, and releases its source turns.
     fn finish(self) -> ReadingState {
         let mut read = ReadingState::default();
-        read.swap(self.worker);
+        read.swap(self.notes);
         read.sources.clear();
         // This server does not read through a third one for a peer.
         read.attempt.busy.append(&mut read.remote.touched);
@@ -171,7 +171,7 @@ impl<'a> Isolated<'a> {
 
 impl Drop for Isolated<'_> {
     fn drop(&mut self) {
-        self.state.swap(self.worker);
+        self.state.swap(self.notes);
     }
 }
 
@@ -242,7 +242,7 @@ impl SourceRead<'_> {
         open_levels: usize,
     ) -> Option<Exports> {
         let read_at = crate::lifecycle::now();
-        let isolated = Isolated::new(&self.live.application, self.path);
+        let isolated = Isolated::new(&self.live.notes, self.path);
         let mut audience = views::members_label(self.live);
         // An empty clause admits no one.
         if audience.confidentiality.iter().any(Vec::is_empty) {
@@ -256,7 +256,7 @@ impl SourceRead<'_> {
         let above = open_levels.max(self.path.len());
         let projected = self.project(owner, above, &installed, &audience, names, &mut missing);
         self.live
-            .application
+            .notes
             .foreign
             .borrow_mut()
             .retain(|(peer, ..), _| *peer != self.peer.id);

@@ -241,7 +241,7 @@ impl Inputs {
             }
             let turn = live.source(space).ok_or_else(|| {
                 // Another turn can hold the provider for a moment.
-                if live.application.busy_sources.borrow().contains(&space) {
+                if live.notes.busy_sources.borrow().contains(&space) {
                     ReasonClass::Unavailable
                 } else {
                     ReasonClass::NotFound

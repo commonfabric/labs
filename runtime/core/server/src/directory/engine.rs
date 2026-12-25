@@ -679,12 +679,9 @@ impl Live {
         for (space, head) in reads.observed {
             self.record_head(space, &head);
         }
-        self.application.remote.get_mut().absorb(reads.remote);
-        self.application
-            .remote_dependencies
-            .get_mut()
-            .extend(&reads.busy);
-        self.application.busy_sources.get_mut().extend(reads.busy);
+        self.notes.remote.get_mut().absorb(reads.remote);
+        self.notes.remote_dependencies.get_mut().extend(&reads.busy);
+        self.notes.busy_sources.get_mut().extend(reads.busy);
     }
 }
 
@@ -887,15 +884,15 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         };
         // Both the primary projection and inherited owners can consult
         // another space. Return their exact observations to the reader.
-        let worker = &remote.application;
-        let previous = worker.observed.take();
+        let notes = &remote.notes;
+        let previous = notes.observed.take();
         let mut attempt = super::application::Attempt::default();
-        attempt.swap(worker);
-        let reserved = worker.sources.replace(std::mem::take(&mut reads.reserved));
-        let path = worker.held.replace(vec![self.space]);
-        let cuts = worker.cuts.take();
+        attempt.swap(notes);
+        let reserved = notes.sources.replace(std::mem::take(&mut reads.reserved));
+        let path = notes.held.replace(vec![self.space]);
+        let cuts = notes.cuts.take();
         let touched = std::mem::take(&mut reads.remote.touched);
-        worker.remote.replace(std::mem::take(&mut reads.remote));
+        notes.remote.replace(std::mem::take(&mut reads.remote));
         let result = remote.project_external_handle(
             &peer,
             reader,
@@ -906,14 +903,14 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             labels,
             &trail,
         );
-        reads.reserved.extend(worker.sources.replace(reserved));
-        worker.held.replace(path);
-        worker.cuts.replace(cuts);
-        reads.remote = worker.remote.take();
+        reads.reserved.extend(notes.sources.replace(reserved));
+        notes.held.replace(path);
+        notes.cuts.replace(cuts);
+        reads.remote = notes.remote.take();
         let images = std::mem::replace(&mut reads.remote.touched, touched);
         reads.remote.touched.extend(&images);
-        let observed = worker.observed.replace(previous);
-        attempt.swap(worker);
+        let observed = notes.observed.replace(previous);
+        attempt.swap(notes);
         if held {
             reads.reserved.insert(target.space, turn);
         }
@@ -1796,12 +1793,12 @@ impl Live {
             }
             if let Some(directory) = self.application.directory.upgrade() {
                 for &source in &needed {
-                    if self.application.sources.get_mut().contains_key(&source) {
+                    if self.notes.sources.get_mut().contains_key(&source) {
                         continue;
                     }
                     match directory.available(source) {
                         Ok(turn) => {
-                            self.application.sources.get_mut().insert(source, turn);
+                            self.notes.sources.get_mut().insert(source, turn);
                         }
                         Err(super::create::Unavailable::Busy) => {
                             waiting.insert(source);
@@ -1810,13 +1807,10 @@ impl Live {
                     }
                 }
             }
-            self.application.busy_sources.get_mut().extend(&waiting);
+            self.notes.busy_sources.get_mut().extend(&waiting);
             // A retry reserves the inputs that were free as well.
             if !waiting.is_empty() {
-                self.application
-                    .remote_dependencies
-                    .get_mut()
-                    .extend(&needed);
+                self.notes.remote_dependencies.get_mut().extend(&needed);
             }
             for (session, inputs) in pending {
                 if inputs.is_disjoint(&waiting) {
@@ -1825,9 +1819,9 @@ impl Live {
             }
             let (store, resume) = self.core.pause_rows()?;
             engine.link_reads.lock().unwrap().reserved =
-                std::mem::take(self.application.sources.get_mut());
+                std::mem::take(self.notes.sources.get_mut());
             self.core = resume(Self::pump(&mut self.engine, store, self.generation)?)?;
-            *self.application.sources.get_mut() = std::mem::take(
+            *self.notes.sources.get_mut() = std::mem::take(
                 &mut self
                     .engine
                     .as_ref()

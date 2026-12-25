@@ -2861,17 +2861,17 @@ impl Shared {
     pub(super) fn finish_sources(self: &Arc<Self>, live: &mut Live) -> HostResult<()> {
         use crate::exec_core::Target;
         live.finish_links();
-        live.application.sources.get_mut().clear();
-        live.application.cuts.get_mut().clear();
-        let observed = std::mem::take(live.application.observed.get_mut());
-        let dependencies = std::mem::take(live.application.remote_dependencies.get_mut());
-        let mut busy = std::mem::take(live.application.busy_sources.get_mut());
-        let blocked = std::mem::take(live.application.blocked.get_mut());
+        live.notes.sources.get_mut().clear();
+        live.notes.cuts.get_mut().clear();
+        let observed = std::mem::take(live.notes.observed.get_mut());
+        let dependencies = std::mem::take(live.notes.remote_dependencies.get_mut());
+        let mut busy = std::mem::take(live.notes.busy_sources.get_mut());
+        let blocked = std::mem::take(live.notes.blocked.get_mut());
         let id = live.core.space_id();
         // An image's arrival refreshes its views. A retry before then would
         // meet the same answer.
         busy.retain(|&source| !self.elsewhere(source));
-        let images = live.application.remote.take();
+        let images = live.notes.remote.take();
         let changes = live.with_space_engine(|core| Ok(core.take_dependency_changes()))?;
         let candidates: Vec<_> = changes
             .iter()
@@ -2964,7 +2964,7 @@ impl Shared {
         }
         let mut retry = BTreeSet::new();
         let mut waits = vec![];
-        live.application
+        live.notes
             .foreign
             .get_mut()
             .retain(|&(peer, source, instance, ..), entry| {
@@ -3950,7 +3950,7 @@ impl Shared {
             let mut refreshed = Done;
             if turn.slot.live.is_some()
                 && let Err(e) = turn.slot.update(|mut live| {
-                    *live.application.sources.get_mut() = turns;
+                    *live.notes.sources.get_mut() = turns;
                     let mut live = live.refresh_home(homes, &directory.policy)?;
                     match rules {
                         Some(Rules::Wave(turn)) => {
@@ -5007,11 +5007,11 @@ impl Shared {
                     let mut dictionaries = frame().dictionaries;
                     let Some(rows) = demand.release(live, peer, m.sub_id, &mut dictionaries, false)
                     else {
-                        if live.application.busy_sources.borrow().is_empty() {
+                        if live.notes.busy_sources.borrow().is_empty() {
                             peer.refuse_bound(&request, demand.limit());
                         } else {
                             peer.busy(&request);
-                            live.application.forget_reads();
+                            live.notes.forget_reads();
                         }
                         return Ok(());
                     };
@@ -5020,10 +5020,10 @@ impl Shared {
                         if options.once
                             && !app
                                 .dependencies
-                                .is_disjoint(&live.application.busy_sources.borrow())
+                                .is_disjoint(&live.notes.busy_sources.borrow())
                         {
                             peer.busy(&request);
-                            live.application.forget_reads();
+                            live.notes.forget_reads();
                             return Ok(());
                         }
                     }
@@ -5182,7 +5182,7 @@ impl Shared {
                 if deferred {
                     live.subscribers.insert(peer.id, subscriber);
                     peer.busy(&request);
-                    live.application.forget_reads();
+                    live.notes.forget_reads();
                     return Ok(());
                 }
                 if let Some((delta, positions)) = delta {
@@ -5424,7 +5424,7 @@ impl Shared {
                     }
                     crate::protocol::Outcome::Busy { .. } => {
                         peer.await_repeat(&admission, id, &m.client_event_id);
-                        live.application.forget_reads();
+                        live.notes.forget_reads();
                     }
                     _ => {}
                 }
@@ -5657,7 +5657,7 @@ impl Shared {
                         )?,
                         None => live.application_event(peer, m, &self.policy, &effects, branch)?,
                     };
-                    let missing = std::mem::take(&mut live.application.remote.get_mut().missing);
+                    let missing = std::mem::take(&mut live.notes.remote.get_mut().missing);
                     if !missing.is_empty() {
                         if admission.aside.is_some() {
                             held = Some(missing);
@@ -5674,7 +5674,7 @@ impl Shared {
                             );
                     if matches!(&kind, Some(crate::protocol::Outcome::Busy { .. })) {
                         peer.await_repeat(&admission, id, &m.client_event_id);
-                        live.application.forget_reads();
+                        live.notes.forget_reads();
                     }
                     let event = kind.map(|kind| EventOutcome {
                         client_event_id: m.client_event_id.clone(),
@@ -7398,7 +7398,7 @@ pub(super) mod tests {
             ),
             "{unread:?}"
         );
-        live.application.busy_sources.get_mut().insert(source);
+        live.notes.busy_sources.get_mut().insert(source);
         let outcome = || live.before_admission(&peer, ReasonClass::Unavailable);
 
         assert!(matches!(outcome(), Outcome::Busy { .. }));
@@ -22454,6 +22454,7 @@ export const Work=pattern((s:PatternState<State>)=>{
             journal_gap_gen: 0,
             core,
             application: Box::new(application),
+            notes: Default::default(),
             reader: reader.into(),
             instance: [6; 32],
             generation: 1,

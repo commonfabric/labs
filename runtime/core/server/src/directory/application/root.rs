@@ -128,12 +128,12 @@ impl Execution<'_> {
         };
         // A read without rows tells first whether the peer may read the root's
         // inputs.
-        let earlier = live.application.busy_sources.take();
+        let earlier = live.notes.busy_sources.take();
         let readable = read(&[], &mut LabelDictionary::new()).is_some();
-        let busy = live.application.busy_sources.replace(earlier);
+        let busy = live.notes.busy_sources.replace(earlier);
         if !busy.is_empty() {
             // The event runs again when the spaces that the root reads are free.
-            live.application.busy_sources.borrow_mut().extend(busy);
+            live.notes.busy_sources.borrow_mut().extend(busy);
             return Err(ReasonClass::Policy);
         }
         if !readable {

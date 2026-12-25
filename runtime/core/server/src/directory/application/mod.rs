@@ -83,6 +83,33 @@ pub(super) type RuleRun = (
     bool,
 );
 
+/// What a read records about the other spaces it asks for. The reads of one turn
+/// share the notes of their space, so that each uses what an earlier one found.
+#[derive(Default)]
+pub(super) struct ReadNotes {
+    /// The turns of other spaces that a read can use.
+    pub sources: RefCell<BTreeMap<super::SpaceId, super::create::Turn>>,
+    /// The cut that was read of each other space.
+    pub observed: RefCell<BTreeMap<super::SpaceId, compose::Observation>>,
+    /// The instances of other spaces that were read. They stay for later turns, as
+    /// long as a view depends on them and they are current.
+    pub foreign: RefCell<compose::ForeignReads>,
+    /// The spaces that were asked for.
+    pub remote_dependencies: RefCell<std::collections::BTreeSet<super::SpaceId>>,
+    /// The spaces that could not be read, and the blocked providers.
+    pub busy_sources: RefCell<std::collections::BTreeSet<super::SpaceId>>,
+    /// The providers that a space behind them blocked for the current reads.
+    pub blocked: RefCell<BTreeMap<super::SpaceId, Blocked>>,
+    /// The spaces whose turns the callers of the current read hold,
+    /// outermost first. Empty while this space reads for itself.
+    pub held: RefCell<Vec<super::SpaceId>>,
+    /// The images the current read has consulted.
+    pub remote: RefCell<super::remote::Pass>,
+    /// The edges the current read did not complete, because of `held` or
+    /// because the provider failed. Its result cannot answer another read.
+    pub cuts: RefCell<std::collections::BTreeSet<super::SpaceId>>,
+}
+
 pub(super) struct Worker {
     pub(super) space_id: super::SpaceId,
     // The queue takes ownership of this core when its first session joins.
@@ -127,24 +154,9 @@ pub(super) struct Worker {
     mounts: RefCell<bindings::Mounts>,
     pub home: bool,
     pub directory: std::sync::Weak<super::create::Shared>,
-    pub sources: RefCell<BTreeMap<super::SpaceId, super::create::Turn>>,
-    pub observed: RefCell<BTreeMap<super::SpaceId, compose::Observation>>,
-    pub foreign: RefCell<compose::ForeignReads>,
     pub leases: BTreeMap<crate::exec_core::Target, super::SpaceId>,
     pub catalog_edges: BTreeMap<super::SpaceId, super::catalog::EdgeKind>,
     pub watching: std::collections::BTreeSet<super::SpaceId>,
-    pub remote_dependencies: RefCell<std::collections::BTreeSet<super::SpaceId>>,
-    pub busy_sources: RefCell<std::collections::BTreeSet<super::SpaceId>>,
-    /// The providers that a space behind them blocked for the current reads.
-    pub blocked: RefCell<BTreeMap<super::SpaceId, Blocked>>,
-    /// The spaces whose turns the callers of the current read hold,
-    /// outermost first. Empty while this space reads for itself.
-    pub held: RefCell<Vec<super::SpaceId>>,
-    /// The images the current read has consulted.
-    pub remote: RefCell<super::remote::Pass>,
-    /// The edges the current read did not complete, because of `held` or
-    /// because the provider failed. Its result cannot answer another read.
-    pub cuts: RefCell<std::collections::BTreeSet<super::SpaceId>>,
     pub homes: crate::exec_core::roots::Homes,
     identity: Arc<SpaceIdentity>,
     admission: Option<ReadAdmission>,
@@ -421,18 +433,9 @@ impl Worker {
             mounts: Default::default(),
             home: false,
             directory: Default::default(),
-            sources: Default::default(),
-            observed: Default::default(),
-            foreign: Default::default(),
             leases: Default::default(),
             catalog_edges: Default::default(),
             watching: Default::default(),
-            remote_dependencies: Default::default(),
-            busy_sources: Default::default(),
-            blocked: Default::default(),
-            held: Default::default(),
-            remote: Default::default(),
-            cuts: Default::default(),
             homes: Default::default(),
             identity: Arc::new(store.space_identity()?),
             receipts,
@@ -602,6 +605,8 @@ struct Execution<'a> {
     core: Option<&'a commonfabric_core_exec::space_instance::SpaceInstance>,
     reader: &'a std::cell::RefCell<commonfabric_core_store::binding::Reader>,
     application: &'a Worker,
+    /// What this evaluation reads outside its space.
+    notes: &'a ReadNotes,
     generation: u64,
 }
 
@@ -724,6 +729,7 @@ impl Live {
             core: Some(&self.core),
             reader: &self.reader,
             application: &self.application,
+            notes: &self.notes,
             generation: self.generation,
         }
     }
