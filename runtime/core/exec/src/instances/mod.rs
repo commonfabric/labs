@@ -27,7 +27,6 @@ pub fn contains_instance_handle(plan: &ExecutablePlan, ty: TypeId) -> bool {
 }
 
 /// Replaces each instance handle in `datum` by what `name` returns for it.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn rename_handles(datum: &mut Datum, name: &impl Fn(Id) -> Id) {
     let rename = |item: &mut Datum| rename_handles(item, name);
     match std::rc::Rc::make_mut(&mut datum.value) {

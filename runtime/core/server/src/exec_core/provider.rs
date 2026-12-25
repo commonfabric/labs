@@ -1055,7 +1055,6 @@ impl BrowserBindings {
             return Ok(arguments);
         }
         let (parent, worlds) = projection.split();
-        let root = self.root.as_ref().ok_or("Missing image")?;
         let identity = self.identity.as_ref().ok_or("Missing identity")?;
         let (caller, _) = checked(policy.session(browser, 0, &parent.dictionary))?;
         let reach = self.reach(actor, policy.time, labels, source, visible);

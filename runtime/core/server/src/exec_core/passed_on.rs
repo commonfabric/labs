@@ -181,7 +181,7 @@ impl Lookups<'_, '_> {
         if self.depth >= 12 || !worlds.supplying.enter(owner.instance) {
             return Ok(Err(Unavailable::Withheld));
         }
-        let supplied = (|| {
+        let supplied = (|| -> HostResult<Supplied> {
             let provider = program.declaration();
             let framed = host.provider_frame(
                 &provider.plan,

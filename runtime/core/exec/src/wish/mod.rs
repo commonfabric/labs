@@ -84,14 +84,15 @@ enum Offers {
 /// What serves a wish.
 enum Supplier<'a> {
     Root(&'a dyn Root),
-    Passed(&'a dyn Passed),
+    /// The output, and the root that passes it on if the host attached it.
+    Passed(&'a dyn Passed, Option<&'a dyn Root>),
 }
 
-impl Supplier<'_> {
-    fn plan(&self) -> VerifiedPlan<'_> {
-        match self {
+impl<'a> Supplier<'a> {
+    fn plan(&self) -> VerifiedPlan<'a> {
+        match *self {
             Self::Root(root) => root.plan(),
-            Self::Passed(passed) => passed.plan(),
+            Self::Passed(passed, _) => passed.plan(),
         }
     }
 }
@@ -248,7 +249,7 @@ impl Evaluator<'_> {
         };
         let passed = sources.passed.get(&(spec.source, spec.name.clone()));
         let root = match sources.roots.get(&space) {
-            Some(Offers::From(root)) => Some(root),
+            Some(Offers::From(root)) => Some(&**root),
             _ if passed.is_some() => None,
             Some(Offers::Nothing) => return Err(Unavailable::Root),
             Some(Offers::Unread) => return Err(Unavailable::Withheld),
@@ -261,8 +262,10 @@ impl Evaluator<'_> {
             return Err(Unavailable::Refused);
         }
         let supplier = match (passed, root) {
-            (Some(passed), _) => Supplier::Passed(&**passed.as_ref().map_err(|&error| error)?),
-            (None, Some(root)) => Supplier::Root(&**root),
+            (Some(passed), root) => {
+                Supplier::Passed(&**passed.as_ref().map_err(|&error| error)?, root)
+            }
+            (None, Some(root)) => Supplier::Root(root),
             (None, None) => return Err(Unavailable::Space),
         };
         let provider = supplier.plan();
@@ -283,7 +286,6 @@ impl Evaluator<'_> {
                 }
                 found
             });
-        drop(provider);
         Ok((supplier, shape?))
     }
 
@@ -322,11 +324,17 @@ impl Evaluator<'_> {
                 self.world.withheld.record(Some(space));
             }
         })?;
+        let provider = supplier.plan();
         let root = match supplier {
             Supplier::Root(root) => root,
-            Supplier::Passed(passed) => return Ok((shape, passed.output().clone())),
+            Supplier::Passed(passed, root) => {
+                let mut output = passed.output().clone();
+                if let Some(root) = root {
+                    self.name_instances(root, &provider, shape.view, &mut output);
+                }
+                return Ok((shape, output));
+            }
         };
-        let provider = root.plan();
         let world = root
             .materialize(
                 self.session
@@ -352,15 +360,7 @@ impl Evaluator<'_> {
             &mut Default::default(),
         )
         .map_err(|_| Unavailable::Refused)?;
-        // A browser reads what its server resolved and attaches no root.
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(reader) = self.world.wishes.local
-            && provider.holds_instance(provider.interface.outputs[&shape.view].row_type, None)
-        {
-            for row in &mut output.rows {
-                crate::instances::rename_handles(&mut row.record, &|id| root.handle(reader, id));
-            }
-        }
+        self.name_instances(root, &provider, shape.view, &mut output);
         let declared = match provider.interface.outputs[&shape.view].label {
             LabelExpr::Declared { policy } => world
                 .policies
@@ -374,6 +374,26 @@ impl Evaluator<'_> {
                 .map_err(|_| Unavailable::Refused)?;
         }
         Ok((shape, output))
+    }
+
+    /// Names the instances in the output `view` of `provider` as the reader's
+    /// space names them.
+    fn name_instances(
+        &self,
+        root: &dyn Root,
+        provider: &VerifiedPlan<'_>,
+        view: ViewId,
+        output: &mut QueryOutput,
+    ) {
+        // A browser reads what its server resolved and attaches no root.
+        if !cfg!(target_arch = "wasm32")
+            && let Some(reader) = self.world.wishes.local
+            && provider.holds_instance(provider.interface.outputs[&view].row_type, None)
+        {
+            for row in &mut output.rows {
+                crate::instances::rename_handles(&mut row.record, &|id| root.handle(reader, id));
+            }
+        }
     }
 
     /// The value of a wish. A handler, an effect and a rule go on without an

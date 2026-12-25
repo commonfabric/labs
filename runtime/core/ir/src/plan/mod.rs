@@ -483,7 +483,7 @@ tagged! {
 }
 
 tagged! {
-    #[derive(Copy)]
+    #[derive(Copy, Ord, PartialOrd)]
     WishSource { 0 => Space, 1 => Home }
 }
 

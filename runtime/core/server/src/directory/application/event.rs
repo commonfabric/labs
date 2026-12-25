@@ -44,7 +44,10 @@ use commonfabric_core_store::{
     },
     signers::SignedBy,
 };
-use std::{borrow::Cow, collections::BTreeMap};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use super::{
     compose::{Effects, Trail, unavailable_instance},
@@ -2611,7 +2614,7 @@ impl Execution<'_> {
         }
         if let Some(peer) = peer {
             let changed = prefix.is_some_and(|rows| !rows.is_empty());
-            let read = super::wished(plan, definition).collect();
+            let read = super::wished(plan, definition).collect::<BTreeSet<_>>();
             let supplied = self
                 .supply_event(
                     peer,

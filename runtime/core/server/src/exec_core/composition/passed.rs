@@ -118,6 +118,7 @@ impl Frame {
     /// `audience` is the label of everything that led here. A value that the
     /// reader may not read, or that cannot be computed, is withheld, and the
     /// reader learns no more.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn supply(
         &self,
         provider: &Declaration,
@@ -198,7 +199,7 @@ impl Frame {
                     order: Rc::new(QueryOrder::Ordinal(position)),
                 })
             })
-            .collect::<Result<_, _>>()?;
+            .collect::<Result<_, Unavailable>>()?;
         let output = QueryOutput {
             rows,
             existence,

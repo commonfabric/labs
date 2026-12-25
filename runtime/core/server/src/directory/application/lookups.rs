@@ -277,10 +277,11 @@ impl Live {
         worker.absorb_cuts(self.core.space_id(), cuts);
         worker.rise(height);
         let upstream = observed.keys().copied().chain(attempt.all()).chain(images);
-        worker.passed.borrow_mut().insert(
-            (peer.id, space),
-            upstream.filter(|id| *id != self.core.space_id()).collect(),
-        );
+        // A page can look up several names, each with its own sources.
+        let mut passed = worker.passed.borrow_mut();
+        let sources = passed.entry((peer.id, space)).or_default();
+        sources.extend(upstream.filter(|id| *id != self.core.space_id()));
+        drop(passed);
         let blocked = self.blocked_by(space, &attempt);
         let agreed = observed
             .into_values()
