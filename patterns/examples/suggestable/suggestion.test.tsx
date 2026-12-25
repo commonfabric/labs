@@ -89,8 +89,8 @@ export const access = test("shares estimates and protects the request", (t) => {
     owner.sends(app.add, { amount: 3.5 }),
     owner.sends(app.add, { amount: -1 }),
     reader.sees(app.total, 2.5),
-    reader.sends(app.prepare, { request: "Replace" }).refused("policy"),
-    reader.sends(app.add, { amount: 1 }).refused("policy"),
+    reader.sends(app.prepare, { request: "Replace" }).refused("role"),
+    reader.sends(app.add, { amount: 1 }).refused("role"),
     owner.sees(app.prompt, "Plan:  "),
     owner.sees(app.total, 2.5),
   ];
