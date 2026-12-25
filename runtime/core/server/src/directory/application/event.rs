@@ -47,8 +47,7 @@ use commonfabric_core_store::{
 use std::{borrow::Cow, collections::BTreeMap};
 
 use super::{
-    SessionValues,
-    compose::{Effects, Trail},
+    compose::{Effects, Trail, unavailable_instance},
     layout,
 };
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
@@ -1327,7 +1326,7 @@ impl Live {
                 }
                 // Each admission consumes one ingress. Both writers replenish
                 // the same reservation only after the durable decision.
-                let mut session = SessionValues::default();
+                let mut session = super::SessionValues::default();
                 let mut called = None;
                 if let Ok((_, _, effects)) = &mut prepared {
                     session = std::mem::take(&mut effects.session);
@@ -1544,7 +1543,7 @@ impl Live {
                         self.application.pending |= changed && queue.is_some();
                         let applied = applied(&receipt.disposition);
                         if applied {
-                            session_changed = session != SessionValues::default();
+                            session_changed = session != super::SessionValues::default();
                             let result = |instance, plan, values| client::SessionResult {
                                 event: message.client_event_id.clone(),
                                 instance,
@@ -1610,7 +1609,7 @@ impl Live {
                                     page.write(fields.cloned().unwrap_or_default(), None);
                                 }
                             }
-                            if session != SessionValues::default() {
+                            if session != super::SessionValues::default() {
                                 self.application
                                     .directory
                                     .upgrade()
@@ -2906,6 +2905,7 @@ impl Execution<'_> {
                         )?;
                         continue;
                     }
+                    let wished = !edges.contains(&(id, interface));
                     let mut audience = labels.public();
                     let projected = live
                         .project_handle(
@@ -2920,14 +2920,18 @@ impl Execution<'_> {
                         )
                         // An argument does not say that its instance is protected.
                         // A handler could store it where others can read it.
-                        .filter(|_| {
-                            target.is_some()
-                                || !edges.contains(&(id, interface))
-                                || labels.is_public(&audience)
-                        })
+                        .filter(|_| target.is_some() || wished || labels.is_public(&audience))
                         .ok_or(ReasonClass::NotFound)
                         .and_then(|projected| projected.map_err(|_| ReasonClass::Invalid));
                     if let Err(class) = projected {
+                        // Only a handler that reads what a lookup found needs it
+                        // (LANG-114). One that is away for now still ends the event.
+                        let reason = live.absence(target);
+                        if wished && !matches!(reason, UnavailableReason::Syncing) {
+                            let world = &mut host.world;
+                            unavailable_instance(world, plan, id, interface, audience, reason);
+                            continue;
+                        }
                         self.application.remote.borrow_mut().missing.clear();
                         return Err(class);
                     }
