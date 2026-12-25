@@ -746,12 +746,12 @@ fn minimum_fits(
             true
         };
     for field in minimum.outputs.values() {
+        let optional = field.ty.optional
+            || matches!(
+                reader.types[field.ty.ty.0 as usize],
+                TypeDef::Optional { .. }
+            );
         if let Some(shape) = reader.field_result(field, provider) {
-            let optional = field.ty.optional
-                || matches!(
-                    reader.types[field.ty.ty.0 as usize],
-                    TypeDef::Optional { .. }
-                );
             if optional
                 && !bound
                     .interface
@@ -772,7 +772,11 @@ fn minimum_fits(
                 for (&column, f) in &output.fields {
                     if f.name.accepts(&field.name) {
                         contract.views.entry(view).or_default().insert(column);
-                        if copies {
+                        // A column that is copied whole can lack its value
+                        // only for a reader that expects this.
+                        let next = provider.interface.outputs.get(&view);
+                        let next = next.and_then(|output| output.fields.get(&column));
+                        if copies && (optional || next.is_some_and(|f| !f.ty.optional)) {
                             contract.read.insert((view, column));
                         }
                     }
