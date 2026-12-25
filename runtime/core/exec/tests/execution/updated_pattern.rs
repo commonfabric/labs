@@ -132,7 +132,7 @@ impl Page {
         if outcome == Outcome::Committed {
             let plan = decode_executable(&version.plan_bytes).unwrap();
             let labels = LabelDictionary::new();
-            let (key, field) = event.session_values.keys().next().unwrap();
+            let (key, field) = event.session_values.fields.keys().next().unwrap();
             let ty = &plan.relations[&key.relation].fields[field].ty;
             let empty = Datum::new(Value::Text("".into()), labels.public());
             let slot = FieldUse {
@@ -206,7 +206,7 @@ fn typed_text_stays_when_the_pattern_changes_around_it() {
         assert_eq!(page.lost, 0);
 
         // The next press sends the text that the page shows.
-        let sent = page.saves().session_values.into_values();
+        let sent = page.saves().session_values.fields.into_values();
         let sent: Vec<_> = sent.map(|value| value.value).collect();
         assert!(
             sent.contains(&Value::Text("Milk".into()).into()),
