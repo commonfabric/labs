@@ -22,7 +22,7 @@ use commonfabric_core_ir::{
     identity::{Cause, Id, Partition, SpaceIdentity, mint},
     plan::*,
 };
-use commonfabric_core_kernel::{Atom, Clearance, FactoredLabel, make_principal};
+use commonfabric_core_kernel::{Atom, Clearance, FactoredLabel, Label, make_principal};
 use commonfabric_core_store::{
     LabelClassId,
     binding::{Row, Store},
