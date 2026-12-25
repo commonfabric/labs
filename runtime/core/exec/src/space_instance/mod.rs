@@ -11,6 +11,7 @@ mod projection;
 mod published;
 mod recompile;
 pub use published::PublishedRoles;
+pub mod requests;
 mod sender;
 mod transaction;
 mod verbs;

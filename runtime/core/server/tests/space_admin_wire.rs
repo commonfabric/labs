@@ -6288,8 +6288,12 @@ mod cross_space_verbs;
 
 #[path = "support/instance_bindings.rs"]
 mod instance_bindings;
+#[path = "support/older_fields.rs"]
+mod older_fields;
 #[path = "support/part_lookups.rs"]
 mod part_lookups;
+#[path = "support/part_requirements.rs"]
+mod part_requirements;
 #[path = "support/plan_loads.rs"]
 mod plan_loads;
 #[path = "support/prediction_rows.rs"]
