@@ -6327,6 +6327,8 @@ mod instance_bindings;
 mod part_lookups;
 #[path = "support/plan_loads.rs"]
 mod plan_loads;
+#[path = "support/prediction_rows.rs"]
+mod prediction_rows;
 #[path = "support/recompiled_plans.rs"]
 mod recompiled_plans;
 #[path = "support/refused_plans.rs"]

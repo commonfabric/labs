@@ -523,7 +523,8 @@ anything in this section.
   that keeps its plan when its lineage is saved runs that plan on a branch too.
   Where the instance's own plan does not decode, the installed plan's
   declarations apply. A column that only another version has keeps the
-  declarations of that version.
+  declarations of that version. An undo or a recovery that would write a column
+  which the installed plan has retired is refused.
 - **LIFE-20.** An undo reverts no effect that left and returns no consumed
   claim.
 - **LIFE-21.** A _branch_ is a copy-on-write overlay over a position, with
