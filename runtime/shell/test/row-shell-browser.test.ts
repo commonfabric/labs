@@ -397,7 +397,7 @@ describe("directory instances", { ignore: unavailable }, () => {
         // can still read which delegations are revoked.
         const journal = spacePath(root, "restore", home) + ".entries";
         using entries = new DatabaseSync(journal);
-        for (const table of ["retries", "bounds"]) {
+        for (const table of ["statements", "bounds"]) {
           entries.exec(
             `CREATE TRIGGER full_${table} BEFORE INSERT ON ${table}
              BEGIN SELECT RAISE(ABORT,'No space left'); END;`,
