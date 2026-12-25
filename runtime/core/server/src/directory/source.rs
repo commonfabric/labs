@@ -728,10 +728,20 @@ fn stored_request(
     Ok(request)
 }
 
+/// An old source can fail with this compiler or exceed a new limit.
+fn no_longer_compiles(error: &CompileError) -> bool {
+    matches!(
+        error,
+        CompileError::SizeLimit
+            | CompileError::MemoryLimit
+            | CompileError::Timeout
+            | CompileError::CompilerFailed
+    )
+}
+
 /// Why the installed source gives no second plan, or the error that ends the save.
-/// An old source can fail with this compiler or exceed a new limit. Where the
-/// compiler may loosen nothing, a compile that the server did not finish ends the
-/// save, because the next one can succeed.
+/// Where the compiler may loosen nothing, a compile that the server did not finish
+/// ends the save, because the next one can succeed.
 fn no_basis(
     error: CompileError,
     needed: Needed,
@@ -739,10 +749,7 @@ fn no_basis(
 ) -> Result<Unjudged, CompileError> {
     match error {
         CompileError::Timeout | CompileError::CompilerFailed if never_relax => Err(error),
-        CompileError::SizeLimit
-        | CompileError::MemoryLimit
-        | CompileError::Timeout
-        | CompileError::CompilerFailed => Ok(Some(FAILED)),
+        _ if no_longer_compiles(&error) => Ok(Some(FAILED)),
         _ if needed == Needed::Report => Ok(None),
         _ => Err(error),
     }
