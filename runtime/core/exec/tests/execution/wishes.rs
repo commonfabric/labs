@@ -871,3 +871,48 @@ fn the_absence_of_a_withheld_wish_has_the_label_of_what_its_reader_read() {
         assert_eq!(absent.label, both);
     }
 }
+
+/// DATA-93: one computation reads a flag for Alice and Bob and a text for Alice. It is
+/// refused to Bob, and its trace has the label of the flag. The second one is the same.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_trace_has_the_label_of_a_flag_that_chose_a_refused_text() {
+    let compiled = compile_pattern(
+        r#"
+import {pattern, type Default, type PatternState} from "@commonfabric/pattern-language";
+interface State { flag: Default<boolean, false>; secret: Default<string, ""> }
+export const Page = pattern((s: PatternState<State>) => ({
+    loud: s.flag ? s.secret + "!" : "",
+}));
+"#,
+    );
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let both = labels.intern(readers(&["Alice", "Bob"])).unwrap();
+    let alice = labels.intern(readers(&["Alice"])).unwrap();
+    let mut data = world(&labels);
+    let view = plan.interface.outputs.keys().next().unwrap();
+    let query = plan.views[view].query;
+    for parameter in &plan.queries[&query].parameters {
+        let value = match plan.types[parameter.ty.0 as usize] {
+            TypeDef::String => Datum::new(Value::Text("secret".into()), alice.clone()),
+            TypeDef::Bool => Datum::new(Value::Bool(true), both.clone()),
+            ref ty => panic!("{ty:?}"),
+        };
+        data.query_parameters.insert((query, parameter.id), value);
+    }
+    let viewer = session(&labels, "Bob", 2);
+    let identity = SpaceIdentity::new(&[7; 32]);
+    let (bindings, authority) = Default::default();
+    let eval = Evaluator::new(&verified, &data, &viewer, &identity, &bindings, &authority);
+    for _ in 0..2 {
+        let (read, label) = labels
+            .traced(viewer.clearance(), |labels| {
+                eval.query(query, &[], labels, 65_536, &mut Default::default())
+            })
+            .unwrap();
+        assert!(matches!(read, Err(Refusal::Refused)));
+        assert_eq!(label, both);
+    }
+}

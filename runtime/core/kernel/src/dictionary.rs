@@ -129,6 +129,9 @@ pub struct LabelDictionary {
     recent: [Option<(LabelId, Arc<AccessRequirements>, bool)>; 2],
     access_time: Option<u64>,
     access: DictionaryMap<(LabelId, Arc<AccessRequirements>), bool>,
+    /// The labels that a computation used, while [`Self::traced`] runs it.
+    #[cfg(not(target_arch = "wasm32"))]
+    trace: Option<Vec<TimedLabel>>,
 }
 
 impl Default for LabelDictionary {
@@ -163,6 +166,82 @@ impl LabelDictionary {
             recent: [None, None],
             access_time: None,
             access: DictionaryMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            trace: None,
+        }
+    }
+
+    /// Runs `compute` and joins the labels that it used, each without the parts that
+    /// `clearance` does not meet. What a reader is told of a value that is withheld from
+    /// them has this label: it depends on everything that they could have read on the
+    /// way. The joined label of the value does not tell this, since a clause for one
+    /// person absorbs a clause for that person and another one. The result has no
+    /// integrity. A label that another dictionary joined is seen only as the whole.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn traced<T>(
+        &mut self,
+        clearance: &Clearance,
+        compute: impl FnOnce(&mut Self) -> T,
+    ) -> Result<(T, TimedLabel), KernelFault> {
+        let outer = self.trace.replace(vec![]);
+        let result = compute(self);
+        let used = std::mem::replace(&mut self.trace, outer).unwrap_or_default();
+        let mut met = crate::Label::default();
+        let mut units = vec![];
+        for label in &used {
+            self.note(label);
+            let label = self.resolve(label)?.clone();
+            // The integrity of a label can release a clause of that label.
+            let part = |clauses, units| {
+                let integrity = label.integrity().to_vec();
+                let plain = crate::Label {
+                    confidentiality: clauses,
+                    integrity,
+                };
+                FactoredLabel::new(plain, units)
+            };
+            for clause in label.confidentiality() {
+                let part = part(vec![clause.clone()], vec![])?;
+                if self.meets(clearance, part)? {
+                    met.confidentiality.push(clause.clone());
+                }
+            }
+            for unit in label.exchange_units() {
+                if self.meets(clearance, part(vec![], vec![unit.clone()])?)? {
+                    units.push(unit.clone());
+                }
+            }
+        }
+        let met = self.intern(FactoredLabel::new(met, units)?)?;
+        Ok((result, met))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn meets(&mut self, clearance: &Clearance, part: FactoredLabel) -> Result<bool, KernelFault> {
+        let part = self.intern(part)?;
+        self.untraced(|labels| labels.can_access_id(clearance, &part))
+    }
+
+    /// Runs `prepare` without a record of the labels that it uses. A computation does
+    /// not depend on them until it reads the values that have them.
+    pub fn untraced<T>(&mut self, prepare: impl FnOnce(&mut Self) -> T) -> T {
+        #[cfg(not(target_arch = "wasm32"))]
+        let trace = self.trace.take();
+        let result = prepare(self);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.trace = trace;
+        }
+        result
+    }
+
+    /// Records a label that a computation uses.
+    fn note(&mut self, _label: &TimedLabel) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(trace) = &mut self.trace
+            && !trace.contains(_label)
+        {
+            trace.push(_label.clone());
         }
     }
 
@@ -377,6 +456,8 @@ impl LabelDictionary {
         observation: &TimedLabel,
         observed: bool,
     ) -> Result<TimedLabel, KernelFault> {
+        self.note(value);
+        self.note(observation);
         let original = self.resolve(value)?;
         if original.integrity().is_empty() {
             return self.join_ids(value, observation);
@@ -402,6 +483,8 @@ impl LabelDictionary {
         left: &TimedLabel,
         right: &TimedLabel,
     ) -> Result<TimedLabel, KernelFault> {
+        self.note(left);
+        self.note(right);
         if left.resolved.is_some() || right.resolved.is_some() {
             return self.intern(self.resolve(left)?.join(self.resolve(right)?));
         }
@@ -557,6 +640,7 @@ impl LabelDictionary {
         label: &TimedLabel,
         value_digest: Option<&str>,
     ) -> Result<bool, KernelFault> {
+        self.note(label);
         let class = self.get(label.class_id)?;
         self.check_clearance_position(clearance)?;
         let resolved = label.resolved.as_deref().unwrap_or(&class.0);
@@ -846,6 +930,66 @@ mod tests {
         assert!(dictionary.joins.is_empty());
         assert!(dictionary.writes.is_empty());
         assert!(dictionary.access.is_empty());
+    }
+
+    #[test]
+    fn a_trace_keeps_a_clause_that_a_stricter_one_absorbs() {
+        let person = |name: &str| Atom::User(name.into());
+        let mut labels = LabelDictionary::new();
+        let both = labels.intern(readers(&[person("a"), person("b")])).unwrap();
+        let first = labels.intern(readers(&[person("a")])).unwrap();
+        let own = labels.intern(readers(&[person("b")])).unwrap();
+        let facts = [person("b")];
+        let second = Clearance::new(&make_principal(0, &facts), &[], MemoPosition::default());
+
+        // The second time, the join comes from the memo.
+        for _ in 0..2 {
+            let (joined, met) = labels
+                .traced(&second, |labels| labels.join_ids(&both, &first).unwrap())
+                .unwrap();
+            assert_eq!((&joined, &met), (&first, &both));
+            assert_eq!(labels.can_access_id(&second, &joined), Ok(false));
+        }
+        let (_, met) = labels
+            .traced(&second, |labels| {
+                labels.untraced(|labels| labels.join_ids(&own, &both).unwrap());
+                labels.can_access_id(&second, &first).unwrap()
+            })
+            .unwrap();
+        assert_eq!(met, labels.public());
+
+        // An outer computation used what the inner one did.
+        let (_, met) = labels
+            .traced(&second, |labels| {
+                labels.traced(&second, |labels| labels.join_ids(&both, &first))
+            })
+            .unwrap();
+        assert_eq!(met, both);
+    }
+
+    #[test]
+    fn a_trace_keeps_an_exchange_unit_and_no_integrity() {
+        let person = |name: &str| vec![vec![Atom::User(name.into())]];
+        let unit = |name: &str| crate::ExchangeUnit::new(person(name), vec![vec![]], vec![]);
+        let mut labels = LabelDictionary::new();
+        let plain = Label {
+            integrity: vec![crate::IntegrityAtom::RepresentsPrincipal {
+                subject: "b".into(),
+            }],
+            ..Default::default()
+        };
+        let units = vec![unit("a").unwrap(), unit("b").unwrap()];
+        let label = labels.intern(FactoredLabel::new(plain, units).unwrap());
+        let label = label.unwrap();
+        let facts = [Atom::User("b".into())];
+        let second = Clearance::new(&make_principal(0, &facts), &[], MemoPosition::default());
+        let (admitted, met) = labels
+            .traced(&second, |labels| labels.can_access_id(&second, &label))
+            .unwrap();
+        assert_eq!(admitted, Ok(false));
+        let met = labels.resolve(&met).unwrap();
+        assert_eq!(met.exchange_units(), [unit("b").unwrap()]);
+        assert!(met.confidentiality().is_empty() && met.integrity().is_empty());
     }
 
     #[test]

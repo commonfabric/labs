@@ -454,8 +454,10 @@ impl WishInputs {
                     let optional = selected.is_some() && eval.optional_wish(input);
                     let value = eval.as_view().looked_up(input, optional, labels);
                     values.insert(input, value);
-                    if eval.optional_wish(input) && eval.withheld_wish(input, labels) {
-                        withheld.push(input);
+                    if eval.optional_wish(input)
+                        && let Some(label) = eval.withheld_wish(input, labels)
+                    {
+                        withheld.push((input, label));
                     }
                 }
             }
@@ -472,11 +474,11 @@ impl WishInputs {
                 }
             }
         }
-        for input in withheld {
-            world.wishes.withhold(plan.hash(), input);
+        for (input, label) in withheld {
             if selected.is_none() {
-                values.insert(input, Datum::new(Value::Undefined, labels.public()));
+                values.insert(input, Datum::new(Value::Undefined, label.clone()));
             }
+            world.wishes.withhold(plan.hash(), input, label);
         }
         Ok(values)
     }
