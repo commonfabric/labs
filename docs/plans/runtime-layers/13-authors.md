@@ -14,8 +14,8 @@ statements 2, 3 and 11 of the guide and its row "Engine and compiler".
 - Such a place accepts anything that this person stores, and the value keeps its
   own limits too. The same press may also change something shared, such as a
   counter, unless something private decided the press.
-- A field that declares its readers hides the value that somebody stored. It does
-  not hide whether there is one, also if the readers are named, as in
+- A field that declares its readers hides the value that somebody stored. It
+  does not hide whether there is one, also if the readers are named, as in
   `UserRole<"baker">`.
 - A pattern that might show somebody a value which they may not read compiles.
   The compiler refuses a write only if every path is refused for every person.
