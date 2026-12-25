@@ -880,13 +880,8 @@ export const Page = pattern((s:PatternState<{{note:Default<string,"">;{field}}}>
         let next = version(&source(wish), LockMode::Update, Some(&first.lock));
         upgrade(&first, &next);
     }
-    // A list that the creator of an instance gives is stored, so its field needs
-    // a default.
-    let given = version(
-        &source("tags:{text:string}[]"),
-        LockMode::Update,
-        Some(&first.lock),
-    );
+    // A value that the page stores still needs a default.
+    let given = version(&source("tags:string"), LockMode::Update, Some(&first.lock));
     assert!(matches!(
         check(&first, &given),
         Err(UpgradeRejection::MissingDefault(_))
