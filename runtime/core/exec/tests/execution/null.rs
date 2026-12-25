@@ -116,6 +116,57 @@ fn a_choice_between_null_and_a_value_carries_the_label_of_its_reason() {
     }
 }
 
+/// Whether a handler finds a row depends on the value that it looks for, also
+/// where the column can hold `null` and the value lies in a union (LABEL-117).
+#[test]
+fn a_lookup_by_a_private_value_tells_nobody_whether_it_found_a_row() {
+    for column in ["string", "string | null"] {
+        for test in ["find(FOUND) === undefined", "filter(FOUND).length === 0"] {
+            let test = test.replace("FOUND", "(r) => r.tag === key");
+            let source = r#"
+                import {handler, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+                type State = { raw: Default<string, "">; out: Default<string, "">; rows: { tag: COLUMN }[] };
+                const load = handler<void, State>((_, s) => {
+                    const key = s.raw;
+                    s.out = s.rows.TEST ? "none" : "some";
+                });
+                export default pattern((s: PatternState<State>) => ({out: s.out, load: load(s)}));
+            "#;
+            let source = source.replace("COLUMN", column).replace("TEST", &test);
+            let mut app = App::new(&source);
+            let functions = app.plan().functions.iter();
+            let mut operations = functions.flat_map(|f| &f.body.instructions);
+            assert!(
+                operations.any(|i| matches!(i.operation, Operation::RowSeek { .. })),
+                "{column}: {test} uses the index"
+            );
+            let private = Label {
+                confidentiality: vec![vec![Atom::User("alice".into())]],
+                ..Default::default()
+            };
+            let private = app.labels.intern(private).unwrap();
+            let raw = app.field("raw");
+            for (label, refused) in [(app.labels.public(), false), (private, true)] {
+                let row = app.world.rows.get_mut(&app.row).unwrap();
+                row.fields.insert(raw, Datum::new(json::text("x"), label));
+                // `out` is public, so what a private value decides cannot be
+                // written there.
+                let (run, _) = app.send("load", Value::Record(BTreeMap::new()), "alice");
+                match run.result {
+                    Err(fault) if refused => {
+                        assert!(
+                            matches!(fault.fault, RunFault::WriteRefused(_)),
+                            "{fault:?}"
+                        );
+                    }
+                    Ok(_) if !refused => {}
+                    result => panic!("{column}: {test}, private: {refused}, {result:?}"),
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn both_executors_agree_on_null() {
     for body in PARSED {
