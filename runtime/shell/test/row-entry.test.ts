@@ -461,6 +461,42 @@ describe("Shipped row shell", () => {
     }, install);
   });
 
+  it("requests the worker and the socket before the description arrives", async () => {
+    const owner = new SigningKey();
+    await withDirectory(owner, owner.did, async (server, manifest) => {
+      const asset = (name: string) =>
+        manifest.files.find((file) => file.name === name)!.path;
+      await chrome(async (page) => {
+        await page.route(server.url + "/", (route) =>
+          route.fulfill({
+            contentType: "text/html",
+            body: `<!doctype html>
+            <script type="module" src="${asset("main.js")}"
+              data-worker="${asset("worker.js")}"
+              data-wasm="${asset("commonfabric_core_wasm.wasm")}"></script>`,
+          }));
+        const early = Promise.all([
+          page.waitForEvent("websocket"),
+          page.waitForEvent("worker"),
+        ]);
+        let answered = false;
+        await page.route("**/.well-known/cf-server", async (route) => {
+          await early;
+          answered = true;
+          await route.continue();
+        });
+        await page.goto(server.url);
+        const [socket, worker] = await early;
+        expect(new URL(socket.url()).pathname).toBe("/ws");
+        expect(new URL(worker.url()).pathname).toBe(asset("worker.js"));
+        await page.getByLabel("Identity key file").waitFor({
+          state: "attached",
+        });
+        expect(answered).toBe(true);
+      });
+    }, install);
+  });
+
   it("refuses a build whose main module changes after its verification", async () => {
     const owner = new SigningKey();
     await withDirectory(

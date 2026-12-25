@@ -1,0 +1,46 @@
+/** Work of a page's start that needs nothing from the deployment's description. */
+
+import { binaryRecords } from "@commonfabric/client/host";
+import { openWorkerCore, type WorkerCore } from "@commonfabric/client/worker";
+
+import { SessionSockets } from "../../../client/src/host/session-sockets.ts";
+import type { PatternAssets } from "./mount.ts";
+
+/** What a page started before the deployment's description was verified. */
+export interface EarlyStart {
+  /** Holds the prepared connection, for `browserDeployment()`. */
+  sockets: SessionSockets;
+
+  /** The page's assets, whose worker the first view takes over. */
+  assets: PatternAssets;
+}
+
+/**
+ * Starts the connection to the deployment at `base`, the key storage and the
+ * worker at once. The connection goes to the address that servers state in
+ * their description, and closes where the verified one states another.
+ */
+export function startEarly(base: URL, assets: PatternAssets): EarlyStart {
+  const sockets = new SessionSockets();
+  const socket = new URL("/ws", base);
+  socket.protocol = base.protocol === "https:" ? "wss:" : "ws:";
+  sockets.prepare(socket);
+  // The browser keeps the database ready for a moment after a first read.
+  // This key holds nothing, and a failure shows again where a record is read.
+  binaryRecords(localStorage).read("").catch(() => {});
+  let worker: WorkerCore | undefined = openWorkerCore(
+    new URL(assets.wasm, base),
+    new URL(assets.worker, base),
+  );
+  return {
+    sockets,
+    assets: {
+      ...assets,
+      startedWorker() {
+        const started = worker;
+        worker = undefined;
+        return started;
+      },
+    },
+  };
+}

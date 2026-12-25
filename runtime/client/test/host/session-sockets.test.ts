@@ -1,6 +1,7 @@
 /** Verifies the browser's session routing and connection lifetime. */
 
 import { expect } from "@std/expect";
+import { FakeTime } from "@std/testing/time";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
@@ -192,6 +193,99 @@ describe("rememberServerKey()", () => {
 
 describe("SessionSockets", () => {
   describe("instance members", () => {
+    describe("prepare()", () => {
+      it("holds the challenge until a device session listens", async () => {
+        const { open, peers, pool } = fixture();
+        pool.prepare(url);
+        const [remote] = peers;
+        remote.deliver(challenge);
+        await Promise.resolve();
+        expect(remote.sent).toEqual([]);
+
+        const device = open();
+        expect(device.channel.readyState).toBe(WebSocket.CONNECTING);
+        await Promise.resolve();
+        expect(remote.sent).toEqual([proof]);
+        remote.deliver(encodeControl({ ...welcome, session: 0 }));
+        expect(decodeControl(device.received[0]).kind).toBe("welcome");
+
+        open();
+        expect(peers).toHaveLength(1);
+        expect(remote.sent.at(-1)).toEqual(encodeControl({ kind: "further" }));
+        pool.close();
+      });
+
+      it("passes on a challenge that arrives after the session listens", async () => {
+        const { open, peers, pool } = fixture();
+        pool.prepare(url);
+        open();
+        await Promise.resolve();
+        const [remote] = peers;
+        expect(remote.sent).toEqual([]);
+        remote.deliver(challenge);
+        expect(remote.sent).toEqual([proof]);
+        pool.close();
+      });
+
+      it("closes for a login or for another address, without a proof", async () => {
+        for (
+          const [address, login] of [
+            [url, true],
+            [new URL("wss://example.test/other"), false],
+          ] as const
+        ) {
+          const { peers, pool } = fixture();
+          pool.prepare(url);
+          const [remote] = peers;
+          remote.deliver(challenge);
+          pool.open(address, login).onmessage = () => {};
+          await Promise.resolve();
+          expect(remote.socket.readyState).toBe(WebSocket.CLOSED);
+          expect(remote.sent).toEqual([]);
+          expect(peers.map(({ socket }) => socket.url)).toEqual([
+            url.href,
+            address.href,
+          ]);
+          pool.close();
+        }
+      });
+
+      it("closes when no session takes the connection within ten seconds", () => {
+        using time = new FakeTime();
+        const { open, peers, pool } = fixture();
+        pool.prepare(url);
+        const [remote] = peers;
+        remote.deliver(challenge);
+        time.tick(9_999);
+        expect(remote.socket.readyState).toBe(WebSocket.OPEN);
+        time.tick(1);
+        expect(remote.socket.readyState).toBe(WebSocket.CLOSED);
+        open();
+        expect(peers).toHaveLength(2);
+        pool.close();
+      });
+
+      it("keeps a connection that a session took beyond the ten seconds", () => {
+        using time = new FakeTime();
+        const { open, peers, pool } = fixture();
+        pool.prepare(url);
+        open();
+        time.tick(10_000);
+        expect(peers[0].socket.readyState).toBe(WebSocket.OPEN);
+        pool.close();
+      });
+
+      it("opens a new connection where the server ended the prepared one", () => {
+        const { open, peers, pool } = fixture();
+        pool.prepare(url);
+        peers[0].socket.close();
+        const { channel } = open();
+        expect(peers).toHaveLength(2);
+        expect(channel.readyState).toBe(WebSocket.CONNECTING);
+        pool.close();
+      });
+    });
+
     describe("open()", () => {
       it("waits for the login release before using its connection for a device", () => {
         const { open, peers } = fixture();

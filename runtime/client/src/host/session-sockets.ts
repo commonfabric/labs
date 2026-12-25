@@ -49,6 +49,12 @@ export function rememberServerKey(
   }
 }
 
+/**
+ * How long a prepared connection waits for its session. The server gives a
+ * proof 30 seconds and bounds the handshakes that wait for one.
+ */
+const PREPARED_LIMIT_MS = 10_000;
+
 /** Shares a deployment's ordered connections between independently proved
  * sessions (CONN-24). Each caller receives a binary socket with its own
  * challenge, renewal, close event and single-session row stream.
@@ -57,6 +63,7 @@ export class SessionSockets {
   readonly #wires = new Set<Wire>();
   readonly #waiting = new Set<Channel>();
   readonly #connect: (url: string) => WebSocket;
+  #prepared?: { channel: Channel; limit: ReturnType<typeof setTimeout> };
   #closed = false;
 
   /** Constructs an instance scoped to one deployment identity. */
@@ -64,23 +71,58 @@ export class SessionSockets {
     this.#connect = connect;
   }
 
+  /**
+   * Connects to `url` before anything has verified the deployment there. The
+   * next `open()` of a device session at that address takes the connection,
+   * and any other `open()` closes it. Until a session listens, what the
+   * server sends is held unread, so the server gets no proof.
+   */
+  prepare(url: URL) {
+    if (this.#closed || this.#prepared) return;
+    const channel = new Channel(url.href, false, true);
+    this.#prepared = {
+      channel,
+      limit: setTimeout(() => this.#takePrepared()?.close(), PREPARED_LIMIT_MS),
+    };
+    this.#start(channel);
+  }
+
   /** Opens a session. A principal login starts on a fresh connection and
    * leaves it available to a linked device after the server releases it.
    */
   open(url: URL, keepAlive = false): WebSocket {
     if (this.#closed) throw new Error("Session sockets closed");
+    const prepared = this.#takePrepared();
+    if (
+      prepared && !keepAlive && prepared.url === url.href &&
+      prepared.readyState < WebSocket.CLOSING
+    ) return prepared;
+    prepared?.close();
     const channel = new Channel(url.href, keepAlive);
-    this.#waiting.add(channel);
-    this.#schedule();
+    this.#start(channel);
     return channel;
   }
 
   /** Ends every session, including pending handshakes. */
   close() {
     this.#closed = true;
+    this.#takePrepared();
     for (const channel of this.#waiting) channel.finish();
     this.#waiting.clear();
     for (const wire of this.#wires) wire.stop();
+  }
+
+  /** Hands over the prepared session, if one waits, and ends its limit. */
+  #takePrepared() {
+    const prepared = this.#prepared;
+    this.#prepared = undefined;
+    clearTimeout(prepared?.limit);
+    return prepared?.channel;
+  }
+
+  #start(channel: Channel) {
+    this.#waiting.add(channel);
+    this.#schedule();
   }
 
   /** Serializes further handshakes and falls back to a fresh socket at capacity. */
@@ -146,12 +188,21 @@ class Channel extends EventTarget implements WebSocket {
   slot?: number;
 
   #wire?: Wire;
+  #held?: Bytes[];
   #message: WebSocket["onmessage"] = null;
   #close: WebSocket["onclose"] = null;
 
-  /** Constructs an instance waiting for a challenge. */
-  constructor(readonly url: string, readonly keepAlive: boolean) {
+  /**
+   * Constructs an instance waiting for a challenge. With `hold`, it keeps
+   * what it receives until the first listener for messages is added.
+   */
+  constructor(
+    readonly url: string,
+    readonly keepAlive: boolean,
+    hold = false,
+  ) {
     super();
+    if (hold) this.#held = [];
   }
 
   /** The queued byte count across all sessions on this connection. */
@@ -195,6 +246,20 @@ class Channel extends EventTarget implements WebSocket {
     if (fn) (this as WebSocket).addEventListener("close", fn);
   }
 
+  /** @inheritDoc */
+  override addEventListener(
+    ...args: Parameters<EventTarget["addEventListener"]>
+  ) {
+    super.addEventListener(...args);
+    if (args[0] !== "message" || !this.#held) return;
+    // As on a new socket, the caller first adds its other listeners.
+    queueMicrotask(() => {
+      const held = this.#held ?? [];
+      this.#held = undefined;
+      for (const bytes of held) this.receive(bytes);
+    });
+  }
+
   /** Associates a queued session with its physical transport. */
   attach(wire: Wire) {
     this.#wire = wire;
@@ -227,6 +292,10 @@ class Channel extends EventTarget implements WebSocket {
 
   /** Delivers a complete binary frame unless the caller has closed this session. */
   receive(bytes: Bytes) {
+    if (this.#held) {
+      this.#held.push(bytes);
+      return;
+    }
     if (this.readyState === WebSocket.CONNECTING) {
       this.readyState = WebSocket.OPEN;
       const event = new Event("open");
