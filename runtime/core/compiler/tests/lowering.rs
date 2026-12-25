@@ -2461,7 +2461,7 @@ export const App=pattern((s:PatternState<{secret:Confidential<string,Team>}>)=>(
 "#,
     );
     let flow = private_output(&req, "secret");
-    assert_eq!(flow.sink, "output copy");
+    assert_eq!(flow.sink, "output [UI]");
 }
 
 #[test]
