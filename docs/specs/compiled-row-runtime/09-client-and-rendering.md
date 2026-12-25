@@ -781,6 +781,12 @@ tracking still follow CLIENT-42 through CLIENT-51.
   over its own unconfirmed edits, by the mapping of DATA-82, which the core
   in the browser supplies. Every other reader of the field is sent its
   value.
+  While a person composes text, the editor holds these edits and applies them
+  in order when the composition ends. The rest of the page goes on. A
+  composition also ends for the editor when its field loses the focus, becomes
+  disabled or read-only, or closes, and when more than 256 changes or
+  more text than one field can hold are waiting. After a reconnect the editor
+  resumes from the last version that it holds.
 - **CLIENT-83.** An editor draws a highlight for each range its host
   passes, between the offsets the core gives for the range's anchors,
   mapped over the editor's unconfirmed edits. It never decides where an
