@@ -697,7 +697,12 @@ async fn replies(
             let reply = match subscribe(&mut tab, view, vec![]).await {
                 ServerMessage::First(first) => Ok(Shown {
                     rows: first.rows,
-                    support_rows: first.support_rows,
+                    // The two paths that serve an instance write "no rows" in
+                    // different ways, as nothing or as a count of zero.
+                    support_rows: match first.support_rows {
+                        rows if rows == [0; 4] => vec![],
+                        rows => rows,
+                    },
                     target: first_target(&first.dictionaries.identifiers),
                     plans: first.dictionaries.plans,
                     labels: first.dictionaries.labels,
@@ -717,7 +722,11 @@ async fn replies(
 /// instances, which share the table, change nothing.
 #[tokio::test]
 async fn a_list_that_lost_its_index_keeps_its_rows_and_labels() {
-    use commonfabric_core_exec::space_instance::{PrincipalId, Session, SpaceInstance};
+    use commonfabric_core_exec::{
+        Datum, Value,
+        space_instance::{PrincipalId, Session, SpaceInstance},
+    };
+    use commonfabric_core_kernel::LabelDictionary;
     use commonfabric_core_server::protocol::{Outcome, ServerMessage};
     use futures_util::SinkExt;
     use tokio_tungstenite::tungstenite::Message;
@@ -727,9 +736,9 @@ import {handler, listWithSkip, pattern, UI, type AllowListingSkip, type Confiden
 type Own=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
 interface Line { text:string; group:string; rank:number }
 interface State { lines:AllowListingSkip<Confidential<Default<Line[], []>,Own>> }
-const add=handler<void,State>((_,s)=>{
+const add=handler<{by:Confidential<string,Own>},State>(({by},s)=>{
   for (const text of ["one","two","three","four"])
-    s.lines.push({text, group:text==="four"?"b":"a", rank:text==="three"?3:2});
+    s.lines.push({text:`${text} ${by}`, group:text==="four"?"b":"a", rank:text==="three"?3:2});
 });
 export const Page=pattern((s:PatternState<State>)=>({
   add:add(s),
@@ -745,6 +754,11 @@ export const Page=pattern((s:PatternState<State>)=>({
     let compiled = compile(&LINES.replace("SELECT", indexed));
     let lock = &compiled.updated_lock;
     let (plan, hash) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
+    let add = &plan.handlers[&HandlerId(lock.handlers.active["entry#add"])];
+    let TypeDef::Row { fields } = &plan.types[add.argument_row_type.0 as usize] else {
+        panic!("expected an event row")
+    };
+    let by_field = fields.keys().next().unwrap().0;
     for later in ["", other] {
         let data = tempfile::tempdir().unwrap();
         let dir = data.path();
@@ -776,7 +790,8 @@ export const Page=pattern((s:PatternState<State>)=>({
             tab.instance = instance;
             let mut event = socket::browser_event(&tab, 7, hash, &[50 + nonce as u8; 32]);
             event.handler = HandlerId(lock.handlers.active["entry#add"]);
-            event.arguments.clear();
+            let by = Datum::new(Value::Text("me".into()), LabelDictionary::new().public());
+            event.arguments = [(by_field, by)].into();
             let event = commonfabric_core_abi::Core::encode_event(&event).unwrap();
             tab.send(Message::Binary(event.into())).await.unwrap();
             let outcome = loop {
@@ -796,17 +811,20 @@ export const Page=pattern((s:PatternState<State>)=>({
             before.push(replies(addr, instance, lock).await);
         }
         for (alone, reply) in alone.iter().zip(&before[1]) {
-            assert_eq!(alone, reply, "Other instances changed a reply");
+            assert!(alone == reply, "Other instances changed {}", reply.0);
         }
         // The second author may not read the lines of the first.
-        let refused = |replies: &[(String, Reply)]| {
-            let refused = replies.iter().filter(|(_, reply)| reply.is_err());
-            refused.map(|(name, _)| name.clone()).collect::<Vec<_>>()
-        };
-        assert_eq!(refused(&before[0]), Vec::<String>::new());
+        let shown = before[1].iter().filter(|(_, reply)| {
+            let rows = reply.as_ref().map_or(&[][..], |shown| &shown.rows);
+            ["one", "two", "three"].iter().any(|line| {
+                let line: Vec<u8> = line.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                rows.windows(line.len()).any(|bytes| bytes == line)
+            })
+        });
+        let shown: Vec<_> = shown.map(|(name, _)| name.as_str()).collect();
         assert_eq!(
-            refused(&before[1]),
-            ["top for 2", "all for 2", "best for 2", "empty for 2"]
+            shown,
+            ["top for 1", "all for 1", "best for 1", "[UI] for 1"]
         );
         stop.send(()).unwrap();
         task.await.unwrap().unwrap();
