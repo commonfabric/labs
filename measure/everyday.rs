@@ -50,18 +50,18 @@ impl Bench {
         if !cold { for _ in 0..samples { op(self); } return }
         let (mut pages, mut got) = (vec![], 0);
         for _ in 0..samples {
-            self.store.take().unwrap().park().unwrap(); self.store = Some(Store::open(&self.path).unwrap()); self.s().read(|s| s.log_head()).unwrap();
+            self.store.take().unwrap().park().unwrap(); self.store = Some(Store::open(&self.path).unwrap()); self.s().read_accounted(|s| s.log_head()).unwrap();
             self.s().take_work();
             got = op(self);
-            pages.push(self.s().take_work().pages_read);
+            let read = self.s().take_work().pages_read; assert!(read > 0, "{name}: the counter does not count"); pages.push(read);
         }
         pages.sort(); let sum: u64 = pages.iter().sum();
         println!("{}\t{}\t{name}\t{:.3}\t{}\t{}\t{got}", self.mode, self.n, sum as f64 / pages.len() as f64, pages[pages.len() / 2], pages[pages.len() - 1]);
     }
     fn empty_log(&mut self) { self.store.take().unwrap().park().unwrap(); self.store = Some(Store::open(&self.path).unwrap()); }
-    fn get(&mut self, ids: &[[u8; 32]]) -> usize { self.s().read(|s| { let mut n = 0; for id in ids { n += s.get(RELATION, id)?.is_some() as usize } Ok(n) }).unwrap() }
+    fn get(&mut self, ids: &[[u8; 32]]) -> usize { self.s().read_accounted(|s| { let mut n = 0; for id in ids { n += s.get(RELATION, id)?.is_some() as usize } Ok(n) }).unwrap() }
     fn window(&mut self, index: Index, prefix: &[Option<Value>], reverse: bool, limit: u32, after: Option<Cursor>) -> usize {
-        self.s().read(|s| Ok(s.ordered_page(RELATION, Window { index, class: 0, prefix, reverse, limit }, after.as_ref())?.len())).unwrap() }
+        self.s().read_accounted(|s| Ok(s.ordered_page(RELATION, Window { index, class: 0, prefix, reverse, limit }, after.as_ref())?.len())).unwrap() }
     fn reads(&mut self, when: &str) {
         for cold in [false, true] {
             let k = if cold { 400 } else { 1 };
@@ -73,7 +73,7 @@ impl Bench {
             self.time(&format!("{when}filter with 200 hits"), k, cold, |b| { let g = b.rng.below((b.n / 200).max(1)) as i64; b.window(Index::Declared(3), &[Some(Value::Int(g))], false, 200, None) });
         }
         let k = 2;
-        for cold in [false, true] { self.time(&format!("{when}scan of all rows"), k, cold, |b| b.s().read(|s| s.scan_relation(RELATION)).unwrap().len()); }
+        for cold in [false, true] { self.time(&format!("{when}scan of all rows"), k, cold, |b| b.s().read_accounted(|s| s.scan_relation(RELATION)).unwrap().len()); }
     }
 }
 fn main() {
