@@ -8181,6 +8181,148 @@ fn an_instance_query_has_a_caller_argument_and_a_named_result() {
     assert!(verify_plan(&invalid).is_err());
 }
 
+/// XSPACE-38. The numbers of arguments follow the order of their names, so a
+/// caller and a provider with other names can agree on every number and type.
+#[test]
+fn a_plan_names_the_arguments_of_its_verbs_and_of_the_verbs_it_calls() {
+    use commonfabric_core_ir::plan::{ExecutablePlan, InterfaceId, VerbId};
+    use commonfabric_core_verify::upgrade::{Arguments, accepts_arguments};
+
+    let provider = |fields: &str| {
+        let source = r#"
+            import {pattern,handler,type PatternState,type Default} from "@commonfabric/pattern-language";
+            type State = {shown:Default<string,"">};
+            const move = handler<{FIELDS},State>((_,s)=>{s.shown="moved";});
+            const clear = handler<void,State>((_,s)=>{s.shown="";});
+            const say = handler<string,State>((text,s)=>{s.shown=text;});
+            export const Board = pattern((s:PatternState<State>)=>({
+                move:move(s),clear:clear(s),say:say(s)
+            }));
+        "#;
+        accepted(&request(&source.replace("FIELDS", fields))).1
+    };
+    let caller = r#"
+        import {pattern,handler,type PatternState,type InstanceRef,type Verb} from "@commonfabric/pattern-language";
+        type Board = {move:Verb<{to:string;from:string}>;clear:Verb<void>;say:Verb<string>};
+        type State = {board:InstanceRef<Board>};
+        const send = handler<void,State>((_,s)=>{s.board.move({from:"a",to:"b"});});
+        const clear = handler<void,State>((_,s)=>{s.board.clear();});
+        const say = handler<void,State>((_,s)=>{s.board.say("a");});
+        export const Page = pattern((s:PatternState<State>)=>({send:send(s),clear:clear(s),say:say(s)}));
+    "#;
+    let (_, caller) = accepted(&request(caller));
+    let texts = |names: &[Text]| {
+        let names = names.iter();
+        let names = names.map(|name| String::from_utf8(name.index_key().to_vec()).unwrap());
+        names.collect::<Vec<_>>()
+    };
+    let stated = |plan: &ExecutablePlan| {
+        let verbs = plan.interface.verbs.iter();
+        let mut names = verbs
+            .map(|(id, verb)| {
+                let names = plan.interface.verb_arguments.get(id);
+                let name = verb.name.current.clone();
+                (texts(&[name]).remove(0), names.map(|n| texts(n)))
+            })
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    };
+    let same = provider("to:string;from:string");
+    let named = |names: &[&str]| Some(names.iter().map(|n| n.to_string()).collect::<Vec<_>>());
+    assert_eq!(
+        stated(&same),
+        [
+            ("clear".to_string(), None),
+            ("move".to_string(), named(&["from", "to"])),
+            ("say".to_string(), named(&["value"])),
+        ]
+    );
+    assert!(caller.interface.verb_arguments.is_empty());
+    let (&interface, contract) = caller.interface.requires.first_key_value().unwrap();
+    let verb = |name: &[u8]| {
+        let mut verbs = contract.verbs.iter();
+        let found = verbs.find(|(_, verb)| verb.name.current.index_key() == name);
+        *found.unwrap().0
+    };
+    let [transfer, clear, say] = [&b"move"[..], b"clear", b"say"].map(verb);
+    let names = &caller.interface.member_arguments[&interface];
+    assert_eq!(texts(&names[&transfer]), ["from", "to"]);
+    assert_eq!(texts(&names[&say]), ["value"]);
+    assert!(!names.contains_key(&clear));
+
+    let calls = |caller: &ExecutablePlan, provider: &ExecutablePlan, verb: VerbId| {
+        let name = &contract.verbs[&verb].name;
+        let mut exports = provider.interface.verbs.iter();
+        let (&export, _) = exports.find(|(_, v)| v.name.accepts(name)).unwrap();
+        let sent = Arguments::required(caller, interface, verb).unwrap();
+        let received = Arguments::exported(provider, export).unwrap();
+        let provider = verify_plan(provider).unwrap();
+        accepts_arguments(&verify_plan(caller).unwrap(), sent, &provider, received)
+    };
+    let renamed = provider("sender:string;receiver:string");
+    let wider = provider("from:string;to:string;amount?:number");
+    let stricter = provider("from:string;to:string;amount:number");
+    for (provider, accepts) in [
+        (&same, true),
+        (&renamed, false),
+        (&wider, true),
+        (&stricter, false),
+    ] {
+        assert_eq!(calls(&caller, provider, transfer), accepts);
+        assert!(calls(&caller, provider, clear));
+        assert!(calls(&caller, provider, say));
+    }
+    // A plan from before the names is matched by its numbers.
+    let unnamed = |plan: &ExecutablePlan| {
+        let mut plan = plan.clone();
+        plan.interface.verb_arguments.clear();
+        plan.interface.member_arguments.clear();
+        plan
+    };
+    for (caller, provider) in [
+        (&unnamed(&caller), &renamed),
+        (&caller, &unnamed(&renamed)),
+        (&unnamed(&caller), &unnamed(&renamed)),
+    ] {
+        assert!(calls(caller, provider, transfer));
+        assert!(calls(caller, provider, clear));
+    }
+
+    let invalid = |change: &dyn Fn(&mut ExecutablePlan)| {
+        let mut plan = caller.clone();
+        change(&mut plan);
+        assert!(verify_plan(&plan).is_err());
+    };
+    let of = |plan: &mut ExecutablePlan| -> Vec<Text> {
+        plan.interface.member_arguments[&interface][&transfer].clone()
+    };
+    let set = |plan: &mut ExecutablePlan, id: InterfaceId, verb: VerbId, names: Vec<Text>| {
+        let members = &mut plan.interface.member_arguments;
+        members.entry(id).or_default().insert(verb, names);
+    };
+    invalid(&|plan| {
+        let first = of(plan)[0].clone();
+        set(plan, interface, transfer, vec![first.clone(), first]);
+    });
+    invalid(&|plan| {
+        let names = of(plan);
+        set(plan, interface, transfer, names[..1].to_vec());
+    });
+    invalid(&|plan| {
+        let names = of(plan);
+        set(plan, interface, clear, names);
+    });
+    invalid(&|plan| {
+        let names = of(plan);
+        set(plan, interface, VerbId(9999), names);
+    });
+    invalid(&|plan| {
+        let names = of(plan);
+        set(plan, InterfaceId(9999), transfer, names);
+    });
+}
+
 #[test]
 fn only_handlers_replacing_an_instance_need_its_writable_input() {
     use commonfabric_core_ir::plan::{RefKind, TypeDef};
