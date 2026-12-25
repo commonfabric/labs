@@ -1776,8 +1776,6 @@ impl<T> Kept<T> {
 /// Results by instance, and by whether the instance was composed alone.
 type KeptInstances<T> = RefCell<BTreeMap<(Space, bool), Vec<Kept<T>>>>;
 
-type Through = RefCell<BTreeMap<(PlanHash, std::collections::BTreeSet<ViewId>), bool>>;
-
 /// The levels from the root of a page to the instance being read or drawn. An
 /// application is on the level below its page and belongs to the same instance.
 #[derive(Clone)]
@@ -1787,11 +1785,8 @@ pub(crate) struct Trail {
     crossed: bool,
     /// Whether the reader of the last instance takes only values that do not
     /// read through a reference. The instances of this space that such an
-    /// instance refers to are not composed for it. What it looks up and the
-    /// instances of other spaces are.
+    /// instance refers to are not composed for it.
     alone: bool,
-    /// Whether the views of a plan read through a reference.
-    through: std::rc::Rc<Through>,
     indirect: std::rc::Rc<std::cell::Cell<usize>>,
     /// Compositions whose labels are in the dictionary of this read.
     kept: std::rc::Rc<KeptInstances<std::rc::Rc<Composed>>>,
@@ -1810,7 +1805,6 @@ impl Trail {
             levels: vec![],
             crossed: false,
             alone: false,
-            through: Default::default(),
             indirect: Default::default(),
             kept: Default::default(),
             bytes: Default::default(),
@@ -2003,7 +1997,7 @@ impl Execution<'_> {
         &self,
         peer: &Peer,
         id: Space,
-        (installed, provider): (&InstancePlan, &Declaration),
+        installed: &InstancePlan,
         contracts: &[&MinimumInterface],
         labels: &mut LabelDictionary,
         trail: &Trail,
@@ -2018,22 +2012,9 @@ impl Execution<'_> {
         };
         let outputs = installed.plan.interface.outputs.iter();
         let views = outputs.filter(|(_, output)| taken(&output.name));
-        let views: std::collections::BTreeSet<_> = views.map(|(&view, _)| view).collect();
-        let mut through = trail.through.borrow_mut();
-        let key = (installed.hash, views);
-        let reads = through.entry(key).or_insert_with_key(|(_, views)| {
-            // An export that a pattern takes from an instance in its input is an
-            // input of its own.
-            let named = provider.lock.exports.active.iter();
-            let named = named.filter(|(name, _)| name.starts_with("member:"));
-            let passed: std::collections::BTreeSet<_> =
-                named.map(|(_, &number)| InputId(number)).collect();
-            let views = views.iter().copied();
-            let plan = &installed.plan;
-            plan.reads_through_references(views, |input| passed.contains(input))
-        });
-        below.alone = !*reads;
-        drop(through);
+        below.alone = !installed
+            .plan
+            .reads_through_references(views.map(|(&view, _)| view));
         // A frame that has read a withheld member withholds all that is read of
         // it later.
         let usable = |c: &std::rc::Rc<Composed>| c.frame.world.withheld.read().is_none();
@@ -2533,6 +2514,10 @@ impl Live {
                     ),
                 );
             }
+            // The role above is no member, so a value can read it.
+            if trail.alone {
+                continue;
+            }
             if edges.iter().all(|(row, field, interface)| {
                 matches!(
                     *host.world.rows[row].fields[field].value,
@@ -2544,17 +2529,6 @@ impl Live {
                     .get(interface)
                     .is_none_or(|c| c.outputs.is_empty() && !c.has_member_queries())
             }) {
-                continue;
-            }
-            // A read of the role does not count as a read through the reference.
-            // It shows the role that this session may use, as a reference that
-            // is followed does.
-            if trail.alone {
-                if current.historical.is_none()
-                    && let Some(shown) = host.world.instance_roles.get_mut(&id)
-                {
-                    shown.1 = peer.access(self)?;
-                }
                 continue;
             }
             let provider = Program::load(self, &target)?;
@@ -2583,14 +2557,8 @@ impl Live {
                 .iter()
                 .map(|(_, _, i)| d.plan.interface.requires.get(i));
             let contracts = contracts.collect::<Option<Vec<_>>>()?;
-            let nested = execution.referenced(
-                peer,
-                *id.as_bytes(),
-                (&target, &pd),
-                &contracts,
-                labels,
-                trail,
-            );
+            let nested =
+                execution.referenced(peer, *id.as_bytes(), &target, &contracts, labels, trail);
             let Some(nested) = nested else {
                 for (_, _, interface) in edges {
                     let reason = UnavailableReason::Error;
@@ -2634,7 +2602,6 @@ impl Live {
                         let passed = self
                             .member_owner(peer, &person, *id.as_bytes(), &required.name)
                             .ok()?;
-                        current.dependencies.extend(&passed.path);
                         if let Some((owner, installed)) = passed.owner {
                             groups
                                 .entry(owner)
@@ -2650,7 +2617,6 @@ impl Live {
                         let passed = self
                             .member_owner(peer, &person, *id.as_bytes(), &required.name)
                             .ok()?;
-                        current.dependencies.extend(&passed.path);
                         let Some((owner, installed)) = passed.owner else {
                             let slot = (id, interface, Some(export));
                             let labels = &mut current.labels;
@@ -2678,7 +2644,6 @@ impl Live {
                     let passed = self
                         .member_owner(peer, &person, *id.as_bytes(), &view)
                         .ok()?;
-                    current.dependencies.extend(&passed.path);
                     let available = passed.owner.map(|(owner, installed)| {
                         current.dependencies.insert(owner);
                         crate::http::web_view(&installed.plan).is_some()
@@ -2699,7 +2664,7 @@ impl Live {
                             let projection = execution.referenced(
                                 peer,
                                 owner,
-                                (&installed, &declaration),
+                                &installed,
                                 &[contract],
                                 labels,
                                 trail,
@@ -2963,10 +2928,7 @@ impl Live {
             .map(|(id, p)| (*id, p.declaration()))
             .collect::<BTreeMap<_, _>>();
         for &query in d.plan.interface.listing_reads.keys() {
-            // An instance that is composed alone has no values for its lists of
-            // other instances, and its reader takes none that need them.
             if !skip
-                || trail.alone
                 || commonfabric_core_exec::eval::composition::map_floors(&d.plan, query).is_empty()
             {
                 continue;

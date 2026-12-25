@@ -1086,7 +1086,7 @@ fn a_view_that_asks_whether_an_instance_can_be_drawn_reads_through_the_reference
         },
     };
     plan.queries.get_mut(&QUERY).unwrap().nodes.push(node);
-    assert!(!plan.reads_through_references([VIEW], |_| false));
+    assert!(!plan.reads_through_references([VIEW]));
     for kind in [
         LibraryOpId::MEMBER_VERSION,
         LibraryOpId::VIEW_UNAVAILABLE,
@@ -1104,8 +1104,8 @@ fn a_view_that_asks_whether_an_instance_can_be_drawn_reads_through_the_reference
         };
         let body = &mut plan.functions[reader.0 as usize].body;
         body.instructions.push(read);
-        assert!(plan.reads_through_references([VIEW], |_| false));
-        assert!(!plan.reads_through_references([], |_| false));
+        assert!(plan.reads_through_references([VIEW]));
+        assert!(!plan.reads_through_references([]));
         assert!(!plan.shows_member_exports([VIEW]));
     }
 }
@@ -1123,10 +1123,7 @@ fn a_view_shows_the_exports_that_its_page_passes() {
     let mut shown = |input| {
         let query = plan.queries.get_mut(&QUERY).unwrap();
         query.inputs.insert(ViewInput::Binding { input });
-        // The plan of an entry does not say which inputs these are.
-        let held = std::mem::take(&mut plan.interface.member_inputs);
-        let reads = plan.reads_through_references([VIEW], |input| held.contains_key(input));
-        plan.interface.member_inputs = held;
+        let reads = plan.reads_through_references([VIEW]);
         (plan.shows_member_exports([VIEW]), reads)
     };
     // A link reads only the instance.
