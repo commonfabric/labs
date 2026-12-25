@@ -57,8 +57,9 @@ impl Machine<'_, '_, '_> {
         let Some(Constant::Value { value, .. }) = self.plan.constants.get(id.0 as usize) else {
             return Err(Failure::invalid_plan());
         };
-        let mut stack = vec![(value, 0)];
-        while let Some((value, depth)) = stack.pop() {
+        let mut root = Some((value, 0));
+        let mut stack = Vec::new();
+        while let Some((value, depth)) = root.take().or_else(|| stack.pop()) {
             if depth > commonfabric_core_oplib::collections::MAX_DEPTH {
                 return Err(Failure::value_depth());
             }
