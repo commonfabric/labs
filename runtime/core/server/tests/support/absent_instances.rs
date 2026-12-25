@@ -272,3 +272,51 @@ async fn the_first_page_with_a_lookup_finds_a_main_page_that_nobody_reads() {
     follow_the_main_page(&mut owner, main, tabs).await;
     server.stop().await;
 }
+
+/// The texts of at least four characters in a message.
+fn texts(message: &[u8]) -> Vec<String> {
+    let mut found = vec![];
+    for start in 0..2 {
+        let mut text = String::new();
+        for pair in message[start..].chunks_exact(2).chain([[0, 0].as_slice()]) {
+            if pair[1] == 0 && (b' '..=b'~').contains(&pair[0]) {
+                text.push(pair[0].into());
+            } else {
+                if text.len() > 3 {
+                    found.push(text.clone());
+                }
+                text.clear();
+            }
+        }
+    }
+    found
+}
+
+#[tokio::test]
+async fn trial_what_an_agent_gets() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let space = space_for_root(&mut owner).await;
+    let lock = pattern(&mut owner, space, LOOKS_UP, 23).await;
+    let app = instance(&mut owner, space, &lock, 24, &[]).await;
+    let main = make_a_main_page(&mut owner, space).await;
+    designate(&mut owner, main).await;
+    let view = lock.views.active["entry#Page.[UI]"];
+    let mut agent = server.connect(1).await;
+    let reply = open_view(&mut agent, subscription(app.0, app.1, view)).await;
+    println!("TRIAL first {:?}", texts(&reply.encode().unwrap()));
+    for (text, nonce) in [("text-1", 34), ("text-2", 35)] {
+        send_text(&mut owner, main, "write", text, nonce).await;
+        println!("TRIAL wrote {text}");
+        while let Ok(Some(Ok(message))) =
+            tokio::time::timeout(Duration::from_secs(3), agent.next()).await
+        {
+            println!("TRIAL frame {:?}", texts(&message.into_data()));
+        }
+        let mut again = server.connect(1).await;
+        let reply = open_view(&mut again, subscription(app.0, app.1, view)).await;
+        println!("TRIAL again {:?}", texts(&reply.encode().unwrap()));
+    }
+    server.stop().await;
+}
