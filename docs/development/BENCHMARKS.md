@@ -127,8 +127,43 @@ results for 90 days.
   already running" is a second person's visit, and is the one to compare with a
   deployed server.
 
+- The job then opens pattern pages in the web shell and presses their controls
+  with `deno task bench-pages`, and `tasks/add-page-benchmarks.ts` adds the times
+  to the same report under `match=bench-pages`. The next section describes the
+  task.
+
 The dashboard reads only `bench-results`. The job saves its Rust dependencies in
 a build cache for later runs.
+
+## Opening and pressing pattern pages
+
+`deno task bench-pages` shows whether a pattern opens and reacts as fast as a
+person expects. It installs each pattern in `runtime/client/bench/pages.json`
+from its source on a new local server, signs in through the web shell in Chrome,
+opens the page several times and presses the listed controls. The network has no
+delay. A `!` in its table marks an opening that takes longer than 300 ms, and a
+press whose first change takes longer than 50 ms. To add a page, add it to the
+list with the steps that fill it with data.
+
+- "Shown" is the drawing with nine tenths of the finished page's text. For a
+  press, it is the drawing of the first change. A mark that a control is waiting,
+  such as `aria-busy`, does not count as a change.
+- "Finished" is the drawing of the last change. A press can show one style at
+  once and the rest with the server's answer, so compare both.
+- "Answer" is the server's first message after the press.
+- The line "first" is the first opening after the server started.
+
+`--output` also writes counts that are the same on a slow or busy machine: the
+bytes on the socket, the rows that the server read, its transactions and syncs,
+and whether the page showed the effect of a press before the answer.
+`runtime/client/bench/pages.work.json` holds the accepted counts. `--check` fails
+when bytes or rows grow by more than 10%, when a page or press needs another
+transaction or sync, or when a press that did not wait for the server now does.
+After an intended change, or after a gain, write the new counts with `--accept`
+and commit the file.
+
+`--pages FILE` times patterns outside the repository. The accepted counts are
+then in `FILE` with `.work.json` in place of `.json`.
 
 ## The nightly comparison of the Topics page
 
