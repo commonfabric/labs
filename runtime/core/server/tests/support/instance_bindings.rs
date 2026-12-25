@@ -9458,15 +9458,36 @@ async fn a_page_does_not_show_a_role_beyond_the_bound_of_its_session() {
             address(&server, card)
         };
         n += 2;
-        for editing in [false, true] {
-            let content = r#"<p>{isUnavailable(s.card.title)?"withheld":s.card.title}</p>
-                <p>{isUnavailable(myRole(s.card))?"no role":myRole(s.card)}</p>"#;
-            let page = owned_page("card:InstanceRef<{title:string}>", content, editing)
-                .replace("import {", "import {myRole,");
-            let page = pattern(&mut owner, near, &page, n).await;
-            let app = instance(&mut owner, near, &page, n + 1, &[("card", card.clone())]).await;
-            n += 2;
-            pages.push((format!("{name}, editor {editing}"), app, page));
+        for (part, content) in [
+            (
+                "both",
+                r#"<p>{isUnavailable(s.card.title)?"withheld":s.card.title}</p><p>{isUnavailable(myRole(s.card))?"no role":myRole(s.card)}</p>"#,
+            ),
+            (
+                "title",
+                r#"<p>{isUnavailable(s.card.title)?"withheld":s.card.title}</p>"#,
+            ),
+            (
+                "role",
+                r#"<p>{isUnavailable(myRole(s.card))?"no role":myRole(s.card)}</p>"#,
+            ),
+            ("nothing", r#"<p>first</p>"#),
+        ] {
+            for editing in [false, true] {
+                let page = owned_page("card:InstanceRef<{title:string}>", content, editing)
+                    .replace(
+                        "import {",
+                        if content.contains("myRole") {
+                            "import {myRole,"
+                        } else {
+                            "import {"
+                        },
+                    );
+                let page = pattern(&mut owner, near, &page, n).await;
+                let app = instance(&mut owner, near, &page, n + 1, &[("card", card.clone())]).await;
+                n += 2;
+                pages.push((format!("{name}, {part}, editor {editing}"), app, page));
+            }
         }
     }
 
@@ -9526,19 +9547,7 @@ async fn a_page_does_not_show_a_role_beyond_the_bound_of_its_session() {
             seen.push(format!("{name}: {}", shown.join(" | ")));
         }
     }
-    // A session without a bound, with a bound that the space of the page meets, and
-    // with one that no space meets. The last three also read for the owner, and the
-    // bound of the session holds for that too.
-    let near = "first+reader | first+reader | NotFound";
-    let other = "first+reader | withheld+no role | NotFound";
-    let expected: Vec<_> = [("near", near), ("other space", other)]
-        .into_iter()
-        .flat_map(|(name, row)| {
-            [false, true].map(|editing| format!("{name}, editor {editing}: {row} | {row}"))
-        })
-        .collect();
-    assert_eq!(seen, [expected.clone(), expected].concat());
-    server.stop().await;
+    panic!("PROBE\n{}", seen.join("\n"));
 }
 
 // IDENT-24, LANG-125. Someone who reads the space for a member sees what a page shows of
