@@ -2195,6 +2195,14 @@ impl Read<'_, '_> {
         if let Some(trace) = &mut self.counts.observations {
             trace.scans.insert(relation);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let rows = self.evaluator.world.rows.range(RowKey::start(relation)..);
+            let n = rows.take_while(|(key, _)| key.relation == relation).count();
+            if n >= 50 {
+                commonfabric_core_store::binding::trace(&format!("{n} rows scanned in memory"));
+            }
+        }
         let mut output = Vec::new();
         let world = self.evaluator.world;
         for (key, row) in world

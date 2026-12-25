@@ -64,6 +64,34 @@ export const Page = pattern((s:PatternState<State>)=>({
 }));
 "#;
 
+/// The newest 50 of many messages. `add` fills the list, `one` adds a message,
+/// and `mark` changes one that the page shows.
+const MAIL: &str = r#"
+import {pattern,handler,UI,type PatternState,type Default} from "@commonfabric/pattern-language";
+type Message = {key:number; subject:string; at:number; read:boolean};
+type State = {messages:Default<Message[],[]>; next:Default<number,1>; hits:Default<number,0>};
+const add = handler<void,State>((_,s)=>{
+    const from = s.next;
+    for (let i = 0; i < 200; i += 1) s.messages.push({key:from+i,subject:"A subject",at:from+i,read:false});
+    s.next = from + 200;
+});
+const one = handler<void,State>((_,s)=>{
+    s.messages.push({key:s.next,subject:"New",at:s.next,read:false}); s.next = s.next + 1;
+});
+const mark = handler<void,State>((_,s)=>{
+    const key = s.next - 5;
+    for (const m of s.messages.filter(m=>m.key===key)) m.read = !m.read;
+});
+const hit = handler<void,State>((_,s)=>{s.hits = s.hits + 1;});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), one:one(s), mark:mark(s), hit:hit(s),
+    [UI]:<div>
+        <button onClick={one(s)}>Add</button><button onClick={hit(s)}>Hit</button>
+        <p>{s.hits}</p>{s.messages.toSorted((a,b)=>b.at-a.at).slice(0,50).map(m=><p>{m.subject} {m.read?"read":"new"}</p>)}
+    </div>
+}));
+"#;
+
 /// The file with the accepted growth, from the server's crate.
 const FILE: &str = "tests/support/work_of_a_press.json";
 
@@ -231,7 +259,9 @@ async fn count(log: &Path, source: &str, presses: &[&str], items: u64, others: u
     // The first press of a kind can also do work that is done only once.
     for event in events.iter().chain(&events) {
         eprintln!("PRESS");
+        let start = std::time::Instant::now();
         pages.press(event).await;
+        eprintln!("TOOK {:?}", start.elapsed());
     }
     commonfabric_core_store::binding::TRACE_ROWS.store(false, SeqCst);
     drop((pages.tab, pages.others));
@@ -335,6 +365,14 @@ fn a_press_does_only_the_accepted_work_for_each_item() {
     };
     let log = Path::new(&log);
     let mut found = BTreeMap::new();
+    let presses = ["hit", "one", "mark"];
+    measure(
+        &mut found,
+        &presses,
+        ("a page of messages", "200 messages"),
+        [1, 10],
+        |n| count(log, MAIL, &presses, n, 0),
+    );
     let presses = ["hit", "add"];
     measure(
         &mut found,

@@ -363,25 +363,12 @@ impl Database {
             work.read_steps += statement.get_status(StatementStatus::VmStep) as u32 as u64;
             work.read_sorts += statement.get_status(StatementStatus::Sort) as u32 as u64;
         });
-        if seen >= 50 && TRACE_ROWS.load(std::sync::atomic::Ordering::SeqCst) {
-            let trace = std::backtrace::Backtrace::force_capture().to_string();
-            let names: Vec<_> = trace
-                .lines()
-                .filter(|line| {
-                    line.contains("commonfabric") && !line.trim_start().starts_with("at ")
-                })
-                .take(24)
-                .map(|line| line.trim().to_owned())
-                .collect();
+        let steps = statement.get_status(StatementStatus::VmStep);
+        if (seen >= 50 || steps >= 1000) && TRACE_ROWS.load(std::sync::atomic::Ordering::SeqCst) {
             let sql = statement.expanded_sql().unwrap_or_default();
-            let sql: String = sql
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(400)
-                .collect();
-            eprintln!("TRACE {seen} rows: {sql}\n    {}", names.join("\n    "));
+            let sql = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+            let sql: String = sql.chars().take(400).collect();
+            trace(&format!("{seen} rows, {steps} steps: {sql}"));
         }
         result
     }
@@ -487,3 +474,25 @@ mod tests {
 
 /// Trial only: whether a read of many rows prints where it comes from.
 pub static TRACE_ROWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Trial only: prints what does much work, when, and where it comes from.
+pub fn trace(what: &str) {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let at = START.get_or_init(std::time::Instant::now).elapsed();
+    if !TRACE_ROWS.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let trace = std::backtrace::Backtrace::force_capture().to_string();
+    let names: Vec<_> = trace
+        .lines()
+        .filter(|line| line.contains("commonfabric") && !line.trim_start().starts_with("at "))
+        .skip(1)
+        .take(22)
+        .map(|line| line.trim().to_owned())
+        .collect();
+    eprintln!(
+        "TRACE {:.1} ms, {what}\n    {}",
+        at.as_secs_f64() * 1000.0,
+        names.join("\n    ")
+    );
+}
