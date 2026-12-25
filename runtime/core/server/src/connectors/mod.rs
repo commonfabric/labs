@@ -630,12 +630,11 @@ impl OutboxDispatcher {
             note("Stored requests wait for a service that this server no longer has".into());
             return Ok(false);
         }
-        // The page of a request that was never sent asks again.
-        let of_page = request.repeatable && request.binding.owning_row.is_some();
-        let reason = if request.canceled || of_page && request.attempt == 0 {
-            Failure::Canceled
-        } else {
-            Failure::Expired
+        // The page of a request that was never sent asks again. Nothing here
+        // tells such a request from one of a handler.
+        let reason = match request.attempt {
+            0 => Failure::Canceled,
+            _ => Failure::Expired,
         };
         self.outbox.settle(request, OutboxResponse::Error(reason))?;
         Ok(true)

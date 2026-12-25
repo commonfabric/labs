@@ -986,7 +986,7 @@ none. State `model` only if the pattern needs that model.
 | `Destination` | The service cannot do what the call asks for. It does not offer the model, the method or the response header, the model does not accept the `schema` of a `generateObject`, or a filter for content stopped the answer. The server's log names the reason. Also a second attempt at a request that `Unsupported` would now refuse |
 | `Denied` | A value in the request has declared readers |
 | `Unsupported` | Everybody can read what this service receives, and not everybody may read the space. Or the request uses a `PerSession` value |
-| `Canceled` | The server asks for the person who made the instance, or for an owner of the space. This person may not write in the space any more |
+| `Canceled` | The server asks for the person who made the instance, or for an owner of the space. This person may not write in the space any more. Or a handler's request was never sent, because the server has lost its service |
 | `Budget` | The call site has used its requests of this second. The request is sent later |
 | `Expired` | The server did not send the request in time |
 | `Timeout` | The service did not answer in time |
