@@ -293,12 +293,15 @@ async function exerciseInstance(
   );
 }
 
-/** Where a test ends a connection, and the message that it ends with. */
+/** Where a test ends or stalls a connection, and the message that ends it. */
 type Cut =
   /** The transport closes before the server has answered the device. */
   | { before: "welcome"; message?: Extract<EndSession, { kind: "refused" }> }
-  /** The server ends the session that it has just opened. */
-  | { after: "welcome"; message: Extract<EndSession, { kind: "closing" }> };
+  /**
+   * The server ends the session that it has just opened. Without a message it
+   * keeps the connection and sends nothing more.
+   */
+  | { after: "welcome"; message?: Extract<EndSession, { kind: "closing" }> };
 
 /**
  * Ends the page's connections one after the other as `cuts` says, and passes
@@ -334,7 +337,7 @@ async function cutConnections(page: Page, cuts: Iterable<Cut> = []) {
       ended = true;
       if ("after" in cut) socket.send(bytes);
       if (cut.message) socket.send(Buffer.from(encodeControl(cut.message)));
-      socket.close();
+      if (cut.message || "before" in cut) socket.close();
     });
   });
   return { opened, sockets, actions };
@@ -343,17 +346,20 @@ async function cutConnections(page: Page, cuts: Iterable<Cut> = []) {
 /**
  * Records what the page shows from its next navigation on: `shell` for the
  * shell's own page, `interrupted` for the notice of a lost connection, and
- * both where a person can see both. The returned function reads the record.
+ * both where a person can see both. `loading` stands for the loading line, and
+ * is recorded only beside that notice. The returned function reads the record.
  */
 async function recordPage(page: Page) {
   await page.addInitScript(() => {
     const shown: string[] = [];
     Object.assign(globalThis, { shown });
     new MutationObserver(() => {
+      const text = document.body?.innerText ?? "";
+      const interrupted = text.includes("Connection interrupted.");
       const visible = [
         document.querySelector(".row-shell")?.checkVisibility() && "shell",
-        document.body?.innerText.includes("Connection interrupted.") &&
-        "interrupted",
+        interrupted && "interrupted",
+        interrupted && text.includes("Loading…") && "loading",
       ].filter(Boolean).join(" ");
       if (visible && visible !== shown.at(-1)) shown.push(visible);
     }).observe(document, { childList: true, subtree: true });
@@ -447,6 +453,47 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         expect(waits[i]).toBeGreaterThanOrEqual(least)
       );
       expect(await shown()).toEqual(["shell", "interrupted", "shell"]);
+    });
+  });
+
+  it("says only that the connection is interrupted on a page that said it is loading", async () => {
+    await exerciseInstance(draft, async (page) => {
+      const input = page.locator("cf-input input");
+      const loading = page.locator('[role=status]:text-is("Loading…")');
+      await input.waitFor();
+      const shown = await recordPage(page);
+
+      // The server stops answering before it has described the pattern.
+      const silent = await cutConnections(page, [
+        { after: "welcome" },
+        { after: "welcome" },
+      ]);
+      await page.reload();
+      await loading.waitFor();
+      await silent.sockets[0].close();
+      await page.getByText("Connection interrupted.").waitFor();
+      await loading.waitFor({ state: "attached" });
+      await silent.sockets[1].close();
+      await input.waitFor();
+      expect(await shown()).toEqual(["shell", "interrupted", "shell"]);
+
+      // The rows are there, and the page cannot draw them yet.
+      const { sockets } = await cutConnections(page);
+      const core = Promise.withResolvers<void>();
+      await page.route("**/*.wasm", async (route) => {
+        await core.promise;
+        await route.continue();
+      });
+      await page.reload();
+      await loading.waitFor();
+      await sockets[0].close();
+      await page.getByText("Connection interrupted.").waitFor();
+      core.resolve();
+      await input.waitFor();
+      await page.getByText("Connection interrupted.").waitFor({
+        state: "detached",
+      });
+      expect((await shown()).filter((s) => s.includes("loading"))).toEqual([]);
     });
   });
 
