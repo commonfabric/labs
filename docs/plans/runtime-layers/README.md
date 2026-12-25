@@ -113,7 +113,6 @@ change needs it.
 | 11.11 | A restored value keeps its author |  | D |  |
 | 12.2 | The server delivers addresses of parts |  |  | Only sessions with the feature `parts` |
 | 13.1 | A stored value has the readers of its place |  | A | Rows stored before keep their labels |
-| 15.5 | One function chooses rows for prediction |  |  |  |
 | 12.7a | A sub-pattern that fails loses only its place |  |  |  |
 | 10.1 | Draw a person, a role, a space | [labs#11033](https://github.com/commonfabric/labs/pull/11033) |  |  |
 | 8.1 | The read limit moves into the clearance | [labs#11075](https://github.com/commonfabric/labs/pull/11075) |  |  |
@@ -130,7 +129,7 @@ One after the other, because they edit the same file: `views.rs` and `links.rs`:
 | 12.1 | A press names where the control was drawn | 3.3 |  |  |
 | 1.2 | A page says why it did not open | 1.1 |  |  |
 | 9.3a | Work that waits in its own space needs no open page | [labs#11154](https://github.com/commonfabric/labs/pull/11154), [labs#11168](https://github.com/commonfabric/labs/pull/11168) |  | A call into another space still ends with the session of an agent until 9.3b |
-| 1.7 | An undo looks up the version that each row uses | [labs#11040](https://github.com/commonfabric/labs/pull/11040) |  | First a test that shows whether an update of a created pattern stops every undo in its space |
+| 1.7 | An undo looks up the version that each row uses | [labs#11040](https://github.com/commonfabric/labs/pull/11040) |  | Built. Rows whose label names the people of an input still refuse an undo, and an event on a branch cannot create an instance |
 | 1.3 | Only the kernel says `label` | 1.1 |  | Watch the count of faults in the log |
 | 6.2a | The label decides; requests count per person | 6.1 | specs#166 | Removes the field `sinks`, after `commonfabric/infra` has added `services` for every host |
 | 6.7 | The agent queue is the outbox | 6.1 |  | Look for stored requests in deployed `HarnessRequests` first |
@@ -231,7 +230,7 @@ One after the other, because they edit the same file: `calls.rs`: 3.6, 9.3b,
 | 3.9 | No lookup of a host name in WebKit | 3.7 |  | Try to get around it from a guest before it lands |
 | 11.10 | Adding people, publishing, following | 11.9, 10.2 | D, B | An invitation that would show a narrower revision is refused unless the control names it |
 | 10.4 | The sidebar shows Home | 10.3, 9.2, 12.1, 12.3 | B | Deploy it when no Home records an unfinished join or leave |
-| 15.6 | The repeated check becomes a test | 15.5, 1.5, measurement |  | Afterwards the server no longer catches a mistake in choosing rows |
+| 15.6 | The repeated check becomes a test | 1.5, measurement |  | Afterwards the server no longer catches a mistake in choosing rows |
 | 4.4, 4.5 | One read; close the old way | 4.2, 4.3 | specs#50 | No refusal and no leak depends on them |
 
 ### Step 7: other servers, and what follows the rest
