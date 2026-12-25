@@ -713,10 +713,18 @@ describe("loadingNotice()", () => {
         }
       },
     });
-    const app = { after: (line: { textContent: string }) => lines.add(line) };
+    const app = {
+      textContent: "",
+      after: (line: { textContent: string }) => lines.add(line),
+      querySelector: () => null,
+    };
     return {
       app: app as unknown as HTMLElement,
-      draw: () => changed(),
+      addTheme: () => changed(),
+      draw() {
+        app.textContent = "Three plants";
+        changed();
+      },
       status: () =>
         [...lines].map(({ role, textContent }) => role + ": " + textContent),
       [Symbol.dispose]: restore,
@@ -742,6 +750,35 @@ describe("loadingNotice()", () => {
     page.draw();
     time.tick(1000);
     expect(page.status()).toEqual([]);
+  });
+
+  it("stays while the mounted pattern has drawn nothing", () => {
+    using time = new FakeTime();
+    using page = emptyPage();
+    {
+      using notice = loadingNotice(page.app);
+      page.addTheme();
+      notice.keepUntil(new Promise(() => {}));
+    }
+    time.tick(500);
+    expect(page.status()).toEqual(["status: Loading…"]);
+    page.draw();
+    expect(page.status()).toEqual([]);
+  });
+
+  it("goes away when a pattern settles without content or closes", async () => {
+    using _time = new FakeTime();
+    using page = emptyPage();
+    for (const settled of [Promise.resolve(), Promise.reject(new Error())]) {
+      {
+        using notice = loadingNotice(page.app);
+        notice.keepUntil(settled);
+      }
+      expect(page.status()).toHaveLength(1);
+      await settled.catch(() => {});
+      await Promise.resolve();
+      expect(page.status()).toEqual([]);
+    }
   });
 
   it("goes away when opening the page ends without content", () => {
