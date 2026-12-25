@@ -1962,8 +1962,25 @@ impl Live {
         unavailable_instance(world, plan, id, interface, audience, reason);
     }
 
-    /// Why an event cannot use the instance `target` that its argument names.
-    /// One in a space that is closed is there once the space reopens.
+    /// Withholds the values of an instance whose space is closed, so that an
+    /// event waits only if it reads one. Returns false if the space is not
+    /// closed.
+    pub(super) fn withhold(
+        &self,
+        world: &mut World,
+        plan: &ExecutablePlan,
+        edge: (Id, InterfaceId, commonfabric_core_kernel::TimedLabel),
+        external: Option<commonfabric_core_store::instances::ExternalInstance>,
+    ) -> bool {
+        let closed = matches!(self.absence(external), UnavailableReason::Syncing);
+        if closed {
+            self.without_projection(world, plan, edge, external);
+        }
+        closed
+    }
+
+    /// Why an event cannot use the instance `target` whose address its argument
+    /// gives. One in a space that is closed is there once the space reopens.
     pub(super) fn unprojected(
         &self,
         target: Option<commonfabric_core_store::instances::ExternalInstance>,

@@ -1286,17 +1286,19 @@ export const View = pattern((s:PatternState<State>)=>{
 });
 "#;
 
-/// SERVER-36. What the server answers to events that name an instance in a
-/// space that it cannot open.
+/// SERVER-36. An event can store a reference to an instance in a space that the
+/// server cannot open. One that reads a value from there waits.
 #[tokio::test]
-async fn an_event_names_an_instance_in_a_closed_space() {
+async fn an_event_stores_a_reference_to_an_instance_in_a_closed_space() {
     let mut spaces = Spaces::with(BOARD, KEEPER).await;
     let (space, instance) = spaces.board;
     let instance = Id::from_bytes(instance);
     let handle = *ExternalInstance { space, instance }.handle().as_bytes();
     let file = spaces.file(spaces.board);
     let aside = file.with_extension("aside");
-    let obstruct = |_: &Spaces| {
+    let obstruct = |s: &Spaces| {
+        // The view stores a number of the board where more people can read it.
+        s.open(s.board);
         std::fs::rename(&file, &aside).unwrap();
         std::fs::create_dir(&file).unwrap();
     };
@@ -1315,29 +1317,30 @@ async fn an_event_names_an_instance_in_a_closed_space() {
         _ => (field.id, Argument::Text("Note".into())),
     });
     let entry = Argument::Record(entry.collect());
-    let events = [
-        ("look", spaces.exported("look", [])),
+    let look = spaces.exported("look", []);
+    let stores = [
         (
             "choose",
             spaces.exported("choose", [Argument::Handle(handle)]),
         ),
         ("keep", spaces.exported("keep", [entry])),
     ];
-    let mut answers = vec![];
-    for (name, event) in &events {
-        let frame = invoke(&mut page, event.clone()).await;
-        let reply = frame.replies.first().unwrap_or(&frame.outcomes[0]);
-        answers.push((*name, reply.kind.clone()));
+    let first = invoke(&mut page, look.clone()).await;
+    let answer = &first.replies.first().unwrap_or(&first.outcomes[0]).kind;
+    assert!(matches!(answer, Outcome::Busy { .. }), "{answer:?}");
+    for (name, event) in stores {
+        // Sending the event again finds the first outcome.
+        for _ in 0..2 {
+            let frame = invoke(&mut page, event.clone()).await;
+            let answer = &frame.replies.first().unwrap_or(&frame.outcomes[0]).kind;
+            assert_eq!(refused(answer), None, "{name}: {answer:?}");
+        }
     }
-    let busy = |(_, outcome): &(&str, Outcome)| matches!(outcome, Outcome::Busy { .. });
-    assert!(answers.iter().all(busy), "{answers:#?}");
 
     std::fs::remove_dir(&file).unwrap();
     std::fs::rename(&aside, &file).unwrap();
-    for (name, event) in events {
-        let outcome = reply(&mut page, event).await;
-        assert_eq!(refused(&outcome), None, "{name}: {outcome:?}");
-    }
+    let looked = reply(&mut page, look).await;
+    assert_eq!(refused(&looked), None, "{looked:?}");
     for (name, count) in [("chosen", 1.0_f64), ("kept", 1.0), ("seen", 1.0)] {
         let view = export(&spaces.view_shape, name).id;
         let shown = read_rows(&mut spaces.tab, spaces.view, view).await;
