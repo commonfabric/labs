@@ -1350,8 +1350,15 @@ impl Live {
                         rejected(ReasonClass::Policy),
                         false,
                     ),
-                    (Ok((mut overlay, _, _)), Some((view, _))) => {
+                    (Ok((mut overlay, _, effects)), Some((view, _))) => {
                         let id = view.branch_id;
+                        // A space has one dictionary of labels for the main line
+                        // and its branches.
+                        if !effects.staged_labels.is_empty() {
+                            let (mut store, resume) = self.core.pause_rows()?;
+                            record_classes(&mut store, &effects.staged_labels)?;
+                            self.core = resume(store)?;
+                        }
                         // Contextual rows move into the branch log below. Session
                         // edits have already been removed from the overlay.
                         let writes_rows =
@@ -3642,10 +3649,6 @@ impl Execution<'_> {
             if let Some(id) = classes.find_class(shape) {
                 return Ok(id);
             }
-            // Branches record rows without installing staged classes.
-            if installed.branch.is_some() {
-                return Err(ReasonClass::Policy);
-            }
             let mut staged = staged_labels.borrow_mut();
             let index = staged.iter().position(|v| v == shape).unwrap_or_else(|| {
                 staged.push(shape.clone());
@@ -4217,19 +4220,17 @@ impl Execution<'_> {
         }
         if installed.branch.is_some() {
             for request in requests.drain(..) {
-                let denied = |_| ReasonClass::Policy;
-                let left = classes
-                    .label(request.request_label)
-                    .ok_or(ReasonClass::Policy)?
-                    .clone();
-                let right = classes
-                    .label(request.branch_label)
-                    .ok_or(ReasonClass::Policy)?
-                    .clone();
-                let joined = classes.join(&left, &right).map_err(denied)?;
-                let label = classes
-                    .class_id(joined.class_id())
-                    .ok_or(ReasonClass::Policy)?;
+                let first = classes.next_class(0).map_err(|_| ReasonClass::Policy)?;
+                let joined = {
+                    let staged = staged_labels.borrow();
+                    let shape = |id: u32| {
+                        let new = || staged.get(id.checked_sub(first)? as usize);
+                        classes.class_shape(id).or_else(new)
+                    };
+                    let asked = shape(request.request_label).ok_or(ReasonClass::Policy)?;
+                    asked.join(shape(request.branch_label).ok_or(ReasonClass::Policy)?)
+                };
+                let label = stage(&joined)?;
                 if !classes.grant(&request.grant).is_some_and(|grant| {
                     grant.kind == "send"
                         && grant.resource == request.sink_id
