@@ -1786,6 +1786,46 @@ impl<T> Kept<T> {
 /// Results by instance, and by whether the instance was composed alone.
 type KeptInstances<T> = RefCell<BTreeMap<(Space, bool), Vec<Kept<T>>>>;
 
+/// Results whose labels are in the same dictionary.
+struct Results<T> {
+    by_instance: KeptInstances<T>,
+    /// The size of these results.
+    bytes: std::cell::Cell<usize>,
+    /// The size of all results that the read keeps now.
+    total: std::rc::Rc<std::cell::Cell<usize>>,
+    /// Whether one did not fit. A later one can hold that one, so none is kept.
+    closed: std::cell::Cell<bool>,
+}
+
+impl<T> Results<T> {
+    fn new(total: std::rc::Rc<std::cell::Cell<usize>>) -> Self {
+        Self {
+            by_instance: Default::default(),
+            bytes: Default::default(),
+            total,
+            closed: Default::default(),
+        }
+    }
+
+    /// Counts the size of another result. Returns whether it may be kept.
+    fn hold(&self, bytes: usize) -> bool {
+        let total = self.total.get().saturating_add(bytes);
+        if self.closed.get() || total > MAX_KEPT_BYTES {
+            self.closed.set(true);
+            return false;
+        }
+        self.total.set(total);
+        self.bytes.set(self.bytes.get() + bytes);
+        true
+    }
+}
+
+impl<T> Drop for Results<T> {
+    fn drop(&mut self) {
+        self.total.set(self.total.get() - self.bytes.get());
+    }
+}
+
 type Through = BTreeMap<(PlanHash, std::collections::BTreeSet<ViewId>), bool>;
 
 /// The levels from a page or an event down to the instance being read or drawn.
@@ -1810,7 +1850,7 @@ pub(crate) struct Trail {
     alone: bool,
     used: std::rc::Rc<Used>,
     /// Compositions whose labels are in the dictionary of this read.
-    kept: std::rc::Rc<KeptInstances<std::rc::Rc<Composed>>>,
+    kept: std::rc::Rc<Results<std::rc::Rc<Composed>>>,
     /// What each composition since the last start that has not ended yet has met
     /// so far.
     reaches: std::rc::Rc<RefCell<Vec<Reach>>>,
@@ -1824,8 +1864,6 @@ struct Used {
     /// The most levels that were open, and one more where an instance was left
     /// out because none was free.
     levels: std::cell::Cell<usize>,
-    /// The size of all results that this read has kept.
-    bytes: std::cell::Cell<usize>,
     /// Whether the views of a plan read through a reference.
     through: RefCell<Through>,
 }
@@ -1840,7 +1878,7 @@ impl Trail {
             crossed: false,
             alone: false,
             used: Default::default(),
-            kept: Default::default(),
+            kept: std::rc::Rc::new(Results::new(Default::default())),
             reaches: Default::default(),
         }
     }
@@ -1850,6 +1888,7 @@ impl Trail {
         Self {
             above: self.total(),
             used: self.used.clone(),
+            kept: std::rc::Rc::new(Results::new(self.kept.total.clone())),
             ..Self::outside()
         }
     }
@@ -1876,6 +1915,7 @@ impl Trail {
             levels: vec![instance],
             above: self.above + self.depth(),
             used: self.used.clone(),
+            kept: std::rc::Rc::new(Results::new(self.kept.total.clone())),
             ..Self::outside()
         }
     }
@@ -1947,7 +1987,7 @@ impl Trail {
     /// The same path for a composition whose labels are in another dictionary.
     fn apart(&self) -> Self {
         Self {
-            kept: Default::default(),
+            kept: std::rc::Rc::new(Results::new(self.kept.total.clone())),
             ..self.clone()
         }
     }
@@ -1965,16 +2005,6 @@ impl Trail {
             outer.met.extend(&reach.met);
             outer.cut.extend(&reach.cut);
         });
-    }
-
-    /// Counts the size of another kept result. Returns whether the read may keep it.
-    fn hold(&self, bytes: usize) -> bool {
-        let total = self.used.bytes.get().saturating_add(bytes);
-        let fits = total <= MAX_KEPT_BYTES;
-        if fits {
-            self.used.bytes.set(total);
-        }
-        fits
     }
 
     /// Returns the result for the instance at the end of this path, and calls
@@ -2040,14 +2070,13 @@ impl Trail {
     fn count(&self) -> Option<()> {
         if self.crossed || self.depth() > 0 {
             let count = self.used.indirect.get();
+            self.used.indirect.set(count.saturating_add(1));
             if count >= MAX_INDIRECT {
                 if count == MAX_INDIRECT {
                     crate::exec_core::diagnostics::left_out(&self.levels[0], MAX_INDIRECT);
-                    self.used.indirect.set(count + 1);
                 }
                 return None;
             }
-            self.used.indirect.set(count + 1);
         }
         Some(())
     }
@@ -2058,9 +2087,9 @@ impl Trail {
         self.holds(1)
     }
 
-    /// Whether the count can have left an instance out.
+    /// Whether the count has left an instance out.
     fn full(&self) -> bool {
-        self.used.indirect.get() >= MAX_INDIRECT
+        self.used.indirect.get() > MAX_INDIRECT
     }
 
     /// Goes to an application of the same instance.
@@ -2122,8 +2151,8 @@ impl Execution<'_> {
         // A frame that has read a withheld member withholds all that is read of
         // it later.
         let usable = |c: &std::rc::Rc<Composed>| c.frame.world.withheld.read().is_none();
-        let fits = |c: &std::rc::Rc<Composed>| below.hold(c.bytes);
-        below.once(trail, &below.kept, usable, fits, || {
+        let fits = |c: &std::rc::Rc<Composed>| below.kept.hold(c.bytes);
+        below.once(trail, &below.kept.by_instance, usable, fits, || {
             let mut current = self.composed(peer, installed, true, labels, &below)?;
             let frame = current.frame(installed.hash);
             *labels = current.labels;
@@ -2211,11 +2240,43 @@ fn a_read_keeps_a_result_only_if_it_fits() {
         assert_eq!(found, Some(expected));
     }
 
-    // Everything that belongs to the read counts together.
-    assert!(trail.hold(MAX_KEPT_BYTES - 1));
-    assert!(!trail.apart().hold(2));
-    assert!(trail.restart([2; 32]).hold(1));
-    assert!(!trail.hold(1));
+    // Everything that belongs to the read counts together, for as long as it is
+    // kept.
+    let next = trail.restart([2; 32]);
+    assert!(trail.kept.hold(MAX_KEPT_BYTES - 2));
+    assert!(next.kept.hold(1));
+    assert!(trail.apart().kept.hold(1));
+    assert!(trail.apart().kept.hold(1));
+    drop(next);
+    assert!(trail.kept.hold(2));
+
+    // What comes after a result that did not fit can hold that result.
+    let next = trail.apart();
+    assert!(!next.kept.hold(1));
+    drop(trail);
+    assert_eq!(next.kept.total.get(), 0);
+    assert!(!next.kept.hold(1));
+    assert!(next.apart().kept.hold(1));
+}
+
+#[test]
+fn a_read_keeps_a_result_that_is_whole_at_the_last_count() {
+    let trail = Trail::new([0; 32]).enter([1; 32]).unwrap();
+    let kept = KeptInstances::default();
+    let next = trail.follow([2; 32]).unwrap();
+    trail.used.indirect.set(MAX_INDIRECT - 1);
+    for _ in 0..2 {
+        let found = next.once(&trail, &kept, |_| true, |_| true, || Some(2));
+        assert_eq!(found, Some(2));
+    }
+
+    // Instance 3 cannot read instance 4 here, but another path may.
+    let next = trail.follow([3; 32]).unwrap();
+    trail.used.indirect.set(MAX_INDIRECT - 1);
+    let compose = || Some(next.enter([4; 32]).map_or(0, |_| 4));
+    let found = next.once(&trail, &kept, |_| true, |_| true, compose);
+    assert_eq!(found, Some(0));
+    assert!(!kept.borrow().contains_key(&([3; 32], false)));
 }
 
 /// Reads instance 0 of instances that refer to each other as `edges` say, with
@@ -2315,8 +2376,9 @@ fn a_trail_starts_outside_and_counts_on_in_another_space() {
     away.used.indirect.set(MAX_INDIRECT - 1);
     assert!(!away.full());
     assert!(away.enter([1; 32]).is_some());
-    assert!(away.full());
+    assert!(!away.full());
     assert!(away.enter([1; 32]).is_none());
+    assert!(away.full());
     assert!(away.leave([3; 32]).is_none());
 
     // A part of the page starts outside again, with the same count.
@@ -2562,6 +2624,7 @@ impl Live {
                             audience,
                             reason,
                         );
+                        self.withhold_busy(&mut host.world, id, external);
                     }
                 }
             }
@@ -2570,7 +2633,7 @@ impl Live {
     }
 
     /// Why an instance that a view could not project has no values.
-    fn absence(
+    pub(super) fn absence(
         &self,
         external: Option<commonfabric_core_store::instances::ExternalInstance>,
     ) -> UnavailableReason {
@@ -2581,6 +2644,29 @@ impl Live {
         let busy = self.application.busy_sources.borrow();
         let remote = self.application.remote.borrow();
         remote.absence(&directory, &target, &busy)
+    }
+
+    /// Withholds an instance that could not be loaded from a request to a service
+    /// if that can be because a space is in use. For an instance of this space it
+    /// is one that the instance reads.
+    fn withhold_busy(
+        &self,
+        world: &mut World,
+        id: Id,
+        external: Option<commonfabric_core_store::instances::ExternalInstance>,
+    ) {
+        let worker = &self.application;
+        if !worker.remote.borrow().request {
+            return;
+        }
+        let busy = worker.busy_sources.borrow();
+        let space = match external {
+            Some(address) => busy.get(&address.space),
+            None => busy.first(),
+        };
+        if let Some(&space) = space {
+            world.withheld.instance(id, space);
+        }
     }
 
     pub(super) fn compose_projection(
@@ -2724,6 +2810,7 @@ impl Live {
                         Err(reason) => {
                             let world = &mut host.world;
                             unavailable_instance(world, &d.plan, id, interface, audience, reason);
+                            self.withhold_busy(&mut host.world, id, external);
                         }
                     }
                     current.home_inputs.extend(
@@ -2810,6 +2897,7 @@ impl Live {
                     let reason = UnavailableReason::Error;
                     let known = existence.clone();
                     unavailable_instance(&mut host.world, &d.plan, id, interface, known, reason);
+                    self.withhold_busy(&mut host.world, id, None);
                     program
                         .external_arguments(id, interface, &mut current.labels, &mut host.world)
                         .ok()?;
@@ -2928,6 +3016,7 @@ impl Live {
                                     &audience,
                                     reason,
                                 );
+                                self.withhold_busy(&mut host.world, id, None);
                                 continue;
                             };
                             current.provider_expiry.include(projection.expiry);
@@ -4138,15 +4227,24 @@ pub(super) fn model_registry(
         fn accepts(&self, bytes: &[u8]) -> bool {
             bytes.starts_with(br#"{"prompt":"Note"#)
         }
-        fn send(&mut self, _: Delivery<'_>) -> Reply {
+        fn send(&mut self, request: Delivery<'_>) -> Reply {
             self.0 += 1;
-            let text = if self.0 == 1 { "done" } else { "second" };
+            let text = match self.0 {
+                _ if request.bytes.starts_with(br#"{"prompt":"Note again""#) => "renamed",
+                1 => "done",
+                _ => "second",
+            };
             Reply::Immediate(Ok(
                 serde_json::to_vec(&serde_json::json!({"text":text})).unwrap()
             ))
         }
         fn decodes(&self, bytes: &[u8]) -> bool {
-            matches!(bytes, br#"{"text":"done"}"# | br#"{"text":"second"}"#)
+            [
+                &br#"{"text":"done"}"#[..],
+                br#"{"text":"second"}"#,
+                br#"{"text":"renamed"}"#,
+            ]
+            .contains(&bytes)
         }
     }
     registry.register(
@@ -4303,6 +4401,14 @@ enum Check {
     Diamond,
     Triangle,
     Between,
+    /// A page with a request and the title of a note in another space, which can be
+    /// private to the reader. The request `reads` the title or has a text of its
+    /// own. The service is `admitted` if it may have a private title.
+    Prompt {
+        private: bool,
+        admitted: bool,
+        reads: bool,
+    },
     /// Presses `verb` while another request uses the person's home.
     Home {
         verb: &'static str,
@@ -4355,6 +4461,52 @@ fn a_busy_source_does_not_hold_back_what_a_press_left_in_the_tab() {
 async fn a_rule_does_not_separate_what_a_press_left_in_the_tab_from_its_outcome() -> HostResult<()>
 {
     foreign_windows(RENAMED, Check::Press { rule: true }).await
+}
+
+/// The prompt is the title of an instance in another space. A new title asks
+/// again, also if that space is in use when the request is to be sent. A person
+/// who may not read the title gets no page and causes no request.
+#[tokio::test]
+async fn a_request_can_read_an_instance_of_another_space() -> HostResult<()> {
+    let leaf = r#"
+import {pattern, handler, type PatternState, type Default} from "@commonfabric/pattern-language";
+type State={name:Default<string,"Note">};
+const rename=handler<void,State>((_,s)=>{s.name="Note again";});
+export const Note=pattern((s:PatternState<State>)=>({rename:rename(s),title:s.name}));
+"#;
+    // The page also shows the title if its request does not read it. Such a
+    // request does not wait for the other space.
+    for reads in [true, false] {
+        let check = Check::Prompt {
+            private: false,
+            admitted: true,
+            reads,
+        };
+        foreign_windows(leaf, check).await?;
+    }
+    Ok(())
+}
+
+/// The title keeps its label on the way into the page of another space. A
+/// service that may not have it gets no request, and the page reads why.
+#[tokio::test]
+async fn a_private_title_of_another_space_goes_only_to_a_service_that_may_have_it() -> HostResult<()>
+{
+    let leaf = r#"
+import {pattern, type PatternState, type Default, type PerSpace, type Confidential, type CurrentPrincipal} from "@commonfabric/pattern-language";
+type Private<T>=Confidential<T,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;
+type State={name:PerSpace<Private<Default<string,"Note">>>};
+export const Note=pattern((s:PatternState<State>)=>({title:s.name}));
+"#;
+    for admitted in [false, true] {
+        let check = Check::Prompt {
+            private: true,
+            admitted,
+            reads: true,
+        };
+        foreign_windows(leaf, check).await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -5116,7 +5268,185 @@ export const Rooms = pattern((s:PatternState<State>)=>{
         server.await??;
         return Ok(());
     }
-    if matches!(check, Check::Between | Check::Press { .. }) {
+    if matches!(
+        check,
+        Check::Between | Check::Prompt { .. } | Check::Press { .. }
+    ) {
+        if let Check::Prompt {
+            private,
+            admitted,
+            reads,
+        } = check
+        {
+            use commonfabric_core_store::{members::Subject, schema::Role};
+            let mut code = r#"
+import {pattern, generateText, type PatternState, type InstanceRef} from "@commonfabric/pattern-language";
+export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>{
+    const answer=generateText({prompt:s.card.title});
+    return {title:answer.result??answer.error??"Waiting"};
+});
+"#
+            .to_string();
+            if !reads {
+                code = code
+                    .replace("prompt:s.card.title", "prompt:\"Note alone\"")
+                    .replace("title:answer", "title:s.card.title===\"\"?\"\":answer");
+            }
+            let (page, lock) = install_bound(&mut client, 20, &code, &note).await?;
+            let Some(Entity::Row(instance)) = page.entity() else {
+                panic!()
+            };
+            let hash = client.describe_labeled(&page).await?.plan_hash;
+            let reader = commonfabric_core_kernel::Atom::User(key(1).did().to_string());
+            let ceiling = match private && admitted {
+                true => vec![vec![reader]],
+                false => vec![],
+            };
+            shared.turn(space(&page)?).await?.slot.update(|mut live| {
+                let mut store = live.core.into_store()?;
+                store.set_member(Subject::Everyone, Some(Role::Reader))?;
+                LabelStore::open(&store)?.write(&mut store, |tx| tx.record_grant(send_grant()))?;
+                live.core =
+                    commonfabric_core_exec::space_instance::SpaceInstance::open(store, false)?;
+                if reads {
+                    configure_demand(&mut live, hash, *instance, ceiling)?;
+                }
+                Ok(live)
+            })?;
+            let requests = |live: &mut Live| -> HostResult<usize> {
+                let assets = live.application.assets(live.core.store(), hash)?;
+                let plan = assets.entries[&hash].installed.verified();
+                let rule = plan.rules.keys().next().unwrap();
+                let relation = RelationKey {
+                    lineage: plan.header.lineage,
+                    relation: RelationId(rule.0),
+                };
+                let rows = live.core.store().read(|s| s.scan_relation(relation))?;
+                Ok(rows.len())
+            };
+
+            // This person may read the space of the page and not the note. They
+            // get no page, and nothing is sent.
+            let view = lock.views.active["entry#Page.title"];
+            let subscribe = ClientMessage::Subscribe(SubscribeMessage {
+                sub_id: 1,
+                request_id: 42,
+                space: space(&page)?.to_vec(),
+                instance: instance.to_vec(),
+                view,
+                parameters: vec![],
+                window: ViewWindow {
+                    cursor: vec![],
+                    count: 10,
+                },
+                held_plan_hashes: vec![],
+                positions: None,
+                include_changes: false,
+                session_values: vec![],
+            });
+            let mut other = socket::authenticate_url(format!("{endpoint}/ws"), 2).await;
+            let first = exchange(&mut other, subscribe.encode()?).await;
+            let ServerMessage::Refusal(refusal) = first else {
+                panic!("{first:?}")
+            };
+            assert_eq!(refusal.reason, crate::protocol::Refusal::NotFound);
+            shared.turn(space(&page)?).await?.slot.update(|live| {
+                let mut live = live.activate_missing(&shared.policy)?;
+                assert_eq!(requests(&mut live)?, 0);
+                shared.finish_sources(&mut live)?;
+                Ok(live)
+            })?;
+            drop(other);
+
+            // Now only the label that the pattern declares can keep the title from
+            // the service.
+            shared.turn(space(&note)?).await?.slot.update(|mut live| {
+                let mut store = live.core.into_store()?;
+                store.set_member(Subject::Everyone, Some(Role::Reader))?;
+                live.core =
+                    commonfabric_core_exec::space_instance::SpaceInstance::open(store, false)?;
+                Ok(live)
+            })?;
+            async fn answered(reader: &mut socket::Socket, text: &str) {
+                let wait = std::time::Duration::from_secs(30);
+                let update = async {
+                    loop {
+                        let ServerMessage::Frame(frame) = socket::receive(reader).await else {
+                            panic!("Expected a new title")
+                        };
+                        if frame.deltas.iter().any(|d| has_text(&d.delta, true, text)) {
+                            break;
+                        }
+                    }
+                };
+                tokio::time::timeout(wait, update).await.expect(text);
+            }
+            let reader = socket::authenticate_url(format!("{endpoint}/ws"), 1).await;
+            let (mut reader, first) = socket::subscription(
+                reader,
+                space(&page)?.to_vec(),
+                instance.to_vec(),
+                false,
+                view,
+            )
+            .await;
+            // The answer can arrive before the page has its first rows.
+            let expected = if admitted { "done" } else { "Denied" };
+            if reads && !has_text(&first.rows, false, expected) {
+                answered(&mut reader, expected).await;
+            }
+            if private {
+                let mut turn = shared.turn(space(&page)?).await.unwrap();
+                let live = turn.slot.live.as_mut().unwrap();
+                assert_eq!(requests(live)?, usize::from(admitted));
+                drop(turn);
+                stop.cancel();
+                server.await??;
+                return Ok(());
+            }
+
+            let mut consumer = shared.turn(space(&page)?).await.unwrap();
+            let rename = parse_lenient(&format!("{note}/rename"), None)?;
+            let reply = client
+                .call(&rename, json!({}), [60; 32], &mut |_| Ok(false))
+                .await?;
+            assert_eq!(reply["status"], "committed", "{reply}");
+            // The page reads the new title and asks again, or asks for the first
+            // time. Then the title that the page has kept is lost, and another
+            // user takes its space.
+            let leaf = space(&note)?;
+            let source = shared.turn(leaf).await.unwrap();
+            let mut held = None;
+            consumer.slot.update(|mut live| {
+                live.application.sources.get_mut().insert(leaf, source);
+                if !reads {
+                    configure_demand(&mut live, hash, *instance, vec![])?;
+                }
+                let mut live = live.refresh_home([leaf].into(), &shared.policy)?;
+                held = live.application.sources.get_mut().remove(&leaf);
+                shared.finish_sources(&mut live)?;
+                live.application.foreign.get_mut().clear();
+                Ok(live)
+            })?;
+            assert!(held.is_some());
+            consumer.slot.update(|live| {
+                let mut live = live.activate_missing(&shared.policy)?;
+                assert_eq!(live.held_demand().is_some(), reads);
+                assert_eq!(requests(&mut live)?, 1);
+                shared.finish_sources(&mut live)?;
+                Ok(live)
+            })?;
+            drop(held);
+            shared.deliver(consumer);
+            let (answer, count) = if reads { ("renamed", 2) } else { ("done", 1) };
+            answered(&mut reader, answer).await;
+            let mut turn = shared.turn(space(&page)?).await.unwrap();
+            assert_eq!(requests(turn.slot.live.as_mut().unwrap())?, count);
+            drop(turn);
+            stop.cancel();
+            server.await??;
+            return Ok(());
+        }
         if let Check::Press { rule } = check {
             use commonfabric_core_exec::{Datum, client as browser};
             use commonfabric_core_kernel::LabelDictionary;

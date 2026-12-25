@@ -62,8 +62,9 @@ permanent identifiers, and a reader and a writer agree by identifier
 | --- | --- | --- |
 | A new field with a default, a new relation, a new index | Nothing | No row. An index is built in background turns. |
 | A renamed field or relation | The lock entry | Nothing |
+| A required field becomes optional, except a `Text` that people edit together | Nothing | Nothing. Each stored value is valid for the optional field too. |
 | A removed field | Nothing | Nothing. The identifier is retired, and the column is dropped by a later maintenance turn. |
-| A field's type or meaning changes, which includes a new, removed or renamed field of a record inside its value; a relation is split or merged | A migration function | The affected rows, in logged batches |
+| A field's type or meaning changes, which includes a new, removed or renamed field of a record inside its value; an optional field becomes required; a relation is split or merged | A migration function | The affected rows, in logged batches |
 | A declared label tightens | No function for confidentiality. For a raised integrity floor, a verifying migration or a check at each read ([LABEL-53](08-labels-and-policy.md#grants-and-revocation)). | Row headers, in logged batches |
 | A declared label loosens | It is refused where the source loosens it. A runtime update may loosen it (LIFE-90) | No value has to be rewritten. The new declaration applies to stored rows too, and a label that a value has from other data stays |
 
@@ -412,7 +413,10 @@ that space's queue.
     the consumer is not upgraded in the same event;
   - an instance is linked to a field, or has a list from its creator, and the
     type of that field or the scope of the field or the list changes in a way
-    that the link or the instance does not accept (DATA-23);
+    that the link or the instance does not accept (DATA-23). An instance
+    accepts a field that is added to the rows of such a list if the field is
+    optional or has a default, unless a field of the row refers to the row's
+    own type;
   - the lock is missing, or the plan was compiled against another
     lock than the one the space's current plan extends;
   - a migration function fails verification;
@@ -444,8 +448,10 @@ that space's queue.
   server's log names the field. A removed field without such a default is
   unavailable. A view then shows the rest of the row (VIEW-79), and an event
   whose handler takes the row whole is refused. Where a table lacks an index
-  that the earlier plan declares, the instance reads the rows without it. It
-  never reads an index with another key.
+  that the earlier plan declares, the instance reads the rows without it. The
+  result, its order and its label are the ones that the index would give. It
+  never reads an index with another key. A row that the instance writes gets an
+  entry in each index of the installed plan.
 - **LIFE-16.** An upgrade of a space that holds real data is first run on a
   branch or on a writable copy, following
   [the rehearsal procedure](../../development/space-clone-rehearsal.md).
@@ -1055,8 +1061,9 @@ an outcome, a retry key, and a place in the batch log
   holds, each handler input, an empty value, and each text-matching rule of
   the original.
 - **T-LIFE-10. Migration cases.** Each case in the migration table passes.
-  After each save that adds or removes a field, an instance that still runs the
-  earlier plan shows its rows, and its handlers change and add some (LIFE-15).
+  After each save that adds or removes a field or an index, an instance that
+  still runs the earlier plan shows its rows, follows their changes in an open
+  view, and its handlers find, change and add some (LIFE-15).
 - **T-LIFE-11. Tools.** A tool's session reads only what its principal may
   read. A write by a tool has an ingress identifier and an outcome. The
   inspector's output for a space equals what the server reads for an
