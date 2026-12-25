@@ -1,6 +1,6 @@
 //! Reports execution sites without formatting application data or host errors.
 
-use super::{PlanHash, SubscribeMessage, ViewId};
+use super::{InputId, PlanHash, SubscribeMessage, ViewId};
 use commonfabric_core_exec::Refusal;
 use std::{error::Error, fmt};
 
@@ -109,6 +109,36 @@ pub(crate) fn provider(error: &(dyn Error + 'static)) {
     report(None, None, "composition", "provider", error);
 }
 
+/// Reports an instance that lacks what its reader requires (VIEW-80). The page
+/// shows only a gap.
+pub(crate) fn unfit(error: &super::composition::Unfit) {
+    eprintln!("{}", unfit_line(error.reader, error.provider));
+}
+
+fn unfit_line(reader: PlanHash, provider: PlanHash) -> String {
+    let short = |plan: PlanHash| crate::auth::hex(&plan.0[..6]);
+    format!(
+        "Instance unavailable plan={} provider={} reason=shape",
+        short(reader),
+        short(provider)
+    )
+}
+
+/// Reports a wish for another type than the one on offer (VIEW-79). The page
+/// shows only a gap. The line has the input's number and not the wished name,
+/// because not everyone who reads the log may read the pattern's source.
+pub(super) fn misfit(plan: PlanHash, input: InputId) {
+    eprintln!("{}", misfit_line(plan, input));
+}
+
+fn misfit_line(plan: PlanHash, input: InputId) -> String {
+    let hash = crate::auth::hex(&plan.0[..6]);
+    format!(
+        "Wish unavailable plan={hash} input={} reason=shape",
+        input.0
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,6 +158,14 @@ mod tests {
         assert_eq!(
             describe(&failure),
             "Execution refused phase=projection step=pack plan=abababababab view=1 error=Refused"
+        );
+        assert_eq!(
+            unfit_line(PlanHash([0xab; 32]), PlanHash([0xcd; 32])),
+            "Instance unavailable plan=abababababab provider=cdcdcdcdcdcd reason=shape"
+        );
+        assert_eq!(
+            misfit_line(PlanHash([0xab; 32]), InputId(3)),
+            "Wish unavailable plan=abababababab input=3 reason=shape"
         );
         let private = std::io::Error::other("private row value");
         assert_eq!(

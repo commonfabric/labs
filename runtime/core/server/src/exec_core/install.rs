@@ -122,25 +122,50 @@ impl DirectoryInputs {
             .filter(|(_, b)| matches!(b.source, Source::Reference(_)))
     }
 
-    pub fn reference_labels(&self) -> impl Iterator<Item = &FactoredLabel> {
-        self.references
-            .iter()
-            .flat_map(|refs| refs.values().map(|r| &r.label))
+    /// The labels of the linked values for one reader.
+    pub fn reference_labels(&self, reader: PrincipalId) -> Vec<Option<FactoredLabel>> {
+        let reader = subject(reader);
+        let references = self.references.iter().flat_map(|refs| refs.values());
+        references.map(|r| r.label(&reader)).collect()
     }
 
     pub fn available(&self) -> bool {
         self.references.is_some()
     }
 
-    pub fn readable(&self, principal: PrincipalId, labels: &LabelStore, time: u64) -> bool {
+    /// The members of the roles that `policies` use, unless a role has expired. They
+    /// are empty while the references of this instance cannot be resolved.
+    pub(super) fn members(
+        &self,
+        policies: &[&PolicyDef],
+        time: u64,
+    ) -> Option<&BTreeMap<InputId, Vec<String>>> {
+        self.references
+            .iter()
+            .all(|references| inputs::current(policies, references, time))
+            .then_some(&self.roles)
+    }
+
+    /// Whether a session may read the inputs. `person` is the one it reads for
+    /// (IDENT-24), whose access also counts for a linked value.
+    pub fn readable(
+        &self,
+        principal: PrincipalId,
+        person: Option<PrincipalId>,
+        labels: &LabelStore,
+        time: u64,
+    ) -> bool {
         let clearance = crate::describe::clearance_at(principal, labels, time);
+        let granted = person.map(|p| crate::describe::clearance_at(p, labels, time));
         let (Some(bindings), Some(references)) = (&self.bindings, &self.references) else {
             return false;
         };
+        let reader = subject(principal);
         bindings.iter().all(|(id, b)| match &b.source {
-            Source::Reference(_) => references
-                .get(id)
-                .is_some_and(|r| r.readable(&clearance, time)),
+            Source::Reference(_) => references.get(id).is_some_and(|r| {
+                let mut access = std::iter::once(&clearance).chain(&granted);
+                access.any(|c| r.readable(&reader, c, time))
+            }),
             _ => inputs::readable(b, labels, &clearance).is_some(),
         })
     }
@@ -149,11 +174,20 @@ impl DirectoryInputs {
         &self,
         snapshot: &binding::Snapshot<'_>,
         labels: &mut LabelStore,
+        assets: &PlanAssets,
         live: impl Fn(Id) -> bool,
     ) -> binding::Result<Option<inputs::References>> {
+        let plan = |hash| {
+            Ok(match assets.installed_plan(hash) {
+                Some(asset) => Some(Declared::Verified(asset.clone())),
+                None => snapshot
+                    .plan_bytes(hash)?
+                    .and_then(|bytes| declared(hash, &bytes)),
+            })
+        };
         let mut references = inputs::References::new();
         for (&input, binding) in self.external() {
-            let Some(reference) = inputs::reference(snapshot, labels, binding, &live)? else {
+            let Some(reference) = inputs::reference(snapshot, labels, binding, plan, &live)? else {
                 return Ok(None);
             };
             references.insert(input, reference);
@@ -226,6 +260,7 @@ impl DirectoryInputs {
     pub fn apply_references(
         &self,
         plan: &ExecutablePlan,
+        reader: PrincipalId,
         world: &mut commonfabric_core_exec::World,
         labels: &mut commonfabric_core_kernel::LabelDictionary,
     ) -> HostResult<()> {
@@ -233,7 +268,7 @@ impl DirectoryInputs {
             .references
             .as_ref()
             .ok_or("Instance input unavailable")?;
-        inputs::apply_references(plan, references, world, labels)
+        inputs::apply_references(plan, references, &subject(reader), world, labels)
             .ok_or("Invalid reference input")?;
         Ok(())
     }
@@ -294,7 +329,7 @@ pub(crate) fn installed(
 /// Reads the lock that the installed plan runs under. A release and a save
 /// can install one plan. The locks of a lineage extend each other (LIFE-2),
 /// so the later one is the one that extends the other.
-fn installed_lock(store: &Store, plan: PlanHash) -> HostResult<Option<PlanLock>> {
+pub(crate) fn installed_lock(store: &Store, plan: PlanHash) -> HostResult<Option<PlanLock>> {
     let parse = |bytes: &[u8]| -> HostResult<PlanLock> {
         PlanLock::parse(std::str::from_utf8(bytes)?).map_err(|_| "Invalid installed lock".into())
     };
@@ -555,6 +590,9 @@ impl BrowserBindings {
             {
                 continue;
             }
+            if self.assets.refused.contains_key(&instance.plan) {
+                continue;
+            }
             let plan = self
                 .assets
                 .root(instance.plan)
@@ -613,8 +651,9 @@ impl BrowserBindings {
                     Some(labels) => labels,
                     None => labels.insert(LabelStore::open(store)?),
                 };
-                directory.references =
-                    store.read(|s| directory.resolve(s, labels, |id| space.live_instance(id)))?;
+                directory.references = store.read(|s| {
+                    directory.resolve(s, labels, &self.assets, |id| space.live_instance(id))
+                })?;
                 for (_, binding) in directory.external() {
                     if let Source::Reference(edge) = &binding.source {
                         self.reference_consumers
@@ -695,7 +734,7 @@ impl BrowserBindings {
                 .as_mut()
                 .ok_or("Missing directory inputs")?;
             directory.references = store.read(|s| {
-                directory.resolve(s, labels, |id| {
+                directory.resolve(s, labels, &self.assets, |id| {
                     self.directory_instances
                         .as_ref()
                         .is_some_and(|live| live.contains(&id))
@@ -747,6 +786,7 @@ impl BrowserBindings {
             .into_iter()
             .map(|r| r.lineage)
             .filter(|lineage| !installations.values().any(|s| s.lineage == *lineage))
+            .filter(|lineage| !self.assets.refused.values().any(|l| l == lineage))
             .collect::<BTreeSet<_>>();
         for lineage in omitted {
             // A configured installation always needs its own descriptor in the

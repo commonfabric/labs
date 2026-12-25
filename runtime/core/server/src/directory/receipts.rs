@@ -249,10 +249,14 @@ impl super::Directory {
                     let Some(events) = Branch::receipt_events(s, actor, id)? else {
                         return Ok(JournalRead::Changed);
                     };
-                    Ok(JournalRead::Resolved(
-                        branch_installation_receipt(&events, actor, &event)?
-                            .map_or(BranchOutcome::NotFound(0), BranchOutcome::Install),
-                    ))
+                    let receipt = match branch_installation_receipt(&events, actor, &event) {
+                        // This build does not decode the plan that was saved.
+                        Err(binding::Error::Plan(_)) => BranchOutcome::Denied,
+                        receipt => {
+                            receipt?.map_or(BranchOutcome::NotFound(0), BranchOutcome::Install)
+                        }
+                    };
+                    Ok(JournalRead::Resolved(receipt))
                 })
                 .await?
             } else {
@@ -417,6 +421,12 @@ impl Live {
         receipt: &mut call::Outcome,
     ) -> HostResult<()> {
         let mut label = commonfabric_core_kernel::Label::default();
+        if super::requests::is_verb(handler) {
+            match super::requests::observed(self, peer, &receipt.disposition)? {
+                Some(observed) => label = observed,
+                None => receipt.disposition = call::Disposition::Undisclosed,
+            }
+        }
         if handler == SpaceVerbId::Instantiate as u32
             && let call::Disposition::Committed {
                 result: call::Shown::Value(Value::Bytes(bytes)),
@@ -444,12 +454,24 @@ impl Live {
         Ok(())
     }
 
+    /// Reads the position that the next change of the space follows.
+    pub(crate) fn read_position(&mut self) -> HostResult<()> {
+        let mut reader = self.core.store().reader()?;
+        self.position = reader.read(|s| Ok(s.image_positions()?.space_position + 1))?;
+        Ok(())
+    }
+
     fn space_handler(&self, digest: [u8; 32]) -> Option<u32> {
         SPACE_VERBS
             .into_iter()
             .map(|(_, v)| v as u32)
             .chain(
                 commonfabric_core_exec::space_instance::following::VERBS
+                    .iter()
+                    .map(|v| v.1 as u32),
+            )
+            .chain(
+                commonfabric_core_exec::space_instance::requests::VERBS
                     .iter()
                     .map(|v| v.1 as u32),
             )
@@ -749,15 +771,17 @@ impl Live {
                     }
                     AdminError::Refused(c) => c,
                     AdminError::Save(r) => r.class(),
+                    AdminError::History(
+                        history::Error::Undecoded(_) | history::Error::AmbiguousPlan(_),
+                    ) => ReasonClass::Unavailable,
                     _ => ReasonClass::Guard,
                 };
-                // Nothing is recorded for a busy provider, so the client can
-                // send the same event again.
+                // Nothing is recorded for a provider that cannot be read, so
+                // the client can send the same event again.
                 if class == ReasonClass::Unavailable
                     && !self.application.busy_sources.borrow().is_empty()
                 {
-                    let retry_after_ms = peer.limits.retry_after_ms;
-                    return Ok((Outcome::Busy { retry_after_ms }, previous));
+                    return Ok((self.before_admission(peer, class), previous));
                 }
                 if branch.is_some() || matches!(class, ReasonClass::Invalid | ReasonClass::NotFound)
                 {

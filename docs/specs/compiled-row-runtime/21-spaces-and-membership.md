@@ -228,7 +228,9 @@ struct MembershipChange {
   adds `lineages` and `instances`, and
   [Releases and following](25-releases-and-following.md#views-verbs-and-commands)
   adds `publications`, `releases`, and `follows`, with the verbs that
-  change them. None of those verbs is a reviewed action.
+  change them. [Effects and agents](10-effects-and-agents.md) adds `requests`,
+  the requests that the caller made to a harness of their own, with its verbs
+  (EFFECT-84). None of those verbs is a reviewed action.
 - **SPACE-17.** The space instance exports these verbs. Each is admitted
   only from an owner, except `leave`:
 
@@ -265,8 +267,13 @@ struct MembershipChange {
   the session anchor, the 32-byte `space_digest` (SPACE-1), the verb's
   permanent identifier, the digest of the event's arguments in the encoding
   of the `abi` crate, the client event identifier, the per-space event
-  sequence (`be64(event_seq)`, CLIENT-112), the time of the gesture, and the
-  kind of surface that showed the arguments. The tags are 1 for `shell`, 2
+  sequence (`be64(event_seq)`, CLIENT-112), the time of the gesture on the
+  device's clock, which is no more than `render_validity_ms` behind the
+  server's and no further ahead of it than
+  [CALL-6](20-invocation-and-outcomes.md) lets any event be, and the
+  kind of surface that showed the arguments. An answer to a challenge that
+  the server issued has the life of the challenge on the server's clock in
+  place of that bound. The tags are 1 for `shell`, 2
   for `terminal`, and 3 for `native` (proposed, pending Q22). No pre-flight
   `review` or `nonce` message is sent, and no space-instance verb carries a
   `sealed_burst` attachment ([CALL-2](20-invocation-and-outcomes.md): any
@@ -488,10 +495,11 @@ struct MembershipChange {
 - **T-SPACE-12. Evidence for a verb with no template.** For `grant`,
   `revoke`, `delete`, `invite`, and `recover`, an event whose evidence
   was signed over other arguments, over another verb, over another
-  space, under another session's anchor, outside the retry window,
-  replayed under a second client event identifier, or signed by a key that
+  space, under another session's anchor, outside the retry window, created
+  more than `render_validity_ms` ago (SPACE-25), replayed under a second client event identifier, or signed by a key that
   is not the session's signing key is refused, and each is refused again
-  after a restart. Changing the signed surface also fails. A native
+  after a restart. Changing the signed surface also fails. A `grant` from a
+  device whose clock is ahead by less than the bound of CALL-6 commits. A native
   confirmation of `grant`, `revoke`, `invite`, or `delete` commits in one
   message with zero pre-flight round trips and its log record retains
   `native` across reopening. For `delete`, the test reopens the final batch

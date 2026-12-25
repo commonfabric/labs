@@ -362,6 +362,13 @@ fn integrity_atoms() -> Vec<kernel::IntegrityAtom> {
             delegate: "did:key:agent".into(),
         },
         IntegrityAtom::PromptSlotInfluence(Box::new(influence())),
+        IntegrityAtom::PromptSlotBound(Box::new(kernel::CommandCapture {
+            kernel_name: "commonfabric-server".into(),
+            subject: "did:key:ada".into(),
+            surface: "bakery".into(),
+            event_id: "e1".into(),
+            value_digest: [3; 32],
+        })),
     ]
 }
 
@@ -384,6 +391,7 @@ fn integrity_variant(atom: &kernel::IntegrityAtom) -> &'static str {
         IntegrityAtom::RepresentsPrincipal { .. } => "represents_principal",
         IntegrityAtom::AuthoredFor { .. } => "authored_for",
         IntegrityAtom::PromptSlotInfluence(_) => "prompt_slot_influence",
+        IntegrityAtom::PromptSlotBound(_) => "prompt_slot_bound",
     }
 }
 
@@ -427,6 +435,7 @@ fn t_run_8_the_label_schema_admits_every_atom_the_kernel_writes() {
             "represents_principal",
             "authored_for",
             "prompt_slot_influence",
+            "prompt_slot_bound",
         ],
     );
 
@@ -737,9 +746,9 @@ fn t_run_8_a_record_that_names_another_schema_is_refused() {
     );
 
     // A later revision is kept as its writer stated it.
-    snapshot["schema"] = json!({ "name": "Snapshot", "revision": 7 });
+    snapshot["schema"] = json!({ "name": "Snapshot", "revision": 8 });
     let later: Snapshot = serde_json::from_str(&snapshot.to_string()).unwrap();
-    assert_eq!(later.schema.revision, 7);
+    assert_eq!(later.schema.revision, 8);
 }
 
 #[test]

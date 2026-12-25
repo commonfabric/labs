@@ -274,18 +274,30 @@ pub(in crate::directory) struct Prior {
     imports: Vec<(PlanHash, ExecutablePlan)>,
 }
 
+/// This build cannot compare any release with the running plan. That says
+/// nothing about the release, which a later build can install.
+#[derive(Debug)]
+struct Predecessor(PlanHash, String);
+
+impl std::fmt::Display for Predecessor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self(hash, reason) = self;
+        write!(
+            f,
+            "Cannot compare with plan {} ({reason})",
+            crate::auth::hex(&hash.0)
+        )
+    }
+}
+
+impl std::error::Error for Predecessor {}
+
 impl Prior {
     pub(in crate::directory) fn schema(
         &self,
     ) -> HostResult<commonfabric_core_verify::PlanSchema<'_>> {
         commonfabric_core_verify::PlanSchema::stored_bundle(&self.plan, self.hash, &self.imports)
-            .map_err(|e| {
-                format!(
-                    "Invalid predecessor schema for {} ({e})",
-                    crate::auth::hex(&self.hash.0)
-                )
-                .into()
-            })
+            .map_err(|e| Predecessor(self.hash, e.to_string()).into())
     }
 }
 
@@ -300,17 +312,15 @@ pub(in crate::directory) fn prior(
     let bytes = core
         .executable_bytes(saved.plan_hash)?
         .ok_or("Missing prior executable")?;
-    let plan = commonfabric_core_ir::plan::decode_executable(&bytes)?;
+    let plan = commonfabric_core_ir::plan::decode_executable(&bytes)
+        .map_err(|e| Predecessor(saved.plan_hash, e.to_string()))?;
     if plan.header.lineage != lineage {
         return Err("Wrong prior lineage".into());
     }
     Ok(Some(Prior {
-        imports: core.schema_imports(saved, &plan).map_err(|e| {
-            format!(
-                "Could not load predecessor imports for {} ({e})",
-                crate::auth::hex(&saved.plan_hash.0)
-            )
-        })?,
+        imports: core
+            .schema_imports(saved, &plan)
+            .map_err(|e| Predecessor(saved.plan_hash, e.to_string()))?,
         plan,
         hash: saved.plan_hash,
     }))
@@ -587,6 +597,15 @@ fn refused(view: &mut Stage, reason: String) {
     view.refusal = Some(reason);
 }
 
+/// Shows why a release was not installed. The release itself is refused only
+/// if this build could compare it with the running plan.
+fn not_installed(view: &mut Stage, error: &(dyn std::error::Error + Send + Sync + 'static)) {
+    refused(view, error.to_string());
+    if error.is::<Predecessor>() {
+        view.state = State::Unavailable;
+    }
+}
+
 fn acquire_turn(dir: &Shared, id: SpaceId) -> HostResult<crate::directory::create::Turn> {
     dir.following.runtime().handle.block_on(async {
         tokio::select! {
@@ -843,7 +862,7 @@ fn look(
                 }
                 return Ok(());
             }
-            Err(err) => refused(v, err.to_string()),
+            Err(err) => not_installed(v, &*err),
             Ok(None) => {}
         }
         if v.state == State::Refused {
@@ -870,7 +889,7 @@ fn look(
             }
             Err(e) => {
                 if let Some(v) = &mut view {
-                    refused(v, e.to_string())
+                    not_installed(v, &*e);
                 }
             }
             _ => {}

@@ -14,6 +14,12 @@ The WASM startup check fails above 150 ms locally. On shared GitHub Actions
 runners (`GITHUB_ACTIONS=true`) it allows five times that limit, 750 ms, to
 catch large regressions under load. Use local runs for performance measurements.
 
+The first page that Chrome opens on a machine can start several times slower
+than the next ones. The check therefore opens the page once before the launch
+that it measures, in a separate browser process with its own profile, and prints
+the times of that first launch after the words `first launch`. Only the second
+launch has to meet the limits.
+
 The cold profile measures three intervals from the first response byte.
 `startMs` ends when the dedicated worker first calls the WASM bridge
 (T-CLIENT-15). This is the startup gate. `deliveryMs` includes that call and the
@@ -503,21 +509,23 @@ names at most a supported property. The Rust JSX compiler accepts literal style
 attributes. For a state-dependent style, use a conditional view with a literal
 on each branch. The renderer also accepts a verified `Style` hole.
 
-Static SVG templates accept only geometry and literal presentation attributes.
-Links opening a new tab force `rel="noopener noreferrer"`. The `cf-markdown`
-display renders headings, emphasis, code, lists, quotes and HTTP(S) links
-through DOM constructors. Raw HTML remains text. The display wrappers
-`cf-theme`, `cf-screen`, `cf-card`, `cf-badge`, `cf-avatar`, `cf-profile-badge`,
-`cf-text` and `cf-heading` provide default styling and slots, and `cf-separator`
-draws a styled divider. `cf-chip` sends `cf-click` and `cf-remove` and
-`cf-list-item` sends `cf-click` without data a compiled handler reads, and a
-list item sends its `expanded` state with `cf-expand`. A compiled `cf-keybind`
-matches shortcuts that bubble to its parent. It ignores text entry even when
-`ignoreEditable` is false, events inside dialogs, and shortcuts while a modal
-dialog is open. `cf-collapsible` sends `open` with `cf-toggle`, and a resizable
-panel group lays out the panels and handles that joined it before it connected.
-The renderer's vocabulary is independent of the elements accepted by the native
-compiler.
+SVG templates accept only shapes, with the geometry, paint and accessibility
+attributes listed in `src/render/svg.ts`. An `Attribute` hole can fill each
+listed attribute except `role`. A refused value removes that attribute, and the
+issue names it in `declaration`. Links opening a new tab force
+`rel="noopener noreferrer"`. The `cf-markdown` display renders headings,
+emphasis, code, lists, quotes and HTTP(S) links through DOM constructors. Raw
+HTML remains text. The display wrappers `cf-theme`, `cf-screen`, `cf-card`,
+`cf-badge`, `cf-avatar`, `cf-profile-badge`, `cf-text` and `cf-heading` provide
+default styling and slots, and `cf-separator` draws a styled divider. `cf-chip`
+sends `cf-click` and `cf-remove` and `cf-list-item` sends `cf-click` without
+data a compiled handler reads, and a list item sends its `expanded` state with
+`cf-expand`. A compiled `cf-keybind` matches shortcuts that bubble to its
+parent. It ignores text entry even when `ignoreEditable` is false, events inside
+dialogs, and shortcuts while a modal dialog is open. `cf-collapsible` sends
+`open` with `cf-toggle`, and a resizable panel group lays out the panels and
+handles that joined it before it connected. The renderer's vocabulary is
+independent of the elements accepted by the native compiler.
 
 A trusted sink checks the policy on a `TrustedValue` before writing its string
 to a text or checked attribute destination. Only the core ABI or boundary

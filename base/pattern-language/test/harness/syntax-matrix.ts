@@ -67,12 +67,12 @@ export const syntaxMatrix: readonly SyntaxCase[] = [
   ),
   syntax(
     "ArrayLiteralExpression ElementAccessExpression SpreadElement ParenthesizedExpression",
-    expression("([1, ...[2, 3]][1])", 2),
+    expression("([1, ...[2, 3]][1]) ?? 0", 2),
   ),
   syntax(
     "ObjectBindingPattern ArrayBindingPattern BindingElement",
     expression(
-      "n + first + rest.length",
+      "n + (first ?? 0) + rest.length",
       5,
       "const { n } = { n: 2 }; const [first, ...rest] = [1, 3, 4];",
     ),

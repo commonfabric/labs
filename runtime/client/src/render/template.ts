@@ -11,7 +11,12 @@ import type {
   ValueShape,
 } from "./ir.ts";
 import { isFormDestination, writeAttribute } from "./sinks.ts";
-import { svgNamespace, svgTags, writeGeometry } from "./svg.ts";
+import {
+  computedGeometry,
+  svgNamespace,
+  svgTags,
+  writeGeometry,
+} from "./svg.ts";
 import { isUrlParameter } from "./url-parameter.ts";
 
 type Path = readonly number[];
@@ -53,6 +58,10 @@ interface EventTarget {
 
 interface RegionTarget {
   readonly path: Path;
+
+  /** Whether the region is inside a drawing. */
+  readonly drawing: boolean;
+
   readonly arms: ReadonlyMap<number, number>;
   readonly fallback?: number;
 }
@@ -82,10 +91,19 @@ interface Blueprint {
   readonly rejectedConstants: readonly (string | undefined)[];
 
   readonly regions: readonly RegionTarget[];
-  readonly lists: readonly { path: Path; windowId: number }[];
+  readonly lists: readonly {
+    path: Path;
+    windowId: number;
+
+    /** Whether the list is inside a drawing. */
+    drawing: boolean;
+  }[];
   readonly slots: readonly Path[];
   readonly events: readonly EventTarget[];
   readonly forms: readonly Path[];
+
+  /** Elements whose `aria-busy` the template sets. */
+  readonly busy: readonly Path[];
 
   /** Paths whose static transitions need a preference check on each clone. */
   readonly transitions: readonly Path[];
@@ -111,11 +129,15 @@ const BLOCKED_TAGS = new Set([
 /** A compilation failure whose message identifies a rejected destination. */
 export class TemplateCompileError extends Error {}
 
-/** Builds a reusable DOM blueprint and records the structural paths it owns. */
+/**
+ * Builds a reusable DOM blueprint and records the structural paths it owns. The
+ * nodes of a `drawing` are put inside an `svg` of another template.
+ */
 export function compileTemplate(
   document: DomHost,
   definition: TemplateDef,
   constants: ReadonlyMap<number, unknown>,
+  drawing = false,
 ): Blueprint {
   const template = document.createElement("template");
   const container = childContainer(template);
@@ -126,10 +148,11 @@ export function compileTemplate(
   const holes = new Map<HoleId, Target[]>();
   const properties: ConstantTarget[] = [];
   const regions: RegionTarget[] = [];
-  const lists: { path: Path; windowId: number }[] = [];
+  const lists: { path: Path; windowId: number; drawing: boolean }[] = [];
   const slots: Path[] = [];
   const events: EventTarget[] = [];
   const forms: Path[] = [];
+  const busy: Path[] = [];
   const transitions: Path[] = [];
   const guests: { path: Path; node: GuestNode; index: number }[] = [];
   const displays: DisplayTarget[] = [];
@@ -161,9 +184,9 @@ export function compileTemplate(
     surface?: ReviewSurface,
   ) {
     if (inSvg && node.kind === "Text" && !node.value.trim()) return;
-    if (inSvg && node.kind !== "Element" && node.kind !== "Fragment") {
-      throw new TemplateCompileError("SVG accepts only static geometry");
-    }
+    if (
+      inSvg && !["Element", "Fragment", "Region", "List"].includes(node.kind)
+    ) throw new TemplateCompileError("SVG accepts only shapes");
     const path = [...prefix, parent.childNodes.length];
     switch (node.kind) {
       case "Fragment":
@@ -183,11 +206,12 @@ export function compileTemplate(
           path,
           arms: new Map(node.arms),
           fallback: node.default,
+          drawing: inSvg,
         });
         parent.insertBefore(dom.createComment("region"), null);
         break;
       case "List":
-        lists.push({ path, windowId: node.windowId });
+        lists.push({ path, windowId: node.windowId, drawing: inSvg });
         parent.insertBefore(dom.createComment("list"), null);
         break;
       case "Application":
@@ -244,7 +268,10 @@ export function compileTemplate(
         }
         const svg = inSvg || lowerTag === "svg";
         if (svg && (component || !svgTags.has(tag) || node.events.size)) {
-          throw new TemplateCompileError("Invalid static SVG element");
+          throw new TemplateCompileError("Invalid SVG element");
+        }
+        if (!svg && svgTags.has(lowerTag)) {
+          throw new TemplateCompileError("SVG shape outside of an SVG");
         }
         const element = svg
           ? dom.createElementNS(svgNamespace, tag)
@@ -322,11 +349,16 @@ export function compileTemplate(
         let action: string | undefined;
         for (const [name, attribute] of attributes) {
           if (svg) {
-            if (
-              attribute.kind !== "Constant" ||
+            if (attribute.kind === "Hole") {
+              const sink = definition.holes.get(attribute.hole)?.sink;
+              if (sink?.kind !== "Attribute" || !computedGeometry(name)) {
+                throw new TemplateCompileError("Invalid SVG attribute");
+              }
+              addHole(attribute.hole, path, name);
+            } else if (
               !writeGeometry(element, name, constants.get(attribute.value))
             ) {
-              throw new TemplateCompileError("Invalid static SVG attribute");
+              throw new TemplateCompileError("Invalid SVG attribute");
             }
             continue;
           }
@@ -383,6 +415,7 @@ export function compileTemplate(
           }
           surface = { pattern, integrity: integrity.trim().split(/\s+/) };
         }
+        if (attributes.has("aria-busy")) busy.push(path);
         for (const [eventType, binding] of node.events) {
           const event = { path, eventType, ...eventInputs(binding) };
           if (binding.target.kind === "Reviewed") {
@@ -404,10 +437,11 @@ export function compileTemplate(
     }
   }
 
-  visit(definition.root, tree, []);
+  visit(definition.root, tree, [], drawing);
   return {
     tree,
     holes,
+    busy,
     constants: properties,
     guests,
     displays,

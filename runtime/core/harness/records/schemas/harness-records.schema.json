@@ -886,6 +886,42 @@
       "pattern": "^[a-z][a-z0-9-]*$",
       "type": "string"
     },
+    "CommandCapture": {
+      "additionalProperties": false,
+      "description": "Evidence that a person gave this text by a press.",
+      "properties": {
+        "event_id": {
+          "type": "string"
+        },
+        "kernel_name": {
+          "type": "string"
+        },
+        "subject": {
+          "type": "string"
+        },
+        "surface": {
+          "type": "string"
+        },
+        "value_digest": {
+          "items": {
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 32,
+          "minItems": 32,
+          "type": "array"
+        }
+      },
+      "required": [
+        "kernel_name",
+        "subject",
+        "surface",
+        "event_id",
+        "value_digest"
+      ],
+      "type": "object"
+    },
     "ComparedLabel": {
       "description": "One label a decision compared.",
       "properties": {
@@ -3412,6 +3448,18 @@
             "prompt_slot_influence"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "prompt_slot_bound": {
+              "$ref": "#/$defs/CommandCapture"
+            }
+          },
+          "required": [
+            "prompt_slot_bound"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -4518,6 +4566,15 @@
             "$ref": "#/$defs/ProfileName"
           },
           "type": "array"
+        },
+        "child_runs_at_once": {
+          "description": "How many child runs that only read may go on at the same time. Where the field is absent, four may (AGENT-13).",
+          "format": "uint32",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "context_replacement": {
           "$ref": "#/$defs/ContextReplacement",
@@ -7627,6 +7684,15 @@
             "$ref": "#/$defs/ProfileName"
           },
           "type": "array"
+        },
+        "child_runs_at_once": {
+          "description": "How many child runs that only read may go on at the same time. Where the field is absent, four may (AGENT-13).",
+          "format": "uint32",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "context_replacement": {
           "$ref": "#/$defs/ContextReplacement",

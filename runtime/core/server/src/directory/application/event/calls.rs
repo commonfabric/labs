@@ -11,6 +11,7 @@ use crate::{
         create::Shared,
         engine::{BrowserFrames, Engine},
         follow,
+        restore::Journal,
         routing::{RuleCause, RuleWriter},
         views::members_label,
     },
@@ -40,6 +41,7 @@ use commonfabric_core_store::{
     schema::Value as Stored,
     space::Provenance,
 };
+use commonfabric_core_verify::{PlanRejection, upgrade::Arguments};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -165,6 +167,8 @@ pub(in crate::directory::application) struct Outgoing {
 pub(in crate::directory::application) struct Settled {
     pub sequence: u64,
     pub signed: Option<SignedBy>,
+    /// Whether the outcome leaves open if the called verb ran.
+    pub unknown: bool,
 }
 
 /// A field of a call's argument, with the label of each value in it.
@@ -214,6 +218,12 @@ struct Call {
     /// The receipt to record if the called space commits.
     #[serde(with = "serde_bytes")]
     receipt: Vec<u8>,
+    /// What the person confirmed, if the event needed a reviewed press.
+    #[serde(default)]
+    evidence: Option<Vec<u8>>,
+    /// The review that the event used. It is consumed if the call commits.
+    #[serde(default)]
+    review: Option<[u8; 32]>,
 
     // The verb to call, in terms of the caller's own contract.
     #[serde(with = "serde_bytes")]
@@ -230,8 +240,9 @@ pub(in crate::directory) struct Delivery {
     /// Identifies the call in the called space, however often it is delivered.
     key: [u8; 32],
     call: Call,
-    /// The plan that made the call, whose contract the argument follows.
-    program: Option<super::super::compose::Program>,
+    /// The plan that made the call, whose contract the argument follows, or how
+    /// the call ends without it.
+    program: Result<super::super::compose::Program, Disposition>,
     maker: Option<Weak<Peer>>,
 }
 
@@ -265,16 +276,27 @@ impl Delivery {
 /// not, a class of reason that a direct call would show the same person.
 pub(in crate::directory) struct Answer {
     refusal: Option<Disposition>,
+
+    /// Whether the verb can have run although the call was refused.
+    unknown: bool,
     observation: Option<Label>,
 }
 
 impl Answer {
-    pub(in crate::directory) fn refused(class: ReasonClass) -> Self {
+    /// The answer to a call that changed nothing.
+    fn unchanged(refusal: Disposition) -> Self {
         Self {
-            refusal: Some(Disposition::Refused {
-                reason: call::Reason::new(class),
-            }),
+            refusal: Some(refusal),
+            unknown: false,
             observation: None,
+        }
+    }
+
+    pub(in crate::directory) fn refused(class: ReasonClass) -> Self {
+        let reason = call::Reason::new(class);
+        Self {
+            unknown: class == ReasonClass::Expired,
+            ..Self::unchanged(Disposition::Refused { reason })
         }
     }
 }
@@ -417,8 +439,8 @@ impl Execution<'_> {
     }
 
     /// Checks a handler's only change as a call into another space. Returns
-    /// `None` if it is not one. `plain` is false for an event that also
-    /// carries a review or a paired edit.
+    /// `None` if it is not one. `paired` is true for an event that also
+    /// carries an edit.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn outgoing(
         &self,
@@ -430,7 +452,7 @@ impl Execution<'_> {
         world: &World,
         home_inputs: &BTreeMap<InputId, Datum>,
         known: &BTreeMap<Id, ExternalInstance>,
-        plain: bool,
+        paired: bool,
         labels: &mut LabelDictionary,
     ) -> Result<Option<Outgoing>, ReasonClass> {
         let [entry] = run.changes.as_slice() else {
@@ -448,12 +470,12 @@ impl Execution<'_> {
         if self.core.is_some_and(|core| core.space_id() == to.space) {
             return Ok(None);
         }
-        // A branch, a rule, a review and an edit in the same event do not
-        // have a way to wait for another space yet.
+        // A branch, a rule and an edit in the same event do not have a way to
+        // wait for another space yet.
         let (Some(live), Input::Verb(peer, _, _, Origin::Live(_))) = (self.live, input) else {
             return Err(ReasonClass::Policy);
         };
-        if !plain || installed.branch.is_some() || self.request.is_some() {
+        if paired || installed.branch.is_some() || self.request.is_some() {
             return Err(ReasonClass::Policy);
         }
         live.application
@@ -724,17 +746,11 @@ impl Call {
         &self,
         source: &commonfabric_core_exec::VerifiedPlan,
         provider: &commonfabric_core_exec::VerifiedPlan,
-        row: TypeId,
+        received: Arguments<'_>,
         labels: &mut LabelDictionary,
     ) -> Option<Datum> {
-        let contract = source
-            .interface
-            .requires
-            .get(&InterfaceId(self.interface))?
-            .verbs
-            .get(&VerbId(self.verb))?;
-        let TypeDef::Row { fields: types } = &source.types[contract.argument_row_type.0 as usize]
-        else {
+        let sent = Arguments::required(source, InterfaceId(self.interface), VerbId(self.verb))?;
+        let TypeDef::Row { fields: types } = &source.types[sent.row.0 as usize] else {
             return None;
         };
         let mut values = PlanTable::new();
@@ -752,7 +768,8 @@ impl Call {
             values.insert(slot, value);
         }
         let label = labels.intern(self.label.clone()).ok()?;
-        member_argument(provider, row, &Datum::new(Value::Record(values), label)).ok()
+        let event = Datum::new(Value::Record(values), label);
+        member_argument(provider, sent, received, &event).ok()
     }
 
     fn target(&self) -> EventTarget {
@@ -983,7 +1000,7 @@ impl Live {
         message: &EventMessage,
         (queued, admitted_at_ms): (QueuedEvent, i64),
         signed: Option<SignedBy>,
-        call: Outgoing,
+        (call, review): (Outgoing, Option<[u8; 32]>),
         (receipt, effects): (EventOutcome, Effects),
         mut edits: Option<Edits>,
     ) -> HostResult<(Self, Option<Outcome>)> {
@@ -1031,6 +1048,8 @@ impl Live {
             signature,
             basis: effects.basis,
             receipt: receipt.encode()?,
+            evidence: queued.evidence,
+            review,
             instance: *call.to.instance.as_bytes(),
             interface: call.interface.0,
             verb: call.verb.0,
@@ -1045,7 +1064,8 @@ impl Live {
         };
         let space = call.to.space;
         let (mut store, resume) = self.core.pause_rows()?;
-        let sequence = store.write(|w| table::insert(w, cause, &space, &bytes))?;
+        let sequence =
+            store.write(|w| table::insert(w, cause, &space, &bytes, record.review.as_ref()))?;
         self.core = resume(store)?;
         if let Some(edits) = &mut edits {
             edits.wait(self.engine.as_mut(), peer, target.instance, sequence);
@@ -1092,10 +1112,18 @@ impl Live {
             ]
             .concat(),
         );
+        let plan = PlanHash(call.plan);
+        let program = self.program(plan)?.ok_or_else(|| {
+            if self.application.plans.refusal(plan).is_none() {
+                return Disposition::PlanChanged;
+            }
+            let reason = call::Reason::new(ReasonClass::Unavailable);
+            Disposition::Refused { reason }
+        });
         Ok(Some(Delivery {
             sequence: pending.sequence,
             key,
-            program: self.program(PlanHash(call.plan))?,
+            program,
             maker: self
                 .application
                 .calls
@@ -1106,7 +1134,12 @@ impl Live {
         }))
     }
 
-    fn program(&self, hash: PlanHash) -> HostResult<Option<super::super::compose::Program>> {
+    /// The plan with the names of its lock, or `None` if the space no longer has
+    /// its source or this build refuses the plan.
+    pub(in crate::directory) fn program(
+        &self,
+        hash: PlanHash,
+    ) -> HostResult<Option<super::super::compose::Program>> {
         let Some(files) = self
             .reader
             .borrow_mut()
@@ -1115,12 +1148,30 @@ impl Live {
         else {
             return Ok(None);
         };
-        let assets = self.application.assets(self.core.store(), hash)?;
+        let assets = match self.application.assets(self.core.store(), hash) {
+            Err(error)
+                if error.is::<PlanRejection>()
+                    && self.application.plans.refusal(hash).is_some() =>
+            {
+                return Ok(None);
+            }
+            assets => assets?,
+        };
         Ok(super::super::compose::Program::installed(
             assets,
             hash,
             &files.lock,
         ))
+    }
+
+    /// Whether the person who made a call may see the called instance.
+    fn shows(&self, delivery: &Delivery, id: Id) -> HostResult<bool> {
+        if delivery.call.limited {
+            let maker = delivery.maker();
+            return Ok(maker.is_some_and(|peer| self.readable_instance(&peer, id, None).is_some()));
+        }
+        let actor = delivery.principal();
+        Ok(self.core.role(actor).is_some() && self.reads_instance(id, actor)?)
     }
 
     /// The outcome of a call that an earlier delivery settled here, whatever
@@ -1159,12 +1210,12 @@ impl Live {
         let call = &delivery.call;
         let actor = delivery.principal();
         let id = Id::from_bytes(call.instance);
-        let Some(source) = &delivery.program else {
-            let answer = Answer {
-                refusal: Some(Disposition::PlanChanged),
-                observation: None,
-            };
-            return Ok((self, Delivered::Answered(answer)));
+        let source = match &delivery.program {
+            Ok(program) => program,
+            Err(refusal) => {
+                let answer = Answer::unchanged(refusal.clone());
+                return Ok((self, Delivered::Answered(answer)));
+            }
         };
         let row = self.reader.borrow_mut().read(|s| s.instance(id))?;
         let row = row.filter(|_| self.core.live_instance(id));
@@ -1172,15 +1223,24 @@ impl Live {
             Some(row) => self.program(row.plan)?,
             None => None,
         };
-        let (Some(row), Some(program)) = (row, program) else {
-            return Ok((self, Delivered::refused(ReasonClass::NotFound)));
+        let (Some(row), Some(program)) = (&row, program) else {
+            // Someone who may see the instance learns that it does not run.
+            let refused = row
+                .as_ref()
+                .is_some_and(|r| self.application.plans.refusal(r.plan).is_some());
+            let class = if refused && self.shows(delivery, id)? {
+                ReasonClass::Unavailable
+            } else {
+                ReasonClass::NotFound
+            };
+            return Ok((self, Delivered::refused(class)));
         };
         let provider = program.declaration();
         let source = source.declaration();
-        let export = provider.receiver(&source, InterfaceId(call.interface), VerbId(call.verb));
-        let Some((export, verb)) = export.ok().and_then(|export| {
-            let verb = provider.plan.handlers.get(&export.handler)?.exported_verb?;
-            Some((export, verb))
+        let receiver = provider.receiver(&source, InterfaceId(call.interface), VerbId(call.verb));
+        let Some((receiver, verb)) = receiver.and_then(|receiver| {
+            let handler = provider.plan.handlers.get(&receiver.export.handler)?;
+            Some((receiver, handler.exported_verb?))
         }) else {
             return Ok((self, Delivered::refused(ReasonClass::NotFound)));
         };
@@ -1191,7 +1251,7 @@ impl Live {
         };
 
         // From here on the event passes the checks of a direct call.
-        let handler = export.handler;
+        let handler = receiver.export.handler;
         let required = verb_role(provider.plan.executable(), handler);
         let maker = delivery.maker();
         let session = maker.as_deref().filter(|_| call.limited);
@@ -1223,6 +1283,10 @@ impl Live {
         {
             return Ok((self, Delivered::refused(missing_role(required, role))));
         }
+        if !receiver.fits {
+            let answer = Answer::unchanged(Disposition::PlanChanged);
+            return Ok((self, Delivered::Answered(answer)));
+        }
         let cap = session.map_or(Role::Owner, |peer| peer.verified.cap());
         if admitted.is_none() {
             let Ok(slot) = charge(cap) else {
@@ -1247,12 +1311,9 @@ impl Live {
             return Ok((self, Delivered::refused(ReasonClass::Policy)));
         }
         let mut labels = LabelDictionary::new();
-        let Some(argument) = call.argument(
-            &source.plan,
-            &provider.plan,
-            export.argument_row_type,
-            &mut labels,
-        ) else {
+        let received = receiver.arguments;
+        let argument = call.argument(&source.plan, &provider.plan, received, &mut labels);
+        let Some(argument) = argument else {
             return Ok((self, Delivered::refused(ReasonClass::Invalid)));
         };
         let Value::Record(fields) = &*argument.value else {
@@ -1384,16 +1445,14 @@ impl Live {
             marked = self.stage_notice(&queued, target, id, &mut overlay, &mut effects)?;
         }
         let person = (actor, maker.as_deref());
-        let mut issues = false;
-        if role.is_some_and(Role::can_write) {
-            issues = self.stage_issues(&queued, person, call.instance, &installed, &mut overlay)?;
-            if let Some((target, plan)) = &effects.destination
-                && *target != call.instance
-            {
-                issues |= self.stage_issues(&queued, person, *target, plan, &mut overlay)?;
-            }
-            issues |= self.stage_created_issues(&queued, person, &effects, &mut overlay)?;
+        let mut issues =
+            self.stage_issues(&queued, person, call.instance, &installed, &mut overlay)?;
+        if let Some((target, plan)) = &effects.destination
+            && *target != call.instance
+        {
+            issues |= self.stage_issues(&queued, person, *target, plan, &mut overlay)?;
         }
+        issues |= self.stage_created_issues(&queued, person, &effects, &mut overlay)?;
         let report;
         (self, report, _) = self.commit_alone(
             Some(&installed.plan),
@@ -1445,15 +1504,18 @@ impl Live {
         Ok(match receipt.disposition {
             Disposition::Committed { .. } => Answer {
                 refusal: None,
+                unknown: false,
                 observation,
             },
             Disposition::Refused { reason } => Answer {
                 observation,
                 ..Answer::refused(reason.class())
             },
+            // This space can have lost the plan of the call after the verb ran,
+            // so a changed plan does not say that it did not run.
             hidden => Answer {
-                refusal: Some(hidden),
-                observation: None,
+                unknown: hidden != Disposition::Fault,
+                ..Answer::unchanged(hidden)
             },
         })
     }
@@ -1527,18 +1589,41 @@ impl Live {
                 if !matches!(receipt.disposition, Disposition::Committed { .. }) {
                     author = None;
                 }
+                let unknown = !*applied && answer.unknown;
+                if *applied && let Some(review) = call.review {
+                    for (peer, _) in &callers {
+                        if let Ok(mut reviews) = peer.reviews.lock() {
+                            reviews.remove(&crate::auth::hex(&review));
+                        }
+                    }
+                }
                 let made = receipt.observation.take().map(|o| o.label);
                 outcome.record_observation(join(made, answer.observation)?);
-                let queued = entry.queue(call.plan, call.arguments, None, time, call.seed);
+                let queued = entry.queue(call.plan, call.arguments, call.evidence, time, call.seed);
                 let mut effects = Effects::default();
                 effects.basis = call.basis;
-                effects.settles = Some(Settled { sequence, signed });
+                effects.settles = Some(Settled {
+                    sequence,
+                    signed,
+                    unknown,
+                });
                 effects.writer = call.provenance;
+                let mut overlay = EventOverlay::new(outcome);
+                // A space that was restored can have the review of a call that
+                // committed before, and settle the call again.
+                if overlay.commit_decision.applied()
+                    && let Some(claim) = call.review
+                    && !consumed(self.core.store(), claim)?
+                {
+                    overlay
+                        .plane_records
+                        .push(PlaneRecord::ConsumedClaim { claim });
+                }
                 let report;
                 (self, report, frames) = self.commit_alone(
                     None,
                     queued,
-                    (EventOverlay::new(outcome), vec![], effects),
+                    (overlay, vec![], effects),
                     settings,
                     author.as_mut(),
                 )?;
@@ -1547,7 +1632,7 @@ impl Live {
             Admission::Redelivery { outcome, .. } => {
                 author = None;
                 let (mut store, resume) = self.core.pause_rows()?;
-                store.write(|w| table::remove(w, sequence))?;
+                store.write(|w| table::remove(w, sequence, false))?;
                 self.core = resume(store)?;
                 Some(EventOutcome::decode(&outcome)?)
             }
@@ -1616,7 +1701,12 @@ impl Live {
         let settles = effects.settles.as_ref().map(|settled| settled.sequence);
         let refusable = settles.is_none();
         let mut decision = overlay.commit_decision.clone();
+        // The restore journal keeps a used review used in an older backup.
+        let consumes = !overlay.plane_records.is_empty();
         let (mut store, resume) = self.core.pause_rows()?;
+        let guard = consumes
+            .then(|| Journal::begin(&mut self.application.journal, &store))
+            .transpose()?;
         let sequencing = &mut self.application.sequencing;
         let report = match commit(
             &mut store,
@@ -1636,6 +1726,10 @@ impl Live {
             }
             report => report?,
         };
+        if consumes {
+            let batch = report.durable.batch;
+            Journal::append(&mut self.application.journal, &store, batch)?;
+        }
         let mut combine = BTreeSet::new();
         let mut origin = DeliveryOrigin::Other;
         if let Some(Author {
@@ -1679,8 +1773,17 @@ impl Live {
             self.core = SpaceInstance::open(store, settings.sender_role)?;
             settings.configure(&mut self.core);
         }
+        if let Some(previous) = guard {
+            Journal::complete(&mut self.application.journal, previous);
+        }
         Ok((self, report, frames))
     }
+}
+
+/// Whether an event that committed in this space used a review.
+fn consumed(store: &Store, id: [u8; 32]) -> HostResult<bool> {
+    let labels = LabelStore::open(store).map_err(|_| "Cannot load claims")?;
+    Ok(labels.is_consumed(&ConsumedClaim { class: 0, id }))
 }
 
 /// Labels an outcome that depends on what both handlers read.

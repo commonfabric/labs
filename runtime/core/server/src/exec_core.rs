@@ -55,7 +55,9 @@ pub(crate) trait DirectoryLinks: Send + Sync {
         _labels: &mut commonfabric_core_kernel::LabelDictionary,
         _handle: Id,
         _interface: InterfaceId,
-        _mark: &mut commonfabric_core_kernel::TimedLabel,
+        // Becomes the readers of the instance's space, also for a reader who
+        // gets no value of it.
+        _audience: &mut commonfabric_core_kernel::TimedLabel,
         // Whether the result only reaches viewers. A handler gets a remote
         // reference without its values.
         _display: bool,
@@ -75,7 +77,7 @@ pub use links::{LinkResolver, LinkWindow};
 mod projection;
 pub(crate) use projection::restore_editor;
 mod provider;
-pub(crate) use provider::{Handles, Provider, wished_handles};
+pub(crate) use provider::{Handles, Provider, readable_field, wished_handles};
 mod text;
 pub(crate) use text::Checked;
 pub(crate) use text::PublishedText;
@@ -103,7 +105,7 @@ use crate::{
 };
 use commonfabric_core_exec::{
     Value,
-    cfc::with_release_reader,
+    cfc::{integrity_floor, unwrap_singleton, with_release_reader},
     client::{
         self, BrowserPolicy, BrowserSession, BrowserSubscription, ConfirmedRow,
         release::{CheckedFirst, CheckedFrame, Recipient, Release},
@@ -117,7 +119,7 @@ use commonfabric_core_ir::{
     identity::{Cause, Id, Partition, SpaceIdentity, mint},
     plan::*,
 };
-use commonfabric_core_kernel::{Atom, FactoredLabel, IntegrityAtom, IntegrityPattern, Label};
+use commonfabric_core_kernel::{Atom, FactoredLabel, IntegrityAtom, Label};
 use commonfabric_core_store::{
     binding::{self, Row, Store},
     events::PrincipalId,
@@ -299,78 +301,6 @@ fn class(labels: &LabelStore, label: Label) -> HostResult<u32> {
     labels
         .find_class(&FactoredLabel::new(label, vec![])?)
         .ok_or_else(|| "Uninstalled class".into())
-}
-
-/// Reads a singleton conjunction or disjunction as its sole requirement
-/// without changing the installed plan or its hash.
-fn unwrap_singleton(mut expr: &IntegrityExpr) -> &IntegrityExpr {
-    while let IntegrityExpr::All { terms } | IntegrityExpr::Any { terms } = expr {
-        let [term] = terms.as_slice() else { break };
-        expr = term;
-    }
-    expr
-}
-
-pub(crate) fn integrity_floor(
-    expr: &IntegrityExpr,
-    name: &str,
-) -> HostResult<Vec<IntegrityPattern>> {
-    // The kernel requires every pattern in the floor. Only a
-    // conjunction of bound atoms can be represented by this list.
-    if matches!(expr, IntegrityExpr::None) {
-        return Ok(Vec::new());
-    }
-    let expr = unwrap_singleton(expr);
-    let terms = match expr {
-        IntegrityExpr::Atom { .. } => std::slice::from_ref(expr),
-        IntegrityExpr::All { terms } if !terms.is_empty() => terms.as_slice(),
-        _ => return Err("Unsupported integrity expression".into()),
-    };
-    let mut floors = Vec::with_capacity(terms.len());
-    for term in terms {
-        let IntegrityExpr::Atom { atom } = unwrap_singleton(term) else {
-            return Err("Unsupported integrity term".into());
-        };
-        if !atom.guards.is_empty() || !atom.evidence.is_empty() {
-            return Err("Unsupported integrity constraints".into());
-        }
-        if atom.kind == commonfabric_core_compiler::POLICY_CERTIFIED {
-            let [AtomParameter::Text { value }] = atom.parameters.as_slice() else {
-                return Err("Unbound certification policy".into());
-            };
-            let policy = String::from_utf16(&value.to_utf16())?;
-            if policy.is_empty() {
-                return Err("Empty certification policy".into());
-            }
-            floors.push(IntegrityPattern::PolicyCertified {
-                policy_id: Some(policy),
-                enforcer: None,
-            });
-            continue;
-        }
-        let who = match atom.parameters.as_slice() {
-            [
-                AtomParameter::Context {
-                    value: ContextValue::Principal,
-                },
-            ] => name.to_owned(),
-            [AtomParameter::Principal { value }] => String::from_utf16(&value.to_utf16())?,
-            _ => return Err("Unbound integrity subject".into()),
-        };
-        let floor = match atom.kind {
-            atom_kind::REPRESENTS_PRINCIPAL => {
-                IntegrityPattern::RepresentsPrincipal { subject: who }
-            }
-            atom_kind::AUTHORED_BY => IntegrityPattern::AuthoredBy {
-                sender: Some(who),
-                message_id: None,
-            },
-            atom_kind::AUTHORED_FOR => IntegrityPattern::AuthoredFor { principal: who },
-            _ => return Err("Unbound integrity atom".into()),
-        };
-        floors.push(floor);
-    }
-    Ok(floors)
 }
 
 fn confidentiality(def: &PolicyDef, name: &str) -> HostResult<Label> {
@@ -797,11 +727,18 @@ impl BrowserBindings {
         let mut policy = self.base_policy(instance, labels, actor, time);
         policy.inputs.clone_from(&state.inputs);
         if let Some(directory) = &state.selection.directory {
-            if !directory.readable(actor.principal, labels, policy.time) {
+            let person = self.roots.reader(actor);
+            if !directory.readable(actor.principal, person, labels, policy.time) {
                 return Ok(None);
             }
-            self.roots
-                .check_shapes(actor, labels, directory.reference_labels().map(Some))?;
+            self.roots.check_shapes(
+                actor,
+                labels,
+                directory
+                    .reference_labels(actor.principal)
+                    .iter()
+                    .map(Option::as_ref),
+            )?;
         }
         if let Some(directory) = &state.selection.directory
             && !directory.roles.is_empty()
@@ -818,7 +755,7 @@ impl BrowserBindings {
             for (&id, def) in &plan.policies {
                 let binding = class(labels, self.policy_label(plan, def, &name)?)?;
                 policy.bindings.insert(id, binding);
-                let floors = integrity_floor(&def.integrity, &name)?;
+                let floors = checked(integrity_floor(&def.integrity, &name))?;
                 if !floors.is_empty() {
                     policy.floors.insert(id, floors);
                 }
@@ -951,7 +888,7 @@ fn row_classes(row: &image::Row) -> impl Iterator<Item = u32> + '_ {
         .filter(|&id| id != 0)
 }
 
-fn portable_class(labels: &LabelStore, id: u32) -> HostResult<Label> {
+pub(crate) fn portable_class(labels: &LabelStore, id: u32) -> HostResult<Label> {
     if id == 0 {
         return Ok(Label::default());
     }
@@ -1206,7 +1143,7 @@ impl BrowserBindings {
             return decline(ReasonClass::Policy);
         }
         let message = &request.message;
-        let mut resolved = BTreeMap::new();
+        let mut created = commonfabric_core_abi::NewRows::default();
         for dependency in &message.dependencies {
             let Some(EventOutcome::Invocation { receipt, .. }) =
                 overlay.predecessor(&actor.principal.0, &request.target.instance, dependency)?
@@ -1216,12 +1153,7 @@ impl BrowserBindings {
             let Disposition::Committed { minted, .. } = receipt.disposition else {
                 return decline(ReasonClass::Dependency);
             };
-            for item in minted {
-                resolved.insert(
-                    (dependency.clone(), SiteId(item.site), item.ordinal),
-                    item.id,
-                );
-            }
+            created.insert(dependency, minted);
         }
         let policy = self.policy(
             request.target.instance,
@@ -1260,6 +1192,8 @@ impl BrowserBindings {
             &policy,
             &browser(&self.connections, actor),
             projection,
+            labels,
+            columns::Source::Overlay(overlay),
             |id| {
                 crate::describe::visible_in(overlay.durable_snapshot(), actor.principal, labels, id)
             },
@@ -1377,13 +1311,21 @@ impl BrowserBindings {
             &|_| true,
             None,
         )?;
+        // The sender has to look again before it acts on a row that the run of
+        // an earlier event did not create where the sender expected it.
+        let unnamed = |class| {
+            decline(if created.missed() {
+                ReasonClass::Evidence
+            } else {
+                class
+            })
+        };
         let owner = if let Some(bytes) = &message.owning_row {
-            let owner = <&[u8; 32]>::try_from(bytes.as_slice()).ok().or_else(|| {
-                let cause = commonfabric_core_abi::Core::allocation_cause(bytes)?;
-                resolved.get(&(cause.event, cause.site, cause.ordinal))
-            });
+            let owner = <[u8; 32]>::try_from(bytes.as_slice())
+                .ok()
+                .or_else(|| created.get(&commonfabric_core_abi::Core::allocation_cause(bytes)?));
             let Some(owner) = owner else {
-                return decline(ReasonClass::NotFound);
+                return unnamed(ReasonClass::NotFound);
             };
             Some(owner)
         } else {
@@ -1398,10 +1340,10 @@ impl BrowserBindings {
             let Some(event) = commonfabric_core_abi::Core::resolved_arguments(
                 &message.arguments,
                 &supplied,
-                &resolved,
+                &created,
             )
             .filter(crate::resolve::valid_principals) else {
-                return decline(ReasonClass::Invalid);
+                return unnamed(ReasonClass::Invalid);
             };
             Some(event)
         } else {
@@ -1410,9 +1352,9 @@ impl BrowserBindings {
         let Some(values) = commonfabric_core_abi::Core::session_inputs(
             &message.session_values,
             &supplied,
-            &resolved,
+            &created,
         ) else {
-            return decline(ReasonClass::Invalid);
+            return unnamed(ReasonClass::Invalid);
         };
         let definition = &plan.handlers[&handler];
         let declared = client::session_reads(plan, definition, &policy);
@@ -1451,7 +1393,7 @@ impl BrowserBindings {
             &bindings,
             &authority,
         );
-        if owner.is_some_and(|id| !evaluator.may_name_owner(id, dictionary)) {
+        if owner.is_some_and(|id| !evaluator.may_name_owner(&id, dictionary)) {
             return decline(ReasonClass::NotFound);
         }
         if rule.is_none() {
@@ -1485,16 +1427,20 @@ impl BrowserBindings {
         };
         let mut args = vec![event];
         for &input in definition.state.values() {
-            if let Some(value) = home_inputs.get(&input) {
-                args.push(value.clone());
-                continue;
-            }
-            match evaluator.input(input, dictionary) {
-                Ok(value) => args.push(value),
-                Err(_) if world.withheld.read().is_some() => {
+            let value = match home_inputs.get(&input) {
+                Some(value) => Ok(value.clone()),
+                None => evaluator.input(input, dictionary),
+            };
+            match value {
+                Ok(value) if !matches!(*value.value, Value::Reason(_)) => args.push(value),
+                _ if world.withheld.read().is_some() => {
                     return decline(ReasonClass::Unavailable);
                 }
-                Err(_) => return decline(ReasonClass::NotFound),
+                value => match (evaluator.wish_refusal(input), value) {
+                    (Some(refusal), _) => return finish(refusal),
+                    (None, Ok(value)) => args.push(value),
+                    (None, Err(_)) => return decline(ReasonClass::NotFound),
+                },
             }
         }
         let (execution, observation) =
@@ -5099,9 +5045,10 @@ fn row_plan(
     row: &Row,
     plans: Option<&SpacePlans>,
 ) -> binding::Result<Option<(PlanHash, Declared)>> {
-    let load = |hash: PlanHash| -> binding::Result<Option<(PlanHash, Declared)>> {
+    use std::ops::ControlFlow::{self, Break, Continue};
+    let load = |hash: PlanHash| -> binding::Result<ControlFlow<Option<(PlanHash, Declared)>>> {
         let Some(bytes) = snapshot.plan_bytes(hash)? else {
-            return Ok(None);
+            return Ok(Continue(()));
         };
         // Match the snapshot bytes as well as the store key before sharing
         // the verified executable with receipt visibility checks.
@@ -5109,21 +5056,28 @@ fn row_plan(
             Some(plans) => plans.declared_in_snapshot(hash, &bytes),
             None => declared(hash, &bytes),
         };
-        Ok(plan
-            .filter(|plan| {
-                plan.header.lineage == key.lineage && plan.relations.contains_key(&key.relation)
-            })
-            .map(|plan| (hash, plan)))
+        Ok(match plan {
+            // This build cannot tell what the plan declares. Another plan can
+            // declare the relation with looser labels.
+            None => Break(None),
+            Some(plan)
+                if plan.header.lineage == key.lineage
+                    && plan.relations.contains_key(&key.relation) =>
+            {
+                Break(Some((hash, plan)))
+            }
+            Some(_) => Continue(()),
+        })
     };
     if let Some(installed) = snapshot.instance(Id::from_bytes(row.owner))?
         && installed.lineage == key.lineage
-        && let Some(found) = load(installed.plan)?
+        && let Break(found) = load(installed.plan)?
     {
-        return Ok(Some(found));
+        return Ok(found);
     }
     for hash in snapshot.instance_plans(key.lineage)? {
-        if let Some(found) = load(hash)? {
-            return Ok(Some(found));
+        if let Break(found) = load(hash)? {
+            return Ok(found);
         }
     }
     Ok(None)
@@ -5340,7 +5294,7 @@ fn check_delivery(
             !labels
                 .label(class)
                 .and_then(|label| labels.dictionary().resolve(label).ok())
-                .is_some_and(&allows)
+                .is_some_and(allows)
         })
     {
         receipt.disposition = Disposition::Undisclosed;
@@ -5423,12 +5377,11 @@ fn check_delivery(
                 *result = Shown::Withheld;
             }
         }
-        Disposition::Refused { reason } => {
+        Disposition::Refused { reason }
             if !show_detail
-                || matches!(reason.detail(), Some(call::Detail::Row(id)) if !visible(id)?)
-            {
-                *reason = Reason::new(reason.class());
-            }
+                || matches!(reason.detail(), Some(call::Detail::Row(id)) if !visible(id)?) =>
+        {
+            *reason = Reason::new(reason.class());
         }
         _ => {}
     }
