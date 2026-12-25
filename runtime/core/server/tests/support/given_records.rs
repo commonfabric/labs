@@ -6,6 +6,7 @@ use super::{
     *,
 };
 use commonfabric_core_compiler::PlanLock;
+use commonfabric_core_protocol::argument::Argument;
 
 /// Shows a part with its title, and creates another part with the title.
 const PAGE: &str = r#"
@@ -47,9 +48,10 @@ async fn a_part_shows_the_record_that_its_page_gives() {
 const ROOT: &str = r#"
 import {pattern,handler,type PatternState,type Default,type Confidential} from "@commonfabric/pattern-language";
 type Mine = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"PERSON"}];
-type State = {text:Default<string,"open">;hidden:Confidential<Default<string,"private">,Mine>};
-const change = handler<void,Pick<State,"text">>((_,s)=>{s.text="changed";});
-export const Root = pattern((s:PatternState<State>)=>({change:change(s),item:{text:s.text,hidden:s.hidden}}));
+interface Item {text:string;hidden:Confidential<string,Mine>}
+type State = {items:Default<Item[],[]>};
+const write = handler<{text:string},State>(({text},s)=>{s.items.push({text,hidden:"private"});});
+export const Root = pattern((s:PatternState<State>)=>({write:write(s),item:s.items.at(-1)}));
 "#;
 
 /// Gives a part the record that the root of the space offers.
@@ -59,8 +61,8 @@ interface Item {text:string;hidden:string}
 const Part = pattern((s:PatternState<{item:Item}>)=>({
     [UI]:<section><p>{`text ${s.item.text}`}</p><p>{`hidden ${s.item.hidden}`}</p></section>
 }));
-export const Page = pattern((s:PatternState<{item:Wish<Item,"space","item">}>)=>({
-    [UI]:<main><h1>Page</h1>{isReady(s.item) && <Part item={s.item}/>}</main>
+export const Page = pattern((s:PatternState<{item?:Wish<Item,"space","item">}>)=>({
+    [UI]:<main><h1>Page</h1>{isReady(s.item) && s.item!==undefined && <Part item={s.item}/>}</main>
 }));
 "#;
 
@@ -82,6 +84,8 @@ async fn a_part_follows_a_wished_record_without_what_its_viewer_may_not_read() {
     commit(&mut owner, space, 9, reader).await;
     let lock = pattern(&mut owner, space, WISHING, 20).await;
     let app = instance(&mut owner, space, &lock, 21, &[]).await;
+    let text = |text: &str| vec![("text", Argument::Text(text.into()))];
+    call(&mut owner, root, "write", 29, text("open")).await;
     let mut tabs = vec![];
     for (signer, reads) in [(1, true), (2, false)] {
         let url = format!("ws://{}/ws", server.addr);
@@ -102,7 +106,7 @@ async fn a_part_follows_a_wished_record_without_what_its_viewer_may_not_read() {
         );
         tabs.push(tab);
     }
-    call(&mut owner, root, "change", 30, vec![]).await;
+    call(&mut owner, root, "write", 30, text("changed")).await;
     for tab in &mut tabs {
         tab.follow("Page", vec!["text changed"]).await;
     }
