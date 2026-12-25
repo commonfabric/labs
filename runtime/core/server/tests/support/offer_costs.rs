@@ -56,7 +56,7 @@ const Banner = pattern((_:PatternState<{}>)=>({title:"T0",[UI]:<b>T0</b>}));
 const Reply = pattern((_:PatternState<{done:Verb<void>}>)=>({title:"T0",[UI]:<i>T0</i>}));
 const add = handler<{team:InstanceRef<Team>},State>(({team},s)=>{s.teams.push({team});});
 const install = handler<{name:string;copy:boolean;home:number;from:number;to:number},State>(({name,copy,from,to},s)=>{
-    for (let i = from; i < to; i++) s.chat.install({name, copy, kind:Banner, form:Reply});
+    for (let i = from; i < to; i++) s.chat.install({name, copy, kind:Banner.bind({}), form:Reply.bind({})});
 });
 export const Page = pattern((s:PatternState<State>)=>({add:add(s),install:install(s)}));
 "#;
