@@ -1658,14 +1658,14 @@ async fn a_page_shows_the_texts_of_the_main_page_only_to_their_readers() {
             seen.push(format!("{signer} {bounded:?}: {shown}"));
             tabs.push((tab, shown));
         }
-        // Change 8.1 of docs/plans/runtime-layers applies the bound of a grant to the
-        // second line. A session of somebody who is no member finds nothing here.
+        // A bound that names nobody admits no data of this space, because not everybody
+        // may read it. The second person still reads what their own role gives them.
         let expected = [
             "2 None: shared withheld withheld withheld",
-            "2 Some(true): shared secret secret secret",
+            "2 Some(true): shared withheld withheld withheld",
             "2 Some(false): shared secret secret secret",
-            "3 Some(true): absent absent absent absent",
-            "3 Some(false): absent absent absent absent",
+            "3 Some(true): NotFound",
+            "3 Some(false): shared secret secret secret",
             "1 None: shared secret secret secret",
         ];
         assert_eq!(seen, expected);
@@ -1735,24 +1735,24 @@ export const Page = pattern((s:PatternState<State>):{
 "#;
 
 /// The sessions of a program: the first person, another member, the first person with a
-/// limit to public data, and an agent of the first person without and with that limit.
-/// Each says whether it may read a private text.
+/// limit to what that member may read, and an agent of the first person without and with
+/// that limit. Each says whether it may read a private text.
 async fn programs(server: &Server) -> Vec<(&'static str, bool, Socket)> {
     let (link, _) = super::observations::agent_credentials();
     let chain = vec![link.encode().unwrap()];
-    let public = Scope {
-        reads: Some(vec![]),
+    let limit = Scope {
+        reads: Some(vec![key(2).did().clone()]),
         ..Scope::ALL
     };
-    let public = Some(public.encode().unwrap());
+    let limit = Some(limit.encode().unwrap());
     let mut programs = vec![
         ("the owner", true, server.connect(1).await),
         ("a member", false, server.connect(2).await),
     ];
     for (name, private, signer, chain, scope) in [
-        ("the owner, public data", false, 1, vec![], public.clone()),
+        ("the owner, limited", false, 1, vec![], limit.clone()),
         ("an agent", true, 2, chain.clone(), None),
-        ("an agent, public data", false, 2, chain, public),
+        ("an agent, limited", false, 2, chain, limit),
     ] {
         let (socket, welcome) = server.scoped(signer, chain, scope).await;
         assert!(
@@ -8257,19 +8257,21 @@ async fn a_text_for_one_person_reaches_the_sessions_of_that_person() {
         vec![grant.unwrap().encode().unwrap()]
     };
     let first = || vec![key(1).did().clone()];
+    let second = || vec![key(2).did().clone()];
     let mut seen = vec![];
     for (name, app, lock) in &pages {
         // The owner, the owner's agent, a reader of both spaces, and a session of
-        // that reader which reads the first space for the owner. A limit names
-        // nobody or the owner. An agent and a session with a limit are programs,
+        // that reader which reads the first space for the owner. A limit names the
+        // reader or the owner, and the limit of a grant nobody. An agent and a
+        // session with a limit are programs,
         // because the server opens no page for them in a browser (change 8.2 of
         // docs/plans/runtime-layers).
         let sessions = [
             (1, vec![], None, None),
-            (1, vec![], limit(vec![]), None),
+            (1, vec![], limit(second()), None),
             (1, vec![], limit(first()), None),
             (2, agent(), None, None),
-            (2, agent(), limit(vec![]), None),
+            (2, agent(), limit(second()), None),
             (2, agent(), limit(first()), None),
             (2, vec![], None, None),
             (2, vec![], None, Some(false)),
@@ -8315,17 +8317,69 @@ async fn a_text_for_one_person_reaches_the_sessions_of_that_person() {
             [0..3, 3..6, 6..7, 7..9].map(|who| shown[who].join(" "));
         seen.push(format!("{name}: {owner} | {agent} | {reader} | {profile}"));
     }
-    // The sessions in the order above. A session that acts or reads for the owner does
-    // not find what the main page exports for the owner, and a page that shows a value
-    // beyond the limit of its session is refused as a whole. Change 8.1 of
-    // docs/plans/runtime-layers gives such a session the lookup and the rest of the page.
+    // The sessions in the order above. The main page has the private text as an input,
+    // so nobody without access to the text opens it.
     let expected = [
         "main page: secret refused secret | secret refused secret | refused | secret refused",
-        "lookup: secret refused refused | refused refused refused | none | none none",
+        "lookup: secret none secret | secret none secret | none | secret none",
         "near: secret withheld secret | secret withheld secret | withheld | secret withheld",
-        "far: secret refused secret | secret refused secret | withheld | withheld withheld",
+        "far: secret withheld secret | secret withheld secret | withheld | withheld withheld",
     ];
     assert_eq!(seen, expected);
+    server.stop().await;
+}
+
+/// A page with a list whose second row has a private text, and with a list of one row
+/// whose place there tells something private.
+const SOME_PRIVATE_ROWS: &str = r#"
+import {handler,isUnavailable,pattern,type Confidential,type Default,type MaxConfidentiality,type PatternState,UI} from "@commonfabric/pattern-language";
+type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
+type State = {
+    secret:Confidential<Default<string,"">,Owner>;
+    notes:MaxConfidentiality<Default<{text:string}[],[]>,Owner>;
+    drafts:MaxConfidentiality<Default<{text:string}[],[]>,Owner>;
+};
+const keep = handler<{text:string},State>(({text},s)=>{s.secret=text;});
+const add = handler<{text:string},State>(({text},s)=>{
+    s.notes.push({text}); s.notes.push({text:s.secret});
+    if (s.secret!=="") {s.drafts.push({text:"hidden"});}
+});
+export const Page = pattern((s:PatternState<State>)=>({
+    keep:keep(s), add:add(s), [UI]:<div>
+        <ul>{s.notes.map(note=><li>{isUnavailable(note.text) ? "withheld" : note.text}</li>)}</ul>
+        <ol>{s.drafts.map(draft=><li>{draft.text}</li>)}</ol>
+    </div>
+}));
+"#;
+
+/// A session with a limit gets a page as somebody gets it who may read no more. A private
+/// text withholds only itself, and nothing tells of a row that the session may not know of.
+#[tokio::test]
+async fn a_limited_session_reads_the_rows_of_a_page_that_its_limit_admits() {
+    use commonfabric_core_protocol::argument::Argument;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let space = space_for_root(&mut owner).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, space, 10, grant).await;
+    let page = SOME_PRIVATE_ROWS.replace("OWNER", &did(&id(1)));
+    let page = pattern(&mut owner, space, &page, 11).await;
+    let app = instance(&mut owner, space, &page, 12, &[]).await;
+    for (n, verb, text) in [(13, "keep", "secret"), (14, "add", "public")] {
+        let text = vec![("text", Argument::Text(text.into()))];
+        super::part_lookups::call(&mut owner, app, verb, n, text).await;
+    }
+    let view = subscription(app.0, app.1, page.views.active["entry#Page.[UI]"]);
+    let mut wrong = vec![];
+    for (name, private, program) in &mut programs(&server).await {
+        let read = open_view(program, view.clone()).await;
+        let shown = ["public", "withheld", "secret", "hidden"].map(|text| carries(&read, text));
+        if shown != [true, !*private, *private, *private] {
+            wrong.push(format!("{name}: {shown:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
     server.stop().await;
 }
 
