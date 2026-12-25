@@ -704,6 +704,12 @@ fn a_directory_scan_activates_only_its_owner_and_reloads_after_a_write() -> Host
     write(&mut store, 4, instance)?;
     let changed = [(relation, [4; 32])];
     worlds.mark_changed(changed.iter().copied());
+    let head = core.image.as_ref().unwrap().sequenced().positions();
+    let mut report = BatchReport::default();
+    report.durable.generation = head.generation;
+    report.durable.batch = head.batch + 1;
+    // The image stays at its batch, so the page takes a new copy.
+    worlds.committed(&report);
     core.bindings.revisions.insert(relation, 1);
     let sequencer = Sequencer::open(&mut store, Default::default())?;
     let frame = core.bindings.refresh(

@@ -37,8 +37,4 @@ export interface WorkerResult {
 export type WorkerReply =
   | { readonly ready: true; readonly canPrepare?: true }
   | WorkerResult
-  | {
-    readonly failed: true;
-    /** What stopped the core. Its stack has the numbers of the functions. */
-    readonly trap?: Error;
-  };
+  | { readonly failed: true };

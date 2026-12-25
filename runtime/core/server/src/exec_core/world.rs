@@ -1037,7 +1037,7 @@ impl Worlds {
         let mut rebuild = entry.head != head
             || entry.loaded != loaded
             || entry.dirty.iter().any(|(k, _)| {
-                entry.activated.contains(&k.relation) || entry.inspected.contains_key(&k.relation)
+                !entry.activated.contains(&k.relation) && entry.inspected.contains_key(&k.relation)
             })
             || entry.plan != Some(verified.hash())
             || entry.time > policy.time
@@ -1058,7 +1058,8 @@ impl Worlds {
         }
         let mut changed = Vec::new();
         for &(k, id) in &entry.dirty {
-            if !loaded.contains(&k.relation) {
+            let shared = loaded.contains(&k.relation);
+            if !shared && (rebuild || !entry.activated.contains(&k.relation)) {
                 continue;
             }
             let row_key = RowKey {
@@ -1078,9 +1079,11 @@ impl Worlds {
                     .ok_or("Uncommitted view read")?
                     .get(k, &id)?
                     .map(image::Row::from)
-            } else {
+            } else if shared {
                 let source = root.relation(k).ok_or("Missing loaded relation")?;
                 source.slot(&id).and_then(|slot| source.row(slot))
+            } else {
+                viewer.stored(k, &id)?
             };
             let current = current.filter(|row| reader.visible(plan, k.relation, row));
             // Other rows can still refer to a disappearing target. A replaced
@@ -1118,6 +1121,8 @@ impl Worlds {
             }
         }
         if rebuild {
+            // The new copy has only the shared relations.
+            changed.retain(|row| loaded.contains(&row.relation));
             *entry = Projection {
                 plan: Some(verified.hash()),
                 session,

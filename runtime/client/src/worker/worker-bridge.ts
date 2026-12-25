@@ -61,7 +61,7 @@ export function openWorkerCore(
 
   worker.onmessage = ({ data }: MessageEvent<WorkerReply>) => {
     if ("failed" in data) {
-      stop(new Error("Browser core worker failed", { cause: data.trap }));
+      stop(new Error("Browser core worker failed"));
       return;
     }
     if ("ready" in data) {

@@ -70,13 +70,14 @@ export function bindWasmCore(exports: WebAssembly.Exports): CoreBridge & {
     const address = wasm.alloc(length) >>> 0;
     if (address === 0) throw new Error("Core ABI allocation failed");
 
-    new Uint8Array(wasm.memory.buffer, address, length).set(request);
-    // If this throws, the core has stopped. Another call into it would throw
-    // too, and hide the first error.
-    const packed = entry(address, length);
-    if (packed === 0n) {
+    let packed: bigint;
+    try {
+      new Uint8Array(wasm.memory.buffer, address, length).set(request);
+      packed = entry(address, length);
+      if (packed === 0n) throw new Error("Core ABI exchange failed");
+    } catch (error) {
       wasm.dealloc(address, length);
-      throw new Error("Core ABI exchange failed");
+      throw error;
     }
 
     const replyAddress = Number(BigInt.asUintN(64, packed) >> 32n);

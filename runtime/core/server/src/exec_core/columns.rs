@@ -268,6 +268,16 @@ impl Viewer<'_, '_> {
         self.access.map(|(_, id, _)| id)
     }
 
+    /// Reads a row of a relation that the shared image does not hold.
+    pub fn stored(&self, relation: RelationKey, id: &[u8; 32]) -> HostResult<Option<image::Row>> {
+        let (_, _, source) = self.access.ok_or("Missing row reader")?;
+        let row = match source {
+            Source::Store(store) => store.read_accounted(|s| s.get(relation, id))?,
+            Source::Overlay(view) => view.durable_snapshot().get(relation, id)?,
+        };
+        Ok(row.map(image::Row::from))
+    }
+
     /// A viewer without a host reads only stored rows.
     pub fn user_defaults(
         &self,

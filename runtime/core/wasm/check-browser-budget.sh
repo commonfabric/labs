@@ -20,10 +20,7 @@ bash wasm/build-browser.sh "$work/first.wasm"
 rm -rf "$target/browser"
 bash wasm/build-browser.sh "$work/rebuilt.wasm"
 cmp "$work/first.wasm" "$work/rebuilt.wasm"
-cmp "$work/first.wasm.names" "$work/rebuilt.wasm.names"
-python3 wasm/layout.py \
-  "$target/browser/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm" \
-  "$work/cargo.wasm" --strip
-./check-wasm-size.sh --browser-abi "$work/cargo.wasm"
+./check-wasm-size.sh --browser-abi \
+  "$target/browser/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm"
 ./check-wasm-size.sh --enforce --browser-abi "$work/first.wasm"
 deno run --allow-read --frozen wasm/collaborative.test.mjs "$work/first.wasm"

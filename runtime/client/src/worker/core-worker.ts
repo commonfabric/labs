@@ -91,13 +91,8 @@ function execute(core: CoreBridge, call: WorkerCall) {
   }
 }
 
-function fail(error?: unknown): void {
+function fail(): void {
   if (failed) return;
   failed = true;
-  // The core stops with one of these. Any other error may contain input data.
-  scope.postMessage(
-    error instanceof WebAssembly.RuntimeError || error instanceof RangeError
-      ? { failed: true, trap: error }
-      : { failed: true },
-  );
+  scope.postMessage({ failed: true });
 }

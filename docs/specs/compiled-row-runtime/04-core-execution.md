@@ -167,11 +167,6 @@ browser (D1). Both builds are held to one result for one input.
 - **CORE-19.** The two builds make the same observations on one recorded
   sequence of calls ([The four tests](#the-four-tests)).
 
-A panic in the served build traps at once, without writing its text. The error
-that the page reports for a stopped core has this trap as its cause, with a
-stack that numbers the functions. The build writes the names of the functions
-to a file that no page loads.
-
 ### The entry points
 
 A host calls the core through the functions below and through nothing else.
