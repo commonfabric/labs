@@ -10,6 +10,8 @@ mod command;
 mod fixture;
 #[path = "support/press.rs"]
 mod press;
+#[path = "../../harness/cf-harness/tests/worker/requests.rs"]
+mod requests;
 #[allow(dead_code)]
 #[path = "support/socket.rs"]
 mod socket;

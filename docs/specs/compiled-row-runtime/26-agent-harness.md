@@ -153,6 +153,9 @@ of a session of its own (AGENT-39).
   prior process's monotonic clock origin is unavailable, the remaining budget
   falls back to wall-clock elapsed time since the run's start event, so time
   spent without a running process still counts on cross-process recovery.
+  The limit on cost counts the run and every run below it, also while these
+  go on. Once it is reached, none of them makes another request, and each
+  fails with the limit's name. A request that was under way then ends.
 
 ### A turn
 
@@ -181,10 +184,13 @@ of a session of its own (AGENT-39).
   it. A response handled twice yields the same identifiers.
 - **AGENT-13.** The calls of one response pass the gate in order. A call
   whose descriptor says it only reads and may run beside others
-  (TOOL-2) may run at the same time as other such calls. A call that
-  changes anything starts after every earlier call of the response has an
-  outcome. Outcomes are recorded and shown to the model in the order of the
-  calls.
+  (TOOL-2) may run at the same time as other such calls. Consecutive
+  `delegate` calls of the class `read` (AGENT-55) run their children at the
+  same time, in groups of at most the profile's `child_runs_at_once`, which
+  is four where the profile states no number. A group starts when the one
+  before it has ended. A call that changes anything, a `delegate` call among
+  them, starts after every earlier call of the response has an outcome.
+  Outcomes are recorded and shown to the model in the order of the calls.
 - **AGENT-14.** A call that names no tool of the session, or whose
   arguments do not match the tool's schema, returns a failure the model can
   correct, with a class, and no tool provider is invoked (AH-TOOL-5). A
@@ -513,8 +519,9 @@ model never sees an address.
   transcript, its tools' outputs, and its failures' detail stay in the child's
   records (AH-DEL-3).
 - **AGENT-43.** A child runs as a task of its parent's process, with records of
-  its own. Canceling the parent cancels it, and a failure of the store in the
-  child stops the parent as a failure of the store does. The parent's record
+  its own. Canceling the parent cancels every child that goes on, and a failure
+  of the store in a child stops the parent as a failure of the store does. A
+  child that fails leaves the children beside it running. The parent's record
   names each child's identifier, profile, terminal state, and records
   (AH-DEL-5). The parent's usage with its children and without them are separate
   figures, and a child's usage is counted once in the first (AH-USAGE-2).
@@ -671,7 +678,9 @@ tool endpoint (TOOL-39).
 - **T-AGENT-9. Order.** A response with a read, a change, and a read runs
   the change after the first read has an outcome, and shows the three
   outcomes in the order of the calls. Two reads marked as able to run
-  together overlap in time, measured at the kit's tool.
+  together overlap in time, measured at the kit's tool. Three children that
+  only read overlap too. One of them fails, and the parent is shown two
+  returns and a failure.
 - **T-AGENT-10. A child.** A child's first request holds nothing of its parent's
   context. A child whose prompt carries a conversation label above the child's
   ceiling is not started. A child whose profile grants changes makes one when
@@ -687,7 +696,9 @@ tool endpoint (TOOL-39).
 - **T-AGENT-11. A child's limits.** A child profile with a limit of three model
   requests runs with its own records, fails at its own limit, and has usage that
   appears once in the parent's total with children. The parent's report names
-  the child's identifier, profile, and terminal state.
+  the child's identifier, profile, and terminal state. Children that run at the
+  same time make no request after they have together reached the parent's limit
+  on cost.
 - **T-AGENT-12. A crash.** The process is killed at each of: after a
   response is durable, while a call is in flight, after an outcome is
   durable, after a terminal state is durable and before it is reported.
@@ -709,7 +720,7 @@ tool endpoint (TOOL-39).
   the record says who supplied it.
 - **T-AGENT-15. Cancellation.** Canceling a run during a model request and
   during a sandbox call ends both, leaves no process the run started, and
-  records `cancelled` once. A child of the run is canceled with it.
+  records `cancelled` once. Each child that goes on is canceled with it.
 - **T-AGENT-16. Limits and retries.** A gateway that fails twice and then
   responds gives three attempts, each an event, and one response. A gateway
   that keeps failing ends the run after the configured number of attempts.

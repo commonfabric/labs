@@ -604,7 +604,7 @@ async fn take_a_wish_from(n: u8, connected: bool) {
     let steps = std::iter::repeat_n(steps, 2).flatten().collect();
     let mut world = World::new(steps, json!({"ceiling": Label::default()}));
     let home = owner.home_address().unwrap();
-    work_for(&mut world, 1, &home, &app, &["bake"]);
+    work_for(&mut world, 1, &home, &app, &["bake"], &["main"]);
     let mut command_line = world.command("serve");
     command_line.arg("--requests");
     let harness = world.serve_command(command_line);
@@ -803,7 +803,7 @@ async fn run(case: Case) -> Ran {
     let instance = bench.open(1).await.socket.instance;
     let app = at(&bench.requests, Entity::Row(instance), vec![]).unwrap();
     let base = bench.owner.home_address().unwrap();
-    work_for(&mut world, 1, &base, &app, &["bake"]);
+    work_for(&mut world, 1, &base, &app, &["bake"], &["main"]);
     let mut command_line = world.command("serve");
     command_line.arg("--requests");
     let serving = world.serve_command(command_line);
