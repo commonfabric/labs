@@ -58,7 +58,7 @@ pub(super) enum VectorKind {
     Embedding(String),
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(super) enum ReferenceShape {
     Row(Box<SemanticType>),
     Field(Box<SemanticType>, u32),
@@ -68,32 +68,24 @@ pub(super) enum ReferenceShape {
     Query(Box<SemanticType>),
     Members(u32),
     PerRow(u32, Box<SemanticType>),
-    Pattern(u32),
+    Pattern(Contract),
     Verb(Box<SemanticType>),
-    Instance(u32),
+    Instance(Contract),
 }
 
-/// The number of the contract of an instance or a pattern does not count. What is
-/// stored is only the reference.
-impl PartialEq for ReferenceShape {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Instance(_), Self::Instance(_)) | (Self::Pattern(_), Self::Pattern(_)) => true,
-            (Self::Row(a), Self::Row(b))
-            | (Self::Collection(a), Self::Collection(b))
-            | (Self::Output(a), Self::Output(b))
-            | (Self::Query(a), Self::Query(b))
-            | (Self::Verb(a), Self::Verb(b)) => a == b,
-            (Self::Field(a, x), Self::Field(b, y))
-            | (Self::Writable(a, x), Self::Writable(b, y)) => a == b && x == y,
-            (Self::Members(x), Self::Members(y)) => x == y,
-            (Self::PerRow(x, a), Self::PerRow(y, b)) => x == y && a == b,
-            _ => false,
-        }
+/// The number of the contract that a plan gives a reference. It does not count in
+/// a comparison, because only the reference itself is stored.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(super) struct Contract(u32);
+
+impl PartialEq for Contract {
+    fn eq(&self, _: &Self) -> bool {
+        true
     }
 }
 
-impl Eq for ReferenceShape {}
+impl Eq for Contract {}
 
 impl FieldTypeShape {
     pub(super) fn derive(plan: &ExecutablePlan, field: &FieldType) -> Result<Self, &'static str> {
@@ -236,9 +228,13 @@ impl SemanticType {
                     RefKind::PerRowRef { interface, owner } => {
                         ReferenceShape::PerRow(interface.0, child(*owner)?)
                     }
-                    RefKind::PatternRef { interface } => ReferenceShape::Pattern(interface.0),
+                    RefKind::PatternRef { interface } => {
+                        ReferenceShape::Pattern(Contract(interface.0))
+                    }
                     RefKind::Verb { signature } => ReferenceShape::Verb(child(*signature)?),
-                    RefKind::Instance { interface } => ReferenceShape::Instance(interface.0),
+                    RefKind::Instance { interface } => {
+                        ReferenceShape::Instance(Contract(interface.0))
+                    }
                 })
             }
             TypeDef::Signature { parameters, result } => Self::Signature(
