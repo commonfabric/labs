@@ -213,12 +213,18 @@ the new version of their own pattern in the same step. A new field gets its
 default in all of them. The save is refused when existing instances cannot take
 the new version, for example because a field has another type, because a new field
 has no default, or because a policy admits more readers. The message names the
-created pattern and what is wrong. No migration reaches a created pattern. Undo
-the change, or give the pattern another name. When the compiler then asks whether
-the new pattern continues the old one, retire the old names. The existing
-instances keep their last version and their data, and the new pattern begins
-without instances. The same happens to the instances of a pattern that you remove
-from the source.
+created pattern, what is wrong and what you can do. No migration reaches a
+created pattern. You have these ways:
+
+- To store a field with another type, keep the old field and add one with
+  another name.
+- Give a new field or a new input a default.
+- Undo the change.
+- Give the pattern another name. When the compiler then asks whether the new
+  pattern continues the old one, retire the old names. The existing instances
+  keep their last version and their data, and the new pattern begins without
+  instances. The same happens to the instances of a pattern that you remove from
+  the source.
 
 Several patterns can have lists whose rows are of one `interface`. If you retire
 the names of one of these patterns, existing instances of the others can keep
@@ -237,6 +243,8 @@ instances when it installs a release. They keep their version until someone save
 the pattern in that space. If a release added a field to the created pattern or
 changed the type of one, an event that creates an instance is refused there with
 `unavailable`.
+[What the owner can do](../../development/cf.md#when-a-release-changes-a-created-pattern)
+depends on the change.
 
 ```tsx
 // Shown as a compiled pattern.

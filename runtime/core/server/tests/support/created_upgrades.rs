@@ -127,6 +127,11 @@ const RETYPED: &[(&str, &str)] = &[
     ("rank:7", r#"rank:"seven""#),
 ];
 
+const NEW_INPUT: &[(&str, &str)] = &[
+    ("type NoteInput = {", "type NoteInput = {maker:string; "),
+    ("Note({title:name,", "Note({maker:name, title:name,"),
+];
+
 /// The page itself owns the list, and it creates the comments.
 fn page_with_comments() -> String {
     let note = THREAD.find("interface NoteShown").unwrap()..THREAD.find("type Board").unwrap();
@@ -957,11 +962,25 @@ async fn a_list_of_a_created_pattern_keeps_its_row_interface() {
         panic!("{result:?}")
     };
     let told = &diagnostics[0].message;
-    for part in ["`Comment`", "the change of `lines` needs a migration"] {
+    for part in [
+        "`Comment`",
+        "the change of `lines` needs a migration",
+        "Undo that change, or give the pattern another name",
+    ] {
         assert!(told.contains(part), "{told}");
     }
     let texts = board.view("Comment.texts");
     Board::holds(board.shown(1, comment, texts).await, "first line");
+
+    let renamed = other
+        .replace("Comment = pattern", "Remark = pattern")
+        .replace("= Comment({", "= Remark({");
+    accepted(board.save_retiring(&renamed).await);
+    let remark = board.create(note, "reply", 62).await;
+    let remarks = board.view("Remark.texts");
+    for (instance, view) in [(comment, texts), (remark, remarks)] {
+        Board::holds(board.shown(1, instance, view).await, "first line");
+    }
     board.server.stop().await;
 }
 
@@ -1276,32 +1295,34 @@ async fn a_newer_compiler_can_loosen_the_label_of_a_created_field() {
 }
 
 /// The instances of a pattern that gets a new name stay with the old one, if
-/// the author says that the new one is another pattern. That is the way out of
-/// a refused save. The numbers of the old pattern stay taken.
+/// the author says that the new one is another pattern. That is a way out of
+/// every refused save. The numbers of the old pattern stay taken.
 #[tokio::test]
 async fn a_created_pattern_with_a_new_name_starts_without_instances() {
-    let mut board = Board::new(&board()).await;
-    let first = board.make(60).await;
-    let old = board.lock.relations.active["entry#Note.lines"];
-    let texts = board.view("Note.texts");
-    let plan = board.plan(first).await;
-    let renamed = edit(&self::board(), RETYPED)
-        .replace("Note = pattern", "Memo = pattern")
-        .replace("= Note({", "= Memo({");
-    accepted(board.save_retiring(&renamed).await);
-    assert!(board.lock.relations.retired.contains(&old));
-    assert_ne!(board.lock.relations.active["entry#Memo.lines"], old);
-    let second = board.make(61).await;
-    for restarted in [false, true] {
-        if restarted {
-            board = board.restart().await;
+    for refused in [RETYPED, PUBLIC, NEW_INPUT] {
+        let mut board = Board::new(&board()).await;
+        let first = board.make(60).await;
+        let old = board.lock.relations.active["entry#Note.lines"];
+        let texts = board.view("Note.texts");
+        let plan = board.plan(first).await;
+        let renamed = edit(&self::board(), refused)
+            .replace("Note = pattern", "Memo = pattern")
+            .replace("= Note({", "= Memo({");
+        accepted(board.save_retiring(&renamed).await);
+        assert!(board.lock.relations.retired.contains(&old));
+        assert_ne!(board.lock.relations.active["entry#Memo.lines"], old);
+        let second = board.make(61).await;
+        for restarted in [false, true] {
+            if restarted {
+                board = board.restart().await;
+            }
+            Board::holds(board.shown(1, first, texts).await, "first line");
+            let memo = board.view("Memo.texts");
+            Board::holds(board.shown(1, second, memo).await, "second line");
+            assert_eq!(board.plan(first).await, plan);
         }
-        Board::holds(board.shown(1, first, texts).await, "first line");
-        let memo = board.view("Memo.texts");
-        Board::holds(board.shown(1, second, memo).await, "second line");
-        assert_eq!(board.plan(first).await, plan);
+        board.server.stop().await;
     }
-    board.server.stop().await;
 }
 
 /// A refused save changes nothing, so the same save is refused again. No save
@@ -1586,8 +1607,14 @@ async fn a_page_reads_created_instances_across_a_save() {
 }
 
 /// A save that LIFE-12 refuses for a created pattern changes neither pattern,
-/// and a note can still be made and read. The message says what is wrong.
-async fn check_refusal(parts: &[(&str, &str)], cause: &str) {
+/// and a note can still be made and read. The message says what is wrong and
+/// what the author can do `instead`. A save of that is accepted.
+async fn check_refusal(
+    parts: &[(&str, &str)],
+    cause: &str,
+    instead: &str,
+    repaired: &[(&str, &str)],
+) {
     let mut board = Board::new(&board()).await;
     let first = board.make(60).await;
     invoke_unit(&mut board.owner, first, "hide", 61).await;
@@ -1596,32 +1623,56 @@ async fn check_refusal(parts: &[(&str, &str)], cause: &str) {
         panic!("{result:?}")
     };
     let told = &diagnostics[0].message;
-    assert!(told.contains("`Note`") && told.contains(cause), "{told}");
-    let second = board.make(62).await;
-    assert_eq!(board.plan(first).await, board.plan(second).await);
-    for (note, line) in [(first, "first line"), (second, "second line")] {
-        Board::holds(board.value(1, note, "texts").await, line);
-        assert_eq!(board.value(2, note, "secret").await, Err(Refusal::NotFound));
+    let instead = format!(". {instead}, or give the pattern another name.");
+    for part in ["`Note`", cause, &instead] {
+        assert!(told.contains(part), "{told}");
     }
-    Board::holds(board.value(1, first, "secret").await, "hidden");
+    let second = board.make(62).await;
+    for saved in [false, true] {
+        if saved {
+            accepted(board.save(&edit(&self::board(), repaired)).await);
+        }
+        assert_eq!(board.plan(first).await, board.plan(second).await);
+        for (note, line) in [(first, "first line"), (second, "second line")] {
+            Board::holds(board.value(1, note, "texts").await, line);
+            assert_eq!(board.value(2, note, "secret").await, Err(Refusal::NotFound));
+        }
+        Board::holds(board.value(1, first, "secret").await, "hidden");
+    }
     board.server.stop().await;
 }
 
 #[tokio::test]
 async fn a_save_is_refused_when_it_changes_the_type_of_a_created_field() {
-    check_refusal(RETYPED, "the type of `lines.rank` changed").await;
+    check_refusal(
+        RETYPED,
+        "the type of `lines.rank` changed",
+        "Keep that field as it was and add one with another name",
+        &[(
+            "rank:Default<number,0>",
+            r#"rank:Default<number,0>; level:Default<string,"low">"#,
+        )],
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn a_save_is_refused_when_it_loosens_the_label_of_a_created_field() {
-    check_refusal(PUBLIC, "the new policy of `secret` admits more readers").await;
+    let cause = "the new policy of `secret` admits more readers";
+    check_refusal(PUBLIC, cause, "Undo that change", &[]).await;
 }
 
 #[tokio::test]
 async fn a_save_is_refused_when_created_instances_lack_a_new_input() {
-    let owned = [
-        ("type NoteInput = {", "type NoteInput = {maker:string; "),
-        ("Note({title:name,", "Note({maker:name, title:name,"),
-    ];
-    check_refusal(&owned, "`maker` is new and has no default").await;
+    let [(input, _), given] = NEW_INPUT else {
+        unreachable!()
+    };
+    let defaulted = r#"type NoteInput = {maker:Default<string,"nobody">; "#;
+    check_refusal(
+        NEW_INPUT,
+        "`maker` is new and has no default",
+        "Give it a default",
+        &[(*input, defaulted), *given],
+    )
+    .await;
 }

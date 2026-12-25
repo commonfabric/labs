@@ -439,9 +439,10 @@ that space's queue.
   each to the new plan of its own pattern, and changes the tables they use.
   LIFE-12 judges each of these patterns against the plan its instances run,
   and LIFE-96 applies to its labels. Where LIFE-12 refuses one, the whole save
-  is refused, and the diagnostic names the pattern. A migration (LIFE-8)
-  covers the installed pattern only, so a save that needs one for a created
-  pattern is refused too. A pattern without an instance is not judged. An
+  is refused. The diagnostic names the pattern and the change, and says what
+  the author can do instead. A migration (LIFE-8) covers the installed pattern
+  only. None is built that reaches a created pattern, so a save that needs one
+  there is refused too. A pattern without an instance is not judged. An
   index is never a reason to refuse a save.
   One exception applies to an instance whose pattern the running plan no
   longer names. The lock says which pattern continues which: one that still

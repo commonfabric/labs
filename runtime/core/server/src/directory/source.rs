@@ -44,17 +44,28 @@ use commonfabric_core_verify::{
 };
 
 /// What an author can do about instances that cannot take a new version.
-fn way_out(reason: CreatedRefusal) -> &'static str {
-    match reason {
-        CreatedRefusal::KeptList(_) => "Undo the change of that list",
+fn way_out(reason: CreatedRefusal) -> String {
+    use commonfabric_core_verify::upgrade::{Target, UpgradeRejection as Reason};
+
+    let instead = match reason {
+        CreatedRefusal::KeptList(_) => return "Undo the change of that list".into(),
         CreatedRefusal::RetiredList(_) => {
-            "They keep their rows and go on working. The new list begins without any"
+            return "They keep their rows and go on working. The new list begins without any"
+                .into();
         }
-        _ => {
-            "Undo that change, or give the pattern another name. Its instances then keep their \
-             version, and the new pattern begins without any"
+        CreatedRefusal::MigrationRequired(Some(Target::Field(..)))
+        | CreatedRefusal::Upgrade(Reason::IncompatibleTypeWithoutMigration(Target::Field(..))) => {
+            "Keep that field as it was and add one with another name"
         }
-    }
+        CreatedRefusal::Upgrade(Reason::MissingDefault(_) | Reason::MissingInput(_)) => {
+            "Give it a default"
+        }
+        _ => "Undo that change",
+    };
+    format!(
+        "{instead}, or give the pattern another name. With another name, its existing instances \
+         keep their version and their data, and the new pattern begins without any"
+    )
 }
 
 fn created_name(store: &binding::Store, plan: PlanHash) -> HostResult<String> {

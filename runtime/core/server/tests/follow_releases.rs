@@ -57,6 +57,23 @@ const append = handler<{text:string},State>(({text},s) => {s.notes.push({text});
 export const Profile = pattern((s: PatternState<State>) => ({append: append(s), notes: s.notes.length}));
 "#;
 
+/// A page that keeps the cards it makes, and shows their titles.
+const CARDS: &str = r#"
+import {handler, pattern, type Default, type InstanceRef, type JSX, type PatternState, UI} from '@commonfabric/pattern-language';
+interface Bare {text: string}
+interface Shown {text: string; [UI]: JSX.Element}
+type CardInput = {title: Default<string,"a card">; rank: Default<number,1>};
+export const Card = pattern<CardInput,Shown>((s: PatternState<CardInput>) => ({text: s.title, [UI]: <p>{s.rank}</p>}));
+type State = {cards: Default<{piece: InstanceRef<Bare>}[],[]>};
+const make = handler<{},State>((_,s) => {
+    const piece: InstanceRef<Bare> = Card({});
+    s.cards.push({piece});
+});
+export const Profile = pattern((s: PatternState<State>) => ({
+    make: make(s), titles: s.cards.map(card => ({text: card.piece.text})), [UI]: <main>{s.cards.length}</main>
+}));
+"#;
+
 struct Retained {
     instance: [u8; 32],
     hash: PlanHash,
@@ -566,19 +583,32 @@ impl<'a> RootSpace<'a> {
     fn save(&mut self, source: &str) -> serde_json::Value {
         fs::write(self.root.join("main.tsx"), source).unwrap();
         let revision = self.revision.to_string();
-        let reply = self.server.call(
-            1,
-            &[
-                "save",
-                &self.server.address(&self.path),
-                "main.tsx",
-                "--update-lock",
-                "--lock",
-                "profile.lock",
-                "--revision",
-                &revision,
-            ],
-        );
+        let address = self.server.address(&self.path);
+        let mut args: Vec<String> = ["save", &address, "main.tsx", "--update-lock", "--lock"]
+            .into_iter()
+            .chain(["profile.lock", "--revision", &revision])
+            .map(Into::into)
+            .collect();
+        // Nothing continues a name that the source has lost.
+        let reply = loop {
+            let given: Vec<_> = args.iter().map(String::as_str).collect();
+            let output = self.server.command(1, &given).output().unwrap();
+            let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            if output.status.success() {
+                break reply;
+            }
+            let asked = reply["diagnostics"][0]["message"].as_str().unwrap();
+            let Some((_, rest)) = asked.split_once("confirm renames or retirements in ") else {
+                panic!("{reply}")
+            };
+            let (section, rest) = rest.split_once(" (missing ").unwrap();
+            let (missing, _) = rest.split_once(", added ").unwrap();
+            let missing: Vec<String> = serde_json::from_str(missing).unwrap();
+            assert!(!missing.is_empty(), "{reply}");
+            for name in missing {
+                args.extend(["--retire".into(), format!("{section}:{name}")]);
+            }
+        };
         self.revision += 1;
         assert_eq!(reply["revision"], self.revision, "{reply}");
         fs::write(
@@ -1815,4 +1845,60 @@ export const Child = pattern((s:PatternState<State>) => ({
             .contains(third["plan_hash"].as_str().unwrap()),
         "{merged}"
     );
+}
+
+/// A release moves the page and not the cards that it made (LIFE-15). Where the
+/// cards cannot take the release, the page can make no other card. The owner
+/// then stops following and saves the released source, the one from before the
+/// release, or the released one with another name for the card's pattern.
+#[test]
+fn an_owner_makes_cards_again_after_a_release_changed_them() {
+    let added = CARDS.replace(
+        "type CardInput = {",
+        "type CardInput = {tone: Default<string,\"calm\">; ",
+    );
+    let retyped = CARDS.replace("rank: Default<number,1>", "rank: Default<string,\"low\">");
+    let renamed = retyped
+        .replace("const Card =", "const Ticket =")
+        .replace("= Card({})", "= Ticket({})");
+    assert_ne!(renamed, retyped);
+    for (release, own) in [
+        (&added, None),
+        (&retyped, Some(CARDS)),
+        (&retyped, Some(&*renamed)),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cli = setup(root);
+        let mut space = RootSpace::bound(root, &cli, CARDS, "{}");
+        let titles = |space: &RootSpace| {
+            let read = space.server.call(1, &["read", &space.export("titles")]);
+            read.to_string().matches("a card").count()
+        };
+        space.server.call(1, &["call", &space.export("make"), "{}"]);
+        assert_eq!(titles(&space), 1);
+
+        space.follow_release(release);
+        let press = ["call", &space.export("make"), "{}"];
+        let refused = space.server.command(1, &press).output().unwrap();
+        let refused: serde_json::Value = serde_json::from_slice(&refused.stdout).unwrap();
+        assert_eq!(refused["class"], "unavailable", "{refused}");
+
+        // The space holds the released source and its lock.
+        let home = space.server.address(&space.path);
+        let page = space.server.call(1, &["resolve", &format!("{home}/~root")]);
+        let plan = page["target"]["plan_hash"].as_str().unwrap();
+        let released = space.server.call(1, &["source", &home, plan]);
+        assert_eq!(released["revision"], space.revision);
+        let lock = released["lock"].as_str().unwrap();
+        fs::write(root.join("profile.lock"), lock).unwrap();
+        let released = released["modules"]["main.tsx"].as_str().unwrap();
+        assert_eq!(released, release);
+
+        space.save(own.unwrap_or(released));
+        space.server.call(1, &["call", &space.export("make"), "{}"]);
+        assert_eq!(titles(&space), 2);
+        let space = space.restart(&cli);
+        assert_eq!(titles(&space), 2);
+    }
 }
