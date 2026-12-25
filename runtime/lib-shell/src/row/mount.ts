@@ -52,6 +52,7 @@ import {
   RowSession,
   type VerifiedBuild,
 } from "./reload.ts";
+import { RefusalNotice } from "./refusal.ts";
 import { describeSettled, resolveSettled } from "./settle.ts";
 
 export type { HostTheme, PeopleProvider };
@@ -206,12 +207,8 @@ export async function mountPattern(
         read: (location, signal) => files().read(location, signal),
       };
     };
-    const alert = document.createElement("p");
-    alert.setAttribute("role", "alert");
-    const refused = (reason: Reason) => {
-      alert.textContent = refusalMessage(reason);
-      root.prepend(alert);
-    };
+    const notice = new RefusalNotice(root, document.createElement("p"));
+    const refused = (reason: Reason) => notice.show(refusalMessage(reason));
     const guests = guestSession(
       server.base,
       sub.space,
@@ -330,10 +327,12 @@ export async function mountPattern(
         });
       },
       hasPendingReplay: (wake) => session.hasPendingReplay(wake),
+      onInvocation: notice.made.bind(notice),
       onOutcome(outcome) {
         if (closed) return;
         view.acknowledge(outcome.clientEventId, outcome.kind);
         if (outcome.kind !== "busy") issued.delete(outcome.clientEventId);
+        notice.settle(outcome);
         session.settle(outcome).catch((error) =>
           console.error("Cannot update saved actions", error)
         );
@@ -342,7 +341,6 @@ export async function mountPattern(
             refused(outcome.reason);
           }
         } else if (outcome.kind === "committed") {
-          alert.remove();
           callbacks.onCommit?.();
         }
       },
@@ -381,7 +379,7 @@ export async function mountPattern(
         session.releaseBaseline(sub.space, sub.subId);
         session.releaseRecovered(forwardRecovered);
         detach();
-        alert.remove();
+        notice.remove();
         provider.remove();
         return closing;
       },
