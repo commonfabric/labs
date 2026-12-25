@@ -767,8 +767,9 @@ fn a_page_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
         Ok(())
     };
     let now = policy_time(&Sequencer::open(&mut store, Default::default())?)?;
+    let end = commonfabric_core_store::TimestampSecs(now / 1000 + 1000);
     let ends = Label {
-        confidentiality: vec![vec![Atom::Expires(now as u64 / 1000 + 1000)]],
+        confidentiality: vec![vec![Atom::Expires(end.0 as u64)]],
         ..Default::default()
     };
     let ends = labels.intern_labels(&mut store, &[ends])?[0];
@@ -821,8 +822,12 @@ fn a_page_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
                 core.bindings.loaded = revision;
             }
             Change::Row(relation, id) | Change::Labeled(relation, id) => {
-                let label = matches!(change, Change::Labeled(..)).then_some(ends);
-                write(&mut store, relation, id, None, label.unwrap_or(0))?;
+                // The deadline of a stored label is the expiry of its row.
+                let (expiry, label) = match change {
+                    Change::Labeled(..) => (Some(end), ends),
+                    _ => (None, 0),
+                };
+                write(&mut store, relation, id, expiry, label)?;
                 revision += 1;
                 changed.push((key(&plan, relation), [id; 32]));
                 core.bindings
