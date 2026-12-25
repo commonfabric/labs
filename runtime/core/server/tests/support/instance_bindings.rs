@@ -6122,12 +6122,24 @@ export const Page=pattern((s:PatternState<{entries:AllowListingSkip<Entry[]>}>)=
 }
 
 // An open page follows each instance that passes its values on, also one in the
-// middle of a chain.
+// middle of a chain. One page stores the reference to the chain, and the other
+// finds it in the root of the space.
 #[tokio::test]
 async fn a_page_follows_every_instance_that_passes_its_values_on() {
+    const ROOT: &str = r#"
+import {pattern,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
+export const Page=pattern(({page}:PatternState<{page:InstanceRef<{title:string}>}>)=>({page}));
+"#;
+    const FINDER: &str = r#"
+import {pattern,UI,type InstanceRef,type PatternState,type Wish} from "@commonfabric/pattern-language";
+export const Page=pattern((s:PatternState<{page?:Wish<InstanceRef<{title:string}>,"space","page">}>)=>({
+    [UI]:<p>{s.page===undefined ? "nothing" : s.page.title}</p>
+}));
+"#;
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
-    let (mut owner, space) = setup(&server).await;
+    let mut owner = server.connect(1).await;
+    let space = space_for_root(&mut owner).await;
     let card = pattern(&mut owner, space, CARD, 1).await;
     let wrapper = pattern(&mut owner, space, WRAPPER, 2).await;
     let shown = WRAPPER
@@ -6145,13 +6157,23 @@ async fn a_page_follows_every_instance_that_passes_its_values_on() {
         chain.push(instance(&mut owner, space, &wrapper, n, &page).await);
     }
     let page = [("page", Value::Ref(chain[3].1))];
-    let app = instance(&mut owner, space, &list, 10, &page).await;
-    let mut tab = watch(&server, 1, app, &list, "first").await;
+    let stores = instance(&mut owner, space, &list, 10, &page).await;
+    let root = pattern(&mut owner, space, ROOT, 13).await;
+    let root = instance(&mut owner, space, &root, 14, &page).await;
+    designate(&mut owner, root).await;
+    let finder = pattern(&mut owner, space, FINDER, 15).await;
+    let finds = instance(&mut owner, space, &finder, 16, &[]).await;
+    let mut tabs = [
+        watch(&server, 1, stores, &list, "first").await,
+        watch(&server, 1, finds, &finder, "first").await,
+    ];
     let input = wrapper.exports.active["input:entry#Page.page"];
     for (n, link, next, title) in [(11, 1, 1, "second"), (12, 2, 2, "third")] {
         let next = Value::Ref(cards[next].1);
         bind_input(&mut owner, space, chain[link].1, input, n, next).await;
-        updates(&mut tab, title).await;
+        for tab in &mut tabs {
+            updates(tab, title).await;
+        }
     }
     server.stop().await;
 }
