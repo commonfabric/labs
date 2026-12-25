@@ -60,6 +60,7 @@ import {
 import {
   describeRunnable,
   empty,
+  loadingNotice,
   registrationStatus,
 } from "../src/row/panels.ts";
 import { previewExport } from "../src/row/pattern-history.ts";
@@ -636,6 +637,83 @@ describe("empty()", () => {
     expect(await offered([{ name: "lineages" }])).toEqual([
       "Set root " + "07".repeat(32),
     ]);
+  });
+});
+
+describe("loadingNotice()", () => {
+  /** An empty page whose status lines the test can read. */
+  function emptyPage() {
+    const lines = new Set<{ textContent: string; role?: string }>();
+    let changed = () => {};
+    const restore = installGlobals({
+      document: {
+        createElement: () => {
+          const line = {
+            textContent: "",
+            role: "",
+            setAttribute(name: "role", value: string) {
+              line[name] = value;
+            },
+            remove: () => lines.delete(line),
+          };
+          return line;
+        },
+      },
+      MutationObserver: class {
+        constructor(callback: () => void) {
+          changed = callback;
+        }
+        observe() {}
+        disconnect() {
+          changed = () => {};
+        }
+      },
+    });
+    const app = { after: (line: { textContent: string }) => lines.add(line) };
+    return {
+      app: app as unknown as HTMLElement,
+      draw: () => changed(),
+      status: () =>
+        [...lines].map(({ role, textContent }) => role + ": " + textContent),
+      [Symbol.dispose]: restore,
+    };
+  }
+
+  it("says that a page is loading until its first content", () => {
+    using time = new FakeTime();
+    using page = emptyPage();
+    using _notice = loadingNotice(page.app);
+    time.tick(499);
+    expect(page.status()).toEqual([]);
+    time.tick(1);
+    expect(page.status()).toEqual(["status: Loading…"]);
+    page.draw();
+    expect(page.status()).toEqual([]);
+  });
+
+  it("says nothing on a page that shows its content at once", () => {
+    using time = new FakeTime();
+    using page = emptyPage();
+    using _notice = loadingNotice(page.app);
+    page.draw();
+    time.tick(1000);
+    expect(page.status()).toEqual([]);
+  });
+
+  it("goes away when opening the page ends without content", () => {
+    using time = new FakeTime();
+    using page = emptyPage();
+    {
+      using _shown = loadingNotice(page.app);
+      time.tick(500);
+      expect(page.status()).toHaveLength(1);
+    }
+    expect(page.status()).toEqual([]);
+    {
+      using _early = loadingNotice(page.app);
+    }
+    time.tick(1000);
+    expect(page.status()).toEqual([]);
   });
 });
 

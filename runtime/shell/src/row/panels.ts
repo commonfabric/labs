@@ -389,6 +389,27 @@ export async function describeRunnable(
   }
 }
 
+/** How long a page stays empty before it says that it is loading. */
+const loadingDelay = 500;
+
+/**
+ * Says beside `app` that the page is loading if it is still empty after a short
+ * delay. The notice goes away with the first content, or when it is disposed.
+ */
+export function loadingNotice(app: HTMLElement): Disposable {
+  const notice = element("p", "Loading…");
+  notice.setAttribute("role", "status");
+  const stop = () => {
+    clearTimeout(timer);
+    content.disconnect();
+    notice.remove();
+  };
+  const content = new MutationObserver(stop);
+  content.observe(app, { childList: true });
+  const timer = setTimeout(() => app.after(notice), loadingDelay);
+  return { [Symbol.dispose]: stop };
+}
+
 /** Mounts a fresh subscription, reusing the same event journal across reconnects. */
 export async function displayPanels(
   state: RowLocation,
@@ -484,6 +505,7 @@ export async function displayPanels(
   if (directoryFirst) page.append(notices, app);
   else page.append(app, notices);
   document.body.replaceChildren(page);
+  using _loading = loadingNotice(app);
 
   const connection = await connecting;
   // The page outlives its connection. `reconnected` replaces the driver.
