@@ -13,6 +13,7 @@ import {
   readCoseSign1,
 } from "@commonfabric/client/protocol";
 
+import { browserSupport } from "../../../client/src/boot/manifest.ts";
 import { RowDriver } from "../../../client/src/driver/mod.ts";
 import { SessionSockets } from "../../../client/src/host/session-sockets.ts";
 import {
@@ -176,6 +177,34 @@ describe("DeviceIdentity", () => {
       { open: () => Promise.reject(new Error("Refused")) },
     )).rejects.toThrow("Refused");
     expect((await DeviceIdentity.restore(port))?.did).toBe(current.did);
+  });
+
+  it("names the reuse of unchanged parts only for a session with a browser core", async () => {
+    const root = new SigningKey();
+    const time = BigInt(Date.now());
+    const device = await DeviceIdentity.link(
+      storage(),
+      () => Promise.resolve(root),
+      server.did,
+      time + hour,
+      () => Promise.resolve(),
+    );
+    const understands = (core?: typeof browserSupport) =>
+      device.open(
+        new URL("https://example.org"),
+        server.did,
+        {
+          kind: "challenge",
+          nonce: new Uint8Array(16),
+          identity: server.did,
+          time,
+          offers: ["base"],
+          requires: [],
+        },
+        core,
+      ).message.understands;
+    expect(understands(browserSupport)).toContain("mount-reuse");
+    expect(understands()).not.toContain("mount-reuse");
   });
 
   it("applies server time to renewal deadlines only after welcome verification", async () => {
