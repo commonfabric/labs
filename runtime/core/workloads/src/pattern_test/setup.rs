@@ -170,7 +170,15 @@ pub(super) fn open<'a>(
     let mut store = seeded_store(path, &derive_child_seed(&seed, "store"))?;
     let public = commonfabric_core_store::labels::LabelStore::open(&store)
         .map_err(debug)?
-        .write(&mut store, |tx| tx.intern_class(Default::default()))
+        .write(&mut store, |tx| {
+            let public = tx.intern_class(Default::default())?;
+            // The server stores the label of a person's events before the first
+            // one runs. An instance that a handler creates needs it.
+            for actor in &actors {
+                tx.intern_class(client::supplied_label(actor.key.did().to_string()))?;
+            }
+            Ok(public)
+        })
         .map_err(debug)?;
     let mut space = SpaceInstance::create(store, genesis, true).map_err(debug)?;
     for (i, actor) in actors.iter().enumerate() {
