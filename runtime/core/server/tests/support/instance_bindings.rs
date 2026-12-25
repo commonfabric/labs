@@ -6265,7 +6265,9 @@ async fn a_page_stays_when_it_shows_a_list_that_its_provider_drops() {
     let topic = r#"
 import {pattern,type PatternState} from "@commonfabric/pattern-language";
 type State = {title:string;items:{title:string}[]};
-export const Page = pattern((s:PatternState<State>)=>({heading:s.title, items:s.items}));
+export const Page = pattern((s:PatternState<State>)=>({
+    heading:s.title, items:s.items.map(item=>({title:item.title}))
+}));
 "#;
     let topics = pattern(&mut owner, near, topic, 1).await;
     let inputs = [("title", text("Tea")), ("items", items(&topics, "cup"))];
@@ -6291,7 +6293,7 @@ export const Page = pattern((s:PatternState<{topic:InstanceRef<Topic>}>)=>({
         let live = watch(&server, 1, page, &lock, "cup").await;
         pages.push((live, page, lock));
     }
-    let without = topic.replace(", items:s.items", "");
+    let without = topic.replace(", items:s.items.map(item=>({title:item.title}))", "");
     let updated = upgrade(&mut owner, near, &without, &topics, 20, 1).await;
     assert!(
         matches!(updated, SaveResult::Accepted { .. }),
