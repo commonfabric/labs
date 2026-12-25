@@ -338,6 +338,79 @@ pub struct Resource {
     pub removal: String,
 }
 
+/// What a tool read.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum Source {
+    /// Rows of a query.
+    Query {
+        /// The query's address.
+        address: String,
+        /// The input it was given.
+        #[serde(default, skip_serializing_if = "Value::is_null")]
+        input: Value,
+        /// The position of the space's log that the rows were read at. Absent
+        /// where the tool does not know it, or read rows at several.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        position: Option<u64>,
+        /// The position of the reader's own log in that space, where the
+        /// query read rows of it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_position: Option<u64>,
+        /// How many rows earlier results of the same read showed.
+        before: u64,
+        /// How many rows this result holds.
+        rows: u64,
+        /// Whether rows follow that neither this result nor an earlier one
+        /// shows.
+        more: bool,
+    },
+    /// A page of the web.
+    Page {
+        /// The URL that answered.
+        url: String,
+        /// The digest of what was read.
+        digest: Digest,
+    },
+    /// A file.
+    File {
+        /// The file's path, as the tool's input names it.
+        path: String,
+        /// The digest of the file.
+        digest: Digest,
+    },
+}
+
+/// A source that the view of an outcome shows (TOOL-6). The view itself does
+/// not hold it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SourceRead {
+    /// The source.
+    #[serde(flatten)]
+    pub source: Source,
+    /// Whether the view shows all of it.
+    pub whole: bool,
+}
+
+impl SourceRead {
+    /// The page at `url`, all of which the view shows.
+    pub fn page(url: String, digest: Digest) -> Self {
+        Self {
+            source: Source::Page { url, digest },
+            whole: true,
+        }
+    }
+
+    /// The file at `path`, whose content is `bytes`. The view shows all of it.
+    pub fn file(path: String, bytes: &[u8]) -> Self {
+        let digest = Digest::of(bytes);
+        Self {
+            source: Source::File { path, digest },
+            whole: true,
+        }
+    }
+}
+
 /// Where content came from, as a provider states it: the origin the kernel
 /// reads for an external ingest (TOOL-8).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -524,6 +597,10 @@ pub struct ToolOutcome {
     /// Anything durable the call created outside the session.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resources: Vec<Resource>,
+    /// The sources that the view shows. A tool that cannot tell what it
+    /// read, as a shell command cannot, names none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<SourceRead>,
     /// The origin the provider states for the outcome's content, which the
     /// loop reads for a provider that is labeled by origin and for no other
     /// (TOOL-8).
@@ -553,6 +630,7 @@ impl ToolOutcome {
             referents: Vec::new(),
             usage: None,
             resources: Vec::new(),
+            sources: Vec::new(),
             origin: None,
             receipts: Vec::new(),
             described: Vec::new(),
