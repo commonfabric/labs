@@ -2,6 +2,52 @@
 use crate::{Datum, Refusal, Value, World};
 use commonfabric_core_ir::plan::SinkClass;
 use commonfabric_core_kernel::{Clearance, LabelDictionary};
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+
+/// Style texts that passed the check. A paint checks each computed style
+/// again, and most texts are those of the paint before.
+#[derive(Default)]
+struct SafeStyles {
+    texts: BTreeSet<Box<str>>,
+    /// The texts from before `texts` was last full. One that is still in use
+    /// moves to `texts`, so a page with more texts than one set holds does not
+    /// lose all of them at once.
+    before: BTreeSet<Box<str>>,
+}
+
+impl SafeStyles {
+    /// The largest number of texts in one set.
+    const TEXTS: usize = 512;
+    /// The length in bytes over which a text is checked each time.
+    const BYTES: usize = 512;
+
+    /// Answers with the result of `check`, which has to depend on the text only.
+    fn accepts(&mut self, text: &str, check: impl FnOnce(&str) -> bool) -> bool {
+        if self.texts.contains(text) {
+            return true;
+        }
+        let kept = self.before.take(text);
+        if kept.is_none() && !check(text) {
+            return false;
+        }
+        if text.len() <= Self::BYTES {
+            if self.texts.len() == Self::TEXTS {
+                self.before = std::mem::take(&mut self.texts);
+            }
+            self.texts.insert(kept.unwrap_or_else(|| text.into()));
+        }
+        true
+    }
+}
+
+thread_local! {
+    static SAFE_STYLES: RefCell<SafeStyles> = RefCell::default();
+}
+
+fn safe_style(text: &str) -> bool {
+    SAFE_STYLES.with_borrow_mut(|safe| safe.accepts(text, commonfabric_core_verify::safe_style))
+}
 
 /// Checks the display principal, destination ceiling, and grammar at a hole's targets.
 pub fn sink_allowed(
@@ -33,7 +79,8 @@ pub(crate) fn sink_at(
         return Ok(false);
     }
     let string = match &*datum.value {
-        Value::Text(s) => String::from_utf16(&s.to_utf16()).ok(),
+        // The stored bytes are UTF-8 unless a surrogate has no partner.
+        Value::Text(s) => std::str::from_utf8(s.index_key()).ok(),
         _ => None,
     };
     // A failed value writes nothing, so it has no text to check. The place
@@ -82,23 +129,13 @@ pub(crate) fn sink_at(
             }
             ceiling.clone()
         }
-        SinkClass::Url
-            if absent
-                || string
-                    .as_deref()
-                    .is_some_and(commonfabric_core_verify::safe_url) =>
-        {
+        SinkClass::Url if absent || string.is_some_and(commonfabric_core_verify::safe_url) => {
             if local {
                 return Ok(true);
             }
             labels.public()
         }
-        SinkClass::Style
-            if absent
-                || string
-                    .as_deref()
-                    .is_some_and(commonfabric_core_verify::safe_style) =>
-        {
+        SinkClass::Style if absent || string.is_some_and(safe_style) => {
             return Ok(true);
         }
         // Patterns can request an integrity check but cannot report its
@@ -135,11 +172,7 @@ pub(crate) fn sink_at(
                 && (property.index_key().eq_ignore_ascii_case(b"url")
                     || property.index_key().eq_ignore_ascii_case(b"avatar")) =>
         {
-            if !absent
-                && !string
-                    .as_deref()
-                    .is_some_and(commonfabric_core_verify::safe_preview_url)
-            {
+            if !absent && !string.is_some_and(commonfabric_core_verify::safe_preview_url) {
                 return Ok(false);
             }
             labels.public()
@@ -157,7 +190,7 @@ pub(crate) fn sink_at(
             // Include reference images whose destination is defined elsewhere.
             if local
                 && (property.index_key() != b"content"
-                    || string.as_deref().is_some_and(|text| !text.contains("![")))
+                    || string.is_some_and(|text| !text.contains("![")))
             {
                 return Ok(true);
             }
@@ -211,6 +244,55 @@ fn native_property_value(mut value: &Value) -> bool {
 mod tests {
     use super::*;
     use commonfabric_core_kernel::{Atom, Label, MemoPosition, make_principal};
+
+    #[test]
+    fn an_accepted_style_is_checked_once() {
+        let mut safe = SafeStyles::default();
+        let mut checks = 0;
+        let mut accepts = |safe: &mut SafeStyles, text: &str| {
+            safe.accepts(text, |text| {
+                checks += 1;
+                commonfabric_core_verify::safe_style(text)
+            })
+        };
+        assert!(accepts(&mut safe, "color: red"));
+        assert!(accepts(&mut safe, "color: red"));
+        // Each other text has its own check, also one that only differs in its
+        // spaces or that starts with an accepted text.
+        assert!(accepts(&mut safe, "color:red"));
+        assert!(!accepts(&mut safe, "color: red; background: url(//x)"));
+        assert!(!accepts(&mut safe, "color: red; background: url(//x)"));
+        assert_eq!(checks, 4);
+    }
+
+    #[test]
+    fn accepted_styles_take_limited_memory() {
+        let mut safe = SafeStyles::default();
+        let long = format!("width: {}px", "1".repeat(SafeStyles::BYTES));
+        assert!(safe.accepts(&long, |_| true));
+        assert!(safe.texts.is_empty());
+        for n in 0..3 * SafeStyles::TEXTS {
+            assert!(safe.accepts(&format!("width: {n}px"), |_| true));
+        }
+        assert_eq!(safe.texts.len(), SafeStyles::TEXTS);
+        assert_eq!(safe.before.len(), SafeStyles::TEXTS);
+        assert!(!safe.accepts("width: 0px", |_| false));
+    }
+
+    #[test]
+    fn a_style_in_use_stays_accepted_when_a_set_is_full() {
+        let mut safe = SafeStyles::default();
+        let mut checks = 0;
+        for n in 0..3 * SafeStyles::TEXTS {
+            for text in ["color: red", &format!("width: {n}px")] {
+                assert!(safe.accepts(text, |text| {
+                    checks += usize::from(text == "color: red");
+                    true
+                }));
+            }
+        }
+        assert_eq!(checks, 1);
+    }
 
     #[test]
     fn component_holes_cannot_supply_action_names_or_disclose_private_properties() {
