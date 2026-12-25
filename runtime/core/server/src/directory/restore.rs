@@ -442,7 +442,20 @@ fn append_bound(path: &Path, bound: u64) -> HostResult<()> {
     Ok(())
 }
 
-fn reader(path: &Path) -> HostResult<Connection> {
+/// How many changes of membership and invitations the journal at `path` holds.
+pub(super) fn authority_changes(path: &Path) -> HostResult<usize> {
+    let checkpoint = checkpoint_state(path)?.authority.len();
+    // The entries can be one commit ahead of the checkpoint.
+    let entries = path.with_extension("entries");
+    if !entries.try_exists()? {
+        return Ok(checkpoint);
+    }
+    let entries: usize =
+        reader(&entries)?.query_row("SELECT count(*) FROM history", [], |row| row.get(0))?;
+    Ok(checkpoint.max(entries))
+}
+
+pub(super) fn reader(path: &Path) -> HostResult<Connection> {
     #[cfg(test)]
     AUXILIARY_IO.set(AUXILIARY_IO.get() + 1);
     Ok(Connection::open_with_flags(

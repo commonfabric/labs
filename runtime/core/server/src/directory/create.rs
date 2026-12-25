@@ -1875,6 +1875,19 @@ impl SpaceSlot {
         Ok(())
     }
 
+    /// The root instance of the space, if it is parked.
+    pub(super) fn parked(
+        &mut self,
+        directory: &Shared,
+        id: SpaceId,
+    ) -> HostResult<Option<SpaceId>> {
+        self.discover(directory, id)?;
+        Ok(match self.record {
+            Registration::Active { instance, .. } if self.live.is_none() => Some(instance),
+            _ => None,
+        })
+    }
+
     /// Whether the space has its database open, to write or to read.
     fn holds_files(&self) -> bool {
         self.live.is_some() || self.readers.lock().unwrap().is_some()

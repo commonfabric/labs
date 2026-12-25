@@ -1,4 +1,130 @@
-//! Which requests open a parked space.
+//! Opens a parked space for the requests of people who may have access to it.
+//!
+//! Opening a space loads its rows and starts the work that waits there. The
+//! files of a parked space say who its members are, so a request that the space
+//! would refuse gets its answer without that (SERVER-30).
+
+use commonfabric_core_abi::space::{preview, space_verb};
+use commonfabric_core_address::Entity;
+use commonfabric_core_exec::space_instance::{SpaceVerb, SpaceVerbId};
+use rusqlite::params;
+
+use super::{Peer, Shared, SpaceId, create::SpaceSlot, layout, restore};
+use crate::{HostResult, http::socket::Request, protocol::ClientMessage};
+
+/// What a request can use in a space where its session has no role.
+enum Open {
+    Nothing,
+
+    /// The invitation with this identifier.
+    Invitation([u8; 16]),
+
+    /// The releases that the space publishes for everybody.
+    Releases,
+}
+
+impl Open {
+    fn of(request: Option<&Request>, root: SpaceId) -> Self {
+        // Admission replaces the arguments with the identifier of the
+        // invitation. It refuses those that name none, also after a wake.
+        let invitation = |arguments: &[u8], read: Option<[u8; 16]>| {
+            let id = arguments.try_into().ok().or(read);
+            id.map_or(Self::Nothing, Self::Invitation)
+        };
+        match request {
+            Some(Request::View(ClientMessage::Subscribe(m), options)) => match m.view {
+                5 if options.once && (m.instance.is_empty() || m.instance == root) => {
+                    invitation(&m.parameters, preview(&m.parameters).map(|(id, _)| id))
+                }
+                16 if m.instance == root => Self::Releases,
+                _ => Self::Nothing,
+            },
+            Some(Request::View(ClientMessage::Event(m), _))
+                if m.handler == SpaceVerbId::Redeem as u32 && m.instance == root =>
+            {
+                let read = match space_verb(m.handler, &m.arguments) {
+                    Some(SpaceVerb::Redeem(id, _)) => Some(id),
+                    _ => None,
+                };
+                invitation(&m.arguments, read)
+            }
+            Some(Request::Resolve(_, Some(address)))
+                if address.entity() == Some(&Entity::SpaceInstance)
+                    && address.tokens() == ["releases"] =>
+            {
+                Self::Releases
+            }
+            _ => Self::Nothing,
+        }
+    }
+}
+
+impl Shared {
+    /// Opens the space `id` for a request of `peer`, or returns `false` if it is
+    /// parked and would refuse the request. Its slot then looks to the caller
+    /// like that of a space that does not exist, and gives the same answer.
+    pub(super) fn wake_as(
+        &self,
+        slot: &mut SpaceSlot,
+        id: SpaceId,
+        peer: &Peer,
+        request: Option<&Request>,
+    ) -> HostResult<bool> {
+        if let Some(root) = slot.parked(self, id)?
+            // Files that cannot be read decide nothing. Opening the space
+            // finds out what is wrong with them.
+            && self.refuses(id, peer, Open::of(request, root)).unwrap_or(false)
+        {
+            return Ok(false);
+        }
+        slot.wake(self, id)?;
+        Ok(true)
+    }
+
+    /// Whether the files of the parked space `id` show that `peer` has no role
+    /// in it and cannot use `open` either. The space itself decides about
+    /// everything else, such as an invitation that has expired.
+    fn refuses(&self, id: SpaceId, peer: &Peer, open: Open) -> HostResult<bool> {
+        if !peer.active() || !peer.verified.covers(&id) {
+            return Ok(true);
+        }
+        let root = self.space_root(id);
+        let data = layout::locate(&root.join("data"), id)?;
+        let db = restore::reader(&data.join("space.sqlite"))?;
+        let actor = peer.session.principal;
+        // A session can read for another person than the one it acts for.
+        let reader = peer.verified.reader(&id).unwrap_or(actor);
+        // The entry without a subject is for everybody.
+        let member: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM members WHERE subject IN (?,?,x''))",
+            params![actor.0, reader.0],
+            |row| row.get(0),
+        )?;
+        let open = match open {
+            _ if member => true,
+            Open::Nothing => false,
+            Open::Invitation(invitation) => db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM invitations WHERE id=?)",
+                [invitation],
+                |row| row.get(0),
+            )?,
+            Open::Releases => db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM publications WHERE NOT members_only)",
+                [],
+                |row| row.get(0),
+            )?,
+        };
+        if open {
+            return Ok(false);
+        }
+        // A database that lost its last changes of membership can lack a role.
+        // Opening the space takes them from the journal.
+        let known: usize =
+            db.query_row("SELECT count(*) FROM authority_log", [], |row| row.get(0))?;
+        let journal = layout::locate(&root.join("restore"), id)?;
+        Ok(restore::authority_changes(&journal)? <= known)
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -17,6 +143,8 @@ mod tests {
         members::{Role, Subject},
     };
 
+    use rusqlite::params;
+
     use super::super::{
         DeliveryQueue, Directory, Peer, SpaceId,
         fence::tests::Fixture,
@@ -25,6 +153,7 @@ mod tests {
             tests::{AuthorityCase, connect_as},
         },
     };
+    use super::Open;
     use crate::{
         HostResult,
         http::socket::Request,
@@ -274,6 +403,53 @@ mod tests {
         let reply = answer(directory, &mut anybody, id, describe(id, instance)).await?;
         assert!(commonfabric_core_abi::describe::Described::decode(&reply).is_some());
         assert!(is_open(directory, id).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_invitation_and_a_publication_open_a_parked_space() -> HostResult<()> {
+        let space = Fixture::new()?;
+        let (directory, id, instance) = (&space.directory, space.id, space.instance);
+        let (_lease, guest, _output) = session(AuthorityCase::Direct, 5)?;
+        assert_eq!(directory.park_idle(std::time::Duration::ZERO)?, 1);
+        let arguments = || invitation_arguments(SpaceVerb::Redeem(INVITATION, None)).unwrap();
+        let redeem = SpaceVerbId::Redeem as u32;
+        let uses = [
+            ("preview", subscribe(id, &[], 5, arguments())),
+            ("redemption", event(id, instance, redeem, arguments())),
+            ("releases", subscribe(id, &instance, 16, vec![])),
+            ("address of releases", resolve(id, "~space/releases")),
+        ];
+        let refused = || -> HostResult<Vec<&'static str>> {
+            let mut names = vec![];
+            for (name, request) in &uses {
+                if directory
+                    .shared
+                    .refuses(id, &guest, Open::of(Some(request), instance))?
+                {
+                    names.push(*name);
+                }
+            }
+            Ok(names)
+        };
+        assert_eq!(refused()?.len(), uses.len());
+
+        let db = rusqlite::Connection::open(space.file("data")?.join("space.sqlite"))?;
+        db.execute(
+            "INSERT INTO invitations(id,space,role,addressee,max_uses,expires_at_ms,note,
+                issuer,created_at_position) VALUES(?,?,1,?,1,0,'',?,1)",
+            params![INVITATION, id, guest.session.principal.0, [2u8; 32]],
+        )?;
+        assert_eq!(refused()?, ["releases", "address of releases"]);
+
+        // Members alone can read a release that is published for members.
+        db.execute(
+            "INSERT INTO publications VALUES(?,?,1,0,x'',x'')",
+            params![[3u8; 32], [2u8; 32]],
+        )?;
+        assert_eq!(refused()?, ["releases", "address of releases"]);
+        db.execute("UPDATE publications SET members_only=0", [])?;
+        assert_eq!(refused()?, [""; 0]);
         Ok(())
     }
 

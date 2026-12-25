@@ -107,7 +107,7 @@ impl super::Directory {
         target: Option<EventTarget>,
         event: &[u8],
     ) -> HostResult<bool> {
-        let turn = self.receipt_turn(pool, space).await?;
+        let turn = self.receipt_turn(pool, space, peer).await?;
         let Some(live) = turn.slot.live.as_ref() else {
             return Ok(false);
         };
@@ -147,19 +147,25 @@ impl super::Directory {
         &self,
         pool: &crate::http::LookupPool,
         space: super::SpaceId,
+        peer: &std::sync::Arc<Peer>,
     ) -> HostResult<Turn> {
         let turn = self.shared.turn(space).await?;
-        self.woken(pool, turn).await
+        self.woken(pool, turn, peer).await
     }
 
-    /// `turn` with its space open.
-    async fn woken(&self, pool: &crate::http::LookupPool, mut turn: Turn) -> HostResult<Turn> {
+    /// `turn` with its space open, unless `peer` has no access to it.
+    async fn woken(
+        &self,
+        pool: &crate::http::LookupPool,
+        mut turn: Turn,
+        peer: &std::sync::Arc<Peer>,
+    ) -> HostResult<Turn> {
         let space = turn.id;
         if turn.slot.live.is_none() && !turn.slot.fenced() {
-            let shared = self.shared.clone();
+            let (shared, peer) = (self.shared.clone(), peer.clone());
             turn = pool
                 .lookup(move || -> HostResult<_> {
-                    turn.slot.wake(&shared, space)?;
+                    shared.wake_as(&mut turn.slot, space, &peer, None)?;
                     Ok(turn)
                 })
                 .await??;
@@ -206,7 +212,7 @@ impl super::Directory {
     pub(crate) async fn outcome_turn(
         &self,
         pool: &crate::http::LookupPool,
-        peer: &Peer,
+        peer: &std::sync::Arc<Peer>,
         query: &commonfabric_core_abi::outcome_query::OutcomeQuery,
         admission: &mut Admission,
         permit: Option<crate::interconnect::WritePermit>,
@@ -217,7 +223,7 @@ impl super::Directory {
         if !peer.verified.covers(&space) {
             return Ok(turn);
         }
-        let mut turn = self.woken(pool, turn).await?;
+        let mut turn = self.woken(pool, turn, peer).await?;
         // A busy writer can invalidate every off-turn snapshot. Keep the
         // turn for a single retry using the same reader and receipt index.
         let mut on_turn = false;
@@ -342,7 +348,7 @@ impl super::Directory {
             };
             turn = match held {
                 Some(turn) => turn,
-                None => self.receipt_turn(pool, space).await?,
+                None => self.receipt_turn(pool, space, peer).await?,
             };
             let Some(current) = turn
                 .slot

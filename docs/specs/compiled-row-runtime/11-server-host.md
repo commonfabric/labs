@@ -347,6 +347,12 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
   been idle for the configured time. Under memory pressure the server first
   asks the core to drop relations nobody reads, then parks the least
   recently used spaces that have no subscription.
+  A request opens a parked space only if its session may have access. The
+  server reads that from the space's files: a role of the person or of
+  everybody, or, where the request uses one, the invitation or a publication
+  for everybody. A request without any of them gets the answer that a space
+  which does not exist gives, and the space stays parked. If the files leave
+  it open who has access, the space opens and decides.
 - **SERVER-31.** Parking writes the space's `next_due`: the earliest of its
   due rules, its expiries that fire rules, and its space-owned lease
   renewals (peer `RuleWatch` registrations for parked cross-space rules are

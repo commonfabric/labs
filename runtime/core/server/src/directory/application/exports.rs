@@ -202,7 +202,7 @@ impl Shared {
         read: impl FnOnce(&SourceRead<'_>) -> T,
     ) -> HostResult<Option<T>> {
         let id = turn.id;
-        turn.slot.wake(self, id)?;
+        self.wake_as(&mut turn.slot, id, peer, None)?;
         let Some(live) = turn.slot.live.as_deref() else {
             return Ok(None);
         };
