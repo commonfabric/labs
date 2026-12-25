@@ -5,6 +5,7 @@ use super::{
     part_lookups::{Tab, call, times},
     *,
 };
+use commonfabric_core_ir::plan::Number;
 use commonfabric_core_protocol::argument::Argument;
 
 const UNAVAILABLE: &str = "This item is not available.";
