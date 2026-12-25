@@ -234,8 +234,8 @@ interface Network {
   silent?: string;
 
   /**
-   * The server is lost as soon as a session that opened with this chain sends
-   * its first request.
+   * Each session that opened with this chain loses its connection as soon as
+   * it sends its first request.
    */
   lost?: string;
 
@@ -304,7 +304,6 @@ async function routeSessions(page: Page, server: string, network: Network) {
     };
     route.onMessage((message) => {
       if (session.kind && session.chain === network.lost) {
-        network.down = true;
         closed();
         route.close();
         upstream.close();
@@ -613,7 +612,8 @@ async function drive(page: Page) {
         await kept(5);
 
         // The page also learns of the loss when a renewal's new connection
-        // drops while the journal asks for the answer to a click.
+        // drops while the journal asks for the answer to a click. Either view
+        // can be the first to move.
         await page.evaluate(() => {
           host.connections.length = 0;
         });
@@ -630,9 +630,18 @@ async function drive(page: Page) {
           );
         await heard(false);
         network.lost = undefined;
-        network.down = false;
         await heard(true);
         await kept(6);
+        // Each view reports one loss and one return, or nothing where it lost
+        // no connection.
+        await page.waitForFunction(() =>
+          host.connections.findLast(([id]) => id === "second")?.[1] !== false
+        );
+        const told = await page.evaluate(() => host.connections);
+        const toldBy = (view: string) =>
+          told.filter(([id]) => id === view).map(([, now]) => now);
+        expect(toldBy("first")).toEqual([false, true]);
+        expect([[], [false, true]]).toContainEqual(toldBy("second"));
         expect(await page.evaluate(() => host.errors)).toEqual([]);
 
         // After a reload the page restores the renewed device.
