@@ -239,3 +239,138 @@ async fn a_text_for_somebody_else_leaves_the_rest_of_a_branch() {
     }
     desk.server.stop().await;
 }
+
+/// Sends an event to a branch and returns the answer.
+async fn answered(desk: &mut Desk, event: &EventMessage, branch: u64) -> Outcome {
+    let event = ClientMessage::Event(event.clone()).encode_scoped(Some(branch));
+    let reply = exchange(&mut desk.owner, event.unwrap()).await;
+    let (mut reply, _) = FrameMessage::decode_batch(&reply).unwrap();
+    reply.outcomes.remove(0).kind
+}
+
+const OTHER: u8 = 2;
+
+/// Another owner's event on the main line succeeds, and so does a read.
+async fn goes_on(desk: &mut Desk, app: &App, count: u32) {
+    let mut other = desk.server.connect(OTHER).await;
+    let n = desk.next();
+    invoke_unit(&mut other, app.address, "add", n).await;
+    let read = rows(&mut other, app.address, app.count, None).await;
+    assert_value(&read, Value::Number(f64::from(count).to_bits()));
+}
+
+async fn granted(desk: &mut Desk, to: u8, role: Role) {
+    let n = desk.next();
+    commit(
+        &mut desk.owner,
+        desk.space,
+        n,
+        SpaceVerb::Grant(person(to), role),
+    )
+    .await;
+}
+
+/// A version that is saved on a branch declares a field that no version on the main line
+/// has.
+#[tokio::test]
+async fn a_refused_field_of_a_branch_leaves_the_space_running() {
+    let first = PAGE
+        .replace("NAME", "root")
+        .replace("type State = {", "type State = {before:Default<number,0>;")
+        .replace("add:add(s),", "add:add(s), before:s.before,");
+    let (mut desk, root) = Desk::rooted(&first).await;
+    granted(&mut desk, OTHER, Role::Owner).await;
+    let source = first
+        .replace("type State = {", "type State = {level:Default<number,0>;")
+        .replace(
+            "export const Page",
+            "const raise = handler<void,State>((_,s)=>{s.level = s.level + 7;});\nexport const Page",
+        )
+        .replace("add:add(s),", "add:add(s), raise:raise(s), level:s.level,");
+    let branch = desk.branch().await;
+    let save = SourceMessage::SavePattern {
+        request_id: 4,
+        space: desk.space.0.to_vec(),
+        expected_plan_hash: None,
+        lock_mode: LockMode::Update,
+        bundle: SourceBundle {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), source)].into(),
+            lock: Some(root.lock.to_json().unwrap().into_bytes()),
+        },
+    };
+    let mut options = options(desk.next(), Condition::ExpectedRevision(1));
+    options.branch = Some(branch);
+    let (saved, _) = save_message(&mut desk.owner, save, options).await;
+    let SaveResult::Accepted {
+        plan_hash, lock, ..
+    } = saved
+    else {
+        panic!("{saved:?}")
+    };
+    let lock =
+        commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+    let n = desk.next();
+    let mut raise = unit_event(&mut desk.owner, root.address, "add", n).await;
+    raise.handler = lock.exports.active["verb:entry#Page.raise"];
+    raise.plan = Some(plan_hash);
+    let outcome = answered(&mut desk, &raise, branch).await;
+    assert!(
+        matches!(&outcome, Outcome::Rejected { reason } if reason.class() == ReasonClass::Invalid),
+        "{outcome:?}"
+    );
+    goes_on(&mut desk, &root, 1).await;
+    desk.server.stop().await;
+}
+
+/// The person who made the branch may no longer write in the space.
+#[tokio::test]
+async fn an_event_of_a_former_owner_on_a_branch_leaves_the_space_running() {
+    let (mut desk, root) = Desk::rooted(&PAGE.replace("NAME", "root")).await;
+    granted(&mut desk, OTHER, Role::Owner).await;
+    for (n, role) in [Role::Writer, Role::Reader].into_iter().enumerate() {
+        granted(&mut desk, 3, Role::Owner).await;
+        desk.owner = desk.server.connect(3).await;
+        let branch = desk.branch().await;
+        desk.owner = desk.server.connect(1).await;
+        granted(&mut desk, 3, role).await;
+        desk.owner = desk.server.connect(3).await;
+        let nonce = desk.next();
+        let add = unit_event(&mut desk.owner, root.address, "add", nonce).await;
+        let outcome = answered(&mut desk, &add, branch).await;
+        assert!(matches!(outcome, Outcome::Rejected { .. }), "{outcome:?}");
+        goes_on(&mut desk, &root, n as u32 + 1).await;
+        desk.owner = desk.server.connect(1).await;
+    }
+    desk.server.stop().await;
+}
+
+/// STORE-83. The refusal is an entry of the branch, so a resend gets it again.
+#[tokio::test]
+async fn a_branch_refuses_an_event_that_needs_too_many_pages() {
+    let (mut desk, root) = Desk::rooted(&PAGE.replace("NAME", "root")).await;
+    granted(&mut desk, OTHER, Role::Owner).await;
+    let branch = desk.branch().await;
+    let entry = "INSERT ON meta WHEN NEW.k LIKE 'branch/%'
+        AND instr(NEW.v, CAST('Committed' AS BLOB))";
+    desk.server.stop().await;
+    instance_bindings::limit_commits(desk.dir.path(), desk.space, &[entry]);
+    desk.server = Server::start(desk.dir.path(), 99).await;
+    desk.owner = desk.server.connect(1).await;
+    let n = desk.next();
+    let add = unit_event(&mut desk.owner, root.address, "add", n).await;
+    for _ in 0..2 {
+        let outcome = answered(&mut desk, &add, branch).await;
+        let Outcome::Receipt(receipt) = &outcome else {
+            panic!("{outcome:?}")
+        };
+        assert!(
+            matches!(&receipt.disposition, Disposition::Refused { reason }
+                if reason.class() == ReasonClass::Budget),
+            "{outcome:?}"
+        );
+    }
+    shows(&mut desk, root.address, "count", Some(branch), 0).await;
+    goes_on(&mut desk, &root, 1).await;
+    desk.server.stop().await;
+}
