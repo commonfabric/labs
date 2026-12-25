@@ -5071,6 +5071,48 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
     }
 }
 
+/// A field of the tab names a row that another person has removed. The handler
+/// replaces it before it reads it, so the press must not name the removed row.
+#[tokio::test]
+async fn a_press_replaces_a_field_of_the_tab_that_names_a_removed_row() {
+    let source = r#"
+import { type Default, handler, pattern, type PatternState, type PerSession, UI } from "@commonfabric/pattern-language";
+interface Row { name: string }
+interface State {
+  rows: Default<Row[], []>;
+  notes: Default<{ text: string }[], []>;
+  chosen?: PerSession<Row>;
+}
+const add = handler<void, State>((_, s) => {
+  s.rows.push({ name: s.rows.length === 0 ? "a" : "b" });
+});
+const choose = handler<{ row: Row }, State>(({ row }, s) => {
+  s.chosen = row;
+  s.notes.push({ text: s.chosen?.name ?? "none" });
+});
+const remove = handler<{ row: Row }, State>(({ row }, s) => { s.rows.remove(row); });
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <button onClick={add(s)}>Add</button>
+  {s.rows.map((row) => <div>
+    <button onClick={() => choose(s)({ row })}>Choose</button>
+    <button onClick={() => remove(s)({ row })}>Remove</button>
+  </div>)}
+  {s.notes.map((note) => <p>{note.text}</p>)}
+</main> }));"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    app.fire(1, click("Add")).await;
+    app.fire(1, click("Add")).await;
+    for (viewer, press) in [(0, "Choose"), (1, "Remove"), (0, "Choose")] {
+        let answer = app.fire(viewer, click(press)).await.outcome;
+        assert!(
+            matches!(answer, Some(Outcome::Committed { .. })),
+            "{press}: {answer:?}"
+        );
+    }
+    assert_eq!(texts(app.view(1), "p"), ["a", "b"]);
+    app.shutdown().await;
+}
+
 /// The press sets one field and only reads the other. A field that had no value
 /// before the press has none on the server either.
 #[tokio::test]
