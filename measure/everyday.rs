@@ -89,7 +89,7 @@ fn main() {
     let mut store = Store::open(&path).unwrap(); store.install_plan(&plan()).unwrap();
     let mut b = Bench { store: Some(store), path: path.clone(), ids: vec![], rng, seq: 0, mode: a[3].clone(), secret: SpaceIdentity::new(&[5; 32]), n, body };
     let t = Instant::now();
-    while b.seq < n { if b.seq % 1000 == 0 { b.empty_log() } let rows: Vec<Row> = (0..40.min(n - b.seq)).map(|_| b.row()).collect(); b.s().write(|w| { for r in &rows { w.upsert(RELATION, r)? } Ok(()) }).unwrap(); }
+    while b.seq < n { if b.seq % 1000 == 0 { b.empty_log() } let rows: Vec<Row> = (0..10.min(n - b.seq)).map(|_| b.row()).collect(); b.s().write(|w| { for r in &rows { w.upsert(RELATION, r)? } Ok(()) }).unwrap(); }
     println!("{}\t{n}\tfill rows/s\t{:.0}\t0\t0\t0\t0", a[3], n as f64 / t.elapsed().as_secs_f64());
     b.store.take().unwrap().park().unwrap(); let size = std::fs::metadata(&path).unwrap().len(); b.store = Some(Store::open(&path).unwrap());
     println!("{}\t{n}\tfile bytes per row\t{}\t0\t0\t0\t0", a[3], size / n);
