@@ -29,6 +29,21 @@ pub(crate) fn content<'a>(
     (field.optional && !tagged).then_some(content)
 }
 
+/// The inputs of a part that are `undefined` where the page leaves them out. The
+/// page does not decide what a wish, a member of an instance, an input with a
+/// default or a field that the part keeps for its viewer holds.
+pub fn optional_inputs(plan: &ExecutablePlan) -> impl Iterator<Item = InputId> + '_ {
+    let optional = |ty: TypeId| matches!(plan.types[ty.0 as usize], TypeDef::Optional { .. });
+    let inputs = plan.inputs.iter().filter(move |(id, input)| {
+        optional(input.ty)
+            && input.wish.is_none()
+            && input.default.is_none()
+            && !matches!(input.scope, Some(Scope::PerUser | Scope::PerSession))
+            && !plan.interface.member_inputs.contains_key(id)
+    });
+    inputs.map(|(&id, _)| id)
+}
+
 /// Gives a value the form in which a type that includes `undefined` holds it.
 /// A delivered row can hold the value of such a column without `Some`. A reason
 /// stays as it is, because an expression looks for it at the top.

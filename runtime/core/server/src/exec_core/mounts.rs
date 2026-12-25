@@ -11,7 +11,7 @@ use commonfabric_core_exec::{
     Datum, Reference, VerifiedPlan, World,
     cfc::{PartPolicies, Session, meets_requirements},
     client::projected,
-    eval::OutputRow,
+    eval::{OutputRow, optional_inputs},
 };
 use commonfabric_core_kernel::{Clearance, LabelDictionary};
 use std::{
@@ -475,7 +475,7 @@ fn mount(
                 hash
             })?;
             let child = assets.entries.get(&hash)?.installed.verified();
-            let Some((values, relations)) =
+            let Some((mut values, relations)) =
                 captured(eval, &child, row, &captures, configured, labels)
             else {
                 if matches!(site.target, SubPlanTarget::Reference { .. }) {
@@ -496,6 +496,11 @@ fn mount(
                 || !meets_requirements(&child, own.floors(), &values, labels)
             {
                 return Some(());
+            }
+            if matches!(site.target, SubPlanTarget::Plan { .. }) {
+                for id in optional_inputs(&child).filter(|id| !captures.contains_key(id)) {
+                    values.insert(id, Datum::new(Value::Undefined, labels.public()));
+                }
             }
             let open = lookups::open(&child, |id| {
                 captures.contains_key(id) || values.contains_key(id)
