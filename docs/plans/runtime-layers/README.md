@@ -64,7 +64,7 @@ These give people the most:
 | 6.7 | `agent()` works in every space | 6.1 |
 | 9.3a | A long list gets done after the tab was closed | labs#11154, labs#11168 |
 | 3.4 | "Post" publishes a private draft with one press | 2.1, 3.2, 3.3, 12.1; specs#157, specs#158 |
-| 2.5 with 3.5 | A private price in a shared list. Private text in menus, forms and charts | 14.2, 2.2, 3.1, 3.4, 4.1, 4.2 |
+| 2.5 with 3.5 | A private price in a shared list. Private text in menus, forms and charts | 14.2, 2.3a, 2.5b, 3.1, 3.4, 4.1, 4.2 |
 | 8.9 | "Invite Ben to Family", said to an agent, is done. So is "add my note to the shared list" | 3.1, 3.2, 8.2, 10.2 |
 | 10.3 | "Invite" and "Remove" are one press, in any pattern | labs#11033, 3.1, 3.3, 5.4a, 10.1, 10.2 |
 | 11.4 | One incomplete entry no longer hides the chat | nothing |
@@ -73,10 +73,10 @@ These give people the most:
 
 Changes of one step can run at the same time, except where a line under the
 table says otherwise. The column "Specification" names the pull request in
-`commonfabric/specs` that states the rule. A to F are not written yet.
-[Plan 15](15-specification-and-cleanup.md) says what each has to state. Code may
-land before it merges, with a marker. "(in part)" means that only a part of the
-change needs it.
+`commonfabric/specs` that states the rule. A is specs#173. B to F are not
+written yet. [Plan 15](15-specification-and-cleanup.md) says what each has to
+state. Code may land before it merges, with a marker. "(in part)" means that
+only a part of the change needs it.
 
 ### Step 0: nobody notices these, and they make the rest easier
 
@@ -115,6 +115,7 @@ change needs it.
 | 12.2 | The server delivers addresses of parts |  |  | Only sessions with the feature `parts` |
 | 13.1 | A stored value has the readers of its place |  | A | Rows stored before keep their labels |
 | 12.7a | A sub-pattern that fails loses only its place |  |  |  |
+| 13.9 | An export may have fewer readers than its space |  |  | Whoever may not read it loses the whole page until 1.5 |
 | 10.1 | Draw a person, a role, a space | [labs#11033](https://github.com/commonfabric/labs/pull/11033) |  |  |
 | 8.1 | The read limit moves into the clearance | [labs#11075](https://github.com/commonfabric/labs/pull/11075) |  |  |
 
@@ -136,6 +137,7 @@ One after the other, because they edit the same file: `views.rs` and `links.rs`:
 | 6.2a | The label decides; requests count per person | 6.1 | specs#166 | Removes the field `sinks`, after `commonfabric/infra` has added `services` for every host |
 | 6.7 | The agent queue is the outbox | 6.1 |  | Look for stored requests in deployed `HarnessRequests` first |
 | 2.2 | Data of a space carries the clause | 2.1, [labs#11075](https://github.com/commonfabric/labs/pull/11075) |  | An agent that read two private spaces cannot add to a shared list until 8.9, or until 2.5 if the list hides rows, as after [labs#11075](https://github.com/commonfabric/labs/pull/11075). Open pages reload |
+| 2.5b | A replaced value does not limit the other writes | 13.1 | A | A handler that writes a private `Text` again and a shared field stays refused |
 | 3.2 | The kernel's release | 2.1 | specs#157, specs#158 | No caller |
 | 4.2 | Values of other instances keep their author | 4.1 | specs#50 (in part) |  |
 | 8.2 | Pages for every session | 8.1, 11.3 |  | Its first part alone first: a server with the second part needs the `cf` and the harness of the first |
@@ -179,7 +181,7 @@ One after the other, because they edit the same file: `event.rs`: 5.3, 5.4a,
 | Change | What | Needs | Specification | Until a later change |
 | --- | --- | --- | --- | --- |
 | 2.4 | Values leave with the clause | 2.3a | A | Open pages reload |
-| 2.5 | A write keeps the label of its value | 2.2, 2.5a, 1.5, 4.1 | A | **Deploy on the same day as 3.5.** Alone, a click passes a private value of a shared row on without its limit |
+| 2.5 | A write keeps the label of its value | 2.3a, 2.5a, 2.5b, 1.5, 4.1 | A | **Deploy on the same day as 3.5.** Alone, a click passes a private value of a shared row on without its limit |
 | 3.5 | Use provenance; remove rules 1 and 2 | 3.1, 3.4, 4.1, 4.2, 2.5, 14.2 | A, specs#158 | Alone, one private argument refuses the whole event. Run `bin/cf test patterns/` before and after and compare the labels of written rows |
 | 5.4b | Calls and values of the tab | 5.4a, branch `claude/child-session-state-66b773` |  | A tab open before reloads |
 | 5.5 | Collaborative text in the directory | 5.2 |  |  |
