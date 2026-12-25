@@ -1,7 +1,7 @@
 # A refused press takes the page away
 
-`main.tsx` is an older version of One Paragraph without its list of 18 fixed places (see item 28). Install it with a binding
-`neighbors` that lists the people who may sign, and call `open` once as the owner.
+The pattern of this case is private. The confirmer keeps it and runs the case on a handed-over commit. It holds a list of texts,
+each with a list of the people who signed it. A press moves a person from one list to another.
 
 `race.sh` opens the page as two people and turns both to sentence 3. It then stops the server's process, lets the first person
 press "Sign other words" and the second "Agree to these words", and continues the process. Both presses then arrive together.

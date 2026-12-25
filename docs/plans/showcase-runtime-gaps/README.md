@@ -44,7 +44,7 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 38 | The rows of a short list go to the page |  | session "incremental-views" |  | ☐ |  |  | ☐ | ☐ | step 1 of the plan in #11304. A trial for patterns without confidential fields is dropped: the same bytes, rows and times on three showcases, and two of the benchmark's pages broke. The others wait for the ruling of REPLICA-10 |
 | 39 | A verb that a parent passes in can be predicted |  |  | | ☐ | | | ☐ | ☐ | not started; part of step 2 of #11304 |
 | 40 | The first view is drawn from the server's list of changes |  | Showcase confirmer | `claude/first-view-drawn-at-once` | ☐ | #11361 |  | ☐ | ☐ | CI green; reviewed; opened again, the content of four showcases shows after 144 to 330 ms instead of 234 to 561, with a third to a half more bytes; one complete run is left |
-| 41 | The first message is smaller |  | Showcase confirmer | `claude/keep-plans` | ☐ | #11373 |  | ☐ | ☐ | building: a draft on top of #11361; the browser keeps plans, which are 71% of the largest first message; compression waits for an answer in the specification |
+| 41 | The first message is smaller |  | Showcase confirmer | `claude/keep-plans` | ☐ | #11373 |  | ☐ | ☐ | CI green, reviewed; three small changes, then it merges after #11361; the browser keeps plans, which are 71% of the largest first message |
 | 42 | Unchanged views and parts are not computed again |  | Showcase confirmer (opening), session "rules-and-time" (rest) |  | ☐ |  |  | ☐ | ☐ | an opening with unchanged data reuses the finished view: designed, and being measured before it is built; saves 38 to 133 ms on three showcases |
 | 43 | A finished view is checked once |  |  | | ☐ | | | ☐ | ☐ | not started; CFC code |
 | 44 | A first opening does not open spaces one after another |  | Showcase confirmer | `claude/open-spaces-together` | ☐ | #11366 |  | ☐ | ☐ | CI green; 21 paired rounds: a page with 24 spaces completes after 3.8 s instead of 4.5 s, and presses during the opening are not slower; last review |
@@ -52,7 +52,7 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 46 | A handler bound directly to `oncf-selection-change` gets the selection, or is refused |  | Showcase builder | | ☐ | | | ☐ | ☐ | not started; tried in Chrome: every selection is refused; after the current list |
 | 47 | A child may read a field that only one handler writes |  | Showcase builder | | ☐ | | | ☐ | ☐ | not started; specified below; after the current list |
 | 48 | A child with a handler may take an object written in place |  | Showcase builder | | ☐ | | | ☐ | ☐ | not started; specified below; after item 47 |
-| 49 | The evaluator spends less on labels and memory |  | Showcase confirmer | `claude/evaluator-label-joins` | ☐ | #11363 |  | ☐ | ☐ | a draft; no gain on small pages; closed if large pages gain nothing either |
+| 49 | The evaluator spends less on labels and memory |  | Showcase confirmer | `claude/evaluator-label-joins` | ☐ | #11363 |  | ☐ | ☐ | a draft; the server executes 2% and 4% fewer instructions for a press on two large pages; decided after item 62 |
 | 50 | A pattern cannot cover the message of its own refused press | | | | ☐ | | | ☐ | ☐ | not started; small, in `lib-shell` |
 | 51 | A value from a row does not get the authorship of the person who presses | | | | ☐ | | | ☐ | ☐ | not started; security; built by the plan for the runtime's layers, see below |
 | 52 | The answer to a press does not wait for the pages of others | | Showcase confirmer | `claude/answer-before-others` | ☐ | #11370 | | ☐ | ☐ | building: a draft; latency with several people |
@@ -60,11 +60,12 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 54 | The compiler refuses an element that no renderer has | | | | ☐ | | | ☐ | ☐ | not started; `cf-link-preview` is one, so the Remove button of Bookmarks cannot be reached with the mouse |
 | 55 | A page asks again when the server was too busy for its first view | | Showcase confirmer | `claude/busy-first-view` | ✅ | #11376 | `f471e5ced9` | ✅ | ✅ | merged as `038fd5155b`; the page stayed empty until a reload |
 | 56 | A page that opens slowly says that it is loading |  | Showcase confirmer | `claude/page-loading-sign` | ✅ | #11377 |  | ☐ | ✅ | merged as `eef11f290f`; still to be seen in Chrome |
-| 57 | A press leaves before the page is computed again | | Showcase confirmer | `claude/press-without-redraw` | ☐ | #11384 | | ☐ | ☐ | a draft; saves about 25 ms per press on large pages |
-| 58 | An answer does not send unchanged parts again | | Showcase confirmer | `claude/shell-reuses-unchanged-parts` | ☐ | #11385 | | ☐ | ☐ | a draft; a press on Two Sleeves receives 44 KB instead of 342 |
-| 59 | A page whose first connection breaks connects again | | Showcase confirmer | `claude/empty-page-reconnects` | ☐ | #11379 | | ☐ | ☐ | joined with item 35; CI running |
-| 60 | An answer draws only the parts that changed | | Showcase confirmer | `claude/repaint-changed-parts` | ☐ | | | ☐ | ☐ | building; with twelve parts, a change of one computes two queries |
-| 61 | A style text is checked once | | Showcase confirmer | `claude/cheaper-style-check` | ☐ | #11387 | | ☐ | ☐ | a draft; the check was 19 of 48 ms of painting per press on Two Sleeves |
+| 57 | A press leaves before the page is computed again | | Showcase confirmer | `claude/press-without-redraw` | ☐ | #11384 | | ☐ | ☐ | CI green, reviewed; saves about 25 ms per press on large pages; the paired figures are left |
+| 58 | An answer does not send unchanged parts again | | Showcase confirmer | `claude/shell-reuses-unchanged-parts` | ☐ | #11385 | | ☐ | ☐ | a draft; a press on the page with the most parts receives 44 KB instead of 342 |
+| 59 | A page whose first connection breaks connects again | | Showcase confirmer | `claude/empty-page-reconnects` | ✅ | #11379 | | ☐ | ☐ | merged, joined with item 35 |
+| 60 | An answer draws only the parts that changed | | Showcase confirmer | `claude/repaint-changed-parts` | ☐ | #11389 | | ☐ | ☐ | a draft; with twelve parts, a change of one computes two queries |
+| 61 | A style text is checked once | | Showcase confirmer | `claude/cheaper-style-check` | ☐ | #11387 | | ☐ | ☐ | CI green, reviewed; the check was 19 of 48 ms of painting per press on a large page; the paired figures are left |
+| 62 | An arm of a condition takes only the values that it uses | | Showcase confirmer | `claude/pass-only-used-values` | ☐ | #11388 | | ☐ | ☐ | a draft; copying values into arms was 29% of the evaluator's time on a large page; merges alone, after the open compiler changes |
 
 Items 34 to 45 make pages open within 300 ms and presses show at once. Their measurements, causes and specs are in
 [latency.md](latency.md).
@@ -1095,3 +1096,17 @@ compares with them first. The check does not change.
 
 **Done when** a second paint of a page checks no style text that the first one
 accepted.
+
+### 62. An arm of a condition takes only the values that it uses
+
+**What happens now.** The compiler lowers `if`, `&&` and `?:` so that both arms
+receive every value that the function has so far. In a plain function of a
+module that a view calls, nothing removes the ones that an arm does not use. The
+evaluator copies each of them and joins its label each time the arm runs.
+
+**What it should do.** Each arm and each loop in such a function takes only the
+values that it uses, as in a view function.
+
+**Done when** the server executes clearly fewer instructions for a press on a
+page whose view calls functions with conditions, and the results and their
+labels are the same.
