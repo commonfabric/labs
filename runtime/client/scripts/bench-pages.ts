@@ -276,6 +276,17 @@ async function fill(page: Page, name: string, text: string) {
   await quiet(page, true);
 }
 
+async function report(page: Page, what: string) {
+  const { calls, bytes } = await page.evaluate(() => ({
+    // deno-lint-ignore no-explicit-any
+    calls: (globalThis as any).trialCalls,
+    bytes: document.pageBench.messages.filter((m) => !m.sent).map((m) =>
+      m.bytes
+    ),
+  }));
+  console.log("TRIAL " + JSON.stringify({ what, calls, bytes }));
+}
+
 /** Opens a page and returns when its parts appeared. */
 async function open(page: Page, url: string): Promise<Load> {
   await page.goto("about:blank");
@@ -283,6 +294,7 @@ async function open(page: Page, url: string): Promise<Load> {
   // The shell can show a notice before the pattern's first view has arrived.
   await page.waitForFunction(() => document.querySelector("main *"));
   await quiet(page);
+  await report(page, "open " + url);
   return summarizeLoad(await observed(page));
 }
 
@@ -305,6 +317,7 @@ async function press(
   await page.evaluate(() => document.pageBench.reset());
   await button.click();
   await quiet(page, true);
+  await report(page, "press " + name);
   const state = await observed(page);
   const result = summarizePress(state);
   if (!result) throw new Error(`Pressing "${name}" changed nothing`);

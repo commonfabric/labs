@@ -1,0 +1,90 @@
+{
+ "root": "../../../patterns",
+ "pages": [
+  {
+   "name": "check-list-10",
+   "entry": "product/primitives/check-list/main.tsx",
+   "calls": [
+    {
+     "verb": "addItem",
+     "times": 10,
+     "arguments": {
+      "title": "Item $n"
+     }
+    }
+   ],
+   "presses": [
+    "Toggle 1:*",
+    "Toggle 1:*"
+   ]
+  },
+  {
+   "name": "check-list-50",
+   "entry": "product/primitives/check-list/main.tsx",
+   "calls": [
+    {
+     "verb": "addItem",
+     "times": 50,
+     "arguments": {
+      "title": "Item $n"
+     }
+    }
+   ],
+   "presses": [
+    "Toggle 1:*",
+    "Toggle 1:*"
+   ]
+  },
+  {
+   "name": "check-list-100",
+   "entry": "product/primitives/check-list/main.tsx",
+   "calls": [
+    {
+     "verb": "addItem",
+     "times": 100,
+     "arguments": {
+      "title": "Item $n"
+     }
+    }
+   ],
+   "presses": [
+    "Toggle 1:*",
+    "Toggle 1:*"
+   ]
+  },
+  {
+   "name": "check-list-200",
+   "entry": "product/primitives/check-list/main.tsx",
+   "calls": [
+    {
+     "verb": "addItem",
+     "times": 200,
+     "arguments": {
+      "title": "Item $n"
+     }
+    }
+   ],
+   "presses": [
+    "Toggle 1:*",
+    "Toggle 1:*"
+   ]
+  },
+  {
+   "name": "check-list-300",
+   "entry": "product/primitives/check-list/main.tsx",
+   "calls": [
+    {
+     "verb": "addItem",
+     "times": 300,
+     "arguments": {
+      "title": "Item $n"
+     }
+    }
+   ],
+   "presses": [
+    "Toggle 1:*",
+    "Toggle 1:*"
+   ]
+  }
+ ]
+}

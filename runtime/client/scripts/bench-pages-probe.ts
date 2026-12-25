@@ -53,10 +53,14 @@ const waitingAttributes = ["aria-busy", "data-busy", "data-pending"];
  * and in every shadow root.
  */
 export function observe(waitingNames: string[]) {
+  // deno-lint-ignore no-explicit-any
+  const calls: any[] = (globalThis as any).trialCalls = [];
+  new BroadcastChannel("trial").onmessage = ({ data }) => calls.push(data);
   const state: Document["pageBench"] = document.pageBench = {
     changes: [],
     messages: [],
     reset() {
+      calls.length = 0;
       state.changes = [];
       state.messages = [];
       delete state.click;

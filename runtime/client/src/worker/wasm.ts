@@ -57,6 +57,8 @@ function timedFrame(nowMs: number, buffer?: Bytes, prepare = false): Bytes {
   return writer.finish();
 }
 
+const trial = new BroadcastChannel("trial");
+
 /** Adapts one WASM instance's linear-memory transport to the CoreBridge. */
 export function bindWasmCore(exports: WebAssembly.Exports): CoreBridge & {
   guestCanWrite(request: Bytes): Bytes;
@@ -73,7 +75,17 @@ export function bindWasmCore(exports: WebAssembly.Exports): CoreBridge & {
     new Uint8Array(wasm.memory.buffer, address, length).set(request);
     // If this throws, the core has stopped. Another call into it would throw
     // too, and hide the first error.
+    // deno-lint-ignore no-explicit-any
+    const steps = () => Number((exports as any).trial_steps());
+    const before = steps();
+    const began = performance.now();
     const packed = entry(address, length);
+    trial.postMessage({
+      call: Object.keys(exports).find((name) => exports[name] === entry),
+      ms: performance.now() - began,
+      steps: steps() - before,
+      sent: length,
+    });
     if (packed === 0n) {
       wasm.dealloc(address, length);
       throw new Error("Core ABI exchange failed");

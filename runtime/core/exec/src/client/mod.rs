@@ -73,6 +73,8 @@ pub struct BrowserPolicy {
 pub const MAX_IDENTIFIER_BYTES: usize = 65_536;
 
 const BUDGET: u64 = 1_048_576;
+/// For the trial only: the steps of all drawings so far.
+pub static TRIAL_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 const MAX_PLANS: usize = 32;
 const MAX_PENDING: usize = 1024;
 const MAX_SUBSCRIPTIONS: usize = 256;
@@ -2607,6 +2609,7 @@ impl BrowserCore {
             batch
                 .roots
                 .append(subscriptions.browser_scene(request.id, scene)?);
+            TRIAL_STEPS.store(self.counters.fuel_used, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(())
     }

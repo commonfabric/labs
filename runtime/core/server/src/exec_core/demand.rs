@@ -189,6 +189,11 @@ pub enum Finished {
     TextContract,
 }
 
+/// For the trial only. Sends rows although nobody checked who may read them.
+fn trial_rows() -> bool {
+    std::env::var_os("CF_TRIAL_ROWS").is_some()
+}
+
 /// Lists the reasons that apply to a page of `plan`.
 pub(super) fn finished(
     plan: &ExecutablePlan,
@@ -201,7 +206,7 @@ pub(super) fn finished(
             !plan.interface.reviewed_writers.is_empty(),
         ),
         (Finished::Parts, project_children),
-        (Finished::NotRoot, directory),
+        (Finished::NotRoot, directory && !trial_rows()),
         (Finished::Private, columns::private(plan)),
         (Finished::Destination, checked_destinations(plan)),
         (
@@ -612,7 +617,9 @@ impl Demand {
                 })
             })
             .collect();
-        remote.extend(text_properties.keys());
+        if !trial_rows() {
+            remote.extend(text_properties.keys());
+        }
         // A member's plan is selected by the released occurrence. Check
         // potential providers here without authorizing them as mounted.
         let providers = if member_interfaces.is_empty() {
