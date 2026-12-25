@@ -318,7 +318,7 @@ fn compact(schedule: &mut ParkSchedule) {
 }
 
 pub(crate) mod application;
-pub use application::{Child, attach};
+pub use application::{Child, attach, label_absent, wish_columns};
 mod calls;
 pub mod catalog;
 pub mod catchup;

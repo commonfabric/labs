@@ -1836,9 +1836,7 @@ impl<'a> Lower<'a, '_> {
             && let Some(Binding::Field(source)) = self.binding(f, m.object())
             && self.state.get(&source).is_some_and(|slot| {
                 let stored = &self.plan.relations[&slot.relation].source;
-                slot.field.is_none()
-                    && matches!(stored, RelationSource::Stored)
-                    && self.plan.inputs[&slot.input].wish.is_none()
+                slot.field.is_none() && matches!(stored, RelationSource::Stored)
             })
         {
             match self.keyed_read(f, c, &source, name != "filter")? {

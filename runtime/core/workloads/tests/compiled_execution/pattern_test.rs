@@ -1092,6 +1092,53 @@ export const events=test("events",t=>{
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
+#[test]
+fn a_page_goes_on_without_a_wish_that_nothing_answers() {
+    for (wished, shown, used) in [
+        ("string", "s.wished", "s.wished"),
+        ("string[]", "s.wished.join()", "`${s.wished.length}`"),
+        (
+            "Entry[]",
+            "s.wished.map((e) => e.name).join()",
+            "`${s.wished.length}`",
+        ),
+    ] {
+        let source = r#"import {pattern,handler,isReady,UI,type PatternState,type Default,type Wish} from "@commonfabric/pattern-language";
+interface Entry {name:string}
+type State={wished:Wish<WISHED,"space","none">;text:Wish<string,"space","none">;maybe?:Wish<string,"space","none">;home?:Wish<string,"home","none">;got:Default<string,"">};
+const keep=handler<{},State>((_,s)=>{s.got=s.maybe ?? s.home ?? "nothing";});
+const take=handler<{},State>((_,s)=>{s.got=s.text;});
+const count=handler<{},State>((_,s)=>{s.got=USED;});
+export default pattern((s:PatternState<State>)=>({
+ keep:keep(s),take:take(s),count:count(s),got:s.got,
+ [UI]:<main><p role="status">{isReady(s.wished) ? SHOWN : "none"}</p><b>{s.maybe ?? "no"}</b></main>
+}));"#;
+        let source = source
+            .replace("WISHED", wished)
+            .replace("SHOWN", shown)
+            .replace("USED", used);
+        let report = run(
+            &source,
+            r#"import {control,test} from "@commonfabric/pattern-language/test";
+import P from "./main.tsx";
+export const wishes=test("wishes",t=>{
+ const a=t.owner("ada");
+ const p=P({});
+ return [
+  a.fills(control("status","none"),""),
+  a.sends(p.keep,{}),
+  a.sends(p.take,{}).refused("handler"),
+  a.sends(p.count,{}).refused("handler"),
+  a.sees(p.got,"nothing"),
+ ];
+});"#,
+            1,
+            None,
+        );
+        assert_eq!(report.kind, ResultKind::Passed, "{wished}: {report}");
+    }
+}
+
 /// The rule of `once` runs without arguments, whether or not an export other
 /// than `area` reads the event.
 #[test]

@@ -41,7 +41,7 @@ impl Homes {
                 known.clear();
             }
             if known.insert(found) {
-                diagnostics::misfit(found.plan, found.input);
+                diagnostics::misfit(found.plan, found.input, found.unchecked);
             }
         }));
     }

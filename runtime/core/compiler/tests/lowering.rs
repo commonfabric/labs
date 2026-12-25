@@ -4996,6 +4996,86 @@ export default pattern((s:PatternState<Input>)=>({[UI]:<div>
 }
 
 #[test]
+fn a_wished_list_holds_records_beside_stored_rows_of_the_same_interface() {
+    use commonfabric_core_ir::plan::TypeDef;
+    let source = r#"
+import {pattern,UI,isReady,type Default,type PatternState,type Wish} from "@commonfabric/pattern-language";
+interface Item { name:string }
+const label = (item:Item): string => `Item ${item.name}`;
+type State={ saved:Default<Item[],[]>; offered:Wish<Item[],"home","items"> };
+export default pattern((s:PatternState<State>)=>({[UI]:<ul>
+    {s.saved.map(item=><li>{label(item)}</li>)}
+    {isReady(s.offered) && s.offered.map(item=><li>{label(item)}</li>)}
+</ul>}));"#;
+    let optional = source.replace("offered:Wish", "offered?:Wish").replace(
+        "isReady(s.offered) &&",
+        "isReady(s.offered) && s.offered!==undefined &&",
+    );
+    for source in [source, &optional] {
+        let (_, plan) = accepted(&request(source));
+        let mut wishes = plan.inputs.values().filter(|input| input.wish.is_some());
+        let mut ty = wishes.next().unwrap().ty;
+        if let TypeDef::Optional { value } = plan.types[ty.0 as usize] {
+            ty = value;
+        }
+        let TypeDef::Array { element } = plan.types[ty.0 as usize] else {
+            panic!("{source}")
+        };
+        assert_eq!(
+            plan.interface.record_names[&element],
+            ["name".into()],
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn a_wished_list_takes_an_interface_whose_fields_say_how_they_are_stored() {
+    let source = r#"
+import {pattern,UI,isReady,type Confidential,type Default,type PatternState,type RequiresIntegrity,type Wish} from "@commonfabric/pattern-language";
+type Anna = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"did:key:anna"}];
+type Author = {kind:"authored-by";subject:"did:key:anna"};
+interface Item { name:FIELD }
+export default pattern((s:PatternState<{offered:Wish<LIST,"home","items">}>)=>({[UI]:<ul>
+    {isReady(s.offered) && s.offered.map(item=><li>{item.name}</li>)}
+</ul>}));"#;
+    let page = |field: &str, list: &str| {
+        let source = source.replace("FIELD", field).replace("LIST", list);
+        request(&source)
+    };
+    for field in [
+        r#"Default<string,"">"#,
+        "Confidential<string,Anna>",
+        r#"Confidential<Default<string,"">,Anna>"#,
+    ] {
+        let (_, plan) = accepted(&page(field, "Item[]"));
+        assert!(plan.inputs.values().any(|input| input.wish.is_some()));
+    }
+    for (field, list) in [
+        ("RequiresIntegrity<string,Author>", "Item[]"),
+        ("string", "RequiresIntegrity<Item[],Author>"),
+    ] {
+        let message = "a wished list of records cannot require integrity";
+        refused_with(&page(field, list), message, field);
+    }
+}
+
+#[test]
+fn a_wished_list_of_texts_needs_a_guard() {
+    let source = r#"
+import {pattern,UI,isReady,type PatternState,type Wish} from "@commonfabric/pattern-language";
+export default pattern((s:PatternState<{words:Wish<string[],"home","words">}>)=>({
+    [UI]:<p>{isReady(s.words) ? s.words.length : 0}</p>
+}));"#;
+    accepted(&request(source));
+    refused_with(
+        &request(&source.replace("isReady(s.words) ? s.words.length : 0", "s.words.length")),
+        "handle refusal before reading a wished collection",
+        "a list read without a guard",
+    );
+}
+
+#[test]
 fn system_members_project_fields_and_preserve_handles() {
     use commonfabric_core_ir::plan::{Operator, RefKind, TypeDef};
     let source = r#"

@@ -100,7 +100,7 @@ impl QueryOutput {
     // A row that an instance reads from another one keeps its identity there.
     // A list that the other instance puts together can hold a row twice. The
     // second time it is known by its position.
-    pub(super) fn array_rows(
+    pub(crate) fn array_rows(
         identity: &SpaceIdentity,
         collection: Id,
         input: InputId,

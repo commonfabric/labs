@@ -1,0 +1,1 @@
+A wished list holds records, which match an offer by the names of their fields. [identifier retired, refused]

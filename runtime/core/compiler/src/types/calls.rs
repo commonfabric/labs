@@ -1043,7 +1043,7 @@ impl<'a> Checker<'a, '_> {
                 if matches!(ty, T::Optional(_) | T::Undefined) || !json_input(ty) {
                     return Err(self.error(s, &format!("decode {JSON_TYPES}")));
                 }
-                decoded(plain(ty))
+                decoded(plain(ty, &mut |_| ()))
             }
             ("decode", [], [_]) => {
                 return Err(self.error(s, "write the type of the item, as in decode<Order>(item)"));
@@ -1974,22 +1974,36 @@ fn decoded(value: Ty) -> Ty {
     )
 }
 
-/// Returns the type of a decoded value. It holds copies of a row's fields, and
-/// no row.
-fn plain(t: &Ty) -> Ty {
+/// Returns the type of a value that has copies of a row's fields, and no row.
+/// A decoded value is one, and so is a list that another instance offers.
+/// `each` can change a field of a record.
+pub(crate) fn plain(t: &Ty, each: &mut dyn FnMut(&mut Field)) -> Ty {
     match t {
         T::Record(fields) | T::Row(_, fields) => {
             let mut fields = Fields::clone(fields);
             for field in fields.values_mut() {
-                field.ty = plain(&field.ty);
+                field.ty = plain(&field.ty, each);
+                each(field);
             }
             T::Record(fields.into())
         }
-        T::Tuple(items) => T::Tuple(items.iter().map(plain).collect::<Vec<_>>().into()),
-        T::Union(items) => T::Union(items.iter().map(plain).collect::<Vec<_>>().into()),
-        T::Array(t, mode) => T::Array(plain(t).into(), *mode),
-        T::Optional(t) => plain(t).optional(),
-        T::Nullable(t) => T::Nullable(plain(t).into()),
+        T::Tuple(items) => T::Tuple(
+            items
+                .iter()
+                .map(|t| plain(t, each))
+                .collect::<Vec<_>>()
+                .into(),
+        ),
+        T::Union(items) => T::Union(
+            items
+                .iter()
+                .map(|t| plain(t, each))
+                .collect::<Vec<_>>()
+                .into(),
+        ),
+        T::Array(t, mode) => T::Array(plain(t, each).into(), *mode),
+        T::Optional(t) => plain(t, each).optional(),
+        T::Nullable(t) => T::Nullable(plain(t, each).into()),
         t => t.clone(),
     }
 }
