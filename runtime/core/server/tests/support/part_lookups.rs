@@ -402,6 +402,8 @@ impl Page {
 pub(super) struct Tab {
     socket: Socket,
     browser: commonfabric_core_abi::Core,
+    /// The message that opened the page.
+    pub(super) first: Vec<u8>,
 }
 
 impl Tab {
@@ -438,6 +440,7 @@ impl Tab {
         let mut tab = Self {
             socket,
             browser: Default::default(),
+            first: vec![],
         };
         let view = lock.views.active["entry#Page.[UI]"];
         let request = ClientMessage::decode(&subscription(app.0, app.1, view)).unwrap();
@@ -447,7 +450,8 @@ impl Tab {
             matches!(reply, ServerMessage::First(_)),
             "{page}: {reply:?}"
         );
-        let render = tab.paint(&reply.encode().unwrap());
+        tab.first = reply.encode().unwrap();
+        let render = tab.paint(&tab.first.clone());
         (tab, render)
     }
 

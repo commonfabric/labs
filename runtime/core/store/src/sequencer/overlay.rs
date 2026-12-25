@@ -278,7 +278,7 @@ pub(super) fn fit(
             Entry::Vacant(entry) => entry.insert(load_schema(snapshot.db(), *relation)?),
         };
         let mut fields = Cow::Owned(std::mem::take(&mut row.fields));
-        let fits = schema.normalize_values(&mut fields);
+        let fits = schema.normalize_values(&mut fields, &row.field_labels);
         row.fields = fields.into_owned();
         if let Err(reason) = fits.and_then(|()| schema.accepts_columns(row)) {
             return Ok(Err(Unfit {

@@ -48,6 +48,9 @@ Sorting stored rows requires a comparator.
 in a handler or in a function at module scope, on an array that this code made
 itself
 ([Work with local arrays and records](#work-with-local-arrays-and-records)).
+A handler changes a list of the state by its name: `s.rows.push(row)` adds a
+row, and `s.tags = [...s.tags, tag]` replaces a list of plain values. A function
+that adds rows is declared in the handler.
 
 If a function that computes a displayed value throws, that value shows nothing
 and the rest of the view stays. Use `isUnavailable` to show something in its
@@ -56,10 +59,15 @@ that would send the failed value is refused, and a child that would receive it
 is not shown. In a row of a list, such as `<li>{price(order)}</li>`, only that
 row's value is missing. An object keeps its other properties when one of them
 failed, and an array that holds a failed element, such as `orders.map(price)`,
-is unavailable as a whole. A list whose filter, order or
-number of rows cannot be computed makes the whole view unavailable. So does a
-statement that only checks something, such as `check(state.total)`. Inside the
-function of a row, such a statement makes only that row's values unavailable.
+is unavailable as a whole. A list whose filter, order or number of rows cannot
+be computed shows "This list is not available." in its place, and nothing while
+it waits for a value that still loads. The rest of the view stays. If the failure
+depends on a value that the person may not see, the whole view is unavailable. A
+list without rows shows nothing, so a reader can tell the two apart. Use
+`isUnavailable` with the value that the filter needs to show your own text. A
+statement that only checks something, such as `check(state.total)`, makes the
+whole view unavailable. Inside the function of a row, such a statement makes only
+that row's values unavailable.
 
 A loop, search or lookup table above a list runs once for the list, however many
 rows use its result, and not at all for a list without rows. Work that depends on
@@ -77,14 +85,61 @@ the results of work above the list, and of its own work that is the same for
 every row, do not count, however many there are.
 
 To hide a child, use a conditional such as
-`{state.ready ? <p>Ready</p> : null}`. The literal `null` can go on either
-side. When that side is selected, the child and its controls are absent.
+`{state.ready ? <p>Ready</p> : null}`. The literal `null`, or `undefined`, can
+go on either side. When that side is selected, the child and its controls are absent.
 
 Make changes in synchronous handlers. Type handler and callback parameters
 explicitly. Use string literal unions or tagged records for state variants.
 Binding `add(state)` supplies the state. Returning that binding as `add` also
 exposes a verb to clients. Omit the named export for a control that should
 be reachable only through the UI.
+
+**Send an entered value together with a value of the view.** Let the arrow of
+the event take one parameter, and pass a field of it to the handler.
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+  UI,
+} from "@commonfabric/pattern-language";
+
+interface State {
+  round: Default<number, 1>;
+  notes: Default<{ round: number; text: string }[], []>;
+}
+
+const add = handler<{ round: number; text: string }, State>((e, s) => {
+  s.notes.push({ round: e.round, text: e.text.trim() });
+});
+
+export default pattern((s: PatternState<State>) => {
+  const pin = add(s);
+  return {
+    [UI]: (
+      <cf-message-input
+        buttonText="Pin"
+        oncf-send={(e) => pin({ round: s.round, text: e.message })}
+      />
+    ),
+  };
+});
+```
+
+- The parameter has the fields that a handler bound directly to this event can
+  read, and needs no type. An `input`, a `textarea` and a `select` send
+  `e.value` with `onInput` and `onChange`, and a checkbox sends `e.checked`. The
+  text components send `e.value` when their text changes or is submitted.
+  `cf-message-input` sends `e.message` with `oncf-send`, and `cf-file` sends
+  `e.files` with `oncf-files`. The compiler lists the fields if you name another
+  one.
+- Pass each value unchanged. The compiler refuses `e.message.trim()` in the
+  arrow, so compute with the value in the handler.
+- An event that sends nothing, such as a click, takes an arrow without a
+  parameter.
 
 A handler refuses an action with a `throw` inside an `if`, as in
 `if (loaves > s.left) throw new Error("Not enough loaves are left.")`. Nothing
@@ -180,7 +235,12 @@ A `for` loop can update two variables:
 `for (let i = 0, j = items.length - 1; i < j; i++, j--)`.
 
 An assignment is a statement and not a value. Write `i++` on a line of its own
-instead of inside `items.at(i++)`.
+instead of inside `items.at(i++)`. An arrow function can consist of one
+assignment: `const open = handler<void, State>((_, s) => s.open = true)`. A
+function that ends with an assignment, with a call that changes stored data, with
+`set` of a `Map` or with `add` of a `Set` gives no value. To use the new value,
+return it in a statement after the change. `delete` of a `Map` or a `Set` gives
+its `boolean`, and `push` on a local array gives the new length.
 
 A loop can go through a text by position, as above. `text.length`, `text[i]` and
 `text.charCodeAt(i)` cost the same in a long text as in a short one, and
@@ -210,12 +270,12 @@ together. If the event is refused, none of them exist.
 
 An event can create one instance, and it must be an event that someone sends:
 from a control on the page, or by calling the verb. When `once` or the response
-to a web request runs the handler, the event is refused with `policy`, and none
-of its changes are saved.
+to a web request runs the handler, the event is refused with `unsupported`, and
+none of its changes are saved.
 
 The first instance of a pattern gives the space the tables for all its later
 instances. If you then add, change or remove a field in the created pattern, an
-event that creates an instance is refused with `unavailable`. The instances that
+event that creates an instance is refused with `unsupported`. The instances that
 exist keep their version of the pattern and go on working. A row that one of
 them adds has the default of each field that its version lacks. What a person
 enters there for a field that you removed is not kept. Two things can fail in
@@ -227,6 +287,12 @@ first five rows of a list in another order. The server's log names the pattern
 or the list whose fields or indexes changed. Creation works again when you save
 the earlier version. A new list is no problem, because it gets a table of its
 own.
+
+If you remove the created pattern from the source, its instances stay too. The
+pages that refer to them still show them. If the server cannot load the version
+of an instance that a page draws, only the place of that instance is unavailable,
+and the rest of the page stays. If the page reads an exported value of such an
+instance, ask `isUnavailable` first.
 
 ```tsx
 // Shown as a compiled pattern.
@@ -290,7 +356,7 @@ To share a collection instead, pass it by name, as in
 `Bakery({ name, reviews: state.reviews })`. Both instances then read the same
 rows, also the ones that you add later. Only the instance that owns the
 collection can change them. The server refuses a change from the new instance
-with `policy`. Neither pattern may give that collection a default, and both
+with `unsupported`. Neither pattern may give that collection a default, and both
 declare it as a list of the same `interface`. The creating pattern can have only
 one list of that `interface`.
 
@@ -334,7 +400,7 @@ bind the same instances from values with the same label. A stored reference does
 not need the instance that supplied it.
 
 On a branch of a space, an event can store only references that the space already
-had when the branch was made. It is refused with `invalid` if it stores a new
+had when the branch was made. It is refused with `unsupported` if it stores a new
 one. Store the reference in the space itself, and then make the branch.
 
 A handler creates an instance from a stored reference by calling it with the
@@ -376,9 +442,9 @@ the same space was bound with `instantiate` or `cf bind`. They do not see a
 reader in another space, or one whose reference a handler stored. Once the
 field is gone, it is unavailable to that reader until the provider has it
 again. What shows it stays empty, and the rest of the page stays, with the
-other fields and queries of the provider and the provider's own view. Only a
-list whose filter, order or number of rows needs the field makes the whole page
-unavailable. Use `isUnavailable` to show something else in either place. A
+other fields and queries of the provider and the provider's own view. A list
+whose filter, order or number of rows needs the field shows "This list is not
+available." Use `isUnavailable` to show something else in either place. A
 handler that reads the field is refused, and the message names it. A query that
 is gone acts in the same way. If the reader declares the field as optional and
 the provider has none of that name, it reads `undefined` instead.
@@ -422,7 +488,9 @@ rest of the page. Without the test, the whole page is unavailable to a reader
 who has no access. If the provider failed, only what shows the title is empty.
 The same holds for the result of a query, and
 `isUnavailable(state.board.detail(page))` tells when the provider failed to
-supply it. A rule does not run on a value that is missing.
+supply it. A rule does not run on a value that is missing. The
+[counter list example](../../../patterns/examples/counter/list.tsx) stores
+references to counters in other spaces and shows which of them it cannot read.
 
 The provider can be in a space on another server, whose value takes a moment to
 arrive. `isSyncing(state.board.title)` is true while the value is loading and
@@ -530,6 +598,29 @@ export const Board = pattern((state: PatternState<State>) => ({
   ),
 }));
 ```
+
+A field that can be absent or `null`, such as `card?: InstanceRef<…>`, shows
+nothing while it holds no instance. To show something else instead, write
+`{state.card || <p>No card yet</p>}`. `??` works too for a field that is never
+`null`. As everywhere in a pattern, it replaces only an absent value.
+
+The two sides of a condition in braces can show different kinds of values. One
+can be an element and the other an instance, a text or a `map`, as in
+`{state.open ? state.card : <p>Closed</p>}`. A `map` cannot stand before `||`,
+because a list without rows is a value too: ask for the length, as in
+`{state.rows.length > 0 ? state.rows.map(…) : <p>None</p>}`.
+`{state.open && state.title}` shows nothing while `state.open` is false. The same
+holds for what a `map` in braces returns for each entry.
+
+Two results differ from React. A boolean shows as `true` or `false`, so write
+`{state.open ? "yes" : "no"}`. `{state.count && state.title}` shows nothing for
+a count of 0, where React shows the 0.
+
+A list of texts, numbers or booleans in braces shows them one after the other,
+with nothing between them. An entry that is absent or `null` adds nothing. A
+row, a record, a `Map` or a `Set` cannot stand in braces, nor can a list of
+instances that is no `map`. Write the field to show, or a `map` that says what
+to show of each entry.
 
 The instance can use any pattern that exports the declared fields and a
 `[UI]`. Its controls work as on its own page, except for shared editors and
@@ -1093,6 +1184,19 @@ reading it stores nothing. So people can open a page that they have not used
 before, also after others have stored values. An optional wish for something in
 the home of a person without a home reads as `undefined`.
 
+A handler can read a `PerSession` list and store what it finds there, as in
+`s.count = s.lines.filter((line) => line.done).length`. The press takes the rows
+of the list to the server, with the fields that the handler reads. A long list
+or long texts can therefore make a press too large. It then changes nothing, and
+the person sees `budget`. A press is also refused if the handler reads a list
+with a value that not everybody may read, or stores a reference to a row of the
+list. Store the texts and numbers of the row instead. If a handler reads a
+stored value as well, as in `s.count = s.count + 1`, the page can lose what the
+handler changes in the list. Change the list in a handler that reads no stored
+value. A page cannot show a `PerSession` list of objects yet: in a view it has
+no rows, and its length is 0. Keep a list that people need to see in a `PerUser`
+field.
+
 A field of a list row can have its own scope, as in
 `items: Default<{ name: string; mine: PerUser<Default<string, "">> }[], []>`. A
 handler can give it a value in `push` or assign it later. The value then belongs
@@ -1114,9 +1218,9 @@ is an offer of another type, or one that this person may not read, either wish
 is unavailable. An expression that uses it then shows nothing, and the rest of
 the page stays. That also holds for a comparison with `undefined`. To show
 something else, ask `isUnavailable` first, and offer to make a profile only
-where the wish reads as `undefined`. If the page shows a list whose `filter`
-uses the wish, the whole page is refused. Show such a list only where
-`isUnavailable` is false:
+where the wish reads as `undefined`. A list whose `filter`
+uses the wish shows "This list is not available." instead. Show such a list only
+where `isUnavailable` is false:
 
 ```tsx
 // Shown at module scope.
@@ -1363,6 +1467,9 @@ not bind it. Unless something else on the page needs the server to compose it,
 the browser does. The browser cannot resolve a wish, so each wish that a part of
 this page declares is unavailable: `isUnavailable` returns `true` for it, and
 any other expression that uses it shows nothing. The rest of the page is shown.
+If the browser composes a page that also has a text editor, the place of an
+optional instance from a stored reference stays empty. Where the server composes
+the page, a text editor makes no difference.
 
 Declare the wish on the page and pass its value to the part to avoid this
 limitation.
@@ -1750,7 +1857,7 @@ call gets the `error` `creator-lost-access`. It keeps the error, because an
 event that was refused is not tried again. Other events are sent once the
 creator has access. A creator who can no longer write to the space also stops
 the `agent` calls of the instance and the calls in the scope of a person, with
-the error `policy`. To go on without the creator, another person makes a new
+the error `role`. To go on without the creator, another person makes a new
 instance.
 
 An order can be private to some members, so that the creator may not read it.
@@ -1989,6 +2096,16 @@ same template. Put `data-ui-action="Reserve"` and `onClick={commit(state)}`
 on the button. Use `discloses={[state.savedDate, state.savedItems]}` when
 the date and item list are the two strings under review. Show each disclosed
 value in the same template.
+
+In a list, the event can also send other fields of the item that the control is
+in. An example is `onClick={() => reserve({ price: slot.price })}` on a control
+that discloses `slot.name`. If the price is another one when the event arrives,
+the press is refused, and the person is told that the page changed. A handler
+reads its state when the event arrives, so it can find a newer value there. Send
+in the event what the person decided on. If the exact value matters to them,
+disclose it too. A press right after typing waits in the page, and only what the
+control discloses is fixed at that moment.
+
 `TrustedActionUiContract<T, "Reserve", "Bakery">` requires the gesture
 independently of any restriction on which handler writes the field.
 
@@ -2309,6 +2426,12 @@ export default pattern((s: PatternState<State>) => ({
 - A coordinate or a size is a number, as in `cx={6}`, or a text, as in
   `width="50%"`. `opacity`, `fill-opacity` and `stroke-opacity` are from 0 to 1.
 - `fill` and `stroke` take a color name or a color such as `#27476b`.
+- `transform` takes up to eight of `translate(x y)`, `scale(x y)` and
+  `rotate(degrees x y)`, with numbers that have no unit, as in
+  `` <g transform={`translate(${x} ${y}) rotate(-45)`}> ``. The second number of
+  `translate` and `scale` and the center of `rotate` can be left out. To animate
+  a turn, put the drawing in an element with a
+  [`transform` style](style.md#turn-move-and-scale).
 - The compiler refuses a literal that the attribute does not accept. If a
   computed value is not accepted, the browser leaves out that one attribute and
   names it in the console.
@@ -2397,7 +2520,7 @@ export const shares = test("shares a count", (t) => {
     owner.sees(app.count, 0),
     writer.presses(button("Add batch")),
     reader.sees(app.count, 1),
-    reader.sends(app.add, undefined).refused("policy"),
+    reader.sends(app.add, undefined).refused("role"),
     reader.sees(app.count, 1),
   ];
 });
@@ -2435,7 +2558,7 @@ cf read "$app/count"
 Keep `root.lock` with the entry. The save also writes `root.lock.revisions`,
 which lets the next save from this directory refuse to overwrite someone
 else's. Leave that file out of version control. An upgrade changes every instance of that
-lineage in the space. Preview it with `cf check "$space" main.tsx --lock root.lock --update-lock`.
+lineage in the space, except the instances that a handler created. Preview it with `cf check "$space" main.tsx --lock root.lock --update-lock`.
 Use the sections and names in the diagnostic. Pass `--rename SECTION:OLD=NEW`
 to preserve an ID or `--retire SECTION:NAME` to reserve it permanently.
 Repeat the same flags with `cf save` after reviewing the changes. Only a

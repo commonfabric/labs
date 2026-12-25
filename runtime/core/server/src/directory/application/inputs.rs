@@ -4,7 +4,7 @@
 use super::*;
 use crate::{exec_core, plans::verified::Declared, protocol::ReasonClass, resolve::Passed};
 use commonfabric_core_exec::space_instance::{
-    AdminError, InitialState, PrincipalId, initial_occurrence, stored_value,
+    AdminError, InitialState, PrincipalId, Role, initial_occurrence, stored_value,
 };
 use commonfabric_core_kernel::{Clearance, FactoredLabel, Label, MemoPosition, make_principal};
 use commonfabric_core_store::{
@@ -1187,12 +1187,14 @@ fn readable_target(live: &Live, peer: &Peer, instance: [u8; 32]) -> Result<Insta
     let target = live
         .instance_plan(peer, instance, None)
         .ok_or(ReasonClass::NotFound)?;
-    if !peer.access(live).is_some_and(|r| r.can_read())
-        || live
-            .core
-            .store()
-            .read(|s| s.instance_label(Id::from_bytes(instance)))?
-            .is_some_and(|c| c != 0)
+    if !peer.direct_read(live).is_some_and(|r| r.can_read()) {
+        return Err(peer.missing_role(live, Role::Reader).into());
+    }
+    if live
+        .core
+        .store()
+        .read(|s| s.instance_label(Id::from_bytes(instance)))?
+        .is_some_and(|c| c != 0)
     {
         return Err(ReasonClass::Policy.into());
     }

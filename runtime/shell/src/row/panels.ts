@@ -389,8 +389,73 @@ export async function describeRunnable(
   }
 }
 
+/** How long a page stays empty before it says that it is loading. */
+const loadingDelay = 500;
+
+/**
+ * Says beside a page's content that the page is loading if it is still empty
+ * after a short delay. The notice goes away with the first content, or at its
+ * end. Screen readers announce only what changes in a status line, so the line
+ * is there from the start and gets its text later.
+ */
+export class LoadingNotice {
+  #stop = () => {};
+  #drawing = false;
+
+  /** Starts to watch `app`, which is in the page and empty. */
+  show(app: HTMLElement) {
+    const notice = element("p");
+    notice.setAttribute("role", "status");
+    app.after(notice);
+    this.#stop = () => {
+      clearTimeout(timer);
+      content.disconnect();
+      notice.remove();
+    };
+    const content = new MutationObserver(() => {
+      // A pattern draws into a theme element that is empty at first.
+      if (app.textContent || app.querySelector(":not(cf-theme)")) this.#stop();
+    });
+    content.observe(app, { childList: true, subtree: true });
+    const timer = setTimeout(() => {
+      notice.textContent = "Loading…";
+    }, loadingDelay);
+  }
+
+  /** Keeps the notice after `end()` until `settled` ends. */
+  keepUntil(settled: Promise<void>) {
+    this.#drawing = true;
+    settled.then(this.#stop, this.#stop);
+  }
+
+  /** Opening the page is over, also when it failed. */
+  end() {
+    if (!this.#drawing) this.#stop();
+  }
+}
+
+/** Runs `draw` with a notice that ends with it, also when it fails. */
+export async function whileLoading<T>(
+  draw: (loading: LoadingNotice) => Promise<T>,
+) {
+  const loading = new LoadingNotice();
+  try {
+    return await draw(loading);
+  } finally {
+    loading.end();
+  }
+}
+
+type PanelArguments = Parameters<typeof drawPanels> extends
+  [LoadingNotice, ...infer View] ? View : never;
+
+/** Draws what an address shows, and says that it is loading in the meantime. */
+export const displayPanels = (...view: PanelArguments) =>
+  whileLoading((loading) => drawPanels(loading, ...view));
+
 /** Mounts a fresh subscription, reusing the same event journal across reconnects. */
-export async function displayPanels(
+async function drawPanels(
+  loading: LoadingNotice,
   state: RowLocation,
   device: DeviceIdentity,
   session: RowSession,
@@ -484,6 +549,7 @@ export async function displayPanels(
   if (directoryFirst) page.append(notices, app);
   else page.append(app, notices);
   document.body.replaceChildren(page);
+  loading.show(app);
 
   const connection = await connecting;
   // The page outlives its connection. `reconnected` replaces the driver.
@@ -738,7 +804,11 @@ export async function displayPanels(
         () => driver,
         address,
         ui,
-        mount,
+        async (...view) => {
+          const mounted = await mount(...view);
+          if (mounted) loading.keepUntil(mounted.whenSettled());
+          return mounted;
+        },
         showTitle,
         historyLink,
         state,
@@ -750,6 +820,7 @@ export async function displayPanels(
         "p",
         "Connection interrupted. Reconnecting…",
       );
+      interruption.className = "row-interruption";
       interruption.setAttribute("role", "status");
       return {
         frame: {

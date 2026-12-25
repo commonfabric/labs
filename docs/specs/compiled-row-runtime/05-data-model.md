@@ -574,9 +574,10 @@ name.
   state rows name that instance, the site, and the pattern, and removing
   the instance removes them (DATA-80).
 - **DATA-78.** All instances of a pattern in a space run one version of its
-  plan (D20), the version that space holds. A pattern reference whose hash
-  names a later version than the space holds makes no instance there until
-  the space is upgraded
+  plan (D20), the version that space holds. Instances of a pattern that the
+  space's source no longer has keep the version that they ran (LIFE-56). A
+  pattern reference whose hash names a later version than the space holds
+  makes no instance there until the space is upgraded
   ([Lifecycle and migration](13-lifecycle-and-migration.md)). Where the
   lineage has a follow, the attempt is an occasion to look for that
   release

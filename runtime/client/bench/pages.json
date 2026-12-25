@@ -80,6 +80,232 @@
         "Words",
         "Activity"
       ]
+    },
+    {
+      "name": "lunch-poll",
+      "entry": "apps/lunch-poll/main.tsx",
+      "visitors": 10,
+      "calls": [
+        {
+          "verb": "join",
+          "arguments": {
+            "name": "Ann"
+          }
+        },
+        {
+          "verb": "join",
+          "arguments": {
+            "name": "Visitor"
+          },
+          "by": "visitors"
+        },
+        {
+          "verb": "addOption",
+          "times": 6,
+          "arguments": {
+            "detail": {
+              "value": "Restaurant $n"
+            }
+          }
+        },
+        {
+          "verb": "cast",
+          "rows": "options",
+          "by": "visitors",
+          "arguments": {
+            "option": "$row",
+            "color": "yellow"
+          }
+        }
+      ],
+      "presses": [
+        "green",
+        "Clear vote"
+      ]
+    },
+    {
+      "name": "shared-note",
+      "entry": "apps/shared-note/main.tsx",
+      "calls": [
+        {
+          "verb": "appendLine",
+          "times": 60,
+          "arguments": {
+            "text": "## Section $n\n\nThis paragraph describes the *work* of week $n: what was planned, what was done, and what is still open. See the [list](https://example.com/$n).\n"
+          }
+        },
+        {
+          "verb": "addComment",
+          "times": 15,
+          "arguments": {
+            "body": "Comment $n asks for a source and proposes another word.",
+            "quote": "week $n"
+          }
+        }
+      ],
+      "presses": [
+        "Preview",
+        "Hide preview",
+        "Resolve",
+        "Reopen"
+      ]
+    },
+    {
+      "name": "budget-tracker",
+      "entry": "apps/budget-tracker/main.tsx",
+      "calls": [
+        {
+          "verb": "addExpense",
+          "times": 10,
+          "arguments": {
+            "description": "Groceries $n",
+            "amount": 42.5,
+            "category": "Food",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "verb": "addExpense",
+          "times": 10,
+          "arguments": {
+            "description": "Train $n",
+            "amount": 18,
+            "category": "Travel",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "verb": "addExpense",
+          "times": 10,
+          "arguments": {
+            "description": "Repair $n",
+            "amount": 75,
+            "category": "Home",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "verb": "addExpense",
+          "times": 10,
+          "arguments": {
+            "description": "Tickets $n",
+            "amount": 31,
+            "category": "Fun",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "verb": "setBudget",
+          "arguments": {
+            "category": "Food",
+            "limit": 400
+          }
+        },
+        {
+          "verb": "setBudget",
+          "arguments": {
+            "category": "Travel",
+            "limit": 300
+          }
+        },
+        {
+          "verb": "setBudget",
+          "arguments": {
+            "category": "Home",
+            "limit": 900
+          }
+        }
+      ],
+      "presses": [
+        {
+          "fill": "Description",
+          "text": "Lunch"
+        },
+        {
+          "fill": "Amount",
+          "text": "12"
+        },
+        "Add Expense",
+        "Remove expense 41"
+      ]
+    },
+    {
+      "name": "project-list",
+      "entry": "apps/project-list/main.tsx",
+      "calls": [
+        {
+          "verb": "add",
+          "times": 100,
+          "arguments": {
+            "title": "Project $n"
+          }
+        }
+      ],
+      "presses": [
+        "Complete Project 3",
+        "Reopen Project 3"
+      ]
+    },
+    {
+      "name": "battleship",
+      "entry": "showcase/battleship/pass-and-play/main.tsx",
+      "calls": [
+        {
+          "verb": "playerReady"
+        }
+      ],
+      "presses": [
+        "A1",
+        "Reset Game",
+        "I'm Player 1 - Ready!"
+      ]
+    },
+    {
+      "name": "many-spaces",
+      "entry": "examples/counter/list.tsx",
+      "sources": {
+        "spaces": 20,
+        "entry": "examples/counter/main.tsx",
+        "calls": [
+          {
+            "verb": "increment"
+          }
+        ]
+      },
+      "calls": [
+        {
+          "verb": "add",
+          "rows": "$sources",
+          "arguments": {
+            "label": "Counter $n",
+            "counter": "$row"
+          }
+        }
+      ],
+      "presses": [
+        "Star Counter 3",
+        "Unstar Counter 3",
+        "Increment Counter 3",
+        "Decrement Counter 3"
+      ]
+    },
+    {
+      "name": "long-list",
+      "entry": "dev/benchmark/long-list.tsx",
+      "visitors": 10,
+      "calls": [
+        {
+          "verb": "addHundred",
+          "times": 20,
+          "arguments": {
+            "prefix": "$n"
+          }
+        }
+      ],
+      "presses": [
+        "Mark 1.3",
+        "Count for me"
+      ]
     }
   ]
 }

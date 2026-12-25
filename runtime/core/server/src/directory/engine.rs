@@ -731,7 +731,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             let turn = reads.target(&directory, target.space)?;
             let result = (|| {
                 let live = turn.slot.live.as_ref()?;
-                let role = peer.access(live).filter(|r| r.can_read())?;
+                let role = peer.direct_read(live).filter(|r| r.can_read())?;
                 let address = Address::new(
                     peer.authority.clone(),
                     Some(crate::auth::did(&target.space)),
@@ -1585,7 +1585,7 @@ impl Live {
         policy: &CreationPolicy,
         ended: &mut Vec<(u32, u32)>,
     ) -> HostResult<Self> {
-        if !peer.access(&self).is_some_and(|r| r.can_read()) {
+        if !peer.read_access(&self).is_some_and(|r| r.can_read()) {
             self.end_browser_reads(peer, ended);
             return self.disconnect(peer.id, policy);
         }
@@ -3777,14 +3777,21 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
         })?;
         if editor.is_some() {
             use crate::queue::SpaceCore;
-            let assets = PlanAssets::from_store(&store, hash)?;
             let mut seed = crate::exec_core::Bootstrap::default();
             let (&relation, def) = plan.relations.iter().next().unwrap();
             let field = def.fields.keys().next().unwrap();
             for input in plan.inputs.keys() {
                 seed.inputs.push([input.0, relation.0, field.0]);
             }
-            ExecSpaceCore::new(assets, vec![principal], seed).open(&mut store)?;
+            let open = |store: &mut Store| {
+                let assets = PlanAssets::from_store(store, hash)?;
+                ExecSpaceCore::new(assets, vec![principal], seed.clone()).open(store)
+            };
+            open(&mut store)?;
+            // Opening a space again finds everything that it would write.
+            let unchanged = store.unchanged();
+            open(&mut store)?;
+            assert!(unchanged(&store));
         }
         store.park()?;
         let shared = &directory.shared;

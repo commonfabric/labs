@@ -410,6 +410,7 @@ impl<'a> Match<'a> {
         let (target, source) = (self.target.plan, self.source.plan);
         let same = imports::compatible_unless(
             &mut self.whole,
+            imports::References::Whole,
             &self.budget,
             (target, to),
             (source, from),

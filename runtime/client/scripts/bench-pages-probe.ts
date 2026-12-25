@@ -11,12 +11,12 @@ export interface Change {
   /** When the frame that shows it was drawn, once that has happened. */
   painted?: number;
 
-  /** Whether the shell's navigation is on the page. */
+  /** Whether the shell's navigation was on the page when it was drawn. */
   shell: boolean;
 
   /**
-   * The number of characters that the pattern then has, including labels. Text
-   * that only a style hides is counted too.
+   * The number of characters that the pattern had when it was drawn, including
+   * labels. Text that only a style hides is counted too. It is zero until then.
    */
   characters: number;
 
@@ -98,20 +98,38 @@ export function observe(waitingNames: string[]) {
     return sum;
   }
 
+  /** The changes since the last frame began. */
+  let undrawn: Change[] = [];
+
+  /**
+   * Runs after a frame is drawn. The count of a large page takes long, so it
+   * must not delay the frame.
+   */
+  function drawn(changes: Change[]) {
+    const painted = performance.now();
+    const shell = !!document.querySelector(".row-shell > nav");
+    const shown = characters(document.body);
+    for (const change of changes) {
+      Object.assign(change, { painted, shell, characters: shown });
+    }
+  }
   function changed(records: MutationRecord[]) {
     if (!document.body) return;
     const change: Change = {
       at: performance.now(),
-      shell: !!document.querySelector(".row-shell > nav"),
-      characters: characters(document.body),
+      shell: false,
+      characters: 0,
       waiting: records.every(({ type, attributeName }) =>
         type === "attributes" && waitingNames.includes(attributeName ?? "")
       ),
     };
     state.changes.push(change);
+    if (undrawn.push(change) > 1) return;
     requestAnimationFrame(() => {
+      const changes = undrawn;
+      undrawn = [];
       const { port1, port2 } = new MessageChannel();
-      port1.onmessage = () => change.painted = performance.now();
+      port1.onmessage = () => drawn(changes);
       port2.postMessage(0);
     });
   }

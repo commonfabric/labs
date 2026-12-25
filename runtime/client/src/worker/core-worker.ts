@@ -57,7 +57,13 @@ async function run(core: CoreBridge, call: WorkerCall): Promise<void> {
   if (failed) return;
   const bytes = await execute(core, call);
   if (call.entry === "deliver" && call.nowMs !== undefined) {
-    readCoreReply(bytes);
+    try {
+      readCoreReply(bytes);
+    } catch {
+      // The host reads the same reply and learns why the core refused it.
+      scope.postMessage({ id: call.id, bytes }, [bytes.buffer]);
+      return;
+    }
     const tick = await core.tick(call.nowMs);
     scope.postMessage({ id: call.id, bytes, tick }, [
       bytes.buffer,
@@ -85,8 +91,13 @@ function execute(core: CoreBridge, call: WorkerCall) {
   }
 }
 
-function fail(): void {
+function fail(error?: unknown): void {
   if (failed) return;
   failed = true;
-  scope.postMessage({ failed: true });
+  // The core stops with one of these. Any other error may contain input data.
+  scope.postMessage(
+    error instanceof WebAssembly.RuntimeError || error instanceof RangeError
+      ? { failed: true, trap: error }
+      : { failed: true },
+  );
 }
