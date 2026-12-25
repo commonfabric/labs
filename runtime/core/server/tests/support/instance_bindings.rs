@@ -10109,7 +10109,7 @@ async fn a_page_does_not_show_a_role_beyond_the_bound_of_its_session() {
 
     // The third person reads the space of the page and not the other one.
     let bounds = [None, Some(vec![key(3).did().clone()]), Some(vec![])];
-    let grant = observations::read_grant_for(&[10, 11], false);
+    let grant = observations::read_grant_to(2, &[10, 11], false);
     let mut tabs = vec![];
     for reads_for in [None, Some(&grant[..])] {
         for reads in &bounds {
