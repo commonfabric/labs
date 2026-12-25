@@ -2492,14 +2492,6 @@ impl Execution<'_> {
                 super::cursor::handler(plan, handler, targets)
             })
         };
-        // The stored index of a list does not have the changes of this batch.
-        let named = named.map(|named| {
-            let mut edited = prefix.into_iter().flat_map(|rows| rows.keys());
-            match edited.any(|(key, _)| named.seeks(key.relation)) {
-                true => named.scanning(),
-                false => named,
-            }
-        });
         let mut projection = match direct {
             Some((live, peer)) => {
                 let windows = named
@@ -2515,7 +2507,13 @@ impl Execution<'_> {
         }
         .ok_or(ReasonClass::NotFound)?;
         if let Some(rows) = prefix {
-            if !projection.borrowed.is_empty() || !projection.external_fields.is_empty() {
+            // The stored index does not have the changes of this batch. An edit
+            // writes the state of the pattern, which no index covers.
+            let indexed = |relation| projection.seeks.keys().any(|&(r, _)| r == relation);
+            if rows.keys().any(|(key, _)| indexed(key.relation))
+                || !projection.borrowed.is_empty()
+                || !projection.external_fields.is_empty()
+            {
                 return Err(ReasonClass::Invalid);
             }
             // The setter is public. Carry forward any certificates on the
