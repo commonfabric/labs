@@ -19878,6 +19878,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 assert!(!delegate.active());
             }
             if matches!(case, Restart | PersonRemoved | LimitsUnknown) {
+                let live = turn.slot.live.as_ref().unwrap();
+                let services = live.application.effects.clone();
                 drop(turn);
                 directory.shutdown().await;
                 drop(directory);
@@ -19890,10 +19892,9 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                     let later = "UPDATE cause_limits SET limits=CAST(x'09' AS BLOB)";
                     assert_eq!(db.execute(later, [])?, 1);
                 }
-                directory = open_watched(dir.path())?;
+                directory = open_with_services(dir.path(), services)?;
                 turn = directory.shared.turn(space.id).await.unwrap();
                 turn.slot.wake(&directory.shared, space.id)?;
-                space.connect_services(&directory.shared, &mut turn, &owner, &services, &asked)?;
             }
 
             let shared = &directory.shared;
