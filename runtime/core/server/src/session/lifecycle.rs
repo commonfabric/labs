@@ -108,6 +108,7 @@ impl Requirements {
                     | "restore-gap"
                     | "mount-reuse"
                     | FIRST_DRAWING
+                    | "list-reason"
                     | RELEASE_SESSION
             )
         });
@@ -492,6 +493,7 @@ impl Deployment {
         let restore_gap = supports("restore-gap");
         let mount_reuse = supports("mount-reuse");
         let first_drawing = supports(FIRST_DRAWING);
+        let list_reason = supports("list-reason");
         let release_session = supports(RELEASE_SESSION);
         let mut requirements = Requirements {
             understands: m.understands,
@@ -591,6 +593,7 @@ impl Deployment {
             restore_gap,
             mount_reuse,
             first_drawing,
+            list_reason,
             release_session,
             held_plans: Default::default(),
             interaction,
@@ -786,6 +789,7 @@ impl Deployment {
             restore_gap: false,
             mount_reuse: false,
             first_drawing: false,
+            list_reason: false,
             release_session: false,
             held_plans: Default::default(),
             interaction,
@@ -815,6 +819,8 @@ pub(crate) struct Lease {
     pub restore_gap: bool,
     pub mount_reuse: bool,
     pub first_drawing: bool,
+    /// The page can show why a list has no rows.
+    pub list_reason: bool,
     pub release_session: bool,
     /// The plans whose bytes the socket leaves out of each `first`.
     pub held_plans: crate::http::socket::HeldPlans,

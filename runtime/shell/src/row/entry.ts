@@ -51,6 +51,7 @@ import {
 } from "./location.ts";
 import { committed, previewInvitation, reviewRows } from "./members.ts";
 import { membershipTarget } from "./membership.ts";
+import { showMessage } from "./messages.ts";
 import {
   directoryFor,
   displayPanels,
@@ -102,6 +103,44 @@ function sameStatement(a: Uint8Array, b: Uint8Array) {
   return a.length === b.length && a.every((byte, i) => byte === b[i]);
 }
 
+/**
+ * Sends the delegation that the record at `key` holds, then clears that record.
+ * A second record notes that a page has begun to send it, so `send` learns
+ * whether an earlier page may already have stored it. Returns whether the
+ * records could not be cleared.
+ */
+export async function sendPending(
+  records: Pick<ReturnType<typeof binaryRecords>, "update">,
+  key: string,
+  statement: Uint8Array,
+  send: (bytes: Bytes, repeated: boolean) => Promise<void>,
+) {
+  const sentKey = key + ".sent";
+  const matches = (stored: unknown) =>
+    stored instanceof Uint8Array && sameStatement(stored, statement);
+  let repeated = false;
+  try {
+    await records.update(sentKey, (sent) => {
+      repeated = matches(sent);
+      return statement;
+    });
+  } catch {
+    // Without the note, a later page only sends the delegation again.
+  }
+  await send(statement.slice(), repeated);
+  try {
+    for (const each of [key, sentKey]) {
+      await records.update(
+        each,
+        (current) => matches(current) ? undefined : current,
+      );
+    }
+  } catch {
+    return true;
+  }
+  return false;
+}
+
 /** Home must show the full statement and explicitly rule out revocation. */
 export function matchesDelegation(
   pending: Bytes,
@@ -112,16 +151,35 @@ export function matchesDelegation(
     revoked?.kind === "bool" && !revoked.value;
 }
 
+/** Whether Home lists the same delegation and has not revoked it. */
+async function homeHolds(
+  driver: DeviceConnection["driver"],
+  instance: string,
+  delegation: Bytes,
+) {
+  const api = await describeSettled(driver, instance);
+  for await (const { fields } of reviewRows(driver, api, instance, 14)) {
+    if (
+      matchesDelegation(delegation, fields.get(3)?.value, fields.get(4)?.value)
+    ) return true;
+  }
+  return false;
+}
+
 /**
  * Stores a delegation or its revocation in Home, waiting while Home is moving
- * or waking. Returns also if Home already holds the same delegation.
+ * or waking. Returns also if Home already holds the same delegation. With
+ * `repeated`, which says that an earlier page sent the delegation and may have
+ * lost the answer, it looks for the delegation in Home before it sends it.
  */
 export async function storeStatement(
   driver: DeviceConnection["driver"],
   instance: string,
   verb: Parameters<RecordStatement>[0],
   bytes: Bytes,
+  repeated = false,
 ) {
+  if (repeated && await homeHolds(driver, instance, bytes)) return;
   const outcome = await invokeSettled(
     driver,
     driver.event(
@@ -133,19 +191,13 @@ export async function storeStatement(
       { instance },
     ),
   );
-  // Navigation can lose a receipt after Home commits. The guard only
-  // confirms that the ID is taken, so check what Home actually stored.
+  // Another page can store the delegation first. The guard only confirms that
+  // the ID is taken, so check what Home actually stored.
   if (
-    verb === "record-delegation" && outcome.kind === "refused" &&
-    outcome.reason.class === "guard"
-  ) {
-    const api = await describeSettled(driver, instance);
-    for await (const { fields } of reviewRows(driver, api, instance, 14)) {
-      if (
-        matchesDelegation(bytes, fields.get(3)?.value, fields.get(4)?.value)
-      ) return;
-    }
-  }
+    verb === "record-delegation" && outcome.kind === "rejected" &&
+    outcome.reason.class === "guard" &&
+    await homeHolds(driver, instance, bytes)
+  ) return;
   committed(outcome);
 }
 
@@ -448,11 +500,8 @@ async function browserRuntime(
         showEnd("Session ended (" + message.reason + ").");
       }
     } catch {
-      document.body.append(
-        element(
-          "p",
-          "Could not verify the replacement build. Your unconfirmed actions are still on this page.",
-        ),
+      showMessage(
+        "Could not verify the replacement build. Your unconfirmed actions are still on this page.",
       );
     }
   }
@@ -609,6 +658,7 @@ async function browserRuntime(
     target: typeof rootDevice,
     verb: Parameters<RecordStatement>[0],
     bytes: Bytes,
+    repeated = false,
   ) {
     const conn = target === device
       ? await connect(target.principal)
@@ -622,7 +672,7 @@ async function browserRuntime(
           ? ensurePersonalRoot(server, conn)
           : undefined,
       ]);
-      await storeStatement(driver, instance, verb, bytes);
+      await storeStatement(driver, instance, verb, bytes, repeated);
     } finally {
       if (owned) conn.socket.close();
     }
@@ -637,21 +687,14 @@ async function browserRuntime(
 
   /** Persists a pending grant and prepares Home for the sidebar. */
   async function register(statement: unknown) {
-    if (statement instanceof Uint8Array) {
-      await record("record-delegation", statement.slice());
-      try {
-        await statements.update(
-          statementKey,
-          (current) =>
-            current instanceof Uint8Array && sameStatement(current, statement)
-              ? undefined
-              : current,
-        );
-      } catch {
-        return true;
-      }
-    }
-    return false;
+    return statement instanceof Uint8Array &&
+      await sendPending(
+        statements,
+        statementKey,
+        statement,
+        (bytes, repeated) =>
+          recordFor(rootDevice, "record-delegation", bytes, repeated),
+      );
   }
 
   const origin = document.querySelector<HTMLMetaElement>(
@@ -974,9 +1017,7 @@ async function browserRuntime(
 
 /** Preserves a pending-action dialog on a refused handshake. */
 function report(error: unknown) {
-  document.body.append(
-    element("p", error instanceof Error ? error.message : "Shell unavailable"),
-  );
+  showMessage(error instanceof Error ? error.message : "Shell unavailable");
 }
 
 /**
