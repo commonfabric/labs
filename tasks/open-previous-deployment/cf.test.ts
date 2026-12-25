@@ -136,13 +136,13 @@ describe("cf", () => {
           .rejects.toThrow();
       });
 
-      it("fails when cf ends while the request is written", async () => {
-        const cf = await program("exec >&-; sleep 0.2");
+      it("gives the reason of a cf that ends during the write", async () => {
+        const cf = await program(`echo '{"message":"no key"}'; sleep 0.2`);
         await using session = new Session(cf, access);
         // More than a pipe holds, so that the write ends only with cf.
         const args = "x".repeat(1 << 20);
         await expect(session.request({ op: "call", address: "cf://a", args }))
-          .rejects.toThrow("The cf session ended");
+          .rejects.toThrow('cf session: {"message":"no key"}');
       });
     });
   });

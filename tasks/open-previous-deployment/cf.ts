@@ -175,8 +175,8 @@ export class Session implements AsyncDisposable {
     }
   }
 
-  #send(value: unknown) {
-    return this.#input.write(
+  async #send(value: unknown) {
+    await this.#input.write(
       new TextEncoder().encode(JSON.stringify(value) + "\n"),
     );
   }
@@ -193,7 +193,11 @@ export class Session implements AsyncDisposable {
     if (this.#failure) throw this.#failure;
     const id = ++this.#id;
     this.#waiting.set(id, waiting);
-    this.#send({ ...request, id }).catch(waiting.fail);
+    this.#send({ ...request, id }).catch((error) => {
+      // `cf` reads no more because it is ending. `#end()` fails the request
+      // with the reason once the output of `cf` ends.
+      if (!(error instanceof Deno.errors.BrokenPipe)) waiting.fail(error);
+    });
     return id;
   }
 
@@ -269,7 +273,8 @@ export class Session implements AsyncDisposable {
     } finally {
       clearTimeout(timer);
       this.#waiting.delete(id);
-      if (!this.#failure) await this.#send({ op: "cancel", id });
+      // The result does not depend on it, and a `cf` that has ended takes none.
+      this.#send({ op: "cancel", id }).catch(() => {});
     }
   }
 
