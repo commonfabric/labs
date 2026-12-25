@@ -85,8 +85,12 @@ as elements, such as `<Card />`. It cannot press a control inside such a part.
 `lacks`, a `count` of zero and an empty `all` fail if a part of the page can show
 a control with this role and name, also if it does so only under a condition.
 The message names the part. This covers names that are fixed in the source. If
-the part computes the name, `lacks` passes. A `count` above zero leaves out the
-controls in parts. Test the control in a test of the part itself.
+the part computes the name, `lacks` passes. It also passes if the page selects
+the part from a value, as in `<Shown />` with a stored pattern reference, because
+the test does not look into such a part. A `count` above zero leaves out the
+controls in parts. If a step does not find a control and no part has one with
+this fixed name, the message lists all parts that can have it. Test the control
+in a test of the part itself.
 
 Each test has its own space and generated keys. Declare the founding
 `t.owner(name)` first. Add principals with `t.writer(name)`, `t.reader(name)`,

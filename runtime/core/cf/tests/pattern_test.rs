@@ -997,6 +997,7 @@ const Card=pattern((s:PatternState<{label:string;add:Verb<{by:number}>}>)=>({kee
   <button aria-label={`Drop ${s.label}`}>Drop</button>
   <button><svg viewBox="0 0 1 1" /><span aria-hidden="true">+</span><b class="wide">Save</b></button>
   <cf-chip label="Milk" removable />
+  <cf-chip removable><span>Rice</span></cf-chip>
   <div aria-hidden="true">{s.label === "More" && <button>Secret</button>}</div>
   <Inner text="x"/>
 </div>}));
@@ -1019,6 +1020,10 @@ export default pattern((s:PatternState<State>)=>({n:s.n,add:add(s),[UI]:<div><bu
         ),
         (
             r#"ada.lacks(button("Remove Milk"))"#,
+            Some("the part `Card` has one"),
+        ),
+        (
+            r#"ada.lacks(button("Remove Rice"))"#,
             Some("the part `Card` has one"),
         ),
         (
