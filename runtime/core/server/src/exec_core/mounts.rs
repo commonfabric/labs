@@ -8,10 +8,14 @@ use crate::{
     http::web_view,
 };
 use commonfabric_core_exec::{
-    Datum, Reference, VerifiedPlan, World, client::projected, eval::OutputRow,
+    Datum, Reference, VerifiedPlan, World, cfc::Session, client::projected, eval::OutputRow,
 };
 use commonfabric_core_kernel::{Clearance, LabelDictionary};
-use std::{cell::Cell, collections::btree_map::Entry, rc::Rc};
+use std::{
+    cell::{Cell, OnceCell},
+    collections::btree_map::Entry,
+    rc::Rc,
+};
 
 /// Checked static leaves from one pass over a viewer's projection. The
 /// packed inputs carry resolved labels, including nested deadlines, across
@@ -120,6 +124,8 @@ impl Leaves {
 pub(crate) struct Member {
     pub hash: PlanHash,
     pub world: World,
+    /// The labels, session and display ceiling of the instance, if it has labels
+    /// of its own. Otherwise its values use the label dictionary of the page.
     pub context: Option<(
         LabelDictionary,
         commonfabric_core_exec::cfc::Session,
@@ -237,6 +243,32 @@ pub(crate) trait Source {
     fn places(&mut self) -> &mut Places;
 }
 
+/// The viewer's session with the members of the space, for the parts of a page.
+/// Its labels belong to one label dictionary, so only the patterns that share the
+/// dictionary share the session.
+pub(crate) struct Roster<'a> {
+    open: &'a dyn Fn(&LabelDictionary) -> Option<Session>,
+    session: OnceCell<Option<Session>>,
+}
+
+impl<'a> Roster<'a> {
+    pub fn new(open: &'a dyn Fn(&LabelDictionary) -> Option<Session>) -> Self {
+        Self {
+            open,
+            session: OnceCell::new(),
+        }
+    }
+
+    /// The same members, for patterns with another label dictionary.
+    fn unread(&self) -> Self {
+        Self::new(self.open)
+    }
+
+    fn session(&self, labels: &LabelDictionary) -> Option<&Session> {
+        self.session.get_or_init(|| (self.open)(labels)).as_ref()
+    }
+}
+
 fn has_slots(plan: &ExecutablePlan) -> bool {
     let mut templates = plan.templates.values();
     templates.any(|template| !projected::sites(&template.root).is_empty())
@@ -246,14 +278,14 @@ fn has_slots(plan: &ExecutablePlan) -> bool {
 /// drawn, and a part where the trail ends, leaves its own slot without one. Any
 /// other failure ends the page.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn collect<'a>(
+pub(crate) fn collect(
     source: &mut impl Source,
     eval: &Evaluator,
     request: &BrowserSubscription,
     display: &Clearance,
     image: &views::Image,
     labels: &mut LabelDictionary,
-    with_members: &impl Fn(&LabelDictionary) -> Option<&'a commonfabric_core_exec::cfc::Session>,
+    roster: &Roster,
 ) -> Option<()> {
     let trail = Trail::new(request.instance.as_slice().try_into().ok()?);
     walk(
@@ -265,13 +297,13 @@ pub(crate) fn collect<'a>(
         labels,
         0,
         &trail,
-        with_members,
+        roster,
         &mut Default::default(),
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn walk<'a>(
+fn walk(
     source: &mut impl Source,
     eval: &Evaluator,
     request: &BrowserSubscription,
@@ -280,7 +312,7 @@ fn walk<'a>(
     labels: &mut LabelDictionary,
     parent: u32,
     trail: &Trail,
-    with_members: &impl Fn(&LabelDictionary) -> Option<&'a commonfabric_core_exec::cfc::Session>,
+    roster: &Roster,
     parts: &mut SharedParts,
 ) -> Option<()> {
     let host = eval.plan();
@@ -306,7 +338,7 @@ fn walk<'a>(
                 (template, &row, slot),
                 node,
                 trail,
-                with_members,
+                roster,
                 parts,
             );
             if drawn.is_some() {
@@ -332,7 +364,7 @@ fn walk<'a>(
 /// Adds the window of one slot, and those of the slots inside it. A slot that
 /// has nothing to show gets none.
 #[allow(clippy::too_many_arguments)]
-fn mount<'a>(
+fn mount(
     source: &mut impl Source,
     eval: &Evaluator,
     request: &BrowserSubscription,
@@ -342,7 +374,7 @@ fn mount<'a>(
     (template, row, slot): (TemplateId, &OutputRow, usize),
     node: &TemplateNode,
     trail: &Trail,
-    with_members: &impl Fn(&LabelDictionary) -> Option<&'a commonfabric_core_exec::cfc::Session>,
+    roster: &Roster,
     parts: &mut SharedParts,
 ) -> Option<()> {
     let host = eval.plan();
@@ -504,7 +536,7 @@ fn mount<'a>(
                             None => Found::Failed,
                             Some(()) => {
                                 let session = if child.reads_space_members() {
-                                    with_members(labels)?
+                                    roster.session(labels)?
                                 } else {
                                     eval.session
                                 };
@@ -567,16 +599,25 @@ fn mount<'a>(
         }
         _ => return None,
     };
+    let own_labels = context.is_some();
     let (labels, session, display) = match &mut context {
         Some((dictionary, reader, ceiling)) => (dictionary, &*reader, &*ceiling),
         None => (&mut *labels, eval.session, display),
+    };
+    let own;
+    let roster = if own_labels {
+        own = roster.unread();
+        &own
+    } else {
+        roster
     };
     let verified = assets.entries.get(&hash)?.installed.verified();
     if verified.reads_membership() {
         source.membership();
     }
-    let session = if verified.reads_space_members() {
-        with_members(labels)?
+    // The session of an instance with labels of its own already has the members.
+    let session = if verified.reads_space_members() && !own_labels {
+        roster.session(labels)?
     } else {
         session
     };
@@ -686,16 +727,7 @@ fn mount<'a>(
         return Some(());
     }
     walk(
-        source,
-        &child,
-        &sub,
-        display,
-        &image,
-        labels,
-        ordinal,
-        &next?,
-        with_members,
-        nested,
+        source, &child, &sub, display, &image, labels, ordinal, &next?, roster, nested,
     )
 }
 
@@ -1451,7 +1483,7 @@ export const Offer = pattern((_s:PatternState<{}>)=>({title:"Ada"}));
             &display,
             &image,
             &mut labels,
-            &|_: &LabelDictionary| None,
+            &Roster::new(&|_| None),
         );
         assert!(collected.is_some());
         host
