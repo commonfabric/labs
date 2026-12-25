@@ -70,8 +70,20 @@ pub enum Access { Allowed, Refused(Denied), Unknown([u8; 32]) }
   where, and has to fit the declared label of the place.
 - **The label of a value joins the control label of every write of the event**
   if a field can refuse the value, unless the declarations of all sources show
-  that it fits and it is stored without a further limit. The same applies if its
+  that it fits and it is stored without a further limit. The label of the stored
+  value does not count for this exception. The value's label also joins if its
   size or content sets what the run costs. Passing it on costs a constant.
+- **What decided a write fits a place if everybody who may read the place may
+  read it too.** So `Space(A)` fits a place in B if each of its readers also
+  reads A when the write is decided. Example: Ana and Ben share their orders
+  and, in another space, a shopping list, and a rule of the list adds an item
+  for each order. If Carl may read the list and not the orders, the rule's write
+  is refused with this reason. It is stored if the pattern declares a release,
+  and then Carl sees the item. It is also stored if the list has
+  `AllowListingSkip`, and then Carl does not see it. An item keeps
+  `Space(Orders)` in its label. So if Carl joins a list without either
+  declaration later, they read "Not shown to you" in its place. A pattern whose
+  rule follows another space should therefore declare one of the two.
 
 ## Changes
 
@@ -188,6 +200,27 @@ upgrade (SEARCH-17). _Tests:_ `store/tests/sequencer.rs`: an event that copies
 100 texts of 1 MiB, all of them stored before, into a searched field is stored,
 and the search finds them. +250 −50. Depends on nothing.
 
+**5b. A replaced value does not limit the other writes.** A handler that sets
+the title and the private price of an existing item is refused with `policy`,
+even with two constants. Adding a new item with both works. `commit` in both
+copies of the machine joins the label of the old price (`previous_field_label`)
+into every write of the event. That is not needed. `commit` also refuses each
+write whose label does not fit the declared label of its field and row
+(`readable_at`), so whoever sees that the price changed may know what decided
+it. Change 1 of plan 13 stops the join for fields whose readers name the acting
+person. Do the same for every other field, comparing with `readable_at`. A
+collaborative `Text` keeps the join, because an edit tells how long the text
+before it was. So a handler that writes a private `Text` again and a field that
+others read stays refused. `live_admission` in `compiler/src/flow.rs` and
+`verify/src/plan/derivations.rs` describe the same dependency, and keep it for
+`Text` only. _Tests:_
+`admission_observes_the_previous_label_of_another_overwritten_field` in
+`exec/tests/execution/handler_admission.rs` expects the refusal today. It then
+expects both writes, with constants and with typed values, in both orders, and
+still a refusal if a private condition decides them. A form in the browser
+changes the title and the price of an existing item. _Person:_ one "Save" for
+both fields. +60 −30. Depends on change 1 of plan 13.
+
 **5. A write keeps the label of its value.** In both copies of the machine:
 
 - `use_label` and `inspect` add to the branch label only where a value decides:
@@ -207,8 +240,10 @@ and the search finds them. +250 −50. Depends on nothing.
   the run, which covers a later `throw`; `fuel_label`, whether or not a bound
   was reached; the labels of values that a field could refuse.
 - `admit` checks the control label, and the value label only if the place
-  declares its readers. `WritePolicy::ceiling` becomes an `Option`, also in the
-  test runner (`execution.rs`, `effects.rs` in `workloads/src/pattern_test/`).
+  declares its readers. Where a value is replaced, the control label may instead
+  fit the label of the old value, which then joins it. `WritePolicy::ceiling`
+  becomes an `Option`, also in the test runner (`execution.rs`, `effects.rs` in
+  `workloads/src/pattern_test/`).
 
 In `compiler/src/flow.rs` and `verify/src/plan/flows.rs`, a destination without
 a declaration checks only `SinkBranch`, which includes the sources of amounts,
@@ -224,10 +259,16 @@ from a button, a query and a stored field; a shared write under a private
 condition, before a `throw`, or beside `note.repeat(n)` with a short and a long
 `note`. `mine = draft` beside a shared write is stored if `draft` declares Ana.
 A query that does not read the price stays on the index
-(`exec/src/eval/indexed.rs`) with 0, 1 and 100 private prices. _Person:_ the
-private price. +500 −250. Depends on 2, 5a, change 5 of plan 1 and change 1 of
-plan 4. Merge on the same day as plan 3, change 5: until then a button stores a
-private value that it passes on without its limits. Change 3 of plan 4 follows.
+(`exec/src/eval/indexed.rs`) with 0, 1 and 100 private prices. In a shared field
+whose readers name the acting person, a private note of Ana's decides that
+something is written: refused if the field has Ben's value or none, and stored
+if it has Ana's. With `PerUser` it is stored in each case. An event whose text
+only Ana may read replaces Ben's value there: stored, and until this change
+refused. In `live_multi_space.rs`, the rule that follows the orders, before and
+after Carl joins the list. _Person:_ the private price. +500 −250. Depends on 2,
+3a, 5a, 5b, change 5 of plan 1 and change 1 of plan 4. Merge on the same day as
+plan 3, change 5: until then a button stores a private value that it passes on
+without its limits. Change 3 of plan 4 follows.
 
 ## Later
 
@@ -270,12 +311,20 @@ one. XSPACE-68 names the clause and not a list. PLAN-76, PLAN-80 and PLAN-87
 change with change 5, and CORE-73 (fuel) with its constant charge. STORE-76 and
 STORE-83 change with 5a. D12, LABEL-31 and PLAN-40 stay.
 
-CFC needs a ruling on §8.12.5 and on the open problem §14.3.5. _Proposed text:_
-"A store without an authored declaration has the declared component `Space(X)`
-of its space. No write changes it. A write stores the label of its value in the
-derived component. The confidentiality that decided whether the write happens,
-which path it changes, or what the attempt costs, MUST fit the declared
-component. If a declared component can refuse a value, what decided the value's
-label MUST fit the declared component of every store that the attempt writes.
-Otherwise the attempt is rejected, on every branch alike." §18.4.5 states how
-long a membership answer holds.
+CFC §8.12.5 gets the two labels of a write from
+[specs#173](https://github.com/commonfabric/specs/pull/173), which is open.
+Change 5 follows it in these points too:
+
+- An integrity floor, `maxConfidentiality` and a check of an opaque value can
+  refuse a value, so they count like a declaration of readers. They do not count
+  for a value that is passed on unchanged from a source with the same or a
+  stricter limit.
+- A private reason to write a field that names the acting person has to fit
+  without that person's clause, unless the value there is their own. In a part
+  of the store that each person has for themselves, it fits.
+- A private reason to add a row fits a collection that hides rows only if the
+  runtime chooses the row's key. Otherwise somebody who writes the same key
+  learns that there is one.
+
+It does not say yet that `Space(A)` can fit `Space(B)` through their members
+([Target](#target)). §18.4.5 states how long a membership answer holds.

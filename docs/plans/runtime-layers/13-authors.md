@@ -138,6 +138,7 @@ An ordinary pattern needs only these declarations:
    | A row that others may not know | "Everybody who reads `tasks` would learn that this row exists. Declare its readers on `tasks`, with `AllowListingSkip`, or use `PerUser`." |
    | A total over rows that some may not read | "This total needs every row of `reviews`. A person who may not read one of them sees 'Not shown to you' here." |
    | A declaration without a form in a plan | "`Confidential` has no effect on `x` here. Write it on the field of the row type." |
+   | A shared field whose readers name `CurrentPrincipal`, without `PerUser`. A notice | "`note` holds one value for everybody, and only the person who wrote it last can read it. Use `PerUser` for a value of each person, or a list." |
 
 3. **One word leaves rows out.** A list on a page over a collection with
    `AllowListingSkip` omits what its viewer may not read, with the operations
