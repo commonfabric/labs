@@ -385,11 +385,14 @@ fn a_tab_field_that_an_event_carries_is_stated_too() {
         };
         let event = page.core.submit(press, page.now).unwrap().event.unwrap();
         assert_eq!(event.provenance.arguments, []);
-        assert_eq!(event.session_values.len(), 1);
+        assert_eq!(event.session_values.fields.len(), 1);
         let [stated] = &event.provenance.fields[..] else {
             panic!("the draft is the only tab field")
         };
-        (stated.typed, page.core.stated_fields(&event.session_values))
+        (
+            stated.typed,
+            page.core.stated_fields(&event.session_values.fields),
+        )
     };
     page.types("Eggs");
     let (typed, again) = stored(&mut page);
@@ -465,7 +468,7 @@ fn a_draft_has_the_limits_of_a_private_text_that_the_page_copied_into_it() {
     };
     assert!(core.submit(click(card), 2.).unwrap().event.is_none());
     let event = core.submit(click(page), 3.).unwrap().event.unwrap();
-    let sent: Vec<_> = (event.session_values.values())
+    let sent: Vec<_> = (event.session_values.fields.values())
         .map(|value| (*value.value).clone())
         .collect();
     assert_eq!(sent, [Value::Text("Milk".into())]);

@@ -233,7 +233,7 @@ impl Engine {
             return Err(client::usage("Unknown tool").into());
         }
         let mut proposal = None;
-        let limits = &call.context.conversation.0.confidentiality;
+        let limits = &readers::stated(&call.context.conversation);
         self.client.submit_through(None)?;
         if entry.is_some() {
             // The call was sent before. A second time, it goes as it went.

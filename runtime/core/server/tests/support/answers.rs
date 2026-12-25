@@ -208,6 +208,7 @@ impl Opened {
             session_values: vec![],
             owning_row: None,
             dependencies: vec![],
+            statement: vec![],
         });
         Message::Binary(event.encode().unwrap().into())
     }
