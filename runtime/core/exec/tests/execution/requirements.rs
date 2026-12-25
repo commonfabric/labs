@@ -422,7 +422,8 @@ fn a_list_that_changes_inside_an_optional_value_is_tested_as_it_is() {
     }
 }
 
-/// `principalOf` finds an author where a requirement for that author is met.
+/// `principalOf` names the author for whom a requirement is met, and nobody else.
+/// The viewer is "alice".
 #[test]
 fn the_principal_of_an_optional_value_is_that_of_the_value_inside() {
     let mut plan = fixture();
@@ -430,26 +431,38 @@ fn the_principal_of_an_optional_value_is_that_of_the_value_inside() {
     let optional = plan_type(&mut plan, TypeDef::Optional { value: string });
     let principal = plan_type(&mut plan, TypeDef::Principal);
     let result = plan_type(&mut plan, TypeDef::Optional { value: principal });
-    let mut body = PureBody::new(vec![string]);
-    let value = ValueId(0);
-    let value = body.add(optional, Operation::OptionalSome { value });
+    let mut body = PureBody::new(vec![optional]);
     let found = body.add(
         result,
         Operation::PrincipalOf {
-            values: vec![value],
+            values: vec![ValueId(0)],
             kind: atom_kind::AUTHORED_BY,
         },
     );
     let function = body.finish(&mut plan, result, found);
-    let mut labels = LabelDictionary::new();
-    let label = Label {
-        integrity: vec![author("alice")],
-        ..Default::default()
-    };
-    let text = Datum::new(Value::Text("text".into()), labels.intern(label).unwrap());
-    let found = differential(&plan, function, vec![text], &mut labels).unwrap();
-    let Value::Some(found) = &*found.value else {
-        panic!("expected a principal, not {:?}", found.value);
-    };
-    assert_eq!(*found.value, Value::Principal("alice".into()));
+    for (inside, around, expected) in [
+        (Some("alice"), None, Some("alice")),
+        (Some("bob"), None, Some("bob")),
+        (Some("bob"), Some("alice"), Some("bob")),
+        (None, Some("alice"), None),
+    ] {
+        let mut labels = LabelDictionary::new();
+        let [inside, around] = [inside, around].map(|name| {
+            let integrity = name.map(author).into_iter().collect();
+            let label = Label {
+                integrity,
+                ..Default::default()
+            };
+            labels.intern(label).unwrap()
+        });
+        let text = Datum::new(Value::Text("text".into()), inside);
+        let value = Datum::new(Value::Some(text), around);
+        let found = differential(&plan, function, vec![value], &mut labels).unwrap();
+        let found = match &*found.value {
+            Value::Some(found) => Some((*found.value).clone()),
+            _ => None,
+        };
+        let expected = expected.map(|name| Value::Principal(name.into()));
+        assert_eq!(found, expected);
+    }
 }

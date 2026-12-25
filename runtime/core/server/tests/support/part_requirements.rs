@@ -24,15 +24,20 @@ type Subject = readonly [{kind:"represents-principal";subject:CurrentPrincipal}]
 const COPIES: &str = r#"
 import {pattern,handler,UI,type PatternState,type Default,type AddIntegrity,type RequiresIntegrity} from "@commonfabric/pattern-language";
 type State = {
+    zero:AddIntegrity<Default<number,0>,"approved">; zeroChecked:RequiresIntegrity<Default<number,0>,["approved"]>;
     one?:AddIntegrity<number,"approved">; oneChecked?:RequiresIntegrity<number,["approved"]>; onePlain?:number;
     two?:AddIntegrity<number|string,"approved">; twoChecked?:RequiresIntegrity<number|string,["approved"]>; twoPlain?:number|string;
 };
-const approve = handler<void,State>((_,s)=>{s.one=1;s.two="two";s.onePlain=1;s.twoPlain="two";});
+const approve = handler<void,State>((_,s)=>{s.zero=1;s.one=1;s.two="two";s.onePlain=1;s.twoPlain="two";});
+const copyNumber = handler<void,State>((_,s)=>{s.zeroChecked=s.zero;});
+const approveNumber = handler<void,State>((_,s)=>{s.zero=2;s.zeroChecked=s.zero;});
+const approveOptional = handler<void,State>((_,s)=>{s.one=2;s.oneChecked=s.one;});
+const approveUnion = handler<void,State>((_,s)=>{s.two="new";s.twoChecked=s.two;});
 const copyOptional = handler<void,State>((_,s)=>{s.oneChecked=s.one;});
 const copyUnion = handler<void,State>((_,s)=>{s.twoChecked=s.two;});
 const plainOptional = handler<void,State>((_,s)=>{s.oneChecked=s.onePlain;});
 const plainUnion = handler<void,State>((_,s)=>{s.twoChecked=s.twoPlain;});
-export default pattern((s:PatternState<State>)=>({approve:approve(s),copyOptional:copyOptional(s),copyUnion:copyUnion(s),plainOptional:plainOptional(s),plainUnion:plainUnion(s),[UI]:<p>Copies</p>}));
+export default pattern((s:PatternState<State>)=>({approve:approve(s),copyNumber:copyNumber(s),approveNumber:approveNumber(s),approveOptional:approveOptional(s),approveUnion:approveUnion(s),copyOptional:copyOptional(s),copyUnion:copyUnion(s),plainOptional:plainOptional(s),plainUnion:plainUnion(s),[UI]:<p>Copies</p>}));
 "#;
 
 /// The page of `parts`, which also shows each part that another program adds.
@@ -260,10 +265,23 @@ async fn a_copy_of_an_optional_value_or_a_union_keeps_its_certificate() {
         (3, "approve", false),
         (4, "copyOptional", false),
         (5, "copyUnion", false),
+        (8, "copyNumber", false),
         (6, "plainOptional", true),
         (7, "plainUnion", true),
     ] {
         let refusal = send(&mut owner, app, verb, n, vec![]).await;
         assert_eq!(refusal.is_some(), refused, "{verb}: {refusal:?}");
     }
+    // A handler that reads what it has just written gets the same answer for
+    // each kind of field.
+    let mut answers = vec![];
+    for (n, verb) in [
+        (9, "approveNumber"),
+        (10, "approveOptional"),
+        (11, "approveUnion"),
+    ] {
+        answers.push(send(&mut owner, app, verb, n, vec![]).await);
+    }
+    assert_eq!(answers[1], answers[0], "{answers:?}");
+    assert_eq!(answers[2], answers[0], "{answers:?}");
 }
