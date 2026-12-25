@@ -53,6 +53,14 @@ pub(super) struct ProjectedEditor {
     copies: BTreeSet<(ViewId, FieldId)>,
 }
 
+/// Whether a row of the plan can hold a value that a reader of the space may
+/// not read.
+fn confidential(plan: &ExecutablePlan) -> bool {
+    plan.policies
+        .values()
+        .any(|policy| !policy.confidentiality.clauses.is_empty())
+}
+
 impl Demand {
     /// Forgets what the previous projection read. Its cached results do not
     /// outlive its expiry, because a row expires with no change of position.
@@ -613,6 +621,10 @@ impl Demand {
         let projected_only = !plan.interface.reviewed_writers.is_empty()
             || project_children
             || directory
+                && (confidential(plan)
+                    || parts().any(|hash| {
+                        confidential(assets.entries[hash].installed.verified().executable())
+                    }))
             || columns::private(plan)
             || checked_destinations(plan)
             || !plan.interface.text_contracts.is_empty();
