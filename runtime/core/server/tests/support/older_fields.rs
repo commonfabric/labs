@@ -373,16 +373,30 @@ async fn a_list_that_an_older_instance_shares_can_get_a_field() {
             older.shows("lines", rank).await;
             older = older.restart().await;
         }
+        // A new line has a value for the field, which the card leaves out.
+        invoke_unit(&mut older.owner, older.page, "put", 72).await;
+        older.shows("lines", Value::number(3.)).await;
+        let page = older.page.1;
+        let (rows, _) = older.stop().await.stored_by(page, "entry#Page.lines");
+        assert_eq!(rows.len(), 2);
+    }
+    for (field, later) in [("; note:string", ""), ("; note:string", "; note:number")] {
+        let value = |field: &str| match field {
+            "" => "",
+            "; note:string" => r#", note:"n""#,
+            _ => ", note:1",
+        };
+        let mut older = Older::made_by("lend", &page(field, value(field))).await;
+        let refused = older.try_save(page(later, value(later))).await;
+        let SaveResult::Rejected { diagnostics } = refused else {
+            panic!("{later}: {refused:?}")
+        };
+        if later.is_empty() {
+            let reason = &diagnostics[0].message;
+            assert!(reason.starts_with("ConsumerContractBroken"), "{reason}");
+        }
         older.server.stop().await;
     }
-    let mut older = Older::made_by("lend", &page("; note:string", r#", note:"n""#)).await;
-    let refused = older.try_save(page("", "")).await;
-    let SaveResult::Rejected { diagnostics } = refused else {
-        panic!("{refused:?}")
-    };
-    let reason = &diagnostics[0].message;
-    assert!(reason.starts_with("ConsumerContractBroken"), "{reason}");
-    older.server.stop().await;
 }
 
 /// A person who may not read a later field does not learn when it changes.
