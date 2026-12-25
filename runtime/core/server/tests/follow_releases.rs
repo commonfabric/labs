@@ -1875,7 +1875,8 @@ fn an_owner_makes_cards_again_after_a_release_changed_them() {
         let root = dir.path();
         let cli = setup(root);
         let mut space = RootSpace::bound(root, &cli, CARDS, "{}");
-        // Reads each card at its own address, and the number on the page.
+        // Reads the number on the page, and each card at its own address: a list
+        // that a root page exports cannot be read with fields of its cards.
         let assert_cards = |space: &RootSpace, expected: usize| {
             let count = space.server.call(1, &["read", &space.export("count")]);
             assert_value(&count, &serde_json::json!(expected as f64));
