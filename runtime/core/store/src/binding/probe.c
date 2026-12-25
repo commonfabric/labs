@@ -313,9 +313,15 @@ static void put_big_endian(unsigned char *bytes, uint32_t value) {
 /* STORE-93. SQLite keeps the number of frames that are in the database file at
  * byte 96 of its index, in the format that it documents. Reads take the pages of
  * those frames from the database file, and the next checkpoint starts after
- * them. The caller fails a checkpoint. SQLite then holds the lock for changing
- * the number, no reader relies on the database file alone, and SQLite leaves the
- * number as it is. Its own recovery also starts with 0. */
+ * them. SQLite's own recovery also starts with 0.
+ *
+ * The caller fails a write or sync inside a checkpoint, before SQLite raises the
+ * number. So a frame was left to copy, and no writer could start the log again:
+ * that needs every frame copied, which only a checkpoint with a successful sync
+ * reaches. SQLite holds its checkpoint lock, under which alone the number rises,
+ * and the lock that keeps out readers of the database file alone. Other readers
+ * read the number once, when they start. With either value they find the pages
+ * of their snapshot, with 0 all of them in the log. */
 static void forget_copied_frames(ObservedFile *file) {
     enum { COPIED_FRAMES = 96 };
     if (file->log_index != NULL)
@@ -639,6 +645,16 @@ static int cut_wal(ObservedFile *file, sqlite3_int64 end) {
 }
 #endif
 
+/* Whether a test fails the sync of the database file after a checkpoint. */
+static int fails_copy(const ObservedFile *file) {
+#if defined(__APPLE__) || defined(__linux__)
+    return fail_fullfsync == FAIL_COPY && !file->is_wal;
+#else
+    (void)file;
+    return 0;
+#endif
+}
+
 static int Sync(sqlite3_file *file, int flags) {
     ObservedFile *observed = (ObservedFile *)file;
     int full = (flags & 0x0f) == SQLITE_SYNC_FULL;
@@ -665,7 +681,7 @@ static int Sync(sqlite3_file *file, int flags) {
         observed->wal_unsynced_commit = 0;
         observed->wal_header_unsynced = 0;
         int fail = (fail_fullfsync && fail_fullfsync < FAIL_SYNCED_RECORD) ||
-                   (fail_fullfsync == FAIL_COPY && !observed->is_wal);
+                   fails_copy(observed);
         // Open the record first, so that a failure still discards the commit.
         int rc = commit ? keep_synced_open(observed) : SQLITE_OK;
         if (rc == SQLITE_OK) {
@@ -703,7 +719,8 @@ static int Sync(sqlite3_file *file, int flags) {
         return rc;
     }
 #endif
-    int result = observed->methods->xSync(underlying(file), flags);
+    int result = fails_copy(observed) ? SQLITE_IOERR_FSYNC
+                                      : observed->methods->xSync(underlying(file), flags);
     if (result != SQLITE_OK) forget_copied_frames(observed);
     if (result == SQLITE_OK && full) full_syncs++;
     return result;
