@@ -5,7 +5,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use commonfabric_core_ir::plan::{
     AtomParameter, ContextValue, FieldId, IntegrityExpr, PolicyDef, PolicyId, SearchIndexId,
