@@ -2,7 +2,7 @@
 
 use super::*;
 use super::{
-    cross_space_verbs::{holds, plan_changed, refused, reply},
+    cross_space_verbs::{described, holds, plan_changed, refused, reply},
     observations::created,
 };
 use commonfabric_core_abi::source::Diagnostic;
@@ -2684,20 +2684,22 @@ fn team(member: u8) -> Value {
 }
 
 /// The command line and an agent call a verb without opening the page. A policy that
-/// names people does not stop them, in a new instance and after a save that adds it.
+/// names people does not stop them: in a new instance, after a save that adds the policy,
+/// and on a branch. Each instance has a team of its own, so that no other one prepares it.
 #[tokio::test]
 async fn a_verb_can_be_the_first_use_of_a_page_with_a_team() {
-    let source = r#"
+    let open = r#"
 import {handler,pattern,type Default,type PatternState,type UserRole,type Confidential,type Principal,UI} from "@commonfabric/pattern-language";
-type Lines = {team:Principal[]; title:FIELD; count:Default<number,0>};
+type Lines = {team:Principal[]; count:Default<number,0>};
 const add = handler<void,Lines>((_,s)=>{s.count = s.count+1;});
-export const Page = pattern((s:PatternState<Lines>)=>({add:add(s), count:s.count, title:s.title, [UI]:<p>{s.title}</p>}));
+export const Page = pattern((s:PatternState<Lines>)=>({add:add(s), count:s.count, [UI]:<p>{s.count}</p>}));
 "#;
-    let field = r#"Confidential<string,readonly [UserRole<"team">]>"#;
-    let (open, closed) = (
-        source.replace("FIELD", "string"),
-        source.replace("FIELD", field),
-    );
+    let closed = open
+        .replace(
+            "count:Default<number,0>}",
+            r#"count:Default<number,0>; note?:Confidential<string,readonly [UserRole<"team">]>}"#,
+        )
+        .replace("count:s.count,", "count:s.count, note:s.note,");
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let (mut owner, space) = setup(&server).await;
@@ -2705,31 +2707,46 @@ export const Page = pattern((s:PatternState<Lines>)=>({add:add(s), count:s.count
         let grant = SpaceVerb::Grant(crate::person(person), Role::Writer);
         commit(&mut owner, space, n, grant).await;
     }
-    let people = [1, 2].map(|n| Some(text(&did(&id(n)))));
-    let bound = [
-        ("team", Value::Array(people.to_vec())),
-        ("title", text("For the team")),
-    ];
-    let first = pattern(&mut owner, space, &closed, 1).await;
-    let new = instance(&mut owner, space, &first, 2, &bound).await;
-    let lock = pattern(&mut owner, space, &open, 3).await;
-    let saved = instance(&mut owner, space, &lock, 4, &bound).await;
-    let result = upgrade(&mut owner, space, &closed, &lock, 5, 1).await;
-    assert!(matches!(result, SaveResult::Accepted { .. }), "{result:?}");
-    for (app, lock) in [(new, first), (saved, lock)] {
+    let team = |people: &[u8]| {
+        let people = people.iter().map(|&n| Some(text(&did(&id(n)))));
+        ("team", Value::Array(people.collect()))
+    };
+    let note = ("note", text("For the team"));
+    let lock = pattern(&mut owner, space, &closed, 1).await;
+    let new = instance(&mut owner, space, &lock, 2, &[team(&[1, 2]), note.clone()]).await;
+    let branched = instance(&mut owner, space, &lock, 3, &[team(&[1, 4]), note]).await;
+    let first = pattern(&mut owner, space, open, 4).await;
+    let saved = instance(&mut owner, space, &first, 5, &[team(&[1, 2, 3])]).await;
+    let save = upgrade(&mut owner, space, &closed, &first, 6, 1).await;
+    assert!(matches!(save, SaveResult::Accepted { .. }), "{save:?}");
+    for app in [new, saved] {
         for person in [2, 1] {
             let mut caller = server.connect(person).await;
             invoke_unit(&mut caller, app, "add", 70 + person).await;
         }
-        let count = lock.views.active["entry#Page.count"];
+        let exports = described(&mut owner, app).await.exports;
+        let count = exports.iter().find(|e| e.name == "count").unwrap().id;
         let shown = rows(&mut owner, app, count, None).await;
         assert_value(&shown, Value::Number(2f64.to_bits()));
-        // Somebody else still does not read what is for the team.
-        let mut other = server.connect(3).await;
-        let title = lock.views.active["entry#Page.title"];
-        let reply = open_view(&mut other, subscription(app.0, app.1, title)).await;
-        assert!(!matches!(reply, ServerMessage::First(_)), "{reply:?}");
     }
+    // Somebody else still does not read what is for the team.
+    let mut other = server.connect(3).await;
+    let view = lock.views.active["entry#Page.note"];
+    let reply = open_view(&mut other, subscription(new.0, new.1, view)).await;
+    assert!(!matches!(reply, ServerMessage::First(_)), "{reply:?}");
+
+    let read = commonfabric_core_store::binding::ParkedRead::open(database(dir.path(), space.0));
+    let at = one(read.unwrap().head().batch.to_le_bytes());
+    let fork = invoke(&mut owner, event(space, 7, SpaceVerbId::Branch, at, None)).await;
+    let Value::Bytes(fork) = result(&fork).clone() else {
+        panic!("{fork:?}")
+    };
+    let branch = u64::from_le_bytes(fork.as_slice().try_into().unwrap());
+    let press = unit_event(&mut owner, branched, "add", 8).await;
+    let press = ClientMessage::Event(press).encode_scoped(Some(branch));
+    let reply = exchange(&mut owner, press.unwrap()).await;
+    let (reply, _) = FrameMessage::decode_batch(&reply).unwrap();
+    assert_eq!(result(&reply), &Value::Unit);
     server.stop().await;
 }
 

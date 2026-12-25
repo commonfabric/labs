@@ -876,6 +876,9 @@ impl Live {
         if branch.is_none() && self.await_call(peer, message)? {
             return Ok((self, None, None));
         }
+        if branch.is_some() {
+            self = self.prepare_actor(actor, instance, &installed, settings)?;
+        }
         let mut certificates = Vec::new();
         // Directory instances can receive an event before any subscription.
         if branch.is_none() {
