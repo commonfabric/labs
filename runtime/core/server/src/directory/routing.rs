@@ -2362,17 +2362,23 @@ impl Shared {
             let Ok((_, events)) = live.core.branch_image(view.created_by, branch) else {
                 return Ok(None);
             };
-            drop(turn);
             let mut bundles = Vec::new();
+            let mut replaced = BTreeSet::new();
             for event in events {
                 if event.target == b"CF/branch/save/1"
                     && let Some(input) = event.arguments.get(1)
                     && let Ok(bundle) =
                         commonfabric_core_ir::bundle::SourceBundle::decode(&input.value)
                 {
-                    bundles.push(bundle);
+                    // A later save of the same lineage replaces a version that
+                    // the merge itself compiles, so it needs no other basis.
+                    let installed = live
+                        .replaced(bundle.lock.as_deref(), u64::MAX)?
+                        .filter(|version| replaced.insert(version.lineage));
+                    bundles.push((bundle, installed));
                 }
             }
+            drop(turn);
             return Ok(Some(Work::Merge(view.event_count, bundles)));
         }
         let Request::Source(commonfabric_core_abi::source::SourceMessage::SavePattern {
@@ -2419,8 +2425,21 @@ impl Shared {
                 return Ok(None);
             }
         }
+        let branch = options.branch.and_then(|id| live.branch(peer, id));
+        let base = branch.as_ref().map_or(u64::MAX, |view| view.base_batch);
+        let mut installed = live.replaced(bundle.lock.as_deref(), base)?;
+        // A version that the branch saved itself is replaced without a basis.
+        if let (Some(version), Some(view)) = (&installed, branch)
+            && super::branch::Image::load(live, view)
+                .ok()
+                .and_then(|image| image.version(version.lineage)?.executable.clone())
+                .is_some()
+        {
+            installed = None;
+        }
         let claim = expected_plan_hash.is_some();
-        let save = super::source::Save::new(live, peer, bundle, *lock_mode, claim, options);
+        let save =
+            super::source::Save::new(live, peer, bundle, *lock_mode, claim, options, installed);
         drop(turn);
         Ok(Some(Work::Save(Box::new(save))))
     }
@@ -4541,9 +4560,10 @@ impl Shared {
                 }
                 let mut message = message.clone();
                 if let ClientMessage::Event(event) = &mut message
-                    && let Some(hash) = upgraded
+                    && let Some((hash, arguments)) = upgraded
                 {
                     event.plan = Some(hash.0);
+                    event.arguments = arguments;
                 }
                 if let ClientMessage::Subscribe(m) = &mut message
                     && (options.generation.is_some_and(|g| g != live.generation)
@@ -4647,10 +4667,11 @@ impl Shared {
             }
         }
         let mut stated = None;
-        if let Some(hash) = upgraded
+        if let Some((hash, arguments)) = upgraded
             && let Request::View(ClientMessage::Event(event), _) = &mut request
         {
-            stated = event.plan.replace(hash.0);
+            let arguments = std::mem::replace(&mut event.arguments, arguments);
+            stated = Some((event.plan.replace(hash.0), arguments));
         }
         // Row clients and browser mounts resolve the same viewer-dependent
         // classes, including on the first one-shot read by a new member.
@@ -4736,7 +4757,7 @@ impl Shared {
                 });
             }
             Request::Source(m) if access.is_owner() => {
-                let (reply, changed) = live.source_request(peer, m, &extensions, compiled.save)?;
+                let (reply, changed) = live.source_request(peer, m, &extensions, compiled)?;
                 if changed && let Err(refusal) = self.finish_administrative(slot, peer, permit)? {
                     return peer.refuse_permit(&request, refusal);
                 }
@@ -4776,6 +4797,7 @@ impl Shared {
             Request::Describe(m) => crate::describe::describe_path(
                 live.core.store(),
                 m,
+                &live.path_reader(peer, branch),
                 |m, names| {
                     let p = live.instance_plan(peer, m.instance, branch)?;
                     let mut d = p.describe(m, access, peer, &live.core, names)?;
@@ -5508,10 +5530,11 @@ impl Shared {
                     *write = false;
                     *permit = None;
                     // The event will run from the start, as it was sent.
-                    if stated.is_some()
+                    if let Some((plan, arguments)) = stated
                         && let Request::View(ClientMessage::Event(event), _) = &mut request
                     {
-                        event.plan = stated;
+                        event.plan = plan;
+                        event.arguments = arguments;
                     }
                     *aside.lock().unwrap() = Some(SetAside {
                         request,
@@ -5611,6 +5634,53 @@ impl Live {
                 .engine
                 .as_ref()
                 .map_or(0, super::engine::Engine::active)
+    }
+
+    /// The version that a save with this lock replaces, as of batch `base`,
+    /// where its plan is known to come from its stored source. A save without a
+    /// lock starts a lineage and replaces nothing.
+    fn replaced(
+        &self,
+        lock: Option<&[u8]>,
+        base: u64,
+    ) -> HostResult<Option<super::source::Installed>> {
+        let Some(lineage) = lock
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .and_then(|json| commonfabric_core_compiler::PlanLock::parse(json).ok())
+            .and_then(|lock| crate::auth::decode_hex(&lock.lineage))
+            .map(commonfabric_core_ir::plan::LineageId)
+        else {
+            return Ok(None);
+        };
+        let (plan, source) = match self.core.compiled_version(lineage, base) {
+            Ok(Some(version)) => version,
+            Ok(None) => return Ok(None),
+            // Without a readable source the save is judged by the installed plan
+            // alone, and is not refused for the damage.
+            Err(error) => {
+                let space = crate::auth::redacted_space(&self.core.space_id());
+                let event = format!("Cannot read the source of an installed plan in {space}");
+                crate::auth::log_error(&event, error);
+                return Ok(None);
+            }
+        };
+        // Only a plan of another compiler is worth decoding here.
+        let current = commonfabric_core_compiler::VERSION.to_string();
+        let plan = if source.compiler_version == current {
+            None
+        } else {
+            match self.core.plan(plan) {
+                Ok(plan) => Some(plan),
+                // The save itself answers that the plan is unavailable (LIFE-98).
+                Err(commonfabric_core_store::binding::Error::Plan(_)) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            }
+        };
+        Ok(Some(super::source::Installed {
+            lineage,
+            plan,
+            source,
+        }))
     }
 
     pub(super) fn branch(&self, peer: &Peer, id: u64) -> Option<BranchView> {
@@ -13629,7 +13699,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
                 .0
                 .unwrap())
         };
-        let first = save(compiled.save)?;
+        let first = save(compiled)?;
         assert!(matches!(
             SourceMessage::decode(&first),
             Some(SourceMessage::SavePatternResult {
@@ -13646,7 +13716,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
         // The durable installation supplies both the accepted result and outcome.
         assert_eq!(
             SourceMessage::decode(&first),
-            SourceMessage::decode(&save(None)?)
+            SourceMessage::decode(&save(Default::default())?)
         );
         Ok(())
     }
@@ -13807,7 +13877,7 @@ export default pattern((s: PatternState<State>) => {{
             }
             let mut turn = shared.available(*id).unwrap();
             let live = turn.slot.live.as_mut().unwrap();
-            let (reply, _) = live.source_request(&peer, &message, &options, compiled.save)?;
+            let (reply, _) = live.source_request(&peer, &message, &options, compiled)?;
             let Some(SourceMessage::SavePatternResult { result, .. }) =
                 SourceMessage::decode(&reply.unwrap())
             else {
@@ -14001,7 +14071,7 @@ export default pattern((s: PatternState<State>) => {{
             lock: Some(space.1.to_json().unwrap().into_bytes()),
             debug_hash: None,
         };
-        let merge = super::super::source::Work::Merge(1, vec![bundle]);
+        let merge = super::super::source::Work::Merge(1, vec![(bundle, None)]);
         let mut replays = merge.finish(&pool, &peer).await.replays;
         let (_, replay) = replays.pop_first().unwrap();
         let Ok((_, compiler::CompileResponse::Analyzed { executable, .. })) = replay else {

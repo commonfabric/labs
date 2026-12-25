@@ -128,9 +128,11 @@ whole life.
   position each subscription was last sent, and its rate buckets. When a
   connection closes, its subscriptions are removed, so demand it held ends.
 - **SERVER-18.** A reconnecting client sends, for each subscription, the last
-  position it applied. The server answers with the changes since that
-  position where the change index still holds them, and otherwise with the
-  window again.
+  position it applied and the plans it holds. Of the pattern that the view
+  shows, it names only the version that the view shows. The server answers with
+  the changes since that position where the change index still holds them, and
+  otherwise with the window again. The changes are those of the version that
+  runs now, so a client that does not name this version gets the window again.
 - **SERVER-19.** Evidence that a person made a gesture is passed through to
   the core as the client supplied it. The host constructs none and fills in
   no default
