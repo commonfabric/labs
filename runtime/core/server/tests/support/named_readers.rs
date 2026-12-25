@@ -99,7 +99,7 @@ async fn one_of_two_named_readers_writes_before_anyone_opens_the_page() {
         (
             "current person and another",
             pair("CurrentPrincipal", 5),
-            "",
+            ("", ""),
         ),
     ];
     let mut refusals = Vec::new();
@@ -171,9 +171,10 @@ async fn a_first_call_on_a_branch_needs_no_opened_page() {
     let lock = pattern(&mut ana, space, &source, 30).await;
     let app = instance(&mut ana, space, &lock, 31, &[]).await;
     let branch = fork_now(&mut ana, space, 32).await;
-    let mut event = unit_event(&mut ana, app, "readAndPush", 33).await;
-    event.branch = Some(branch);
-    let reply = invoke(&mut ana, event).await;
+    let event = unit_event(&mut ana, app, "readAndPush", 33).await;
+    let event = ClientMessage::Event(event).encode_scoped(Some(branch));
+    let reply = exchange(&mut ana, event.unwrap()).await;
+    let (reply, _) = FrameMessage::decode_batch(&reply).unwrap();
     assert_eq!(refused(&reply.outcomes[0].kind), None, "{reply:?}");
     let view = lock.views.active["entry#Page.[UI]"];
     let shown = rows(&mut ana, app, view, Some(branch)).await;
