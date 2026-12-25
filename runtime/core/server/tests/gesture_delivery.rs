@@ -4985,8 +4985,14 @@ export default pattern((s: PatternState<Reader>) => {
         .replace("<nav>", r#"<button type="button" onClick={all(s)}>All</button><nav>"#);
     let mut app = Harness::crowd(compile(&source), &[1, 2], 9).await;
     // The list is in the order of the titles, so the note comes after nine copies.
-    app.fire(0, click("Write").nth(9)).await;
     app.fire(0, click("Keep").nth(9)).await;
+    // The event also carries a draft that is still empty.
+    let pressed = app.fire(0, click("All")).await.outcome;
+    assert!(
+        matches!(pressed, Some(Outcome::Committed { .. })),
+        "{pressed:?}"
+    );
+    app.fire(0, click("Write").nth(9)).await;
     let pressed = app.fire(0, click("All")).await.outcome;
     assert!(
         matches!(pressed, Some(Outcome::Committed { .. })),
@@ -5608,4 +5614,65 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
     app.fire(0, click("Set")).await;
     assert_eq!(notes(&app)[2..], ["new begun", "old begun", "own"]);
     app.shutdown().await;
+}
+
+/// CLIENT-53: a handler sets a field of the tab and then calls a verb of another
+/// instance, which reads the new value and changes a field of the tab in its own
+/// instance. The press takes the values to the server that both fields had
+/// before, so each call counts once. A text generator on the page makes the
+/// directory serve it.
+#[tokio::test]
+async fn a_handler_that_sets_a_field_of_the_tab_and_calls_a_member_counts_once() {
+    let source = MEMBERS
+        .replace(
+            "import { handler,",
+            "import { generateText, type PerSession, handler,",
+        )
+        .replace(
+            "interface Pin { pinned: Default<boolean, false> }",
+            r#"interface By { by: number }
+interface Pin { pinned: Default<boolean, false>; total: Default<number, 0>; seen: PerSession<Default<number, 0>> }"#,
+        )
+        .replace(
+            "handler<void, Pin>((_, s) => { s.pinned = !s.pinned; })",
+            "handler<By, Pin>(({ by }, s) => { s.seen = s.seen + by; s.total = s.total + s.seen; })",
+        )
+        .replace("toggle: Verb<void>", "toggle: Verb<By>")
+        .replace(
+            r#"<strong>{s.pinned ? "Pinned" : "Note"}</strong>"#,
+            "<div><strong>{s.total}</strong><em>{s.seen}</em></div>",
+        )
+        .replace(
+            "interface Reader {",
+            "interface Reader { count: PerSession<Default<number, 0>>;",
+        )
+        .replace(
+            "{}>(({item}) => { item.toggle(); })",
+            r#"Pick<Reader, "count">>(({item}, s) => {
+  s.count = s.count + 1;
+  item.toggle({ by: s.count });
+  item.toggle({ by: s.count });
+})"#,
+        )
+        .replace("<nav>", "<h1>{s.count}</h1>ANSWER<nav>");
+    let answer = r#"<h2>{generateText({ prompt: "" }).result ?? "idle"}</h2>"#;
+    for (page, answer) in [("engine", ""), ("directory", answer)] {
+        let plan = compile(&source.replace("ANSWER", answer));
+        let mut app = Harness::members(plan, &[1, 2], None).await;
+        let show = |app: &Harness, tab: usize| {
+            let view = app.view(tab);
+            ["h1", "em", "strong"].map(|tag| view.all(tag).next().unwrap().text.clone())
+        };
+        // The calls add 1 and 1, and at the next press 2 and 2.
+        for (shown, total) in [(["1", "2", "3"], "3"), (["2", "6", "13"], "13")] {
+            let pressed = app.fire(0, click("Note")).await.outcome;
+            assert!(
+                matches!(pressed, Some(Outcome::Committed { .. })),
+                "{page}: {pressed:?}"
+            );
+            assert_eq!(show(&app, 0), shown, "{page}");
+            assert_eq!(show(&app, 1), ["0", "0", total], "{page}");
+        }
+        app.shutdown().await;
+    }
 }
