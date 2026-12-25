@@ -398,7 +398,8 @@ impl<'p> Machine<'p, '_, '_> {
     }
 
     fn allocate_value(&mut self, value: &Value) -> Step<()> {
-        if value.exceeds_depth() {
+        let too_long = matches!(value, Value::Text(text) if !text.fits_value_limit());
+        if too_long || value.exceeds_depth() {
             self.branch_on()?;
             return Err(RunFault::ResourceLimit.into());
         }

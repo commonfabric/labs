@@ -11,6 +11,8 @@ mod origins;
 pub(crate) use origins::EFFECT_ORIGINS;
 pub use origins::EngineIntent;
 mod parked;
+#[cfg(target_os = "linux")]
+mod portions;
 pub(crate) mod probe;
 #[cfg(all(
     feature = "test-support",
@@ -98,8 +100,13 @@ const FORMAT: &[u8] = b"6";
 /// including sector padding. At 4 KiB per page the ceiling is 48 MiB.
 pub const COMMIT_PAGES: i32 = 12_288;
 
-/// Recovery must accept the largest commit starting just below high water.
-pub const WAL_PAGE_BOUND: u64 = 2 * COMMIT_PAGES as u64;
+/// The longest WAL that this store writes: the largest commit starting just
+/// below high water.
+const WRITTEN_PAGES: u64 = 2 * COMMIT_PAGES as u64;
+
+/// The longest WAL that recovery accepts. It is longer than `WRITTEN_PAGES`, so
+/// that a store also opens after a server with a higher high water.
+pub const WAL_PAGE_BOUND: u64 = 3 * COMMIT_PAGES as u64;
 
 /// The WAL sizes, in pages, that decide when a write transaction checkpoints.
 #[derive(Clone, Copy)]
@@ -1686,7 +1693,7 @@ impl Store {
         self.wal_budget_rollbacks
     }
 
-    /// Returns the WAL test bound in bytes for this file's SQLite page size.
+    /// Returns the size in bytes that this store's WAL never passes.
     pub fn wal_bound_bytes(&self) -> u64 {
         wal_bound_bytes(self.page_size)
     }
@@ -1703,6 +1710,13 @@ impl Store {
             return Ok(());
         }
         self.checkpointer()?.truncate()
+    }
+
+    /// Fails if a copy of the log has failed since the store opened (STORE-93).
+    fn check_copies(&self) -> Result<()> {
+        self.checkpointer
+            .as_ref()
+            .map_or(Ok(()), Checkpointer::check)
     }
 
     fn checkpointer(&self) -> Result<&Checkpointer> {
@@ -1863,6 +1877,7 @@ impl Store {
         f: impl FnOnce(&Database, &Catalog) -> Result<T>,
     ) -> Result<T> {
         self.ensure_writable_connection()?;
+        self.check_copies()?;
         if self.wal_bytes()? >= wal_high_water_bytes(self.page_size, limits.high_water) {
             self.reset_wal()?;
         }
@@ -2021,7 +2036,7 @@ fn page_size(db: &Database) -> Result<u64> {
 }
 
 fn wal_bound_bytes(page_size: u64) -> u64 {
-    WAL_HEADER + WAL_PAGE_BOUND * (page_size + WAL_FRAME_HEADER)
+    WAL_HEADER + WRITTEN_PAGES * (page_size + WAL_FRAME_HEADER)
 }
 
 fn wal_high_water_bytes(page_size: u64, pages: u32) -> u64 {
@@ -2510,6 +2525,43 @@ impl Snapshot<'_> {
     /// Accounts for one demand-built ordering, independently of decoded rows.
     pub fn record_combined_build(&self) {
         self.db.record_build();
+    }
+
+    /// The fields of the table, if they are not the ones that `def` declares.
+    /// A later plan of the lineage can have added or removed some.
+    pub fn other_fields(
+        &self,
+        key: RelationKey,
+        def: &commonfabric_core_ir::plan::RelationDef,
+    ) -> Option<BTreeSet<u32>> {
+        let fields = &self.catalog.schemas.get(&key)?.fields;
+        (!fields.keys().eq(def.fields.keys().map(|id| &id.0)))
+            .then(|| fields.keys().copied().collect())
+    }
+
+    /// Whether a reader can use the indexes that `def` declares. A table has
+    /// the indexes of the installed plan. An earlier plan can declare one that
+    /// the table no longer has, or whose number now stands for another key. A
+    /// relation without a table has no rows to find.
+    pub fn has_indexes(
+        &self,
+        key: RelationKey,
+        def: &commonfabric_core_ir::plan::RelationDef,
+    ) -> bool {
+        let Some(schema) = self.catalog.schemas.get(&key) else {
+            return true;
+        };
+        def.indexes.iter().all(|(id, index)| {
+            crate::schema::Access::declared(def, index).is_none_or(|access| {
+                let name = crate::schema::index_name(Index::Declared(id.0));
+                schema.indexes.get(&name) == Some(&access)
+            })
+        })
+    }
+
+    /// The executable of this lineage's latest committed installation.
+    pub fn active_plan(&self, lineage: LineageId) -> Result<Option<PlanHash>> {
+        active_plan(self.db, lineage)
     }
 
     /// The physical indexes whose classes an event must supply.
@@ -3258,6 +3310,219 @@ mod tests {
         std::fs::remove_file(dir.path().join("failed-fullfsync-shm")).unwrap();
         let reopened = Store::open(&path).unwrap();
         assert_eq!(read(&reopened.db), ["before"]);
+    }
+
+    /// A store with rows whose last byte tells which write they come from.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn scattered(path: &Path) -> Store {
+        let store = Store::open_locked(path, None, true).unwrap();
+        store
+            .db
+            .batch("CREATE TABLE IF NOT EXISTS scattered (n INTEGER PRIMARY KEY, v BLOB)")
+            .unwrap();
+        store
+    }
+
+    /// Writes every `step`th row below `rows`, each in a page of its own.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn fill(store: &mut Store, step: u32, rows: u32, byte: u8) -> Result<()> {
+        store.transact_bounded(COMMIT_PAGES, |db, _| {
+            db.execute(
+                "INSERT OR REPLACE INTO scattered
+                 WITH RECURSIVE k(n) AS (VALUES (0) UNION ALL SELECT n + ?1 FROM k WHERE n < ?2)
+                 SELECT n, CAST(zeroblob(3000) || char(?3) AS BLOB) FROM k WHERE n < ?2",
+                params![step, rows, byte],
+            )?;
+            Ok(())
+        })
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn filled(db: &Database, byte: u8) -> u32 {
+        db.query(
+            "SELECT count(*) FROM scattered WHERE substr(v, 3001) = CAST(char(?) AS BLOB)",
+            [byte],
+            |row| row.get(0),
+        )
+        .unwrap()[0]
+    }
+
+    /// Changes the rows in the pages of the database file that end with `byte`.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn lose_rows(path: &Path, page_size: u64, byte: u8, other: u8) {
+        use std::os::unix::fs::FileExt;
+
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        for page in 1..file.metadata().unwrap().len() / page_size {
+            // The last byte of a row is the last one of its page.
+            let at = (page + 1) * page_size - 1;
+            let mut last = [0];
+            file.read_exact_at(&mut last, at).unwrap();
+            if last == [byte] {
+                file.write_all_at(&[other], at).unwrap();
+            }
+        }
+    }
+
+    /// Opens the database file without its log.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn without_log(path: &Path) -> Store {
+        for suffix in ["-wal", "-shm", "-synced"] {
+            let log = lock::sidecar(path, suffix);
+            if log.exists() {
+                std::fs::remove_file(log).unwrap();
+            }
+        }
+        scattered(path)
+    }
+
+    /// The kernel reports a failed write once. A portion that passed over the
+    /// error would let the next sync succeed without the data.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn t_store_32_a_large_write_fails_if_the_disk_refuses_a_portion() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("portions");
+        let mut store = scattered(&path);
+        let refused = |write: &mut dyn FnMut() -> Result<()>| {
+            let error =
+                probe::with_failed_fullfsync(probe::FullSyncFailure::Portion, write).unwrap_err();
+            assert!(
+                matches!(&error, Error::Sqlite(rusqlite::Error::SqliteFailure(error, _))
+                if error.extended_code == rusqlite::ffi::SQLITE_IOERR_WRITE),
+                "{error:?}"
+            );
+        };
+        // 800 rows need more than one portion of the log.
+        refused(&mut || fill(&mut store, 1, 800, b'a'));
+        assert_eq!(filled(&store.db, b'a'), 0);
+        fill(&mut store, 1, 800, b'a').unwrap();
+        store.checkpointer().unwrap().backfill().unwrap();
+        // 100 rows fit in one, but lie in more than 32 places of the store.
+        probe::with_failed_fullfsync(probe::FullSyncFailure::Portion, || {
+            fill(&mut store, 8, 800, b'b')
+        })
+        .unwrap();
+        refused(&mut || store.checkpointer().unwrap().backfill());
+        drop(store);
+        let store = scattered(&path);
+        store.checkpointer().unwrap().backfill().unwrap();
+        drop(store);
+        let store = without_log(&path);
+        assert_eq!(
+            [filled(&store.db, b'a'), filled(&store.db, b'b')],
+            [700, 100]
+        );
+    }
+
+    /// SQLite's writes and syncs have to reach the coordination of all spaces.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn t_store_32_sqlite_writes_in_portions_and_announces_small_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = scattered(&dir.path().join("announced"));
+        fill(&mut store, 1, 800, b'a').unwrap();
+        store.checkpointer().unwrap().backfill().unwrap();
+
+        let disk = portions::tests::OwnDisk::new();
+        // The first commit after a complete copy also syncs a new log header.
+        fill(&mut store, 8, 800, b'b').unwrap();
+        assert_eq!(disk.counts(), [2, 0]);
+        fill(&mut store, 8, 8, b'c').unwrap();
+        assert_eq!(disk.counts(), [3, 0]);
+        // More than 1 MiB is a large write itself.
+        fill(&mut store, 1, 800, b'd').unwrap();
+        assert_eq!(disk.counts(), [3, 0]);
+        store.checkpointer().unwrap().backfill().unwrap();
+        let [_, copied] = disk.counts();
+        // 800 pages in one place are 3 MiB.
+        assert!((3..=6).contains(&copied), "{copied} portions");
+
+        fill(&mut store, 8, 800, b'e').unwrap();
+        let [commits, _] = disk.counts();
+        let waited = disk.beside_a_stalled_commit(|| {
+            store.checkpointer().unwrap().backfill().unwrap();
+        });
+        let [after, scattered] = disk.counts();
+        assert_eq!(after, commits + 1);
+        // 100 places, and those of the indexes above them.
+        let portions = u32::try_from(scattered - copied).unwrap();
+        assert!((3..=4).contains(&portions), "{portions} portions");
+        assert!(waited >= portions::tests::OwnDisk::PATIENCE * portions);
+
+        let waited = disk.beside_a_stalled_commit(|| fill(&mut store, 1, 800, b'f').unwrap());
+        assert!(
+            waited >= portions::tests::OwnDisk::PATIENCE * 2,
+            "{waited:?}"
+        );
+    }
+
+    /// The kernel can report a page that a copy lost to the next copy, which
+    /// starts after the frames of the first.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn t_store_33_after_a_failed_copy_the_whole_log_counts_again() {
+        let mut failures = vec![probe::FullSyncFailure::Copy];
+        if cfg!(target_os = "linux") {
+            failures.push(probe::FullSyncFailure::Portion);
+        }
+        for failure in failures {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("lost");
+            let mut store = scattered(&path);
+            fill(&mut store, 1, 100, b'a').unwrap();
+            let mut before = store.reader().unwrap();
+            before
+                .read(|snapshot| {
+                    filled(snapshot.db, b'a');
+                    fill(&mut store, 2, 100, b'b')?;
+                    // This copy ends at the snapshot, without a sync of the store.
+                    store.checkpointer()?.backfill()
+                })
+                .unwrap();
+            lose_rows(&path, store.page_size, b'a', b'z');
+            let count = |reader: &mut Reader| {
+                let rows = |snapshot: &Snapshot<'_>| Ok(b"abz".map(|b| filled(snapshot.db, b)));
+                reader.read(rows).unwrap()
+            };
+            assert_eq!(count(&mut before), [0, 50, 50], "{failure:?}");
+            store.db.batch("PRAGMA shrink_memory").unwrap();
+            assert_eq!(filled(&store.db, b'z'), 50);
+
+            let copy = |store: &Store| store.checkpointer().unwrap().backfill();
+            let refused = probe::with_failed_fullfsync(failure, || copy(&store));
+            assert!(matches!(refused, Err(Error::Sqlite(_))), "{refused:?}");
+            // Its connection still has the lost pages in memory.
+            assert_eq!(filled(&store.db, b'z'), 50);
+            let refused = fill(&mut store, 100, 100, b'c');
+            assert!(
+                matches!(refused, Err(Error::CheckpointClosed)),
+                "{refused:?}"
+            );
+            assert!(copy(&store).is_err());
+            drop(store);
+
+            // The first reader still has the index of the log open.
+            let mut store = scattered(&path);
+            assert_eq!(
+                count(&mut store.reader().unwrap()),
+                [50, 50, 0],
+                "{failure:?}"
+            );
+            fill(&mut store, 100, 100, b'c').unwrap();
+            copy(&store).unwrap();
+            drop((before, store));
+            let store = without_log(&path);
+            assert_eq!(
+                b"abc".map(|byte| filled(&store.db, byte)),
+                [50, 49, 1],
+                "{failure:?}"
+            );
+        }
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

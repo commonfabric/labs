@@ -168,6 +168,7 @@ function prepareResponse(
         "content-encoding": "gzip",
         "cache-control": "private, no-store",
         "referrer-policy": "no-referrer",
+        "x-dns-prefetch-control": "off",
       },
     });
   };

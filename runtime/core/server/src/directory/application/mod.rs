@@ -4,12 +4,13 @@
 mod compose;
 pub use compose::Child;
 pub(in crate::directory) use compose::{Attempt, Blocked};
-pub(crate) use compose::{Program, Trail, unavailable_instance};
+pub(crate) use compose::{Program, Trail, passed_on, unavailable_instance};
 pub use inputs::attach;
 mod context;
 mod demand;
 pub(crate) use demand::{Missing, Requests};
 pub(crate) mod inputs;
+mod layout;
 mod pattern;
 pub(super) use context::Edit;
 mod event;
@@ -25,7 +26,6 @@ pub(crate) use cursor::prediction_windows;
 mod bindings;
 mod windows;
 pub(super) use windows::Action as TemplateAction;
-pub(crate) use windows::review_path;
 
 pub(super) use bindings::{Ui, append_delta, combine_deliveries, outside_url};
 
@@ -98,6 +98,9 @@ pub(super) struct Worker {
     pub(super) creators: BTreeMap<commonfabric_core_store::events::PrincipalId, Arc<Peer>>,
     /// The plan and the cause that the operator was told of each failed rule.
     pub(super) failed_triggers: BTreeMap<RuleRun, (PlanHash, String)>,
+    /// The fields for which the operator was told that an instance on an
+    /// earlier plan cannot write a row, or that its value was dropped.
+    unmatched: RefCell<std::collections::BTreeSet<(RelationKey, FieldId)>>,
     /// The rules that have no event left to send, and what can change that.
     pub(super) settled_rules: BTreeMap<event::RuleKey, event::Settled>,
     /// Who caused the changes of a commit that no connected session makes, for
@@ -121,7 +124,7 @@ pub(super) struct Worker {
     pub watching: std::collections::BTreeSet<super::SpaceId>,
     pub remote_dependencies: RefCell<std::collections::BTreeSet<super::SpaceId>>,
     pub busy_sources: RefCell<std::collections::BTreeSet<super::SpaceId>>,
-    /// The providers that a space behind them blocked in the current turn.
+    /// The providers that a space behind them blocked for the current reads.
     pub blocked: RefCell<BTreeMap<super::SpaceId, Blocked>>,
     /// The spaces whose turns the callers of the current read hold,
     /// outermost first. Empty while this space reads for itself.
@@ -395,6 +398,7 @@ impl Worker {
             issue_deadlines: Default::default(),
             creators: Default::default(),
             failed_triggers: Default::default(),
+            unmatched: Default::default(),
             settled_rules: Default::default(),
             #[cfg(test)]
             issue_time: None,
@@ -970,9 +974,16 @@ impl Execution<'_> {
             let Some(live) = self.live else {
                 return scan();
             };
+            // All instances share this image, so it has the table's fields.
+            let def = &plan.relations[&key.relation];
+            let table = layout::installed_plan(&self.application.plans, snapshot, key, def)?;
+            let table: &ExecutablePlan = match &table {
+                Some((_, installed)) => installed,
+                None => plan,
+            };
             let (root, work) = live
                 .with_space_engine(|engine| {
-                    engine.directory_root(live.core.store(), plan, key.relation, &head)
+                    engine.directory_root(live.core.store(), table, key.relation, &head)
                 })
                 .map_err(|_| {
                     commonfabric_core_store::binding::Error::Format("Cannot load directory image")
@@ -1119,8 +1130,9 @@ impl Execution<'_> {
                 keys.retain(|(key, _)| !context::contextual(plan, key.relation));
             }
             let clearance = crate::describe::clearance_at(actor, &store, time);
+            let mut reader = branch.reader(core.store(), actor, &clearance).ok()?;
             for (key, id) in keys {
-                if let Some(row) = branch.get(core.store(), actor, &clearance, key, &id).ok()? {
+                if let Some(row) = reader.get(key, &id).ok()? {
                     collect(key, row.clone().into());
                 }
             }
@@ -1144,6 +1156,17 @@ impl Execution<'_> {
                 if peer.is_none() {
                     named = named.scanning();
                 }
+                named = reader
+                    .read(|snapshot| {
+                        Ok(named.over_stored_indexes(|relation| {
+                            let key = RelationKey {
+                                lineage: plan.header.lineage,
+                                relation,
+                            };
+                            snapshot.has_indexes(key, &plan.relations[&relation])
+                        }))
+                    })
+                    .ok()?;
                 // A lineage-wide index cannot page past a sibling's rows.
                 if !other_owners.is_empty() {
                     return None;
@@ -1441,7 +1464,15 @@ impl Execution<'_> {
                         })
                     })
                     .ok()??;
-                if !reference.readable(&clearance, policy.time) {
+                // The session reads with its own access or with that of the
+                // person it reads for (IDENT-24), as it reads a row.
+                let readable = |clearance: &commonfabric_core_kernel::Clearance| {
+                    reference.readable(&did(&actor.0), clearance, policy.time)
+                };
+                if !readable(&clearance)
+                    && !delegated
+                        .is_some_and(|p| readable(&crate::describe::clearance_at(p, &store, time)))
+                {
                     return None;
                 }
                 dependencies.insert(edge.instance);
@@ -1554,7 +1585,9 @@ impl Execution<'_> {
                     relation,
                 };
                 if !reader
-                    .read(|s| viewer.projection_admitted(s, key, &instance))
+                    .read(|s| {
+                        viewer.projection_admitted(s, key, &instance, &plan.relations[&relation])
+                    })
                     .ok()?
                 {
                     return None;
@@ -1591,7 +1624,12 @@ impl Execution<'_> {
                         }
                         return relation_rows(snapshot, key).map(Some);
                     }
-                    if !viewer.projection_admitted(snapshot, key, &instance)? {
+                    if !viewer.projection_admitted(
+                        snapshot,
+                        key,
+                        &instance,
+                        &plan.relations[&relation],
+                    )? {
                         // A grant outside this space requires actor clearance only
                         // if Home supplies a fallback. Let the full load decide.
                         if viewer.has_read_grant && viewer.grant.is_none() {
@@ -1642,6 +1680,9 @@ impl Execution<'_> {
                     .map(|row| ConfirmedRow { relation, row }),
             );
         }
+        reader
+            .read(|s| layout::fit_earlier_plan(plan, s, &store, &mut rows))
+            .ok()?;
         if configured || installed.branch.is_some() {
             crate::exec_core::columns::defaults(plan, &mut rows).ok()?;
         } else if !plan.interface.field_scopes.is_empty() {
@@ -1671,43 +1712,23 @@ impl Execution<'_> {
                 }
             }
         }
-        let local =
-            if installed.branch.is_some() && installed.ui.is_some() && skip {
-                bindings::local_rows(plan, &policy, &rows)
-            } else if installed.branch.is_none() && skip && configured && installed.ui.is_some() {
-                // Pin candidates before materialization consumes the page. Only
-                // a fully released row may enter the recipient's prediction set.
-                rows.iter()
-                    .filter(|entry| {
-                        let row = &entry.row;
-                        self.windows
-                            .is_some_and(|keys| keys.contains(&entry.relation))
-                            && row.partition == 0
-                            && row.labels.declared == 0
-                            && row.labels.integrity == 0
-                            && row.labels.link == 0
-                            && row.reference_labels.is_empty()
-                            && std::iter::once(&row.labels.existence)
-                                .chain(row.field_labels.values())
-                                .chain(row.fields.keys().map(|f| {
-                                    row.field_labels.get(f).unwrap_or(&row.labels.derived)
-                                }))
-                                .all(|&id| {
-                                    cursor::resolved_class(&store, id).is_some_and(|shape| {
-                                        clearance.allows(shape)
-                                            || delegated.is_some_and(|p| {
-                                                crate::describe::clearance_at(p, &store, time)
-                                                    .allows(shape)
-                                            })
-                                    })
-                                })
-                            && cursor::local_fields(plan, entry.relation)
-                    })
-                    .cloned()
-                    .collect()
-            } else {
-                vec![]
-            };
+        let local = if installed.branch.is_some() && installed.ui.is_some() && skip {
+            bindings::local_rows(plan, &policy, &rows, |_| true)
+        } else if installed.branch.is_none() && skip && configured && installed.ui.is_some() {
+            // Pin candidates before materialization consumes the page. The
+            // checked page then says which of them the viewer gets.
+            rows.iter()
+                .filter(|entry| {
+                    self.windows
+                        .is_some_and(|keys| keys.contains(&entry.relation))
+                        && entry.row.partition == 0
+                        && cursor::local_fields(plan, entry.relation)
+                })
+                .cloned()
+                .collect()
+        } else {
+            vec![]
+        };
         labels.advance_positions(store.position()).ok()?;
         let mut classes = BTreeMap::new();
         for &id in policy
@@ -1919,7 +1940,7 @@ impl Execution<'_> {
             )
         } else {
             let mut world = client::materialize(&policy, plan, rows, labels, &classes).ok()?;
-            inputs::apply_references(plan, &references, &mut world, labels)?;
+            inputs::apply_references(plan, &references, &did(&actor.0), &mut world, labels)?;
             world.issue_instance = Some(Id::from_bytes(instance));
             for (relation, id) in grouped_labels {
                 let value = labels
@@ -2087,16 +2108,19 @@ impl Execution<'_> {
                         && auth.covers(&core.space_id())
                         && auth.cap().can_read()
                 });
-                for value in classes.values() {
-                    let shape = labels.resolve(value).ok()?;
+                let admitted = |shape: &commonfabric_core_kernel::FactoredLabel| {
                     let label = bindings::portable(shape)?;
                     let own = direct && clearance.allows(shape) && auth.admits_label(&label);
                     let via_person = delegated == Some(person)
                         && permitted.allows(shape)
                         && auth.admits_read_label(&label);
-                    if !own && !via_person {
-                        return None;
-                    }
+                    (own || via_person).then_some(())
+                };
+                for value in classes.values() {
+                    admitted(labels.resolve(value).ok()?)?;
+                }
+                for reference in references.values() {
+                    admitted(&reference.label(&did(&actor.0))?)?;
                 }
                 let fact = commonfabric_core_kernel::Atom::User(did(&person.0));
                 policy.access.facts.push(fact.clone());
