@@ -18,9 +18,9 @@ jobs:
       fail-fast: false
       matrix:
         version:
-          - { name: tests, ref: 68099cf90f639ceded67826fbd0977dab2677a7a }
-          - { name: lints, ref: 68099cf90f639ceded67826fbd0977dab2677a7a }
-          - { name: size, ref: 68099cf90f639ceded67826fbd0977dab2677a7a }
+          - { name: tests, ref: 010060a2be6a977ea8ae5fb63f4e650c8d19563d }
+          - { name: lints, ref: 010060a2be6a977ea8ae5fb63f4e650c8d19563d }
+          - { name: before, ref: aa09c7075e322e5338d0579fb0362512a2f201b5 }
     steps:
       - name: 📥 Check out the commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -42,9 +42,9 @@ jobs:
           case "${{ matrix.version.name }}" in
             tests)
               cargo test --locked -p commonfabric-core-exec --lib -- client
-              cargo test --locked -p commonfabric-core-server --lib --test places --test peer_protocol --test space_admin_wire ;;
+              cargo test --no-fail-fast --locked -p commonfabric-core-server --lib --test places --test peer_protocol --test space_admin_wire ;;
             lints)
               rustup component add clippy
               cargo clippy --locked -p commonfabric-core-exec -p commonfabric-core-server --all-targets -- -D warnings ;;
-            size) grep -rn "check-wasm-size" ../../tasks ../../.github ../../runtime/client/deno.jsonc check-wasm-size.sh | head ;;
+            before) cargo test --locked -p commonfabric-core-server --lib -- an_open_page_keeps ;;
           esac
