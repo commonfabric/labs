@@ -771,7 +771,11 @@ fn a_refused_page_loads_only_a_short_list() -> HostResult<()> {
             row
         };
         let rows = u32::try_from(refused::MAX_LOADED_ROWS)? + u32::from(long);
-        store.write(|w| (1..=rows).try_for_each(|n| w.upsert(relation, &row(n))))?;
+        // One transaction with all the rows is over the limit of the write-ahead log.
+        for first in (1..=rows).step_by(1_000) {
+            let last = rows.min(first + 999);
+            store.write(|w| (first..=last).try_for_each(|n| w.upsert(relation, &row(n))))?;
+        }
 
         let time = {
             let (mut worlds, mut labels) = (Worlds::default(), LabelStore::open(&store)?);
