@@ -3,8 +3,8 @@
 On most pages a tick, a new row, a removed row or a renamed row shows only when
 the server has answered. Each change waits for one round trip, on a slow
 connection visibly so. This plan shows the change at once. The counts come from
-the sources of all 111 entries in `patterns/`, and the last section says how they
-were made.
+the sources of all 111 entries in `patterns/`, and the last section says how
+they were made.
 
 - [ ] Step 0: a sign on a control that waits
       ([#11262](https://github.com/commonfabric/labs/pull/11262))
@@ -27,40 +27,41 @@ were made.
 | 5. Long lists: Topics, chats | Almost everything waits | Steps 2 and 3 work for the rows that are shown |
 
 Only steps 1 and 2 together show a person something. A slow connection makes
-every step more visible. With the server nearby, they save one round trip and the
-server's own time.
+every step more visible. With the server nearby, they save one round trip and
+the server's own time.
 
 ## Why the page waits
 
 There are four causes. A check list has the first three, so no single repair
 helps it.
 
-1. **The compiler** marks a handler as predicted only if it sets single fields of
-   the pattern's own state, or changes nothing but this tab and reads no stored
-   row (`event_prediction` in `runtime/core/compiler/src/lower/view.rs`). A
-   handler that reads or writes a row of a list is never predicted.
+1. **The compiler** marks a handler as predicted only if it sets single fields
+   of the pattern's own state, or changes nothing but this tab and reads no
+   stored row (`event_prediction` in `runtime/core/compiler/src/lower/view.rs`).
+   A handler that reads or writes a row of a list is never predicted.
 2. **The page has no rows of its lists.** It gets its own fields, the rows that
    those fields refer to, and _finished views_, which are the results that the
    server computed (`Demand::new` in
    `runtime/core/server/src/exec_core/demand.rs`). A handler that changes a row
-   has nothing to run on. In a check list with two items, the first message holds
-   one stored row, the page's own fields. Both items are only in finished views.
+   has nothing to run on. In a check list with two items, the first message
+   holds one stored row, the page's own fields. Both items are only in finished
+   views.
 3. **The page draws single values only.** Where a prediction runs,
    `Scene::predict` copies the predicted holes and regions of one template into
    the confirmed page. It adds, moves and removes no row of a list.
 4. **Pages with embedded patterns** draw no prediction of a stored value. The
-   refresh in `runtime/core/exec/src/client/mod.rs` leaves that branch before the
-   pending events run.
+   refresh in `runtime/core/exec/src/client/mod.rs` leaves that branch before
+   the pending events run.
 
 For most pages the server decides cause 2 for the whole page and not for each
 view (`projected_only` in `demand.rs`). Every instance that was not created as
 the root of its space gets finished views only. That is each check list, Topics
-board and chat that somebody adds to a space. A root page does too if the pattern has one
-private field per person, one computed link, title or image, or one trusted
-control.
+board and chat that somebody adds to a space. A root page does too if the
+pattern has one private field per person, one computed link, title or image, or
+one trusted control.
 
-There is one exception, on such a root page: `prediction_rows` sends a stored row
-of a list that has an index and a fixed length, if every field of the row is
+There is one exception, on such a root page: `prediction_rows` sends a stored
+row of a list that has an index and a fixed length, if every field of the row is
 already on the page.
 
 ## How many controls each step covers
@@ -77,30 +78,31 @@ already on the page.
 | Trusted, only for the owner, a file | 49 | Never. They keep the sign of step 0 |
 
 How many lists are short is not counted yet. The other 125 controls have a
-predicted handler, for example for typed text. How many of them show their result
-at once on a page with finished views only is also part of the exact count.
+predicted handler, for example for typed text. How many of them show their
+result at once on a page with finished views only is also part of the exact
+count.
 
 ## The steps
 
 ### 0. A sign without work by the author
 
 If a press has no answer after 150 ms and the page shows no result, the pressed
-control pulses and gets `aria-busy`. The answer, a refusal or the end of the view
-removes it. The rules are in the
-[client specification](../specs/compiled-row-runtime/09-client-and-rendering.md)
-once #11262 is merged.
+control pulses and gets `aria-busy`. The answer, a refusal or the end of the
+view removes it. The rules are in the [client
+specification](../specs/compiled-row-runtime/09-client-and-rendering.md) once
+#11262 is merged.
 
 ### 1. Send the rows of a short list
 
-Module 30 specifies an _input hold_
-([REPLICA-8 to REPLICA-10](../specs/compiled-row-runtime/30-client-replica.md#holds)).
-The server sends the rows that a view reads, and the browser computes the view.
-This step takes that part of module 30, without the copy on the device.
+Module 30 specifies an _input hold_ ([REPLICA-8 to
+REPLICA-10](../specs/compiled-row-runtime/30-client-replica.md#holds)). The
+server sends the rows that a view reads, and the browser computes the view. This
+step takes that part of module 30, without the copy on the device.
 
 The browser already computes each view for which the server sends no result, and
 a page can already mix both kinds. Later changes of rows that a page holds
-already arrive as changes of single rows. So the message format stays. The server
-has to do these things:
+already arrive as changes of single rows. So the message format stays. The
+server has to do these things:
 
 - **Decide for each view.** A private field, a computed link or an instance that
   is not the root then makes only those views finished views that need it. Each
@@ -109,21 +111,22 @@ has to do these things:
 - **Send the rows of a list** if all of this holds:
   - The person and the display may read every row of the list and all of its
     fields, also a field that a row lacks. `Admission::admits` decides this, as
-    it does for the rows of `prediction_rows`. If one row fails, the whole list stays a finished
-    view, because a count over the other rows would be wrong.
-  - The list is short. The bound follows from the measurement of the drawing, and
-    not from the number of bytes alone.
+    it does for the rows of `prediction_rows`. If one row fails, the whole list
+    stays a finished view, because a count over the other rows would be wrong.
+  - The list is short. The bound follows from the measurement of the drawing,
+    and not from the number of bytes alone.
   - The view reads no other space, wish or search.
 - **Leave out the finished views** that read only such rows. Today a view with a
   text field (`value={item.title}`) always comes from the server. A check list
   has one, so that rule has to change too.
 
 If a later change breaks one of the conditions, the server sends finished views
-from then on. Whether that may happen without a further rule is an open ruling of
-REPLICA-10. For example, Ada and Ben share a list, and Ben's ticks show at once.
-Ada adds an item that Ben may not read. Ben's page does not show it, but from then
-on each tick waits for the server. Ben can conclude that the list holds something
-withheld. This step waits for the ruling and adds no refusal for the case.
+from then on. Whether that may happen without a further rule is an open ruling
+of REPLICA-10. For example, Ada and Ben share a list, and Ben's ticks show at
+once. Ada adds an item that Ben may not read. Ben's page does not show it, but
+from then on each tick waits for the server. Ben can conclude that the list
+holds something withheld. This step waits for the ruling and adds no refusal for
+the case.
 
 A browser that holds the rows does the same work as the server. In a check list
 each row looks for its own position in the list (`indexOf`), so the work grows
@@ -141,10 +144,10 @@ pattern passes in, if that handler itself is predicted.
 
 **Draw from the visible state.** Presence already works this way: the page is
 composed from a copy of its rows with the pending entries applied
-(`presence::preview`). The same copy takes all pending events, and the whole page
-is composed from it, embedded patterns included. Then trusted places are put back
-from the confirmed page. `Scene::predict` and its list of holes go away. Filters,
-order, counts and rows then follow from the ordinary evaluation.
+(`presence::preview`). The same copy takes all pending events, and the whole
+page is composed from it, embedded patterns included. Then trusted places are
+put back from the confirmed page. `Scene::predict` and its list of holes go
+away. Filters, order, counts and rows then follow from the ordinary evaluation.
 
 Drawing twice for each press costs time. Before `Scene::predict` is removed, the
 smallest form of the new drawing is measured with 50 and with 1,000 rows. If a
@@ -187,9 +190,9 @@ the row read (support rows, CLIENT-49). The browser computes the row again and
 changes the finished view: replaces the row, removes it or adds a new one. Where
 the order or the filter needs more, the list waits for the answer.
 
-This is the largest piece of work here. It needs its own design with measurements
-before code. The comments of a topic are not on the page before the topic is
-open, so they come with the answer in any case.
+This is the largest piece of work here. It needs its own design with
+measurements before code. The comments of a topic are not on the page before the
+topic is open, so they come with the answer in any case.
 
 ## When the server decides otherwise
 
@@ -212,12 +215,12 @@ clearance of the person and of the display, for the row and for all of its
 fields, also for a field that the row lacks. The other steps send nothing new.
 
 A control can then show its result at once on one row and wait on another. What
-the server withholds may follow only from the plan, which names the fields that a
-handler can read, and from the stored labels. It never follows from a value that the person may not read: not
-from its kind, a `null`, its length, or the branch that the handler would take.
-Then a person learns only that there is something that they may not read. A
-proposed rule of the CFC specification accepts that. It is not ruled yet, and
-step 5 waits for it.
+the server withholds may follow only from the plan, which names the fields that
+a handler can read, and from the stored labels. It never follows from a value
+that the person may not read: not from its kind, a `null`, its length, or the
+branch that the handler would take. Then a person learns only that there is
+something that they may not read. A proposed rule of the CFC specification
+accepts that. It is not ruled yet, and step 5 waits for it.
 
 Steps 1 and 5 each get a test with two states that differ only in the hidden
 value. The person's page receives the same bytes in both, and the same controls
@@ -255,15 +258,15 @@ used. The page's script may have 750,000 bytes before compression, and has about
 ## Open decisions
 
 1. Should a new row look different until it is confirmed? The recommendation is
-   no: only a refusal is shown. A page full of changing styles is harder to read,
-   and refusals are rare. For example, a new item "Milk" appears in normal text.
-   If the server refuses it, it goes away and the reason appears.
+   no: only a refusal is shown. A page full of changing styles is harder to
+   read, and refusals are rare. For example, a new item "Milk" appears in normal
+   text. If the server refuses it, it goes away and the reason appears.
 2. May the time of a new row change by some seconds with the answer? The
    recommendation is yes. Otherwise such a row waits. Only step 3 needs this.
-3. May the server change from rows to finished views without a further rule? This
-   is the open ruling of REPLICA-10, and step 1 waits for it.
-4. May a control wait on one row and not on another, as described under "What may
-   reach the page"? Step 5 waits for this ruling of the CFC specification.
+3. May the server change from rows to finished views without a further rule?
+   This is the open ruling of REPLICA-10, and step 1 waits for it.
+4. May a control wait on one row and not on another, as described under "What
+   may reach the page"? Step 5 waits for this ruling of the CFC specification.
 
 ## How the counts were made
 
