@@ -609,6 +609,51 @@ async fn created_instances_get_an_index_that_a_save_adds() {
     check_upgrade(&edit(&board(), SORTED), &[]).await;
 }
 
+/// The new version of the notes has no list, and one stored field less or more.
+/// Notes from before the save move to it, and the page can make others.
+#[tokio::test]
+async fn created_instances_lose_a_field_and_a_list_that_a_save_removes() {
+    let add = BOARD.lines().find(|line| line.starts_with("const add"));
+    let listless = edit(
+        &board(),
+        &[
+            (" add:Verb<void>;\n    texts:{text:string}[];", ""),
+            ("type Line = {text:string; rank:Default<number,0>};\n", ""),
+            ("; lines:Default<Line[],[]>", ""),
+            (add.unwrap(), ""),
+            (
+                " add:add(s),\n    texts:s.lines.map(line=>({text:line.text})),",
+                "",
+            ),
+            ("{s.lines.map(line=><p>{line.text}</p>)}", ""),
+            (", lines:[{text:`${name} line`, rank:7}]", ""),
+        ],
+    );
+    for (source, edited) in [
+        (with_color(&board()), listless.clone()),
+        (board(), with_color(&listless)),
+    ] {
+        let mut board = Board::new(&source).await;
+        let first = board.make(60).await;
+        accepted(board.save_retiring(&edited).await);
+        let mut notes = vec![(first, "first")];
+        for (nonce, restarted) in [(61, false), (71, true)] {
+            if restarted {
+                board = board.restart().await;
+            }
+            notes.push((board.make(nonce).await, "second"));
+            invoke_unit(&mut board.owner, first, "hide", nonce + 1).await;
+            Board::holds(board.value(1, first, "secret").await, "hidden");
+            let plan = board.plan(notes[1].0).await;
+            for &(note, title) in &notes {
+                assert_eq!(board.plan(note).await, plan);
+                Board::holds(board.value(1, note, "title").await, title);
+            }
+        }
+        board.server.stop().await;
+    }
+}
+
 /// The lock and the stored source name a module of the created pattern.
 #[tokio::test]
 async fn created_instances_of_an_imported_pattern_get_a_field_that_a_save_adds() {
