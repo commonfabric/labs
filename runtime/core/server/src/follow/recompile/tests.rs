@@ -433,6 +433,14 @@ async fn a_followed_plan_is_replaced_and_comes_back_after_a_restore() {
     REFUSED.lock().unwrap().remove(&PlanHash(plan));
 }
 
+/// The plan that the stored replacement map of `lineage` starts at.
+async fn mapped_from(host: &Host, space: SpaceId, lineage: Hash) -> Hash {
+    let turn = host.shared.turn(space).await.ok().unwrap();
+    let core = &turn.slot.live.as_ref().unwrap().core;
+    let map = core.replacement_map(LineageId(lineage)).unwrap().unwrap();
+    *map.first_chunk().unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_space_with_a_recompiled_release_takes_the_replacement_pattern() {
     let root = tempfile::tempdir().unwrap();
@@ -483,8 +491,10 @@ async fn a_space_with_a_recompiled_release_takes_the_replacement_pattern() {
     let applied = host.client.apply(&address, id, apply, [61; 32]);
     committed(applied.await.unwrap());
     assert_eq!(versions(&host, space, next).await.0.plan_hash.0, wanted);
-    // The deprecated pattern keeps the plan that the server made.
+    // The deprecated pattern keeps the plan that the server made. The pairs of
+    // the map belong to the release that the publisher signed them for.
     assert_eq!(versions(&host, space, id).await.0, running);
+    assert_eq!(mapped_from(&host, space, next).await, plan);
     host.stop().await;
 
     // A restored space gets both again.
@@ -506,6 +516,7 @@ async fn a_space_with_a_recompiled_release_takes_the_replacement_pattern() {
     };
     let restored = tokio::time::timeout(Duration::from_secs(180), restored);
     assert_eq!(restored.await.unwrap(), wanted);
+    assert_eq!(mapped_from(&host, space, next).await, plan);
     host.stop().await;
     other_compiler::clear(first["lineage"].as_str().unwrap());
     REFUSED.lock().unwrap().remove(&PlanHash(plan));

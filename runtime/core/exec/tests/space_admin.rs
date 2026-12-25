@@ -2463,8 +2463,7 @@ fn a_plan_that_the_server_compiled_can_have_other_writers() {
     let link = space.lineages(OWNER).unwrap()[0].succession[0];
     let plans = [first.plan_hash.0, second.plan_hash.0].concat();
     assert_eq!(link.encode(), [plans.as_slice(), &[2]].concat()[..]);
-    assert_eq!(space.compiled_from(&second), first.plan_hash);
-    assert_eq!(space.compiled_from(&first), first.plan_hash);
+    assert_eq!(space.compiled_from(second.lineage), Some(first.plan_hash));
 
     // The comparison with the plan that ran refuses a looser floor.
     let mut open = wider.clone();

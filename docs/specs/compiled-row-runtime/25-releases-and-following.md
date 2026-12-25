@@ -628,7 +628,14 @@ pattern to the other.
 
   The space may run a plan that its server compiled from that newest release
   (LIFE-99). The map then takes effect in the same way, and the link still
-  starts at the release's plan.
+  starts at the release's plan. A space that has not installed the newest
+  release installs it first, also if its server's plan is the same as that
+  release's.
+
+  A binding of a sink passes only if it names the release's plan. One that
+  names the server's plan does not, so the operator binds the paired sink. This
+  limit ends when a binding no longer names a plan (change 6.1 of [this
+  plan](../../plans/runtime-layers/README.md)).
 
   A binding of an input, a consumer of an export, a name, and a stored
   pattern reference belong to an instance or name a plan of the
