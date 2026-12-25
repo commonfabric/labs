@@ -76,6 +76,39 @@ pub(super) struct Basis {
     grants: (usize, usize),
     // Includes rows that a query read through an index.
     expiry: ProviderExpiry,
+    // The other instances whose rows the page shows.
+    members: Vec<Member>,
+    // The batch of the last change of a control in the reader's tab.
+    controls: u64,
+}
+
+/// What a page read from an instance other than its own.
+struct Member {
+    plan: PlanHash,
+    policy: BrowserPolicy,
+    // The last change of any row that its reader can have there.
+    revision: u64,
+}
+
+/// The policy without its time.
+fn timeless(policy: &BrowserPolicy) -> BrowserPolicy {
+    BrowserPolicy {
+        time: 0,
+        ..policy.clone()
+    }
+}
+
+/// The batch of the last change of a control in the reader's tab.
+fn last_control(demand: &Demand) -> u64 {
+    let changes = demand.controls.values().map(|(batch, _)| *batch);
+    changes.max().unwrap_or(0)
+}
+
+/// Whether a page of this plan can change without a change of its rows.
+fn reads_more_than_rows(plan: &ExecutablePlan) -> bool {
+    !plan.interface.field_scopes.is_empty()
+        || !plan.interface.text_contracts.is_empty()
+        || collaborative::enabled(plan)
 }
 
 pub(super) struct Read<'a> {
@@ -290,8 +323,16 @@ impl Read<'_> {
     /// can see. A commit without a list of its rows makes the space load its
     /// image again, which counts as a change to each relation.
     fn revision(&self, plan: &ExecutablePlan, relation: RelationId) -> u64 {
+        self.revision_in(self.policy.instance, plan, relation)
+    }
+
+    /// The last batch that changed a row of the relation in this instance.
+    fn revision_in(&self, instance: [u8; 32], plan: &ExecutablePlan, relation: RelationId) -> u64 {
         let key = key(plan, relation);
-        let selection = &self.host.installations[&self.policy.instance].selection;
+        let Some(state) = self.host.installations.get(&instance) else {
+            return self.root.positions().batch;
+        };
+        let selection = &state.selection;
         let changed = match (&selection.directory, plan.relations[&relation].scope) {
             // As in `Selection::visible`.
             (Some(inputs), scope @ (Scope::PerSpace | Scope::PerUser)) => {
@@ -378,30 +419,31 @@ impl Read<'_> {
         plan: &ExecutablePlan,
         demand: &Demand,
         classes: &BTreeMap<u32, commonfabric_core_kernel::TimedLabel>,
+        visits: Option<&world::Visits>,
     ) -> HostResult<Option<Box<Basis>>> {
         let elsewhere = demand.join_responses
-            || demand.project_children
             || !demand.missing_requests.is_empty()
-            || !demand.applied.is_empty()
-            || !demand.member_interfaces.is_empty()
             || !demand.wishes.is_empty()
-            || !demand.targets_read.is_empty()
-            || self.host.has_instances(self.policy.instance)
             || self.roots.has_read_grant(self.actor);
-        let interface = &plan.interface;
-        let outside_rows = !interface.field_scopes.is_empty()
-            || !interface.text_contracts.is_empty()
-            || collaborative::enabled(plan);
-        // A label can end at a time of its own.
-        let timed = || {
-            classes
-                .keys()
-                .filter(|&&id| id != 0)
-                .any(|&id| self.labels.class_shape(id).is_none_or(|l| !l.is_static()))
-        };
-        if elsewhere || outside_rows || timed() {
+        if elsewhere
+            || reads_more_than_rows(plan)
+            || world::ends_by_itself(self.labels, classes.keys())
+        {
             return Ok(None);
         }
+        let composed = demand.project_children
+            || !demand.applied.is_empty()
+            || !demand.member_interfaces.is_empty()
+            || !demand.targets_read.is_empty()
+            || self.host.has_instances(self.policy.instance);
+        let members = if composed {
+            visits.and_then(|visits| self.members(demand, visits))
+        } else {
+            Some(vec![])
+        };
+        let Some(members) = members else {
+            return Ok(None);
+        };
         let positions = self.page_positions(plan, demand);
         let mut due = positions.clone();
         let now = self.policy.time as i64;
@@ -425,7 +467,67 @@ impl Read<'_> {
             policy: self.policy.clone(),
             grants: self.labels.grant_revision(),
             expiry,
+            members,
+            controls: last_control(demand),
         })))
+    }
+
+    /// The other instances that a finished page read, or `None` if one of them
+    /// can change without a change of its rows.
+    fn members(&self, demand: &Demand, visits: &world::Visits) -> Option<Vec<Member>> {
+        // A target outside of these instances is in another space, or the
+        // reader cannot open it.
+        let known = |target: &Target| matches!(target, Target::Handle(id) if visits.instances.contains_key(id));
+        if visits.open || !demand.targets_read.iter().all(known) {
+            return None;
+        }
+        visits
+            .instances
+            .iter()
+            .filter(|(instance, _)| **instance != self.policy.instance)
+            .map(|(instance, (hash, policy))| {
+                let verified = self.assets.installed_plan(*hash)?.installed.verified();
+                let plan = verified.executable();
+                let settled = !reads_more_than_rows(plan)
+                    && plan.inputs.values().all(|input| input.wish.is_none())
+                    && !plan
+                        .views
+                        .keys()
+                        .any(|&view| window::needs_responses(plan, view));
+                settled.then(|| Member {
+                    plan: *hash,
+                    policy: timeless(policy),
+                    revision: self.last_change(*instance, plan),
+                })
+            })
+            .collect()
+    }
+
+    /// The last change of any row that the reader can have in an instance.
+    fn last_change(&self, instance: [u8; 32], plan: &ExecutablePlan) -> u64 {
+        let relations = plan.relations.keys();
+        relations
+            .map(|&relation| self.revision_in(instance, plan, relation))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Whether the reader has the same rows and the same role in the instance.
+    fn same_member(&self, member: &Member) -> bool {
+        let instance = member.policy.instance;
+        let Some(asset) = self.assets.installed_plan(member.plan) else {
+            return false;
+        };
+        let verified = asset.installed.verified();
+        let plan = verified.executable();
+        let time = i64::try_from(self.policy.time.saturating_mul(1000)).unwrap_or(i64::MAX);
+        let policy = self
+            .host
+            .reader_policy(instance, plan, self.labels, self.actor, time);
+        let person = self.actor.principal;
+        self.last_change(instance, plan) == member.revision
+            && crate::describe::visible(self.store, person, self.labels, Id::from_bytes(instance))
+            && matches!(policy, Ok(Some(policy)) if timeless(&policy) == member.policy)
     }
 
     /// Whether another projection would give the page that the browser has.
@@ -450,7 +552,9 @@ impl Read<'_> {
             && basis.grants == self.labels.grant_revision()
             && basis.policy.time <= self.policy.time
             && !basis.expiry.passed(self.policy.time as i64)
+            && basis.controls == last_control(demand)
             && basis.positions.current(&self.page_positions(plan, demand))
+            && basis.members.iter().all(|member| self.same_member(member))
             && self.check_existence().is_ok();
         if same && cursor::check_loads() {
             let fresh = self.fresh(verified, demand).map(|(image, ..)| image);
@@ -489,6 +593,15 @@ impl Read<'_> {
         )
     }
 
+    /// Whether the page shows rows of other instances. A delta for it must
+    /// come with the mounts of a projection.
+    pub(super) fn composed(demand: &Demand) -> bool {
+        demand
+            .read
+            .as_ref()
+            .is_some_and(|basis| !basis.members.is_empty())
+    }
+
     pub fn project(
         &self,
         verified: &commonfabric_core_exec::VerifiedPlan,
@@ -519,6 +632,7 @@ impl Read<'_> {
         if demand.remote.is_empty() {
             return Ok(Default::default());
         }
+        worlds.visits = Some(Default::default());
         let mut projection = worlds.project(
             verified,
             self.host.viewer(
@@ -1214,7 +1328,8 @@ impl Read<'_> {
         world.requests = None;
         world.rows.extend(saved);
         if mode == ProjectionMode::Live && result.is_ok() {
-            demand.read = self.basis(plan, demand, &projection.classes)?;
+            let visits = worlds.visits.take();
+            demand.read = self.basis(plan, demand, &projection.classes, visits.as_ref())?;
         }
         result
     }

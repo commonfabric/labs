@@ -1183,6 +1183,7 @@ impl BrowserBindings {
                         && self.installations.contains_key(&edge.instance)
                         && visible(provider_id)
                 }) else {
+                    worlds.missed();
                     unavailable(parent)?;
                     continue;
                 };
@@ -1195,6 +1196,7 @@ impl BrowserBindings {
                     policy.time.saturating_mul(1000).try_into()?,
                 )?
                 else {
+                    worlds.missed();
                     unavailable(parent)?;
                     continue;
                 };

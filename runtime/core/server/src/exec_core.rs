@@ -2263,7 +2263,9 @@ impl BrowserBindings {
                     && !role_changed
                     && demand.withdrawn.is_none()
                     && peer.recipient.policy_position(sub) == Some(policy.position)
-                    && (silent || demand.released_relations().next().is_none())
+                    && (silent
+                        || demand.released_relations().next().is_none()
+                            && !projection::Read::composed(demand))
                     && read.unchanged(&verified, demand, peer.recipient.views(sub));
                 if kept && silent {
                     continue;

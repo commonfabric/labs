@@ -1069,25 +1069,10 @@ pub(super) struct Windows<'a, 'b> {
     pub places: Places,
 }
 
-impl Source for Windows<'_, '_> {
-    fn checked_owners(&mut self) -> Option<Vec<(TemplateId, OutputRow)>> {
-        self.owners.take()
-    }
-
-    fn leaves(&mut self) -> Option<(&Leaves, &mut Leaves)> {
-        Some((&self.previous, &mut self.demand.leaves))
-    }
-
-    fn assets(&mut self, _hash: PlanHash) -> Option<Arc<PlanAssets>> {
-        Some(self.read.host.assets.clone())
-    }
-
-    fn expires(&mut self, plan: &ExecutablePlan, view: ViewId) {
-        let expiry = ProviderExpiry::shown(plan, view, self.read.policy.time);
-        self.demand.expiry.include(expiry);
-    }
-
-    fn member(&mut self, id: Id, _: &mut LabelDictionary, trail: &Trail) -> Option<Member> {
+impl Windows<'_, '_> {
+    /// Loads and composes an instance that the page shows, if its reader may
+    /// open it.
+    fn open_member(&mut self, id: Id, trail: &Trail) -> Option<Member> {
         let read = self.read;
         let visible =
             |id| crate::describe::visible(read.store, read.actor.principal, read.labels, id);
@@ -1157,6 +1142,33 @@ impl Source for Windows<'_, '_> {
             world,
             context: Some((labels, session, display)),
         })
+    }
+}
+
+impl Source for Windows<'_, '_> {
+    fn checked_owners(&mut self) -> Option<Vec<(TemplateId, OutputRow)>> {
+        self.owners.take()
+    }
+
+    fn leaves(&mut self) -> Option<(&Leaves, &mut Leaves)> {
+        Some((&self.previous, &mut self.demand.leaves))
+    }
+
+    fn assets(&mut self, _hash: PlanHash) -> Option<Arc<PlanAssets>> {
+        Some(self.read.host.assets.clone())
+    }
+
+    fn expires(&mut self, plan: &ExecutablePlan, view: ViewId) {
+        let expiry = ProviderExpiry::shown(plan, view, self.read.policy.time);
+        self.demand.expiry.include(expiry);
+    }
+
+    fn member(&mut self, id: Id, _: &mut LabelDictionary, trail: &Trail) -> Option<Member> {
+        let member = self.open_member(id, trail);
+        if member.is_none() {
+            self.worlds.missed();
+        }
+        member
     }
 
     fn program(&mut self, id: [u8; 32], _: SubPlanUseId) -> Option<([u8; 32], Program)> {

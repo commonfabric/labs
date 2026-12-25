@@ -42,8 +42,19 @@ static ACTIVE_BYTES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(
 
 type Viewer = (LineageId, [u8; 32], [u8; 32]);
 
+/// The instances that one page reads, with the plan and the policy of each.
+#[derive(Default)]
+pub(super) struct Visits {
+    pub instances: BTreeMap<[u8; 32], (PlanHash, BrowserPolicy)>,
+    /// Whether nothing says when the page changes. The reader got no rows of
+    /// an instance, or a label of a row ends by itself.
+    pub open: bool,
+}
+
 #[derive(Default)]
 pub struct Worlds {
+    /// Kept while a page is computed.
+    pub(super) visits: Option<Visits>,
     pub(super) windows: std::collections::VecDeque<super::window::Page>,
     pub(super) uploads: BTreeMap<u64, (commonfabric_core_exec::Datum, LabelDictionary)>,
     pub(super) batch: collaborative::Batch,
@@ -163,6 +174,18 @@ pub(super) struct Projection {
     inputs: BrowserPolicy,
     grants: (usize, usize),
     time: u64,
+}
+
+/// Whether access to one of these classes depends on more than the reader.
+pub(super) fn ends_by_itself<'a>(
+    labels: &LabelStore,
+    classes: impl IntoIterator<Item = &'a u32>,
+) -> bool {
+    classes.into_iter().filter(|&&id| id != 0).any(|&id| {
+        labels
+            .class_shape(id)
+            .is_none_or(|label| !label.is_static())
+    })
 }
 
 pub(super) fn load(store: &Store) -> HostResult<MemoryImage> {
@@ -1168,6 +1191,12 @@ impl Worlds {
             }
         }
         entry.mark_current(verified.hash(), policy, labels);
+        if let Some(visits) = &mut self.visits {
+            visits.open |= ends_by_itself(labels, entry.classes.keys());
+            visits
+                .instances
+                .insert(policy.instance, (verified.hash(), policy.clone()));
+        }
         if let Some(overlay) = overlay
             && collaborative::enabled(plan)
         {
@@ -1180,6 +1209,15 @@ impl Worlds {
             key: cache_key,
             projection: Some(projection),
         })
+    }
+}
+
+impl Worlds {
+    /// Notes that the page shows no rows of an instance that it refers to.
+    pub(super) fn missed(&mut self) {
+        if let Some(visits) = &mut self.visits {
+            visits.open = true;
+        }
     }
 }
 
