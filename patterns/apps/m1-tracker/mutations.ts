@@ -185,7 +185,7 @@ export function decisionActivityBody(
   return `Updated decision ${id} to ${status}`;
 }
 
-/** The editor that every tab of the tracker shares. */
+/** The fields of the editor, which all views of one browser tab share. */
 type Editor = "draftId" | "draftStatus" | "draftNote";
 
 function isOlderTimestamp(candidate: string, current: string): boolean {
@@ -588,9 +588,10 @@ export const publishTopicsSnapshotHandler = handler<
   });
 });
 
+/** Tracks a topic, or changes a tracked one, and empties the caller's editor. */
 export const addTopicHandler = handler<
   AddTopicEvent,
-  Pick<M1TrackerState, "trackedTopics" | "activity">
+  Pick<M1TrackerState, "trackedTopics" | "activity" | Editor>
 >((
   { number, label: rawLabelArg, role: rawRoleArg },
   state,
@@ -612,6 +613,9 @@ export const addTopicHandler = handler<
     actor: issuer,
     at: time,
   });
+  state.draftId = "";
+  state.draftStatus = "";
+  state.draftNote = "";
 });
 
 export const removeTopicHandler = handler<

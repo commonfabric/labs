@@ -53,6 +53,7 @@ export const labels =
       owner.sees(button("Remove space", home).count, 0),
       owner.fills(field("Space label", home), " Local "),
       owner.presses(field("Space label", home)),
+      owner.sees(field("Space label", home).value, ""),
       owner.presses(field("Space label", home)),
       owner.sees(button("Remove space", home).count, 1),
       owner.sees(control("span", "", home).all.textContent, [
