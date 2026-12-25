@@ -2388,7 +2388,17 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db");
         let plan = search_plan();
+        let hash = executable_hash(&plan).unwrap();
         let mut store = unindexed(&path, &plan, 4096);
+        // This makes the tables of the text indexes.
+        let definition = Layout::Directory.definition(plan.header.lineage, hash, QUERY);
+        store
+            .write(|w| {
+                let ordinal = w.directory_text_ordinal(&definition)?;
+                let site = Site::new(&plan, &plan.queries[&QUERY], ordinal).unwrap();
+                w.prepare_text_site(site.index, &definition)
+            })
+            .unwrap();
         let db = rusqlite::Connection::open(&path).unwrap();
         db.execute(
             "INSERT INTO search_rows(relation, id)
@@ -2398,7 +2408,6 @@ pub(crate) mod tests {
         )
         .unwrap();
         let before = store.wal_budget_rollbacks();
-        let hash = executable_hash(&plan).unwrap();
         let sites =
             ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash, &mut Checked::default())
                 .unwrap();
