@@ -4,7 +4,7 @@ use crate::try_map;
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use commonfabric_core_ir::{identity::content_hash, plan::*};
-use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
+use commonfabric_core_kernel::{LabelDictionary, LedBy, Observed, TimedLabel};
 use commonfabric_core_oplib::{
     Fuel,
     collections::{MAX_DEPTH, MAX_ELEMENTS, MAX_VALUE_BYTES},
@@ -330,10 +330,10 @@ struct Machine<'p, 'e, 'k> {
     labels: &'k mut LabelDictionary,
     fuel: Fuel,
     input: InputFuel,
-    fuel_label: Option<TimedLabel>,
+    fuel_label: Observed,
     shared: Option<(FunctionId, TimedLabel)>,
-    branch: Option<TimedLabel>,
-    operands: Option<TimedLabel>,
+    branch: Observed,
+    operands: Observed,
     overlay: super::Overlay,
     represented_rows: super::RowTable<String>,
     handler: Option<HandlerId>,
@@ -387,7 +387,7 @@ pub(crate) enum ExecutionOrigin {
     Setter(InputId),
     Pure,
     Query {
-        branch: TimedLabel,
+        branch: Observed,
         legacy_reasons: bool,
         inputs: QueryInputs,
     },
@@ -423,16 +423,20 @@ pub(crate) fn execute(
     };
     let (ingress, branch, legacy_reasons) = match origin {
         #[cfg(not(target_arch = "wasm32"))]
-        ExecutionOrigin::Editor(_) | ExecutionOrigin::Setter(_) => (0, None, false),
-        ExecutionOrigin::Event(ingress, _) => (ingress, evaluator.trigger.cloned(), false),
-        ExecutionOrigin::Pure => (0, None, false),
+        ExecutionOrigin::Editor(_) | ExecutionOrigin::Setter(_) => (0, Observed::default(), false),
+        ExecutionOrigin::Event(ingress, _) => {
+            let trigger = evaluator.trigger.map(|label| labels.observed(label));
+            let trigger = trigger.transpose().map_err(|_| crate::Refusal::Refused)?;
+            (ingress, trigger.unwrap_or_default(), false)
+        }
+        ExecutionOrigin::Pure => (0, Observed::default(), false),
         ExecutionOrigin::Query {
             branch,
             legacy_reasons,
             inputs,
         } => {
             query = inputs;
-            (0, Some(branch), legacy_reasons)
+            (0, branch, legacy_reasons)
         }
     };
     let mut vm = Machine {
@@ -443,10 +447,10 @@ pub(crate) fn execute(
         labels,
         fuel: Fuel::new(budget),
         input: InputFuel::new(handler.and(args.first())),
-        fuel_label: None,
+        fuel_label: Observed::default(),
         shared: None,
         branch,
-        operands: None,
+        operands: Observed::default(),
         overlay: Default::default(),
         handler,
         handler_inputs: None,
@@ -493,7 +497,7 @@ pub(crate) fn execute(
         }
         let value =
             if handler.is_none() && vm.environment.plan.endorsed_operation(function).is_some() {
-                vm.nested_call(function, inputs, evaluator.depth, None)?
+                vm.nested_call(function, inputs, evaluator.depth, Observed::default())?
             } else {
                 vm.evaluate(function, inputs, evaluator.depth)?
             };
@@ -533,7 +537,7 @@ pub(crate) fn execute(
             Err(FaultObservation { fault, label })
         }
     };
-    let fuel_label = vm.fuel_label.unwrap_or_else(|| vm.labels.public());
+    let fuel_label = vm.labels.computed(&vm.fuel_label);
     // Freezing, later instructions and commit can add dependencies after
     // a nested return. Recheck both observations at the admission boundary.
     let shared = result.as_ref().ok().and_then(|value| {
@@ -541,7 +545,11 @@ pub(crate) fn execute(
             .result_bound(function, vm.labels)
             .map(|bound| (function, bound))
             .or(vm.shared)
-            .filter(|(_, bound)| *bound == value.label && *bound == fuel_label)
+            .filter(|(_, bound)| *bound == value.label)
+            .filter(|(_, bound)| {
+                let observed = vm.labels.observed(bound);
+                observed.is_ok_and(|observed| vm.labels.computed(&observed) == fuel_label)
+            })
             .map(|(source, _)| source)
     });
     #[cfg(not(target_arch = "wasm32"))]
@@ -549,7 +557,7 @@ pub(crate) fn execute(
         counters.0.set((vm.ordinals, vm.occurrence_ordinal));
     }
     let run = Run {
-        branch_label: vm.branch.unwrap_or_else(|| vm.labels.public()),
+        branch_label: vm.labels.computed(&vm.branch),
         result,
         changes: vm.overlay.staged,
         observations: vm.overlay.reads,
@@ -582,23 +590,6 @@ fn place(caller: [u8; 32], stack: &[Frame<'_>]) -> Option<[u8; 32]> {
 }
 
 impl<'p> Machine<'p, '_, '_> {
-    /// Accumulates a dependency, validating even the first label.
-    #[cfg_attr(target_arch = "wasm32", inline(never))]
-    fn accumulate(
-        labels: &mut LabelDictionary,
-        target: &mut Option<TimedLabel>,
-        label: &TimedLabel,
-    ) -> Step<()> {
-        *target = Some(match target {
-            Some(left) => Self::join(labels, left, label)?,
-            None => {
-                labels.resolve(label)?;
-                label.clone()
-            }
-        });
-        Ok(())
-    }
-
     /// Converts kernel errors at the join boundary. A policy failure
     /// refuses the whole run, including any pending fault observation.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -613,58 +604,74 @@ impl<'p> Machine<'p, '_, '_> {
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn join_into(
         labels: &mut LabelDictionary,
-        left: Option<&TimedLabel>,
-        right: &mut TimedLabel,
+        led_by: &Observed,
+        label: &mut TimedLabel,
     ) -> Step<()> {
-        if let Some(left) = left {
-            *right = Self::join(labels, left, right)?;
-        } else {
-            labels.resolve(right)?;
+        if led_by.is_empty() {
+            labels.resolve(label)?;
+            return Ok(());
         }
+        let mut all = led_by.clone();
+        labels.depend(&mut all, label)?;
+        *label = labels.computed(&all);
         Ok(())
     }
 
     fn observe(&mut self, label: &TimedLabel) -> Step<()> {
-        Self::accumulate(self.labels, &mut self.fuel_label, label)
+        Ok(self.labels.depend(&mut self.fuel_label, label)?)
     }
 
     fn operand(&mut self, label: &TimedLabel) -> Step<()> {
         self.observe(label)?;
-        Self::accumulate(self.labels, &mut self.operands, label)
+        Ok(self.labels.depend(&mut self.operands, label)?)
     }
 
-    /// The label of a value that the operation computes. A join drops the
-    /// claims about a single value, such as who wrote it (LABEL-108).
+    /// What led to the operation, with its operands.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
-    fn operation_label(&mut self) -> Step<TimedLabel> {
-        let (a, b) = match (&self.branch, &self.operands) {
-            (Some(a), Some(b)) => (a, b),
-            (Some(label), None) | (None, Some(label)) => (label, label),
-            (None, None) => return Ok(self.labels.public()),
-        };
-        Self::join(self.labels, a, b)
+    fn led_by(&mut self) -> Step<Observed> {
+        let mut all = self.branch.clone();
+        if !self.operands.is_empty() {
+            let operands = self.labels.computed(&self.operands);
+            self.labels.depend(&mut all, &operands)?;
+        }
+        Ok(all)
     }
 
-    /// The label of a value that the operation passes on unchanged. It keeps its
-    /// integrity. What led to it adds only confidentiality (§8.9.2).
+    /// The label of a value that the operation computes (LABEL-108).
+    fn operation_label(&mut self) -> Step<TimedLabel> {
+        let led_by = self.led_by()?;
+        Ok(self.labels.computed(&led_by))
+    }
+
+    /// The label of a value that the operation passes on unchanged.
     fn passed(&mut self, value: &TimedLabel) -> Step<TimedLabel> {
-        let observation = self.operation_label()?;
-        Ok(self.labels.observe(value, &observation)?)
+        let led_by = self.led_by()?;
+        Ok(self.labels.passed_on(&[value], LedBy::Data(&led_by))?)
+    }
+
+    /// The label of a value that a handle or a container with the label `through`
+    /// leads to.
+    fn passed_through(&mut self, value: &TimedLabel, through: &TimedLabel) -> Step<TimedLabel> {
+        let through = self.labels.observed(through)?;
+        Ok(self.labels.passed_on(&[value], LedBy::Data(&through))?)
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn branch_on(&mut self) -> Step<()> {
-        if self.operands.is_some() {
-            self.branch = Some(self.operation_label()?);
-        }
+        self.branch = self.led_by()?;
         Ok(())
     }
 
     fn with_branch(&mut self, mut value: Datum) -> Step<Datum> {
-        if let Some(branch) = &self.branch {
-            value.label = self.labels.observe(&value.label, branch)?;
-        }
+        let led_by = LedBy::Data(&self.branch);
+        value.label = self.labels.passed_on(&[&value.label], led_by)?;
         Ok(value)
+    }
+
+    /// Whether everything that the run read has exactly this label, which is
+    /// also the label of its result.
+    fn observed_only(&mut self, bound: &TimedLabel) -> Step<bool> {
+        Ok(self.labels.observed(bound)? == self.fuel_label)
     }
 
     fn datum(&mut self, slot: &Slot) -> Step<Datum> {
@@ -680,7 +687,7 @@ impl<'p> Machine<'p, '_, '_> {
             datum.replace_data(current);
             datum.alias = Some(Rc::downgrade(cell));
             // The handle adds only confidentiality to what it leads to.
-            datum.label = self.labels.observe(&current.label, &datum.label)?;
+            datum.label = self.passed_through(&current.label, &datum.label)?;
         }
         self.operand(&datum.label)?;
         Ok(datum)
@@ -745,10 +752,11 @@ impl<'p> Machine<'p, '_, '_> {
     /// Reads values that the operation adds to a container. The container keeps
     /// only the evidence that they have too.
     fn added<T>(&mut self, read: impl FnOnce(&mut Self) -> Step<T>) -> Step<T> {
-        let shape = self.operands.clone();
+        let mut shape = self.operands.clone();
         let members = read(self)?;
-        if let (Some(shape), Some(all)) = (shape, &mut self.operands) {
-            *all = self.labels.shared_integrity(&shape, all)?;
+        if !shape.is_empty() {
+            self.labels.certify_together(&mut shape, &self.operands)?;
+            self.operands = shape;
         }
         Ok(members)
     }
@@ -850,7 +858,8 @@ impl<'p> Machine<'p, '_, '_> {
     /// run need not have read what is nested in that one.
     #[cold]
     fn too_deep(&mut self, child: &Datum) -> Step<()> {
-        if let Some(seen) = self.fuel_label.clone() {
+        if !self.fuel_label.is_empty() {
+            let seen = self.labels.computed(&self.fuel_label);
             self.operand(&seen)?;
         }
         self.inspect(child, false)?;
@@ -930,9 +939,10 @@ impl<'p> Machine<'p, '_, '_> {
     fn select(&mut self, value: &Datum) -> Step<Option<Slot>> {
         let mut slot = Slot::of(value.clone());
         // What the value's own label says did not lead to the choice.
-        let observation = self.operation_label()?;
+        let led_by = self.led_by()?;
         let label = self.datum(&slot)?.label;
-        slot.datum.label = self.labels.observe(&label, &observation)?;
+        let led_by = LedBy::Data(&led_by);
+        slot.datum.label = self.labels.passed_on(&[&label], led_by)?;
         Ok(Some(slot))
     }
 
@@ -1061,7 +1071,7 @@ impl<'p> Machine<'p, '_, '_> {
         function: FunctionId,
         args: Vec<Slot>,
         calls: usize,
-        dependencies: Option<TimedLabel>,
+        dependencies: Observed,
     ) -> Step<Datum> {
         let transform = if let Some(identity) = self.verified_operation(function)?
             && self.plan.functions[function.0 as usize].effects == EffectSummary::default()
@@ -1075,7 +1085,8 @@ impl<'p> Machine<'p, '_, '_> {
             None
         };
         let mut result = self.evaluate(function, args, calls)?;
-        if let Some(label) = dependencies {
+        if !dependencies.is_empty() {
+            let label = self.labels.computed(&dependencies);
             self.operand(&label)?;
             result.label = self.passed(&result.label)?;
         }
@@ -1086,7 +1097,7 @@ impl<'p> Machine<'p, '_, '_> {
         }
         if let Some(bound) = self.environment.result_bound(function, self.labels)
             && result.label == bound
-            && self.fuel_label.as_ref() == Some(&bound)
+            && self.observed_only(&bound)?
         {
             self.shared = Some((function, bound));
         }
@@ -1111,7 +1122,10 @@ impl<'p> Machine<'p, '_, '_> {
         let mut stack = vec![root];
         #[cfg(not(target_arch = "wasm32"))]
         let mut prefix = if let Some(project) = self.projection.take() {
-            let entry = self.branch.clone().ok_or_else(Failure::invalid_plan)?;
+            let entry = self.branch.clone();
+            if entry.is_empty() {
+                return Err(Failure::invalid_plan());
+            }
             let fuel = self.fuel.remaining();
             project.resume(self, &mut stack[0])?;
             (stack[0].next == 0).then_some((project, entry, fuel))
@@ -1149,10 +1163,10 @@ impl<'p> Machine<'p, '_, '_> {
         calls: usize,
         caller: Option<[u8; 32]>,
         handed: Option<&Handed>,
-        #[cfg(not(target_arch = "wasm32"))] prefix: &mut Option<(Projection, TimedLabel, u64)>,
+        #[cfg(not(target_arch = "wasm32"))] prefix: &mut Option<(Projection, Observed, u64)>,
     ) -> Step<Datum> {
         loop {
-            self.operands = None;
+            self.operands = Observed::default();
             self.charge(1)?;
             let top = stack.last_mut().ok_or_else(Failure::invalid_plan)?;
             if let Some(instruction) = top.block.instructions.get(top.next) {
@@ -1375,7 +1389,10 @@ impl<'p> Machine<'p, '_, '_> {
         depth: usize,
     ) -> Step<Datum> {
         self.branch_on()?;
-        let branch = self.branch.clone().unwrap_or_else(|| self.labels.public());
+        let mut branch = self.branch.clone();
+        if branch.is_empty() {
+            branch = self.labels.observed_public();
+        }
         let mut world = std::borrow::Cow::Borrowed(self.environment.world);
         if !self.overlay.staged.is_empty() {
             super::apply_rows(

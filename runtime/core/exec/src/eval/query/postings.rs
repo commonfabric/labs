@@ -201,8 +201,8 @@ impl Evaluator<'_> {
         let budget = 16_777_216;
         let mut read = Read {
             evaluator: self,
-            observation: labels.public(),
-            shared: labels.public(),
+            observation: labels.observed_public(),
+            shared: labels.observed_public(),
             labels,
             counts: &mut EvalCounters::default(),
             fuel: Fuel::new(budget),
@@ -270,7 +270,7 @@ impl Read<'_, '_> {
                 query: id,
                 site: site.clone(),
                 cursor_applied: false,
-                observation: self.observation.clone(),
+                observation: self.computed(),
                 rows: vec![],
                 hits: fts::Results {
                     hits: vec![],
@@ -327,7 +327,7 @@ impl Read<'_, '_> {
                 query: id,
                 site: site.clone(),
                 cursor_applied: false,
-                observation: read.observation.clone(),
+                observation: read.computed(),
                 rows: vec![],
                 hits,
             }))
@@ -384,11 +384,11 @@ impl Read<'_, '_> {
                 query: id,
                 site: site.clone(),
                 cursor_applied: false,
-                observation: self.observation.clone(),
+                observation: self.computed(),
                 rows: vec![],
                 hits: fts::Results {
                     hits,
-                    label: self.observation.clone(),
+                    label: self.computed(),
                     work: Default::default(),
                     audit_required: false,
                 },
@@ -523,7 +523,7 @@ impl Read<'_, '_> {
                 query: id,
                 site: site.clone(),
                 cursor_applied: false,
-                observation: self.observation.clone(),
+                observation: self.computed(),
                 hits: ranked.output,
                 rows: vec![],
             }));
@@ -574,7 +574,7 @@ impl Read<'_, '_> {
             cursor_applied,
             hits,
             rows,
-            observation: self.observation.clone(),
+            observation: self.computed(),
         }))
     }
 
@@ -610,10 +610,7 @@ impl Read<'_, '_> {
                 OutputRow {
                     id,
                     order: ordinal(i),
-                    record: Datum::new(
-                        Value::Reference(Reference::Row(key)),
-                        self.observation.clone(),
-                    ),
+                    record: Datum::new(Value::Reference(Reference::Row(key)), self.computed()),
                 }
             } else {
                 let row = self
@@ -637,7 +634,7 @@ impl Read<'_, '_> {
                 output.record = self.unary(project, &output.record)?;
             }
             if site.ranked {
-                let label = self.observation.clone();
+                let label = self.computed();
                 let number = |n| Datum::new(Value::Number(Number::new(n)), label.clone());
                 let spans = hit
                     .spans

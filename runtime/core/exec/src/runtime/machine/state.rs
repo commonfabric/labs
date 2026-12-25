@@ -7,7 +7,7 @@ use commonfabric_core_ir::{
     plan::*,
 };
 use commonfabric_core_kernel::{
-    FactoredLabel, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, TimedLabel,
+    FactoredLabel, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, Observed, TimedLabel,
     decisions::authorize_write, integrity_satisfies_floor, ref_writes::Writer,
 };
 use commonfabric_core_store::schema::projection::{Creation, Place};
@@ -1105,7 +1105,7 @@ impl Machine<'_, '_, '_> {
     /// Checks the whole batch under the dependencies of atomic admission.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub(super) fn commit(&mut self) -> Step<()> {
-        self.operands = None;
+        self.operands = Observed::default();
         let mut changes = std::mem::take(&mut self.overlay.staged);
         let world = self.environment.world;
         for entry in &changes {
@@ -1142,12 +1142,14 @@ impl Machine<'_, '_, '_> {
             changes.retain(|entry| entry.is_session(self.plan));
         }
         let admission = self.branch.clone();
-        let overwrite = admission
-            .as_ref()
-            .map(|label| self.overwrite_label(label, &attempted))
-            .transpose()?;
+        let mut overwrite = Observed::default();
+        if !admission.is_empty() {
+            let label = self.labels.computed(&admission);
+            let label = self.overwrite_label(&label, &attempted)?;
+            self.labels.depend(&mut overwrite, &label)?;
+        }
         for entry in &mut changes {
-            Self::join_into(self.labels, admission.as_ref(), &mut entry.label)?;
+            Self::join_into(self.labels, &admission, &mut entry.label)?;
             self.charge(1)?;
             if let Change::Set(key, ..)
             | Change::Create(key, _)
@@ -1184,7 +1186,7 @@ impl Machine<'_, '_, '_> {
                 }
             }
             if let Change::Set(key, field, value) = &mut entry.change {
-                self.join_write(overwrite.as_ref(), value)?;
+                self.join_write(&overwrite, value)?;
                 self.stamp_field(&entry.site, value)?;
                 self.attest(key, *field, value, false, Some(&entry.site))?;
                 self.admit(&entry.destination, &value.label, &entry.site)?;
@@ -1203,9 +1205,9 @@ impl Machine<'_, '_, '_> {
                 self.admit(&entry.destination, &entry.label, &entry.site)?;
             }
             if let Change::Create(key, row) = &mut entry.change {
-                Self::join_into(self.labels, admission.as_ref(), &mut row.existence)?;
+                Self::join_into(self.labels, &admission, &mut row.existence)?;
                 for (field, value) in row.fields.iter_mut() {
-                    self.join_write(self.branch.clone().as_ref(), value)?;
+                    self.join_write(&self.branch.clone(), value)?;
                     self.stamp_field(&entry.site, value)?;
                     self.attest(key, *field, value, true, None)?;
                     self.charge(1)?;
@@ -1344,7 +1346,7 @@ impl Machine<'_, '_, '_> {
 
     // Admission observes the whole batch. Preserve the local copy marker and
     // the value's authors across that join. Policy claims must pass through attest().
-    fn join_write(&mut self, observation: Option<&TimedLabel>, value: &mut Datum) -> Step<()> {
+    fn join_write(&mut self, led_by: &Observed, value: &mut Datum) -> Step<()> {
         let mut kept = self.passed_claims(value)?;
         kept.extend(
             Self::resolve(self.labels, &value.label)?
@@ -1353,7 +1355,7 @@ impl Machine<'_, '_, '_> {
                 .find(|a| crate::runtime::is_direct_event(a))
                 .cloned(),
         );
-        Self::join_into(self.labels, observation, &mut value.label)?;
+        Self::join_into(self.labels, led_by, &mut value.label)?;
         self.add_evidence(value, kept)
     }
 
@@ -1481,7 +1483,7 @@ impl Machine<'_, '_, '_> {
         link: &Datum,
         value: Datum,
     ) -> Step<()> {
-        let marker = self.direct_author(frame, field, &value, self.branch.is_some())?;
+        let marker = self.direct_author(frame, field, &value, !self.branch.is_empty())?;
         let mut value = self.prepare_write(value)?;
         let stored = self.overlay.reads.stored;
         let mut row = self.existence(key, link)?.clone();
@@ -1536,7 +1538,7 @@ impl Machine<'_, '_, '_> {
         record: Datum,
     ) -> Step<Value> {
         // Preparing the write itself observes the payload for storage checks.
-        let branched = self.branch.is_some();
+        let branched = !self.branch.is_empty();
         let record = self.prepare_write(record)?;
         let Value::Record(fields) = &*record.value else {
             return Err(Failure::invalid_value());
@@ -1588,7 +1590,7 @@ impl Machine<'_, '_, '_> {
             let marker = self.direct_author(frame, *field, &value, branched)?;
             let mut kept = self.passed_claims(&value)?;
             kept.extend(marker);
-            Self::join_into(self.labels, Some(&existence), &mut value.label)?;
+            value.label = Self::join(self.labels, &existence, &value.label)?;
             self.add_evidence(&mut value, kept)?;
             self.attest(&key, *field, &mut value, true, None)?;
             values.insert(*field, value);
