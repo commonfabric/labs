@@ -73,13 +73,13 @@ impl Machine<'_, '_, '_> {
         mut entries: BTreeMap<u32, Datum>,
     ) -> Step<BTreeMap<u32, Datum>> {
         self.charge(fields.len() as u64)?;
-        let shape = self.operands.clone();
-        for field in fields {
-            let value = self.arg(frame, field.value)?;
-            entries.insert(field.field, self.record_field(ty, field.field, value)?);
-        }
-        self.operands = shape;
-        Ok(entries)
+        self.members(|vm| {
+            for field in fields {
+                let value = vm.arg(frame, field.value)?;
+                entries.insert(field.field, vm.record_field(ty, field.field, value)?);
+            }
+            Ok(entries)
+        })
     }
 
     pub(super) fn operation(
@@ -255,12 +255,7 @@ impl Machine<'_, '_, '_> {
                 Value::Record(self.record_entries(frame, instruction.result, fields, previous)?)
             }
             OptionalNone => Value::Undefined,
-            OptionalSome { value } => {
-                let shape = self.operands.clone();
-                let child = self.arg(frame, *value)?;
-                self.operands = shape;
-                Value::Some(child)
-            }
+            OptionalSome { value } => Value::Some(self.members(|vm| vm.arg(frame, *value))?),
             OptionalIsSome { value } => {
                 let value = self.arg(frame, *value)?;
                 self.branch_on()?;
@@ -279,9 +274,7 @@ impl Machine<'_, '_, '_> {
                 }
             }
             UnionNew { tag, value } => {
-                let shape = self.operands.clone();
-                let payload = self.arg(frame, *value)?;
-                self.operands = shape;
+                let payload = self.members(|vm| vm.arg(frame, *value))?;
                 Value::Union { tag: *tag, payload }
             }
             UnionTag { value } => {
@@ -640,7 +633,7 @@ impl Machine<'_, '_, '_> {
                 bindings,
             } => {
                 let reference = self.arg(frame, *reference)?;
-                self.pattern_bind(frame, &reference, bindings)?
+                self.pattern_bind(frame, &reference, bindings, false)?
             }
             InstanceCreate { sub_plan, bindings } => {
                 let reference = Datum::new(
@@ -961,11 +954,14 @@ impl Machine<'_, '_, '_> {
         Ok(Some(Slot::immutable(self.read(request)?)))
     }
 
+    /// Adds arguments to a pattern. With `freeze`, a later change of an array no
+    /// longer reaches them.
     fn pattern_bind(
         &mut self,
         frame: &Frame<'_>,
         reference: &Datum,
         additions: &BTreeMap<InputId, ValueId>,
+        freeze: bool,
     ) -> Step<Value> {
         let Reference::Pattern { use_id, bindings } = Self::reference(reference)? else {
             return Err(RunFault::InvalidValue.into());
@@ -973,7 +969,11 @@ impl Machine<'_, '_, '_> {
         self.inspect(reference, true)?;
         let mut bindings = bindings.clone();
         for (input, value) in additions {
-            let value = self.arg(frame, *value)?;
+            let value = if freeze {
+                self.frozen_arg(frame, *value)?
+            } else {
+                self.arg(frame, *value)?
+            };
             self.inspect(&value, true)?;
             if bindings.insert(*input, value).is_some() {
                 return Err(RunFault::InvalidValue.into());
@@ -998,9 +998,15 @@ impl Machine<'_, '_, '_> {
             .get(&use_id)
             .ok_or(RunFault::InvalidPlan)?
             .site;
-        let target = self.pattern_bind(frame, reference, bindings)?;
+        // An array can have changed since it went into an argument. The new
+        // instance gets what is there now, and its label.
+        let reference = self.freeze(reference.clone(), 0)?;
+        let target = self.pattern_bind(frame, &reference, bindings, true)?;
+        // An argument can have as many levels as a value can, and the instance
+        // adds one.
+        self.allocate_value(&target)?;
         let label = self.operation_label()?;
-        let target = self.freeze(Datum::new(target, label), 0)?;
+        let target = Datum::new(target, label);
         let instance = Value::Reference(Reference::Handle(self.created_id(site)?));
         let label = self.operation_label()?;
         let instance = Datum::new(instance, label.clone());

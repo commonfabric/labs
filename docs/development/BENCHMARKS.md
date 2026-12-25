@@ -171,7 +171,12 @@ page, not the shell's own ones, and costs the server about as much as an open
 tab. The table lists these presses again, with the number of visitors.
 "Visitors" is the time from the click until the last visitor received the
 change. Compare "server" and "rows" with those of the same press without
-visitors: they show what a change costs the server for each open page.
+visitors: they show what a change costs the server for each open page. The page
+`long-list` shows 20 of 2,000 rows. Its press "Count for me" changes nothing on
+the pages of the visitors, and they receive no update. The server still computes
+each visitor's page again to find that out, so this press costs more with
+visitors than without them. The difference is the cost of pages that do not
+change.
 
 "Server" and "rows" come from the server's `CF_WORK_LOG`. The line of an event
 covers the time and the store reads from the start of the request until the

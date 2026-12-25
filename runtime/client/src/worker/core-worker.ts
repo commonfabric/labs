@@ -57,7 +57,13 @@ async function run(core: CoreBridge, call: WorkerCall): Promise<void> {
   if (failed) return;
   const bytes = await execute(core, call);
   if (call.entry === "deliver" && call.nowMs !== undefined) {
-    readCoreReply(bytes);
+    try {
+      readCoreReply(bytes);
+    } catch {
+      // The host reads the same reply and learns why the core refused it.
+      scope.postMessage({ id: call.id, bytes }, [bytes.buffer]);
+      return;
+    }
     const tick = await core.tick(call.nowMs);
     scope.postMessage({ id: call.id, bytes, tick }, [
       bytes.buffer,

@@ -447,12 +447,6 @@ impl Value {
             }
         }
     }
-
-    /// Bounds the height of newly assembled trees before they can be nested again.
-    pub(super) fn exceeds_depth(&self) -> bool {
-        self.children()
-            .any(|child| child.height >= commonfabric_core_oplib::collections::MAX_DEPTH)
-    }
 }
 
 /// Bounds a cloned B-tree with 11 slots per node and at least five occupied
@@ -551,9 +545,10 @@ impl Value {
         value
     }
 
-    /// Compares key contents with SameValueZero. Callers observe labels separately.
+    /// Compares key contents with SameValueZero, and does not compare labels.
+    /// A caller whose result depends on the comparison observes them itself.
     /// Ordinary datum equality still distinguishes labels and signed zeros.
-    pub(crate) fn same_key(&self, other: &Self) -> bool {
+    pub fn same_key(&self, other: &Self) -> bool {
         match (self.key_payload(), other.key_payload()) {
             (Self::Number(a), Self::Number(b)) => {
                 let (a, b) = (f64::from_bits(a.bits()), f64::from_bits(b.bits()));

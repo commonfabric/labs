@@ -35,6 +35,7 @@ import { bindSigningSocket } from "../../client/src/host/transport.ts";
 import {
   decodeDelegation,
   descriptionStatement,
+  DeviceKey,
   parseDid,
   SigningKey,
   verifyChain,
@@ -394,13 +395,13 @@ async function linked(now = () => BigInt(Date.now())) {
     get prompts() {
       return prompts;
     },
-    seed: (await savedDevice(storage)).deviceSeed.toHex(),
+    key: DeviceKey.restore((await savedDevice(storage)).deviceKey),
   };
 }
 
 /** A directory lease with a fixed reserved instance and observable signed requests. */
 function directory(identity: Awaited<ReturnType<typeof linked>>) {
-  const key = new SigningKey(Uint8Array.fromHex(identity.seed));
+  const { key } = identity;
   const owner = new SigningKey();
   const digest = parseDid(owner.did)!;
   const instance = new Uint8Array(32).fill(3);
@@ -1445,7 +1446,6 @@ describe("Row shell browser", () => {
       kind: "delegation",
       statement: identity.records[1],
     });
-    expect(reply.statement.toHex().includes(identity.seed)).toBe(false);
     expect(reply.statement.toHex().includes("43".repeat(32))).toBe(false);
     const link = decodeDelegation(reply.statement);
     expect(link.issuer).toBe(identity.device.principal);
