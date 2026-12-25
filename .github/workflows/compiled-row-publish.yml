@@ -88,6 +88,11 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/publication"
           cp runtime/core/target/release/cf "$RUNNER_TEMP/publication/cf"
+          # The names of the functions in the stack of a stopped browser core.
+          # Without them the binary is still published.
+          cp runtime/core/target/browser/commonfabric_core_wasm.wasm.names \
+            "$RUNNER_TEMP/publication/" ||
+            echo "::warning::No names for the functions of the browser module"
           cd "$RUNNER_TEMP/publication"
           shasum -a 256 cf > SHA256SUMS
           cat SHA256SUMS

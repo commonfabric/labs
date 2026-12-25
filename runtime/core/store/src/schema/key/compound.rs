@@ -96,12 +96,15 @@ fn write_value(out: &mut ByteBuf, value: &Value, depth: usize) -> Option<()> {
             write_str(out, &file.media_type).ok()?;
             write_uint(out, file.size).ok()?;
             if let Some(upload) = &file.upload {
-                write_array_len(out, 2).ok()?;
+                write_array_len(out, 2 + u32::from(upload.from_address)).ok()?;
                 write_array_len(out, 32).ok()?;
                 for &byte in &upload.id {
                     write_uint(out, u64::from(byte)).ok()?;
                 }
                 write_uint(out, upload.received_at).ok()?;
+                if upload.from_address {
+                    rmp::encode::write_bool(out, true).ok()?;
+                }
             } else {
                 rmp::encode::write_nil(out).ok()?;
             }
@@ -286,9 +289,14 @@ fn read_value(input: &mut &[u8], depth: usize) -> Option<Value> {
                 size: integer(input)?.try_into().ok()?,
                 upload: match marker(input)? {
                     Marker::Null => None,
-                    Marker::FixArray(2) => Some(Box::new(crate::schema::Upload {
+                    Marker::FixArray(len @ 2..=3) => Some(Box::new(crate::schema::Upload {
                         id: id(input)?,
                         received_at: integer(input)?.try_into().ok()?,
+                        from_address: len == 3
+                            && match marker(input)? {
+                                Marker::True => true,
+                                _ => return None,
+                            },
                     })),
                     _ => return None,
                 },
