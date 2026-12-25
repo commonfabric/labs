@@ -1452,15 +1452,17 @@ fn a_space_that_opens_removes_old_answers_from_its_journal() {
             let mut registry = Registry::default();
             let spec = SinkSpec {
                 sink_id: [3; 32],
-                ceiling: vec![],
                 integrity: vec![],
-                response_confidentiality: vec![],
                 repeatable: false,
                 idempotent: false,
                 max_retries: 0,
+                max_requests: 64,
                 max_response_bytes: 100,
+                recipient: commonfabric_core_kernel::Recipient::Service,
             };
-            registry.register(spec, Silent, vec![]).unwrap();
+            registry
+                .register("silent", Duration::from_secs(60), spec, Silent)
+                .unwrap();
             let policy = CreationPolicy {
                 journal_retention_ms,
                 ..policy()
@@ -1476,7 +1478,6 @@ fn a_space_that_opens_removes_old_answers_from_its_journal() {
         let journal = || drop(OutboxDispatcher::open(open(), Default::default()).unwrap());
         journal();
         let binding = Binding {
-            grant: [3; 32],
             idempotent: false,
             response_label: Default::default(),
             instance: [22; 32],

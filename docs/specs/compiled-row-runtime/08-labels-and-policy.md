@@ -102,9 +102,10 @@ across viewers is in
   another space or server is given the receiver's identifiers through the
   dictionary, field by field, so per-field integrity and provenance survive
   the crossing.
-- **LABEL-8.** The ceiling of a sink is a property of the sink and is
-  checked at the boundary. It is not interned as a class, because classes
-  would otherwise multiply with every combination of viewers.
+- **LABEL-8.** What may go to a sink is checked at the boundary, from the
+  recipient of the sink and the access of the person who asks (EFFECT-2). It is
+  not interned as a class, because classes would otherwise multiply with every
+  combination of viewers.
 - **LABEL-61.** A dictionary entry is immutable. Interning an atom or a
   record whose attributes differ from the stored entry's is a fault, and no
   caller obtains a view of an entry that it can change.
@@ -1000,7 +1001,7 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
 | A merge, an undo, a recovery, or a change of schema widens or reverts declared policy, with no authorization | LABEL-51, LABEL-53, LABEL-86 | T-LABEL-19 | C-099, A-047, A-054 |
 | What is called a signature is a keyed hash that the verifier can produce, or a string nobody checks | LABEL-79 | T-LABEL-27 | C-102 |
 | Grants, revocations, consumed claims, and retired fields are held in process memory | LABEL-66 | T-LABEL-20 | C-103 |
-| A sink's ceiling is interned with data classes, so classes multiply with the set of viewers | LABEL-8 | T-LABEL-21 | A-019, A-145 |
+| What each viewer may send is interned with data classes, so classes multiply with the set of viewers | LABEL-8 | T-LABEL-21 | A-019, A-145 |
 | The ceiling that decides where a row is stored is copied onto the row as its declared label | LABEL-65 | T-LABEL-12 | A-008 |
 | Identifiers from one space's dictionary are compared with, or looked up in, another's | LABEL-7 | T-LABEL-8 | C-154, B-104, A-017 |
 | A label that packs expiry and per-row provenance into one identifier makes the dictionary grow with the rows | LABEL-1, LABEL-4 | T-LABEL-15 | A-041 |
@@ -1110,10 +1111,10 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
 - **T-LABEL-20. Policy state after a reopen.** A grant, a revocation, a
   consumed claim, a retired field, and a declared policy each give the same
   decision after the database is closed and reopened.
-- **T-LABEL-21. Many viewers.** With fifty viewers, each with its own sink,
-  the number of confidentiality classes in the dictionary does not grow
-  with the viewers, and the lookups of a commit check stay the same. An
-  outbox entry whose label does not flow to its sink's ceiling is not sent.
+- **T-LABEL-21. Many viewers.** With fifty viewers who send to one sink, the
+  number of confidentiality classes in the dictionary does not grow with the
+  viewers, and the lookups of a commit check stay the same. An outbox entry
+  that its person may not read is not sent.
 - **T-LABEL-22. Missing inputs.** A grant lookup with no resource, a check
   with no time, a comparison of declared labels with no baseline, a reader
   rule with no member set, and a floor check with no evidence context are
@@ -1429,7 +1430,7 @@ correspondence procedure, which is where its text and its proof belong.
 | The acting principal of an upgrade under a follow | The owner who recorded the follow, with the publisher and the release in the event's record (LABEL-99, [FOLLOW-27](25-releases-and-following.md#which-principal-an-upgrade-under-a-follow-acts-as)). §4.9.1 requires one authenticated acting principal, and the principal here is authenticated by a record of an earlier gesture and not by a session, which is what is filed. |
 | A follow whose issuer is no longer an owner | It goes on, and its issuer stays the acting principal of the upgrades it admits. Any owner withdraws or replaces it (FOLLOW-12). |
 | What a release under a follow may add | It is installed whole: every sink, verb that admits senders, reference written through, and rule it declares is in force at the cutover, as after an owner's own upgrade. The follow is the owner's consent, and the difference is recorded and shown (FOLLOW-32, FOLLOW-33). A lineage that arrives by a pattern reference follows the publisher its home names where an owner recorded a standing follow (FOLLOW-55). |
-| A statement that passes grants to a pattern that replaces another | A deprecation may hold a replacement map (FOLLOW-56). The map of the publisher a space follows takes effect as a release does, and it passes sink bindings, verbs in a delegation's scope, and statements by hash to the paired identifiers. No instance and no row moves (FOLLOW-57, FOLLOW-58). The part on statements by hash is LABEL-97 and stays behind its setting. |
+| A statement that passes grants to a pattern that replaces another | A deprecation may hold a replacement map (FOLLOW-56). The map of the publisher a space follows takes effect as a release does, and it passes verbs in a delegation's scope and statements by hash to the paired identifiers. No instance and no row moves (FOLLOW-57, FOLLOW-58). The part on statements by hash is LABEL-97 and stays behind its setting. |
 | Who records a follow | Any session of an owner, with no evidence of a gesture: an agent's session whose scope holds the verb, and the command line, included (FOLLOW-10). Tying an agent's follow to what the person asked for, by the intent refinement of §6.4, is the direction and is not specified. |
 | The installer of a rule that a release adds | The follow stands in the place of whoever installed it at the check of VIEW-67, and the owner who withdraws the follow becomes its installer (FOLLOW-34). |
 | The setting `successor_trust` | It is removed when LABEL-97 is ruled, and the rule then holds in every deployment. Until then it stays, and is off unless set. |

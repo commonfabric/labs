@@ -48,6 +48,11 @@ struct ListedAttempt {
 }
 
 impl Restore {
+    /// Whether the entries must hold an attempt to send a request.
+    pub fn attempted(&self) -> bool {
+        self.rows.get(ATTEMPT).is_some_and(|&count| count > 0)
+    }
+
     /// Requires the entries to hold as many rows as the lists named.
     fn count_lists(&mut self) {
         let attempts = std::mem::take(&mut self.attempts);
@@ -1230,10 +1235,14 @@ pub(super) enum Holder {
     Cause(i64),
 }
 
-/// Gives up the events that `holder` has not sent and that run as the creator.
-/// The next evaluation sends them, whoever causes it. An event that runs as a
-/// person stays with the act that caused it.
-pub(super) fn release_creator_issues(database: &Path, holder: Holder) -> HostResult<()> {
+/// Gives up the events that `holder` has not sent and that run as the creator, or
+/// for an act of `writer`. The next evaluation sends them, whoever causes it. Any
+/// other event that runs as a person stays with the act that caused it.
+pub(super) fn release_issues(
+    database: &Path,
+    holder: Holder,
+    writer: Option<&super::routing::RuleWriter>,
+) -> HostResult<()> {
     let mut db = space_writer(database)?;
     let tx = db.transaction()?;
     let (table, column, id) = match holder {
@@ -1246,9 +1255,12 @@ pub(super) fn release_creator_issues(database: &Path, holder: Holder) -> HostRes
         ))?
         .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<Vec<(Vec<u8>, Vec<u8>)>, _>>()?;
-    for (target, writer) in held {
+    for (target, pin) in held {
+        let pin: IssueWriter = rmp_serde::from_slice(&pin)?;
+        let same =
+            |w: &super::routing::RuleWriter| (w.actor, w.session) == (pin.actor, pin.session);
         if matches!(holder, Holder::Batch(_, instance) if !target.starts_with(&instance))
-            || !rmp_serde::from_slice::<IssueWriter>(&writer)?.creator
+            || !pin.creator && !writer.is_some_and(same)
         {
             continue;
         }
@@ -2552,7 +2564,6 @@ async fn independent_journal_writers_schedule_checkpoints() -> HostResult<()> {
                         digest: [3; 32],
                         principal: id,
                         binding: Binding {
-                            grant: [4; 32],
                             idempotent: true,
                             response_label: Default::default(),
                             instance: [5; 32],

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use commonfabric_core_ir::identity::{Cause, SpaceIdentity, mint};
 use commonfabric_core_kernel::{
     Atom, Clearance, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, MemoPosition,
-    TimedLabel, make_principal,
+    Recipient, TimedLabel, make_principal,
 };
 use commonfabric_core_oplib::{Fuel, collections::Family, profile::BootstrapLibraryOp as Profile};
 
@@ -334,10 +334,10 @@ impl Fixture {
         let world = World {
             existence: BTreeMap::from([(RELATION, public.clone())]),
             field_labels: BTreeMap::from([((RELATION, FIELD), public.clone())]),
+            services: BTreeMap::from([(EffectId(0), Recipient::Service)]),
             destinations: [
                 (Destination::Field(RELATION, FIELD), public.clone()),
                 (Destination::Membership(RELATION), public.clone()),
-                (Destination::Effect(EffectId(0)), secret.clone()),
                 (Destination::Handler(HandlerId(0)), secret.clone()),
             ]
             .into_iter()
@@ -896,10 +896,8 @@ fn nested_local_mutation_is_visible_to_aliases_and_staged_values_are_snapshots()
     let mut fixture = Fixture::new();
     fixture
         .world
-        .destinations
-        .get_mut(&Destination::Effect(EffectId(0)))
-        .unwrap()
-        .ceiling = fixture.public.clone();
+        .services
+        .insert(EffectId(0), Recipient::Everyone);
     let mut plan = plan();
     let mut body = Body::new(&[INT, INT, INT]);
     let array = body.add(
@@ -2018,13 +2016,6 @@ fn a_hidden_previous_field_witness_cannot_reveal_write_admission() {
     let mut plan = plan();
     let mut body = Body::new(&[OTHER, INT]);
     body.add(
-        Operation::Enqueue {
-            effect: EffectId(0),
-            request: v(1),
-        },
-        None,
-    );
-    body.add(
         Operation::RowSet {
             row: v(0),
             field: FIELD,
@@ -2049,7 +2040,7 @@ fn a_hidden_previous_field_witness_cannot_reveal_write_admission() {
         let run = fixture.run_in(&plan, write, inputs.clone(), 128, &world, false);
         if admitted {
             assert_eq!(*run.result.as_ref().unwrap().value, Value::Int(17));
-            assert_eq!(run.changes.len(), 2);
+            assert_eq!(run.changes.len(), 1);
         } else {
             let fault = run.result.as_ref().unwrap_err();
             assert!(matches!(fault.fault, RunFault::WriteRefused(_)));
@@ -2676,7 +2667,7 @@ fn embeddings_check_the_bound_model_dimension_and_request_label() {
             EmbeddingBinding {
                 model,
                 dimension,
-                ceiling: fixture.public.clone(),
+                recipient: Recipient::Everyone,
                 response: fixture.secret.clone(),
             },
         );
@@ -2700,7 +2691,7 @@ fn embeddings_check_the_bound_model_dimension_and_request_label() {
     };
     assert_eq!(
         *fields[&0].value,
-        Value::Text(text("Embedding request exceeds sink ceiling"))
+        Value::Text(text("The service may not receive this text"))
     );
     assert_eq!(*fields[&1].value, Value::Bool(false));
     assert!(!fields.contains_key(&2));

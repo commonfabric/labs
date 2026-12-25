@@ -749,9 +749,9 @@ and a case that shows it:
   and the hop limit of [VIEW-69 and
   VIEW-70](07-queries-views-and-rules.md#rules). An event over the allowance is
   held until a wait reaches the time at which it may be sent, and is then sent
-  as the same principal. Each principal of the test may send to the harness's
-  sink. The runner grants a sink a public ceiling, so a test does not show that
-  a deployment's sink refuses a request's label. A request of `agent` is
+  as the same principal. The recipient of each sink is the service of the
+  deployment, so a principal may send what they may read (EFFECT-2). A test does
+  not show what a sink whose recipient is everyone refuses. A request of `agent` is
   pending until a wait, which gives it the next reply queued for the harness's
   sink, and it stays pending where none is queued. Requests that one step
   causes are given replies in the order of their rows. The runner reads nothing

@@ -845,7 +845,9 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   write causes sends what is due, for that person (VIEW-90). So where the later
   change is by somebody who may not write in the space of the rule, the event
   waits for the next change by a person who may. An event of a person that the
-  budget still holds back (VIEW-69) is refused then. A rule that still has to
+  budget still holds back (VIEW-69) is refused then, unless the later change is
+  by the same person in a session with the same authority. The evaluation for
+  that change sends it. A rule that still has to
   read the changed space waits too while that space is sealed for a move. If
   that space leaves the server, the next evaluation with another cause sends
   what is due. Any other space that is sealed, or that has left the server, is

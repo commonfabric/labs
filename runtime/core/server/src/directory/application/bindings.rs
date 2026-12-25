@@ -2180,7 +2180,7 @@ export const Page = pattern((s: PatternState<State>) => ({count: s.items.length}
 
     #[test]
     fn the_next_demand_read_checks_the_current_budget_interval() -> HostResult<()> {
-        use commonfabric_core_exec::{Datum, Row, RowKey, Value as Data, outbox::derived::Site};
+        use commonfabric_core_exec::{Value as Data, outbox::derived::Site};
 
         let (plan, lock) = compile_links(
             r#"
@@ -2194,11 +2194,22 @@ export const Note=pattern((_s:PatternState<{}>)=>{
         let verified = commonfabric_core_verify::verify_plan(&plan)?;
         let identity = SpaceIdentity::new(&[7; 32]);
         let instance = [1; 32];
-        let effects = compose::model_registry(&verified, instance, vec![])?;
+        let service = commonfabric_core_kernel::Recipient::Service;
+        let mut effects = compose::model_registry(service)?;
+        effects.set_paid([7; 32]);
+        effects.limit_daily(crate::connectors::DailyLimits {
+            people: 3,
+            unattended: 1,
+        });
         let dir = tempfile::tempdir()?;
         let mut store = Store::open(dir.path().join("space"))?;
-        let mut classes = LabelStore::open(&store)?;
-        let class = classes.write(&mut store, |tx| tx.intern_class(Label::default()))?;
+        let creator = PrincipalId([1; 32]);
+        store.set_member(
+            commonfabric_core_store::members::Subject::Principal(creator),
+            Some(commonfabric_core_store::schema::Role::Owner),
+        )?;
+        let roles = commonfabric_core_exec::roles::SpaceRoles::new(store.members());
+        let classes = LabelStore::open(&store)?;
         let rule = *plan.rules.keys().next().unwrap();
         let site = Site::from_plan(&verified, instance, rule, "model")?;
         let view = ViewId(lock.views.active["entry#Note.status"]);
@@ -2209,36 +2220,25 @@ export const Note=pattern((_s:PatternState<{}>)=>{
         };
         let mut world =
             client::materialize(&policy, &plan, [], &mut labels, &Default::default()).unwrap();
-        let public = labels.public();
-        let datum = |value| Datum::new(value, public.clone());
-        // Two other keys used requests in the interval starting at 10 s. Each
-        // label class has a rate of its own. A request over the rate is kept
-        // with the start of the next interval.
-        for (time, other, status, end, held) in [
-            (10, class, "Budget", Some(10), Some(11_000)),
-            (10, class + 1, "pending", None, None),
-            (11, class, "pending", None, None),
+        // One person used the call twice in the interval starting at 10 s. Each
+        // person has a rate of their own. A request over the rate is kept with
+        // the start of the next interval.
+        let call = crate::connectors::Counted::Call(instance, site.call_site);
+        effects.rates().add(call, creator, (10_000, 11_000), 2);
+        let other = PrincipalId([2; 32]);
+        const DAILY: &str = "Budget: this space has used the 3 paid requests that people can \
+                             cause in a day. More are possible from 00:00 UTC.";
+        for (time, payer, status, end, held) in [
+            (10, creator, "Budget", Some(10), Some(11_000)),
+            (10, other, "pending", None, None),
+            (11, creator, "pending", None, None),
+            // The space has used its number for the day, so nobody can ask.
+            (12, other, DAILY, Some(86_399), Some(86_400_000)),
         ] {
-            for (id, class) in [(2, class), (3, other)] {
-                world.rows.insert(
-                    RowKey {
-                        relation: site.relation.relation,
-                        id: Id::from_bytes([id; 32]),
-                    },
-                    Row {
-                        existence: public.clone(),
-                        fields: [
-                            (FieldId(0), datum(Data::Bytes(Bytes(instance.to_vec())))),
-                            (
-                                FieldId(1),
-                                datum(Data::Bytes(Bytes(site.call_site.0.to_vec()))),
-                            ),
-                            (FieldId(3), datum(Data::Int(class.into()))),
-                            (FieldId(6), datum(Data::Int(10_000))),
-                        ]
-                        .into(),
-                    },
-                );
+            if time == 12 {
+                let day = crate::connectors::Counted::Day { unattended: false };
+                let space = PrincipalId([3; 32]);
+                effects.rates().add(day, space, (12_000, 86_400_000), 3);
             }
             policy.time = time;
             let (session, _) = policy.session(&link_member(1), 0, &labels).unwrap();
@@ -2248,9 +2248,17 @@ export const Note=pattern((_s:PatternState<{}>)=>{
                 &classes,
                 &session,
                 &effects,
-                &|_| true,
+                Some(Askers {
+                    roles: roles.clone(),
+                    people: vec![creator],
+                    payer: crate::connectors::Payer {
+                        person: payer,
+                        space: [3; 32],
+                        unattended: false,
+                    },
+                }),
             ));
-            assert_eq!(requests.expiry(&world).0, end);
+            assert_eq!(requests.expiry().0, end);
             world.requests = Some(requests.clone());
             let query = plan.views[&view].query;
             let row = Evaluator::new(
@@ -2279,7 +2287,7 @@ export const Note=pattern((_s:PatternState<{}>)=>{
             &self,
             _: RuleId,
             _: &commonfabric_core_exec::outbox::native::Request,
-            _: &LabelDictionary,
+            _: &mut LabelDictionary,
         ) -> Result<commonfabric_core_exec::outbox::DerivedRequestKey, &'static str> {
             Ok(self.0)
         }
@@ -2289,7 +2297,7 @@ export const Note=pattern((_s:PatternState<{}>)=>{
             _: commonfabric_core_exec::requests::Asked,
             _: &World,
             _: &LabelDictionary,
-        ) -> Result<(), &'static str> {
+        ) -> Result<(), std::borrow::Cow<'static, str>> {
             panic!("the response is stored")
         }
 

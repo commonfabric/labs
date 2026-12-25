@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use commonfabric_core_exec::{cfc::Session, eval::Evaluator};
 use commonfabric_core_ir::plan::*;
-use commonfabric_core_kernel::{Clearance, LabelDictionary, TimedLabel};
+use commonfabric_core_kernel::{Clearance, LabelDictionary, Recipient, TimedLabel};
 use commonfabric_core_oplib::{Fuel, profile::BootstrapLibraryOp as Profile};
 use commonfabric_core_reference::plan_exec as oracle;
 use commonfabric_core_testgen::{
@@ -171,6 +171,11 @@ macro_rules! adapter {
 
             fn world(catalog: &Catalog, state: &State) -> World {
                 let label = |index: &usize| catalog.labels[*index].clone();
+                // Both kinds of services occur, because some ceilings are public.
+                let recipient = |ceiling: &TimedLabel| match *ceiling == catalog.labels[0] {
+                    true => Recipient::Everyone,
+                    false => Recipient::Service,
+                };
                 let key = |(relation, id): &(RelationId, _)| RowKey {
                     relation: *relation,
                     id: *id,
@@ -181,7 +186,7 @@ macro_rules! adapter {
                         EmbeddingBinding {
                             model: MODEL.0,
                             dimension: MODEL.1,
-                            ceiling: label(&catalog.embedding.0),
+                            recipient: recipient(&label(&catalog.embedding.0)),
                             response: label(&catalog.embedding.1),
                         },
                     )]
@@ -213,11 +218,15 @@ macro_rules! adapter {
                     ..Default::default()
                 };
                 for (target, ceiling) in &catalog.ceilings {
+                    if let Target::Effect(id) = *target {
+                        world.services.insert(id, recipient(&label(&ceiling.label)));
+                        continue;
+                    }
                     let destination = match *target {
                         Target::Field(relation, field) => Destination::Field(relation, field),
                         Target::Membership(relation) => Destination::Membership(relation),
                         Target::Handler(id) => Destination::Handler(id),
-                        Target::Effect(id) => Destination::Effect(id),
+                        Target::Effect(_) => unreachable!(),
                         Target::Member(interface, verb) => Destination::Member(interface, verb),
                         Target::Verb(id) => Destination::Verb(id),
                         Target::Collection(id) => Destination::Collection(id),

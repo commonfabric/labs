@@ -395,7 +395,7 @@ impl Live {
             // Keep what runs as a person pinned to the triggering event.
             if self.core.store().holds_issues(batch)? {
                 let holder = Holder::Batch(batch, target.instance);
-                restore::release_creator_issues(self.core.store().path(), holder)?;
+                restore::release_issues(self.core.store().path(), holder, None)?;
             }
             self.application.issue_deadlines.remove(&ingress);
             let mut store = self.core.into_store()?;
@@ -539,7 +539,7 @@ impl Live {
         }
         if !self.core.store().queued_issues(cause.id)?.is_empty() {
             let holder = Holder::Cause(cause.id);
-            restore::release_creator_issues(self.core.store().path(), holder)?;
+            restore::release_issues(self.core.store().path(), holder, None)?;
         }
         // A newer projection may have withdrawn a deferred candidate. One of
         // an instance that did not run stays.
@@ -588,11 +588,12 @@ impl Live {
     }
 
     /// Settles what is left of `causes`, which a later change of the same space
-    /// has replaced (VIEW-95). The evaluation for that change sends the events of
-    /// the creators that they still held back.
+    /// has replaced (VIEW-95). The evaluation for that change sends the events that
+    /// they still held back for a creator, or for the `writer` of that change.
     pub(in crate::directory) fn replace_causes(
         mut self,
         causes: &[PendingRule],
+        writer: &RuleWriter,
         settings: &CreationPolicy,
     ) -> HostResult<Self> {
         for cause in causes {
@@ -600,7 +601,7 @@ impl Live {
                 continue;
             }
             let holder = Holder::Cause(cause.id);
-            restore::release_creator_issues(self.core.store().path(), holder)?;
+            restore::release_issues(self.core.store().path(), holder, Some(writer))?;
             let remaining = self.core.store().queued_issues(cause.id)?;
             self = self.refuse_issues(cause, remaining, settings)?;
         }
@@ -754,28 +755,32 @@ impl Live {
         actor: PrincipalId,
         (instance, installed): ([u8; 32], &InstancePlan),
         rule: RuleId,
+        (payer, unattended): (PrincipalId, bool),
         whole: bool,
     ) -> Option<(Projection, Result<Sent, Failure>)> {
         let named = (!whole)
             .then(|| crate::exec_core::cursor::rule(&installed.plan, rule))
             .flatten();
-        let mut projected = match peer {
-            Some(peer) => {
-                let windows = Default::default();
-                self.projection_of(peer, instance, installed, false, named, &windows, None)
-            }
-            None => {
-                let labels = &mut LabelDictionary::new();
-                let execution = self.execution();
-                execution.project_with(actor, None, instance, installed, false, labels, named)
-            }
-        }?;
+        let windows = Default::default();
+        let mut execution = self.execution();
+        execution.windows = peer.map(|_| &windows);
+        // What the rule reads counts for the chain that led to it.
+        execution.began = Some(payer);
+        execution.unattended = unattended;
+        let actor = peer.map_or(actor, |peer| peer.session.principal);
+        let labels = &mut LabelDictionary::new();
+        let mut projected =
+            execution.project_with(actor, peer, instance, installed, false, labels, named)?;
+        if let Some(peer) = peer {
+            let trail = Trail::new(instance);
+            projected = self.compose_projection(peer, installed, false, projected, &trail)?;
+        }
         let session = projected
             .policy
             .session(&projected.session, 0, &projected.labels);
         let (caller, _) = session.ok()?;
         if let Some(requests) = &projected.requests {
-            requests.wait_over_rate();
+            requests.wait_for_requests();
         }
         let sent = issues::trigger(
             verified,
@@ -824,6 +829,11 @@ impl Live {
         let source = local.as_ref().map(|scan| scan.batch);
         let causer = local.as_ref().map(|scan| scan.writer.clone());
         let causer = causer.or_else(|| remote.as_ref().map(|remote| remote.writer.clone()));
+        // Requests count for this person also after their session has ended.
+        let payer = causer.as_ref().map_or(began, |writer| writer.actor);
+        let unattended = causer
+            .as_ref()
+            .map_or(began == NOBODY, RuleWriter::is_unattended);
         let mut retry = None;
         let plan = &installed.plan;
         let verified = plan.verified();
@@ -902,8 +912,17 @@ impl Live {
                 let others = self.application.remote_dependencies.take();
                 let rows = binding::Reader::with_snapshot(&self.reader, time, || {
                     let place = (instance, installed);
-                    let evaluate =
-                        |whole| self.rule_events(&verified, peer, actor, place, id, whole);
+                    let evaluate = |whole| {
+                        self.rule_events(
+                            &verified,
+                            peer,
+                            actor,
+                            place,
+                            id,
+                            (payer, unattended),
+                            whole,
+                        )
+                    };
                     let rows = evaluate(false);
                     if crate::exec_core::cursor::check_loads() {
                         let [some, all] = [&rows, &evaluate(true)].map(|rows| {
@@ -1027,6 +1046,8 @@ impl Live {
                         peer,
                         consumer: Consumer::Rule(id.0.into()),
                         cause: Some(began),
+                        payer: Some(payer),
+                        unattended,
                     };
                     let (sent, held);
                     (self, sent, held) =
@@ -1165,6 +1186,7 @@ impl Live {
                             .is_some_and(|verb| settings.reviews(installed.hash, verb));
                         let mut observed = shape.clone();
                         let before = self.application.busy_sources.take();
+                        let mut over_rate = None;
                         let prepared = if let Some((reason, label)) = &refused {
                             observed = label.clone();
                             Err(*reason)
@@ -1177,7 +1199,9 @@ impl Live {
                         } else if depth > HOP_LIMIT {
                             Err(ReasonClass::Budget)
                         } else {
-                            let execution = self.execution();
+                            let mut execution = self.execution();
+                            execution.began = Some(payer);
+                            execution.unattended = unattended;
                             let prepared = execution.run(
                                 Input::Issue(peer, id, marker, &arg, &projected.labels),
                                 installed,
@@ -1187,6 +1211,7 @@ impl Live {
                                 &self.application.effects,
                             );
                             observed = execution.used.refusal(&shape, user.clone())?;
+                            over_rate = execution.over_rate.get();
                             prepared
                         };
                         let busy = self.application.busy_sources.replace(before);
@@ -1200,6 +1225,17 @@ impl Live {
                             break;
                         }
                         self.application.busy_sources.get_mut().extend(busy);
+                        // Like an event over the rate of its rule, this one is
+                        // kept for a later interval.
+                        if let Some(at) = over_rate {
+                            self.application.reserved()?.release(&entry);
+                            *used -= 1;
+                            if let Some(scan) = local.as_mut() {
+                                scan.deferred.insert(target.encode());
+                            }
+                            retry = retry.into_iter().chain([at]).min();
+                            break;
+                        }
                         let mut store = self.core.into_store()?;
                         let class = LabelStore::open(&store)?
                             .write(&mut store, |tx| tx.intern_class_shape(&shape))?;

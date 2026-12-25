@@ -7,8 +7,11 @@ use std::{collections::BTreeMap, fs, path::PathBuf, sync::OnceLock};
 
 use commonfabric_core_exec::{
     demand::Consumer,
-    outbox::{Failure, OutboxCheck, OutboxResponse, RequestId, SinkSpec, State, derived::*},
+    outbox::{
+        Failure, OutboxCheck, OutboxResponse, Recipient, RequestId, SinkSpec, State, derived::*,
+    },
 };
+use commonfabric_core_identity::MlDsa65Did;
 use commonfabric_core_ir::plan::{
     Constant, ExecutablePlan, Literal, decode_hashed_executable, executable_hash,
 };
@@ -18,9 +21,9 @@ use commonfabric_core_kernel::{
 use commonfabric_core_store::{
     binding::{Row, Store},
     events::{AdmissionConfig, EventAdmission, EventTarget, PrincipalId},
-    labels::{Grant, LabelStore},
+    labels::LabelStore,
     members::{Role, Subject},
-    outbox::{Egress, Outbox},
+    outbox::{Egress, Outbox, Request},
     schema::Value,
     sequencer::{BatchReport, QueuedEvent},
 };
@@ -28,7 +31,6 @@ use commonfabric_core_store::{
 const INSTANCE: [u8; 32] = [5; 32];
 const SINK: [u8; 32] = [6; 32];
 const WRITER: PrincipalId = PrincipalId([1; 32]);
-const GRANT: [u8; 32] = [7; 32];
 
 struct Temp(PathBuf);
 impl Temp {
@@ -72,14 +74,29 @@ fn demand(id: u8) -> Demand {
         row: [0; 32],
     }
 }
+fn clearance(id: u8, now: u64) -> Clearance {
+    Clearance::new(
+        &make_principal(now / 1000, &[user(id)]),
+        &[],
+        Default::default(),
+    )
+}
 fn subject(_: &[u8; 32]) -> String {
     "writer".into()
 }
-fn private() -> Atom {
-    Atom::Service("private".into())
+fn user(id: u8) -> Atom {
+    Atom::User(MlDsa65Did::from_digest([id; 32]).to_string())
 }
-fn source() -> Atom {
-    Atom::Service("source".into())
+/// The people who may read the classes 1 and 2.
+fn private() -> Vec<Atom> {
+    [1, 3, 4, 5].map(user).into()
+}
+fn asking(id: u8) -> Asking {
+    let person = PrincipalId([id; 32]);
+    Asking {
+        person,
+        payer: person,
+    }
 }
 fn integrity() -> IntegrityAtom {
     IntegrityAtom::PolicyCertified {
@@ -127,11 +144,15 @@ impl Fixture {
         store
             .set_member(Subject::Principal(WRITER), Some(Role::Owner))
             .unwrap();
+        for id in 2..=5 {
+            let reader = Subject::Principal(PrincipalId([id; 32]));
+            store.set_member(reader, Some(Role::Reader)).unwrap();
+        }
         let mut labels = LabelStore::open(&store).unwrap();
         labels
             .write(&mut store, |tx| {
                 let restricted = Label {
-                    confidentiality: vec![vec![private()]],
+                    confidentiality: vec![private()],
                     ..Default::default()
                 };
                 assert_eq!(tx.intern_class(restricted.clone())?, 1);
@@ -145,34 +166,26 @@ impl Fixture {
                     })?,
                     2
                 );
-                tx.record_grant(Grant {
-                    id: GRANT,
-                    kind: "send".into(),
-                    resource: SINK,
-                    grantee: Atom::User(subject(&WRITER.0)),
-                    deadline: None,
-                })
+                Ok(())
             })
             .unwrap();
         let sinks = BTreeMap::from([(
             SINK,
             SinkSpec {
                 sink_id: SINK,
-                ceiling: vec![vec![private()]],
                 integrity: vec![integrity()],
-                response_confidentiality: vec![vec![source()]],
                 repeatable: true,
                 idempotent: true,
                 max_retries: 0,
+                max_requests: 64,
                 max_response_bytes: 1024,
+                recipient: Recipient::Service,
             },
         )]);
         let binding = Binding {
             sink_id: SINK,
             parameters: embedding_parameters([7; 32], 256),
             allow_demand: true,
-            payer: Some(PayerConfig::Viewer),
-            grant: GRANT,
             expires_at_ms: 1_000_000,
             debounce_ms: 0,
             max_requests: 64,
@@ -198,13 +211,8 @@ impl Fixture {
     }
 
     fn ask(&mut self, id: u8, class: u32, payload: &[u8], now: u64) {
-        self.rule.demand(
-            demand(id),
-            PrincipalId([id; 32]),
-            class,
-            payload.to_vec(),
-            now,
-        );
+        self.rule
+            .demand(demand(id), asking(id), class, payload.to_vec(), now);
     }
 
     fn event(&self, time: i64) -> QueuedEvent {
@@ -225,26 +233,13 @@ impl Fixture {
         self.ingress += 1;
         let event = self.event(time);
         self.rule
-            .fire(
-                &mut self.outbox,
-                &OutboxCheck {
-                    sinks: &self.sinks,
-                    subject,
-                },
-                event,
-            )
+            .fire(&mut self.outbox, &OutboxCheck { sinks: &self.sinks }, event)
             .unwrap()
     }
 
     fn read(&self, id: u8, class: u32, now: u64) -> Option<DerivedState> {
         self.rule
-            .read(
-                &self.outbox,
-                demand(id),
-                class,
-                &make_principal(now / 1000, &[private(), source()]),
-                now,
-            )
+            .read(&self.outbox, demand(id), class, &clearance(id, now), now)
             .unwrap()
     }
 
@@ -296,6 +291,7 @@ impl Fixture {
         let request = self.outbox.request(id).unwrap().unwrap();
         let mut event = self.event(time);
         event.ingress = self.outbox.response(id).unwrap().unwrap().ingress;
+        event.principal = request.principal.0;
         event.target = EventTarget {
             instance: INSTANCE,
             handler: self.site.receiver,
@@ -303,8 +299,8 @@ impl Fixture {
         }
         .encode();
         let report = self
-            .rule
-            .receive_with_firings(&mut self.outbox, event, &[], lost)
+            .site
+            .receive(&mut self.outbox, event, &[], lost)
             .unwrap();
         assert_eq!(report.accepted, 1);
     }
@@ -343,13 +339,11 @@ fn a_shorter_interval_of_an_installed_plan_counts_as_one_minute() {
 #[test]
 fn standing_embedding_advances_only_the_sole_readers_partition() {
     use commonfabric_core_exec::effects::embed::{EmbeddingBinding, EmbeddingIndex, EmbeddingText};
-    use commonfabric_core_identity::MlDsa65Did;
     use commonfabric_core_ir::identity::Id;
 
     let mut f = Fixture::new();
     let alice = MlDsa65Did::from_digest([2; 32]);
     let audience = vec![vec![Atom::User(alice.to_string())]];
-    f.sinks.get_mut(&SINK).unwrap().ceiling = audience.clone();
     let class = LabelStore::open(f.outbox.store())
         .unwrap()
         .write(f.outbox.store_mut(), |tx| {
@@ -364,7 +358,6 @@ fn standing_embedding_advances_only_the_sole_readers_partition() {
         model_id: [7; 32],
         dimension: 256,
     };
-    f.binding.payer = Some(PayerConfig::Installer(WRITER));
     let mut index = EmbeddingIndex::new(f.site.clone(), model, f.binding.clone()).unwrap();
     let text = EmbeddingText {
         position: 1,
@@ -374,15 +367,13 @@ fn standing_embedding_advances_only_the_sole_readers_partition() {
     };
     let positions = |f: &Fixture| f.outbox.store().read(|s| s.image_positions()).unwrap();
     let before = positions(&f);
-    let event = f.event(1);
+    let mut event = f.event(1);
+    event.principal = [2; 32];
     let report = index
         .write(
             [(Id::from_bytes([3; 32]), Some(text))],
             &mut f.outbox,
-            &OutboxCheck {
-                sinks: &f.sinks,
-                subject,
-            },
+            &OutboxCheck { sinks: &f.sinks },
             event,
         )
         .unwrap();
@@ -397,7 +388,7 @@ fn standing_embedding_advances_only_the_sole_readers_partition() {
         .read(|s| s.partition_principal(row.partition))
         .unwrap();
     assert_eq!(owner, Some(alice.digest()));
-    assert_eq!(row.fields[&7], Value::Bytes(WRITER.0.to_vec()));
+    assert_eq!(row.fields[&7], Value::Bytes(vec![2; 32]));
     let after = positions(&f);
     assert_eq!(after.space_position, before.space_position);
     assert!(after.partitions.get(&row.partition) > before.partitions.get(&row.partition));
@@ -505,18 +496,11 @@ fn viewers_share_within_a_class_and_cannot_cross_classes() {
             matches!(f.read(id,class,3),Some(DerivedState::Ready{payload_bytes,..}) if payload_bytes==[value])
         );
         assert_eq!(f.read(id, 1 - class, 3), None);
-        assert_eq!(
-            f.rule
-                .read(
-                    &f.outbox,
-                    demand(id),
-                    class,
-                    &make_principal(0, &[private()]),
-                    3
-                )
-                .unwrap(),
-            None
-        );
+        // Whoever may not read the request does not read its answer.
+        let read = f
+            .rule
+            .read(&f.outbox, demand(id), class, &clearance(6, 0), 3);
+        assert_eq!(read.unwrap().is_some(), class == 0);
     }
 }
 
@@ -605,28 +589,29 @@ fn debounces_ten_changes_and_never_displays_a_superseded_result() {
 }
 
 #[test]
-fn refuses_missing_payer_and_disabled_or_non_repeatable_sinks() {
+fn refuses_disabled_and_non_repeatable_sinks_and_what_a_person_may_not_send() {
     for case in 0..4 {
         let mut f = Fixture::new();
         match case {
-            0 => f.binding.payer = None,
-            1 => f.binding.allow_demand = false,
-            2 => f.sinks.get_mut(&SINK).unwrap().repeatable = false,
-            _ => f.sinks.get_mut(&SINK).unwrap().ceiling.clear(),
+            0 => f.binding.allow_demand = false,
+            1 => f.sinks.get_mut(&SINK).unwrap().repeatable = false,
+            2 => f.sinks.get_mut(&SINK).unwrap().recipient = Recipient::Everyone,
+            _ => {}
         }
         f.reset();
-        f.ask(1, 1, b"value", 0);
+        f.rule.demand(
+            demand(1),
+            asking(if case == 3 { 2 } else { 1 }),
+            1,
+            b"value".to_vec(),
+            0,
+        );
         assert!(f.fire(0).outbox.is_empty());
         assert!(f.rows().is_empty());
-        let failure = if case == 0 {
-            DerivedFailure::MissingPayer
-        } else {
-            DerivedFailure::Sink(Failure::Denied)
-        };
         assert_eq!(
             f.read(1, 1, 0),
             Some(DerivedState::Failed {
-                failure,
+                failure: DerivedFailure::Sink(Failure::Denied),
                 received_at_ms: 0
             })
         );
@@ -634,20 +619,50 @@ fn refuses_missing_payer_and_disabled_or_non_repeatable_sinks() {
 }
 
 #[test]
-fn refused_grant_rolls_back_pending_and_outbox() {
+fn a_reader_asks_and_the_answer_of_a_sent_request_needs_nobody() {
     let mut f = Fixture::new();
-    f.binding.grant = [0; 32];
-    f.reset();
-    f.ask(1, 0, b"x", 0);
-    let report = f.fire(0);
-    assert_eq!(report.refused, 1);
-    assert!(report.outbox.is_empty());
+    let reader = PrincipalId([3; 32]);
+    // Without declared readers, only the member list says who may read it.
+    f.ask(3, 0, b"x", 0);
+    let id = f.fire(0).outbox[0].idempotency_key;
+    let request = f.outbox.request(id).unwrap().unwrap();
+    assert_eq!(request.principal, reader);
+    let check = OutboxCheck { sinks: &f.sinks };
+    check.verify(f.outbox.store(), &request, 0).unwrap();
+
+    let member = Subject::Principal(reader);
+    f.outbox.store_mut().set_member(member, None).unwrap();
+    // An attempt that failed changes nothing about it.
+    for attempt in [0, 1] {
+        let request = Request {
+            attempt,
+            ..request.clone()
+        };
+        let refused = check.verify(f.outbox.store(), &request, 0);
+        assert!(matches!(refused, Err(Failure::Canceled)));
+    }
+    f.settle(id, OutboxResponse::Ok(b"done".to_vec()), 1);
+    assert!(matches!(f.read(3, 0, 1), Some(DerivedState::Ready { .. })));
+}
+
+/// Two people may read what a page asks, and share its request. The one who asked
+/// first loses access after an attempt has failed, and the other one asks again.
+#[test]
+fn a_shared_request_goes_on_for_the_next_reader() {
+    let mut f = Fixture::new();
+    f.ask(3, 0, b"x", 0);
+    let first = f.fire(0).outbox[0].idempotency_key;
+    f.reserve(first, 1);
+    f.settle(first, OutboxResponse::Error(Failure::Canceled), 2);
     assert!(f.rows().is_empty());
-    assert!(f.outbox.ready().unwrap().is_empty());
+    f.ask(1, 0, b"x", 1000);
+    let second = f.fire(1000).outbox[0].idempotency_key;
+    let request = f.outbox.request(second).unwrap().unwrap();
+    assert_eq!(request.principal, PrincipalId([1; 32]));
 }
 
 #[test]
-fn one_batch_for_fifty_rows_with_separate_rate_limits_per_class() {
+fn one_batch_for_fifty_rows_with_separate_rate_limits_per_person() {
     let mut f = Fixture::new();
     f.binding.max_requests = 50;
     f.site.freshness_interval_ms = None;
@@ -658,7 +673,7 @@ fn one_batch_for_fifty_rows_with_separate_rate_limits_per_class() {
                 row: [id; 32],
                 ..demand(1)
             },
-            WRITER,
+            asking(1),
             0,
             vec![id],
             0,
@@ -673,11 +688,12 @@ fn one_batch_for_fifty_rows_with_separate_rate_limits_per_class() {
         ),
         (1, 50, 50)
     );
-    f.ask(2, 0, b"blocked", 1);
+    // The limit holds for all labels of the person, and not for anybody else.
+    f.ask(1, 1, b"blocked", 1);
     f.ask(3, 1, b"allowed", 1);
     assert_eq!(f.fire(1).outbox.len(), 1);
     assert!(matches!(
-        f.read(2, 0, 1),
+        f.read(1, 1, 1),
         Some(DerivedState::Failed {
             failure: DerivedFailure::Budget,
             ..
@@ -688,7 +704,7 @@ fn one_batch_for_fifty_rows_with_separate_rate_limits_per_class() {
 }
 
 #[test]
-fn settled_rows_join_confidentiality_and_replace_author_integrity_even_on_error() {
+fn settled_rows_keep_the_readers_and_replace_author_integrity_even_on_error() {
     let mut f = Fixture::new();
     f.ask(4, 2, b"private", 0);
     f.ask(5, 2, b"error", 0);
@@ -710,10 +726,10 @@ fn settled_rows_join_confidentiality_and_replace_author_integrity_even_on_error(
     let Some(DerivedState::Ready { response_label, .. }) = f.read(4, 2, 1) else {
         panic!()
     };
-    assert_eq!(response_label.integrity, vec![integrity()]);
-    for atom in [private(), source()] {
-        assert!(response_label.confidentiality.contains(&vec![atom]))
-    }
+    assert_eq!(response_label.integrity(), [integrity()]);
+    let mut readers = private();
+    readers.sort();
+    assert_eq!(response_label.confidentiality(), [readers]);
     let labels = LabelStore::open(f.outbox.store()).unwrap();
     let floor = Clearance::new(
         &make_principal(1, &[]),
@@ -763,7 +779,7 @@ fn evaluated_embedding_projects_the_bound_request_and_its_digest() {
     let session = Session::authenticated(
         Text::from("viewer"),
         labels.public(),
-        Clearance::new(&make_principal(0, &[private()]), &[], classes.position()),
+        Clearance::new(&make_principal(0, &private()), &[], classes.position()),
         vec![],
         vec![],
         0,
@@ -773,7 +789,7 @@ fn evaluated_embedding_projects_the_bound_request_and_its_digest() {
     let eval = Evaluator::new(&verified, &world, &session, &identity, &inputs, &authority);
     let private_label = labels
         .intern(Label {
-            confidentiality: vec![vec![private()]],
+            confidentiality: vec![private()],
             ..Default::default()
         })
         .unwrap();
@@ -784,7 +800,7 @@ fn evaluated_embedding_projects_the_bound_request_and_its_digest() {
         text: Datum::new(RuntimeValue::Text(Text::from("hello")), private_label),
     };
     f.rule
-        .demand_from_read(demand(1), WRITER, input, &eval, &mut labels, &classes)
+        .demand_from_read(demand(1), asking(1), input, &eval, &mut labels, &classes)
         .unwrap();
     let report = f.fire(0);
     assert_eq!(report.outbox[0].payload, b"hello");
@@ -796,15 +812,18 @@ fn evaluated_embedding_projects_the_bound_request_and_its_digest() {
 }
 
 #[test]
-fn space_payer_and_sink_charge_limit_are_explicit() {
+fn people_who_count_as_one_share_the_charge_limit() {
     let mut f = Fixture::new();
-    f.binding.payer = Some(PayerConfig::SpaceBudget([42; 32]));
     f.binding.charge_per_request = 5;
     f.binding.charge_limit = 9;
     f.reset();
-    f.ask(1, 0, b"one", 0);
+    let visitor = |id| Asking {
+        payer: PrincipalId([42; 32]),
+        ..asking(id)
+    };
+    f.rule.demand(demand(1), visitor(1), 0, b"one".to_vec(), 0);
     f.fire(0);
-    f.ask(2, 0, b"two", 1);
+    f.rule.demand(demand(2), visitor(2), 0, b"two".to_vec(), 1);
     assert!(f.fire(1).outbox.is_empty());
     assert_eq!(
         f.read(2, 0, 1),

@@ -23,7 +23,6 @@ use commonfabric_core_store::{
     schema::{RelationKey, Value},
     sequencer::{BatchOptions, EventOverlay, OverlayView, Sequencer},
 };
-use std::collections::BTreeSet;
 
 /// The destination is a local instance of the bundled requests plan.
 /// Workers sign requests on behalf of the originating person.
@@ -269,12 +268,14 @@ impl RequestWrite {
 }
 
 impl Registry {
-    /// Binds a non-repeatable effect to a recoverable, single-insert queue.
+    /// Delivers the requests of the effects with this `name` to a recoverable,
+    /// single-insert queue. Without a queue, a request for an agent is refused.
     pub fn register_harness(
         &mut self,
+        name: &str,
+        lifetime: Duration,
         spec: SinkSpec,
         target: Harness,
-        bindings: Vec<SinkBinding>,
     ) -> HostResult<()> {
         if spec.repeatable
             || !spec.idempotent
@@ -287,7 +288,7 @@ impl Registry {
             return Err("Invalid harness binding".into());
         }
         let id = spec.sink_id;
-        self.register_sites(spec, bindings)?;
+        self.name(name, lifetime, spec)?;
         self.harnesses.insert(id, target);
         Ok(())
     }
@@ -383,10 +384,7 @@ impl Registry {
         {
             return Ok(Err(ReasonClass::NotFound));
         }
-        let check = OutboxCheck {
-            sinks: &self.specs,
-            subject: did,
-        };
+        let check = OutboxCheck { sinks: &self.specs };
         if own {
             // `harness` inserts a missing row while its request is reserved,
             // and the response reads the result's label from this row.
@@ -436,7 +434,8 @@ impl OutboxDispatcher {
             let Some(r) = self.outbox.request(id)? else {
                 return Ok(false);
             };
-            if r.state != State::Reserved || !registry.is_harness(&r.sink_id) {
+            let gone = !registry.specs().contains_key(&r.sink_id);
+            if !gone && (r.state != State::Reserved || !registry.is_harness(&r.sink_id)) {
                 return Ok(false);
             }
             *deadline = Some(deadline.map_or(r.expires_at_ms, |d| d.min(r.expires_at_ms)));
@@ -499,10 +498,7 @@ impl OutboxDispatcher {
         mut request: Request,
         now: i64,
     ) -> HostResult<bool> {
-        let check = OutboxCheck {
-            sinks: &self.sinks,
-            subject: did,
-        };
+        let check = OutboxCheck { sinks: &self.sinks };
         if let Err(reason) = check.verify(self.outbox.store(), &request, now) {
             self.outbox
                 .settle(&request, OutboxResponse::Error(reason))?;

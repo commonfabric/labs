@@ -118,18 +118,26 @@ impl EventOutcome {
     }
 
     /// This outcome with the class of [`ReasonClass::recorded`], if that is
-    /// another class than the one that the sender is told.
+    /// another class than the one that the sender is told. The release before
+    /// does not know the limit `daily-calls`, so the log has `budget` alone.
     pub(crate) fn recorded(&self) -> Option<Self> {
-        let class = match self {
-            Self::Refused(RefusalReason::Denied(reason)) => reason.class(),
+        let reason = match self {
+            Self::Refused(RefusalReason::Denied(reason)) => reason,
             Self::Invocation { receipt, .. } => match &receipt.disposition {
-                Disposition::Refused { reason } => reason.class(),
+                Disposition::Refused { reason } => reason,
                 _ => return None,
             },
             _ => return None,
         };
-        let recorded = class.recorded();
-        if recorded == class {
+        let recorded = reason.class().recorded();
+        let new_limit = matches!(
+            reason.detail(),
+            Some(Detail::Limit {
+                limit: Limit::DailyCalls,
+                ..
+            })
+        );
+        if recorded == reason.class() && !new_limit {
             return None;
         }
         let reason = RefusalReason::class(recorded);

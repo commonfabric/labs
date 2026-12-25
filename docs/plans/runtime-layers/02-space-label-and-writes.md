@@ -124,9 +124,10 @@ limit until change 3 of plan 14.
 role cannot read the space. Until
 change 4, the callers of `members_label` replace `Space(here)` by the list of
 people, also inside a clause with alternatives: `User(Ana) or Space(here)`
-becomes Ana or one of the list. Whichever of this change and plan 6, change 2a
-lands second removes the condition of plan 6, change 1, that an `everyone`
-service takes requests only from a space that everybody may read.
+becomes Ana or one of the list. This change also removes the condition of
+EFFECT-2 that an `everyone` service takes requests only from a space that
+everybody may read (`SinkSpec::serves`). `may_send` still compares the label of
+the value with everyone.
 
 _Exported policies:_ `resolve` takes the space of the instance as an argument
 that cannot be missing. `Space(here)` and the `PolicyRef.space` of an exported

@@ -219,6 +219,7 @@ fn call_29_every_bound_round_trips_with_its_value() {
         "hops",
         "call-depth",
         "value-depth",
+        "daily-calls",
     ];
     assert_eq!(call::Limit::ALL.map(call::Limit::name), names);
     for (code, limit) in call::Limit::ALL.into_iter().enumerate() {

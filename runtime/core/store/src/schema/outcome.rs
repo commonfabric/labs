@@ -324,10 +324,12 @@ pub enum Limit {
     Hops = 6,
     CallDepth = 7,
     ValueDepth = 8,
+    /// Paid requests of a space in a day (EFFECT-87).
+    DailyCalls = 9,
 }
 
 impl Limit {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::EventBytes,
         Self::Fuel,
         Self::CommitPages,
@@ -337,6 +339,7 @@ impl Limit {
         Self::Hops,
         Self::CallDepth,
         Self::ValueDepth,
+        Self::DailyCalls,
     ];
 
     /// The static identifier used by text presentation surfaces.
@@ -351,6 +354,7 @@ impl Limit {
             Self::Hops => "hops",
             Self::CallDepth => "call-depth",
             Self::ValueDepth => "value-depth",
+            Self::DailyCalls => "daily-calls",
         }
     }
 }

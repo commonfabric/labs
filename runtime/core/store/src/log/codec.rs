@@ -399,9 +399,27 @@ mod recorded_class_tests {
         log::RefusalReason,
         schema::{
             Role,
-            outcome::{ReasonClass, Unsupported},
+            outcome::{Detail, Limit, Reason, ReasonClass, Unsupported},
         },
     };
+
+    /// The server before EFFECT-87 does not open a log with a limit that it does
+    /// not know.
+    #[test]
+    fn a_verdict_states_no_limit_that_earlier_servers_cannot_read() {
+        let reason = |limit| {
+            let detail = Detail::Limit { limit, value: 1000 };
+            EventOutcome::Refused(RefusalReason::Denied(Reason::detailed(detail)))
+        };
+        let told = reason(Limit::DailyCalls);
+        let class = EventOutcome::Refused(RefusalReason::class(ReasonClass::Budget));
+        assert_eq!(told.encode().unwrap(), class.encode().unwrap());
+        let known = reason(Limit::EventBytes);
+        assert_eq!(
+            EventOutcome::decode(&known.encode().unwrap()).unwrap(),
+            known
+        );
+    }
 
     #[test]
     fn a_verdict_states_a_class_that_earlier_servers_read_and_reads_every_class() {
