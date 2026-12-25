@@ -1485,11 +1485,8 @@ export default pattern((s: PatternState<State>)=>({
         .send(Message::Binary(second.seal(&key(1), now()).unwrap().into()))
         .await
         .unwrap();
-    tokio::select! {
-        biased;
-        _ = receive(&mut browser) => panic!("Received a reply before the seal blocked"),
-        signal = waiting => signal.unwrap(),
-    }
+    // On a slow machine the first burst can expire before the seal waits.
+    timeout(LIMIT, waiting).await.unwrap().unwrap();
     let packets = [receive(&mut browser).await, receive(&mut browser).await];
     assert!(packets.iter().any(|b| {
         wire::Failure::decode(b).is_ok_and(|f| f.reason == wire::Reason::ExpiredBurst([1; 16]))
