@@ -1132,13 +1132,10 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   `RequiresIntegrity<Kind, Reviewed>[]` under `skip` holds the reviewed
   kinds only. A pattern that a view applies shows nothing at its position
   where the view gives its input a value without `R`, and the rest of the
-  view is shown. `undefined` is such a value where the view gives it. An
-  input that the view leaves out (LANG-54) has no value, so the pattern is
-  shown and reads `undefined`, which carries no integrity.
-  `hasIntegrity<R>(value)` is the guard for a reader that wants both cases:
-  it is true when the value carries `R`, and where it is true the value's
-  type is `Integrity<T, R>`. Its spelling is a placeholder. This requirement
-  is proposed with LABEL-92.
+  view is shown. `hasIntegrity<R>(value)` is the guard for a reader that
+  wants both cases: it is true when the value carries `R`, and where it is
+  true the value's type is `Integrity<T, R>`. Its spelling is a
+  placeholder. This requirement is proposed with LABEL-92.
 - **LANG-92.** A value that is not available (VIEW-79) is read only through
   a guard: `isPending`, `isSyncing`, `isRefused`, `hasError`, and
   `isObsolete`, each a type guard over a value of any type, with `message`

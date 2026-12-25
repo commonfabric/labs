@@ -1536,7 +1536,7 @@ impl Read<'_, '_> {
                     };
                     self.known(array)?;
                     let declaration = &self.evaluator.plan.inputs[input];
-                    if !self.meets_integrity(self.input_integrity(*input)?, array)? {
+                    if !self.meets_integrity(declaration.requires_integrity, array)? {
                         return Err(Refusal::Refused);
                     }
                     // The optional discriminator controls whether there can be rows.
@@ -2441,15 +2441,13 @@ impl Read<'_, '_> {
         {
             return Ok(None);
         }
-        self.input_integrity(input)
-    }
-
-    fn input_integrity(&self, input: InputId) -> Result<Option<PolicyId>, Refusal> {
-        if self.evaluator.world.left_out.contains(&input) {
-            return Ok(None);
-        }
-        let declared = self.evaluator.plan().inputs.get(&input);
-        Ok(declared.ok_or(Refusal::InvalidInput)?.requires_integrity)
+        Ok(self
+            .evaluator
+            .plan()
+            .inputs
+            .get(&input)
+            .ok_or(Refusal::InvalidInput)?
+            .requires_integrity)
     }
 
     fn meets_integrity(

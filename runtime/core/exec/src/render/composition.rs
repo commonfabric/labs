@@ -468,18 +468,10 @@ impl Frame<'_> {
         };
         let verified = child.installed.verified();
         let plan = verified.executable();
-        // A value below what the child requires is a failed input (LABEL-92). That
-        // holds for `undefined` too, but not for an input that the page leaves out.
-        if !cfc::meets_requirements(plan, &child.world.integrity, &inputs, self.labels) {
-            self.clear(&address, old);
-            return Ok(());
-        }
-        let mut left_out = PlanKeys::new();
         if let Slot::Application(id, _) = slot {
-            left_out.extend(
-                crate::eval::optional_inputs(plan)
-                    .filter(|id| !inputs.contains_key(id) && !child.world.inputs.contains_key(id)),
-            );
+            let left_out = crate::eval::optional_inputs(plan)
+                .filter(|id| !inputs.contains_key(id) && !child.world.inputs.contains_key(id))
+                .collect::<Vec<_>>();
             // The browser gets a reference without the inputs that it binds. The
             // page's contract does not name those, so this part can have a value
             // that is missing here.
@@ -495,9 +487,15 @@ impl Frame<'_> {
                     return Ok(());
                 }
             }
-            for &id in &left_out {
+            for id in left_out {
                 inputs.insert(id, Datum::new(Value::Undefined, self.labels.public()));
             }
+        }
+        // A value below what the child requires is a failed input (LABEL-92). That
+        // holds for `undefined` too, whether the page gives it or not.
+        if !cfc::meets_requirements(plan, &child.world.integrity, &inputs, self.labels) {
+            self.clear(&address, old);
+            return Ok(());
         }
         let mut scalar = None;
         let view = match slot {
@@ -616,9 +614,6 @@ impl Frame<'_> {
                 display: request.display.clone(),
             };
             let mut world = std::borrow::Cow::Borrowed(child.world);
-            if world.left_out != left_out {
-                world.to_mut().left_out = left_out;
-            }
             for (id, datum) in inputs.iter_mut() {
                 let input = plan.inputs.get(id).ok_or(Refusal::InvalidInput)?;
                 *datum = crate::eval::with_presence(plan, input.ty, datum.clone());

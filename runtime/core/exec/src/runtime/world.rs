@@ -535,9 +535,6 @@ pub struct World {
     #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
     pub wishes: crate::wish::Sources,
     pub inputs: PlanTable<InputId, (RowKey, FieldId)>,
-    /// The inputs of a part that the source of its page gives no value. They are
-    /// `undefined` and need no integrity (LABEL-92).
-    pub left_out: PlanKeys<InputId>,
     #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
     pub embeddings: PlanTable<String, EmbeddingBinding>,
     /// Only the authenticated session for this partition can see non-space rows.
