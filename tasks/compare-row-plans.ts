@@ -461,7 +461,7 @@ export function versionFault(
   const lost = closed.find((line, index) => after.closed[index] !== line);
   if (lost !== undefined) {
     return `The line "${lost}" of \`PLAN_CHANGES\` in \`${VERSIONS}\` is ` +
-      "missing, changed or moved. Stored plans can name its version, so the " +
+      "missing, changed or moved. Stored plans name these versions, so the " +
       "list stays as it is.";
   }
   // A base from before the list has none to compare with.
@@ -473,8 +473,8 @@ export function versionFault(
   for (const [name, line] of before.files) {
     if (after.files.get(name) === line) continue;
     return `\`${CHANGES}/${name}\` is missing or changed. It held "${line}". ` +
-      "Stored plans can name its version, so a file is never removed, renamed " +
-      "or changed. A revert adds a file.";
+      "Stored plans name the versions, so a file is never removed, renamed or " +
+      "changed. A revert adds a file.";
   }
   const found = compared.some((entry) =>
     entry.differences.length > 0 || isRefused(entry)

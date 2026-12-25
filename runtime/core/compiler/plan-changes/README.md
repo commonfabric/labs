@@ -23,7 +23,17 @@ names that version.
 - When in doubt, add a file. Equal plans for the patterns in this repository do
   not show that every plan stays the same.
 
-Never remove, rename or change a file that is on `main`, because stored plans
-can already name its version. A revert keeps the file of the change it takes
-back and adds one of its own. `deno task compare-row-plans` fails where a file
-of the base commit is missing or changed.
+Never remove, rename or change a file that is on `main`. Stored plans name the
+versions, and a lower count would give a version out a second time. A revert
+keeps the file of the change it takes back and adds one of its own.
+`deno task compare-row-plans` fails where a file of the base commit is missing
+or changed.
+
+The version is the number of files here plus the 35 changes that
+`../src/version.rs` lists. To find the change behind a later version, count the
+files in the order in which they reached `main`:
+
+```sh
+git log --first-parent --reverse --diff-filter=A --name-only --format=%h \
+  origin/main -- 'runtime/core/compiler/plan-changes/*.txt'
+```

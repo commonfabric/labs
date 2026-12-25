@@ -5,8 +5,8 @@
 /// closed. A new change adds a file there, as the folder's `README.md` says, so
 /// that two changes written at the same time do not conflict in git.
 ///
-/// No line is ever removed or changed, because stored plans can already name
-/// its version.
+/// No line is ever removed or changed. Stored plans name these versions, and a
+/// lower count would give a version out a second time.
 const PLAN_CHANGES: &[&str] = &[
     "The compiler has a version.",
     "A tuple has a type of its own beside a record with the same types.",
@@ -43,7 +43,7 @@ const PLAN_CHANGES: &[&str] = &[
     "A plan states the names of the arguments of its verbs and of the verbs it calls.",
     "A handler can `push` to a list that it takes from its state by name.",
     "A function can end with an assignment, and with a call that gives no value.",
-];
+]; // Closed. Add a file to `plan-changes/` instead.
 
 const _: () = assert!(
     PLAN_CHANGES.len() == 35,

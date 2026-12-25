@@ -232,8 +232,8 @@ they exist:
   verifier can refuse an installed plan. The `README.md` there says what to
   write. Never remove, rename or change a file that is on `main`.
   `deno task compare-row-plans` fails where a pattern in this repository shows
-  such a change and no file was added, and where an earlier file is missing or
-  changed. It prints the effects that the file has to name.
+  such a change and no file was added, and where an earlier file or the closed
+  list in `src/version.rs` was changed. It prints the effects that the file has to name.
 - Do not build a stricter rule as a stand-in for the missing parts.
 
 Before the server can recompile on its own, these questions need an answer:
