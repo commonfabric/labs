@@ -1393,6 +1393,7 @@ impl SpaceConfig {
             sequencer: resources.sequencer,
             labels: resources.labels,
             subscribed: &mut subscribed,
+            started: Instant::now(),
         };
         loop {
             while let Ok(wake) = output.try_recv() {

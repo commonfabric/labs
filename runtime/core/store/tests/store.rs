@@ -464,11 +464,12 @@ fn a_collection_tells_whether_it_is_longer_than_a_number_of_rows() {
     let mut store = Store::open(dir.path().join("space.db")).unwrap();
     store.install_plan(&plan()).unwrap();
     let answers = |store: &Store| {
-        let read = |s: &binding::Snapshot<'_>| {
-            let longer = [0, 511, 512].map(|rows| s.longer_than(RELATION, rows).unwrap());
-            Ok((longer, s.multiple_ranges(RELATION)?))
-        };
-        store.read_accounted(read).unwrap()
+        store
+            .read_accounted(|s| {
+                let longer = [0, 511, 512].map(|rows| s.longer_than(RELATION, rows).unwrap());
+                Ok((longer, s.multiple_ranges(RELATION)?))
+            })
+            .unwrap()
     };
     assert_eq!(answers(&store), ([false, false, false], false));
     store

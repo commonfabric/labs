@@ -913,7 +913,7 @@ fn a_change_during_the_wait_of_a_refused_page_is_not_lost() -> HostResult<()> {
     let dir = tempfile::tempdir()?;
     let (mut core, mut store, mut labels, actor, request) = prepared_scan(dir.path());
     let relation = key(&fixture(), REL);
-    let instance = request.instance.as_slice().try_into()?;
+    let instance: [u8; 32] = request.instance.as_slice().try_into()?;
     let mut worlds = Worlds::default();
     let seconds = std::time::Duration::from_secs;
     let refused = std::time::Instant::now();
