@@ -877,9 +877,12 @@ impl Live {
             return Ok((self, None, None));
         }
         let mut certificates = Vec::new();
-        // Directory instances can receive an event before any subscription.
-        if branch.is_none() {
+        // An instance can receive an event before anyone has opened it.
+        if branch.is_some() {
+            self = self.prepare_actor(actor, instance, &installed, settings)?;
+        } else {
             let labels = LabelStore::open(self.core.store())?;
+            certificates = self.policy_labels(actor, instance, &installed, &labels)?;
             for label in crate::exec_core::certification_labels(&installed.plan, actor)
                 .chain(crate::exec_core::principal_labels(actor))
                 .chain(

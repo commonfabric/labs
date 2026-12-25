@@ -70,6 +70,19 @@ export const Profile = pattern<State,Output>((s: PatternState<State>) => ({
 }));
 "#;
 
+/// A text that only the helpers read.
+const PARTY: &str = r#"
+import {pattern, handler, type PatternState, type Principal, type Default, type Confidential,
+    type UserRole, type Verb} from "@commonfabric/pattern-language";
+type Helpers = readonly [UserRole<"helpers">];
+type State = {helpers: Principal[]; plan: Confidential<Default<string,"">, Helpers>};
+const write = handler<void,State>((_,s)=>{s.plan="a surprise";});
+type Output = {write: Verb<void>; plan: Confidential<string, Helpers>};
+export const Party = pattern<State,Output>((s: PatternState<State>) => ({
+    write: write(s), plan: s.plan
+}));
+"#;
+
 /// Exports of which two fail until `fill` runs, one from a private value.
 const FAILING: &str = r#"
 import {pattern, handler, type PatternState, type Default, type Confidential, type Verb}
@@ -1048,5 +1061,40 @@ async fn a_deeper_source_appears_once_it_admits_the_viewer() {
 
     grant(&mut owner, &profile, READER, Role::Reader, 32).await;
     assert_eq!(text(&peer.settled("title").await, "title"), "Ada");
+    host.stop().await;
+}
+
+/// Another server shows a value of a role without people to nobody, and shows it
+/// to who comes into the list later, with what was written before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_value_of_a_role_appears_once_the_list_has_the_viewer() {
+    let host = Host::start().await;
+    let mut owner = host.client(OWNER).await;
+    let nobody = json!({"helpers": []});
+    let base = host.install(&mut owner, 7, PROFILE).await.base;
+    let made = host.instance_with(&mut owner, &base, 10, PARTY, nobody);
+    let (party, lock) = made.await;
+    call(
+        &mut owner,
+        &format!("{}/write", party.instance),
+        json!({}),
+        20,
+    )
+    .await;
+    grant(&mut owner, &party, READER, Role::Reader, 21).await;
+
+    let mut peer = host.open(READER, party.space()).await;
+    peer.watch(1, &party, ["plan"]).await;
+    let refused = peer.settled("plan").await;
+    let shown = refused.fields.get("plan").and_then(|f| f.value.as_ref());
+    assert_eq!(shown, None);
+
+    let args = json!({
+        "instance": hex::encode(party.row()),
+        "input": input(&lock, "helpers"),
+        "binding": [did(&id(READER))],
+    });
+    call(&mut owner, &format!("{}/bind", party.base), args, 22).await;
+    assert_eq!(text(&peer.settled("plan").await, "plan"), "a surprise");
     host.stop().await;
 }

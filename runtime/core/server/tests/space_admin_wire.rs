@@ -6454,6 +6454,8 @@ mod edited_roles;
 mod editor_page_instances;
 #[path = "support/instance_bindings.rs"]
 mod instance_bindings;
+#[path = "support/named_readers.rs"]
+mod named_readers;
 #[path = "support/older_fields.rs"]
 mod older_fields;
 #[path = "support/older_indexes.rs"]
@@ -6474,6 +6476,8 @@ mod refused_plans;
 mod removed_instances;
 #[path = "support/removed_patterns.rs"]
 mod removed_patterns;
+#[path = "support/roles.rs"]
+mod roles;
 #[path = "support/root_upgrades.rs"]
 mod root_upgrades;
 #[path = "support/saved_types.rs"]

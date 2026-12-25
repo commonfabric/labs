@@ -167,6 +167,7 @@ impl mounts::Source for DirectoryWindows<'_> {
         )?);
         let mut execution = live.execution();
         execution.member_asset = Some(asset);
+        execution.capture = Some(Capture::Member);
         // Its values are those of its own page, whichever page draws it.
         let trail = trail.restart(*id.as_bytes());
         let projection = execution.composed(peer, &installed, true, labels, &trail)?;

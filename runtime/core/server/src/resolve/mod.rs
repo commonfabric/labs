@@ -290,7 +290,7 @@ impl PathReader<'_> {
             let present = inputs::Present::stored(s, executable, saved, id, bindings)?;
             inputs::policy_roles(s, &mut labels, &policies, bindings, &present, plan)
         })?;
-        Ok(roles.and_then(|roles| self.input_label(&policies, &roles, class, &labels)))
+        Ok(self.input_label(&policies, &inputs::people(roles), class, &labels))
     }
 }
 

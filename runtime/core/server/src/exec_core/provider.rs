@@ -849,8 +849,8 @@ impl BrowserBindings {
             if !path.visit(edge.instance) {
                 break None;
             }
-            // An instance without an audience has no bound columns. Its public
-            // input still passes on its fields.
+            // An instance whose inputs cannot be read has no bound columns. Its
+            // public input still passes on its fields.
             let column = state.inputs.get(&input).cloned().or_else(|| {
                 let columns = crate::directory::application::input_columns(
                     &owner.plan,

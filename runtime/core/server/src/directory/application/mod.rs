@@ -536,6 +536,8 @@ impl ProviderExpiry {
 enum Capture {
     Window,
     Provider,
+    /// Another instance of the space, from which a page or an event only reads.
+    Member,
     Preview,
 }
 
@@ -651,32 +653,32 @@ impl Live {
         self.prepare_actor(actor, instance, &plan, settings)
     }
 
-    /// Internal events also need the principal-dependent policy classes
-    /// when no viewer has opened the destination instance.
-    fn prepare_actor(
-        mut self,
+    /// The labels of the plan's policies for `actor` that the space does not have
+    /// yet.
+    fn policy_labels(
+        &self,
         actor: commonfabric_core_store::events::PrincipalId,
         instance: [u8; 32],
-        plan: &InstancePlan,
-        settings: &CreationPolicy,
-    ) -> HostResult<Self> {
-        let name = did(&actor.0);
-        if plan.plan.policies.is_empty() {
-            return Ok(self);
+        installed: &InstancePlan,
+        labels: &LabelStore,
+    ) -> HostResult<Vec<commonfabric_core_kernel::Label>> {
+        let plan: &ExecutablePlan = &installed.plan;
+        if plan.policies.is_empty() {
+            return Ok(vec![]);
         }
         let id = Id::from_bytes(instance);
         let (bindings, present) = self.reader.borrow_mut().read(|s| {
             let bindings = s.bindings(id)?;
-            let lock = plan.lock.as_deref();
-            let present = inputs::Present::stored(s, &plan.plan, lock, id, &bindings)?;
+            let lock = installed.lock.as_deref();
+            let present = inputs::Present::stored(s, plan, lock, id, &bindings)?;
             Ok((bindings, present))
         })?;
-        let mut labels = LabelStore::open(self.core.store())?;
-        let Some(roles) = inputs::roles(&plan.plan, &bindings, &present, Some(&labels)) else {
-            return Ok(self);
-        };
+        let references = inputs::References::new();
+        let roles =
+            inputs::roles_with_references(plan, &bindings, &present, &references, Some(labels));
+        let name = did(&actor.0);
         let mut missing = Vec::new();
-        for def in plan.plan.policies.values() {
+        for def in plan.policies.values() {
             let Ok(label) = crate::exec_core::audience(def, &name, &roles) else {
                 continue;
             };
@@ -684,6 +686,22 @@ impl Live {
                 missing.push(label);
             }
         }
+        Ok(missing)
+    }
+
+    /// Adds the labels of an instance's policies for `actor` to the space.
+    fn prepare_actor(
+        mut self,
+        actor: commonfabric_core_store::events::PrincipalId,
+        instance: [u8; 32],
+        plan: &InstancePlan,
+        settings: &CreationPolicy,
+    ) -> HostResult<Self> {
+        if plan.plan.policies.is_empty() {
+            return Ok(self);
+        }
+        let mut labels = LabelStore::open(self.core.store())?;
+        let missing = self.policy_labels(actor, instance, plan, &labels)?;
         if !missing.is_empty() {
             let mut store = self.core.into_store()?;
             labels.write(&mut store, |tx| {
@@ -1531,17 +1549,14 @@ impl Execution<'_> {
                     .read(|s| inputs::Present::stored(s, plan, lock, id, &bindings))
                     .ok()?
             };
-            inputs::roles_with_references(plan, &bindings, &present, &references, Some(&store))?
+            inputs::roles_with_references(plan, &bindings, &present, &references, Some(&store))
         } else {
             BTreeMap::new()
         };
-        if matches!(self.capture, Some(Capture::Provider))
-            && installed.branch.is_none()
-            && historical.is_none()
-        {
-            // A remote read can precede the actor's first direct subscription.
-            // Resolve the same policy classes on this read snapshot alone.
-            // The provider cache takes portable labels before the snapshot drops.
+        if matches!(self.capture, Some(Capture::Provider | Capture::Member)) {
+            // The actor can read this instance through another one before they
+            // open it. Resolve the same policy classes on this read snapshot
+            // alone. The reader gets portable labels, and no class number.
             let principal = did(&actor.0);
             for definition in plan.policies.values() {
                 let shape = crate::exec_core::audience(definition, &principal, &roles).ok()?;
@@ -1937,7 +1952,7 @@ impl Execution<'_> {
             && plan.inputs.values().all(|d| d.wish.is_none())
         {
             match capture {
-                Capture::Window => {}
+                Capture::Window | Capture::Member => {}
                 Capture::Provider => provider_rows = Some(rows.clone()),
                 Capture::Preview => {
                     let directory = self.application.directory.upgrade()?;
