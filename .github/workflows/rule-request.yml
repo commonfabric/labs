@@ -17,12 +17,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [unit tests, places, clippy]
+        check: [unit tests, places, clippy, engine, engine as merged]
     steps:
       - name: 📥 Check out the commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: 73694a9e16b395fb48a362884987bf1497a99618
+          ref: 7c87678d67f4fdf328acf0b9a89d4c28330451e8
           fetch-depth: 0
           persist-credentials: false
       - name: ♻️ Restore the runtime's Rust dependencies
@@ -42,6 +42,11 @@ jobs:
             "new tests") t --lib -- asks_a_model an_answer_starts_an_agent ;;
             "unit tests") t --lib ;;
             "places") t --test places ;;
+            "engine") cargo test --locked -p commonfabric-core-exec && cargo clippy --locked -p commonfabric-core-exec --all-targets -- -D warnings ;;
+            "engine as merged")
+              perl -0pi -e 's/let \(key, value\) = self\.entry\(frame, pair\.key, pair\.value\)\?;/let key = self.arg(frame, pair.key)?; let value = self.added(|vm| vm.arg(frame, pair.value))?;/' exec/src/runtime/machine/collections.rs
+              git diff --stat
+              cargo test --locked -p commonfabric-core-exec --test execution -- a_value_that_can_still_arrive ;;
             "diag") t --lib -- diag_ ;;
             "clippy") cargo clippy --locked -p commonfabric-core-server --all-targets -- -D warnings ;;
           esac
