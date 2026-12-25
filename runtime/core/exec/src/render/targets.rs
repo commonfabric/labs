@@ -3,7 +3,49 @@
 use super::*;
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 
+pub(crate) fn probe(at: &str, datum: &Datum, labels: &LabelDictionary) {
+    let mut value = datum;
+    let mut text = String::new();
+    loop {
+        let label = labels.resolve(&value.label).map(|l| format!("{:?}", l));
+        text += &format!(" [{:?} {label:?}]", std::mem::discriminant(&*value.value));
+        match &*value.value {
+            Value::Some(child) => value = child,
+            Value::Text(t) => {
+                text += &format!(" text {t:?}");
+                break;
+            }
+            other => {
+                text += &format!(" other {other:?}");
+                break;
+            }
+        }
+    }
+    eprintln!("PROBE {at}:{text}");
+}
+
 pub(crate) fn bound_text(
+    editor: commonfabric_core_verify::TextEditor,
+    evaluator: &crate::eval::Evaluator,
+    datum: &Datum,
+    labels: &mut LabelDictionary,
+) -> bool {
+    let result = bound_text_inner(editor, evaluator, datum, labels);
+    probe("shown", datum, labels);
+    if let Some((key, field)) = evaluator.world.inputs.get(&editor.input) {
+        if let Some(l) = evaluator.world.field_labels.get(&(key.relation, *field)) {
+            eprintln!("PROBE declared {:?}", labels.resolve(l));
+        }
+        match evaluator.world.rows.get(key).and_then(|row| row.fields.get(field)) {
+            Some(stored) => probe("stored", stored, labels),
+            None => eprintln!("PROBE stored nothing, row {}", evaluator.world.rows.contains_key(key)),
+        }
+    }
+    eprintln!("PROBE bound {result}");
+    result
+}
+
+fn bound_text_inner(
     editor: commonfabric_core_verify::TextEditor,
     evaluator: &crate::eval::Evaluator,
     datum: &Datum,

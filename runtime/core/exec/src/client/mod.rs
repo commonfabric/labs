@@ -683,6 +683,8 @@ impl BrowserCore {
             let Some(value) = world.rows.get(&key).and_then(|row| row.fields.get(&field)) else {
                 continue;
             };
+            crate::render::probe("resume", value, &self.labels);
+            eprintln!("PROBE guarded {}", views::guarded_editor(&evaluator, &policy, &input, &mut self.labels));
             // The browser alone shows the draft of such an editor.
             if views::guarded_editor(&evaluator, &policy, &input, &mut self.labels) {
                 continue;

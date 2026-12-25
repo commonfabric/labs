@@ -5136,7 +5136,9 @@ async fn a_control_that_edits_a_private_text_keeps_it_beside_one_that_shows_it()
             let plan = compile(&source.replace("ANSWER", second));
             let mut app = Harness::install(plan, &[1]).await;
             for text in ["Milk", "Milk and tea"] {
+                eprintln!("PROBE ---- {scope} {value} fire");
                 app.fire(0, edit(text)).await;
+                eprintln!("PROBE ---- reconnect");
                 app.reconnect(0).await;
                 assert_eq!(app.view(0).one("cf-input").value, text, "{scope} {value}");
                 assert_eq!(app.view(0).one("cf-textarea").value, "", "{scope} {value}");
