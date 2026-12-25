@@ -218,12 +218,7 @@ pub(crate) trait Source {
     /// Takes the end of the current period that `view` of a child plan reads. A
     /// member reports its own periods.
     fn expires(&mut self, plan: &ExecutablePlan, view: ViewId);
-    fn release(
-        &mut self,
-        plan: &ExecutablePlan,
-        audience: views::LinkAudience,
-        image: &mut views::Image,
-    );
+    fn release(&mut self, plan: &ExecutablePlan, image: &mut views::Image);
     fn deliver(
         &mut self,
         assets: &PlanAssets,
@@ -251,7 +246,6 @@ pub(crate) fn collect<'a>(
     display: &Clearance,
     image: &views::Image,
     labels: &mut LabelDictionary,
-    audience: views::LinkAudience,
     with_members: &impl Fn(&LabelDictionary) -> Option<&'a commonfabric_core_exec::cfc::Session>,
 ) -> Option<()> {
     let trail = Trail::new(request.instance.as_slice().try_into().ok()?);
@@ -264,7 +258,6 @@ pub(crate) fn collect<'a>(
         labels,
         0,
         &trail,
-        audience,
         with_members,
         &mut Default::default(),
     )
@@ -280,7 +273,6 @@ fn walk<'a>(
     labels: &mut LabelDictionary,
     parent: u32,
     trail: &Trail,
-    audience: views::LinkAudience,
     with_members: &impl Fn(&LabelDictionary) -> Option<&'a commonfabric_core_exec::cfc::Session>,
     parts: &mut SharedParts,
 ) -> Option<()> {
@@ -292,15 +284,7 @@ fn walk<'a>(
         Some(owners) => owners,
         None => projected::owners(eval, request, display.clone(), image, labels).ok()?,
     };
-    let mut audiences = BTreeMap::new();
     for (template, row) in owners {
-        let selected = *audiences.entry(template).or_insert_with(|| {
-            let path = crate::directory::application::review_path(host, request.view, template);
-            audience.for_mount(
-                host,
-                path.map_or_else(|| image.keys().map(|k| k.0).collect(), |(_, views)| views),
-            )
-        });
         let def = &host.templates[&template];
         for (slot, node) in projected::sites(&def.root).into_iter().enumerate() {
             let places = source.places();
@@ -315,7 +299,6 @@ fn walk<'a>(
                 (template, &row, slot),
                 node,
                 trail,
-                selected,
                 with_members,
                 parts,
             );
@@ -354,7 +337,6 @@ fn mount<'a>(
     (template, row, slot): (TemplateId, &OutputRow, usize),
     node: &TemplateNode,
     trail: &Trail,
-    selected: views::LinkAudience,
     with_members: &impl Fn(&LabelDictionary) -> Option<&'a commonfabric_core_exec::cfc::Session>,
     parts: &mut SharedParts,
 ) -> Option<()> {
@@ -671,7 +653,7 @@ fn mount<'a>(
     if let Some(((_, next), input)) = cache {
         next.remember(key, hash, view, input, &image);
     }
-    source.release(&verified, selected, &mut image);
+    source.release(&verified, &mut image);
     if member || dynamic {
         source.deliver(&assets, instance, hash, member)?;
     }
@@ -698,7 +680,6 @@ fn mount<'a>(
         labels,
         ordinal,
         &trail,
-        selected,
         with_members,
         nested,
     )
@@ -1223,16 +1204,10 @@ impl Source for Windows<'_, '_> {
         self.demand.targets_read.insert(Target::Handle(id));
     }
 
-    fn release(
-        &mut self,
-        plan: &ExecutablePlan,
-        audience: views::LinkAudience,
-        image: &mut views::Image,
-    ) {
+    fn release(&mut self, plan: &ExecutablePlan, image: &mut views::Image) {
         // Different child plans can use identical view and field numbers.
         self.read.release_links(
             plan,
-            audience,
             image,
             &mut links::LinkWindow::default(),
             &mut self.demand.targets_read,
@@ -1338,7 +1313,7 @@ mod tests {
 
         fn expires(&mut self, _: &ExecutablePlan, _: ViewId) {}
 
-        fn release(&mut self, _: &ExecutablePlan, _: views::LinkAudience, _: &mut views::Image) {}
+        fn release(&mut self, _: &ExecutablePlan, _: &mut views::Image) {}
 
         fn deliver(&mut self, _: &PlanAssets, _: Id, _: PlanHash, _: bool) -> Option<()> {
             Some(())
@@ -1466,7 +1441,6 @@ export const Offer = pattern((_s:PatternState<{}>)=>({title:"Ada"}));
             &display,
             &image,
             &mut labels,
-            Default::default(),
             &|_: &LabelDictionary| None,
         );
         assert!(collected.is_some());

@@ -192,6 +192,35 @@ describe("Renderer", () => {
       }
     });
 
+    it("gives an outside link its current address and none once it is withheld", () => {
+      const { root, renderer } = fixture();
+      renderer.registerTemplate(
+        key(1),
+        template(
+          element("div", [
+            element("a", [{ kind: "Hole", hole: 1 }], [["href", {
+              kind: "Hole",
+              hole: 0,
+            }]]),
+          ]),
+          [{ kind: "OutsideLink" }, { kind: "Text" }],
+        ),
+      );
+      expect(renderer.apply([mount(1, 1), setHole(1, 1, "Visit")])).toEqual([]);
+      for (const path of ["first", "second"]) {
+        const url = `https://example.com/${path}`;
+        expect(renderer.apply([setHole(1, 0, url)])).toEqual([]);
+        const [link] = root.descendants("a");
+        expect(link.getAttribute("href")).toBe(url);
+        expect(link.getAttribute("rel")).toBe("noopener noreferrer");
+        expect(link.getAttribute("target")).toBe("_blank");
+      }
+      const [link] = root.descendants("a");
+      expect(renderer.apply([setHole(1, 0, "")])).toEqual([]);
+      expect(root.descendants("a")).toHaveLength(0);
+      expect(link.getAttribute("href")).toBeNull();
+    });
+
     it("retains the children when a destination is withheld and resets an empty title", () => {
       const titles: (string | undefined)[] = [];
       const { root, renderer } = fixture({
@@ -217,7 +246,7 @@ describe("Renderer", () => {
           setHole(1, 2, "<Home>"),
         ]),
       ).toEqual([]);
-      expect(root.elements("a")).toHaveLength(0);
+      expect(root.descendants("a")).toHaveLength(0);
       expect(root.textContent).toBe("Private");
       expect(
         renderer.apply([
@@ -226,7 +255,7 @@ describe("Renderer", () => {
           setHole(1, 2, ""),
         ]),
       ).toEqual([]);
-      expect(root.elements("a")).toHaveLength(0);
+      expect(root.descendants("a")).toHaveLength(0);
       expect(root.textContent).toBe("Public");
       expect(titles).toEqual(["<Home>", undefined]);
     });
