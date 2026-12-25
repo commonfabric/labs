@@ -1472,6 +1472,21 @@ describe("a press on a reviewed control", () => {
       });
     }
 
+    it("is refused if the connection breaks before the core's first frame", async () => {
+      await using f = await page([1], "input", { drawn: "$10" });
+      f.unrelated();
+      await f.press();
+      f.connected(false);
+      // The host asks for the view again once the core has taken the first one.
+      await f.render();
+      await f.reconnect({ 0: "", 1: "$10" });
+      expect(f.taken).toEqual(["Unrelated"]);
+      expect(f.refusals).toHaveLength(1);
+      await f.press();
+      expect(f.taken).toEqual(["Unrelated", "press"]);
+      f.expectSigned(f.sent[1], { 1: "$10" });
+    });
+
     it("keeps the order of a plain press and a reviewed one", async () => {
       await using f = await page([1], "input", { drawn: "$10" });
       f.unrelated();
