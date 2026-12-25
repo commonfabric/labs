@@ -19,7 +19,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use commonfabric_core_abi::Core;
+use commonfabric_core_abi::{Core, session::Control};
 use commonfabric_core_compiler::{
     CompileRequest, CompileResponse, CompiledPlan, LockMode, PlanLock, compile_in_process,
     isolated::{read_frame, write_frame},
@@ -30,7 +30,7 @@ use commonfabric_core_store::{
     binding::Store,
     members::{Role, Subject},
 };
-use futures_util::SinkExt;
+use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
@@ -230,6 +230,8 @@ struct Viewer {
     request: u32,
     subscription: u32,
     positions: Positions,
+    /// The plans that the core returned for the last baseline.
+    held: Vec<[u8; 32]>,
     // The core numbers its deliveries across sessions.
     delivered: u64,
 }
@@ -266,6 +268,7 @@ impl Viewer {
             request: first.request_id,
             subscription: first.sub_id,
             positions: first.positions,
+            held: vec![],
             delivered: 0,
         };
         viewer.deliver(&ServerMessage::First(first), 0);
@@ -291,7 +294,13 @@ impl Viewer {
         let mut bytes = message.encode().unwrap();
         bytes[5] |= mode << 4;
         bytes[10..18].copy_from_slice(&self.delivered.to_le_bytes());
-        success(&self.core.deliver(&bytes));
+        let reply = self.core.deliver(&bytes);
+        // The delivery number, a count, and the hashes.
+        let (count, hashes) = success(&reply)[8..].split_first_chunk().unwrap();
+        if matches!(message, ServerMessage::First(_)) {
+            let count = u32::from_le_bytes(*count) as usize;
+            self.held = hashes.as_chunks::<32>().0[..count].to_vec();
+        }
         let batch = self.core.tick(&timed(b"CRAB\x01".to_vec()));
         assert!(self.paint(b'T', batch).is_none());
     }
@@ -356,6 +365,10 @@ impl Viewer {
         }
     }
 }
+
+/// A page whose device has no connection.
+#[allow(dead_code)]
+pub struct Offline(Viewer);
 
 /// A single installed space with independently authenticated viewers in caller order.
 pub struct Harness {
@@ -899,7 +912,8 @@ impl Harness {
     /// Continues the same page on a new session of its person.
     #[allow(dead_code)]
     pub async fn reconnect(&mut self, index: usize) {
-        self.reconnect_holding(index, vec![self.hash.0]).await;
+        let held = self.viewers[index].held.clone();
+        self.reconnect_holding(index, held).await;
     }
 
     /// Opens a second subscription on the same root and socket and returns its
@@ -951,7 +965,8 @@ impl Harness {
     pub async fn reconnect_holding(&mut self, index: usize, plans: Vec<[u8; 32]>) {
         let values = self.resumed_values(index);
         let viewer = &mut self.viewers[index];
-        viewer.socket.close(None).await.unwrap();
+        // The server can have ended the connection already.
+        let _ = viewer.socket.close(None).await;
         let positions = values.is_none().then_some(viewer.positions);
         let session_values = values.unwrap_or_default();
         let mut socket = authenticate(self.addr, SPACE, viewer.signer).await;
@@ -997,6 +1012,40 @@ impl Harness {
         let bytes = ServerMessage::First(first).encode().unwrap();
         let text: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
         bytes.windows(text.len()).any(|part| part == text)
+    }
+
+    /// Waits until the server ends a page's connection. Before that, the page
+    /// may only get the notice of it.
+    #[allow(dead_code)]
+    pub async fn ended(&mut self, index: usize) {
+        let socket = &mut self.viewers[index].socket;
+        loop {
+            match timeout(LIMIT, socket.next())
+                .await
+                .expect("The connection stayed open")
+            {
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                Some(Ok(Message::Binary(bytes)))
+                    if matches!(Control::decode(&bytes), Some(Control::Closing { .. })) => {}
+                None | Some(Ok(Message::Close(_)) | Err(_)) => return,
+                message => panic!("Expected the end of the connection, got {message:?}"),
+            }
+        }
+    }
+
+    /// Takes the last viewer off the network, and keeps its page.
+    #[allow(dead_code)]
+    pub async fn go_offline(&mut self) -> Offline {
+        let mut viewer = self.viewers.pop().unwrap();
+        viewer.socket.close(None).await.unwrap();
+        Offline(viewer)
+    }
+
+    /// Continues the page of a viewer that was offline, as the last one.
+    #[allow(dead_code)]
+    pub async fn come_back(&mut self, viewer: Offline) {
+        self.viewers.push(viewer.0);
+        self.reconnect(self.viewers.len() - 1).await;
     }
 
     /// Closes the last viewer's connection.
