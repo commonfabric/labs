@@ -1205,7 +1205,7 @@ fn validate_target(
     let target = live
         .instance_plan(peer, instance, None)
         .ok_or(ReasonClass::NotFound)?;
-    if !peer.access(live).is_some_and(|r| r.can_read())
+    if !peer.direct_read(live).is_some_and(|r| r.can_read())
         || live
             .core
             .store()
@@ -1472,15 +1472,26 @@ pub(in crate::directory) fn rebind(
         client::session_key(instance, relation, 0).id,
         exec_core::install::space_state(&live.application.identity, owner, key.lineage, relation),
     ] {
-        if let Some(mut row) = live.core.store().read(|s| s.get(key, id.as_bytes()))? {
+        // The instance can run an earlier plan than the table of the row.
+        let own = &plan.relations[&relation];
+        let plans = &live.application.plans;
+        let (row, table) = live.core.store().read(|s| {
+            let table = super::layout::installed_plan(plans, s, key, own)?;
+            Ok((s.get(key, id.as_bytes())?, table))
+        })?;
+        let table = table.as_ref().map(|(_, plan)| &plan.relations[&relation]);
+        let table = table.unwrap_or(own);
+        if !table.fields.contains_key(&FieldId(field)) {
+            continue;
+        }
+        if let Some(mut row) = row {
             if row.owner != instance || row.partition != 0 {
                 return Err(invalid());
             }
             row.fields.insert(field, value.clone());
             row.field_labels.insert(field, label);
             let labels = LabelStore::open(live.core.store()).map_err(|_| invalid())?;
-            exec_core::index_classes(&mut row, &plan.relations[&relation], &labels)
-                .map_err(|_| invalid())?;
+            exec_core::index_classes(&mut row, table, &labels).map_err(|_| invalid())?;
             result.push((key, row));
         }
     }
