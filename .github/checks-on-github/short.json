@@ -6,7 +6,7 @@
         "commit": "854943b5f8767329cc7be4ae209c9492a526187b",
         "main": "325c85e95ec6771839f46d75b9be8540f46a327a",
         "kinds": [
-            "servers"
+            "browser"
         ],
         "previous": [
             "31261e72ff"
