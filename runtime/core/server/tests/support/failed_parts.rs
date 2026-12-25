@@ -95,7 +95,7 @@ export const Page = pattern((s:PatternState<State>)=>({
     assert_eq!(times(&first, "length 3"), 1, "{first:?}");
     assert_eq!(times(&first, UNAVAILABLE), 0, "{first:?}");
     let size = |size: f64| vec![("size", Argument::Number(Number::new(size)))];
-    call(&mut owner, app, "resize", 90, size(1e9)).await;
+    call(&mut owner, app, "resize", 90, size(5e7)).await;
     let failed = tab.follow("page", vec![UNAVAILABLE]).await;
     assert_eq!(times(&failed, UNAVAILABLE), 1, "{failed:?}");
     call(&mut owner, app, "resize", 91, size(4.0)).await;
