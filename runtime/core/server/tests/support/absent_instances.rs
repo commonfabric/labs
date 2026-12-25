@@ -48,6 +48,9 @@ export default Page;
 /// What stands where there is no card.
 const NONE: [&str; 4] = ["no card", "no empty", "no part", "first"];
 
+/// What stands in the place of an instance that the page cannot draw.
+const UNDRAWN: &str = "This item is not available.";
+
 /// Opens the page until it shows each title in its number of places, `none` in
 /// each place without a card, and the text of the last step.
 async fn looks(
@@ -125,7 +128,7 @@ async fn comes_and_goes(rooted: bool) {
     call(&mut owner, app, "add", n, name("first")).await;
     call(&mut owner, app, "add", n + 1, name("second")).await;
     let at = (app, &page);
-    let titles = |ann, ben, cleo| [("Ann", ann), ("Ben", ben), ("Cleo", cleo)];
+    let titles = |ann, ben, undrawn| [("Ann", ann), ("Ben", ben), (UNDRAWN, undrawn)];
     let step = |step: &str| ("step", Argument::Text(step.into()));
     looks(&server, 1, at, titles(0, 0, 0), 1, "new").await;
     let (mut tab, _) = Tab::open(&server, "open", app, &page).await;
@@ -147,15 +150,15 @@ async fn comes_and_goes(rooted: bool) {
     tab.follow("three", vec!["first", "three"]).await;
     looks(&server, 1, at, titles(0, 0, 0), 1, "three").await;
 
-    // A card that the viewer may not see is still there, so nothing stands
-    // in for it.
+    // A page draws no instance of another space. That card is still there, so
+    // the texts for a missing card do not come back.
     let card = Argument::ExternalInstance {
         space: cleo.0,
         instance: cleo.1,
     };
     call(&mut owner, app, "take", n + 5, take(card, "four")).await;
-    tab.follow("four", vec!["Cleo", "four"]).await;
+    tab.follow("four", vec![UNDRAWN, "four"]).await;
     looks(&server, 1, at, titles(0, 0, 8), 0, "four").await;
-    looks(&server, 2, at, titles(0, 0, 0), 0, "four").await;
+    looks(&server, 2, at, titles(0, 0, 8), 0, "four").await;
     server.stop().await;
 }
