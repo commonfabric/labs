@@ -1124,7 +1124,9 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   (LABEL-92): a handler is not run, a derived value is unavailable, and a
   row falls under the read's row mode, so a list typed
   `RequiresIntegrity<Kind, Reviewed>[]` under `skip` holds the reviewed
-  kinds only. `hasIntegrity<R>(value)` is the guard for a reader that
+  kinds only. A pattern that a view applies shows nothing at its position
+  where the view gives its input a value without `R`, and the rest of the
+  view is shown. `hasIntegrity<R>(value)` is the guard for a reader that
   wants both cases: it is true when the value carries `R`, and where it is
   true the value's type is `Integrity<T, R>`. Its spelling is a
   placeholder. This requirement is proposed with LABEL-92.
