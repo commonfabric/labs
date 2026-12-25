@@ -165,6 +165,13 @@ firings with no session-event ancestor).
   that waits for the space runs before the next of these turns, so it does not
   wait for all of them. A response counts until the space has recorded its
   timeout, so none is lost because the space was busy at its deadline.
+- **EFFECT-88.** The handler that receives a response has no state and no
+  effects: it can pass the response on and do nothing else. The compiler writes
+  this handler, and no author can name another one. A space refuses a new plan
+  in which it has state or effects, also if another compiler made the plan. The
+  reason is IDENT-14: the event of a response runs without the session that made
+  the request, so a handler that can act would not have that session's limits.
+  A space that already has such a plan still opens.
 - **EFFECT-15.** A response carries the sink's declared integrity and never
   the pattern's. Its confidentiality is at least the request's.
 - **EFFECT-16.** A handler can cancel a request that has no attempt reserved.
@@ -175,8 +182,8 @@ firings with no session-event ancestor).
   delay, as LABEL-55 states.
 - **EFFECT-18.** Handlers do not wait. A handler that needs a response ends
   after it enqueues the request, and the response's event runs another
-  handler. Work that would be a long loop in a handler is a sequence of
-  events.
+  handler (EFFECT-88). Work that would be a long loop in a handler is a
+  sequence of events.
 
 ### Requests from derived values
 

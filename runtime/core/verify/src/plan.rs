@@ -411,16 +411,24 @@ impl<'a> PlanSchema<'a> {
 
 impl<'a> VerifiedPlan<'a> {
     /// Applies the rules that only a plan entering a space must meet: the
-    /// attribute list, and a stored file for every `src`. A space verifies its
+    /// attribute list, a stored file for every `src`, and a receiver of each
+    /// answer that has no state and no effects (EFFECT-88). A space verifies its
     /// stored plans whenever it opens, so a plan that an earlier compiler
     /// produced must still verify there. The renderer refuses what such a plan
     /// sets against these rules.
     pub fn admit_new(&self) -> Admission<()> {
-        if self.checks.get().listed_attributes {
-            Ok(())
-        } else {
-            Err(PlanRejection::InvalidTemplate)
+        if !self.checks.get().listed_attributes {
+            return Err(PlanRejection::InvalidTemplate);
         }
+        // The server runs these handlers without the session that made the request,
+        // so they would have more access than it.
+        for effect in self.plan.effects.values() {
+            let receiver = &self.plan.handlers[&effect.receiver];
+            if !receiver.state.is_empty() || receiver.effects != EffectSummary::default() {
+                return Err(PlanRejection::InvalidBinding);
+            }
+        }
+        Ok(())
     }
 
     /// Whether the function uses the entry slot, including passing it to another block.
