@@ -1420,7 +1420,12 @@ fn a_store_with_an_unknown_atom_opens_again_and_keeps_its_bytes() {
                     existence,
                     ..Default::default()
                 };
-                let deadlines = [(LabelPosition::RowExistence, label.clone())];
+                let deadlines = [
+                    LabelPosition::RowExistence,
+                    LabelPosition::Visibility(Index::Owner),
+                    LabelPosition::Visibility(Index::Inverse(10)),
+                ]
+                .map(|position| (position, label.clone()));
                 tx.upsert_row_with_deadlines(RELATION, &row(number, labels), &deadlines)
             })
             .unwrap();

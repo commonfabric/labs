@@ -421,10 +421,12 @@ fn t_run_8_the_label_schema_admits_every_atom_the_kernel_writes() {
             "expires",
             "ttl",
             "module_policy",
+            "space",
             "space_reader",
             "custody_seal",
             "runtime",
             "redacted",
+            "unknown",
         ],
     );
     let mut sampled: Vec<&str> = integrity.iter().map(integrity_variant).collect();

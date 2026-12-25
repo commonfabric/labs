@@ -465,9 +465,11 @@ impl Session<'_> {
                 if image.watch_id >= self.next_watch || image.cut.epoch != self.epoch {
                     return Err(End::Failed);
                 }
-                let values = image.fields.values().flat_map(|field| &field.labels);
-                let mut labels = values.chain([&image.audience_label, &image.existence_label]);
-                if labels.any(|label| *label == beyond_limit()) {
+                let labels = image.fields.values().flat_map(|field| &field.labels);
+                let withheld = labels
+                    .chain([&image.audience_label, &image.existence_label])
+                    .any(|label| *label == beyond_limit());
+                if withheld {
                     crate::auth::log_error(
                         "Withheld a value of another server",
                         "a label has more than 64 KiB, an unknown atom of more than 512 bytes, \

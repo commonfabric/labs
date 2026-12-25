@@ -6,6 +6,12 @@ Run `bin/cf dev` from the repository root to serve the application.
 [browser test](test/row-shell-browser.test.ts) exercises device linking, an
 action and a reload against a local server.
 
+The oldest browsers that open a page are Safari 26.0 and the web views of macOS
+26.0 and iOS 26.0, the oldest systems that the Weaver app installs on. The build
+refuses a program with syntax that they lack, such as a `using` declaration
+([syntax.ts](../client/src/boot/syntax.ts)). It does not find a function or an
+object that they lack.
+
 If you reload while linking a device, Home may have recorded its delegation
 before the browser received the receipt. When Home reports a duplicate ID, the
 shell confirms registration only if Home lists the exact signed delegation and

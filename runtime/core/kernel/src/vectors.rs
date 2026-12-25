@@ -284,6 +284,7 @@ fn a_check_refuses_what_its_boolean_form_refuses() {
     let compared = |access: Access| match access {
         Access::Allowed => None,
         Access::Refused(denied) => Some((denied.value().clone(), denied.field().cloned())),
+        Access::Unknown(space) => panic!("no answer about {space:?}"),
     };
     for case in kernel_only_access {
         let label = &ids[&case.label];
