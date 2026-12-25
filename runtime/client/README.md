@@ -14,6 +14,12 @@ The WASM startup check fails above 150 ms locally. On shared GitHub Actions
 runners (`GITHUB_ACTIONS=true`) it allows five times that limit, 750 ms, to
 catch large regressions under load. Use local runs for performance measurements.
 
+The first page that Chrome opens on a machine can start several times slower
+than the next ones. The check therefore opens the page once before the launch
+that it measures, in a separate browser process with its own profile, and prints
+the times of that first launch after the words `first launch`. Only the second
+launch has to meet the limits.
+
 The cold profile measures three intervals from the first response byte.
 `startMs` ends when the dedicated worker first calls the WASM bridge
 (T-CLIENT-15). This is the startup gate. `deliveryMs` includes that call and the
@@ -424,7 +430,8 @@ from the authenticated session. It records the class on the submitted argument
 row and on captured session inputs for replay. The protocol carries values, so
 the supplier identifies who submitted the bytes. It proves neither a human
 gesture nor the origin of each byte. A reviewed action requires independent
-evidence and the server reconstructs its template captures
+evidence and the server reconstructs its template captures, which have to equal
+the values that the page sent
 ([LANG-32–34](../../docs/specs/compiled-row-runtime/02-pattern-language.md),
 [CLIENT-53, CLIENT-67](../../docs/specs/compiled-row-runtime/09-client-and-rendering.md),
 [LABEL-24, LABEL-25, LABEL-75](../../docs/specs/compiled-row-runtime/08-labels-and-policy.md)).

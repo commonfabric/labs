@@ -30,6 +30,32 @@ impl Declaration<'_> {
         Ok(id)
     }
 
+    /// Finds an input by the number that it has in a contract of the pattern.
+    pub fn contract_input(&self, id: ExportFieldId) -> HostResult<InputId> {
+        let input = self.lock.contract_input(self.name, id);
+        Ok(input
+            .filter(|input| self.plan.inputs.contains_key(input))
+            .ok_or("Missing input")?)
+    }
+
+    /// Whether the pattern has a field that needs a value from its creator and that
+    /// `bound` does not supply. `State::new` has the same rule.
+    fn lacks_input<T>(&self, bound: &PlanTable<InputId, T>) -> bool {
+        self.plan.relations.iter().any(|(id, relation)| {
+            let path = format!("{}/{}", self.name, relation.scope_name());
+            let state = self.lock.relations.active.get(&path) == Some(&id.0);
+            state
+                && self.lock.fields[&id.0].active.iter().any(|(name, &field)| {
+                    let column = relation.fields.get(&FieldId(field));
+                    let input = self.input(name);
+                    column.is_none_or(|c| c.default.is_none() && !c.ty.optional)
+                        && input.is_ok_and(|id| {
+                            self.plan.inputs[&id].wish.is_none() && !bound.contains_key(&id)
+                        })
+                })
+        })
+    }
+
     pub fn relation(&self, name: &str) -> HostResult<RelationId> {
         let key = format!("{}.{name}", self.name);
         let id = RelationId(
@@ -353,7 +379,7 @@ impl State {
                 labels.intern(audience(def, &actor.principal, &roles)?)?,
             );
             policy.bindings.insert(id, class);
-            let floor = integrity_floor(&def.integrity, &actor.principal)?;
+            let floor = checked(integrity_floor(&def.integrity, &actor.principal))?;
             if !floor.is_empty() {
                 policy.floors.insert(id, floor);
             }
@@ -910,12 +936,20 @@ impl State {
 
 impl Frame {
     /// Resolves the recipient's own handler ID by the name in the sender contract.
+    /// `number` gives each pattern reference of the event the number by which the
+    /// recipient's world knows it.
     pub fn receive(
         &mut self,
         source: &Declaration,
         provider: &Declaration,
         entry: &commonfabric_core_exec::runtime::Staged,
         labels: &mut LabelDictionary,
+        mut number: impl FnMut(
+            SubPlanUseId,
+            PlanHash,
+            &BTreeMap<InputId, Datum>,
+            &LabelDictionary,
+        ) -> SubPlanUseId,
     ) -> HostResult<(HandlerId, Datum)> {
         let Change::SendMember(target, interface, verb, event) = &entry.change else {
             return Err("Expected member send".into());
@@ -945,6 +979,7 @@ impl Frame {
         ) else {
             return Err("Invalid verb argument".into());
         };
+        let mut numbered = BTreeMap::new();
         for (field, ty) in fields {
             if let TypeDef::Reference {
                 kind: RefKind::PatternRef { interface },
@@ -954,20 +989,27 @@ impl Frame {
                 if ty.optional && matches!(*value.value, Value::Undefined) {
                     continue;
                 }
-                let Value::Reference(Reference::Pattern { use_id, .. }) = &*value.value else {
+                let Value::Reference(Reference::Pattern { use_id, bindings }) = &*value.value
+                else {
                     return Err("Expected pattern".into());
                 };
-                if !matches!(
-                    source.plan.sub_plans.get(use_id).map(|s| &s.target),
-                    Some(SubPlanTarget::Plan { .. })
-                ) || provider.plan.sub_plans.contains_key(use_id)
-                {
+                let target = source.plan.sub_plans.get(use_id).map(|s| &s.target);
+                let Some(SubPlanTarget::Plan { hash }) = target else {
                     return Err("Unknown pattern import".into());
-                }
-                self.world
-                    .configured
-                    .insert((interface, *use_id), value.clone());
+                };
+                let use_id = number(*use_id, *hash, bindings, labels);
+                let bindings = bindings.clone();
+                let reference = Value::Reference(Reference::Pattern { use_id, bindings });
+                let value = Datum::new(reference, value.label.clone());
+                let configured = &mut self.world.configured;
+                configured.insert((interface, use_id), value.clone());
+                numbered.insert(field.0, value);
             }
+        }
+        if !numbered.is_empty() {
+            let mut values = values.clone();
+            values.extend(numbered);
+            event = Datum::new(Value::Record(values), event.label.clone());
         }
         let selection = labels.join_ids(&entry.label, &target.label)?;
         event.label = labels.join_ids(&event.label, &selection)?;

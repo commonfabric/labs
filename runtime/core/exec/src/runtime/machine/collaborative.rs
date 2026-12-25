@@ -132,7 +132,8 @@ impl Machine<'_, '_, '_> {
             }
             return self.immutable_result(Value::Map(values));
         }
-        let len = text.length(&mut self.fuel).map_err(numeric::fault)? as u32;
+        text.charge(&mut self.fuel).map_err(numeric::fault)?;
+        let len = text.units() as u32;
         let (value, write) = if op == LibraryOpId::TEXT_APPLY {
             let Value::Array(items) = &*rest[0].value else {
                 return Err(Failure::invalid_value());
@@ -280,7 +281,8 @@ impl Machine<'_, '_, '_> {
         let Value::Text(next) = &*value.value else {
             return Err(Failure::invalid_value());
         };
-        let len = old.length(&mut self.fuel).map_err(numeric::fault)? as u32;
+        old.charge(&mut self.fuel).map_err(numeric::fault)?;
+        let len = old.units() as u32;
         self.charge(next.index_key().len() as u64)?;
         let edit = Edit::new(
             len,

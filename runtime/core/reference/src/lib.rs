@@ -325,9 +325,10 @@ impl<K: LabelKernel> Run<'_, '_, K> {
                 let label = self.join(&self.branch, &item.label)?;
                 // The byte-dependent charge may decide whether later instructions run.
                 self.branch = label.clone();
-                let result = Text::from_utf16(value)
-                    .length(&mut self.fuel)
-                    .map(|length| Value::Int(length as i64))
+                let text = Text::from_utf16(value);
+                let result = text
+                    .charge(&mut self.fuel)
+                    .map(|()| Value::Int(text.units() as i64))
                     .map_err(fuel_fault);
                 self.result(result, label)
             }

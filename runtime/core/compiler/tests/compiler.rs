@@ -1019,7 +1019,7 @@ fn an_author_can_change_the_type_of_an_instance_without_a_decision() {
     next.lock = Some(two);
     next.lock_mode = LockMode::Update;
     let error = rejected(&next);
-    let expected = "confirm renames or retirements in exports (missing `interface:";
+    let expected = "confirm renames or retirements in exports (missing [\"interface:";
     assert!(error.message.starts_with(expected), "{}", error.message);
     let explained = "A type has several of them if it contains another such type";
     assert!(error.message.ends_with(explained), "{}", error.message);

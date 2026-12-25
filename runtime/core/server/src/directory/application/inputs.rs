@@ -6,7 +6,7 @@ use crate::{exec_core, plans::verified::Declared, protocol::ReasonClass, resolve
 use commonfabric_core_exec::space_instance::{
     AdminError, InitialState, PrincipalId, initial_occurrence, stored_value,
 };
-use commonfabric_core_kernel::{Clearance, FactoredLabel};
+use commonfabric_core_kernel::{Clearance, FactoredLabel, Label, MemoPosition, make_principal};
 use commonfabric_core_store::{
     instances::{ExternalInstance, Instance, InstanceSource},
     schema::Value,
@@ -695,6 +695,18 @@ pub(crate) fn policies<'a>(
         .collect()
 }
 
+/// The rules that a plan declares about the readers of a stored field: its
+/// [`policies`] and the limit on what may be written there. A page reads a row with
+/// the same rules.
+fn reader_rules(plan: &ExecutablePlan, column: &FieldUse) -> Option<Vec<PolicyDef>> {
+    let ceiling = plan.relations.get(&column.relation)?.policies.write_ceiling;
+    let mut rules = policies(plan, Some(column))?;
+    if let Some(id) = ceiling {
+        rules.push(plan.policies.get(&id)?);
+    }
+    Some(rules.into_iter().cloned().collect())
+}
+
 /// Whether no role that these policies use has expired at `time`. A role that
 /// is a field of another row ends with that row.
 pub(crate) fn current(policies: &[&PolicyDef], references: &References, time: u64) -> bool {
@@ -756,7 +768,7 @@ fn resolve_roles<'a>(
             Source::Value(v) if public(v.label) => &v.value,
             Source::Reference(_) => {
                 let reference = references.get(input)?;
-                if !reference.label.is_public() {
+                if !reference.is_public() {
                     return None;
                 }
                 &reference.value
@@ -780,17 +792,74 @@ fn resolve_roles<'a>(
 
 pub(crate) type References = BTreeMap<InputId, Reference>;
 
-/// The resolved label includes bound deadlines and can cross dictionaries.
+/// A value that an input takes from a field of another instance, with everything
+/// that decides who may read it.
 #[derive(Clone)]
 pub(crate) struct Reference {
     value: Value,
-    pub label: FactoredLabel,
+
+    /// The stored labels of the link, the instance, the row and the value. They
+    /// include bound deadlines and can cross dictionaries.
+    stored: FactoredLabel,
+
+    /// What the provider's plan declares, and who has the roles that it names.
+    rules: Vec<PolicyDef>,
+    roles: BTreeMap<InputId, Vec<String>>,
+
+    /// The evidence that the field's type requires, and what the value has.
+    required: Option<IntegrityExpr>,
+    evidence: FactoredLabel,
+    position: MemoPosition,
+
     pub expiry: Option<i64>,
 }
 
 impl Reference {
-    pub fn readable(&self, clearance: &Clearance, time: u64) -> bool {
-        self.expiry.is_none_or(|t| t >= time as i64) && clearance.allows(&self.label)
+    /// The label that the value has for one reader, because a rule can name the
+    /// person who reads (LABEL-72). Gives nothing if the value lacks evidence that
+    /// its type requires for this reader.
+    pub fn label(&self, reader: &str) -> Option<FactoredLabel> {
+        if !self.has_evidence(reader) {
+            return None;
+        }
+        let mut label = Label {
+            confidentiality: self.stored.confidentiality().to_vec(),
+            integrity: self.stored.integrity().to_vec(),
+        };
+        for rule in &self.rules {
+            let readers = exec_core::audience(rule, reader, &self.roles).ok()?;
+            label.confidentiality.extend(readers.confidentiality);
+        }
+        label.try_into().ok()
+    }
+
+    pub fn readable(&self, reader: &str, clearance: &Clearance, time: u64) -> bool {
+        self.expiry.is_none_or(|t| t >= time as i64)
+            && self.label(reader).is_some_and(|l| clearance.allows(&l))
+    }
+
+    fn has_evidence(&self, reader: &str) -> bool {
+        let Some(required) = &self.required else {
+            return true;
+        };
+        let Ok(floor) = commonfabric_core_exec::cfc::integrity_floor(required, reader) else {
+            return false;
+        };
+        let nobody = make_principal(0, &[]);
+        let requirement = Clearance::new(&nobody, &floor, self.position);
+        !floor.is_empty() && requirement.allows(&self.evidence)
+    }
+
+    /// Whether everyone may read the value.
+    fn is_public(&self) -> bool {
+        // Nobody has the empty name, so evidence that has to name the reader is
+        // missing here.
+        self.has_evidence("")
+            && self.stored.is_public()
+            && self
+                .rules
+                .iter()
+                .all(|rule| rule.confidentiality.clauses.is_empty())
     }
 }
 
@@ -833,36 +902,72 @@ pub(crate) fn reference(
         relation: key.relation,
         field: FieldId(edge.field),
     };
-    let personal =
-        plan(src.plan)?.is_none_or(|plan| plan.interface.field_scopes.contains_key(&column));
-    if personal {
+    let Some(plan) = plan(src.plan)? else {
+        return Ok(None);
+    };
+    if plan.interface.field_scopes.contains_key(&column) {
         return Ok(None);
     }
+    let Some(rules) = reader_rules(&plan, &column) else {
+        return Ok(None);
+    };
+    let names_role = |p: &AtomParameter| matches!(p, AtomParameter::Input { .. });
+    let bindings = if policy_parameters(rules.iter()).any(names_role) {
+        snapshot.bindings(source)?
+    } else {
+        BTreeMap::new()
+    };
+    let instance = snapshot.instance_label(source)?.unwrap_or(0);
     Ok((|| {
         let value = stored.fields.get(&edge.field)?;
         if has_reference(value) {
             return None;
         }
-        let mut label = labels.label(edge.label)?.clone();
+        let link = labels.label(edge.label)?.clone();
+        let mut label = labels.join(&link, &labels.label(instance)?.clone()).ok()?;
+        let field = if stored.field_labels.contains_key(&edge.field) {
+            LabelPosition::Field(edge.field)
+        } else {
+            LabelPosition::RowDerived
+        };
+        let own = labels.row_label(snapshot, key, &stored, field).ok()?;
+        label = labels.join(&label, &own).ok()?;
         for position in [
+            LabelPosition::RowDeclared,
             LabelPosition::RowExistence,
             LabelPosition::RowLink,
-            if stored.field_labels.contains_key(&edge.field) {
-                LabelPosition::Field(edge.field)
-            } else {
-                LabelPosition::RowDerived
-            },
         ] {
-            let next = labels.row_label(snapshot, key, &stored, position).ok()?;
-            label = labels.join(&label, &next).ok()?;
+            let part = labels.row_label(snapshot, key, &stored, position).ok()?;
+            label = labels.join(&label, &part).ok()?;
         }
+        let evidence = Label {
+            confidentiality: vec![],
+            integrity: labels.dictionary().resolve(&own).ok()?.integrity().to_vec(),
+        };
         let label = labels.dictionary().resolve(&label).ok()?.clone();
         if !label.exchange_units().is_empty() {
             return None;
         }
+        let requirement = plan.relations[&column.relation].fields[&column.field]
+            .ty
+            .requires_integrity;
+        let required = match requirement {
+            Some(id) => Some(plan.policies.get(&id)?.integrity.clone()),
+            None => None,
+        };
         Some(Reference {
             value: value.clone(),
-            label,
+            stored: label,
+            roles: resolve_roles(
+                policy_parameters(rules.iter()),
+                &bindings,
+                &References::new(),
+                Some(labels),
+            )?,
+            rules,
+            required,
+            evidence: evidence.try_into().ok()?,
+            position: labels.position(),
             expiry: stored.expiry.map(|t| t.0),
         })
     })())
@@ -873,13 +978,14 @@ pub(crate) fn reference(
 pub(crate) fn apply_references(
     plan: &ExecutablePlan,
     references: &References,
+    reader: &str,
     world: &mut World,
     labels: &mut LabelDictionary,
 ) -> Option<()> {
     for (input, reference) in references {
         let (row, field) = world.inputs.get(input)?;
         let ty = plan.relations.get(&row.relation)?.fields.get(field)?.ty.ty;
-        let label = labels.intern(reference.label.clone()).ok()?;
+        let label = labels.intern(reference.label(reader)?).ok()?;
         let value = client::decode_field(plan, ty, reference.value.clone(), &label).ok()?;
         world.rows.get_mut(row)?.fields.insert(*field, value);
     }
@@ -925,7 +1031,7 @@ pub(crate) fn bind_roster(
         let shape = exec_core::audience(def, &name, roles).ok()?;
         let class = store.find_class(&shape.try_into().ok()?)?;
         policy.bindings.insert(id, class);
-        let floor = exec_core::integrity_floor(&def.integrity, &name).ok()?;
+        let floor = commonfabric_core_exec::cfc::integrity_floor(&def.integrity, &name).ok()?;
         if !floor.is_empty() {
             policy.floors.insert(id, floor);
         }
@@ -1099,7 +1205,7 @@ fn validate_target(
     let target = live
         .instance_plan(peer, instance, None)
         .ok_or(ReasonClass::NotFound)?;
-    if !peer.access(live).is_some_and(|r| r.can_read())
+    if !peer.direct_read(live).is_some_and(|r| r.can_read())
         || live
             .core
             .store()
@@ -1366,15 +1472,26 @@ pub(in crate::directory) fn rebind(
         client::session_key(instance, relation, 0).id,
         exec_core::install::space_state(&live.application.identity, owner, key.lineage, relation),
     ] {
-        if let Some(mut row) = live.core.store().read(|s| s.get(key, id.as_bytes()))? {
+        // The instance can run an earlier plan than the table of the row.
+        let own = &plan.relations[&relation];
+        let plans = &live.application.plans;
+        let (row, table) = live.core.store().read(|s| {
+            let table = super::layout::installed_plan(plans, s, key, own)?;
+            Ok((s.get(key, id.as_bytes())?, table))
+        })?;
+        let table = table.as_ref().map(|(_, plan)| &plan.relations[&relation]);
+        let table = table.unwrap_or(own);
+        if !table.fields.contains_key(&FieldId(field)) {
+            continue;
+        }
+        if let Some(mut row) = row {
             if row.owner != instance || row.partition != 0 {
                 return Err(invalid());
             }
             row.fields.insert(field, value.clone());
             row.field_labels.insert(field, label);
             let labels = LabelStore::open(live.core.store()).map_err(|_| invalid())?;
-            exec_core::index_classes(&mut row, &plan.relations[&relation], &labels)
-                .map_err(|_| invalid())?;
+            exec_core::index_classes(&mut row, table, &labels).map_err(|_| invalid())?;
             result.push((key, row));
         }
     }
@@ -1411,7 +1528,12 @@ mod tests {
         };
         let ends = Reference {
             value: Value::Array(vec![]),
-            label: Default::default(),
+            stored: Default::default(),
+            rules: vec![],
+            roles: BTreeMap::new(),
+            required: None,
+            evidence: Default::default(),
+            position: Default::default(),
             expiry: Some(100),
         };
         let references = References::from([(role, ends)]);

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use commonfabric_core_ir::plan::{LineageId, RelationId, SiteId, UiTarget};
+use commonfabric_core_ir::plan::{ExportFieldId, InputId, LineageId, RelationId, SiteId, UiTarget};
 use commonfabric_core_verify::upgrade::{LockScope, LockSnapshot};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use sha2::{Digest, Sha256};
@@ -182,6 +182,13 @@ pub(crate) fn reachable<'a>(analysis: &'a crate::Analysis, entry: &'a str) -> BT
     seen
 }
 
+/// Numbers an input of a contract by its name, so that it keeps its number when
+/// other inputs are bound.
+pub(crate) fn contract_input(name: &str) -> ExportFieldId {
+    let hash = Sha256::digest(name.as_bytes());
+    ExportFieldId(u32::from_be_bytes([hash[0], hash[1], hash[2], hash[3]]))
+}
+
 /// Derives a deterministic lineage from the names of reachable pattern
 /// bindings. Use `InitWithLineage` for independent saves.
 pub fn default_lineage(analysis: &crate::Analysis, entry: &str) -> String {
@@ -224,6 +231,16 @@ impl PlanLock {
             let (path, field) =
                 serde_json::from_str::<(String, String)>(key.strip_prefix(prefix)?).ok()?;
             Some((*self.exports.active.get(&path)?, field))
+        })
+    }
+
+    /// Finds an input of `pattern` by the number that it has in a contract.
+    pub fn contract_input(&self, pattern: &str, id: ExportFieldId) -> Option<InputId> {
+        let prefix = format!("input:{pattern}.");
+        let mut inputs = self.exports.active.iter();
+        inputs.find_map(|(name, &number)| {
+            let found = contract_input(name.strip_prefix(&prefix)?) == id;
+            found.then_some(InputId(number))
         })
     }
 
