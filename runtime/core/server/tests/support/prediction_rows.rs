@@ -239,22 +239,22 @@ async fn a_session_gets_the_rows_of_the_person_it_reads_for() {
 }
 
 /// Each person sees only the rows that they added. How many rows of other people
-/// came first is not for them to know.
+/// came first is not for them to know. A page gets stored rows for a list that it
+/// shows in part, and the hidden rows come after that part.
 #[tokio::test]
 async fn a_row_does_not_tell_how_many_hidden_rows_come_before_it() {
     let source = r#"
 import {
-    handler, listWithSkip, pattern, UI, type AllowListingSkip, type Confidential,
-    type CurrentPrincipal, type Default, type PatternState,
+    handler, pattern, UI, type Confidential, type CurrentPrincipal, type Default, type PatternState,
 } from '@commonfabric/pattern-language';
 type Own = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }];
-type State = { items: AllowListingSkip<Confidential<Default<{ title: string }[], []>, Own>> };
+type State = { items: Confidential<Default<{ rank: number; title: string }[], []>, Own> };
 const add = handler<{ title: Confidential<string, Own> }, State>(({ title }, s) => {
-    s.items.push({ title });
+    if (title !== "") s.items.push({ rank: title === "same" ? 1 : 0, title });
 });
 export const Page = pattern((s: PatternState<State>) => ({
     add: add(s),
-    [UI]: <ul>{listWithSkip(s.items).map((item) => <li>{item.title}</li>)}</ul>,
+    [UI]: <ul>{s.items.toSorted((a, b) => b.rank - a.rank).slice(0, 1).map((item) => <li>{item.rank}: {item.title}</li>)}</ul>,
 }));
 "#;
     let mut positions = Vec::new();
@@ -265,7 +265,10 @@ export const Page = pattern((s: PatternState<State>) => ({
         }
         let mut other = list.server.connect(2).await;
         List::add_from(&mut other, list.page, "same", 50).await;
-        let page = list.opens(2, None).await.unwrap();
+        let page = list
+            .opens(2, None)
+            .await
+            .expect("the page of the second person");
         assert!(!contains_value(&page.rows, Value::text(&"secret".into())));
         assert_eq!(page.stored, 1, "{page:?}");
         positions.push(page.position());
