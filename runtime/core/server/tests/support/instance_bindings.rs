@@ -7988,7 +7988,7 @@ export const Page = pattern((s:PatternState<State>)=>({title:s.title+" "+s.mine}
         // The server may end the page instead, and the browser then opens it again.
         let updated = async {
             while let Some(Ok(Message::Binary(bytes))) = reader.next().await {
-                let ServerMessage::Frame(frame) = ServerMessage::decode(&bytes).unwrap() else {
+                let Ok(ServerMessage::Frame(frame)) = ServerMessage::decode(&bytes) else {
                     return false;
                 };
                 let mut deltas = frame.deltas.iter();

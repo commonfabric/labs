@@ -281,7 +281,7 @@ async fn reads_what_a_card_finds(editing: bool, rooted: bool, elsewhere: bool) {
             panic!("{frame:?}")
         };
         let grant = SpaceVerb::Grant(person(1), Role::Reader);
-        commit(&mut third, space, 32, grant).await;
+        commit_as(&mut third, space, 32, grant, 3).await;
         let found = (space.0, app.as_slice().try_into().unwrap());
         (found, space, lock.exports.active["input:entry#Page.title"])
     } else {
@@ -310,7 +310,7 @@ async fn reads_what_a_card_finds(editing: bool, rooted: bool, elsewhere: bool) {
     bind_input(owner, target, found.1, input, 36, title("Hopper")).await;
     tab.follow("the page", vec!["near Hopper"]).await;
     if elsewhere {
-        commit(&mut third, target, 37, SpaceVerb::Revoke(person(1))).await;
+        commit_as(&mut third, target, 37, SpaceVerb::Revoke(person(1)), 3).await;
         tab.follow("the page", vec!["near unavailable"]).await;
         let (_, first) = Tab::open(&cards.server, "the page", app, &page).await;
         assert_eq!(shows(&first, "near unavailable"), (1, 1));
