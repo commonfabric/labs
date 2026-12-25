@@ -1300,9 +1300,9 @@ impl Execution<'_> {
                                     )
                                 })? =>
                             {
-                                let mut others = snapshot.instance_owners(plan.header.lineage)?;
-                                others.retain(|&id| id != source);
-                                Some(others)
+                                let owners = snapshot.instance_owners(plan.header.lineage)?;
+                                let others = owners.into_iter().filter(|&id| id != source);
+                                Some(others.collect::<std::collections::BTreeSet<_>>())
                             }
                             _ => None,
                         };
