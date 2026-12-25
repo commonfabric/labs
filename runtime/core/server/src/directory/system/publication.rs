@@ -206,9 +206,49 @@ fn install(
     Ok(plan)
 }
 
-/// The sweep for idle spaces can take the space as soon as its turn ends.
 #[test]
 fn a_waiting_turn_does_not_stop_the_publication_at_startup() {
+    use crate::interconnect::{GateRefusal, GateTable, InterconnectGate, WritePermit};
+    use futures_util::future::BoxFuture;
+    use std::{
+        future::{Future, pending},
+        sync::{Arc, Mutex},
+        task::{Context, Waker},
+    };
+
+    /// Lets `next` wait for the space during each turn that the gate admits.
+    #[derive(Default)]
+    struct Waiting {
+        table: GateTable,
+        next: Mutex<Option<BoxFuture<'static, ()>>>,
+    }
+
+    impl InterconnectGate for Waiting {
+        fn check(&self, space: &str, epoch: u64) -> Result<(), GateRefusal> {
+            self.table.check(space, epoch)
+        }
+
+        fn admit_write(&self, space: &str, epoch: u64) -> Result<WritePermit, GateRefusal> {
+            self.table.admit_write(space, epoch)
+        }
+
+        fn admit_local(&self, space: &str) -> Result<WritePermit, GateRefusal> {
+            if let Some(next) = &mut *self.next.lock().unwrap() {
+                let mut context = Context::from_waker(Waker::noop());
+                assert!(next.as_mut().poll(&mut context).is_pending());
+            }
+            self.table.admit_local(space)
+        }
+
+        fn changes(&self, space: &str) -> tokio::sync::watch::Receiver<()> {
+            self.table.changes(space)
+        }
+
+        fn drained<'a>(&'a self, space: &str) -> BoxFuture<'a, ()> {
+            self.table.drained(space)
+        }
+    }
+
     let root = tempfile::tempdir().unwrap();
     let key = SigningKey::from_seed(&[9; 32]);
     let id = key.did().digest();
@@ -216,23 +256,18 @@ fn a_waiting_turn_does_not_stop_the_publication_at_startup() {
         creators: [(key.did().to_string(), 1)].into(),
         ..Default::default()
     };
-    let dir = Directory::open(root.path(), policy).unwrap();
-    let data = dir.shared.space_root(id).join("data");
-    std::thread::scope(|threads| {
-        let publishing = threads.spawn(|| publish_patterns(&dir, &key, &[]).map(drop));
-        // The creation makes the files of the space in its turn.
-        let created = || {
-            crate::directory::layout::locate(&data, id)
-                .unwrap()
-                .exists()
-        };
-        while !created() && !publishing.is_finished() {
-            std::thread::yield_now();
-        }
-        // The next turn is this one, and it lasts until the publication ends.
-        let _turn = dir.shared.blocking_turn(id);
-        publishing.join().unwrap().unwrap();
-    });
+    let gate = Arc::new(Waiting::default());
+    gate.table.open(&crate::auth::did(&id), 1);
+    let dir = Directory::gated(root.path(), policy, Some(gate.clone())).unwrap();
+    let shared = dir.shared.weak.upgrade().unwrap();
+    *gate.next.lock().unwrap() = Some(Box::pin(async move {
+        let _turn = shared.projection_turn(id).await;
+        pending().await
+    }));
+    let published = publish_patterns(&dir, &key, &[]);
+    assert!(dir.shared.available(id).is_err(), "Nothing waited");
+    gate.next.lock().unwrap().take();
+    assert!(published.unwrap().is_empty());
 }
 
 #[tokio::test]
