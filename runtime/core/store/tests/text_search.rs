@@ -856,6 +856,59 @@ fn file_backed_backfill_stays_within_the_wal_budget() {
 }
 
 #[test]
+fn rows_get_their_numbers_in_steps_and_keep_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = store(&dir.path().join("space"));
+    let id = |n: u8| -> [u8; 32] { std::array::from_fn(|at| if at == 31 { n } else { 0 }) };
+    store
+        .write(|w| {
+            for n in 1..=5 {
+                let mut row = Note::new(n, "title", "body").row();
+                // Rows 2 and 4 belong to a person or a session.
+                row.partition = u32::from(n % 2 == 0);
+                w.upsert(NOTES, &row)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let numbers = |store: &Store| -> Vec<Option<u64>> {
+        let mut reader = store.reader().unwrap();
+        reader
+            .read(|s| {
+                (1..=5)
+                    .map(|n| s.text_number(NOTES.relation.0, &id(n)))
+                    .collect()
+            })
+            .unwrap()
+    };
+    // A step ends after two rows of the list, also if one of them gets no
+    // number. So the rows of others cannot make a step long.
+    let mut after = vec![];
+    let mut ends = vec![];
+    while let Some(last) = store
+        .write(|w| w.number_text_rows(NOTES, &after, true, 2))
+        .unwrap()
+    {
+        ends.push(last.clone());
+        after = last;
+    }
+    assert_eq!(ends, [id(2), id(4), id(5)]);
+    let shared = numbers(&store);
+    assert_eq!(
+        shared.iter().map(Option::is_some).collect::<Vec<_>>(),
+        [true, false, true, false, true]
+    );
+    assert!(shared[0] < shared[2] && shared[2] < shared[4]);
+    // All rows at once: those with a number keep it.
+    store
+        .write(|w| w.number_text_rows(NOTES, &[], false, 10))
+        .unwrap();
+    let all = numbers(&store);
+    assert!(all.iter().all(Option::is_some));
+    assert_eq!([all[0], all[2], all[4]], [shared[0], shared[2], shared[4]]);
+}
+
+#[test]
 fn long_words_preserve_prefixes_exact_matches_and_field_lengths() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = store(&dir.path().join("text.sqlite"));
