@@ -877,13 +877,13 @@ pub struct InterfaceDef {
     pub collection_reads: PlanMap<HandlerId, PlanMap<InputId, CollectionRead>>,
     pub collection_read_sites: PlanMap<SiteId, CollectionRead>,
     pub relation_work_sites: PlanMap<SiteId, WorkCounts>,
-    /// The text fields in which a press on a control gives a command
+    /// The text fields in which a press on a control leaves its evidence
     /// (LABEL-129).
     pub commands: PlanMap<CommandControl, PlanKeys<FieldUse>>,
 }
 
 impl InterfaceDef {
-    /// Whether a press on this control gives a command in this field.
+    /// Whether a press on this control leaves its evidence in this field.
     pub fn commands_in(&self, control: &CommandControl, column: &FieldUse) -> bool {
         let columns = self.commands.get(control);
         columns.is_some_and(|columns| columns.contains(column))

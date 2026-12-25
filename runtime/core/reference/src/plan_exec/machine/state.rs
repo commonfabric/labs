@@ -451,8 +451,9 @@ impl Machine<'_, '_, '_> {
             }
             evidence.extend(claim);
         }
-        // LABEL-108. A firing passes on what its people wrote, also in an
-        // optional field or one of several types, which wraps the value.
+        // LABEL-108, LABEL-129. A firing passes on who wrote a value and who gave
+        // it by a press, also in an optional field or one of several types,
+        // which wraps the value.
         if self.environment.origin == EventOrigin::Engine {
             let mut written = value;
             while let Value::Some(inner) | Value::Union { payload: inner, .. } = &*written.value {

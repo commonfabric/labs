@@ -1375,15 +1375,15 @@ impl Live {
                         );
                         // A branch holds no row of a relation that declares
                         // authorship or writers. The check precedes any write.
-                        // This server may not decode the plan that declares
-                        // the rows (LIFE-98).
+                        // The server may not know the declarations of a row
+                        // (LIFE-100).
                         let refused = match &committed {
                             Err(AdminError::History(HistoryError::PolicyUnavailable(_))) => {
                                 Some(ReasonClass::Policy)
                             }
-                            Err(AdminError::History(HistoryError::Undecoded(_))) => {
-                                Some(ReasonClass::Unavailable)
-                            }
+                            Err(AdminError::History(
+                                HistoryError::Undecoded(_) | HistoryError::AmbiguousPlan(_),
+                            )) => Some(ReasonClass::Unavailable),
                             _ => None,
                         };
                         if let Some(class) = refused {
@@ -3218,11 +3218,21 @@ impl Execution<'_> {
         let mut args = vec![argument];
         for &input in definition.state.values() {
             let value = match home_inputs.get(&input) {
-                Some(value) => value.clone(),
-                None => evaluator
-                    .input(input, &mut labels)
-                    .map_err(|error| self.application.unread(&world, error.into()))?,
+                Some(value) => Ok(value.clone()),
+                None => evaluator.input(input, &mut labels),
             };
+            let missing = match &value {
+                Ok(value) => matches!(*value.value, Value::Reason(_)),
+                Err(_) => true,
+            };
+            // A withheld read declines the event below, whatever it held.
+            if missing
+                && world.withheld.read().is_none()
+                && let Some(refusal) = evaluator.wish_refusal(input)
+            {
+                return declined(refusal);
+            }
+            let value = value.map_err(|error| self.application.unread(&world, error.into()))?;
             let place = world.inputs.get(&input);
             let supplied = place.is_some_and(|place| values.contains_key(place));
             given.add(plan, input, &value, place, supplied);

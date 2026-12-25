@@ -776,6 +776,59 @@ mod tests {
     }
 
     #[test]
+    fn the_evidence_of_a_press_reaches_only_a_run_that_it_began() {
+        use commonfabric_core_kernel::{CommandCapture, FactoredLabel};
+
+        let mut labels = LabelDictionary::new();
+        let author = IntegrityAtom::AuthoredBy {
+            sender: "did:ada".into(),
+            message_id: None,
+        };
+        let press = IntegrityAtom::PromptSlotBound(Box::new(CommandCapture {
+            kernel_name: "commonfabric-server".into(),
+            subject: "did:ada".into(),
+            surface: "bakery".into(),
+            event_id: "e1".into(),
+            value_digest: [2; 32],
+        }));
+        let label = Label {
+            confidentiality: vec![],
+            integrity: vec![author.clone(), press.clone()],
+        };
+        let label = labels
+            .intern(FactoredLabel::new(label, vec![]).unwrap())
+            .unwrap();
+        let datum = |v| Datum::new(v, labels.public());
+        let text = |v: &str| V::Text(Text::from(v));
+        let payload = datum(V::Record(
+            [
+                (
+                    0,
+                    datum(V::Array(vec![Datum::new(text("Order rye"), label)])),
+                ),
+                (1, datum(V::Array(vec![]))),
+                (2, datum(text(""))),
+                (3, datum(V::Bool(false))),
+                (4, datum(text("{}"))),
+            ]
+            .into(),
+        ));
+        let claims = |presses: &[&str]| {
+            let presses: Vec<_> = presses.iter().map(|press| press.to_string()).collect();
+            let bytes = agent_bytes(&payload, &labels, [1; 32], &presses, true).unwrap();
+            let mut task = AgentPayload::decode(&bytes).unwrap();
+            task.parts.remove(0).1.integrity
+        };
+        assert_eq!(claims(&[]), [author.clone()]);
+        assert_eq!(claims(&["e2"]), [author.clone()]);
+        let began = claims(&["e2", "e1"]);
+        assert!(
+            began.contains(&author) && began.contains(&press),
+            "{began:?}"
+        );
+    }
+
+    #[test]
     fn row_input_keeps_its_space_relation_and_identity_without_reading_contents() {
         let labels = LabelDictionary::new();
         let datum = |v| Datum::new(v, labels.public());

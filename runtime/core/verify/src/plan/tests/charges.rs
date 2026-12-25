@@ -511,9 +511,9 @@ fn reviewed_fixture() -> (ExecutablePlan, TemplateNode) {
     (plan, button)
 }
 
-/// A press gives a command in a text that this handler may write after it.
+/// The list of commands names texts, and handlers that a reviewed press calls.
 #[test]
-fn a_command_names_a_text_that_its_press_writes() {
+fn a_command_names_a_reviewed_handler_and_a_text() {
     let (mut plan, button) = reviewed_fixture();
     set_buttons(&mut plan, &button, 1, vec![]);
     let (texts, numbers) = (RelationId(5), RelationId(6));
@@ -526,50 +526,31 @@ fn a_command_names_a_text_that_its_press_writes() {
         });
         let column = relation.fields.get_mut(&FIELD).unwrap();
         (column.ty, column.default) = (field(ty), None);
-        column.write_ceiling = Some(PolicyId(1));
         plan.relations.insert(id, relation);
     }
-    let give = |plan: &mut ExecutablePlan, control: &CommandControl, relations: &[RelationId]| {
+    let give = |plan: &mut ExecutablePlan, handler, relations: &[RelationId]| {
         let column = |&relation: &RelationId| FieldUse {
             relation,
             field: FIELD,
         };
+        let control = CommandControl {
+            handler,
+            action: "Save".into(),
+            surface: "Surface".into(),
+            integrity: vec!["Rendered".into()],
+        };
         let columns = relations.iter().map(column).collect();
-        plan.interface.commands = [(control.clone(), columns)].into_iter().collect();
+        plan.interface.commands = [(control, columns)].into_iter().collect();
     };
-    let contract = plan.policies[&PolicyId(1)].actions().next().unwrap();
-    let save = CommandControl::new(RECEIVE, &contract);
-    give(&mut plan, &save, &[texts]);
-    let others = [
-        CommandControl::new(HANDLE, &contract),
-        CommandControl {
-            action: "Delete".into(),
-            ..save.clone()
-        },
-        CommandControl {
-            surface: "Elsewhere".into(),
-            ..save.clone()
-        },
-        CommandControl {
-            integrity: vec![],
-            ..save.clone()
-        },
-    ];
-    for other in &others {
-        mutation(&plan, InvalidPolicy, |plan| give(plan, other, &[texts]));
-    }
-    mutation(&plan, InvalidPolicy, |plan| give(plan, &save, &[numbers]));
-    mutation(&plan, InvalidPolicy, |plan| give(plan, &save, &[]));
-    let unguarded = |plan: &mut ExecutablePlan| {
-        let relation = plan.relations.get_mut(&texts).unwrap();
-        relation.fields.get_mut(&FIELD).unwrap().write_ceiling = None;
-    };
-    mutation(&plan, InvalidPolicy, unguarded);
-    // The writers of a list are those of its fields.
-    unguarded(&mut plan);
-    let list = plan.relations.get_mut(&texts).unwrap();
-    list.policies.authorized_writers = Some(PolicyId(1));
+    give(&mut plan, RECEIVE, &[texts]);
     assert_eq!(verify_plan(&plan).map(|_| ()), Ok(()));
+    mutation(&plan, InvalidPolicy, |plan| give(plan, HANDLE, &[texts]));
+    mutation(&plan, InvalidPolicy, |plan| give(plan, RECEIVE, &[numbers]));
+    mutation(&plan, InvalidPolicy, |plan| give(plan, RECEIVE, &[]));
+    let absent = RelationId(7);
+    mutation(&plan, UnknownRelation(absent), |plan| {
+        give(plan, RECEIVE, &[absent])
+    });
 }
 
 /// Numbers the reviewed action of a button, and gives the button that text.

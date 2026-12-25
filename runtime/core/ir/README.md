@@ -188,12 +188,12 @@ stored relation and its columns, and each literal against the relation’s row
 type. The input retains its empty list of references as the value default. Only
 instance creation assigns identities to the starting rows.
 
-`commands` (tag `0xf0`, LABEL-129) names the text fields in which a press gives
-a command. Each key is a control: its handler, the name of its action, the name
-of its surface, and the ordered names of the evidence that it requires. The
+`commands` (tag `0xf0`, LABEL-129) names the text fields in which a press leaves
+its evidence. Each key is a control: its handler, the name of its action, the
+name of its surface, and the ordered names of the evidence that it requires. The
 encoder omits an empty map and the decoder rejects an explicit empty map. The
-verifier checks that the handler is reviewed, that each field is a text, and
-that the writers of the field admit this handler after a press on this control.
+verifier checks that the handler is reviewed and that each field is a text. The
+engine checks at each write who may write the field.
 
 Each inside link, outside link, or title hole owns a separate column in its
 view. Link release replaces the destination before delivery, so another hole or

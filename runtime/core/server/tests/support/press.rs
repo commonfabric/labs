@@ -28,6 +28,8 @@ pub struct SignedPage {
     pub signer: u8,
     /// The seed of the key of the space.
     pub space: u8,
+    /// How far the clock of the person's device is off.
+    pub clock_ms: i64,
 }
 
 /// One press on the control with the number `node` of its template.
@@ -97,6 +99,7 @@ impl SignedPage {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_millis() as u64;
+        let created = created.saturating_add_signed(self.clock_ms);
         let template_hash = commonfabric_core_ir::plan::template_hash(template).unwrap();
         let pairs: Vec<_> = shown
             .iter()
@@ -239,6 +242,7 @@ impl SignedPage {
             first,
             signer,
             space,
+            clock_ms: 0,
         }
     }
 }

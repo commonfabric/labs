@@ -340,6 +340,55 @@ mod tests {
         }
     }
 
+    /// The client's own check of a label reads the same bytes
+    /// (`runtime/client/test/protocol.test.ts`).
+    #[test]
+    fn every_claim_that_may_travel_has_the_bytes_that_the_client_reads() {
+        let label = Label {
+            confidentiality: vec![vec![Atom::User("did:ada".into())]],
+            integrity: vec![
+                IntegrityAtom::PolicyCertified {
+                    policy_id: "approved".into(),
+                    enforcer: None,
+                },
+                IntegrityAtom::AuthoredBy {
+                    sender: "did:ada".into(),
+                    message_id: None,
+                },
+                IntegrityAtom::ExternalIngest(ExternalIngest::Channel {
+                    channel: "feed".into(),
+                    audience: "did:ada".into(),
+                    received_at: "t".into(),
+                    value_digest: "digest".into(),
+                }),
+                IntegrityAtom::RuntimeImage {
+                    image_hash: "image".into(),
+                },
+                IntegrityAtom::RepresentsPrincipal {
+                    subject: "did:ada".into(),
+                },
+                IntegrityAtom::AuthoredFor {
+                    principal: "did:ada".into(),
+                    delegate: "did:agent".into(),
+                },
+                IntegrityAtom::PromptSlotBound(Box::new(CommandCapture {
+                    kernel_name: "commonfabric-server".into(),
+                    subject: "did:ada".into(),
+                    surface: "bakery".into(),
+                    event_id: "e1".into(),
+                    value_digest: [2; 32],
+                })),
+            ],
+        };
+        let mut output = Writer::payload();
+        label.write(&mut output).unwrap();
+        let bytes = output.finish();
+        let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(hex, include_str!("../../tests/label.hex").trim());
+        let read = Label::read(&mut Reader::payload(&bytes));
+        assert_eq!(read.unwrap(), label);
+    }
+
     #[test]
     fn preserves_evidence_and_rejects_trailing_bytes() {
         let mut label = Label {

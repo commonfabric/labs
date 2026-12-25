@@ -834,7 +834,7 @@ impl<'a> Pair<'a> {
         ] {
             self.members(part, x, y, |id| id.0, kinds);
         }
-        // What the text of a press may tell an agent to do.
+        // The texts that keep the evidence of a press.
         for (control, (x, y)) in zip(a.commands.iter(), b.commands.iter()) {
             if x != y {
                 self.note(Kind::Sends, "command", Some(control.handler.0));

@@ -179,6 +179,27 @@ async fn t_conn_16_and_space_12_signed_grant_has_no_preflight_and_slots_are_isol
         wire::Failure::decode(&reply).unwrap().reason,
         wire::Reason::StaleRender
     );
+    // A device whose clock is ahead gets the lead that every event has (CALL-6).
+    for (n, lead) in [(3, 50_000), (4, 300_000)] {
+        let mut ahead = stale.clone();
+        let wire::Body::Invoke(call) = &mut ahead.body else {
+            unreachable!()
+        };
+        call.event_seq = n;
+        call.client_event_id = vec![51 + n as u8; 32];
+        call.created_at_ms = now() + lead;
+        ahead.signature = key(1)
+            .try_sign_cose(&ahead.payload(a.session_anchor, None, sha256).unwrap())
+            .unwrap()
+            .to_vec();
+        let reply = exchange(&mut s, ahead.encode().unwrap()).await;
+        let (reply, _) = FrameMessage::decode_batch(&reply).unwrap();
+        if n == 3 {
+            assert_committed(&reply);
+        } else {
+            assert_expired(&reply);
+        }
+    }
     // A valid signature cannot attest to a delivery this session never saw.
     let mut unseen = stale.clone();
     let wire::Body::Invoke(call) = &mut unseen.body else {
@@ -2046,8 +2067,34 @@ async fn live_setter_releases_a_checked_preview_then_promotes_on_seal() {
     server.stop().await;
 }
 
+fn assert_committed(reply: &FrameMessage) {
+    assert!(
+        matches!(reply.outcomes[0].kind, Outcome::Committed { .. }),
+        "{reply:?}"
+    );
+}
+
+fn assert_expired(reply: &FrameMessage) {
+    assert!(
+        matches!(&reply.replies[0].kind, Outcome::Rejected { reason }
+            if reason.class() == ReasonClass::Expired),
+        "{reply:?}"
+    );
+}
+
 #[tokio::test]
 async fn signed_template_uses_the_confirmed_delivery_without_a_nonce_request() {
+    // The delivery that the press names proves when the page was drawn. A clock
+    // on the device that is slow or fast by minutes proves nothing about it.
+    for clock_ms in [0, -300_000, 50_000] {
+        assert_committed(&press_template(clock_ms).await);
+    }
+    // A press gets no more lead than any other event (CALL-6).
+    assert_expired(&press_template(300_000).await);
+}
+
+/// Presses a reviewed control once, on a device whose clock is `clock_ms` off.
+async fn press_template(clock_ms: i64) -> FrameMessage {
     use commonfabric_core_abi::{
         administration::{Condition, Options},
         source::{LockMode, SaveResult, SourceBundle, SourceMessage},
@@ -2151,6 +2198,7 @@ export default pattern((s: PatternState<State>) => ({
         first,
         signer: 1,
         space: 10,
+        clock_ms,
     };
     let press = press::Press {
         plan: &plan,
@@ -2161,9 +2209,13 @@ export default pattern((s: PatternState<State>) => ({
         typed: Some("committed"),
         sequence: 1,
     };
-    let outcome = page.press(press).await;
-    assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    let signed = page.sign(press).encode().unwrap();
+    let reply = exchange(&mut page.socket, signed).await;
     server.stop().await;
+    if let Ok(failure) = wire::Failure::decode(&reply) {
+        panic!("{clock_ms}: {:?}", failure.reason);
+    }
+    FrameMessage::decode_batch(&reply).unwrap().0
 }
 
 #[tokio::test]
