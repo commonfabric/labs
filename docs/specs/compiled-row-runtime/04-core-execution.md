@@ -581,14 +581,28 @@ run's inputs and of nothing else.
   (a string or byte operation, a regular-expression match, an array
   operation, a scan) is charged per byte or per element it examines.
   `array.shift` examines one element and moves the others, which is charged one
-  unit for each 64 of them.
+  unit for each 64 of them. An executor knows the length of a string without
+  reading it, and finds a position in it by reading at most 128 bytes. An
+  operation on a part of a string is therefore charged for that part
+  (LANG-156).
 - **CORE-70.** A charge is made before the work it pays for. A run that
-  cannot pay faults without doing the work.
+  cannot pay faults without doing the work. The distance to a match is not
+  known before the search, so a search in a string reads only as many bytes as
+  the remaining fuel pays for, and is then charged for the bytes that it read.
 - **CORE-71.** A regular expression is matched by simulating all of its
   states together, with no backtracking, so a match takes time proportional
   to the text's length times the expression's size. Finding every match of
   an expression in a text does not examine any part of the text twice for
-  one state.
+  one state. Positions whose states have the same continuations share one row
+  of states. Each code unit of the text costs a few units of fuel. In
+  addition, each different character costs one for each state and one for each
+  part of a class, and each different row costs four for each state. Its causes
+  are the kind of the character, the row after it and the assertions that hold
+  there, such as `^` and `\b`. A match also costs its texts and the size of its
+  record. A text of ordinary lines has few such pairs, so the size of the
+  expression matters little. In the worst text each position has a row of its
+  own, and fuel pays for its memory too. A class of whole texts, such as
+  `\p{RGI_Emoji}`, needs a row for each position.
 - **CORE-72.** A run has a memory limit. Every value a run allocates is
   counted against it, and a single value has its own size limit and its
   own limit on how deep its records and arrays nest. A value past the

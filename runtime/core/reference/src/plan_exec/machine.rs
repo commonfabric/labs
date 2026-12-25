@@ -418,6 +418,10 @@ impl<'p> Machine<'p, '_, '_> {
     }
 
     fn allocate_value(&mut self, value: &Value) -> Step<()> {
+        if matches!(value, Value::Text(text) if !text.fits_value_limit()) {
+            self.branch_on()?;
+            return Err(RunFault::ResourceLimit.into());
+        }
         if let Some(child) = value.children().find(|child| !child.fits_child()) {
             return self.too_deep(child);
         }

@@ -571,8 +571,10 @@ fn a_group_of_nan_has_a_first_row_only_in_a_group_query() {
     assert!(lookup.expected(nan()).result.is_ok());
     assert!(lookup.run(nan()).result.is_ok());
     lookup.insert("tasks", 8, [("number", nan())]);
-    assert!(lookup.expected(nan()).result.is_err());
-    assert!(lookup.run(nan()).result.is_err());
+    let expected = lookup.expected(nan()).result.unwrap_err();
+    assert_eq!(expected.fault, oracle::RunFault::Range);
+    let found = lookup.run(nan()).result.unwrap_err();
+    assert_eq!(found.fault, RunFault::Range);
 
     let list = format!(
         "{{ list: {}.map((t) => ({{ text: t.text }})) }}",

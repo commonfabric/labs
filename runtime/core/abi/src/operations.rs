@@ -83,6 +83,8 @@ fn string(name: &str, args: &[Data], fuel: &mut Fuel) -> Result<Data> {
                 let ordering = left.compare(&right, fuel).map_err(Error::ScalarFault)?;
                 Value::Int(ordering as i64)
             } else {
+                left.charge(fuel).map_err(Error::ScalarFault)?;
+                right.charge(fuel).map_err(Error::ScalarFault)?;
                 Value::String(
                     left.concat(&right, fuel)
                         .map_err(Error::ScalarFault)?
@@ -91,10 +93,9 @@ fn string(name: &str, args: &[Data], fuel: &mut Fuel) -> Result<Data> {
             }
         }
         ("length", [Data::Scalar(Value::String(units))]) => {
-            let length = Text::from_utf16(units)
-                .length(fuel)
-                .map_err(Error::ScalarFault)?;
-            Value::Int(length as i64)
+            let text = Text::from_utf16(units);
+            text.charge(fuel).map_err(Error::ScalarFault)?;
+            Value::Int(text.units() as i64)
         }
         ("compare" | "concat" | "length", _) => return Err(Error::Arguments),
         _ => return Err(Error::UnknownOperation),
