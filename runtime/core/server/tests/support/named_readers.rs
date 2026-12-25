@@ -154,7 +154,7 @@ async fn each_person_is_judged_by_the_label_and_not_by_an_opened_page() {
     invoke_unit(&mut second, app, "readAndPush", 33).await;
     let view = lock.views.active["entry#Page.[UI]"];
     let shown = rows(&mut ana, app, view, None).await;
-    assert!(holds(&shown, "after a read"));
+    assert!(holds(&shown, "after a read") && !holds(&shown, "after a read, "));
     server.stop().await;
 }
 
@@ -200,6 +200,14 @@ export const Page = pattern((s: PatternState<State>) => ({{
     )
 }
 
+/// Passes on the outputs of another instance.
+const PASSING: &str = r#"
+import {pattern, type InstanceRef, type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern(({board}: PatternState<{board: InstanceRef<{name: string}>}>) => ({
+    ...board
+}));
+"#;
+
 /// What a page shows of another instance does not depend on who opened that
 /// instance before.
 #[tokio::test]
@@ -216,8 +224,16 @@ export const Page = pattern((s: PatternState<State>) => ({[UI]: <div>SHOWN</div>
     let lock = pattern(&mut ana, space, &board, 30).await;
     let name = [("name", text("Board"))];
     let board = instance(&mut ana, space, &lock, 31, &name).await;
-    // The page shows a value of the board, or draws the board's own view.
-    for (nonce, shown) in [(32, "{s.board.name}"), (42, "{s.board}")] {
+    let lock = pattern(&mut ana, space, PASSING, 52).await;
+    let input = [("board", Value::Ref(board.1))];
+    let passing = instance(&mut ana, space, &lock, 53, &input).await;
+    // The page shows a value of the board, or draws the board's own view. The
+    // value can come through an instance that passes it on.
+    for (nonce, shown, board) in [
+        (32, "{s.board.name}", board),
+        (42, "{s.board}", board),
+        (62, "{s.board.name}", passing),
+    ] {
         let drawing = PAGE.replace("SHOWN", shown);
         let lock = pattern(&mut ana, space, &drawing, nonce).await;
         let input = [("board", Value::Ref(board.1))];
@@ -237,16 +253,9 @@ export const Page = pattern((s: PatternState<State>) => ({[UI]: <div>SHOWN</div>
 }
 
 /// A wish for a value of the space's root gives it to a page and to a handler of
-/// somebody who has never opened the root. The root can be an instance with the
-/// value, or one that passes on the outputs of that instance.
+/// somebody who has never opened the root.
 #[tokio::test]
 async fn a_wish_reads_a_root_that_the_person_never_opened() {
-    const PASSING: &str = r#"
-import {pattern, type InstanceRef, type PatternState} from "@commonfabric/pattern-language";
-export const Page = pattern(({board}: PatternState<{board: InstanceRef<{name: string}>}>) => ({
-    ...board
-}));
-"#;
     const WISHING: &str = r#"
 import {handler, pattern, UI, type Default, type PatternState, type Wish}
     from "@commonfabric/pattern-language";
@@ -256,35 +265,25 @@ export const Page = pattern((s: PatternState<State>) => ({
     look: look(s), seen: s.seen, [UI]: <p>{s.name ?? "no name"}</p>
 }));
 "#;
-    for passes_on in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let server = Server::start(dir.path(), 99).await;
-        let mut ana = server.connect(ANA).await;
-        let space = space_for_root(&mut ana).await;
-        admit_all(&mut ana, space).await;
-        let lock = save_as(&mut ana, space, &board(), 30, !passes_on).await;
-        let name = [("name", text("Board"))];
-        let mut root = instance(&mut ana, space, &lock, 31, &name).await;
-        if passes_on {
-            let lock = save_as(&mut ana, space, PASSING, 32, true).await;
-            let input = [("board", Value::Ref(root.1))];
-            root = instance(&mut ana, space, &lock, 33, &input).await;
-        }
-        designate(&mut ana, root).await;
-        let lock = pattern(&mut ana, space, WISHING, 34).await;
-        let app = instance(&mut ana, space, &lock, 35, &[]).await;
-        let ServerMessage::First(first) = open(&server, OUTSIDER, app, &lock).await else {
-            panic!("{passes_on}")
-        };
-        let found = [first.rows, first.support_rows].concat();
-        assert!(holds(&found, "Board"), "{passes_on}");
-        // A handler reads only what the root's own pattern puts out.
-        if !passes_on {
-            let mut outsider = server.connect(OUTSIDER).await;
-            invoke_unit(&mut outsider, app, "look", 36).await;
-            let seen = lock.views.active["entry#Page.seen"];
-            assert!(holds(&rows(&mut outsider, app, seen, None).await, "Board"));
-        }
-        server.stop().await;
-    }
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut ana = server.connect(ANA).await;
+    let space = space_for_root(&mut ana).await;
+    admit_all(&mut ana, space).await;
+    let lock = save_as(&mut ana, space, &board(), 30, true).await;
+    let name = [("name", text("Board"))];
+    let root = instance(&mut ana, space, &lock, 31, &name).await;
+    designate(&mut ana, root).await;
+    let lock = pattern(&mut ana, space, WISHING, 34).await;
+    let app = instance(&mut ana, space, &lock, 35, &[]).await;
+    // This person has opened no page, which would add the labels.
+    let mut caller = server.connect(3).await;
+    invoke_unit(&mut caller, app, "look", 36).await;
+    let seen = lock.views.active["entry#Page.seen"];
+    assert!(holds(&rows(&mut caller, app, seen, None).await, "Board"));
+    let ServerMessage::First(first) = open(&server, OUTSIDER, app, &lock).await else {
+        panic!()
+    };
+    assert!(holds(&[first.rows, first.support_rows].concat(), "Board"));
+    server.stop().await;
 }

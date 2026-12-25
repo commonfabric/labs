@@ -642,29 +642,17 @@ impl Live {
         actor: commonfabric_core_store::events::PrincipalId,
         instance: [u8; 32],
         plan: &ExecutablePlan,
-        labels: &mut LabelStore,
+        labels: &LabelStore,
     ) -> HostResult<Vec<commonfabric_core_kernel::Label>> {
         if plan.policies.is_empty() {
             return Ok(vec![]);
         }
-        let (bindings, references) = self.reader.borrow_mut().read(|snapshot| {
-            let bindings = snapshot.bindings(Id::from_bytes(instance))?;
-            let mut references = inputs::References::new();
-            for (&input, binding) in &bindings {
-                let source = |hash| {
-                    let bytes = snapshot.plan_bytes(hash)?;
-                    let plans = &self.application.plans;
-                    Ok(bytes.and_then(|b| plans.declared_in_snapshot(hash, &b)))
-                };
-                let live = |id| self.core.live_instance(id);
-                if let Some(reference) = inputs::reference(snapshot, labels, binding, source, live)?
-                {
-                    references.insert(input, reference);
-                }
-            }
-            Ok((bindings, references))
-        })?;
-        let roles = inputs::roles_with_references(plan, &bindings, &references, Some(&*labels));
+        let bindings = self
+            .reader
+            .borrow_mut()
+            .read(|snapshot| snapshot.bindings(Id::from_bytes(instance)))?;
+        let references = inputs::References::new();
+        let roles = inputs::roles_with_references(plan, &bindings, &references, Some(labels));
         let name = did(&actor.0);
         let mut missing = Vec::new();
         for def in plan.policies.values() {
@@ -690,7 +678,7 @@ impl Live {
             return Ok(self);
         }
         let mut labels = LabelStore::open(self.core.store())?;
-        let missing = self.policy_labels(actor, instance, &plan.plan, &mut labels)?;
+        let missing = self.policy_labels(actor, instance, &plan.plan, &labels)?;
         if !missing.is_empty() {
             let mut store = self.core.into_store()?;
             labels.write(&mut store, |tx| {

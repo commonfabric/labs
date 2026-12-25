@@ -91,8 +91,8 @@ impl Ui {
         Some(())
     }
 
-    /// Finds the label classes of the policies that name the acting person. It adds
-    /// none. An event adds its own before this, on a branch too.
+    /// Finds the label classes that the plan's policies have for the acting person.
+    /// It adds none. An event adds its own before this, on a branch too.
     pub(super) fn bind(
         &self,
         plan: &ExecutablePlan,
