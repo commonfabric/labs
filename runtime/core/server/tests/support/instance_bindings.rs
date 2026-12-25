@@ -10103,3 +10103,91 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)
     assert!(wrong.is_empty(), "{wrong:#?}");
     server.stop().await;
 }
+
+// VIEW-80. A list whose rows come from a missing value has no rows, and the rest of the
+// page stays.
+#[tokio::test]
+async fn a_page_beside_a_topic_stays_when_the_topic_drops_its_list() {
+    drops_a_list("near").await;
+}
+
+#[tokio::test]
+async fn a_page_of_another_space_stays_when_a_topic_drops_its_list() {
+    drops_a_list("far").await;
+}
+
+async fn drops_a_list(place: &str) {
+    use super::part_lookups::{Tab, call, paints};
+    use commonfabric_core_protocol::argument::Argument;
+
+    let (_dir, server, mut owner, [near, _, far]) = three_spaces().await;
+    let topic = r#"
+import {pattern,type PatternState} from "@commonfabric/pattern-language";
+type State = {title:string;items:{title:string}[]};
+export const Page = pattern((s:PatternState<State>)=>({
+    heading:s.title, items:s.items.map(item=>({title:item.title}))
+}));
+"#;
+    let topics = pattern(&mut owner, near, topic, 1).await;
+    let inputs = [("title", text("Tea")), ("items", items(&topics, "cup"))];
+    let app = instance(&mut owner, near, &topics, 2, &inputs).await;
+    // The upgrade is refused while an instance of the same space has the topic as an
+    // input, so the page there stores it. A part shows its list.
+    let stored = r#"
+import {handler,isUnavailable,pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type Topic = {heading:string;items:{title:string}[]};
+type State = {topic?:InstanceRef<Topic>};
+const keep = handler<{topic:InstanceRef<Topic>},State>(({topic},s)=>{s.topic=topic;});
+const List = pattern((s:PatternState<{topic:InstanceRef<Topic>}>)=>({
+    [UI]: <ul>{s.topic.items.map(item=><li>{item.title}</li>)}</ul>
+}));
+export const Page = pattern((s:PatternState<State>)=>({
+    keep:keep(s), [UI]: <div>
+        <i>{s.topic===undefined ? "none" : s.topic.heading}</i>
+        <b>{s.topic===undefined ? "none" : isUnavailable(s.topic.items) ? "gone" : "list"}</b>
+        {s.topic===undefined ? null : <List topic={s.topic}/>}
+    </div>
+}));
+"#;
+    let input = r#"
+import {isUnavailable,pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type Topic = {heading:string;items:{title:string}[]};
+export const Page = pattern((s:PatternState<{topic:InstanceRef<Topic>}>)=>({
+    [UI]: <div><i>{s.topic.heading}</i><b>{isUnavailable(s.topic.items) ? "gone" : "list"}</b>
+        <ul>{s.topic.items.map(item=><li>{item.title}</li>)}</ul></div>
+}));
+"#;
+    let stored = pattern(&mut owner, near, stored, 3).await;
+    let beside = instance(&mut owner, near, &stored, 4, &[]).await;
+    let topic_argument = vec![("topic", Argument::Handle(app.1))];
+    call(&mut owner, beside, "keep", 5, topic_argument).await;
+    let address = format!(
+        "cf://{}/{}/cfrow1:{}",
+        server.addr,
+        did(&near.0),
+        hex::encode(app.1)
+    );
+    let input = pattern(&mut owner, far, input, 6).await;
+    let elsewhere = instance(&mut owner, far, &input, 7, &[("topic", text(&address))]).await;
+
+    let (page, lock) = match place {
+        "near" => (beside, stored),
+        _ => (elsewhere, input),
+    };
+    let (mut tab, first) = Tab::open(&server, place, page, &lock).await;
+    assert!(paints(&first, "Tea") && paints(&first, "cup"));
+    let without = topic.replace(", items:s.items.map(item=>({title:item.title}))", "");
+    let updated = upgrade(&mut owner, near, &without, &topics, 20, 1).await;
+    assert!(
+        matches!(updated, SaveResult::Accepted { .. }),
+        "{updated:?}"
+    );
+    // The save can end the open page in its own space. The client then opens it again.
+    if place == "far" {
+        tab.follow(place, vec!["gone"]).await;
+    }
+    let (_, again) = Tab::open(&server, place, page, &lock).await;
+    let shown = ["Tea", "gone", "cup"].map(|text| paints(&again, text));
+    assert_eq!(shown, [true, true, false]);
+    server.stop().await;
+}
