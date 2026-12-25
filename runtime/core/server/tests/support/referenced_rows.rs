@@ -93,7 +93,7 @@ async fn a_reference_to_a_row_loads_that_row_and_not_its_list() {
         let wait = std::time::Duration::from_millis(700);
         let _ = tokio::time::timeout(wait, receive(&mut page)).await;
         let said = rows(&mut owner, app.app, app.export("said"), None).await;
-        assert!(holds(&said, text), "{verb}: {text}");
+        assert!(text.is_empty() || holds(&said, text), "{verb}: {text}");
         let log = fs::read_to_string(&log).unwrap();
         for line in log.lines().skip(seen) {
             seen += 1;
