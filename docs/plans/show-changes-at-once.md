@@ -294,8 +294,8 @@ describes.
 
 The limit of the module is 655,360 compressed bytes, of which 646,041 are used
 since [#11382](https://github.com/commonfabric/labs/pull/11382). About 9 KB are
-left for all open changes together, and steps 1, 2 and 4 need about 4 KB. The page's script may have 750,000 bytes before compression, and has about
-740,000.
+left for all open changes together, and steps 1, 2 and 4 need about 4 KB. The
+page's script may have 750,000 bytes before compression, and has about 740,000.
 
 ## Decisions
 
