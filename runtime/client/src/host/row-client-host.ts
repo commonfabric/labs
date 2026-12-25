@@ -1024,6 +1024,10 @@ export class RowClientHost {
     const epoch = this.#recoveryEpoch;
     const edits = this.#renderer.pendingEdits;
     const texts = this.#renderer.sentTexts;
+    const giveBack = () => {
+      // A view that has ended has no field for the text.
+      if (this.#subscriptions.size) texts.failed(event);
+    };
     const press = proof instanceof Uint8Array ? undefined : proof;
     const order = ++this.#gestures;
     const earlier = this.#pressed;
@@ -1062,7 +1066,7 @@ export class RowClientHost {
         const again = first?.id !== undefined && !this.#awaits(first);
         if (!evidence || (again && !mounted?.())) {
           edits.finish(event);
-          texts.failed(event);
+          giveBack();
           if (again && first?.told) {
             first.last = order;
             return;
@@ -1088,7 +1092,7 @@ export class RowClientHost {
           }],
         });
         edits.finish(event);
-        texts.failed(event);
+        giveBack();
         return;
       }
       const now = this.#clock.now();
@@ -1165,7 +1169,7 @@ export class RowClientHost {
               change.kind === "Refused" && change.event === undefined
             )
           ) {
-            texts.failed(event);
+            giveBack();
           }
           this.#apply(result, unpainted && edits.open ? undefined : event);
           edits.finish(event);

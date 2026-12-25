@@ -1066,6 +1066,21 @@ describe("a press on a reviewed control", () => {
     expect(restored).toBe(1);
   });
 
+  it("gives no text back to a view that ends while it waits", async () => {
+    await using f = await page([0], "input", { withName: true });
+    f.type("Hello");
+    f.predictions.push([setHole(1, 1, "$20")]);
+    f.unrelated();
+    f.paint();
+    let restored = 0;
+    await f.enter("New", () => restored++);
+    f.host.unmount(1);
+    f.paint();
+    expect(f.sent).toHaveLength(2);
+    expect(f.refusals).toEqual([]);
+    expect(restored).toBe(0);
+  });
+
   it("ends without a message when the person leaves the view", async () => {
     await using f = await page();
     f.type("Hello");
