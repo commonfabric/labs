@@ -341,11 +341,7 @@ pub fn session_rows(frame: &mut Reader<'_>) -> Result<Vec<[u8; 32]>> {
     let mut last = None;
     for _ in 0..r.count(65536, 9)? {
         ascend(&mut last, (r.u32()?, r.u32()?))?;
-        if r.byte()? == 2 {
-            r.byte()?;
-        } else {
-            ids.optional(&mut r, 0)?;
-        }
+        ids.field(&mut r)?;
         for _ in 0..r.count(65536, 4)? {
             skip_blob(&mut r)?;
         }
@@ -395,6 +391,15 @@ impl Identifiers {
             self.optional(r, 0)?;
         }
         Ok(())
+    }
+
+    /// Reads what a field of a view has: a value, or the reason that it has none.
+    fn field(&mut self, r: &mut Reader<'_>) -> Result<()> {
+        if r.byte()? == 2 {
+            r.byte()?;
+            return Ok(());
+        }
+        self.optional(r, 0)
     }
 
     fn optional(&mut self, r: &mut Reader<'_>, depth: usize) -> Result<()> {
@@ -498,8 +503,7 @@ impl Identifiers {
                     if r.byte()? == 0 {
                         continue;
                     }
-                    r.byte()?;
-                    self.optional(r, 0)?;
+                    self.field(r)?;
                     for _ in 0..r.count(65536, 4)? {
                         label(r)?;
                     }

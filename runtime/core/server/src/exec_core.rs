@@ -808,11 +808,18 @@ impl BrowserBindings {
         let mut policy = self.base_policy(instance, labels, actor, time);
         policy.inputs.clone_from(&state.inputs);
         if let Some(directory) = &state.selection.directory {
-            if !directory.readable(actor.principal, labels, policy.time) {
+            let person = self.roots.reader(actor);
+            if !directory.readable(actor.principal, person, labels, policy.time) {
                 return Ok(None);
             }
-            self.roots
-                .check_shapes(actor, labels, directory.reference_labels().map(Some))?;
+            self.roots.check_shapes(
+                actor,
+                labels,
+                directory
+                    .reference_labels(actor.principal)
+                    .iter()
+                    .map(Option::as_ref),
+            )?;
         }
         if let Some(directory) = &state.selection.directory
             && !directory.roles.is_empty()
