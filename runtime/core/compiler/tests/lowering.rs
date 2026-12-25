@@ -6577,7 +6577,9 @@ export const App=pattern((s:PatternState<State>)=>({
         let page = replaced(&page, "both:Both;", input);
         replaced(&page, "s.both.", "s.both?.")
     };
+    // An input that allows `null` holds the record itself, so it takes both.
     linked(&without("null", "both:Both|null;"));
+    linked(&without(object, "both:Both|null;"));
     let page = without("undefined", "both?:Both;");
     linked(&replaced(&page, state, stored));
     refused_with(&page, message, "no value");

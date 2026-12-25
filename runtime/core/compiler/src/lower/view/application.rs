@@ -661,17 +661,11 @@ impl<'a> Lower<'a, '_> {
                 bindings.insert(state, Capture::Input { input: writable });
             }
             // The child makes a reference of this input. An object is no stored row,
-            // and a page that stores no row of the type has nothing to refer to. It
-            // can still pass `null` where the input allows that.
-            let value = match arg {
-                ArgumentValue::Expression(e) => Some(e.get_inner_expression()),
-                _ => None,
-            };
-            let object = matches!(value, Some(Expression::ObjectExpression(_)));
-            let null = matches!(value, Some(Expression::NullLiteral(_)));
-            if let Ty::Row(key, _) = &field.ty.present()
-                && (object || !null && !self.row_types.contains_key(key))
-                && schema::refers_to_row(field)
+            // and a page that stores no row of the type has nothing to refer to.
+            let object = matches!(arg, ArgumentValue::Expression(e)
+                if matches!(e.get_inner_expression(), Expression::ObjectExpression(_)));
+            if let Some(key) = schema::referenced_row(field)
+                && (object || !self.row_types.contains_key(key))
             {
                 let at = match arg {
                     ArgumentValue::Expression(e) => e.span(),

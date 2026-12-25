@@ -271,10 +271,17 @@ fn attribute_present(f: &Field) -> bool {
     f.attributes.iter().any(|(name, _)| name == "Presence")
 }
 
-/// Whether an input of an interface type refers to a stored row. A wish and a
-/// presence value hold the record itself.
-pub(super) fn refers_to_row(f: &Field) -> bool {
-    wish(f).is_none() && !attribute_present(f)
+/// The interface whose stored row an input refers to. A wish, a presence value
+/// and an input that allows `null` hold the record itself.
+pub(super) fn referenced_row(f: &Field) -> Option<&String> {
+    let ty = match &f.ty {
+        Ty::Optional(t) => t.as_ref(),
+        t => t,
+    };
+    match ty {
+        Ty::Row(key, _) if wish(f).is_none() && !attribute_present(f) => Some(key),
+        _ => None,
+    }
 }
 
 // An optional writable input still binds its backing column. Only the
@@ -484,18 +491,8 @@ pub(super) fn inventory(
     // identity. References to them share a single durable type.
     let standalone = state
         .values()
-        .filter(|field| refers_to_row(field))
-        .filter_map(|field| {
-            let ty = match &field.ty {
-                Ty::Optional(t) => t.as_ref(),
-                t => t,
-            };
-            if let Ty::Row(key, _) = ty {
-                Some(key.clone())
-            } else {
-                None
-            }
-        })
+        .filter_map(referenced_row)
+        .cloned()
         .collect::<Set<_>>();
 
     let mut pending = rows
