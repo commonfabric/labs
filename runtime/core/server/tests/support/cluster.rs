@@ -481,8 +481,12 @@ impl Page {
     /// Paints updates of the page until one paints `text`.
     pub async fn wait(&mut self, session: &mut Session, text: &str) {
         self.painted.clear();
-        while !self.shows(text) {
-            self.receive(&mut session.next().await);
-        }
+        let found = timeout(LIMIT, async {
+            while !self.shows(text) {
+                self.receive(&mut session.next().await);
+            }
+        });
+        let found = found.await;
+        assert!(found.is_ok(), "no {text:?} in {:?}", self.words());
     }
 }

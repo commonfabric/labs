@@ -12,6 +12,7 @@ use std::{
 };
 
 use commonfabric_core_abi::describe::Described;
+use commonfabric_core_abi::peer::ForwardedSession;
 use commonfabric_core_exec::space_instance::Role;
 use commonfabric_core_identity::{Delegation, Kind, Scope};
 use commonfabric_core_ir::{
@@ -26,7 +27,7 @@ use commonfabric_core_protocol::{
 };
 use commonfabric_core_server::{
     directory::sharded_path,
-    interconnect::{ForwardedSession, SessionDelegation},
+    interconnect::SessionDelegation,
     peer_protocol::consumer::{Limits, RemoteExports},
     protocol::{Disposition, Outcome, ReasonClass, Refusal, ServerMessage},
 };
