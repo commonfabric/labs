@@ -4665,6 +4665,7 @@ fn every_rejection_rule_has_a_mutation() {
         refuses_forged_reference_literals,
         schema_and_reference_mutations,
         query_export_and_template_mutations,
+        charges::a_reviewed_press_discloses_each_column_that_it_sends,
         bound_mark_must_match_direct_and_reference_bindings,
         all_handler_observations_are_required_directly_and_two_calls_down,
         recursive_calls_use_declared_contracts_and_check_argument_mapping,

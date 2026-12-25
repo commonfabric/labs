@@ -168,7 +168,7 @@ pub const MUTATIONS: &[Mutation] = &[
             return None;
         };
         discloses.clear();
-        Some(PlanRejection::InvalidEventBinding)
+        Some(PlanRejection::UndisclosedArgument)
     }),
     ("a reviewed handler on an ordinary control", |m| {
         let binding = event(m, 1)?;
