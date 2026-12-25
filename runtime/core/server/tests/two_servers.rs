@@ -323,6 +323,7 @@ impl Provider {
         let mut store = Store::open(&path).unwrap();
         let plan = plan();
         store.install_plan(&plan).unwrap();
+        store.write(|w| w.name_index(REL, INDEX)).unwrap();
         let hash = executable_hash(&plan).unwrap();
         let plan = commonfabric_core_verify::InstalledPlan::from_executable(plan, hash).unwrap();
         store

@@ -7,7 +7,7 @@ use commonfabric_core_store::{
         Error, Result, Row as Stored, Snapshot,
         groups::{Entry, Groups, Occurrence, Range},
     },
-    sequencer::{ChangeWindow, change_floor, read_change_range},
+    sequencer::change_floor,
 };
 use std::sync::{Arc, Mutex};
 
@@ -282,30 +282,20 @@ impl Read<'_> {
     /// Only a departure of a witness, or an arrival, can change a group.
     fn update(&self, state: &mut Derived) -> Result<()> {
         let mut dirty = BTreeSet::new();
-        for &class in self.classes {
-            let changes = read_change_range(
-                self.snapshot,
-                self.indexes.relation,
-                ChangeWindow {
-                    index: self.indexes.grouped,
-                    partition: 0,
-                    visibility: class,
-                    lower: &[],
-                    upper: &[],
-                    after: state.position,
-                },
-            )?;
-            for change in changes {
-                if let Some(group) = state.witnesses.get(&change.id) {
-                    dirty.insert(group.clone());
-                }
-                if change.present {
-                    self.indexes
-                        .entries(self.snapshot, class, Range::Row(&change.id), |e| {
-                            dirty.insert(e.group);
-                            Ok(false)
-                        })?;
-                }
+        let (relation, owner) = (self.indexes.relation, self.indexes.owner);
+        for id in self
+            .snapshot
+            .changed_rows(relation, owner, state.position)?
+        {
+            if let Some(group) = state.witnesses.get(&id) {
+                dirty.insert(group.clone());
+            }
+            for &class in self.classes {
+                self.indexes
+                    .entries(self.snapshot, class, Range::Row(&id), |e| {
+                        dirty.insert(e.group);
+                        Ok(false)
+                    })?;
             }
         }
         for group in dirty {

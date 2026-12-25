@@ -254,7 +254,7 @@ CREATE TABLE upstream_watermarks (
 | `events` | Ingress identifiers, retry keys, outcomes | This module |
 | `sender_rows` | Creating sender and current encoded byte count by lineage, relation and live row identifier | This module, for [SHARE-25](23-sharing-and-invitations.md) |
 | `batch_log` | One record per batch | This module |
-| `change_index` | Committed changes by key. Each partition has its own positions (STORE-43), so an entry names its partition. | This module, read by [07](07-queries-views-and-rules.md) and [12](12-across-spaces-and-servers.md) |
+| `change_index` | Committed changes by the owner of the row, and by the key of each other index that a reader has named (STORE-95). Each partition has its own positions (STORE-43), so an entry names its partition. | This module, read by [07](07-queries-views-and-rules.md) and [12](12-across-spaces-and-servers.md) |
 | `blobs` | Large values, each stored once (STORE-76), and the modules and encodings of bundles (STORE-82) | This module |
 | `signers` | Interned ML-DSA-65 signing public keys for session-submitted event, `save`, and batch-seal signatures, independent of the event's acting principal (STORE-86) | This module, verified by [09](09-client-and-rendering.md) and [17](17-connection-and-compatibility.md) |
 | `upstream_watermarks` | Each foreign export's last absorbed generation, source batch number, source space-partition position, durable export revision, next expiry or date-bucket bound, and transitive authority positions (STORE-87) | This module, read by [12](12-across-spaces-and-servers.md) |
@@ -621,6 +621,13 @@ A _position_ is a point in a space's order of commits.
   own turn reads a sequenced root that is not yet durable, in this space or
   from another
   ([XSPACE-14](12-across-spaces-and-servers.md#two-commits)).
+- **STORE-95.** Each write of a row has an entry in `change_index` under the
+  owner of the row, and a second one if the row leaves an owner. The entry
+  serves undo and every reader that needs the changed rows of one collection.
+  The key of a row in another index is recorded only from the time when a
+  reader names that index, because each such entry costs every later write of
+  the relation. For an index that nobody has named, and for a position before
+  it was named, the change index does not reach back (VIEW-59).
 - **STORE-70.** A space has a _generation_, stored in `meta`. It is raised
   when the space's file is restored from a backup
   ([Server host](11-server-host.md), SERVER-46). A position means something
@@ -963,6 +970,7 @@ Every table that only grows has a rule that shortens it.
 | A file restored from a backup hands out an identifier a second time, so an outside reference resolves to another row | STORE-13, SERVER-48 | T-SERVER-14 | D-004 |
 | A replay cannot reproduce an event that was accepted on evidence, because the record holds only its arguments | STORE-77 | T-STORE-22 | D-005 |
 | An index led by confidentiality alone walks every row whose existence, key, or reference is withheld, or hides a row some of whose fields the viewer may read | STORE-73 | T-STORE-24 | D-022 |
+| A reader follows an index whose changes nobody recorded, and takes no entries for no changes | STORE-95 | T-STORE-34 | Review |
 | Catch-up reads one partition's changes at another partition's position | The `part` column of `change_index` | T-VIEW-7 | D-022 |
 | A change to one small field of a row rewrites its large field into the table and the log, and a trim never shrinks the file | STORE-76, STORE-64 | T-STORE-23 | D-027 |
 | The first commit after a wake pays a second sync to create the log | Parking step 2 | T-STORE-2 | D-027 |
@@ -1167,6 +1175,12 @@ after the database is closed and reopened.
   succeeds. After one more copy the database file alone holds all rows. A copy in
   the background that ends with an error of the disk refuses the next write, and
   one that finds the disk full does not.
+- **T-STORE-34. One entry for a change.** A write of a row in a relation with
+  three indexes adds one entry until a reader names another index, and two
+  after that. A reader of that index gets no changes, and is told to read the
+  index itself, from a position before it was named. The changed rows of an
+  owner include a deleted row and one that went to another owner or class
+  (STORE-95).
 
 ## Interfaces to other modules
 

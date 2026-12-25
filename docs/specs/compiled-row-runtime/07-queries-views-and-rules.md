@@ -622,7 +622,8 @@ the positions it was computed at, and writes do not touch it.
   to those changes and not to the commits made since. For large keys
   (STORE-76), a seek includes the shared prefix at each range boundary and
   compares the full values from `blobs` within that prefix. Changes outside
-  the seek in the same relation are skipped.
+  the seek in the same relation are skipped. The keys of an index are
+  recorded from the time when its first reader names it (STORE-95).
 - **VIEW-59.** When the change index does not reach back to the view's
   position, the view becomes cold and is read from the index.
 

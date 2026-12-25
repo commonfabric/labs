@@ -122,6 +122,13 @@ impl Fixture {
             .keys()
             .map(|&relation| (relation, store.indexes(key(relation)).unwrap()))
             .collect();
+        // The parked readers of the activity and filing windows catch up by key.
+        store
+            .write(|w| {
+                let mut named = [ACTIVITY_INDEX, FILING_INDEX].into_iter();
+                named.try_for_each(|id| w.name_index(key(TOPICS), Index::Declared(id.0)))
+            })
+            .unwrap();
         let mut topic_columns = client::storage_columns(&plan, TOPICS).unwrap();
         topic_columns.indexes = store.image_indexes(key(TOPICS)).unwrap();
         let mut label_store = LabelStore::open(&store).unwrap();
