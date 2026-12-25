@@ -4225,16 +4225,6 @@ impl Shared {
             return Ok(());
         }
         let access = membership.unwrap_or(Role::Sender);
-        // A resolved branch query includes misses and denials. Advancing
-        // ordinary retention here could block burst expiration on a snapshot.
-        if matches!(request, Request::View(ClientMessage::Event(_), _))
-            || matches!(request, Request::Outcome(_)) && admission.branch_outcome.is_none()
-        {
-            live.core.retain_outcomes(
-                crate::lifecycle::now() as i64,
-                self.policy.clock_lead_ms.unwrap_or(60_000),
-            )?;
-        }
         if let Request::View(ClientMessage::Event(m), _) = &request {
             let now = crate::lifecycle::now() as f64;
             // Control refreshes and branch-targeted application events have no
@@ -13063,6 +13053,49 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
     #[tokio::test]
     async fn branch_outcome_finishes_under_continuous_unrelated_writes() -> HostResult<()> {
         check_branch_outcome(BranchChange::UnrelatedWrites).await
+    }
+
+    /// The turn that finds old history leaves it alone, so that its caller does not
+    /// wait. The space loses the history when nobody uses it.
+    #[tokio::test]
+    async fn old_history_goes_after_the_turn_that_finds_it() -> HostResult<()> {
+        use commonfabric_core_store::log::history_floor;
+
+        const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_first, owner, _output) = connect(&host);
+        let (_second, other, _output) = connect_as(&host, AuthorityCase::Direct, 4);
+        let root = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(root.path(), Default::default())?;
+        let (id, _) = create_space(&directory, &owner)?;
+        let shared = &directory.shared;
+        let trims = shared.observe_trims();
+        let positions = |live: &Live| {
+            let store = live.core.store();
+            store.read(|s| Ok((history_floor(s)?.max(1), s.image_positions()?.batch)))
+        };
+
+        let mut turn = shared.turn(id).await.unwrap();
+        turn.slot.wake(shared, id)?;
+        let live = turn.slot.live.as_mut().unwrap();
+        for role in [Role::Reader, Role::Writer, Role::Reader, Role::Writer] {
+            grant_role(live, &owner, 2, &other, role)?;
+        }
+        let (floor, head) = positions(live)?;
+        assert!(head >= floor + 4);
+        assert!(!live.application.has_old_history(&live.core));
+        live.application.trim_time = Some(crate::lifecycle::now() as i64 + 2 * DAY_MS);
+        assert!(live.application.has_old_history(&live.core));
+        grant_role(live, &owner, 2, &other, Role::Reader)?;
+        assert_eq!(positions(live)?, (floor, head + 1));
+        drop(turn);
+
+        while trims.recv_timeout(std::time::Duration::from_secs(30))? {}
+        let turn = shared.turn(id).await.unwrap();
+        let live = turn.slot.live.as_ref().unwrap();
+        assert_eq!(positions(live)?, (head + 1, head + 1));
+        assert!(!live.application.has_old_history(&live.core));
+        Ok(())
     }
 
     enum BranchChange {

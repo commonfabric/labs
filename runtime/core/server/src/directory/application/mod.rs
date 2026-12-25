@@ -44,6 +44,7 @@ use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
     World,
     client::{self, BrowserPolicy, BrowserSession, ConfirmedRow},
+    space_instance::SpaceInstance,
 };
 use commonfabric_core_ir::{
     identity::{Id, SpaceIdentity},
@@ -60,7 +61,7 @@ use commonfabric_core_store::{
 use commonfabric_core_verify::VerifiedPlan;
 pub(super) use event::{RuleRetry, Setter};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::BTreeMap,
     sync::Arc,
     time::{Duration, Instant},
@@ -92,6 +93,11 @@ pub(super) struct Worker {
     pub(super) writer: std::sync::Weak<Peer>,
     #[cfg(test)]
     pub(super) issue_time: Option<u64>,
+    /// After this server time the oldest history is old enough to remove. Nothing
+    /// if that is not known.
+    trim_after: Cell<Option<i64>>,
+    #[cfg(test)]
+    pub(super) trim_time: Option<i64>,
     pub(super) issue_deadlines: BTreeMap<u64, u64>,
     /// The server's own session for each creator whose rules have run.
     pub(super) creators: BTreeMap<commonfabric_core_store::events::PrincipalId, Arc<Peer>>,
@@ -326,6 +332,51 @@ impl Worker {
         self.next_sweep = (!more).then(|| Instant::now() + DAY);
     }
 
+    fn trim_time(&self) -> i64 {
+        #[cfg(test)]
+        if let Some(time) = self.trim_time {
+            return time;
+        }
+        now() as i64
+    }
+
+    /// Whether the space holds history that no retry can need any more. The end of
+    /// each turn asks, so the answer comes from memory once it is known.
+    pub(super) fn has_old_history(&self, core: &SpaceInstance) -> bool {
+        if self.trim_after.get().is_none()
+            && let Ok(Some(oldest)) = core.oldest_history_ms()
+        {
+            let window = AdmissionConfig::default()
+                .retry_window_ms
+                .saturating_add(self.receipts.clock_lead_ms);
+            self.trim_after
+                .set(Some(oldest.saturating_add_unsigned(window)));
+        }
+        self.trim_after
+            .get()
+            .is_some_and(|after| self.trim_time() > after)
+    }
+
+    /// Removes old history (STORE-64), for a short time because the turn makes
+    /// writers wait. If something still needs the oldest batch, the next attempt
+    /// comes a minute later.
+    pub(super) fn trim_history(&mut self, core: &mut SpaceInstance) -> HostResult<()> {
+        const PASS: Duration = Duration::from_millis(25);
+        const HELD_MS: i64 = 60_000;
+        let started = Instant::now();
+        let time = self.trim_time();
+        let mut trimmed = false;
+        while core.retain_outcomes(time, self.receipts.clock_lead_ms)? {
+            trimmed = true;
+            if started.elapsed() >= PASS {
+                break;
+            }
+        }
+        self.trim_after
+            .set((!trimmed).then(|| time.saturating_add(HELD_MS)));
+        Ok(())
+    }
+
     pub(super) fn needs_maintenance(&self) -> bool {
         self.journal.as_ref().is_some_and(|j| j.needs_maintenance()) || self.low_ingress()
     }
@@ -397,6 +448,9 @@ impl Worker {
             settled_rules: Default::default(),
             #[cfg(test)]
             issue_time: None,
+            trim_after: Default::default(),
+            #[cfg(test)]
+            trim_time: None,
             changed: None,
 
             plans: Default::default(),

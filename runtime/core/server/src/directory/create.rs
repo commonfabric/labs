@@ -392,6 +392,8 @@ struct Maintenance {
     queue: VecDeque<SpaceId>,
     checkpoints: VecDeque<(Instant, SpaceId)>,
     pending: BTreeSet<SpaceId>,
+    /// The spaces with old history, and when each asked for a trim.
+    trims: BTreeMap<SpaceId, Instant>,
 }
 
 impl Maintenance {
@@ -435,11 +437,32 @@ struct Registry {
     maintenance: Maintenance,
     #[cfg(test)]
     text_pending_and_deferred: Option<mpsc::Sender<(bool, bool)>>,
+    /// Receives whether old history is left after each trim.
+    #[cfg(test)]
+    trimmed: Option<mpsc::Sender<bool>>,
     slots: BTreeMap<SpaceId, Resident>,
     signal: Option<mpsc::SyncSender<()>>,
 }
 
 impl Registry {
+    /// The space whose history is trimmed next, and when. A trim waits until nobody
+    /// has used the space for a second, because a press waits for a trim that is
+    /// running. A space that is always in use gets one trim each second.
+    fn next_trim(&mut self, now: Instant) -> Option<(Instant, SpaceId)> {
+        const QUIET: Duration = Duration::from_secs(1);
+        const PAUSE: Duration = Duration::from_millis(100);
+        let Self {
+            slots, maintenance, ..
+        } = self;
+        let trims = &mut maintenance.trims;
+        trims.retain(|id, _| slots.get(id).is_some_and(|r| r.open && !r.fenced));
+        let at = |(id, &asked): (&SpaceId, &Instant)| {
+            let quiet = now.saturating_duration_since(slots[id].activity) >= QUIET;
+            (asked + if quiet { PAUSE } else { QUIET }, *id)
+        };
+        trims.iter().map(at).min()
+    }
+
     fn projection_fenced(&self, id: SpaceId, inputs: &BTreeSet<SpaceId>) -> bool {
         std::iter::once(&id)
             .chain(inputs)
@@ -565,6 +588,13 @@ impl Drop for Turn {
             (!self.sweeping && live.application.needs_maintenance())
                 || (!self.slot.fenced() && live.core.store().text_maintenance_pending())
         });
+        let trim = !self.sweeping
+            && !self.slot.fenced()
+            && self
+                .slot
+                .live
+                .as_ref()
+                .is_some_and(|live| live.application.has_old_history(&live.core));
         let mut registry = self.lease.registry.lock().expect("directory registry");
         let resident = registry.slots.get_mut(&self.id).unwrap();
         let changed = resident.open != self.slot.live.is_some()
@@ -590,7 +620,13 @@ impl Drop for Turn {
                 .any(|&(_, id)| id == self.id);
             let _ = sender.send((self.lease.maintenance, deferred));
         }
-        if (changed || newly_fenced)
+        let asked = trim && {
+            let trims = &mut registry.maintenance.trims;
+            let new = !trims.contains_key(&self.id);
+            trims.entry(self.id).or_insert_with(Instant::now);
+            new
+        };
+        if (changed || newly_fenced || asked)
             && let Some(signal) = &registry.signal
         {
             let _ = signal.try_send(());
@@ -615,6 +651,13 @@ impl Lease {
 struct Parking {
     idle_ms: u64,
     sweep_ms: std::num::NonZeroU64,
+}
+
+fn checkpoint_busy(error: &(dyn std::error::Error + 'static)) -> bool {
+    matches!(
+        error.downcast_ref::<StoreError>(),
+        Some(StoreError::CheckpointBusy)
+    )
 }
 
 struct Sweeper {
@@ -685,10 +728,7 @@ impl Sweeper {
                                 passive
                             }
                             Err(error) => {
-                                if matches!(
-                                    error.downcast_ref::<StoreError>(),
-                                    Some(StoreError::CheckpointBusy)
-                                ) {
+                                if checkpoint_busy(&*error) {
                                     let mut registry = shared.registry.lock().unwrap();
                                     registry.maintenance.defer_checkpoint(id, Instant::now());
                                 } else {
@@ -714,6 +754,7 @@ impl Sweeper {
                             super::measurement::Observation::JournalMaintenance(false),
                         );
                     }
+                    shared.trim_next(&runtime);
                     if swept.elapsed() >= interval {
                         {
                             let mut registry = shared.registry.lock().unwrap();
@@ -766,9 +807,14 @@ impl Sweeper {
                         }
                     }
                     {
-                        let registry = shared.registry.lock().unwrap();
+                        let mut registry = shared.registry.lock().unwrap();
                         if !registry.maintenance.queue.is_empty() {
                             continue;
+                        }
+                        let now = Instant::now();
+                        if let Some((at, _)) = registry.next_trim(now) {
+                            let wait = at.saturating_duration_since(now);
+                            delay = Some(delay.map_or(wait, |d| d.min(wait)));
                         }
                         if let Some(&(at, _)) = registry.maintenance.checkpoints.front() {
                             let wait = at.saturating_duration_since(Instant::now());
@@ -2168,6 +2214,49 @@ impl Shared {
         }
     }
 
+    /// Reports after each trim whether old history is left.
+    #[cfg(test)]
+    pub(super) fn observe_trims(&self) -> mpsc::Receiver<bool> {
+        let (sender, trims) = mpsc::channel();
+        self.registry.lock().unwrap().trimmed = Some(sender);
+        trims
+    }
+
+    /// Trims the history of the space that is next, if its time has come.
+    fn trim_next(&self, runtime: &tokio::runtime::Runtime) {
+        let id = {
+            let mut registry = self.registry.lock().unwrap();
+            let now = Instant::now();
+            let next = registry.next_trim(now).filter(|(at, _)| *at <= now);
+            let Some((_, id)) = next else {
+                return;
+            };
+            registry.maintenance.trims.remove(&id);
+            id
+        };
+        let Some(mut turn) = runtime.block_on(self.maintenance_turn(id)) else {
+            return;
+        };
+        turn.sweeping = true;
+        let mut left = false;
+        if let Some(live) = turn.slot.live.as_mut() {
+            match live.application.trim_history(&mut live.core) {
+                Ok(()) => left = live.application.has_old_history(&live.core),
+                Err(error) if checkpoint_busy(&*error) => left = true,
+                Err(error) => turn.slot.fence(&*error),
+            }
+        }
+        drop(turn);
+        let mut registry = self.registry.lock().unwrap();
+        if left {
+            registry.maintenance.trims.insert(id, Instant::now());
+        }
+        #[cfg(test)]
+        if let Some(sender) = &registry.trimmed {
+            let _ = sender.send(left);
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn blocking_turn(&self, id: SpaceId) -> Turn {
         let lease = self.lease(id);
@@ -3026,6 +3115,35 @@ fn checkpoint_delay_survives_writers_before_and_after_the_busy_turn() {
     let retry = now + Maintenance::CHECKPOINT_RETRY;
     assert_eq!(pending.pop_first(retry), Some(busy));
     assert_eq!(pending.pop_first(retry), None);
+}
+
+#[tokio::test]
+async fn a_trim_waits_for_a_quiet_space_but_not_for_ever() -> HostResult<()> {
+    let root = tempfile::tempdir()?;
+    let (directory, id) = super::application::test_directory(root.path())?;
+    let mut turn = directory.shared.turn(id).await.unwrap();
+    turn.slot.wake(&directory.shared, id)?;
+    drop(turn);
+    let mut registry = directory.shared.registry.lock().unwrap();
+    let asked = Instant::now();
+    assert_eq!(registry.next_trim(asked), None);
+    registry.maintenance.trims.insert(id, asked);
+    let after = |ms| asked + Duration::from_millis(ms);
+    for (used, now, at) in [(0, 500, 1000), (0, 1000, 100), (900, 1000, 1000)] {
+        registry.slots.get_mut(&id).unwrap().activity = after(used);
+        let next = registry.next_trim(after(now));
+        assert_eq!(
+            next,
+            Some((after(at), id)),
+            "used at {used}, asked at {now}"
+        );
+    }
+    // A closed space asks again when it opens.
+    registry.slots.get_mut(&id).unwrap().open = false;
+    assert_eq!(registry.next_trim(after(1000)), None);
+    assert!(registry.maintenance.trims.is_empty());
+    registry.slots.get_mut(&id).unwrap().open = true;
+    Ok(())
 }
 
 #[tokio::test]
