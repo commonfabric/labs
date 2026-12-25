@@ -226,6 +226,13 @@ Tests are in `server/tests/`. Sizes are estimates. 1 and 10 can start now, and
    own. `deliver_along` sends the call where it now takes the turn. Remove
    `hosts`: a space that no server is known to have is "not found", any other
    waits.
+   Work of an agent whose session has ended waits until the server can say
+   whether the person has revoked the delegation (IDENT-20). A server knows that
+   only for a person whose Home it has. So also ask the server that has the
+   Home, and send the person's space to `Shared::arrived` when an answer comes.
+   The waiting work then looks at once. `RevocationMirror` in `peers/node.rs`
+   holds such answers, but nothing in the server uses it, and change 10 would
+   delete it.
 8. Remove `Pass::display` and the withheld instances. Rows go with a label each,
    a record states each failed field, and `Watch` accepts arguments. An image
    that cannot be renewed stays on the page for one day; one whose renewal is
