@@ -297,6 +297,7 @@ pub fn outcome(text: &str, label: Option<Label>) -> ToolOutcome {
         referents: Vec::new(),
         usage: None,
         resources: Vec::new(),
+        sources: Vec::new(),
         origin: None,
         receipts: Vec::new(),
         described: Vec::new(),
