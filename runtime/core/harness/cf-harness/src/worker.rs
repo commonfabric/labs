@@ -150,8 +150,8 @@ struct Request {
 #[derive(Clone)]
 struct Task {
     parts: Vec<(String, Label)>,
-    /// Whether every part is quoted material, because nothing says who wrote
-    /// it.
+    /// Whether everything that the row holds is quoted material, because
+    /// nothing says who wrote it.
     quoted: bool,
     tools: Vec<String>,
     profile: String,
@@ -225,6 +225,18 @@ fn input_handle(
         label: Some(response.clone()),
         shape,
     })
+}
+
+impl Task {
+    /// The role of what the row holds without an author: the schema of the
+    /// result and the names of the inputs.
+    fn role(&self) -> PromptRole {
+        if self.quoted {
+            PromptRole::Quote
+        } else {
+            PromptRole::Context
+        }
+    }
 }
 
 impl Request {
@@ -631,11 +643,11 @@ impl Worker {
     fn parts(&self, row: &Request) -> Vec<PromptPart> {
         let subject = self.engine.issuer.to_string();
         let mut parts = vec![];
-        let mut context = |content: String| {
+        let mut add = |role, content: String| {
             let mut label = self.held(&row.response);
             label.0.integrity.clear();
             parts.push(PromptPart {
-                role: PromptRole::Context,
+                role,
                 content: content.into(),
                 label: (!label.is_public()).then_some(label),
                 evidence: None,
@@ -643,12 +655,13 @@ impl Worker {
             });
         };
         if row.claims > 1 {
-            context("An earlier run may have acted on this request.".into());
+            let text = "An earlier run may have acted on this request.";
+            add(PromptRole::Context, text.into());
         }
         if let Some(task) = &row.task {
-            context(format!("{RESULT_SCHEMA_HEADING}\n{}", task.schema.text()));
+            let text = format!("{RESULT_SCHEMA_HEADING}\n{}", task.schema.text());
+            add(task.role(), text);
         }
-        let quoted = row.task.as_ref().is_some_and(|task| task.quoted);
         let direct = [(row.prompt.clone(), row.label.clone())];
         for (prompt, label) in row
             .task
@@ -660,10 +673,9 @@ impl Worker {
                 label = confine(&label, &row.response);
             }
             parts.push(PromptPart {
-                role: if quoted {
-                    PromptRole::Quote
-                } else {
-                    role(&label, &subject)
+                role: match &row.task {
+                    Some(task) if task.quoted => task.role(),
+                    _ => role(&label, &subject),
                 },
                 content: prompt.clone().into(),
                 label: (!label.is_public()).then_some(label),
@@ -1114,7 +1126,7 @@ impl Worker {
                     handles.insert(name, handle);
                 }
                 parts.push(PromptPart {
-                    role: PromptRole::Context,
+                    role: row.task.as_ref().map_or(PromptRole::Context, Task::role),
                     content: serde_json::to_string(&handles)?.into(),
                     label: Some(self.held(&row.response)),
                     evidence: None,

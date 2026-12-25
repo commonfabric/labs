@@ -146,6 +146,11 @@ fn a_text_from_a_queue_that_is_not_the_connectors_is_quoted() {
         let part = parts.find(|part| part.content.as_text() == Some(PROMPT));
         let part = part.expect("the text of the request");
         assert_eq!(part.role, role, "connector: {connector}");
+        let mut parts = start.parts.iter();
+        let schema = |text: &str| text.starts_with(harness_records::RESULT_SCHEMA_HEADING);
+        let schema = parts.find(|part| part.content.as_text().is_some_and(schema));
+        let schema = schema.expect("the schema of the result");
+        assert_eq!(schema.role, role, "connector: {connector}");
         if !connector {
             // The label is the server's and not the one in the row.
             let label = &part.raw.as_ref().unwrap().label.0;

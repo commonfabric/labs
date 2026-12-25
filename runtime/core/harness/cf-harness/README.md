@@ -171,14 +171,15 @@ label names another person or an outside source is quoted material, and every
 other part is context. A structured request states who wrote each part. The
 worker believes that only if the queue runs the request pattern that the server
 signs as its own, where the server's connector stores the requests. In any other
-queue, each part of a structured request is quoted material with the label that
-the server gives the field. If that label exceeds the ceiling of the profile or
-of the request, the request ends with an error and no model reads it. Under an
-enforcing mode, the run can make a changing call only to a tool whose provider
-declares a write sink. The mode must be `enforce-explicit`, the profile must
-state `prompt_confidentiality`, and the sink must admit what the call carries.
-Without `prompt_confidentiality` the confidentiality of the write is unknown and
-the call is refused. The built-in providers declare no sink.
+queue, each part of a structured request, its schema and the names of its inputs
+are quoted material with the label that the server gives the field. If that
+label exceeds the ceiling of the profile or of the request, the request ends
+with an error and no model reads it. Under an enforcing mode, the run can make a
+changing call only to a tool whose provider declares a write sink. The mode must
+be `enforce-explicit`, the profile must state `prompt_confidentiality`, and the
+sink must admit what the call carries. Without `prompt_confidentiality` the
+confidentiality of the write is unknown and the call is refused. The built-in
+providers declare no sink.
 
 The worker follows the instance's `requests` view using the chain's issuer as
 the requester. The engine checks the read bound against the response label on
