@@ -937,7 +937,7 @@ impl State {
 impl Frame {
     /// Resolves the recipient's own handler ID by the name in the sender contract.
     /// `number` gives each pattern reference of the event the number by which the
-    /// recipient's world knows it.
+    /// recipient's world knows it, and the pattern's source and plan.
     pub fn receive(
         &mut self,
         source: &Declaration,
@@ -948,7 +948,7 @@ impl Frame {
             SubPlanUseId,
             &BTreeMap<InputId, Datum>,
             &LabelDictionary,
-        ) -> Option<SubPlanUseId>,
+        ) -> Option<(SubPlanUseId, (LineageId, PlanHash))>,
     ) -> HostResult<(HandlerId, Datum)> {
         let Change::SendMember(target, interface, verb, event) = &entry.change else {
             return Err("Expected member send".into());
@@ -992,7 +992,8 @@ impl Frame {
                 else {
                     return Err("Expected pattern".into());
                 };
-                let use_id = number(*use_id, bindings, labels).ok_or("Unknown pattern")?;
+                let (use_id, name) = number(*use_id, bindings, labels).ok_or("Unknown pattern")?;
+                self.world.patterns.insert(use_id, name);
                 let bindings = bindings.clone();
                 let reference = Value::Reference(Reference::Pattern { use_id, bindings });
                 let value = Datum::new(reference, value.label.clone());

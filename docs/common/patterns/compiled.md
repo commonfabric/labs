@@ -329,9 +329,9 @@ A new instance starts with public data only:
 An instance can store a `PatternRef` that another instance gave it, or one that
 it binds itself, as in `state.offers.push({ kind: Card.bind({ team }) })`. It
 can also pass a stored reference on through a verb. Two such references are
-equal if they name the same pattern in the same version of the same source, bind
-the same instances, and the same person bound them. A stored reference does not
-need the instance that supplied it.
+equal if they name the same pattern in the same version of the same source and
+bind the same instances from values with the same label. A stored reference does
+not need the instance that supplied it.
 
 A handler creates an instance from a stored reference by calling it with the
 inputs that its type names, as in `entry.kind({ note })`. They can be values,

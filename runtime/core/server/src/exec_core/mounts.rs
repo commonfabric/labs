@@ -1065,6 +1065,7 @@ pub(crate) fn captured_world(
         references: parent.references.clone(),
         deferred: parent.deferred.clone(),
         configured: parent.configured.clone(),
+        patterns: parent.patterns.clone(),
         listing_omissions: parent.listing_omissions.clone(),
         scoped_fields: parent.scoped_fields.clone(),
         member_writers: parent.member_writers.clone(),

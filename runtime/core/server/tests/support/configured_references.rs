@@ -548,8 +548,9 @@ fn asking(inputs: &str, values: &str) -> String {
                 &format!("row.use = entry.form({{{values}}});"),
             ),
             (
-                "const open =",
-                "const undo = handler<void,{entry:Entry}>((_,{entry})=>{entry.used = 0;});\nconst open =",
+                "const open = handler<{name:string},State>(({name},s)",
+                "const undo = handler<void,{entry:Entry}>((_,{entry})=>{entry.used = 0;});
+const open = handler<{name:string;left?:string},State>(({name,left},s)",
             ),
         ],
     );
@@ -570,6 +571,13 @@ async fn an_offer_opens_with_the_inputs_that_its_chat_supplies() {
             "Go one Reds",
         ),
         ("note?:string", "", "s.note ?? \"No note\"", "No note"),
+        // The event leaves the field out.
+        (
+            "note?:string",
+            "note:left",
+            "s.note ?? \"No note\"",
+            "No note",
+        ),
         (
             "at:{x:number;y:number};tags:string[]",
             "at:{x:1,y:2},tags:[\"a\",name]",
@@ -673,6 +681,72 @@ async fn an_instance_keeps_offers_of_its_own_and_hands_them_on() {
     assert_eq!(room.export("titles", &["Reds"]).await, [1]);
 }
 
+/// A reference that an instance binds equals the one that it stored before, since
+/// both have the same content.
+#[tokio::test]
+async fn an_own_reference_equals_its_stored_copy() {
+    let mut room = Room::new().await;
+    let push =
+        "s.entries.push({name,kind:Banner.bind({team:s.team}),form:Reply.bind({team:s.team})});";
+    let compared = format!(
+        "{push}
+    const last = s.entries.at(-1);
+    if (last!==undefined && s.entries.some(e=>e.name!==name && e.kind===last.kind)) last.name = \"again\";"
+    );
+    let keeper = changed(KEEPER, &[(push, &compared)]);
+    let n = room.next();
+    let lock = pattern(&mut room.owner, room.space, &format!("{TYPES}{keeper}"), n).await;
+    let n = room.next();
+    let team = [("team", Value::Ref(room.teams[0].1))];
+    let keeper = instance(&mut room.owner, room.space, &lock, n, &team).await;
+    room.name(keeper, "add", "one").await;
+    room.name(keeper, "add", "two").await;
+    room.chat = (keeper, lock);
+    assert_eq!(room.page(&["one", "two", "again"]).await, [1, 0, 1]);
+}
+
+/// An instance cannot store a reference that it reads from another instance. The
+/// number of that reference must not give it a pattern of its own.
+#[tokio::test]
+async fn a_reference_read_from_another_instance_is_not_taken_for_an_own_one() {
+    let mut room = Room::new().await;
+    let chat = changed(CHAT, &[("names:s", "kind:s.entries.at(0)?.kind,names:s")]);
+    let n = room.next();
+    let lock = pattern(&mut room.owner, room.space, &format!("{TYPES}{chat}"), n).await;
+    let n = room.next();
+    room.chat = (
+        instance(&mut room.owner, room.space, &lock, n, &[]).await,
+        lock,
+    );
+    let installer = room.installer(room.teams).await;
+    room.offer(installer, "one", false).await;
+    let source = format!(
+        r#"{TYPES}
+type State = {{team:InstanceRef<Team>;from:InstanceRef<{{kind?:Kind}}>;entries:Default<{{name:string;kind:Kind}}[],[]>}};
+const Own = pattern((s:PatternState<{{team:InstanceRef<Team>}}>)=>({{title:s.team.name,[UI]:<b>Own {{s.team}}</b>}}));
+const add = handler<{{name:string}},State>(({{name}},s)=>{{s.entries.push({{name,kind:Own.bind({{team:s.team}})}});}});
+const open = handler<{{name:string}},State>(({{name}},s)=>{{
+    const kind = s.from.kind;
+    if (kind===undefined) throw new Error("Missing offer.");
+    s.entries.push({{name,kind}});
+}});
+export const Page = pattern((s:PatternState<State>)=>({{add:add(s),open:open(s),[UI]:<ul>{{s.entries.map(e=><li>{{e.name}}<e.kind/></li>)}}</ul>}}));
+"#
+    );
+    let n = room.next();
+    let lock = pattern(&mut room.owner, room.space, &source, n).await;
+    let n = room.next();
+    let given = [
+        ("team", Value::Ref(room.teams[0].1)),
+        ("from", Value::Ref(room.chat.0.1)),
+    ];
+    let taker = instance(&mut room.owner, room.space, &lock, n, &given).await;
+    room.chat = (taker, lock);
+    assert_eq!(room.try_open("taken").await, Some(ReasonClass::Invalid));
+    room.name(taker, "add", "own").await;
+    assert_eq!(room.page(&["taken", "own", "Own "]).await, [0, 1, 1]);
+}
+
 /// A branch has the offers that the chat had when the branch was made.
 #[tokio::test]
 async fn a_branch_shows_the_offers_of_its_chat() {
@@ -685,6 +759,15 @@ async fn a_branch_shows_the_offers_of_its_chat() {
     let branch = Some(fork_now(&mut room.owner, room.space, n).await);
     let texts = ["one", "two", "Reds", "Blues"];
     assert_eq!(room.page_on(branch, 1, &texts).await, [1; 4]);
+    // The store of the space gets no new reference from a branch.
+    let n = room.next();
+    let new = vec![
+        ("name", Argument::Text("three".into())),
+        ("other", Argument::Bool(false)),
+    ];
+    let sent = send_on(&mut room.owner, installer, "install", n, new, branch).await;
+    assert!(sent.is_some());
+    assert_eq!(room.page_on(branch, 1, &["three"]).await, [0]);
     // What happens in the space afterwards does not change the branch.
     room.rename(room.chat.0, "one", "first").await;
     room.remove(blues).await;

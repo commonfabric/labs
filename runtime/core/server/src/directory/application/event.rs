@@ -3519,7 +3519,9 @@ impl Execution<'_> {
                 let own = (&**installed.plan, Id::from_bytes(instance));
                 let mut brought = sent.find(number, bindings, own)?;
                 brought.digest = None;
-                Some(origins.add(&forwarded.plan.sub_plans, brought, labels))
+                let name = (brought.lineage, brought.hash);
+                let number = origins.add(&forwarded.plan.sub_plans, brought, labels);
+                Some((number, name))
             };
             let (handler, argument) = frame
                 .receive(
@@ -3714,6 +3716,22 @@ impl Execution<'_> {
                             staged,
                             positions.space,
                         );
+                        // An input is stored with one label, which has to cover the
+                        // values that it holds.
+                        fn covering(
+                            v: &Datum,
+                            labels: &LabelDictionary,
+                        ) -> Option<commonfabric_core_kernel::FactoredLabel>
+                        {
+                            let mut label = labels.resolve(&v.label).ok()?.clone();
+                            for child in v.children() {
+                                let inner = covering(child, labels)?;
+                                if !inner.is_public() {
+                                    label = label.join(&inner);
+                                }
+                            }
+                            Some(label)
+                        }
                         super::compose::capture(
                             live,
                             peer.ok_or(ReasonClass::Policy)?,
@@ -3721,7 +3739,8 @@ impl Execution<'_> {
                             entry,
                             &frame,
                             &origins,
-                            class,
+                            &labels,
+                            |v| stage(&covering(v, &labels)?).ok(),
                         )
                     };
                     let child = child.map_err(|_| ReasonClass::Policy)?;

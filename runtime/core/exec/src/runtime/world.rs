@@ -501,6 +501,11 @@ pub struct World {
     /// Imported configured values admitted by the host for this exact invocation.
     #[cfg(not(target_arch = "wasm32"))]
     pub configured: PlanTable<(InterfaceId, SubPlanUseId), Datum>,
+    /// The source and the plan of each pattern reference that this world has from
+    /// the store or from another instance. A comparison needs them, since a world
+    /// knows a pattern of its own by another number than a stored reference to it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub patterns: PlanTable<SubPlanUseId, (LineageId, PlanHash)>,
     /// Audited provider omissions. Missing evidence leaves the read strict.
     pub listing_omissions: PlanTable<(QueryId, RowKey), ListingOmission>,
     /// Field partitions materialized by the host for this authenticated snapshot.

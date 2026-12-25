@@ -3157,7 +3157,8 @@ pub(super) fn capture(
     entry: &Staged,
     frame: &Frame,
     origins: &pattern::Origins,
-    class: impl Fn(&commonfabric_core_kernel::TimedLabel) -> Option<u32>,
+    labels: &LabelDictionary,
+    class: impl Fn(&Datum) -> Option<u32>,
 ) -> HostResult<Child> {
     let Change::CreateInstance { target, instance } = &entry.change else {
         return Err("Missing application".into());
@@ -3199,15 +3200,21 @@ pub(super) fn capture(
         let provider = live.instance_plan(peer, *id.as_bytes(), None);
         endpoints.insert(id, provider.ok_or("Missing provider")?.hash);
     }
-    let class = |l: &commonfabric_core_kernel::TimedLabel| -> HostResult<u32> {
-        class(l).ok_or_else(|| "Missing capture label".into())
-    };
+    let class =
+        |v: &Datum| -> HostResult<u32> { class(v).ok_or_else(|| "Missing capture label".into()) };
     if target.label != entry.label || instance.label != entry.label {
         return Err("Inconsistent instance label".into());
     }
-    let captured = frame.capture(&host.declaration(), &child, entry, &endpoints, class)?;
+    let captured = frame.capture(
+        &host.declaration(),
+        &child,
+        entry,
+        &endpoints,
+        labels,
+        class,
+    )?;
     Ok(Child {
-        label: class(&entry.label)?,
+        label: class(instance)?,
         plan: child.plan.executable().clone(),
         instance: captured.instance,
         bindings: captured.inputs,

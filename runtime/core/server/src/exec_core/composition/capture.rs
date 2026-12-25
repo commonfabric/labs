@@ -19,14 +19,16 @@ impl Captured {
 
 impl Frame {
     /// Resolves the creation of an instance from a pattern reference. The
-    /// authenticated space writer supplies the endpoint registry.
+    /// authenticated space writer supplies the endpoint registry. `class` numbers
+    /// the label that covers a value and what it holds.
     pub fn capture(
         &self,
         host: &Declaration,
         child: &Declaration,
         entry: &commonfabric_core_exec::runtime::Staged,
         endpoints: &BTreeMap<Id, PlanHash>,
-        mut class: impl FnMut(&commonfabric_core_kernel::TimedLabel) -> HostResult<u32>,
+        labels: &LabelDictionary,
+        class: impl Fn(&Datum) -> HostResult<u32>,
     ) -> HostResult<Captured> {
         let Change::CreateInstance { target, instance } = &entry.change else {
             return Err("Expected creation".into());
@@ -80,13 +82,13 @@ impl Frame {
         for (&key, v) in bindings {
             if matches!(*v.value, Value::Undefined) {
                 // An absent value has no stored form that could keep a label.
-                if class(&v.label)? != 0 {
-                    return Err("An absent input has a label".into());
+                if !labels.is_public(&v.label) {
+                    return Err("An absent input is not public".into());
                 }
                 continue;
             }
             let input = child.contract_input(ExportFieldId(key.0))?;
-            let label = class(&v.label)?;
+            let label = class(v)?;
             let ty = child.plan.inputs[&input].ty;
             let given = contract.inputs.get(&ExportFieldId(key.0));
             let fits = given.is_some_and(|given| {

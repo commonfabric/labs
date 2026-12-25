@@ -166,7 +166,9 @@ impl Origin {
     }
 
     /// Derives a number from the content, so that a page gets the same one each
-    /// time that it is read.
+    /// time that it is read. A lock counts the numbers of a plan's own patterns up
+    /// from one. The highest bit keeps the two apart, so that a number of another
+    /// instance's world never names a pattern of this one.
     fn number(&self, attempt: u32, labels: &LabelDictionary) -> SubPlanUseId {
         let mut content = b"CF/directory/reference/1".to_vec();
         content.extend(self.lineage.0);
@@ -186,7 +188,7 @@ impl Origin {
             }
         }
         let [a, b, c, d, ..] = commonfabric_core_ir::bundle::content_hash(&content);
-        SubPlanUseId(u32::from_le_bytes([a, b, c, d]))
+        SubPlanUseId(u32::from_le_bytes([a, b, c, d]) | 1 << 31)
     }
 
     /// The instances that a page depends on when it applies the reference.
@@ -490,6 +492,10 @@ impl Loaded {
             Value::Reference(Reference::Pattern { use_id, bindings }),
             v.label.clone(),
         );
+        world.patterns.insert(
+            use_id,
+            (origins.get(use_id)?.lineage, origins.get(use_id)?.hash),
+        );
         // Many rows can hold one reference.
         let admitted = world.configured.entry((self.interface, use_id));
         admitted.or_insert_with(|| v.clone());
@@ -542,6 +548,7 @@ mod tests {
             assert_ne!(number, first);
         }
         assert_eq!(origins.known.len(), 4);
+        assert!(origins.known.keys().all(|number| number.0 >= 1 << 31));
         assert_eq!(origins.add(&none, origin(9, 1, &ada), &labels), first);
 
         // A world that uses the number for a pattern of its own chooses another.
