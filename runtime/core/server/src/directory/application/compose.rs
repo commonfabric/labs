@@ -3092,6 +3092,69 @@ impl Effects {
     }
 }
 
+/// Checks what a handler gives a new instance as an ordinary write of each field,
+/// and adds the evidence that the write has (§8.15.4).
+pub(super) fn check_first_values(
+    live: &Live,
+    installed: &InstancePlan,
+    entry: &mut Staged,
+    creator: commonfabric_core_exec::cfc::Creator<'_>,
+    person: &str,
+    origins: &pattern::Origins,
+    labels: &mut LabelDictionary,
+) -> Result<(), crate::protocol::ReasonClass> {
+    use crate::exec_core::first_values::{Fields, Refused, report_refused, report_uncertified};
+    use crate::protocol::ReasonClass;
+
+    let source = Program::load(live, installed).ok_or(ReasonClass::Unavailable)?;
+    let checked = if entry.bound_verbs.is_empty() {
+        let commonfabric_core_exec::runtime::Destination::Instance(site) = entry.destination else {
+            return Err(ReasonClass::Policy);
+        };
+        let sites = &source.declaration().plan.executable().sub_plans;
+        let Some(SubPlanTarget::Plan { hash }) = sites.get(&site).map(|site| &site.target) else {
+            return Err(ReasonClass::Policy);
+        };
+        let plan = source.assets.entries.get(hash);
+        let plan = plan.ok_or(ReasonClass::Unavailable)?.installed.verified();
+        let fields = Fields::new(plan.executable(), &source.lock).ok_or(ReasonClass::Policy)?;
+        (
+            *hash,
+            fields.creation(entry, Some(creator), person, Some, labels),
+        )
+    } else {
+        let Change::CreateInstance { target, .. } = &entry.change else {
+            return Err(ReasonClass::Policy);
+        };
+        let Value::Reference(Reference::Pattern { use_id, .. }) = &*target.value else {
+            return Err(ReasonClass::Policy);
+        };
+        let origin = origins.get(*use_id).ok_or(ReasonClass::Policy)?;
+        let creator = (origin.lineage == installed.plan.header.lineage).then_some(creator);
+        let mut patterns = pattern::Patterns::default();
+        let child = patterns.find(live, origin).ok_or(ReasonClass::Policy)?;
+        let child = child.declaration();
+        let fields = Fields::new(child.plan.executable(), child.lock).ok_or(ReasonClass::Policy)?;
+        let input = |id: InputId| child.contract_input(ExportFieldId(id.0)).ok();
+        (
+            child.plan.hash(),
+            fields
+                .creation(entry, creator, person, input, labels)
+                .map_err(Refused::handed),
+        )
+    };
+    match checked {
+        (hash, Ok(uncertified)) => {
+            report_uncertified(hash, &uncertified);
+            Ok(())
+        }
+        (hash, Err(refused)) => {
+            report_refused(hash, &refused);
+            Err(ReasonClass::Policy)
+        }
+    }
+}
+
 /// Accepts only the linked declaration at this verified creation site.
 /// A collection argument must be one of the source's actual bound inputs.
 /// `class` returns the number of a label's class, or `None` where the event

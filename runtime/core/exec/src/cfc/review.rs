@@ -4,6 +4,7 @@ use super::{Session, ir};
 use crate::{Datum, Reference, RowKey, Value};
 use commonfabric_core_ir::bundle::content_hash;
 use commonfabric_core_ir::identity::Id;
+use commonfabric_core_kernel::IntegrityAtom;
 use commonfabric_core_kernel::trusted::{self, Refusal, Request, SessionCrypto, Transaction};
 
 /// Host snapshot for the reviewed action. The template commits to the
@@ -323,4 +324,147 @@ impl Session {
                 && &r.contract == contract
         })
     }
+}
+
+/// The run of a handler that gives a new instance its first values.
+#[derive(Clone, Copy)]
+pub struct Creator<'a> {
+    pub session: &'a Session,
+    pub plan: ir::PlanHash,
+    pub handler: ir::HandlerId,
+    pub ingress: u64,
+
+    /// The definition of `plan`.
+    pub source: &'a ir::ExecutablePlan,
+}
+
+impl Creator<'_> {
+    /// Whether the plan asks for this press at the handler. The page signs no
+    /// other.
+    pub fn signs(&self, contract: &ir::UiContract) -> bool {
+        let fields = self.source.field_actions(self.handler);
+        self.source
+            .template_actions(self.handler)
+            .chain(fields.filter_map(ir::PolicyAtom::ui_contract))
+            .any(|asked| &asked == contract)
+    }
+}
+
+/// What a supplied first value lacks that its field declares.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Unproven {
+    /// None of the handlers that may write the field supplied the value.
+    Writer(Vec<ir::HandlerId>),
+
+    /// No person confirmed the action.
+    Press(ir::UiContract),
+
+    /// The person is not the one that the field names.
+    Owner,
+}
+
+/// Whether a field names its writers or needs a confirmed press.
+pub fn guards_writer(policy: &ir::PolicyDef) -> bool {
+    policy.condition(ir::atom_kind::UI_ACTION).is_some()
+        || policy.authorized_writers.as_ref().is_some_and(|writers| {
+            let mut atoms = writers.clauses.iter().flat_map(|c| &c.alternatives);
+            atoms.any(|atom| atom.writer().is_some())
+        })
+}
+
+/// Checks a value that a handler or a caller supplies for a field while it
+/// creates an instance, and returns the evidence that the conditions give it.
+/// Such a value is an ordinary write of the field (§8.15.4). The default that the
+/// new pattern declares is not one, so the caller leaves it out. An installation
+/// has no `creator`, because no handler of a pattern runs.
+///
+/// A field that declares only the integrity of its values (`RequiresIntegrity`)
+/// is not refused here. §8.12.4.1 and §8.15.4 ask for that check too. It is open.
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/176
+pub fn first_write(
+    policy: &ir::PolicyDef,
+    creator: Option<Creator<'_>>,
+) -> Result<Vec<IntegrityAtom>, Unproven> {
+    if !guards_writer(policy) {
+        return Ok(vec![]);
+    }
+    let confirmed = |contract: &ir::UiContract| {
+        creator.is_some_and(|c| {
+            c.session
+                .permits_template(c.plan, c.handler, c.ingress, contract)
+        })
+    };
+    let clauses = policy.authorized_writers.iter().flat_map(|w| &w.clauses);
+    for clause in clauses {
+        let writers: Vec<_> = clause
+            .alternatives
+            .iter()
+            .filter_map(ir::PolicyAtom::writer)
+            .collect();
+        // The other clauses are the conditions below.
+        if writers.is_empty() {
+            continue;
+        }
+        let named = |id| creator.is_some_and(|c| c.handler == id);
+        let mut unconfirmed = None;
+        let written = writers.iter().any(|(id, contract)| {
+            let Some(contract) = contract else {
+                return named(*id);
+            };
+            let confirmed = named(*id) && confirmed(contract);
+            if !confirmed && (named(*id) || writers.len() == 1) {
+                unconfirmed = Some(contract.clone());
+            }
+            confirmed
+        });
+        if !written {
+            return Err(unconfirmed.map_or_else(
+                || Unproven::Writer(writers.iter().map(|(id, _)| *id).collect()),
+                Unproven::Press,
+            ));
+        }
+    }
+    let mut evidence = vec![];
+    if let Some(action) = policy.condition(ir::atom_kind::UI_ACTION) {
+        // A condition that the runtime cannot read admits nobody.
+        let contract = action.ui_contract().ok_or(Unproven::Writer(vec![]))?;
+        if !confirmed(&contract) {
+            return Err(Unproven::Press(contract));
+        }
+        evidence.extend(contract.required_event_integrity);
+    }
+    if let Some(owner) = policy.condition(ir::atom_kind::OWNER_PRINCIPAL) {
+        // The person who creates the instance owns it.
+        let owns = creator.is_some_and(|c| {
+            let Value::Principal(person) = &*c.session.principal.value else {
+                return false;
+            };
+            match owner.parameters.as_slice() {
+                [ir::AtomParameter::Principal { value }] => value == person,
+                [
+                    ir::AtomParameter::Context {
+                        value: ir::ContextValue::Principal,
+                    },
+                ] => true,
+                _ => false,
+            }
+        });
+        if !owns {
+            return Err(Unproven::Owner);
+        }
+    }
+    if let Some(add) = policy.condition(ir::atom_kind::ADD_INTEGRITY) {
+        let certifications = add
+            .parameters
+            .first()
+            .and_then(ir::AtomParameter::certifications);
+        evidence.extend(certifications.ok_or(Unproven::Writer(vec![]))?);
+    }
+    Ok(evidence
+        .into_iter()
+        .map(|policy_id| IntegrityAtom::PolicyCertified {
+            policy_id,
+            enforcer: None,
+        })
+        .collect())
 }

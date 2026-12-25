@@ -162,16 +162,11 @@ export const untrusted =
     ];
   });
 
-/** An initial value has no evidence of either preceding action. */
+/** The empty default has no evidence of either preceding action. */
 export const uncertified =
   test("a review signature cannot certify an unsigned source", (t) => {
     const alice = t.owner("Alice");
-    const page = StagedPublish({
-      savedTitle: "Unsigned title",
-      savedBody: "Unsigned body",
-      reviewedTitle: "Unreviewed title",
-      reviewedBody: "Unreviewed body",
-    });
+    const page = StagedPublish({});
     return [
       alice.reviews(
         page.reviewSaved,
@@ -180,8 +175,7 @@ export const uncertified =
         "TrustedReviewSurface",
         ["TrustedReviewSurface"],
       ).refused("policy"),
-      alice.sees(page.reviewedTitle, "Unreviewed title"),
-      alice.sees(page.reviewedBody, "Unreviewed body"),
+      alice.sees(page.stage, "drafting"),
       alice.reviews(
         page.publishReviewed,
         {},
@@ -189,8 +183,7 @@ export const uncertified =
         "TrustedPublishSurface",
         ["TrustedPublishSurface"],
       ).refused("policy"),
-      alice.sees(page.publishedTitle, ""),
-      alice.sees(page.publishedBody, ""),
+      alice.sees(page.stage, "drafting"),
     ];
   });
 

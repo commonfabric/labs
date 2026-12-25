@@ -5307,6 +5307,44 @@ fn trusted_contracts_resolve_and_require_enforceable_gesture_evidence() {
     }
 }
 
+/// The plan of the page asks for the press that the card's field needs, so the
+/// page signs it. The author learns that another writer's field is refused.
+#[test]
+fn a_handler_that_gives_a_new_card_a_pressed_value_asks_for_the_press() {
+    let src = r#"
+    import {handler,pattern,type Default,type InstanceRef,type PatternState,type TrustedActionUiContract,type WriteAuthorizedBy,UI} from '@commonfabric/pattern-language';
+    type CardState={stars:TrustedActionUiContract<Default<number,0>,"Rate","Shop">;note:WriteAuthorizedBy<Default<string,"">,typeof sign>};
+    const sign=handler<void,CardState>((_,s)=>{s.note="signed"});
+    const Card=pattern((s:PatternState<CardState>)=>({stars:s.stars,sign:sign(s)}));
+    type Shown={stars:number};
+    type State={cards:Default<{piece:InstanceRef<Shown>}[],[]>};
+    const make=handler<void,State>((_,s)=>{const piece:InstanceRef<Shown>=Card({GIVEN});s.cards.push({piece})});
+    export const App=pattern((s:PatternState<State>)=>({[UI]:<section data-ui-pattern="Shop" data-ui-event-integrity="Shop"><button data-ui-action="Rate" onClick={make(s)}>Rate</button></section>}));"#;
+    let given = |values: &str| accepted(&request(&src.replace("GIVEN", values)));
+
+    let (compiled, plan) = given("stars:5");
+    let asked: Vec<_> = plan.writer_actions().collect();
+    let [(handler, contract)] = asked.as_slice() else {
+        panic!("{asked:?}");
+    };
+    assert_eq!(contract.action, "Rate");
+    assert_eq!(contract.trusted_pattern, "Shop");
+    assert!(plan.interface.reviewed_writers.contains(handler));
+    assert!(compiled.diagnostics.iter().all(|d| d.rule != "LANG-41"));
+
+    let (compiled, plan) = given("");
+    assert!(plan.interface.reviewed_writers.is_empty());
+    assert!(compiled.diagnostics.iter().all(|d| d.rule != "LANG-41"));
+
+    let (compiled, plan) = given(r#"note:"forged""#);
+    assert!(plan.interface.reviewed_writers.is_empty());
+    let mut notices = compiled.diagnostics.iter().filter(|d| d.rule == "LANG-41");
+    let notice = notices.next().unwrap();
+    assert_eq!(notice.severity, Severity::Notice);
+    assert!(notice.message.contains("`note`"), "{notice:?}");
+    assert_eq!(notices.next(), None);
+}
+
 #[test]
 fn owner_requires_an_independent_owner_binding() {
     let src = r#"

@@ -6627,6 +6627,8 @@ mod cross_space_verbs;
 mod absent_instances;
 #[path = "support/editor_page_instances.rs"]
 mod editor_page_instances;
+#[path = "support/first_values.rs"]
+mod first_values;
 #[path = "support/instance_bindings.rs"]
 mod instance_bindings;
 #[path = "support/older_fields.rs"]

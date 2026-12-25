@@ -19,6 +19,7 @@ import { TrustedSaveDraftSurface } from "./save-draft.tsx";
 import { TrustedSaveSurface } from "./save.tsx";
 import { TrustedSharePolicySurface } from "./share-policy.tsx";
 import { TrustedSongIdRecordingSurface } from "./song-id-recording.tsx";
+import Uncertified from "./uncertified.fixture.tsx";
 
 /** Trusted Audience Publish Surface checks the signed gesture. */
 export const audiencePublish =
@@ -1097,34 +1098,17 @@ export const recapture =
     ];
   });
 
-/** A nonempty input alone cannot certify either stage of the chain. */
+/** A new publication cannot start with a stage that nobody confirmed. */
 export const uncertified =
-  test("review and publication require signed sources", (t) => {
+  test("a creation cannot give a stage an unsigned value", (t) => {
     const alice = t.owner("Alice");
-    const page = TrustedPublishSurface({
-      savedTitle: "Unsigned title",
-      savedBody: "Unsigned body",
-      reviewedTitle: "Unreviewed title",
-      reviewedBody: "Unreviewed body",
-    });
+    const page = Uncertified({});
     return [
-      alice.reviews(
-        page.reviewSaved,
-        {},
-        "TrustedReviewSnapshot",
-        "TrustedReviewSurface",
-        ["TrustedReviewSurface"],
-      ).refused("policy"),
-      alice.sees(page.reviewedTitle, "Unreviewed title"),
-      alice.sees(page.reviewedBody, "Unreviewed body"),
-      alice.reviews(
-        page.publishReviewed,
-        {},
-        "TrustedPublishSnapshot",
-        "TrustedPublishSurface",
-        ["TrustedPublishSurface"],
-      ).refused("policy"),
-      alice.sees(page.publishedTitle, ""),
-      alice.sees(page.publishedBody, ""),
+      alice.sends(page.forgeSaved, undefined).refused("policy"),
+      alice.sends(page.forgeReviewed, undefined).refused("policy"),
+      alice.sees(page.saved, []),
+      alice.sends(page.start, undefined),
+      alice.sees(page.saved, [""]),
+      alice.sees(page.reviewed, [""]),
     ];
   });

@@ -870,6 +870,10 @@ pub(super) fn declarations<'a>(
                         }
                         _ => unreachable!(),
                     };
+                    let press = format!("{site}:press");
+                    if gives_pressed(&inputs, arguments) && !decl.policies.contains(&press) {
+                        decl.policies.push(press);
+                    }
                     let mut contract = None;
                     if let Some(out) = graph.facts.instance_args.get(&(module.clone(), key.1)) {
                         let instance = Ty::Instance(out.clone().into());
@@ -1511,6 +1515,7 @@ impl<'a> Lower<'a, '_> {
                 .inputs
                 .get(&name)
                 .ok_or_else(|| f.fail("unknown pattern input"))?;
+            self.first_value(f, &app.site, &name, field, p.value.span())?;
             let input = if let Ty::Pattern(..) = &contract {
                 InputId(interface::contract_input(&name).0)
             } else {
@@ -1572,4 +1577,83 @@ impl<'a> Lower<'a, '_> {
             Ok(f.push(ty, Operation::InstanceCreate { sub_plan, bindings }, trace))
         }
     }
+
+    /// Handles a protected input that the running handler gives a new instance.
+    /// The value is a write of that input (§8.15.4). If it needs a press, the plan
+    /// asks for that press at the handler, so that the page signs it.
+    fn first_value(
+        &mut self,
+        f: &Frame,
+        site: &str,
+        input: &str,
+        field: &Field,
+        span: Span,
+    ) -> Result<()> {
+        let Some(creator) = self.running else {
+            return Ok(());
+        };
+        let writers = declared_writers(field);
+        let mut named = writers.is_empty();
+        let mut presses = vec![];
+        for writer in writers {
+            let (Ty::Writer(key) | Ty::ReviewedWriter(key, _)) = writer else {
+                continue;
+            };
+            if self.named_handler(key) == Some(creator) {
+                named = true;
+                if let Ty::ReviewedWriter(_, contract) = writer {
+                    presses.push(&**contract);
+                }
+            }
+        }
+        if !named {
+            let message = format!(
+                "The server refuses this new instance, because this handler is not one that may \
+                 write `{input}`. Leave `{input}` out, so that it starts with its default, and \
+                 write it afterwards. Or declare an ordinary input for the first value."
+            );
+            self.notice(&f.file, span, "LANG-41", &message);
+            return Ok(());
+        }
+        presses.extend(declared_press(field));
+        for contract in presses {
+            self.creation_press(site, creator, contract)?;
+        }
+        Ok(())
+    }
+}
+
+/// The handlers that a field names as its writers.
+fn declared_writers(field: &Field) -> &[Ty] {
+    match schema::attribute(field, "WriteAuthorizedBy") {
+        Some(Ty::Tuple(items)) => items,
+        Some(writer) => std::slice::from_ref(writer),
+        None => &[],
+    }
+}
+
+/// The press that a field needs from each of its writers.
+fn declared_press(field: &Field) -> Option<&Ty> {
+    ["uiContract", "pairedContract"]
+        .iter()
+        .find_map(|name| schema::attribute(field, name))
+}
+
+/// Whether a creation gives a value to an input that needs a press.
+fn gives_pressed(inputs: &Fields, arguments: &[Argument]) -> bool {
+    let [Argument::ObjectExpression(given)] = arguments else {
+        return false;
+    };
+    given.properties.iter().any(|property| {
+        let ObjectPropertyKind::ObjectProperty(p) = property else {
+            return false;
+        };
+        let field = p.key.static_name().and_then(|name| inputs.get(&*name));
+        field.is_some_and(|field| {
+            declared_press(field).is_some()
+                || declared_writers(field)
+                    .iter()
+                    .any(|writer| matches!(writer, Ty::ReviewedWriter(..)))
+        })
+    })
 }

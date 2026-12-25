@@ -50,6 +50,9 @@ pub(in crate::directory) struct Inputs {
     pub floor: Option<commonfabric_core_kernel::Label>,
     defaulted: BTreeMap<InputId, RelationId>,
     collections: BTreeMap<RelationId, Vec<BTreeMap<u32, Value>>>,
+
+    /// The fields that the caller gives a value in the rows of each list.
+    pub supplied: BTreeMap<RelationId, BTreeSet<FieldId>>,
 }
 
 /// The directory presents an initially empty, instance-local member collection.
@@ -402,6 +405,8 @@ impl Inputs {
                     {
                         return Err(invalid());
                     }
+                    let supplied = self.supplied.entry(relation).or_default();
+                    supplied.extend(fields.keys().map(|&id| FieldId(id)));
                     let mut fields = fields.clone();
                     for (id, column) in &rel.fields {
                         if column.ty.requires_integrity.is_some() {
@@ -1461,6 +1466,13 @@ pub(in crate::directory) fn rebind(
     else {
         return Ok(result);
     };
+    exec_core::first_values::check_installation(
+        plan,
+        &lock,
+        installed.hash,
+        &[(input, binding)].into(),
+        &Default::default(),
+    )?;
     let value = match &binding.source {
         Source::Value(_) => stored_value(plan, column.ty.ty, &value).ok_or_else(invalid)?,
         _ => value,

@@ -767,6 +767,7 @@ impl<'a> Lower<'a, '_> {
         body: Body<'a>,
         args: &[Ty],
     ) -> Result<Trace> {
+        self.running = Some(id);
         let mut f = self.frame(file, false);
         let replaced = self.graph.replaced_instances(file, body)?;
         let event = match &args[0] {

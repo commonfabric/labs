@@ -3,6 +3,7 @@
 import {
   type Cfc,
   type CurrentPrincipal,
+  type Default,
   handler,
   pattern,
   type PatternState,
@@ -11,39 +12,50 @@ import {
   type WriteAuthorizedBy,
 } from "@commonfabric/pattern-language";
 
-import type { AdminRoleAssignment, Profile, ProjectRole } from "./mod.ts";
+import type { AdminRoleAssignment, Profile } from "./mod.ts";
 
-/** Isolated assignment so the consuming write depends only on its endorsement. */
+/** Text that `grant` endorses. The default has no endorsement. */
+type Endorsed = Cfc<
+  WriteAuthorizedBy<Default<string, "Uncertified">, typeof grant>,
+  { ownerPrincipal: CurrentPrincipal; addIntegrity: ["project-admin"] }
+>;
+
+/** Isolated assignment so the consuming writes depend only on the endorsement. */
 type State = {
   /** Candidate before authorization. */
   input: AdminRoleAssignment<Profile>;
 
   /** Receipt rolled back if the consumer refuses an uncertified role. */
-  receipt: AdminRoleAssignment<Profile>;
+  receipt: Default<string, "">;
 
   /** Only the creator can issue an endorsement through `grant`. */
-  role: Cfc<
-    WriteAuthorizedBy<ProjectRole, typeof grant>,
-    { ownerPrincipal: CurrentPrincipal }
-  >;
+  roleName: Endorsed;
 
-  /** Consumer that requires the certified pair. */
-  used: RequiresIntegrity<AdminRoleAssignment<Profile>, ["project-admin"]>;
+  /** Name of the subject, endorsed together with the role. */
+  roleSubject: Endorsed;
+
+  /** Consumer that requires the certified name. */
+  usedName: RequiresIntegrity<Default<string, "">, ["project-admin"]>;
+
+  /** Consumer that requires the certified subject. */
+  usedSubject: RequiresIntegrity<Default<string, "">, ["project-admin"]>;
 };
 
 const grant: (s: State) => Verb<void> = handler<void, State>((_, s) => {
-  s.role = s.input;
+  s.roleName = s.input.displayName;
+  s.roleSubject = s.input.subject.name;
 });
 
 const otherWriter = handler<void, State>((_, s) => {
-  s.role = s.input;
+  s.roleName = s.input.displayName;
+  s.roleSubject = s.input.subject.name;
 });
 
-/** Copies the same assignment to an ordinary and a protected field. */
+/** Copies the assignment to an ordinary field and to protected ones. */
 const use = handler<void, State>((_, s) => {
-  const assignment: AdminRoleAssignment<Profile> = s.role;
-  s.receipt = assignment;
-  s.used = assignment;
+  s.receipt = s.roleName;
+  s.usedName = s.roleName;
+  s.usedSubject = s.roleSubject;
 });
 
 /** Exercises both sides of the project role's integrity contract. */
@@ -51,8 +63,8 @@ export default pattern((s: PatternState<State>) => ({
   grant: grant(s),
   otherWriter: otherWriter(s),
   use: use(s),
-  receipt: s.receipt.displayName,
-  roleName: s.role.displayName,
-  display: s.used.displayName,
-  subjectName: s.used.subject.name,
+  receipt: s.receipt,
+  roleName: s.roleName,
+  display: s.usedName,
+  subjectName: s.usedSubject,
 }));

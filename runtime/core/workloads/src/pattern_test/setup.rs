@@ -2,6 +2,8 @@
 
 use super::*;
 
+use std::collections::BTreeSet;
+
 use commonfabric_core_identity::{SigningKey, derive_child_seed, verify_signature};
 use commonfabric_core_kernel::trusted::{Evidence, SessionCrypto, Values};
 use commonfabric_core_store::{
@@ -313,6 +315,7 @@ pub(super) fn open<'a>(
                 },
             );
         }
+        check_first_values(source, root, root_name, &values, &bindings, &collections)?;
         // A stored collection needs its rows in the creation transaction.
         // An absent optional has no storage tag for the scalar binding API.
         let sparse = root.inputs.iter().any(|(id, slot)| {
@@ -488,6 +491,57 @@ impl Collection {
         }
         Ok(Self { relation, rows })
     }
+}
+
+/// Refuses a starting value that no person or handler could have written, as an
+/// installation does.
+fn check_first_values(
+    source: &Pattern,
+    plan: &ExecutablePlan,
+    name: &str,
+    values: &Json,
+    bindings: &Map<InputId, Binding>,
+    collections: &Map<InputId, Collection>,
+) -> Result<()> {
+    use commonfabric_core_server::exec_core::{composition::Lock, first_values::Fields};
+
+    let lock = std::str::from_utf8(&source.lock).map_err(debug)?;
+    let lock = Lock::parse(lock).map_err(debug)?;
+    let fields = Fields::new(plan, &lock).ok_or("missing pattern inputs")?;
+    let mut rows = Map::new();
+    for (input, items) in values.as_object().into_iter().flatten() {
+        let export = source.names[&ScopeName::Export].get(&format!("input:{name}.{input}"));
+        let relation = source.names[&ScopeName::Relation].get(&format!("{name}.{input}"));
+        let (Some(&export), Some(&relation)) = (export, relation) else {
+            continue;
+        };
+        if !collections.contains_key(&InputId(export)) {
+            continue;
+        }
+        let names = &source.names[&ScopeName::Field(relation)];
+        for item in items.as_array().into_iter().flatten() {
+            let supplied: &mut BTreeSet<_> = rows.entry(RelationId(relation)).or_default();
+            let written = item.as_object().into_iter().flatten();
+            let written = written.filter(|(_, value)| !value.is_null());
+            supplied.extend(
+                written
+                    .filter_map(|(field, _)| names.get(field))
+                    .map(|&id| FieldId(id)),
+            );
+        }
+    }
+    let rows = rows.iter().map(|(&relation, fields)| (relation, fields));
+    fields
+        .installation(bindings.keys().copied(), rows)
+        .map_err(|refused| {
+            let press = "A test can press the control in a step, such as \
+                         `person.presses(button(\"its label\"))`.";
+            if refused.needs_press() {
+                format!("{refused} {press}")
+            } else {
+                refused.to_string()
+            }
+        })
 }
 
 fn seeded_store(path: Option<&Path>, seed: &[u8; 32]) -> Result<Store> {

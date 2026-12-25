@@ -100,7 +100,14 @@ It uses the core's admission, handler, commit, and labeled read paths.
 
 - `ben.sends(verb, event)` expects a commit. Append `.returns(undefined)`
   to check a unit result or `.refused("policy")` to require that refusal
-  class. A callback that destructures `read` can obtain a current value or
+  class. A handler that gives a new instance a value for a field that needs a
+  press or names another writer is refused with `policy`, so
+  `ben.sends(board.addCard, { title: "Ideas" }).refused("policy")` tests that.
+  If a step fails for this reason, the report names the field and what the value
+  lacks. The start values of `const card = Card({ title: "Ideas" })` in a test
+  follow the same rule, because no handler runs there. Leave such a field out
+  and let a step write it, with `ben.presses(button("Save"))` or
+  `ben.reviews(...)` if it needs a press. A callback that destructures `read` can obtain a current value or
   row reference through the acting principal's exports. For an `InstanceRef`
   event field, pass a pattern applied in this test, as in
   `ben.sends(loom.addPanel, { label: "Ideas", piece: note })` with

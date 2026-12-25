@@ -1853,7 +1853,7 @@ impl Runner<'_> {
             }
         }
         let mut creations = changes
-            .iter()
+            .iter_mut()
             .filter(|e| matches!(e.change, Change::CreateInstance { .. }));
         let mut first = vec![];
         let child = if let Some(staged) = creations.next() {
@@ -1863,24 +1863,44 @@ impl Runner<'_> {
                 changes.clear();
                 disposition = refused(ReasonClass::Unsupported(Unsupported::Instance));
                 None
-            } else if let Ok((pending, state)) =
-                instance.stage_child(staged, &snap.world, &self.labels, &mut self.store)
-            {
-                match pending.prepare(&mut self.store, principal).map_err(debug)? {
-                    Ok(rows) => {
-                        first = rows;
-                        Some((pending, state))
+            } else {
+                let creator = commonfabric_core_exec::cfc::Creator {
+                    session: &snap.session,
+                    plan: plan.hash(),
+                    handler,
+                    ingress,
+                    source: plan,
+                };
+                let staged = instance.stage_child(
+                    staged,
+                    &snap.world,
+                    creator,
+                    &mut self.labels,
+                    &mut self.store,
+                );
+                match staged {
+                    Ok((pending, state)) => {
+                        match pending.prepare(&mut self.store, principal).map_err(debug)? {
+                            Ok(rows) => {
+                                first = rows;
+                                Some((pending, state))
+                            }
+                            Err(class) => {
+                                changes.clear();
+                                disposition = refused(class);
+                                None
+                            }
+                        }
                     }
-                    Err(class) => {
+                    Err(error) => {
+                        if let children::Uncreated::Value(refused) = error {
+                            self.rules.note(refused.to_string());
+                        }
                         changes.clear();
-                        disposition = refused(class);
+                        disposition = refused(ReasonClass::Policy);
                         None
                     }
                 }
-            } else {
-                changes.clear();
-                disposition = refused(ReasonClass::Policy);
-                None
             }
         } else {
             None

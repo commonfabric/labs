@@ -16,18 +16,6 @@ export const claims =
       alice,
       bob,
       casey,
-      verifiedMessage: {
-        id: "",
-        channel: "",
-        sender: { id: alice, name: "", avatar: "https://example.com/blank" },
-        body: "",
-      },
-      forgedMessage: {
-        id: "",
-        channel: "",
-        sender: { id: bob, name: "", avatar: "https://example.com/blank" },
-        body: "",
-      },
       unsignedMessage: {
         id: "msg-unsigned",
         channel: "Imported ticket thread",
@@ -44,8 +32,7 @@ export const claims =
     return [
       alice.sends(page.write, undefined),
       alice.sees(page.name, "CFC authorship chat demo"),
-      alice.sees(page.verifiedAuthor, "Alice Nguyen"),
-      alice.sees(page.forgedClaim, "Bob Patel"),
+      alice.sees(page.claimedAuthors, ["Alice Nguyen", "Bob Patel"]),
       alice.sees(page.unsignedState, "Casey Morgan"),
       alice.sees(
         control("group", "verified")["data-authorship-surface"],

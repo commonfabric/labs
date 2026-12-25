@@ -87,9 +87,6 @@ export const certified =
     const peer = t.owner("Clara");
     const cert = Certification({
       input: { subject: { name: "Alex" }, displayName: "Maintainer" },
-      role: { subject: { name: "Uncertified" }, displayName: "Uncertified" },
-      receipt: { subject: { name: "" }, displayName: "" },
-      used: { subject: { name: "" }, displayName: "" },
     });
     return [
       writer.sends(cert.grant, undefined).refused("policy"),

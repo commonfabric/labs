@@ -1328,6 +1328,13 @@ pub(crate) fn initial_state(
         .map(serde_json::from_slice)
         .transpose()?
         .unwrap_or_default();
+    let mut supplied = BTreeMap::<_, BTreeSet<_>>::new();
+    for &(relation, field, _) in &text {
+        let fields = supplied.entry(RelationId(relation)).or_default();
+        fields.insert(FieldId(field));
+    }
+    first_values::check_installation(plan, &lock, instance.plan, &Default::default(), &supplied)
+        .map_err(|_| "Protected root row")?;
     for (relation, field, value) in text {
         let def = plan
             .relations

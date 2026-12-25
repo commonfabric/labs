@@ -8,6 +8,7 @@ pub use cursor::reads_call;
 pub(crate) mod demand;
 mod editor;
 mod engine;
+pub mod first_values;
 pub(crate) mod window;
 use commonfabric_core_abi::collaborative::{EDIT, Submission};
 pub(crate) use editor::{Cursor, Stream};

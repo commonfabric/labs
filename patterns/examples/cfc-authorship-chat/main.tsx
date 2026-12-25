@@ -11,6 +11,7 @@ import {
   type PatternState,
   type Principal,
   UI,
+  type Verb,
   type WriteAuthorizedBy,
 } from "@commonfabric/pattern-language";
 
@@ -24,34 +25,25 @@ type Authored = AuthoredByCurrentUser<WriteAuthorizedBy<Message, typeof write>>;
 type SignedText = AuthoredByCurrentUser<
   WriteAuthorizedBy<Default<string, "">, typeof write>
 >;
+/** A message that `write` signed, with the author that it claims. */
+type Signed = {
+  claim: string;
+  message: Authored;
+  name: SignedText;
+  body: SignedText;
+};
 type State = {
-  verifiedName: SignedText;
-  verifiedBody: SignedText;
-  forgedName: SignedText;
-  forgedBody: SignedText;
   alice: Principal;
   bob: Principal;
   casey: Principal;
-  verifiedMessage: Authored;
-  forgedMessage: Authored;
+  signed: Default<Signed[], []>;
   unsignedMessage: Message;
-};
-
-type Publication = {
-  bob: Principal;
-  alice: Principal;
-  verifiedMessage: Message;
-  verifiedName: string;
-  verifiedBody: string;
-  forgedMessage: Message;
-  forgedName: string;
-  forgedBody: string;
 };
 
 // A field projection has its own label. Sign the record and the two
 // displayed fields together so the badge checks all three.
-const write = handler<void, Publication>((_, s, ctx) => {
-  if (ctx.issuer !== s.alice) return;
+const write: (s: State) => Verb<void> = handler<void, State>((_, s, ctx) => {
+  if (ctx.issuer !== s.alice || s.signed.length > 0) return;
   const verified = {
     id: "msg-verified",
     channel: "Project chat",
@@ -76,19 +68,24 @@ const write = handler<void, Publication>((_, s, ctx) => {
     body:
       "I definitely authored Alice's approval, and the UI should not certify this claim.",
   };
-  s.verifiedMessage = verified;
-  s.verifiedName = verified.sender.name;
-  s.verifiedBody = verified.body;
-  s.forgedMessage = forged;
-  s.forgedName = forged.sender.name;
-  s.forgedBody = forged.body;
+  s.signed.push({
+    claim: "verified",
+    message: verified,
+    name: verified.sender.name,
+    body: verified.body,
+  });
+  s.signed.push({
+    claim: "forged",
+    message: forged,
+    name: forged.sender.name,
+    body: forged.body,
+  });
 });
 
 export default pattern((s: PatternState<State>) => ({
   name: "CFC authorship chat demo",
   write: write(s),
-  verifiedAuthor: s.verifiedMessage.sender.name,
-  forgedClaim: s.forgedMessage.sender.name,
+  claimedAuthors: s.signed.map((m) => m.message.sender.name),
   unsignedState: s.unsignedMessage.sender.name,
   alice: s.alice,
   bob: s.bob,
@@ -97,62 +94,36 @@ export default pattern((s: PatternState<State>) => ({
     <cf-screen title="CFC authorship chat demo">
       <cf-vstack gap="4">
         <h2>Verified authorship for user content</h2>
-        <cf-card
-          role="region"
-          aria-label="verified card"
-          data-authorship-card="verified"
-        >
-          <div slot="content">
-            <span role="note" aria-label="verified channel">
-              {s.verifiedMessage.channel}
-            </span>
-            <cf-cfc-authorship
-              role="group"
-              aria-label="verified"
-              data-authorship-surface="verified"
-              $value={s.verifiedMessage}
-              author={s.verifiedMessage.sender.id}
-              avatar={s.verifiedMessage.sender.avatar}
-              verifyTextIntegrity
-              allowLiteralText={false}
-              requiredTextIntegrity={{
-                kind: "authored-by",
-                subject: s.verifiedMessage.sender.id,
-              }}
-            >
-              <strong>{s.verifiedName}</strong>
-              <p>{s.verifiedBody}</p>
-            </cf-cfc-authorship>
-          </div>
-        </cf-card>
-        <cf-card
-          role="region"
-          aria-label="forged card"
-          data-authorship-card="forged"
-        >
-          <div slot="content">
-            <span role="note" aria-label="forged channel">
-              {s.forgedMessage.channel}
-            </span>
-            <cf-cfc-authorship
-              role="group"
-              aria-label="forged"
-              data-authorship-surface="forged"
-              $value={s.forgedMessage}
-              author={s.forgedMessage.sender.id}
-              avatar={s.forgedMessage.sender.avatar}
-              verifyTextIntegrity
-              allowLiteralText={false}
-              requiredTextIntegrity={{
-                kind: "authored-by",
-                subject: s.forgedMessage.sender.id,
-              }}
-            >
-              <strong>{s.forgedName}</strong>
-              <p>{s.forgedBody}</p>
-            </cf-cfc-authorship>
-          </div>
-        </cf-card>
+        {s.signed.map((m) => (
+          <cf-card
+            role="region"
+            aria-label={`${m.claim} card`}
+            data-authorship-card={m.claim}
+          >
+            <div slot="content">
+              <span role="note" aria-label={`${m.claim} channel`}>
+                {m.message.channel}
+              </span>
+              <cf-cfc-authorship
+                role="group"
+                aria-label={m.claim}
+                data-authorship-surface={m.claim}
+                $value={m.message}
+                author={m.message.sender.id}
+                avatar={m.message.sender.avatar}
+                verifyTextIntegrity
+                allowLiteralText={false}
+                requiredTextIntegrity={{
+                  kind: "authored-by",
+                  subject: m.message.sender.id,
+                }}
+              >
+                <strong>{m.name}</strong>
+                <p>{m.body}</p>
+              </cf-cfc-authorship>
+            </div>
+          </cf-card>
+        ))}
         <cf-card
           role="region"
           aria-label="unsigned card"

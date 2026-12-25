@@ -120,6 +120,9 @@ struct Lower<'a, 'b> {
     undisclosed: Map<(TemplateId, u32), Error>,
 
     notices: Vec<Error>,
+
+    /// The handler whose body is lowered now.
+    running: Option<HandlerId>,
     /// Queries that only the rules of these requests run, although each can
     /// also hold other requests that these depend on.
     own_queries: Map<QueryId, Set<RuleId>>,
@@ -517,6 +520,7 @@ pub(crate) fn build(
             private_texts: vec![],
             undisclosed: Map::new(),
             notices: vec![],
+            running: None,
             own_queries: Map::new(),
             active: Set::new(),
             ordering: None,
@@ -616,6 +620,7 @@ pub(crate) fn build(
                 l.plan.interface.sender_handlers.insert(id);
             }
         }
+        l.running = None;
         // The view reads the applications that are left.
         l.drop_used_applications();
         for captures in l.plan.interface.verb_captures.values() {

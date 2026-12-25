@@ -8,6 +8,7 @@ use crate::{
     protocol::{EventMessage, ReasonClass, Unsupported},
 };
 use commonfabric_core_abi::space::{decode_evidence, read_arguments};
+use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::space_instance::{AdminError, MergeVerdict, PrincipalId, Replay, Role};
 use commonfabric_core_ir::{
     identity::Id,
@@ -344,6 +345,17 @@ impl Live {
                         }
                         resolved.bindings.insert(input, binding);
                     }
+                }
+                if let Some(lock) = lock.as_deref() {
+                    let lock = std::str::from_utf8(lock).map_err(|_| invalid())?;
+                    let lock = PlanLock::parse(lock).map_err(|_| invalid())?;
+                    crate::exec_core::first_values::check_installation(
+                        &plan,
+                        &lock,
+                        hash,
+                        &resolved.bindings.iter().map(|(&id, b)| (id, b)).collect(),
+                        &resolved.supplied,
+                    )?;
                 }
                 if !*root {
                     resolved

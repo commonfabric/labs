@@ -912,6 +912,52 @@ impl Lower<'_, '_> {
         Ok(id)
     }
 
+    /// Asks for a press at the handler that gives a new instance a value which
+    /// needs it. No field of this plan has the policy. The verifier and the page
+    /// find the press there.
+    pub(super) fn creation_press(
+        &mut self,
+        site: &str,
+        handler: HandlerId,
+        contract: &Ty,
+    ) -> Result<()> {
+        let action = write_condition("uiContract", contract)
+            .ok_or_else(|| policy_error(&format!("invalid UI contract at {site}")))?;
+        let mut parameters = vec![AtomParameter::Int {
+            value: i64::from(handler.0),
+        }];
+        parameters.extend(action.parameters);
+        let press = PolicyAtom {
+            kind: atom_kind::REVIEWED_HANDLER,
+            parameters,
+            guards: Default::default(),
+            evidence: Default::default(),
+        };
+        let id = PolicyId(self.lock.policies.active[&format!("{site}:press")]);
+        let policy = self.plan.policies.entry(id).or_insert_with(empty_policy);
+        let writers = policy
+            .authorized_writers
+            .get_or_insert_with(|| Confidentiality {
+                clauses: Default::default(),
+            });
+        let mut alternatives = writers.clauses.pop_first().unwrap_or(PolicyClause {
+            alternatives: Default::default(),
+        });
+        alternatives.alternatives.insert(press);
+        writers.clauses.insert(alternatives);
+        self.plan.interface.reviewed_writers.insert(handler);
+        Ok(())
+    }
+
+    /// Finds the handler of this pattern that a name in the source declares.
+    pub(super) fn named_handler(&self, key: &crate::types::Key) -> Option<HandlerId> {
+        let Some(Expression::CallExpression(call)) = self.graph.initializer(key) else {
+            return None;
+        };
+        let place = (key.0.clone(), call.span.start);
+        self.handlers.get(&place).copied()
+    }
+
     /// Resolves each writer by lexical binding into one clause of alternatives.
     fn writer(
         &mut self,
@@ -934,13 +980,7 @@ impl Lower<'_, '_> {
                 Ty::ReviewedWriter(key, contract) => (key, Some(contract)),
                 _ => return Err(fail()),
             };
-            let Some(Expression::CallExpression(call)) = self.graph.initializer(key) else {
-                return Err(fail());
-            };
-            let handler = self
-                .handlers
-                .get(&(key.0.clone(), call.span.start))
-                .ok_or_else(fail)?;
+            let handler = self.named_handler(key).ok_or_else(fail)?;
             let mut parameters = vec![AtomParameter::Int {
                 value: i64::from(handler.0),
             }];
@@ -948,7 +988,7 @@ impl Lower<'_, '_> {
                 let action = write_condition("uiContract", contract)
                     .ok_or_else(|| policy_error(&format!("invalid UI contract on {path}")))?;
                 parameters.extend(action.parameters);
-                self.plan.interface.reviewed_writers.insert(*handler);
+                self.plan.interface.reviewed_writers.insert(handler);
                 atom_kind::REVIEWED_HANDLER
             } else {
                 atom_kind::HANDLER

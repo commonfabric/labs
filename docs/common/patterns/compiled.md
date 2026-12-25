@@ -2099,8 +2099,47 @@ A handler can add a row and leave out a field that needs a press or names its
 writer. The row then starts with the default that you declare for the field.
 Nobody wrote that default, so it does not count as pressed or written by the
 named writer. The same holds for a field that belongs to one person: somebody
-else can add the row, and only that person can fill the field later. A handler that gives the field a value, in the new row or later, has to
-meet every restriction that the field declares.
+else can add the row, and only that person can fill the field later. A handler
+that gives the field a value, in the new row or later, has to meet every
+restriction that the field declares.
+
+The same holds for a new instance. If a card declares `title` with
+`WriteAuthorizedBy<Default<string, "">, typeof rename>`, then `Card({ title })`
+in another handler is refused, and so is `cf instantiate` with a `title`. Leave
+the value out, or declare an ordinary input such as `suggestedTitle` and show it
+until somebody has written the title:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+  UI,
+  type WriteAuthorizedBy,
+} from "@commonfabric/pattern-language";
+
+type CardState = {
+  suggestedTitle: Default<string, "">;
+  title: WriteAuthorizedBy<Default<string, "">, typeof rename>;
+};
+const rename = handler<{ title: string }, CardState>(({ title }, state) => {
+  state.title = title;
+});
+export default pattern((state: PatternState<CardState>) => ({
+  rename: rename(state),
+  [UI]: <h2>{state.title || state.suggestedTitle}</h2>,
+}));
+```
+
+If a field of the card needs a press, the handler that creates the card can give
+it a value when the person makes that press on the page with the handler's
+control. The control declares the action and the surface that the card's field
+names. A handler that creates a card from a `PatternRef` cannot do this. Create
+that card without the value, and let the person press on the card. Give every
+protected field a default. Without one, `cf instantiate` cannot create the
+instance.
 
 For a conditional event binding, put the three attributes on the control
 itself and show the disclosed values inside it. Each branch has its own

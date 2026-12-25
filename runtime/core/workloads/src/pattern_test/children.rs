@@ -4,15 +4,38 @@
 use super::*;
 use commonfabric_core_exec::{
     Reference, VerifiedPlan,
+    cfc::Creator,
     runtime::{Change, Destination, Staged},
 };
 use commonfabric_core_ir::identity::Id;
 use commonfabric_core_server::{
     directory::Child,
-    exec_core::composition::{Declaration, Lock, ReferenceSite, State},
+    exec_core::{
+        composition::{Declaration, Lock, ReferenceSite, State},
+        first_values::{Fields, Refused},
+    },
 };
 use commonfabric_core_store::labels::LabelStore;
 use std::rc::Rc;
+
+/// Why a handler could not create an instance.
+pub(super) enum Uncreated {
+    /// It gives a field a value that the field does not take from it.
+    Value(Refused),
+    Other,
+}
+
+impl From<String> for Uncreated {
+    fn from(_: String) -> Self {
+        Self::Other
+    }
+}
+
+impl From<&str> for Uncreated {
+    fn from(_: &str) -> Self {
+        Self::Other
+    }
+}
 
 pub(super) struct Created {
     provider: usize,
@@ -82,11 +105,12 @@ impl Instance<'_> {
 
     pub(super) fn stage_child(
         &self,
-        entry: &Staged,
+        entry: &mut Staged,
         world: &World,
-        labels: &LabelDictionary,
+        creator: Creator<'_>,
+        labels: &mut LabelDictionary,
         store: &mut Store,
-    ) -> Result<(Child, Created)> {
+    ) -> Result<(Child, Created), Uncreated> {
         let parent = self.declaration(self.children.imports.len())?;
         let Destination::Instance(site) = entry.destination else {
             return Err("missing creation site".into());
@@ -106,6 +130,14 @@ impl Instance<'_> {
             .iter()
             .position(|plan| plan.verified().hash() == hash)
             .ok_or("missing child plan")?;
+        // The same check as the server's, before the labels get their numbers.
+        let declaration = self.declaration(provider)?;
+        let fields = Fields::new(declaration.plan.executable(), declaration.lock);
+        fields
+            .ok_or("missing child inputs")?
+            .creation(entry, Some(creator), "", Some, labels)
+            .map_err(Uncreated::Value)?;
+        let entry = &*entry;
         let mut classes = LabelStore::open(store).map_err(debug)?;
         // The new instance can keep a label that the space has not stored yet,
         // such as the author of a text that a person just typed.

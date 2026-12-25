@@ -449,6 +449,18 @@ states that the verb admits a principal whose role is `sender`, and
   principal that the field's `ownerPrincipal` names. It carries no evidence
   of them unless the event has all that the field declares. A value that the
   handler gives, equal to the default or not, needs all of them.
+  The same holds for the inputs and the first rows of a new instance: a value
+  that a handler gives such a field is a write by that handler. An
+  installation runs no handler and has no gesture, so it cannot give one, and
+  neither can a start value of a test. The refusal names the field, what the
+  value lacks and an input that can take it. An installation says it in the
+  server's log, and `cf test` in its report. The compiler gives a notice at a
+  creation that is always refused for this reason. If the field needs a
+  gesture, the creating pattern's plan has a policy that names the handler
+  and that gesture, so the page signs it. A handler that creates an instance
+  from a `PatternRef` has no such policy, because its plan does not know the
+  fields. It cannot give the field a value. Binding a field of the parent to
+  a part writes nothing, so it needs none of this.
 - **LANG-121.** `TrustedActionWrite<T, typeof h, "AddNote", "TastingRoom">`
   requires `h` and a verified gesture for the action `AddNote` on the
   surface `TastingRoom` (§8.15.9, CLIENT-65). The names are nonempty

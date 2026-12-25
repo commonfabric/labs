@@ -3372,6 +3372,150 @@ export const check = test("optional", t => {
     run(dir.path(), &["main.test.ts"], 0);
 }
 
+/// A press and a named writer hold from the first value of an instance on.
+/// The author's own default needs neither.
+#[test]
+fn first_values_of_an_instance_pass_the_checks_of_their_field() {
+    let dir = scenario(
+        r#"import {
+  type Default, handler, type InstanceRef, pattern, type PatternState,
+  type TrustedActionUiContract, UI, type WriteAuthorizedBy,
+} from "@commonfabric/pattern-language";
+type CardState = {
+  level: TrustedActionUiContract<Default<number, 3>, "Raise", "Card">;
+  note: WriteAuthorizedBy<Default<string, "none">, typeof sign>;
+  title: Default<string, "card">;
+};
+const sign = handler<void, CardState>((_, s) => { s.note = "signed"; });
+const Card = pattern((s: PatternState<CardState>) => ({
+  level: s.level, note: s.note, title: s.title, sign: sign(s),
+  [UI]: <p>{s.title}</p>,
+}));
+type Shown = { level: number; note: string; title: string };
+type State = { cards: Default<{ piece: InstanceRef<Shown> }[], []> };
+const plain = handler<void, State>((_, s) => {
+  const piece: InstanceRef<Shown> = Card({ title: "plain" });
+  s.cards.push({ piece });
+});
+const levelled = handler<void, State>((_, s) => {
+  const piece: InstanceRef<Shown> = Card({ level: 7 });
+  s.cards.push({ piece });
+});
+const noted = handler<void, State>((_, s) => {
+  const piece: InstanceRef<Shown> = Card({ note: "forged" });
+  s.cards.push({ piece });
+});
+export default pattern((s: PatternState<State>) => ({
+  levels: s.cards.map((c) => c.piece.level),
+  notes: s.cards.map((c) => c.piece.note),
+  plain: plain(s), levelled: levelled(s), noted: noted(s),
+  [UI]: (
+    <section data-ui-pattern="Card" data-ui-event-integrity="Card">
+      <button data-ui-action="Raise" onClick={levelled(s)}>Make</button>
+    </section>
+  ),
+}));"#,
+        r#"import { button, test } from "@commonfabric/pattern-language/test";
+import Page from "./main.tsx";
+export const press = test("a press", (t) => {
+  const ada = t.owner("Ada");
+  const page = Page({});
+  return [ada.sends(page.levelled, undefined).refused("policy"), ada.sees(page.levels, [])];
+});
+export const writer = test("a writer", (t) => {
+  const ada = t.owner("Ada");
+  const page = Page({});
+  return [ada.sends(page.noted, undefined).refused("policy"), ada.sees(page.notes, [])];
+});
+export const declared = test("the declared default", (t) => {
+  const ada = t.owner("Ada");
+  const page = Page({});
+  return [
+    ada.sends(page.plain, undefined),
+    ada.sees(page.levels, [3]),
+    ada.sees(page.notes, ["none"]),
+  ];
+});
+export const reviewed = test("the reviewed press", (t) => {
+  const ada = t.owner("Ada");
+  const page = Page({});
+  return [ada.presses(button("Make")), ada.sees(page.levels, [7])];
+});"#,
+    );
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS a press\nPASS a writer\nPASS the declared default\nPASS the reviewed press\n"
+    );
+}
+
+/// The handler that a field names can create the instance with a value for it.
+/// Each other way to give the first value says what to change.
+#[test]
+fn a_refused_first_value_says_what_to_change() {
+    let dir = scenario(
+        r#"import {
+  type Default, handler, type InstanceRef, pattern, type PatternState,
+  type TrustedActionUiContract, UI, type WriteAuthorizedBy,
+} from "@commonfabric/pattern-language";
+type CardState = {
+  title: WriteAuthorizedBy<Default<string, "untitled">, typeof make>;
+  stars: TrustedActionUiContract<Default<number, 0>, "Rate", "Card">;
+  hint: Default<string, "">;
+};
+export const Card = pattern((s: PatternState<CardState>) => ({
+  title: s.title, stars: s.stars, hint: s.hint, [UI]: <p>{s.title}</p>,
+}));
+type Shown = { title: string };
+type State = { cards: Default<{ piece: InstanceRef<Shown> }[], []> };
+const make = handler<void, State>((_, s) => {
+  const piece: InstanceRef<Shown> = Card({ title: "made", hint: "a hint" });
+  s.cards.push({ piece });
+});
+const forge = handler<void, State>((_, s) => {
+  const piece: InstanceRef<Shown> = Card({ title: "forged" });
+  s.cards.push({ piece });
+});
+export default pattern((s: PatternState<State>) => ({
+  titles: s.cards.map((c) => c.piece.title),
+  make: make(s), forge: forge(s), [UI]: <p>cards</p>,
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import Page, { Card } from "./main.tsx";
+export const named = test("named", (t) => {
+  const ada = t.owner("Ada");
+  const page = Page({});
+  return [ada.sends(page.make, undefined), ada.sees(page.titles, ["made"])];
+});
+export const forged = test("forged", (t) => {
+  const ada = t.owner("Ada");
+  const page = Page({});
+  return [ada.sends(page.forge, undefined)];
+});
+export const start = test("start", (t) => {
+  const ada = t.owner("Ada");
+  const card = Card({ stars: 5 });
+  return [ada.sees(card.stars, 5)];
+});"#,
+    );
+    let report = run(dir.path(), &["main.test.ts"], 1);
+    assert!(report.contains("PASS named\n"), "{report}");
+    for expected in [
+        "A new instance cannot start with a value for entry#Card.title, because only entry#make \
+         may write it. Leave the value out, so that the field starts with its default, and write \
+         it afterwards, or pass it in a field without this protection, such as entry#Card.hint.",
+        "A new instance cannot start with a value for entry#Card.stars, because only a person's \
+         press may set it: the control \"Rate\" on the surface \"Card\". Leave the value out, so \
+         that the field starts with its default, and let the person press the control, or declare an ordinary \
+         input for the first value.",
+    ] {
+        assert!(report.contains(expected), "{report}");
+    }
+    assert!(
+        report.contains("A test can press the control in a step"),
+        "{report}"
+    );
+}
+
 #[test]
 fn mixed_optional_chain() {
     let dir = scenario(

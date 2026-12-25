@@ -3523,7 +3523,7 @@ impl Execution<'_> {
         // original invocation receipt. Mixed or recursive sends fail closed.
         let origin = (instance, installed);
         let mut forwarded = None;
-        let (instance, installed, required, policy, configured) = if let [entry] =
+        let (instance, installed, handler, required, policy, configured) = if let [entry] =
             run.changes.as_slice()
             && let Change::SendMember(target, interface, verb, _) = &entry.change
         {
@@ -3699,12 +3699,13 @@ impl Execution<'_> {
             (
                 id,
                 &*forwarded,
+                handler,
                 required.max(role),
                 recipient.policy,
                 configured,
             )
         } else {
-            (instance, installed, required, policy, configured)
+            (instance, installed, handler, required, policy, configured)
         };
         // A forwarded handler can read additional sources. Record each cut
         // once, in log order, before the directory releases its reservations.
@@ -3749,6 +3750,27 @@ impl Execution<'_> {
             }
         }
         effects.basis = basis.into_values().collect();
+        if let Some(live) = self.live {
+            for entry in &mut run.changes {
+                if matches!(entry.change, Change::CreateInstance { .. }) {
+                    super::compose::check_first_values(
+                        live,
+                        installed,
+                        entry,
+                        commonfabric_core_exec::cfc::Creator {
+                            session: &caller,
+                            plan: installed.hash,
+                            handler,
+                            ingress: event.ingress,
+                            source: &installed.plan,
+                        },
+                        &did(&actor.0),
+                        &origins,
+                        &mut labels,
+                    )?;
+                }
+            }
+        }
         let plan = &installed.plan;
         let writes = run
             .changes
