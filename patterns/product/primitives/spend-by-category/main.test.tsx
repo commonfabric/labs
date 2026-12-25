@@ -104,8 +104,8 @@ export const groups =
       a.sends(fixed.setIncome, { include: true }).refused("handler"),
       w.sends(app.replaceRows, { rows: [] }).refused("handler"),
       w.sends(app.setIncome, { include: true }).refused("handler"),
-      r.sends(app.replaceRows, { rows: [] }).refused("policy"),
-      r.sends(app.setIncome, { include: true }).refused("policy"),
+      r.sends(app.replaceRows, { rows: [] }).refused("role"),
+      r.sends(app.setIncome, { include: true }).refused("role"),
       r.sees(app.categories, [{ category: "OTHER", count: 1, total: 3 }, {
         category: "UNCATEGORIZED",
         count: 2,
