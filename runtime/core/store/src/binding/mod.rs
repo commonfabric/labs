@@ -873,13 +873,24 @@ impl Store {
         if !self
             .db
             .query(
-                "SELECT 1 FROM meta WHERE k='projection_indexes'",
+                "SELECT 1 FROM meta WHERE k='projection_indexes' AND v=X'02'",
                 [],
                 |_| Ok(()),
             )?
             .is_empty()
         {
             return Ok(());
+        }
+        let tables = self.catalog.schemas.iter();
+        let positions = tables
+            .flat_map(|(&key, schema)| crate::schema::position_indexes(&schema.table(key)))
+            .collect::<Vec<_>>();
+        for ddl in positions {
+            match self.transact_bounded(COMMIT_PAGES, |db, _| db.batch(&ddl)) {
+                // Without the index, `append_position()` reads all rows.
+                Ok(()) | Err(Error::WalBudgetExceeded) => {}
+                Err(error) => return Err(error),
+            }
         }
         let indexes = self
             .catalog
@@ -892,7 +903,7 @@ impl Store {
         }
         self.transact(|db, _| {
             db.execute(
-                "INSERT INTO meta (k,v) VALUES ('projection_indexes', X'01')",
+                "INSERT OR REPLACE INTO meta (k,v) VALUES ('projection_indexes', X'02')",
                 [],
             )?;
             Ok(())
@@ -961,7 +972,7 @@ impl Store {
                 .is_empty()
             {
                 db.execute(
-                    "INSERT OR IGNORE INTO meta (k, v) VALUES ('projection_indexes', X'01')",
+                    "INSERT OR IGNORE INTO meta (k, v) VALUES ('projection_indexes', X'02')",
                     [],
                 )?;
             }

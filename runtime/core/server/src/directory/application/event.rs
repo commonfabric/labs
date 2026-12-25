@@ -157,7 +157,6 @@ impl Live {
             || !effects.same_changes(&Effects::default())
             || !effects.external.is_empty()
             || !effects.basis.is_empty()
-            || !effects.positions.is_empty()
             || !overlay.version_guards.is_empty()
             || !overlay.deletes.is_empty()
             || !overlay.plane_records.is_empty()
@@ -644,7 +643,6 @@ impl Live {
             Some(state) if state.holds(&store)? => state,
             _ => SequencerState::open(&mut store, BatchLimits::default())?,
         };
-        sequencing.positions.clear();
         let mut seq = Sequencer::resume(&mut store, sequencing.state.insert(state));
         let coarse_time_ms = time.max(seq.coarse_time_ms());
         if calls[..events.len()]
@@ -1474,18 +1472,14 @@ impl Live {
                         // Opening a browser can advance the writer epoch
                         // after the setter warmed its directory session.
                         // Reuse that claim for one atomic edit and review.
-                        if native
-                            && let Some(queue) = &mut self.engine
-                            && self
-                                .application
+                        if native && let Some(queue) = &mut self.engine {
+                            self.application
                                 .sequencing
                                 .state
                                 .get_or_insert_with(|| {
                                     SequencerState::unclaimed(BatchLimits::default())
                                 })
-                                .take_newer_epoch(queue.paused().sequencing())
-                        {
-                            self.application.sequencing.positions.clear();
+                                .take_newer_epoch(queue.paused().sequencing());
                         }
                         let mut engine = if native {
                             Some(
@@ -3916,25 +3910,6 @@ impl Execution<'_> {
                 changed.insert(key.clone());
             },
         );
-        for &relation in world.append_positions.keys() {
-            if seeks.keys().any(|(r, _)| *r == relation) {
-                continue;
-            }
-            let next = changed
-                .iter()
-                .filter(|key| key.relation == relation)
-                .filter_map(|key| world.row_order.get(key).map(|position| position.0))
-                .max()
-                .and_then(|last| last.checked_add(1));
-            if let Some(next) = next {
-                let key = RelationKey {
-                    lineage: plan.header.lineage,
-                    relation,
-                };
-                let owner = owner(instance, actor.0, plan.relations[&relation].scope);
-                effects.positions.push(((key, owner), next));
-            }
-        }
         let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
         let mut space = first_rows;
         let mut user = false;
@@ -4857,9 +4832,8 @@ impl Live {
     }
 
     /// Advances the image past administrative commits, which take a batch
-    /// outside the row queue. A cached plan set, link destination or append
-    /// position holds across a row batch alone, so an installed batch clears
-    /// all three.
+    /// outside the row queue. A cached plan set or link destination holds
+    /// across a row batch alone, so an installed batch clears both.
     pub(in crate::directory) fn advance_image(
         mut self,
         settings: &CreationPolicy,
@@ -4868,7 +4842,6 @@ impl Live {
         self = self.sync_external(settings)?;
         if self.application.changed.as_ref().map(|c| c.0) != before {
             self.application.clear_page();
-            self.application.sequencing.positions.clear();
         }
         Ok(self)
     }
@@ -5322,10 +5295,7 @@ fn commit_batch(
     // the claim, which every transaction still verifies (STORE-27).
     let state = match sequencing.state.take() {
         Some(state) if state.holds(store)? => state,
-        _ => {
-            sequencing.positions.clear();
-            SequencerState::open(store, limits)?
-        }
+        _ => SequencerState::open(store, limits)?,
     };
     let mut sequencer = Sequencer::resume(store, sequencing.state.insert(state));
     let time = time.max(sequencer.coarse_time_ms());
@@ -5477,19 +5447,6 @@ fn commit_batch(
         && let Ok(mut reviews) = peer.reviews.lock()
     {
         reviews.remove(&crate::auth::hex(&id));
-    }
-    match &report {
-        Ok(batch) => {
-            let changed = |relation| batch.changed.iter().any(|row| row.0 == relation);
-            sequencing
-                .positions
-                .retain(|&(relation, _), _| !changed(relation));
-            let appended = effects.positions.iter().copied();
-            sequencing
-                .positions
-                .extend(appended.filter(|((relation, _), _)| changed(*relation)));
-        }
-        Err(_) => sequencing.positions.clear(),
     }
     // Only the WAL guard confirms rollback. Retire the projections so a
     // retried event can commit before the next demand rebuilds them.

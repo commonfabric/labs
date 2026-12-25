@@ -1040,6 +1040,57 @@ fn an_append_position_follows_the_rows_of_its_owner_and_partition() {
     assert_eq!(next(12, 0), None, "a row can expire");
 }
 
+/// Also in a store that an earlier server wrote, without the indexes. The rows
+/// of another owner, which can expire, are not visited either.
+#[test]
+fn an_append_position_costs_the_same_at_every_length() {
+    let work = [100_u64, 10_000].map(|length| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("space");
+        let mut store = Store::open(&path).unwrap();
+        store.install_plan(&plan()).unwrap();
+        let numbers: Vec<_> = (0..length).collect();
+        for part in numbers.chunks(100) {
+            store
+                .write(|write| {
+                    for &n in part {
+                        let mut kept = row(2 * n, 0);
+                        kept.owner = id(10);
+                        kept.occurrence = Some(n.to_be_bytes().to_vec());
+                        let mut expiring = kept.clone();
+                        expiring.id = id(2 * n + 1);
+                        expiring.owner = id(11);
+                        expiring.expiry = Some(commonfabric_core_store::TimestampSecs(63));
+                        write.upsert(RELATION, &kept)?;
+                        write.upsert(RELATION, &expiring)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+        drop(store);
+        let db = Connection::open(&path).unwrap();
+        let table = relation_table(&db);
+        db.execute_batch(&format!(
+            "DROP INDEX IF EXISTS {table}_positions; DROP INDEX IF EXISTS {table}_expiring;
+             UPDATE meta SET v = X'01' WHERE k = 'projection_indexes'"
+        ))
+        .unwrap();
+        drop(db);
+        let store = Store::open(&path).unwrap();
+        let mut reader = store.reader().unwrap();
+        reader.read(|_| Ok(())).unwrap();
+        [(10, Some(length)), (11, None)].map(|(owner, expected)| {
+            reader.take_work();
+            let position = reader.read(|s| s.append_position(RELATION, &id(owner), 0));
+            assert_eq!(position.unwrap(), expected, "owner {owner}, {length} rows");
+            reader.take_work().read_steps
+        })
+    });
+    assert_eq!(work[0], work[1], "steps for 100 and 10,000 rows");
+    assert!(work[1].iter().all(|&steps| steps < 100), "{work:?}");
+}
+
 fn append_fallback(position: Option<u64>, expiry: Option<i64>) {
     let mut store = Store::open_in_memory().unwrap();
     store.install_plan(&plan()).unwrap();

@@ -162,9 +162,6 @@ pub(super) struct Worker {
 #[derive(Default)]
 struct Sequencing {
     pub(super) state: Option<commonfabric_core_store::sequencer::SequencerState>,
-    /// The first free position among the rows one owner holds in a relation.
-    /// A commit that does anything but append to the relation drops it.
-    positions: BTreeMap<(RelationKey, [u8; 32]), u64>,
     /// The plans of recent commits that index rows by functions of them.
     checked: crate::exec_core::Checked,
     /// The plans of the instances that the space could not hold. The log
@@ -173,13 +170,6 @@ struct Sequencing {
 }
 
 impl Sequencing {
-    /// The position an earlier commit left, if the store is as it left it.
-    fn position(&self, store: &Store, relation: RelationKey, owner: [u8; 32]) -> Option<u64> {
-        let position = *self.positions.get(&(relation, owner))?;
-        let held = self.state.as_ref()?.holds(store).unwrap_or(false);
-        held.then_some(position)
-    }
-
     /// The time of an event that is admitted now. It counts whole seconds, and
     /// is never earlier than that of the last commit (SERVER-16).
     fn event_time(&self, store: &Store) -> commonfabric_core_store::binding::Result<i64> {
@@ -254,9 +244,8 @@ impl Worker {
             // still owns the latest ingress block.
             if let Some(queue) = queue
                 && queue.paused().sequencing().holds(store)?
-                && state.take_newer_epoch(queue.paused().sequencing())
             {
-                self.sequencing.positions.clear();
+                state.take_newer_epoch(queue.paused().sequencing());
             }
             if !state.holds(store)? {
                 return Ok(None);
@@ -1348,19 +1337,12 @@ impl Execution<'_> {
                                 // free position. Rows that have no position,
                                 // or that expire, are loaded to find it.
                                 let owner = owner(instance, principal, def.scope);
-                                let kept = self.core.and_then(|core| {
-                                    let sequencing = &self.application.sequencing;
-                                    sequencing.position(core.store(), key, owner)
-                                });
                                 let partition = if def.scope == Scope::PerSpace {
                                     0
                                 } else {
                                     partition
                                 };
-                                let position = match kept {
-                                    Some(position) => Some(position),
-                                    None => snapshot.append_position(key, &owner, partition)?,
-                                };
+                                let position = snapshot.append_position(key, &owner, partition)?;
                                 if let Some(position) = position {
                                     append_positions.insert(relation, position);
                                     continue;

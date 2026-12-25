@@ -606,23 +606,6 @@ impl Schema {
         )
     }
 
-    pub(crate) fn has_lookup(&self) -> bool {
-        self.indexes.values().any(|i| {
-            let [
-                prefix @ ..,
-                (Column::Occurrence, false),
-                (Column::Id, false),
-            ] = i.keys.as_slice()
-            else {
-                return false;
-            };
-            !prefix.is_empty()
-                && prefix
-                    .iter()
-                    .all(|(c, d)| matches!(c, Column::Field(_)) && !d)
-        })
-    }
-
     /// Each projection class must be checked even when only one field of
     /// one row carries it. Keep field indexes sparse for inherited labels.
     pub(crate) fn projection_labels(
@@ -646,12 +629,7 @@ impl Schema {
         let mut indexes = vec![format!(
             "CREATE INDEX {table}_exp ON {table} (expiry) WHERE expiry IS NOT NULL"
         )];
-        // A handler can append on a miss without loading the prefix.
-        if self.has_lookup() {
-            indexes.push(format!(
-                "CREATE INDEX {table}_positions ON {table} (owner, part, occurrence)"
-            ));
-        }
+        indexes.extend(position_indexes(table));
         for (name, access) in &self.indexes {
             for reversed in [false, true] {
                 let order = self.order(access, reversed, 0);
@@ -713,6 +691,20 @@ impl Schema {
         };
         (name, key, kind)
     }
+}
+
+/// The indexes with which `append_position()` finds where a new row goes. It
+/// also has to know whether a row of the owner can expire. The second index has
+/// entries for such rows only.
+pub(crate) fn position_indexes(table: &str) -> [String; 2] {
+    [
+        format!(
+            "CREATE INDEX IF NOT EXISTS {table}_positions ON {table} (owner, part, occurrence)"
+        ),
+        format!(
+            "CREATE INDEX IF NOT EXISTS {table}_expiring ON {table} (owner, part) WHERE expiry IS NOT NULL"
+        ),
+    ]
 }
 
 pub(crate) fn physical_index(table: &str, name: &str, reverse: bool) -> String {

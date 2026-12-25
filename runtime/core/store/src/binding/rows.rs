@@ -1861,7 +1861,8 @@ impl Snapshot<'_> {
 
     /// Returns the first free position after the rows that `owner` holds in a
     /// partition of the relation, or `None` where one of them has no position
-    /// or can expire. The pass over the table reads no field of a row.
+    /// or can expire. Reads one row at each end of an index, so the length of
+    /// the list does not matter.
     pub fn append_position(
         &self,
         relation: RelationKey,
@@ -1869,22 +1870,35 @@ impl Snapshot<'_> {
         partition: u32,
     ) -> Result<Option<u64>> {
         let table = self.catalog.schema(relation)?.table(relation);
-        let sql = format!(
-            "SELECT MAX(occurrence), COUNT(*) = COUNT(occurrence) AND COUNT(expiry) = 0
-             FROM {table} WHERE owner = ? AND part = ?"
+        let end = |direction| {
+            let sql = format!(
+                "SELECT occurrence FROM {table} WHERE owner = ? AND part = ?
+                 ORDER BY occurrence {direction} LIMIT 1"
+            );
+            let row = self.db.query(&sql, params![owner, partition], |row| {
+                row.get::<_, Option<[u8; 8]>>(0)
+            })?;
+            Ok::<_, Error>(row.into_iter().next())
+        };
+        // Rows without a position come first in the index.
+        match end("ASC")? {
+            None => return Ok(Some(0)),
+            Some(None) => return Ok(None),
+            Some(Some(_)) => {}
+        }
+        let expiring = format!(
+            "SELECT 1 FROM {table} WHERE owner = ? AND part = ? AND expiry IS NOT NULL LIMIT 1"
         );
-        let (last, plain) = self
+        let expiring = self
             .db
-            .query(&sql, params![owner, partition], |row| {
-                Ok((row.get::<_, Option<[u8; 8]>>(0)?, row.get::<_, bool>(1)?))
-            })?
-            .pop()
+            .query(&expiring, params![owner, partition], |_| Ok(()))?;
+        if !expiring.is_empty() {
+            return Ok(None);
+        }
+        let last = end("DESC")?
+            .flatten()
             .ok_or(Error::Format("Missing relation positions"))?;
-        Ok(match last {
-            _ if !plain => None,
-            Some(last) => u64::from_be_bytes(last).checked_add(1),
-            None => Some(0),
-        })
+        Ok(u64::from_be_bytes(last).checked_add(1))
     }
 
     /// Returns the first live deadline through the engine's partial index.

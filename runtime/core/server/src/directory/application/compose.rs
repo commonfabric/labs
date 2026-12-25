@@ -2966,9 +2966,6 @@ pub(super) struct Effects {
     pub call: Option<super::event::calls::Outgoing>,
     /// The call whose outcome this event's batch records.
     pub settles: Option<super::event::calls::Settled>,
-    /// The first free position of each relation the event appended to and
-    /// did not load, by the owner of its rows.
-    pub positions: Vec<((RelationKey, [u8; 32]), u64)>,
     flags: Vec<(LineageId, SiteId, Id, Labeled)>,
 }
 
@@ -2987,8 +2984,8 @@ pub struct Child {
 }
 
 impl Effects {
-    /// Append hints belong only to the selective loader. Every committed
-    /// change, including edits outside the row overlay, must agree.
+    /// Whether two evaluations of an event commit the same changes, including
+    /// edits outside the row overlay.
     pub(super) fn same_changes(&self, other: &Self) -> bool {
         let destination = |effects: &Self| {
             effects

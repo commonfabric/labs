@@ -470,13 +470,11 @@ impl SequencerState {
     /// Moves the newer claim between two turns of the same space writer.
     /// Keep each turn's input limits. The next commit still checks the
     /// epoch and durable head against the store (STORE-27).
-    pub fn take_newer_epoch(&mut self, paused: &mut Self) -> bool {
-        if paused.epoch <= self.epoch {
-            return false;
+    pub fn take_newer_epoch(&mut self, paused: &mut Self) {
+        if paused.epoch > self.epoch {
+            std::mem::swap(self, paused);
+            std::mem::swap(&mut self.limits, &mut paused.limits);
         }
-        std::mem::swap(self, paused);
-        std::mem::swap(&mut self.limits, &mut paused.limits);
-        true
     }
 
     /// Reports whether `store` still holds the epoch this state claimed and
