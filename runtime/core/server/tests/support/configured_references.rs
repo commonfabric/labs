@@ -689,6 +689,14 @@ async fn an_instance_keeps_offers_of_its_own_and_hands_them_on() {
     let texts = ["one", "Reds"];
     let chat = std::mem::replace(&mut room.chat, (keeper, lock));
     assert_eq!(room.page(&texts).await, [1, 1]);
+    // The store of the space gets no new reference from a branch.
+    let n = room.next();
+    let branch = Some(fork_now(&mut room.owner, room.space, n).await);
+    let n = room.next();
+    let new = vec![("name", Argument::Text("two".into()))];
+    let sent = send_on(&mut room.owner, keeper, "add", n, new, branch).await;
+    assert_eq!(sent, Some(ReasonClass::Invalid));
+    assert_eq!(room.page_on(branch, 1, &["one", "two"]).await, [1, 0]);
     room.open("one").await;
     assert_eq!(room.export("titles", &["Reds"]).await, [1]);
     // The chat needs nothing from the instance that handed the offer on.
@@ -778,14 +786,14 @@ async fn a_branch_shows_the_offers_of_its_chat() {
     let branch = Some(fork_now(&mut room.owner, room.space, n).await);
     let texts = ["one", "two", "Reds", "Blues"];
     assert_eq!(room.page_on(branch, 1, &texts).await, [1; 4]);
-    // The store of the space gets no new reference from a branch.
+    // An event on a branch cannot send to another instance.
     let n = room.next();
     let new = vec![
         ("name", Argument::Text("three".into())),
         ("other", Argument::Bool(false)),
     ];
     let sent = send_on(&mut room.owner, installer, "install", n, new, branch).await;
-    assert_eq!(sent, Some(ReasonClass::Invalid));
+    assert!(sent.is_some());
     assert_eq!(room.page_on(branch, 1, &["three"]).await, [0]);
     // What happens in the space afterwards does not change the branch.
     room.rename(room.chat.0, "one", "first").await;
