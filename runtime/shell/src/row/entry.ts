@@ -51,6 +51,7 @@ import {
 } from "./location.ts";
 import { committed, previewInvitation, reviewRows } from "./members.ts";
 import { membershipTarget } from "./membership.ts";
+import { showMessage } from "./messages.ts";
 import {
   directoryFor,
   displayPanels,
@@ -489,11 +490,8 @@ async function browserRuntime(
         showEnd("Session ended (" + message.reason + ").");
       }
     } catch {
-      document.body.append(
-        element(
-          "p",
-          "Could not verify the replacement build. Your unconfirmed actions are still on this page.",
-        ),
+      showMessage(
+        "Could not verify the replacement build. Your unconfirmed actions are still on this page.",
       );
     }
   }
@@ -1006,9 +1004,7 @@ async function browserRuntime(
 
 /** Preserves a pending-action dialog on a refused handshake. */
 function report(error: unknown) {
-  document.body.append(
-    element("p", error instanceof Error ? error.message : "Shell unavailable"),
-  );
+  showMessage(error instanceof Error ? error.message : "Shell unavailable");
 }
 
 /**
