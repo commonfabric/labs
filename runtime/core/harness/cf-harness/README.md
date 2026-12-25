@@ -332,8 +332,10 @@ and no event.
 
 A follow that states a ceiling is sent an event without its content where the
 event's label is above the ceiling. An event with no label of its own is tested
-by the conversation's label as it stood at the event. Such a follow is sent
-notices only where the session's ceiling is within its own.
+by the conversation's label as it stood at the event. So is the summary of a
+tool call's input, which is sent empty, with a size of 0 bytes, where only the
+outcome is within the ceiling. Such a follow is sent notices only where the
+session's ceiling is within its own.
 
 ## Processes and sessions
 

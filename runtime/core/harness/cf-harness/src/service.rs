@@ -26,8 +26,9 @@ use harness_records::{
     Attribution, AttributionField, AttributionSource, AttributionValue, Boundary, Class, Digest,
     Event, EventBody, EventsReadResult, ExportResult, Failure, Label, LoopClass, Profile,
     ProfileChoice, ProfileName, PromptPart, ProtocolError, RunId, RunOutcome, RunState, RunStatus,
-    SentEvent, SentPart, SessionId, SessionOpenParams, SessionState, SessionStatus, SessionSummary,
-    ShownEvent, Snapshot, TurnId, TurnMessageParams, TurnResult, TurnStartParams, WithheldEvent,
+    SentEvent, SentEventBody, SentPart, SessionId, SessionOpenParams, SessionState, SessionStatus,
+    SessionSummary, ShownEvent, Snapshot, TurnId, TurnMessageParams, TurnResult, TurnStartParams,
+    WithheldEvent,
 };
 use harness_store::{Store, StoreError, StoreOptions, StoredSession};
 use tokio::{
@@ -219,6 +220,11 @@ fn cleared(label: &Label, ceiling: &Label) -> bool {
 /// states a ceiling, such an event is tested by the conversation's label as
 /// it stood at the event, which T-RUN-6 needs: what the caller is sent does
 /// not depend on content above its ceiling.
+///
+/// The outcome of a tool call holds both. The label of the view says nothing
+/// about the input, which the model wrote from the conversation. So the summary
+/// of the input is tested by the conversation's label, and is empty where the
+/// caller may not have it.
 pub(crate) fn sent(event: &Event, ceiling: Option<&Label>) -> SentEvent {
     let shown = match (ceiling, &event.labels) {
         (None, _) => true,
@@ -229,7 +235,16 @@ pub(crate) fn sent(event: &Event, ceiling: Option<&Label>) -> SentEvent {
         (Some(_), None) => false,
     };
     if shown {
-        SentEvent::Shown(Box::new(ShownEvent::from(event)))
+        let mut sent = ShownEvent::from(event);
+        if let SentEventBody::ToolCallOutcome(outcome) = &mut sent.body
+            && let (Some(ceiling), Some(labels)) = (ceiling, &event.labels)
+            && !cleared(&labels.conversation, ceiling)
+        {
+            let input = &mut outcome.record.input;
+            input.text.clear();
+            input.bytes = 0;
+        }
+        SentEvent::Shown(Box::new(sent))
     } else {
         SentEvent::Withheld(WithheldEvent::from(event))
     }
