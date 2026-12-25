@@ -673,7 +673,7 @@ unreadable text gives a `reason` that does not repeat it. `from`, for example
 texts that you wrote yourself.
 
 - There is no `Temporal.Now`. A handler gets the time of its event as
-  `context.time`, in seconds since 1970. These types and `Date` take
+  `context.time`, in seconds since 1970. `Temporal.Instant` and `Date` take
   milliseconds: `Temporal.Instant.fromEpochMilliseconds(context.time * 1000)` or
   `new Date(context.time * 1000)`. A view gets the start of the current period,
   also in seconds: [Show what depends on the time of

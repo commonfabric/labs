@@ -266,7 +266,10 @@ export interface HandlerContext {
    * its date.
    */
   readonly time: number;
+
+  /** The day of the event in UTC, in days since 1970. */
   readonly utcDay: number;
+
   /** Draws the next admitted random value in [0, 1). */
   readonly random: () => number;
   readonly owner?: object;
