@@ -14,7 +14,9 @@ const BOARD: &str = r#"
 import {handler,pattern,type Default,type PatternState} from "@commonfabric/pattern-language";
 type State = {items:Default<{title:string}[],[]>};
 const add = handler<{title:string},State>(({title},s)=>{ s.items.push({title}); });
-export const Page = pattern((s:PatternState<State>)=>({add:add(s), items:s.items}));
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), items:s.items.map((x)=>({title:x.title}))
+}));
 "#;
 
 /// `EDITOR` stands for a text editor or nothing. The browser composes a page with
@@ -26,6 +28,9 @@ type State = {board?:Board; step:Default<string,"new">; body:Default<Text,"">};
 const Part = pattern((s:PatternState<{board?:Board}>)=>({
     [UI]:<ol>{(s.board?.items ?? []).map((x)=><li>{`part ${x.title}`}</li>)}</ol>
 }));
+const Other = pattern((s:PatternState<{board?:Board}>)=>({
+    [UI]:<ol>{s.board?.items.map((x)=><li>{`other ${x.title}`}</li>)}</ol>
+}));
 const take = handler<{board:Board;step:string},State>(({board,step},s)=>{ s.board = board; s.step = step; });
 const drop = handler<{step:string},State>(({step},s)=>{ s.board = undefined; s.step = step; });
 const Page = pattern((s:PatternState<State>)=>({
@@ -36,21 +41,16 @@ const Page = pattern((s:PatternState<State>)=>({
         <ul>{(s.board ? s.board.items : []).map((x)=><li>{`choice ${x.title}`}</li>)}</ul>
         <ul>{s.board?.items.map((x)=><li>{`chain ${x.title}`}</li>)}</ul>
         <ul>{(s.board?.items ?? []).filter((x)=>x.title!=="").map((x)=><li>{`filter ${x.title}`}</li>)}</ul>
-        <ul>{s.board === undefined ? null : <Part board={s.board}/>}</ul>
+        <ul>{s.board === undefined ? null : <Other board={s.board}/>}</ul>
         <Part board={s.board}/>
     </main>
 }));
 export default Page;
 "#;
 
-/// The places that show an item, by the word before its title, and how often.
-const PLACES: [(&str, usize); 6] = [
-    ("default", 1),
-    ("and", 1),
-    ("choice", 1),
-    ("chain", 1),
-    ("filter", 1),
-    ("part", 2),
+/// The places that show an item, by the word before its title.
+const PLACES: [&str; 7] = [
+    "default", "and", "choice", "chain", "filter", "other", "part",
 ];
 
 const TITLES: [&str; 3] = ["Ann", "Ben", "Cleo"];
@@ -70,10 +70,10 @@ async fn wrong(
         let socket = socket::authenticate_url(url, viewer).await;
         let (_tab, render) = Tab::show(socket, step, app, lock).await;
         let mut found = vec![];
-        for (place, often) in PLACES {
+        for place in PLACES {
             for other in TITLES {
                 let seen = times(&render, &format!("{place} {other}"));
-                if seen != often * usize::from(Some(other) == title) {
+                if seen != usize::from(Some(other) == title) {
                     found.push(format!("{place} {other}: {seen}"));
                 }
             }
@@ -142,7 +142,7 @@ async fn comes_and_goes(editor: &str, rooted: bool) {
     for (n, title) in [(0, "Ann"), (1, "Ben")] {
         let board = take(Argument::Handle(boards[n].1), ["one", "two"][n]);
         call(&mut owner, app, "take", 40 + n as u8, board).await;
-        let texts = PLACES.map(|(place, _)| format!("{place} {title}"));
+        let texts = PLACES.map(|place| format!("{place} {title}"));
         tab.follow(title, texts.iter().map(String::as_str).collect())
             .await;
         found.push(wrong(&server, 1, at, Some(title), ["one", "two"][n]).await);
@@ -175,13 +175,13 @@ async fn read(server: &Server, viewer: u8, app: Space, lock: &PlanLock) -> Serve
     open_view(&mut socket, subscription(app.0, app.1, view)).await
 }
 
-/// A page that empties its field if a number is large that only the first person
-/// may read.
+/// A page with a field for the first person only, which a number of that person can
+/// empty. The compiler refuses this for a field that everybody may read.
 const CHOICE: &str = r#"
 import {handler,pattern,UI,type Confidential,type Default,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
 type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
 type Board = InstanceRef<{items:{title:string}[]}>;
-type State = {board?:Board; secret:Confidential<Default<number,0>,Owner>};
+type State = {board?:Confidential<Board,Owner>; secret:Confidential<Default<number,0>,Owner>};
 const choose = handler<{secret:number},State>(({secret},s)=>{
     s.secret = secret;
     s.board = s.secret > 3 ? undefined : s.board;
@@ -193,10 +193,10 @@ const Page = pattern((s:PatternState<State>)=>({
 export default Page;
 "#;
 
-/// The field keeps the label of the choice, whether or not the choice emptied it.
-/// So another person cannot tell the two apart by the page (LABEL-80).
+/// An empty field has the label of a field with a value. So another person cannot
+/// tell the two apart by the page (LABEL-80).
 #[tokio::test]
-async fn an_emptied_field_tells_nobody_what_emptied_it() {
+async fn a_private_field_tells_nobody_whether_it_is_empty() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let mut owner = server.connect(1).await;
@@ -213,12 +213,11 @@ async fn an_emptied_field_tells_nobody_what_emptied_it() {
     for (n, secret) in [(10, 1.), (20, 5.)] {
         let field = [("board", Value::Ref(board.1))];
         let app = instance(&mut owner, space, &page, n, &field).await;
-        // Before the choice both people see the item.
-        for viewer in [1, 2] {
+        for (viewer, shown) in [(1, 1), (2, 0)] {
             let reply = read(&server, viewer, app, &page).await;
             assert_eq!(
                 times(&reply.encode().unwrap(), "Ann"),
-                1,
+                shown,
                 "{viewer}: {reply:?}"
             );
         }
@@ -237,6 +236,7 @@ async fn an_emptied_field_tells_nobody_what_emptied_it() {
     let [small, large] = &seen[..] else {
         unreachable!()
     };
+    assert_eq!([&*small.1, &*large.1], ["1 1", "1 0"], "{seen:?}");
     assert_eq!((&small.0, &small.2), (&large.0, &large.2), "{seen:?}");
 }
 
