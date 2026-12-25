@@ -49,9 +49,11 @@ fn a_paint_computes_equal_calls_of_its_rows_once() {
         "{ list: s.tasks.map((t) => ({ shown: label(t.text), rank: t.rank })) }",
     );
     let (counts, fuel) = paint(&mut tasks);
-    // Three public texts, and the private form of the first one.
     println!("{ROWS} rows: {counts:?} of {fuel} fuel");
-    assert_eq!((counts.computed, counts.repeated), (2 * 4, 56));
+    // The function of each row reads the row. The two functions that it calls
+    // run for three public texts and for the private form of the first one.
+    let rows = u64::from(ROWS);
+    assert_eq!((counts.computed, counts.repeated), (rows + 2 * 4, rows - 4));
     assert!(counts.repeated_fuel * 10 > fuel * 8);
 }
 
@@ -89,19 +91,28 @@ const place = (all: Task[], task: Task): number => {
     assert_eq!(counts.repeated, 0, "{counts:?}");
 }
 
+/// The rows can change while the reference to them stays the same.
 #[test]
-fn a_changed_row_is_not_taken_from_an_earlier_call() {
+fn a_function_that_reads_a_row_is_computed_each_time() {
     let functions = format!(
-        "{FUNCTIONS} const shown = (task: Task): string => label(task.text) + label(task.text);"
+        "{FUNCTIONS}
+const first = (all: Task[]): string => {{
+    let shown = \"\";
+    for (const task of all) {{ shown = label(task.text); break; }}
+    return shown;
+}};"
     );
-    let mut tasks = tasks(
-        &functions,
-        "{ list: s.tasks.map((t) => ({ shown: shown(t) })) }",
-    );
+    let list = "{ list: s.tasks.map((t) => ({ shown: first(s.tasks) + first(s.tasks) })) }";
+    let mut tasks = tasks(&functions, list);
+    let (counts, _) = paint(&mut tasks);
+    // Only the call of `label` within `first` is a repeated one.
+    assert!(counts.computed > 2 * u64::from(ROWS), "{counts:?}");
+    assert_eq!(counts.repeated, 2 * u64::from(ROWS) - 1);
+
     let calls = RepeatedCalls::default();
-    let first = tasks.paint(Some(&calls), 1_000_000);
-    tasks.insert(1, PUBLIC, "changed", None);
-    let second = tasks.paint(Some(&calls), 1_000_000);
-    assert_ne!(first, second);
-    assert_eq!(second, tasks.paint(None, 1_000_000));
+    let before = tasks.paint(Some(&calls), 1_000_000);
+    tasks.insert(0, PUBLIC, "changed", None);
+    let after = tasks.paint(Some(&calls), 1_000_000);
+    assert_ne!(before, after);
+    assert_eq!(after, tasks.paint(None, 1_000_000));
 }

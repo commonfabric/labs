@@ -7,7 +7,7 @@ use crate::{World, cfc::Session, eval::Evaluator};
 use commonfabric_core_compiler::{CompileRequest, CompileResponse, LockMode, compile_in_process};
 use commonfabric_core_ir::identity::SpaceIdentity;
 use commonfabric_core_kernel::{
-    Atom, Clearance, IntegrityAtom, Label, MemoPosition, PolicyRef, TransformedBy, make_principal,
+    Atom, Clearance, IntegrityAtom, Label, MemoPosition, PolicyRef, make_principal,
 };
 use commonfabric_core_verify::VerifiedPlan;
 
@@ -246,9 +246,9 @@ fn calls_that_differ_only_in_a_label_are_computed_separately() {
             digest: [2; 32],
             space: [3; 32],
         }))]],
-        integrity: vec![IntegrityAtom::TransformedBy(TransformedBy {
-            chain: vec![commonfabric_core_kernel::Operation::CustodySeal],
-        })],
+        integrity: vec![IntegrityAtom::TransformedBy(
+            serde_json::from_str(r#"{"chain":["custody_seal"]}"#).unwrap(),
+        )],
     };
     let calls: Vec<_> = [
         (Label::default(), Label::default()),
