@@ -699,3 +699,95 @@ export default Page;"
     }
     assert!(failed.is_empty(), "{failed:#?}");
 }
+
+const GREETING: &str = r#"
+import {pattern,handler,UI,type Default,type InstanceRef,type PatternState,type PerUser} from "@commonfabric/pattern-language";
+const Greeting = pattern((s:PatternState<{name:string}>)=>({result:`Hello ${s.name}`}));
+type Greets = InstanceRef<{result:string}>;
+const Shown = pattern((s:PatternState<{greeting:Greets}>)=>({[UI]:<p>{s.greeting.result}</p>}));
+const Around = pattern((s:PatternState<{greeting:Greets}>)=>({[UI]:<section><Shown greeting={s.greeting}/></section>}));
+const Card = pattern((s:PatternState<{name:string}>)=>{
+    const greeting = Greeting({name:s.name});
+    return {[UI]:<li><Shown greeting={greeting}/></li>};
+});
+type State = {name:Default<string,"Ada">;mine:PerUser<Default<string,"nobody">>;people:Default<{name:string}[],[{name:"Bea"},{name:"Cyd"}]>};
+const rename = handler<{name:string},State>(({name},s)=>{s.name=name;});
+const own = handler<{name:string},State>(({name},s)=>{s.mine=name;});
+"#;
+
+/// A page creates an instance that has only computed values, and passes it to a
+/// part. The part can pass it on, or can itself be the one that creates it.
+#[tokio::test]
+async fn a_part_shows_what_an_instance_without_a_page_computes() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let reader = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, space, 80, reader).await;
+    // The person who renames sees the third column. Everybody else sees the last one.
+    let pages = [
+        (
+            "<Shown greeting={shared}/>",
+            "Hello Ada",
+            "Hello Eve",
+            "Hello Eve",
+        ),
+        (
+            "<Around greeting={shared}/>",
+            "Hello Ada",
+            "Hello Eve",
+            "Hello Eve",
+        ),
+        (
+            "<Card name={s.name}/>",
+            "Hello Ada",
+            "Hello Eve",
+            "Hello Eve",
+        ),
+        (
+            "<Shown greeting={private_}/>",
+            "Hello nobody",
+            "Hello Eve",
+            "Hello nobody",
+        ),
+        (
+            "<ul>{s.people.map((one)=><Card name={one.name}/>)}</ul>",
+            "Hello Bea",
+            "Hello Cyd",
+            "Hello Cyd",
+        ),
+    ];
+    for (n, (content, before, after, others)) in pages.into_iter().enumerate() {
+        let n = 10 * n as u8 + 20;
+        let created = ["shared", "private_"].into_iter().zip(["name", "mine"]);
+        let created: String = created
+            .filter(|(name, _)| content.contains(name))
+            .map(|(name, field)| format!("const {name} = Greeting({{name:s.{field}}});"))
+            .collect();
+        let source = format!(
+            "{GREETING}export const Page = pattern((s:PatternState<State>)=>{{{created}\
+             return {{rename:rename(s),own:own(s),[UI]:<main>{content}</main>}};}});"
+        );
+        let lock = pattern(&mut owner, space, &source, n).await;
+        let app = instance(&mut owner, space, &lock, n + 1, &[]).await;
+        let (mut tab, first) = Tab::open(&server, content, app, &lock).await;
+        assert_eq!(times(&first, before), 1, "{content}");
+        if content.contains("people") {
+            assert_eq!(times(&first, after), 1, "{content}");
+            continue;
+        }
+        let verb = if content.contains("private_") {
+            "own"
+        } else {
+            "rename"
+        };
+        let name = Argument::Text("Eve".into());
+        call(&mut owner, app, verb, n + 2, vec![("name", name)]).await;
+        tab.follow(content, vec![after]).await;
+
+        let url = format!("ws://{}/ws", server.addr);
+        let socket = socket::authenticate_url(url, 2).await;
+        let (_, first) = Tab::show(socket, content, app, &lock).await;
+        assert_eq!(times(&first, others), 1, "{content}");
+    }
+}

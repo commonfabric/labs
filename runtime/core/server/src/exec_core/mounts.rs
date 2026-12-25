@@ -952,6 +952,20 @@ fn application(
             world
         }
     };
+    // A part has no stored row of its own. An instance that it creates belongs to
+    // the row that shows the part.
+    if !child.sub_plans.is_empty() {
+        for relation in created_for(child) {
+            let public = labels.public();
+            let key = commonfabric_core_exec::RowKey { relation, id: row };
+            let own = commonfabric_core_exec::Row {
+                existence: public.clone(),
+                fields: Default::default(),
+            };
+            world.rows.insert(key, own);
+            world.existence.insert(relation, public);
+        }
+    }
     world.query_parameters.extend(parameters);
     world.member_arrays.extend(arrays);
     for (input, source) in withheld {
@@ -965,6 +979,21 @@ fn application(
         }
     }
     Some(world)
+}
+
+/// The relations whose rows own the instances that a query of `plan` creates.
+fn created_for(plan: &ExecutablePlan) -> impl Iterator<Item = RelationId> {
+    plan.queries.values().flat_map(|query| {
+        query.nodes.iter().filter_map(|node| {
+            let Operator::PerRow { from, .. } = &node.operator else {
+                return None;
+            };
+            match query.nodes.get(from.node.0 as usize)?.operator {
+                Operator::Scan { relation } => Some(relation),
+                _ => None,
+            }
+        })
+    })
 }
 
 /// A mounted child inherits the authenticated context of `parent`, but none of

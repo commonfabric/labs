@@ -377,7 +377,9 @@ providers for the same writable input requires separate declarations.
 For a pure value library, pass scalar inputs or constants in a record. The
 compiler projects the library result in the caller and also emits the library
 plan. A function in the pattern or in a handler can use a library, and can be
-called in several places. A function outside of them cannot. D18 checks each
+called in several places. A function outside of them cannot. A pattern can also
+pass such an instance to one part, which shows the values that its
+`InstanceRef` names. D18 checks each
 plan and follows argument influences through nested applications.
 
 ## Survey coverage

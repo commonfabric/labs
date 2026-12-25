@@ -52,6 +52,7 @@ const PLAN_CHANGES: &[&str] = &[
     "A handler can `push` to a list that it takes from its state by name.",
     "A handler can create one pattern, or use one value library, in several places.",
     "A function that uses a value library can be called again.",
+    "An instance that only computes values belongs to a row, whatever the row holds.",
 ];
 
 /// The compiler's version. A higher one is a later compiler.
