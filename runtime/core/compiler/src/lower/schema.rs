@@ -1344,8 +1344,13 @@ impl Lower<'_, '_> {
         Ok(self.ty(definition))
     }
 
-    /// `origin` is the pattern that declares the rows.
-    pub(super) fn schema(&mut self, root: &str, origin: &Key, rows: Vec<Row>) -> Result<()> {
+    /// `declared` is the file and the place of the pattern that declares the rows.
+    pub(super) fn schema(
+        &mut self,
+        root: &str,
+        declared: (&str, Span),
+        rows: Vec<Row>,
+    ) -> Result<()> {
         for row in &rows {
             if row.key.is_none() && row.collection.is_none() && row.scope == Scope::PerSpace {
                 for (name, f) in &row.fields {
@@ -1472,12 +1477,7 @@ impl Lower<'_, '_> {
                          nothing in its place, and an event that reads it is refused. Declare it \
                          as `{name}?` to handle this case"
                     );
-                    self.notice(
-                        &origin.0,
-                        Span::new(origin.1, origin.1),
-                        "DATA-23",
-                        &message,
-                    );
+                    self.notice(declared.0, declared.1, "DATA-23", &message);
                 }
                 let default = attribute(f, "Default")
                     .map(|value| self.default_value(ty, value))
