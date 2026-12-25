@@ -131,7 +131,7 @@ impl Machine<'_, '_, '_> {
             .cloned()
             .unwrap_or_else(|| Datum::new(Value::Undefined, declared.clone()));
         self.use_read_label(&value.label)?;
-        self.check_integrity(definition.ty.requires_integrity, &value)?;
+        self.check_field_integrity(&definition.ty, &value.label)?;
         self.remember_representation(&value)?;
         let observed = self.operation_label()?;
         value.label = self.overwrite_label(&observed, &value.label)?;
@@ -175,12 +175,7 @@ impl Machine<'_, '_, '_> {
             .transpose()?
             .and_then(|verb| verb.caller_requirements);
         if let Some(id) = requirement {
-            // This asks who calls. An event without a value is no evidence of that.
-            let event = self.tested(event.ok_or(RunFault::InvalidValue)?)?;
-            self.branch_on()?;
-            if !self.carries(id, &event)? {
-                return Err(RunFault::ReadRefused.into());
-            }
+            self.check_integrity(Some(id), &event.ok_or(RunFault::InvalidValue)?.label)?;
         }
         let Some(TypeDef::Row { fields }) =
             self.plan.types.get(handler.argument_row_type.0 as usize)
@@ -207,7 +202,7 @@ impl Machine<'_, '_, '_> {
         if field.optional && matches!(*value.value, Value::Undefined) {
             return Ok(());
         }
-        self.check_integrity(field.requires_integrity, value)?;
+        self.check_field_integrity(field, &value.label)?;
         if field.requires_integrity.is_some() {
             self.remember_representation(value)?;
         }
@@ -229,8 +224,11 @@ impl Machine<'_, '_, '_> {
 
     /// Retains evidence only for the exact reference witnessed in this run.
     fn remember_representation(&mut self, value: &Datum) -> Step<()> {
-        let value = value.tested();
-        if let Value::Reference(Reference::Row(key)) = &*value.value {
+        let inner = match &*value.value {
+            Value::Some(child) => &*child.value,
+            value => value,
+        };
+        if let Value::Reference(Reference::Row(key)) = inner {
             for atom in self.labels.resolve(&value.label)?.integrity() {
                 if let IntegrityAtom::RepresentsPrincipal { subject } = atom {
                     let prior = self.represented_rows.insert(key.clone(), subject.clone());
@@ -243,17 +241,25 @@ impl Machine<'_, '_, '_> {
         Ok(())
     }
 
+    /// Applies the field's integrity requirement to its stored evidence.
+    pub(super) fn check_field_integrity(
+        &mut self,
+        field: &FieldType,
+        label: &TimedLabel,
+    ) -> Step<()> {
+        self.check_integrity(field.requires_integrity, label)
+    }
+
     /// Withholds a required-integrity argument or field at the read boundary.
-    /// Where there is no value, there is nothing to prove.
     pub(super) fn check_integrity(
         &mut self,
         requirement: Option<PolicyId>,
-        value: &Datum,
+        label: &TimedLabel,
     ) -> Step<()> {
         if let Some(requirement) = requirement {
-            let tested = self.tested(value)?;
+            self.operand(label)?;
             self.branch_on()?;
-            if !matches!(*tested.value, Value::Undefined) && !self.carries(requirement, &tested)? {
+            if !self.meets_requirement(requirement, label)? {
                 return Err(RunFault::ReadRefused.into());
             }
         }
@@ -288,11 +294,11 @@ impl Machine<'_, '_, '_> {
     }
 
     /// Checks subject-bearing claims against the stored value before any computation.
-    pub(super) fn carries(&mut self, id: PolicyId, value: &Datum) -> Step<bool> {
+    pub(super) fn meets_requirement(&mut self, id: PolicyId, label: &TimedLabel) -> Step<bool> {
         if let Some(policy) = self.plan.policies.get(&id)
-            && let Some(met) = self.matches_claim(&policy.integrity, &value.tested().label)?
+            && let Some(value) = self.matches_claim(&policy.integrity, label)?
         {
-            return Ok(met);
+            return Ok(value);
         }
         let floor = self
             .environment
@@ -300,9 +306,7 @@ impl Machine<'_, '_, '_> {
             .integrity
             .get(&id)
             .ok_or(RunFault::PolicyUnavailable)?;
-        Ok(self
-            .labels
-            .satisfies_integrity_id(floor, &value.tested().label)?)
+        Ok(self.labels.satisfies_integrity_id(floor, label)?)
     }
 
     fn matches_claim(&mut self, expr: &IntegrityExpr, label: &TimedLabel) -> Step<Option<bool>> {
@@ -451,7 +455,10 @@ impl Machine<'_, '_, '_> {
         // it by a press, also in an optional field or one of several types,
         // which wraps the value.
         if self.environment.origin == EventOrigin::Engine {
-            let written = value.tested();
+            let mut written = value;
+            while let Value::Some(inner) | Value::Union { payload: inner, .. } = &*written.value {
+                written = inner;
+            }
             evidence.extend(
                 self.labels
                     .resolve(&written.label)?
@@ -522,7 +529,7 @@ impl Machine<'_, '_, '_> {
         requirement: Option<PolicyId>,
         value: Datum,
     ) -> Step<Datum> {
-        match self.check_integrity(requirement, &value) {
+        match self.check_integrity(requirement, &value.label) {
             Ok(()) => Ok(value),
             Err(super::Failure::Run(RunFault::ReadRefused)) => Ok(Datum::new(
                 Value::Reason(UnavailableReason::Refused),
@@ -735,7 +742,6 @@ impl Machine<'_, '_, '_> {
                     return Err(RunFault::WriteRefused(entry.site.clone()).into());
                 }
                 value.label = label;
-                value.cover();
             } else {
                 self.admit(&entry.destination, &entry.label, &entry.site)?;
             }
@@ -744,7 +750,6 @@ impl Machine<'_, '_, '_> {
                 for (field, value) in &mut row.fields {
                     let label = self.joined(admission.as_ref(), &value.label)?;
                     value.label = self.attest(key, *field, value, label, true)?;
-                    value.cover();
                     self.charge(1)?;
                     self.admit(
                         &Destination::Field(key.relation, *field),
@@ -847,7 +852,6 @@ impl Machine<'_, '_, '_> {
         }
         let attempted = self.operation_label()?;
         value.label = self.attest(key, field, &value, attempted, false)?;
-        value.cover();
         row.fields.insert(field, value.clone());
         self.stage(
             frame,
@@ -915,7 +919,6 @@ impl Machine<'_, '_, '_> {
             Self::storable(&value)?;
             let attempted = self.labels.join_ids(&existence, &value.label)?;
             value.label = self.attest(&key, *field, &value, attempted, true)?;
-            value.cover();
             values.insert(*field, value);
         }
         if self.row(&key).is_some() {

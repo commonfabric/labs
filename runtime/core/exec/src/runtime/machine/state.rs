@@ -381,7 +381,7 @@ impl Machine<'_, '_, '_> {
                 .fields
                 .insert((key.clone(), field), value.clone());
         }
-        self.check_integrity(definition.ty.requires_integrity, &value)?;
+        self.check_field_integrity(&definition.ty, &value.label)?;
         self.remember_representation(&value)?;
         let observed = self.operation_label()?;
         value.label = self.overwrite_label(&observed, &value.label)?;
@@ -443,12 +443,7 @@ impl Machine<'_, '_, '_> {
             .transpose()?
             .and_then(|verb| verb.caller_requirements);
         if let Some(id) = requirement {
-            // This asks who calls. An event without a value is no evidence of that.
-            let event = self.tested(event.ok_or_else(Failure::invalid_value)?)?;
-            self.branch_on()?;
-            if !self.carries(id, &event)? {
-                return Err(Failure::read_refused());
-            }
+            self.check_integrity(Some(id), &event.ok_or_else(Failure::invalid_value)?.label)?;
         }
         let Some(TypeDef::Row { fields }) =
             self.plan.types.get(handler.argument_row_type.0 as usize)
@@ -493,7 +488,7 @@ impl Machine<'_, '_, '_> {
                 let plain = world.plain_members.contains(&slot);
                 self.overlay.reads.read_member(slot.0, plain);
                 self.use_label(&member.label)?;
-                self.check_integrity(Some(check.policy), member)?;
+                self.check_integrity(Some(check.policy), &member.label)?;
             }
         }
         for (id, field) in fields {
@@ -513,7 +508,7 @@ impl Machine<'_, '_, '_> {
         if field.optional && matches!(*value.value, Value::Undefined) {
             return Ok(());
         }
-        self.check_integrity(field.requires_integrity, value)?;
+        self.check_field_integrity(field, &value.label)?;
         if field.requires_integrity.is_some() {
             self.remember_representation(value)?;
         }
@@ -540,8 +535,11 @@ impl Machine<'_, '_, '_> {
 
     /// Retains evidence only for the exact reference witnessed in this run.
     fn remember_representation(&mut self, value: &Datum) -> Step<()> {
-        let value = crate::cfc::tested(value);
-        if let Value::Reference(Reference::Row(key)) = &*value.value {
+        let inner = match &*value.value {
+            Value::Some(child) => &*child.value,
+            value => value,
+        };
+        if let Value::Reference(Reference::Row(key)) = inner {
             for atom in Self::resolve(self.labels, &value.label)?.integrity() {
                 if let IntegrityAtom::RepresentsPrincipal { subject } = atom {
                     let prior = self.represented_rows.insert(key.clone(), subject.clone());
@@ -554,17 +552,25 @@ impl Machine<'_, '_, '_> {
         Ok(())
     }
 
-    /// Withholds a required-integrity argument or field at the read boundary. An
-    /// absent value needs no evidence (`cfc::meets`).
+    /// Applies the field's integrity requirement to its stored evidence.
+    pub(super) fn check_field_integrity(
+        &mut self,
+        field: &FieldType,
+        label: &TimedLabel,
+    ) -> Step<()> {
+        self.check_integrity(field.requires_integrity, label)
+    }
+
+    /// Withholds a required-integrity argument or field at the read boundary.
     pub(super) fn check_integrity(
         &mut self,
         requirement: Option<PolicyId>,
-        value: &Datum,
+        label: &TimedLabel,
     ) -> Step<()> {
         if let Some(requirement) = requirement {
-            let tested = self.tested(value)?;
+            self.operand(label)?;
             self.branch_on()?;
-            if !crate::cfc::absent(&tested) && !self.carries(requirement, &tested)? {
+            if !self.meets_requirement(requirement, label)? {
                 return Err(Failure::read_refused());
             }
         }
@@ -598,12 +604,11 @@ impl Machine<'_, '_, '_> {
     }
 
     /// Checks subject-bearing claims against the stored value before any computation.
-    pub(super) fn carries(&mut self, id: PolicyId, value: &Datum) -> Step<bool> {
+    pub(super) fn meets_requirement(&mut self, id: PolicyId, label: &TimedLabel) -> Step<bool> {
         if let Some(policy) = self.plan.policies.get(&id)
-            && let Some(met) =
-                self.matches_claim(&policy.integrity, &crate::cfc::tested(value).label)?
+            && let Some(value) = self.matches_claim(&policy.integrity, label)?
         {
-            return Ok(met);
+            return Ok(value);
         }
         let floor = self
             .environment
@@ -611,7 +616,7 @@ impl Machine<'_, '_, '_> {
             .integrity
             .get(&id)
             .ok_or_else(Failure::policy_unavailable)?;
-        Ok(crate::cfc::carries(self.labels, floor, value)?)
+        Ok(self.labels.satisfies_integrity_id(floor, label)?)
     }
 
     fn matches_claim(&mut self, expr: &IntegrityExpr, label: &TimedLabel) -> Step<Option<bool>> {
@@ -836,11 +841,13 @@ impl Machine<'_, '_, '_> {
     /// (LABEL-108): who wrote it, and who gave it by a press (LABEL-129). A
     /// person's own event writes under its own name instead. An optional field,
     /// or one of several types, wraps the value that a person wrote.
-    fn passed_claims(&self, value: &Datum) -> Step<Vec<IntegrityAtom>> {
+    fn passed_claims(&self, mut value: &Datum) -> Step<Vec<IntegrityAtom>> {
         if self.environment.origin != EventOrigin::Engine {
             return Ok(vec![]);
         }
-        let value = crate::cfc::tested(value);
+        while let Value::Some(inner) | Value::Union { payload: inner, .. } = &*value.value {
+            value = inner;
+        }
         Ok(Self::resolve(self.labels, &value.label)?
             .integrity()
             .iter()
@@ -1180,7 +1187,6 @@ impl Machine<'_, '_, '_> {
                 self.join_write(overwrite.as_ref(), value)?;
                 self.stamp_field(&entry.site, value)?;
                 self.attest(key, *field, value, false, Some(&entry.site))?;
-                crate::cfc::cover(value);
                 self.admit(&entry.destination, &value.label, &entry.site)?;
                 // A replacement can reveal admission to readers of the old
                 // field, even if the write ceiling accepts the new label.
@@ -1202,7 +1208,6 @@ impl Machine<'_, '_, '_> {
                     self.join_write(self.branch.clone().as_ref(), value)?;
                     self.stamp_field(&entry.site, value)?;
                     self.attest(key, *field, value, true, None)?;
-                    crate::cfc::cover(value);
                     self.charge(1)?;
                     self.admit(
                         &Destination::Field(key.relation, *field),
@@ -1507,10 +1512,7 @@ impl Machine<'_, '_, '_> {
             field_info.storage == StorageClass::CollaborativeText,
             row.fields.get(&field),
         )?;
-        // The commit recognizes a copy by the identity of the staged value.
-        let mut read = value.clone();
-        crate::cfc::cover(&mut read);
-        row.fields.insert(field, read);
+        row.fields.insert(field, value.clone());
         self.stage(
             frame,
             Destination::Field(key.relation, field),
@@ -1589,7 +1591,6 @@ impl Machine<'_, '_, '_> {
             Self::join_into(self.labels, Some(&existence), &mut value.label)?;
             self.add_evidence(&mut value, kept)?;
             self.attest(&key, *field, &mut value, true, None)?;
-            crate::cfc::cover(&mut value);
             values.insert(*field, value);
         }
         if self.row(&key).is_some() {

@@ -802,7 +802,7 @@ impl Evaluator<'_> {
                     return Err(Refusal::InvalidInput);
                 }
                 let values = record.get_or_insert_with(|| columns.clone());
-                let label = cfc::observe(labels, &inner.label, &value.label)?;
+                let label = cfc::join(labels, &value.label, &inner.label)?;
                 let mut payload = inner.clone();
                 payload.label = label;
                 values.insert(id, payload);

@@ -375,8 +375,7 @@ impl Machine<'_, '_, '_> {
                 return self.select(payload);
             }
             LabelMeets { requirement, .. } => {
-                let tested = self.tested(&value)?;
-                Value::Bool(self.carries(*requirement, &tested)?)
+                Value::Bool(self.meets_requirement(*requirement, &value.label)?)
             }
             BlobType { .. } | BlobSize { .. } => {
                 let Value::Blob(file) = &*value.value else {
@@ -782,7 +781,7 @@ impl Machine<'_, '_, '_> {
                             .get(&interface)
                             .ok_or_else(Failure::invalid_plan)?
                             .outputs[&field];
-                        self.check_integrity(output.ty.requires_integrity, &value)?;
+                        self.check_integrity(output.ty.requires_integrity, &value.label)?;
                     }
                     if kind == LibraryOpId::MEMBER_VALUE || kind == LibraryOpId::MEMBER_VIEW {
                         // Selection contributes confidentiality. The direct export
@@ -914,15 +913,10 @@ impl Machine<'_, '_, '_> {
             }
             PrincipalOf { values, kind } => {
                 let fields = self.args(frame, values)?;
-                // The kernel compares these labels as it does for `LabelMeets`.
-                let tested = fields
-                    .iter()
-                    .map(|value| self.tested(value))
-                    .collect::<Step<Vec<_>>>()?;
                 let observed = self.operation_label()?;
                 let (subject, label) = self.labels.principal_of(
                     self.environment.session.clearance(),
-                    tested.iter().map(|v| &v.label),
+                    fields.iter().map(|v| &v.label),
                     &observed,
                     match *kind {
                         atom_kind::REPRESENTS_PRINCIPAL => PrincipalClaim::Represents,
