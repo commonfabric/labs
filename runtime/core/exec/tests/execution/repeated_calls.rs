@@ -50,10 +50,11 @@ fn a_paint_computes_equal_calls_of_its_rows_once() {
     );
     let (counts, fuel) = paint(&mut tasks);
     println!("{ROWS} rows: {counts:?} of {fuel} fuel");
-    // The function of each row reads the row. The two functions that it calls
-    // run for three public texts and for the private form of the first one.
+    // The function of each row reads the row, so only its first call counts.
+    // The two functions that it calls run for three public texts and for the
+    // private form of the first one. Without a store each runs for every row.
     let rows = u64::from(ROWS);
-    assert_eq!((counts.computed, counts.repeated), (rows + 2 * 4, rows - 4));
+    assert_eq!((counts.computed, counts.repeated), (1 + 2 * 4, rows - 4));
     assert!(counts.repeated_fuel * 10 > fuel * 8);
 }
 
@@ -105,8 +106,8 @@ const first = (all: Task[]): string => {{
     let list = "{ list: s.tasks.map((t) => ({ shown: first(s.tasks) + first(s.tasks) })) }";
     let mut tasks = tasks(&functions, list);
     let (counts, _) = paint(&mut tasks);
-    // Only the call of `label` within `first` is a repeated one.
-    assert!(counts.computed > 2 * u64::from(ROWS), "{counts:?}");
+    // The call of `label` within `first` is a repeated one. It would not run
+    // if `first` were.
     assert_eq!(counts.repeated, 2 * u64::from(ROWS) - 1);
 
     let calls = RepeatedCalls::default();

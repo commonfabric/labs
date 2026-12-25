@@ -124,8 +124,9 @@ impl Calls {
 
 #[derive(Default)]
 struct Function {
-    /// Whether the last computed call had too little work.
-    cheap: bool,
+    /// Whether the last computed call had too little work, or depended on more
+    /// than its arguments. The next one is then computed without a search.
+    skipped: bool,
     kept: HashMap<u64, Vec<Rc<Kept>>>,
 }
 
@@ -193,16 +194,15 @@ impl Machine<'_, '_, '_> {
             return self.compute(function, args, calls);
         };
         let fuel = self.fuel.remaining();
-        let cheap = store
-            .functions
-            .borrow_mut()
-            .entry(function.0)
-            .or_default()
-            .cheap;
-        let Some(hash) = (!cheap).then(|| hash(&args)).flatten() else {
+        let mut functions = store.functions.borrow_mut();
+        let skipped = functions.entry(function.0).or_default().skipped;
+        drop(functions);
+        let Some(hash) = (!skipped).then(|| hash(&args)).flatten() else {
+            let earlier = self.varies.replace(false);
             let result = self.compute(function, args, calls);
+            let varies = self.varies.replace(earlier | self.varies.get());
             if let Some(function) = store.functions.borrow_mut().get_mut(&function.0) {
-                function.cheap = fuel - self.fuel.remaining() < LEAST_WORK;
+                function.skipped = varies || fuel - self.fuel.remaining() < LEAST_WORK;
             }
             return result;
         };
@@ -231,15 +231,13 @@ impl Machine<'_, '_, '_> {
         let given: Vec<_> = args.iter().map(|slot| slot.datum.clone()).collect();
         let earlier = self.varies.replace(false);
         let computed = self.outcome(function, args, calls);
-        let varies = self.varies.get();
-        self.varies.set(earlier | varies);
+        let varies = self.varies.replace(earlier | self.varies.get());
         let (result, outcome) = computed?;
         store.count(|counts| counts.computed += 1);
         let mut functions = store.functions.borrow_mut();
         let known = functions.entry(function.0).or_default();
-        known.cheap = outcome.fuel < LEAST_WORK;
-        if !varies
-            && !known.cheap
+        known.skipped = varies || outcome.fuel < LEAST_WORK;
+        if !known.skipped
             && store.totals.bytes.get() < MAX_KEPT_BYTES
             // Copying the result is only worth it if it costs less than the call.
             && let limit = (outcome.fuel / 4) as usize
