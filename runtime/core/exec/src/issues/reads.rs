@@ -439,8 +439,8 @@ mod tests {
         once_after("", before, event)
     }
 
-    /// The same, where `shared` declares names before the map.
-    fn once_after(shared: &str, before: &str, event: &str) -> (ExecutablePlan, Option<Reads>) {
+    /// The same, where `outer` declares names before the map.
+    fn once_after(outer: &str, before: &str, event: &str) -> (ExecutablePlan, Option<Reads>) {
         let source = format!(
             r#"
 import {{agent,decode,fetchText,pattern,handler,once,type InstanceRef,type PatternState,type Default,type Wish}} from "@commonfabric/pattern-language";
@@ -450,7 +450,7 @@ interface State {{pinned:InstanceRef<Card>; tasks:Default<Task[],[]>; names:Defa
 const save=handler<{{text:string}},State>(({{text}},s)=>{{s.saved.push({{note:text}});}});
 export const Tasks=pattern((s:PatternState<State>)=>{{
  const send=save(s);
- {shared}
+ {outer}
  return {{send, names:s.names.map(row=>row.name),
  tasks:s.tasks.map(task=>{{
   {before}
@@ -570,8 +570,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{{
         assert!(reply(",freshness_interval_ms:60000").1.is_none());
     }
 
-    /// A row of the list then decides the events of the others too, and so does
-    /// the answer to a request that they share.
+    /// A row of the list then decides the events of the others too.
     #[test]
     fn shared_values_decide_the_events_of_all_rows() {
         let list = |reads: &Reads, plan: &ExecutablePlan| {
@@ -603,7 +602,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{{
             "",
             "reply.result?{text:task.text+reply.result}:undefined",
         );
-        assert!(reads.unwrap().responses.is_empty());
+        // Each row looks up the answer that all of them ask for.
+        assert_eq!(reads.unwrap().responses.len(), 1);
     }
 
     #[test]

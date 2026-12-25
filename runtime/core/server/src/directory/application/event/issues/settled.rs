@@ -107,7 +107,7 @@ pub(super) enum Due {
     Nothing(Result<(), Failure>),
     /// Evaluate these rows, or everything where the query has no list whose rows
     /// take turns. The state goes back to [`Live::settle_turn`].
-    Rows(Turn, Option<Settled>),
+    Rows(Turn, Option<Box<Settled>>),
 }
 
 /// What a turn found, for the record.
@@ -412,7 +412,7 @@ impl Live {
             rows: turn,
             after: rows.after,
         };
-        Ok(Due::Rows(turn, Some(settled)))
+        Ok(Due::Rows(turn, Some(Box::new(settled))))
     }
 
     /// Records that `rule` had no event to send at `cut`, or that its query
@@ -465,7 +465,7 @@ impl Live {
         let plan = &installed.plan;
         let reads = relations(plan, rule, projected);
         // Without them, any commit can change the event of every row.
-        let personal = reads.as_ref().map_or(true, |(_, personal)| *personal);
+        let personal = reads.as_ref().is_none_or(|(_, personal)| *personal);
         let reads = reads.map(|(reads, _)| reads);
         let time = projected.policy.time as i64;
         let pause = taken.elapsed.as_millis() as u64 * u64::from(PAUSE);
@@ -626,7 +626,7 @@ impl Live {
     ) -> Option<BTreeSet<Id>> {
         let rules = &self.application.settled_rules;
         let (mut owed, settled) = match due {
-            Due::Rows(turn, state) => (turn.rows.clone()?, state.as_ref()),
+            Due::Rows(turn, state) => (turn.rows.clone()?, state.as_deref()),
             Due::Nothing(_) => {
                 let mut found = [None, Some(actor)].into_iter();
                 let settled = found.find_map(|person| rules.get(&(instance, rule, person)));

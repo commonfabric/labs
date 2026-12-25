@@ -1016,7 +1016,7 @@ impl Live {
                         }
                         continue;
                     }
-                    Due::Rows(turn, state) => (turn, state),
+                    Due::Rows(turn, state) => (turn, state.map(|state| *state)),
                 };
                 let cut = self.cut()?;
                 // A durable target names the handler. Every writer rule sharing

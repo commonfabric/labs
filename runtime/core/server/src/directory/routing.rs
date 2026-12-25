@@ -15756,8 +15756,10 @@ const tell=handler<{text:string},State>(({text},s)=>{s.told.push({note:text});})
 export const Tasks=pattern((s:PatternState<State>)=>{
  const tellTask=tell(s);
  return {fill:fill(s),tellTask,
- tasks:s.tasks.map(task=>({pending:once(tellTask,{text:task.text}).pending}))};
+ tasks:s.tasks.toSorted((a,b)=>a.text<b.text?-1:1).map(task=>({pending:once(tellTask,{text:task.text}).pending}))};
 });"#;
+        // A sorted list has no rows that take turns, so the retry looks only for
+        // the events that it was kept for.
         let space = RuleSpace::install(&directory, &peer, code, |plan| {
             plan.rules.values_mut().next().unwrap().budget.effects = 2;
         })
@@ -16402,10 +16404,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             crate::auth::LOGGED.with_borrow_mut(Vec::clear);
             let rows = rows_loaded(|| space.submit(shared, &mut turn, n, &first, name))?;
             if name == "other" && !crate::exec_core::cursor::check_loads() {
-                // A row over its bound waits for a change to the list. Another
-                // failure can end without one, so the list is read again.
-                let settled = *settled.get_or_insert(rows);
-                assert_eq!(rows > settled, sent == 3, "{n} {rows} {settled}");
+                // A row that failed waits for a change of what it reads.
+                assert_eq!(rows, *settled.get_or_insert(rows), "{n}");
             }
             let core = &turn.slot.live.as_ref().unwrap().core;
             let markers = core.store().read(|s| s.scan_relation(marker))?;
@@ -16542,19 +16542,19 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             let shared = &directory.shared;
             let code = r#"
 import {pattern,handler,once,type PatternState,type Default,type PerSpace} from "@commonfabric/pattern-language";
-interface State {tasks:Default<{text:string}[],[]>; greeting:PerSpace<Default<string,"">>; other:PerSpace<Default<string,"">>; saved:Default<{note:string}[],[]>}
+interface State {tasks:Default<{text:string}[],[]>; greeting:PerSpace<Default<string,"">>; others:Default<{note:string}[],[]>; saved:Default<{note:string}[],[]>}
 const add=handler<{text:string},State>(({text},s)=>{s.tasks.push({text});});
 const edit=handler<{text:string},State>(({text},s)=>{for(const task of s.tasks) if(task.text===text) task.text=`${text}!`;});
 const remove=handler<{text:string},State>(({text},s)=>{for(const task of s.tasks) if(task.text===text) s.tasks.remove(task);});
 const greet=handler<{text:string},State>(({text},s)=>{s.greeting=text;});
-const write=handler<{text:string},State>(({text},s)=>{s.other=text;});
+const write=handler<{text:string},State>(({text},s)=>{s.others.push({note:text});});
 const save=handler<{text:string},State>(({text},s)=>{s.saved.push({note:text});});
 export const Tasks=pattern((s:PatternState<State>)=>{
  const send=save(s);
  return {add:add(s),edit:edit(s),remove:remove(s),greet:greet(s),write:write(s),send,
- tasks:s.tasksSTEPS.map(task=>({pending:once(send,{text:`${SHARED} ${task.text}`},task.text).pending}))};
+ tasks:s.tasksSTEPS.map(task=>({pending:once(send,{text:`${VALUE} ${task.text}`},task.text).pending}))};
 });"#;
-            let code = code.replace("STEPS", steps).replace("SHARED", value);
+            let code = code.replace("STEPS", steps).replace("VALUE", value);
             let space = RuleSpace::install(&directory, &first, &code, |_| {}).await?;
             let mut turn = shared.turn(space.id).await.unwrap();
             turn.slot.wake(shared, space.id)?;
