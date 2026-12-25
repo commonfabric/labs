@@ -297,13 +297,25 @@ async fn an_application_keeps_a_card_whose_pattern_was_renamed() {
     keeps_its_card(with_note(), |lock, from, to| edits(lock, from, to, true)).await;
 }
 
+/// The view that a client opens as the page of an instance.
+async fn page_view(owner: &mut Socket, target: Space) -> u32 {
+    let describe = Describe {
+        request_id: 1,
+        space: target.0,
+        instance: target.1,
+    };
+    let reply = exchange(owner, describe.encode().unwrap()).await;
+    let exports = Described::decode(&reply).unwrap().exports;
+    exports.iter().find(|e| e.name == "[UI]").unwrap().id
+}
+
 /// Opens the page that an instance has of its own.
 #[tokio::test]
 async fn a_card_whose_pattern_was_removed_keeps_its_own_page() {
     let mut board = Board::new().await;
     let card = board.card().await;
     let mut lock = board.lock.clone();
-    let view = lock.views.active["entry#Card.[UI]"];
+    let view = page_view(&mut board.owner, card).await;
     lock.views.active.insert("entry#Page.[UI]".into(), view);
     let texts = ["one", "hello"];
     assert_eq!(board.page(card, &lock, &texts).await, [1, 2]);
@@ -365,11 +377,14 @@ async fn a_host_shows_an_application_that_keeps_a_card_of_a_removed_pattern() {
     }
     let (alone, its_lock) = hosts.pop().unwrap();
     let mut open = vec![];
+    let mut shown = vec![];
     for (host, lock) in &hosts {
         let (tab, render) = Tab::open(&board.server, "a host", *host, lock).await;
         assert_eq!(times(&render, "Board"), 1);
+        shown.push(["one", "hello"].map(|text| times(&render, text)));
         open.push(tab);
     }
+    assert_eq!(shown[0], [2, 2]);
     board.save(&without_card(), vec![]).await;
     board.call(board.app, "rename", ("title", "Later")).await;
     for (tab, place) in open.iter_mut().zip(["the same space", "another space"]) {
@@ -379,11 +394,12 @@ async fn a_host_shows_an_application_that_keeps_a_card_of_a_removed_pattern() {
         if restart {
             board = board.restart().await;
         }
-        for (host, lock) in &hosts {
+        for ((host, lock), shown) in hosts.iter().zip(&shown) {
             let title = lock.views.active["entry#Page.title"];
             assert_eq!(board.view(*host, title, &["Later"]).await, [1]);
-            let texts = ["Later", "one", "hello"];
-            assert_eq!(board.page(*host, lock, &texts).await, [1, 2, 2]);
+            assert_eq!(board.page(*host, lock, &["Later"]).await, [1]);
+            // The save takes nothing from the page of a host.
+            assert_eq!(board.page(*host, lock, &["one", "hello"]).await, shown);
         }
         // The host paints the title, and the card's part paints it again.
         let texts = ["one", "hello"];
@@ -391,14 +407,17 @@ async fn a_host_shows_an_application_that_keeps_a_card_of_a_removed_pattern() {
     }
 }
 
-/// A page that is open during the save goes on, and shows what the card writes.
+/// Each save ends the open views of its pattern's instances. The client then opens
+/// the page again, and that one shows what the card writes.
 #[tokio::test]
 async fn an_open_page_keeps_a_card_whose_pattern_was_removed() {
     let mut board = Board::new().await;
     let card = board.card().await;
-    let (mut tab, render) = Tab::open(&board.server, "the page", board.app, &board.lock).await;
+    let (_ended, render) = Tab::open(&board.server, "the page", board.app, &board.lock).await;
     assert_eq!(times(&render, "hello"), 2);
     board.save(&without_card(), vec![]).await;
+    let (mut tab, render) = Tab::open(&board.server, "the page", board.app, &board.lock).await;
+    assert_eq!(times(&render, "hello"), 2);
     board.call(card, "note", ("text", "later")).await;
     tab.follow("the page", vec!["later"]).await;
     board.shows_the_card().await;
