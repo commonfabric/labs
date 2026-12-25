@@ -180,7 +180,12 @@ A `for` loop can update two variables:
 `for (let i = 0, j = items.length - 1; i < j; i++, j--)`.
 
 An assignment is a statement and not a value. Write `i++` on a line of its own
-instead of inside `items.at(i++)`.
+instead of inside `items.at(i++)`. An arrow function can consist of one
+assignment: `const open = handler<void, State>((_, s) => s.open = true)`. A
+function that ends with an assignment, with a call that changes stored data, with
+`set` of a `Map` or with `add` of a `Set` gives no value. To use the new value,
+return it in a statement after the change. `delete` of a `Map` or a `Set` gives
+its `boolean`, and `push` on a local array gives the new length.
 
 A loop can go through a text by position, as above. `text.length`, `text[i]` and
 `text.charCodeAt(i)` cost the same in a long text as in a short one, and
@@ -1340,6 +1345,9 @@ not bind it. Unless something else on the page needs the server to compose it,
 the browser does. The browser cannot resolve a wish, so each wish that a part of
 this page declares is unavailable: `isUnavailable` returns `true` for it, and
 any other expression that uses it shows nothing. The rest of the page is shown.
+If the browser composes a page that also has a text editor, the place of an
+optional instance from a stored reference stays empty. Where the server composes
+the page, a text editor makes no difference.
 
 Declare the wish on the page and pass its value to the part to avoid this
 limitation.
