@@ -1484,7 +1484,7 @@ struct RuleTurn {
 #[derive(Clone)]
 enum Rules {
     /// Those that wait for one change, which a wave brings.
-    Wave(RuleTurn),
+    Wave(Box<RuleTurn>),
     Run(Attempt),
 }
 
@@ -3412,7 +3412,7 @@ impl Shared {
                         let wake = rule_targets.contains(&id);
                         let cause = pending.iter().find(|c| c.consumer == id);
                         let rules = cause.map(|cause| {
-                            Rules::Wave(RuleTurn {
+                            Rules::Wave(Box::new(RuleTurn {
                                 cause: cause.clone(),
                                 peer: peer.clone(),
                                 current,
@@ -3420,7 +3420,7 @@ impl Shared {
                                 deferred: deferred.clone(),
                                 #[cfg(test)]
                                 executed: executed.clone(),
-                            })
+                            }))
                         });
                         // Refuse a superseded cut without consuming newer rows.
                         if !current && rules.is_none() {
@@ -3907,7 +3907,7 @@ impl Shared {
                     let mut live = live.refresh_home(homes, &directory.policy)?;
                     match rules {
                         Some(Rules::Wave(turn)) => {
-                            (live, busy) = directory.fire_queued(live, turn, &held)?;
+                            (live, busy) = directory.fire_queued(live, *turn, &held)?;
                         }
                         Some(Rules::Run(attempt)) => {
                             (live, busy, refreshed) = attempt.fire(&directory, live, &held)?;
