@@ -2297,6 +2297,91 @@ export const Page = pattern((s:PatternState<State>)=>({ note:note(s), [UI]: <p>{
     server.stop().await;
 }
 
+/// DATA-93: the root offers a text of the first person if a flag is set, which only the
+/// first two persons may read. A rule of the second person sends that it finds no offer.
+/// A place that everybody reads must not get this event, because it tells the flag. A
+/// place of the second person may. If nothing private decides that there is no offer,
+/// everybody may read that.
+#[tokio::test]
+async fn a_rule_without_an_offer_tells_only_those_who_may_know_the_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let space = space_for_root(&mut owner).await;
+    for (n, role) in [(2, Role::Writer), (3, Role::Reader)] {
+        commit(&mut owner, space, 10 + n, SpaceVerb::Grant(person(n), role)).await;
+    }
+    let source = r#"
+import {
+    pattern,type AnyOf,type Confidential,type Default,type PatternState,
+} from "@commonfabric/pattern-language";
+type User<S> = {type:"https://commonfabric.org/cfc/atom/User";subject:S};
+type State = {
+    text:Confidential<Default<string,"secret">,readonly [User<"FIRST">]>;
+    flag:Confidential<Default<boolean,true>,readonly [AnyOf<readonly [User<"FIRST">,User<"SECOND">]>]>;
+};
+export const Page = pattern((s:PatternState<State>)=>({text:s.text, chosen:s.flag ? s.text : "x"}));
+"#
+    .replace("FIRST", &did(&id(1)))
+    .replace("SECOND", &did(&id(2)));
+    let lock = save_as(&mut owner, space, &source, 20, true).await;
+    let root = instance(&mut owner, space, &lock, 21, &[]).await;
+    designate(&mut owner, root).await;
+    let source = r#"
+import {
+    handler,isUnavailable,once,pattern,type Confidential,type CurrentPrincipal,type Default,
+    type PatternState,type PerUser,UI,type Wish,
+} from "@commonfabric/pattern-language";
+type Own = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
+type State = {
+    text:Wish<string,"space","text">;
+    chosen:Wish<string,"space","chosen">;
+    told:Default<string,"nothing">;
+    choice:Default<string,"nothing">;
+    own:PerUser<Confidential<Default<string,"nothing">,Own>>;
+};
+const tell = handler<{note:string},State>(({note},s)=>{s.told=note;});
+const choose = handler<{note:string},State>(({note},s)=>{s.choice=note;});
+const keep = handler<{note:string},State>(({note},s)=>{s.own=note;});
+export const Page = pattern((s:PatternState<State>)=>{
+    const telling=tell(s);
+    const choosing=choose(s);
+    const keeping=keep(s);
+    const told=once(telling,{note:isUnavailable(s.text) ? "no text" : "a text"});
+    const chosen=once(choosing,{note:isUnavailable(s.chosen) ? "no choice" : "a choice"});
+    const kept=once(keeping,{note:isUnavailable(s.chosen) ? "kept" : "not kept"});
+    return {
+        telling,choosing,keeping,own:s.own,
+        state:told.pending||chosen.pending||kept.pending ? "waiting" : "done",
+        [UI]:<p>{s.told}{s.choice}</p>
+    };
+});
+"#;
+    // The events of a rule run as the person who made the instance.
+    let page = pattern(&mut owner, space, source, 22).await;
+    let mut second = server.connect(2).await;
+    let app = instance(&mut second, space, &page, 23, &[]).await;
+    let view = |name: &str| page.views.active[&format!("entry#Page.{name}")];
+    let started = std::time::Instant::now();
+    loop {
+        let url = format!("ws://{}/ws", server.addr);
+        let mut tab = socket::authenticate_url(url, 2).await;
+        let state = open_view(&mut tab, subscription(app.0, app.1, view("state"))).await;
+        if gives(&state, "done") {
+            break;
+        }
+        assert!(started.elapsed().as_secs() < 20, "{state:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
+    let own = open_view(&mut tab, subscription(app.0, app.1, view("own"))).await;
+    assert!(gives(&own, "kept"), "{own:?}");
+    let third = open(&server, 3, app, &page).await;
+    assert!(gives(&third, "no text"), "{third:?}");
+    assert!(!gives(&third, "no choice"), "{third:?}");
+    server.stop().await;
+}
+
 /// Presses the button of an open page. The browser queue writes the row, and
 /// the directory writes the one of a call from outside.
 async fn press_note(server: &Server, app: Space, lock: &PlanLock, nonce: u8) {
