@@ -458,14 +458,30 @@ pub fn carry(
     Ok(())
 }
 
-/// Collects the stored rows that a value refers to, by itself or by a field.
+/// Collects the stored rows that a value refers to. A reference to one field gives
+/// its reader no other field, so it does not count here.
 fn named_rows(value: &Datum, keys: &mut Vec<RowKey>) {
+    references(value, |reference| {
+        if let Reference::Row(key) = reference {
+            keys.push(key.clone());
+        }
+    });
+}
+
+/// Collects the stored rows that a value refers to, by itself or by a field.
+fn identities(value: &Datum, keys: &mut Vec<RowKey>) {
+    references(value, |reference| {
+        if let Reference::Row(key) | Reference::Field { row: key, .. } = reference {
+            keys.push(key.clone());
+        }
+    });
+}
+
+fn references(value: &Datum, mut visit: impl FnMut(&Reference)) {
     let mut stack = vec![value];
     while let Some(item) = stack.pop() {
-        if let Value::Reference(Reference::Row(key) | Reference::Field { row: key, .. }) =
-            &*item.value
-        {
-            keys.push(key.clone());
+        if let Value::Reference(reference) = &*item.value {
+            visit(reference);
         }
         stack.extend(item.value.children());
     }
@@ -478,11 +494,11 @@ fn named_rows(value: &Datum, keys: &mut Vec<RowKey>) {
 /// `handle` is the reader's name for the instance that gave the value.
 pub fn rename(value: &mut Datum, rows: &mut Rows, handle: Id) {
     let mut keys = Vec::new();
-    named_rows(value, &mut keys);
+    identities(value, &mut keys);
     for (key, row) in rows.iter() {
         keys.push(key.clone());
         for field in row.fields.values() {
-            named_rows(field, &mut keys);
+            identities(field, &mut keys);
         }
     }
     if keys.is_empty() {
@@ -521,7 +537,7 @@ pub fn rename(value: &mut Datum, rows: &mut Rows, handle: Id) {
 /// Replaces the rows that a value refers to.
 fn refer(value: &mut Datum, names: &BTreeMap<RowKey, RowKey>) {
     let mut keys = Vec::new();
-    named_rows(value, &mut keys);
+    identities(value, &mut keys);
     if keys.is_empty() {
         return;
     }
