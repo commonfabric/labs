@@ -320,25 +320,10 @@ describe("ReviewTarget", () => {
       });
 
       it(`shows another person's value at once before \`${submits}\``, () => {
-        const { press, field, editor, enter, renderer } = ownText(
-          false,
-          submits,
-        );
+        const { press, editor, renderer } = ownText(false, submits);
         expect(renderer.apply([setHole(1, 0, "Their title")])).toEqual([]);
         expect(editor.value).toBe("Their title");
         expect(press().disclosed).toEqual({ 0: "Their title" });
-        // The result of another button does not wait either.
-        const button = {
-          instance: 1,
-          bindingIndex: 9,
-          eventType: "click",
-          handles: {},
-        };
-        renderer.pendingEdits.capture(button, field);
-        enter("New title");
-        renderer.apply([setHole(1, 0, "Suggested")], button);
-        expect(editor.value).toBe("Suggested");
-        expect(press().disclosed).toEqual({ 0: "Suggested" });
       });
 
       it(`discloses the text of \`${submits}\` if a handler receives the edits too`, () => {
@@ -346,6 +331,39 @@ describe("ReviewTarget", () => {
         expect(target.disclosed).toEqual({ 0: "New title" });
       });
     }
+
+    it("shows the result of another button at once before `cf-submit`", () => {
+      const { press, field, editor, enter, renderer } = ownText(false);
+      const button = {
+        instance: 1,
+        bindingIndex: 9,
+        eventType: "click",
+        handles: {},
+      };
+      renderer.pendingEdits.capture(button, field);
+      enter("New title");
+      renderer.apply([setHole(1, 0, "Suggested")], button);
+      expect(editor.value).toBe("Suggested");
+      expect(press().disclosed).toEqual({ 0: "Suggested" });
+    });
+
+    it("keeps letters typed after `cf-change` when its answer arrives", () => {
+      const { field, editor, enter, renderer } = ownText(false, "cf-change");
+      const edits = renderer.pendingEdits;
+      const change = {
+        instance: 1,
+        bindingIndex: 0,
+        eventType: "cf-change",
+        handles: {},
+      };
+      edits.capture(change, field);
+      edits.start(change);
+      edits.sent(change, "change");
+      enter("New titles");
+      renderer.apply([setHole(1, 0, "New title")]);
+      edits.settle(() => false);
+      expect(editor.value).toBe("New titles");
+    });
   });
 
   describe("beside a field without a handler", () => {

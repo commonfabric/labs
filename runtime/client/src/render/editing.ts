@@ -210,8 +210,8 @@ export class PendingEdits {
     reported: boolean,
   ): void {
     const edits = reportsEntry(element, eventType);
-    // A press that submits its own field discloses what the text replaces, so
-    // the field has to show each value.
+    // A reviewed submit of a field discloses the value that the text replaces,
+    // so the person has to see each value.
     if (!edits && !(reported && submitsText(element, eventType))) return;
     const control: Control = this.#controls.get(element) ?? {
       edits: false,
@@ -289,18 +289,20 @@ export class PendingEdits {
   capture(event: RenderEvent, element: DomElement): void {
     const source = this.#controls.get(element);
     const edit = reportsEntry(element, event.eventType);
-    const control = edit ? source : undefined;
+    const submit = submitsText(element, event.eventType);
+    // A submit is the only report of a component without a handler for edits.
+    const control = edit || (submit && !source?.edits) ? source : undefined;
     const order = ++this.#order;
     const gesture = { order, control };
     this.#gestures.set(event, gesture);
     if (control) {
       if (this.#entered.has(element)) this.#entered.set(element, gesture);
       control.edited = order;
-      control.given = undefined;
       if (isChange(event.eventType)) control.typed = undefined;
     }
-    if (source && (edit || submitsText(element, event.eventType))) {
+    if (source && (edit || submit)) {
       source.buffered = false;
+      source.given = undefined;
     }
   }
 
@@ -357,17 +359,20 @@ export class PendingEdits {
   /**
    * Returns whether a value for a control has to wait. Every value waits for
    * the report of the text. After it, the core's own result for `event` does
-   * not wait when the person has not typed since that gesture. A control whose
-   * text only a press submits has to show what that press replaces, so there
-   * no value waits for the text.
+   * not wait when the person has not typed since that gesture. If only a
+   * reviewed press reports the text, a new value from the server does not wait
+   * for the report, because the press discloses the value that it replaces.
+   *
+   * @param waiting Whether an earlier value for the control waits already.
    */
-  holds(node: DomNode, event?: RenderEvent): boolean {
+  holds(node: DomNode, waiting: boolean, event?: RenderEvent): boolean {
     const control = this.#controls.get(node);
     if (!control) return false;
     if (control.buffered && control.kept) return true;
     const gesture = event && this.#gestures.get(event);
     if (gesture && gesture.order >= control.edited) return false;
-    return control.open.size > 0;
+    return control.open.size > 0 ||
+      (control.buffered && (waiting || gesture !== undefined));
   }
 
   /** Records that a value replaced the text of a control. */

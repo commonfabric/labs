@@ -116,9 +116,9 @@ dedicated worker.
   earlier edit. This holds for `cf-input`, `cf-textarea`, `textarea`, and an
   `input` in which people type. The value waits until the field reports the
   text or the person leaves it. There are two exceptions. A refused press can
-  put the value into the field (CLIENT-65). And if only a reviewed press
-  submits the text, no value waits for the text, because the press discloses
-  the value that the field showed. A native field with only `onChange` reports
+  put the value into the field (CLIENT-65). And if only a reviewed
+  `cf-submit` reports the text, no value waits, because the press discloses
+  the value that the text replaces, and the person has to see it. A native field with only `onChange` reports
   its text when the person leaves it, and an `input` also on Enter. A submit
   reports the text of a component too. If the person leaves a field that has
   nothing to report, for example because they restored the text, the field

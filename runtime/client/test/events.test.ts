@@ -446,6 +446,39 @@ describe("events", () => {
         expect(f.inner.value).toBe("elsewhere");
       });
 
+      it("shows the waiting value when a submit changed nothing", () => {
+        const f = textField(tag, undefined, ["value"]);
+        const edits = f.renderer.pendingEdits;
+        f.inner.value = "mine";
+        f.host.dispatch(new Event("input"));
+        f.renderer.apply([setHole(1, 0, "theirs")]);
+        f.submit("mine");
+        edits.start(f.events[0]);
+        edits.sent(f.events[0], "enter");
+        expect(edits.open).toBe(true);
+        expect(f.inner.value).toBe("mine");
+        edits.settle(() => false);
+        expect(f.inner.value).toBe("theirs");
+      });
+
+      it("reports a change after a submit of the same text", () => {
+        const { renderer, host, inner, events, submit } = textField(
+          tag,
+          "cf-change",
+        );
+        renderer.apply([setHole(1, 0, "Bread")]);
+        inner.value = "Bread";
+        host.dispatch(new Event("input"));
+        submit("Bread");
+        host.dispatch(
+          new CustomEvent("cf-change", { detail: { value: "Bread" } }),
+        );
+        expect(events.map((event) => event.eventType)).toEqual([
+          "cf-submit",
+          "cf-change",
+        ]);
+      });
+
       it("reports no text that the person did not edit", () => {
         const { renderer, host, inner, events } = textField(tag, "cf-change");
         const show = (value: string, gesture?: RenderEvent) =>
