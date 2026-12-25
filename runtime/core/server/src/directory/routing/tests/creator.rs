@@ -11,7 +11,7 @@ use std::time::Duration;
 
 fn open(path: &std::path::Path) -> HostResult<super::super::super::Directory> {
     let policy = super::super::super::CreationPolicy {
-        default: Some(2),
+        default: Some(16),
         ..Default::default()
     };
     super::super::super::Directory::open(path, policy)
@@ -88,14 +88,15 @@ impl Shelves {
         this.add(creator, 1).await?;
         this.link(creator, 9, (&this.reader, &this.shelf)).await?;
         let shared = &this.directory.shared;
-        let mut turn = shared.turn(this.shelf.id).await.unwrap();
         let names = this.shelf.relation("name");
         // One transaction can hold only so many rows.
-        for from in (1..size).step_by(1000) {
-            let rows = from..size.min(from + 1000);
+        for from in (1..size).step_by(500) {
+            let mut turn = this.turn(&this.shelf).await?;
+            let rows = from..size.min(from + 500);
             this.shelf.copies(shared, &mut turn, names, rows, true)?;
+            drop(turn);
+            this.directory.park_idle(std::time::Duration::ZERO)?;
         }
-        drop(turn);
         Ok(this)
     }
 
@@ -473,4 +474,50 @@ fn a_restart_does_not_send_what_a_creator_without_access_was_refused() {
         assert_eq!(saved.len(), 1);
         Ok(())
     });
+}
+
+/// TEMPORARY: loads the rows for each evaluation, as main does.
+pub(super) static DROP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// TEMPORARY: what a change costs a call that counts the rows of another space.
+#[test]
+fn measure_kept() {
+    on_worker_stack(|| async {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, creator, _out_a) = connect(&host);
+        let (_b, member, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
+        for size in [100, 1000, 10000] {
+            for main in [true, false] {
+                DROP.store(main, std::sync::atomic::Ordering::Relaxed);
+                let start = std::time::Instant::now();
+                let shelves = Shelves::new(&creator, SHELF, size).await?;
+                shelves.admit(&member).await?;
+                for n in 1..=3 {
+                    shelves.next(&member, n).await?;
+                }
+                let setup = start.elapsed().as_secs_f64() * 1e3;
+                let (mut own, mut other, mut rows) = (0.0, 0.0, [0, 0]);
+                for n in 4..14 {
+                    let start = std::time::Instant::now();
+                    rows[0] += shelves.next(&member, n).await?;
+                    own += start.elapsed().as_secs_f64() * 1e3;
+                }
+                for n in 14..19 {
+                    shelves.add(&creator, n).await?;
+                    let start = std::time::Instant::now();
+                    rows[1] += shelves.next(&member, n).await?;
+                    other += start.elapsed().as_secs_f64() * 1e3;
+                }
+                eprintln!(
+                    "MEASURED {size} rows, as main {main}: own change {:.1} ms, {} rows; after a change there {:.1} ms, {} rows; setup {setup:.0} ms",
+                    own / 10.0,
+                    rows[0] / 10,
+                    other / 5.0,
+                    rows[1] / 5
+                );
+            }
+        }
+        Ok(())
+    });
+    panic!("MEASURED all");
 }
