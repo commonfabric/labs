@@ -103,13 +103,14 @@ call has to read every row, `cf check` and `cf save` list a notice with the rule
 its rows hold a reference, a record or an array, or when the same handler also
 reads the list in another way.
 
-Declare an empty stored collection as `Default<Row[], []>`. An entry pattern
-can start a shared collection with public literals such as
+Declare an empty stored collection as `Default<Row[], []>`. An entry pattern can
+start a shared collection with public literals such as
 `Default<Row[], [{ flavor: "plum" }]>`. Use plain scalar fields without
 policies, scope overrides or field defaults. Passing rows at creation replaces
 the starting rows. Passing `[]` starts empty. In a handler, append an inline
 object literal with `rows.push({ flavor: "pear" })` or remove a row with
-`rows.remove(row)`. Read any field you still need into a `const` before you
+`rows.remove(row)`. A handler can add to one list in several places, such as the
+two branches of an `if`. Read any field you still need into a `const` before you
 remove its row. A loop collects the rows to remove in an array and removes them
 afterwards, unless each step removes only the row it visits. Never reassign the
 collection field.
@@ -316,20 +317,26 @@ server. Export a single array value for a reader there.
 Match record fields by name. A provider can export more fields than the reader
 uses in a record, also inside a list, an optional value, a value that can be
 `null` or the values of a map. It can add a field later without a change to its
-readers. A reader stops working when the provider removes or renames a field the
-reader declares, or changes its type. The lock has an entry for the exported
-value and none for the fields inside it, so `--rename` cannot name such a field.
-`cf check` and `cf save` refuse such an update when a reader in the same space
-was bound with `instantiate` or `cf bind`. They do not see a reader in another
-space, or one whose reference a handler stored. A read there returns `not-found`
-once the field is gone, or `undefined` when the reader declares the exported
-value as optional. Tuples and the members of a tagged union are matched whole,
-so adding a field to one member stops its readers in the same way. A wish also
-matches whole records. Keep the order and the tags of a union's members when you
-change it: a reader tells the members apart by their order. No check finds a new
-tag, or a swap of members whose fields have the same types. When a field of an
-exported record cannot be computed, a reader on the same server still gets the
-other fields. A reader on another server gets no part of the record.
+readers. A reader stops working when the provider removes or renames a field
+the reader declares, or changes its type. The lock has an entry for the
+exported value and none for the fields inside it, so `--rename` cannot name
+such a field. `cf check` and `cf save` refuse such an update when a reader in
+the same space was bound with `instantiate` or `cf bind`. They do not see a
+reader in another space, or one whose reference a handler stored. Once the
+field is gone, that reader gets none of the provider's fields and queries until
+the provider has the field again. What shows them stays empty, and the rest of
+the page stays. Only a list whose filter, order or number of rows needs one of
+them makes the whole page unavailable. Use `isUnavailable` to show something
+else in either place. A handler that reads one of them is refused, and the
+message names the field or query. When the reader declares the exported value as
+optional, it reads `undefined` instead.
+Tuples and the members of a tagged union are matched whole, so adding a field
+to one member stops its readers in the same way. A wish also matches whole
+records. Keep the order and the tags of a union's members when you change it: a
+reader tells the members apart by their order. No check finds a new tag, or a
+swap of members whose fields have the same types. When a field of an exported
+record cannot be computed, a reader on the same server still gets the other
+fields. A reader on another server gets no part of the record.
 
 To publish records from a stored collection, select their
 fields, for example with `state.items.map(item => ({ title: item.title }))`.
@@ -361,6 +368,9 @@ when the reader has no access to it or the provider fails. For example,
 `isUnavailable(state.board.title) ? "No access" : state.board.title` keeps the
 rest of the page. Without the test, the whole page is unavailable to a reader
 who has no access. If the provider failed, only what shows the title is empty.
+The same holds for the result of a query, and
+`isUnavailable(state.board.detail(page))` tells when the provider failed to
+supply it. A rule does not run on a value that is missing.
 
 The provider can be in a space on another server, whose value takes a moment to
 arrive. `isSyncing(state.board.title)` is true while the value is loading and
