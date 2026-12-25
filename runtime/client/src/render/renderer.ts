@@ -1314,7 +1314,9 @@ export class Renderer {
         mounted.changedAt.get(hole) ?? -Infinity,
         text === before ? -Infinity : this.#presses.typedAt(before),
       );
-      if (this.#presses.typedAt(text) > known) mounted.changedAt.delete(hole);
+      if (
+        this.#presses.typedAt(text) > known || this.#presses.isTypedLast(text)
+      ) mounted.changedAt.delete(hole);
       else if (text !== before) {
         // A value that disappears is a change too.
         mounted.changedAt.set(hole, performance.now());

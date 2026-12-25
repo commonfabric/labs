@@ -193,6 +193,12 @@ export class ReviewPresses {
       : -Infinity;
   }
 
+  /** Returns whether this is the last text that a person typed just now. */
+  isTypedLast(value: string): boolean {
+    return this.#typed.at(-1)?.text === value &&
+      this.typedAt(value) > -Infinity;
+  }
+
   /** Keeps where the controls are, before the page changes. */
   remember() {
     if (!this.#controls.size || !this.#hasLayout) return;

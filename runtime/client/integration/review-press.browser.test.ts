@@ -543,6 +543,13 @@ const cases: Record<string, (press: Press, page: Page) => Promise<void>> = {
     await press.wait(100);
     await press.click(share);
     await press.expect(changed);
+    // The server can repeat each text only after the person typed the last one.
+    await press.wait(SETTLED);
+    const texts = [10, 100, 10, 105].map((euros) => `Send ${euros} euros`);
+    for (const text of texts) await page.locator("main > input").fill(text);
+    for (const text of texts) await press.apply([setHole(1, 0, text)]);
+    await page.locator(share).press("Enter");
+    await press.expect({ pressed: ["Send 105 euros to Ana"] });
   },
 
   async "fields whose text the button confirms"(press, page) {
