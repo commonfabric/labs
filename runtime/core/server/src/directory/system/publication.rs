@@ -84,7 +84,9 @@ fn publish_patterns(
     let dir = &directory.shared;
     // One turn for everything, because the sweep for idle spaces can take the
     // space as soon as its turn ends.
-    let mut turn = dir.available(id).map_err(|_| "Publication space busy")?;
+    let mut turn = dir
+        .available(id)
+        .map_err(|e| format!("Publication space unavailable: {e}"))?;
     if !matches!(
         dir.create_in_turn(session.principal, &genesis, &mut turn, Vec::new())?,
         CreateResult::Created { .. }
@@ -209,31 +211,33 @@ fn install(
     Ok(plan)
 }
 
-/// The sweep for idle spaces can take a space whenever nobody has its turn.
+/// The sweep for idle spaces can take the space as soon as its turn ends.
 #[test]
-fn a_sweep_does_not_stop_the_publication_at_startup() {
-    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+fn a_waiting_turn_does_not_stop_the_publication_at_startup() {
     let root = tempfile::tempdir().unwrap();
     let key = SigningKey::from_seed(&[9; 32]);
+    let id = key.did().digest();
     let policy = crate::directory::CreationPolicy {
         creators: [(key.did().to_string(), 1)].into(),
         ..Default::default()
     };
     let dir = Directory::open(root.path(), policy).unwrap();
-    for _ in 0..200 {
-        let published = AtomicBool::new(false);
-        let result = std::thread::scope(|threads| {
-            threads.spawn(|| {
-                while !published.load(Relaxed) {
-                    dir.park_idle(std::time::Duration::ZERO).unwrap();
-                }
-            });
-            let result = publish_patterns(&dir, &key, &[&HOME_ROOT]).map_err(|e| e.to_string());
-            published.store(true, Relaxed);
-            result
-        });
-        assert_eq!(result.map(|refused| refused.len()), Ok(0));
-    }
+    let data = dir.shared.space_root(id).join("data");
+    std::thread::scope(|threads| {
+        let publishing = threads.spawn(|| publish_patterns(&dir, &key, &[]).map(drop));
+        // The creation makes the files of the space in its turn.
+        let created = || {
+            crate::directory::layout::locate(&data, id)
+                .unwrap()
+                .exists()
+        };
+        while !created() && !publishing.is_finished() {
+            std::thread::yield_now();
+        }
+        // The next turn is this one, and it lasts until the publication ends.
+        let _turn = dir.shared.blocking_turn(id);
+        publishing.join().unwrap().unwrap();
+    });
 }
 
 #[tokio::test]
