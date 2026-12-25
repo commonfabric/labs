@@ -22,7 +22,7 @@ jobs:
       - name: 📥 Check out the commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: afddaac3b940971fb45fdfb63348b747bf554b4c
+          ref: 25cfd7d37e35a1de1c8acd284863090eaac27c20
           fetch-depth: 0
           persist-credentials: false
       - name: ♻️ Restore the runtime's Rust dependencies
@@ -58,7 +58,7 @@ jobs:
               cargo test --locked -p commonfabric-core-exec --test execution -- a_value_that_can_still_arrive ;;
             "removal")
               for n in 1 2 3 4 5; do t --lib -- the_files_of_a_space_go a_rule_that_fails_ends || bad=1; done
-              t --test directory_scale -- moved_files damaged_journal flat_directory || bad=1
+              t --test directory_scale -- moved_files damaged_journal flat_directory || bad=1; t --test spaces_directory -- t_space_1 || bad=1
               test -z "$bad" ;;
             "diag") t --lib -- diag_ ;;
             "clippy") cargo clippy --locked -p commonfabric-core-server --all-targets -- -D warnings ;;
