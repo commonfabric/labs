@@ -4166,6 +4166,12 @@ async fn triangle_refresh_uses_the_reserved_leaf_through_the_first_provider() ->
 
 #[cfg(test)]
 enum Check {
+    /// A probe: the page is open when the space of the title closes.
+    Closes {
+        fenced: bool,
+        direct: bool,
+        optional: bool,
+    },
     Intersecting,
     WindowDemand,
     Private {
@@ -4369,6 +4375,30 @@ impl crate::interconnect::InterconnectGate for Served {
     fn drained<'a>(&'a self, space: &str) -> futures_util::future::BoxFuture<'a, ()> {
         self.table(space).drained(space)
     }
+}
+
+#[tokio::test]
+async fn probe_an_open_page_whose_source_closes() -> HostResult<()> {
+    for fenced in [true] {
+        for direct in [false, true] {
+            for optional in [false, true] {
+                let probe = foreign_windows(
+                    RENAMED,
+                    Check::Closes {
+                        fenced,
+                        direct,
+                        optional,
+                    },
+                );
+                let limit = std::time::Duration::from_secs(40);
+                match tokio::time::timeout(limit, Box::pin(probe)).await {
+                    Ok(result) => println!("PROBE   end {:?}", result.map_err(|e| e.to_string())),
+                    Err(_) => println!("PROBE   end no more messages"),
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -5064,7 +5094,11 @@ export const Rooms = pattern((s:PatternState<State>)=>{
     }
     if matches!(
         check,
-        Check::Between | Check::Rule | Check::Prompt { .. } | Check::Press { .. }
+        Check::Between
+            | Check::Closes { .. }
+            | Check::Rule
+            | Check::Prompt { .. }
+            | Check::Press { .. }
     ) {
         if matches!(check, Check::Rule) {
             use commonfabric_core_store::{members::Subject, schema::Role};
@@ -5481,6 +5515,163 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
             &note,
         )
         .await?;
+        if let Check::Closes {
+            fenced,
+            direct,
+            optional,
+        } = check
+        {
+            fn dump(rows: &[u8], delta: bool) -> Vec<String> {
+                use commonfabric_core_protocol::payload::{Edit, decode_projection};
+                use commonfabric_core_store::schema::Value;
+                let mut out = vec![];
+                for edit in decode_projection(rows, delta).unwrap().values().flatten() {
+                    match edit {
+                        Edit::Update { fields, .. } => {
+                            for field in fields.values().flatten() {
+                                if let Some(reason) = &field.reason {
+                                    out.push(format!("GAP {reason:?}"));
+                                } else if let Some(Value::Text(text)) = &field.value {
+                                    out.push(String::from_utf8_lossy(text).into_owned());
+                                }
+                            }
+                        }
+                        Edit::Reason(reason) => out.push(format!("LIST {reason:?}")),
+                        _ => out.push("OTHER EDIT".into()),
+                    }
+                }
+                out
+            }
+            let mut code = r#"
+import {pattern, handler, type Default, type PatternState, type InstanceRef, UI} from "@commonfabric/pattern-language";
+type State={card:InstanceRef<{title:string}>; own:Default<string,"Own">};
+const change=handler<void,Pick<State,"own">>((_,s)=>{s.own="Changed";});
+export const Page=pattern((s:PatternState<State>)=>({
+    change:change(s),
+    [UI]: <section><p>{s.own}</p><p>{s.card.title}</p></section>
+}));
+"#
+            .to_string();
+            if optional {
+                code = code
+                    .replace("{card:", "{card?:")
+                    .replace("s.card.", "s.card?.");
+            }
+            let card = if direct { &note } else { &between };
+            let (page, lock) = install_bound(&mut client, 40, &code, card).await?;
+            let Some(Entity::Row(instance)) = page.entity() else {
+                panic!()
+            };
+            let leaf = space(&note)?;
+            let (mut reader, first) = socket::subscription(
+                socket::authenticate_url(format!("{endpoint}/ws"), 1).await,
+                space(&page)?.to_vec(),
+                instance.to_vec(),
+                false,
+                lock.views.active["entry#Page.[UI]"],
+            )
+            .await;
+            println!("PROBE fenced={fenced} direct={direct} optional={optional}");
+            println!("PROBE   first {:?}", dump(&first.rows, false));
+            println!(
+                "HEX open {}",
+                hex::encode(ServerMessage::First(first.clone()).encode()?)
+            );
+            shared
+                .hold_fences
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            let mut turn = Some(shared.turn(leaf).await.unwrap());
+            if fenced {
+                turn.take().unwrap().slot.fence(&std::fmt::Error);
+            }
+            macro_rules! frames {
+                ($name:expr) => {
+                    while let Ok(message) = tokio::time::timeout(
+                        std::time::Duration::from_millis(1500),
+                        socket::receive(&mut reader),
+                    )
+                    .await
+                    {
+                        match message {
+                            ServerMessage::Frame(frame) => {
+                                for delta in &frame.deltas {
+                                    println!(
+                                        "PROBE   {} delta {:?}",
+                                        $name,
+                                        dump(&delta.delta, true)
+                                    );
+                                }
+                                println!(
+                                    "PROBE   {} frame with {} deltas",
+                                    $name,
+                                    frame.deltas.len()
+                                );
+                                println!(
+                                    "HEX frame {}",
+                                    hex::encode(ServerMessage::Frame(frame.clone()).encode()?)
+                                );
+                            }
+                            other => println!("PROBE   {} other {other:?}", $name),
+                        }
+                    }
+                };
+            }
+            frames!("closed");
+            let change = parse_lenient(&format!("{page}/change"), None)?;
+            let reply = client
+                .call(&change, json!({}), [77; 32], &mut |_| Ok(false))
+                .await?;
+            println!("PROBE   change {}", reply["status"]);
+            frames!("changed");
+            for (name, positions) in [("again", None), ("resumed", Some(first.positions.clone()))] {
+                use crate::protocol::{
+                    ClientMessage, RefusalMessage, SubscribeMessage, ViewWindow,
+                };
+                let mut again = socket::authenticate_url(format!("{endpoint}/ws"), 1).await;
+                let request = ClientMessage::Subscribe(SubscribeMessage {
+                    sub_id: 1,
+                    request_id: 42,
+                    space: space(&page)?.to_vec(),
+                    instance: instance.to_vec(),
+                    view: lock.views.active["entry#Page.[UI]"],
+                    parameters: vec![],
+                    window: ViewWindow {
+                        cursor: vec![],
+                        count: 10,
+                    },
+                    held_plan_hashes: vec![],
+                    positions,
+                    include_changes: false,
+                    session_values: vec![],
+                });
+                again
+                    .send(tokio_tungstenite::tungstenite::Message::Binary(
+                        request.encode()?.into(),
+                    ))
+                    .await?;
+                match socket::receive(&mut again).await {
+                    ServerMessage::First(first) => {
+                        println!("PROBE   {name} session {:?}", dump(&first.rows, false));
+                        println!(
+                            "HEX {name} {}",
+                            hex::encode(ServerMessage::First(first).encode()?)
+                        );
+                    }
+                    ServerMessage::Refusal(RefusalMessage { reason, .. }) => {
+                        println!("PROBE   {name} session refused {reason:?}")
+                    }
+                    other => println!("PROBE   {name} session other {other:?}"),
+                }
+            }
+            if fenced {
+                shared.reopen_fenced(shared.turn(leaf).await.unwrap());
+            }
+            drop(turn);
+            frames!("open again");
+            stop.cancel();
+            server.await??;
+            return Ok(());
+        }
         let (page, lock) = install_bound(
             &mut client,
             40,
