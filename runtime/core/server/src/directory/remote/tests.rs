@@ -1793,12 +1793,14 @@ async fn a_page_keeps_its_rows_while_another_space_cannot_open() -> HostResult<(
     let ada = host.open(&client, 5, NAMED).await?;
     let set = host.event("rename", Argument::Text("Ben".into()), 2);
     committed(host.settle(&mut client, set).await?);
-    let ben = std::mem::replace(&mut host.place, people);
+    let ben = host.open(&client, 6, NAMED).await?;
+    let eve = std::mem::replace(&mut host.place, people);
     for (place, id) in [(&ada, 3), (&ben, 4)] {
         let link = host.link("addProfile", place.home, place.people, id);
         committed(host.settle(&mut client, link).await?);
     }
     host.obstruct(ben.home).await?;
+    host.obstruct(eve.home).await?;
 
     let mut viewer = host.connect();
     let shown = host.subscribe(&mut viewer, "names").await?;
@@ -1808,15 +1810,21 @@ async fn a_page_keeps_its_rows_while_another_space_cannot_open() -> HostResult<(
     assert!(shown.contains(&"Ada".into()), "{shown:?}");
     assert!(shown.contains(&"syncing".into()), "{shown:?}");
 
-    // An event that names something there waits, and the session's later events
-    // wait behind it (SERVER-21). An event of another session does not.
-    let name = host.link("addProfile", ben.home, ben.people, 5);
+    // This space has a reference to Ben's instance already.
+    let again = host.link("addProfile", ben.home, ben.people, 7);
+    committed(host.settle(&mut client, again).await?);
+
+    // An event that gives the address of an instance that is new to this space
+    // waits, and the session's later events wait behind it (SERVER-21). An event
+    // of another session does not.
+    let name = host.link("addProfile", eve.home, eve.people, 5);
     let outcome = host.settle(&mut client, name.clone()).await?;
     assert!(matches!(outcome, Outcome::Busy { .. }), "{outcome:?}");
     let mut other = host.connect();
     host.commit(&mut other, host.sign("hello", 6)).await?;
 
     host.repair(ben.home)?;
+    host.repair(eve.home)?;
     viewer.shows("Ben").await?;
     host.commit(&mut client, name).await?;
     Ok(())
