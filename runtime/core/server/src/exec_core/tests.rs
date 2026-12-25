@@ -1299,7 +1299,7 @@ export default pattern((s:PatternState<State>)=>({
         .inputs
         .keys()
         .partition(|&&input| plan.list_input(input).is_some());
-    let ([&items], [&words]) = (rows.as_slice(), plain.as_slice()) else {
+    let (&[&items], &[&words]) = (rows.as_slice(), plain.as_slice()) else {
         panic!("expected one list of rows and one plain list")
     };
     let row_type = plan.list_input(items).unwrap();
