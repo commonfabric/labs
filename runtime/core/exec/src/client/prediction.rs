@@ -466,11 +466,7 @@ impl Pending {
             return None;
         };
         for state in replay.local {
-            if state.ordinal > self.ordinal
-                && state.space == self.space
-                && state.plan == self.plan
-                && state.instance == self.instance
-            {
+            if state.ordinal > self.ordinal && state.reaches(self) {
                 run.changes.retain(|edit| !state.replaces(edit));
             }
         }

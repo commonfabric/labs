@@ -71,7 +71,7 @@ import {
   type RenderIssue,
 } from "../render/mod.ts";
 import { insideAddress } from "../render/links.ts";
-import { activation, type ReviewTarget } from "../render/renderer.ts";
+import { activation, type ReviewTarget, textLost } from "../render/renderer.ts";
 import type {
   CoreBridge,
   CoreEntry,
@@ -463,7 +463,9 @@ export class RowClientHost {
               this.#guestCalls.set(id, finish);
               return;
             }
-            const refusal = result?.changes.find((c) => c.kind === "Refused");
+            // A notice about lost text is not about this call.
+            const refusal = result?.changes.filter((c) => c.kind === "Refused")
+              .find((c) => c.reason.detail !== textLost.detail);
             if (result && !refusal) return finish({ kind: "committed" });
             finish({
               kind: "refused",
@@ -1453,26 +1455,13 @@ export class RowClientHost {
         this.#enqueue(() => {
           // An in-flight First can establish the session after disconnect.
           if (!this.#subscriptions.size && !this.#sessionId) return;
-          const control = new FrameWriter();
-          control.messageKind(0x47);
-          return this.#enter(
-            "deliver",
-            () => core.deliver(control.finish()),
-            (payload) => {
-              for (const sub of this.#subscriptions.values()) {
-                // The last session may have ended before it corrected a view.
-                sub.sessionValues &&= new Uint8Array();
-              }
-              if (!payload.length) return;
-              const read = new FrameReader(payload, "payload");
-              read.list(() => {
-                const sub = this.#subscriptions.get(read.u32());
-                const values = read.blob().slice();
-                if (sub) sub.sessionValues = values;
-              });
-              read.end();
-            },
-          );
+          return this.#askForValues(undefined, (values) => {
+            for (const [subId, sub] of this.#subscriptions) {
+              // The last session may have ended before it corrected a view.
+              sub.sessionValues = values.get(subId) ??
+                (sub.sessionValues && new Uint8Array());
+            }
+          });
         });
       }
       this.#recoverJournal();
@@ -1486,6 +1475,34 @@ export class RowClientHost {
       this.#restoringConnection = false;
       return this.#resumeAfterBaseline(this.#recoveryEpoch);
     }, true);
+  }
+
+  /**
+   * Helper for subscribing again, which asks the core for the values that the
+   * tab gave to its own fields. Without a view, the session has ended.
+   */
+  #askForValues(
+    subId: number | undefined,
+    accept: (values: ReadonlyMap<number, Bytes>) => void,
+  ) {
+    const body = new FrameWriter("payload");
+    if (subId !== undefined) body.u32(subId);
+    const control = new FrameWriter();
+    control.u8(0x47);
+    control.blob(body.finish());
+    return this.#enter(
+      "deliver",
+      () => this.#options.core.deliver(control.finish()),
+      (payload) => {
+        const values = new Map<number, Bytes>();
+        if (payload.length) {
+          const read = new FrameReader(payload, "payload");
+          read.list(() => values.set(read.u32(), read.blob().slice()));
+          read.end();
+        }
+        accept(values);
+      },
+    );
   }
 
   #recoverPending() {
@@ -1773,6 +1790,13 @@ export class RowClientHost {
     if (message.kind === "frame") {
       for (const end of message.refusals ?? []) {
         const sub = this.#subscriptions.get(end.subId);
+        if (sub?.opened === end.requestId) {
+          // The pattern can have a new version, whose view the server gives to
+          // a new subscription. It refuses that one if the person has lost
+          // access, or if the instance is gone.
+          this.#request(sub, "subscribe");
+          continue;
+        }
         if (!sub || sub.request && sub.request.requestId !== end.requestId) {
           continue;
         }
@@ -2494,8 +2518,38 @@ export class RowClientHost {
     if (retryAt !== undefined && retryAt > this.#clock.now()) {
       this.#scheduleRequestRetry(sub, request, retryAt);
     } else {
-      this.#send(request);
+      this.#sendRequest(sub, request);
     }
+  }
+
+  /**
+   * Helper for sending requests. A view that subscribes again on the same
+   * connection brings the values that the tab gave to its fields until now,
+   * because the views of a new version start without them.
+   */
+  #sendRequest(sub: Subscription, request: Request): void {
+    const { subId } = sub.view;
+    if (
+      request.kind !== "subscribe" ||
+      !request.positions && !request.sessionValues ||
+      this.#restoringConnection || this.#recoveringSubs.has(subId)
+    ) {
+      this.#send(request);
+      return;
+    }
+    this.#enqueue(() => {
+      if (sub.request !== request) return;
+      return this.#askForValues(subId, (values) => {
+        if (sub.request !== request) return;
+        // The last request may have named values that a press has sent since.
+        const sessionValues = values.get(subId) ??
+          (request.sessionValues && new Uint8Array());
+        if (sessionValues) {
+          sub.request = { ...request, positions: undefined, sessionValues };
+        }
+        this.#send(sub.request);
+      });
+    });
   }
 
   #refusal(message: RefusalMessage): void {
@@ -2543,7 +2597,7 @@ export class RowClientHost {
       sub.cancelRetry = undefined;
       if (sub.request !== request || !this.#connected || this.#closing) return;
       sub.retryAt = undefined;
-      this.#send(request);
+      this.#sendRequest(sub, request);
     });
   }
 

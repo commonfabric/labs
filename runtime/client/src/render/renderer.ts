@@ -413,6 +413,12 @@ export interface RendererOptions {
 /** The page no longer shows what the person saw when they made a gesture. */
 export const changedReview = { class: "evidence" } as const;
 
+/** A new version of the pattern has no field for a text that a person typed. */
+export const textLost = {
+  class: "handler",
+  detail: "This page was updated. Some of what you typed could not be kept.",
+} as const;
+
 /** Applies decoded changes to reusable templates under a single DOM root. */
 export class Renderer {
   readonly #presses?: ReviewPresses;

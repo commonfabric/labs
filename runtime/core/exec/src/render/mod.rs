@@ -92,6 +92,9 @@ pub enum Change {
     },
     /// The batch paints the new baseline of a view that the page already showed.
     Baseline,
+    /// The page shows a new version of its pattern, which has no place for a
+    /// text that the person typed.
+    TextLost,
     /// The element of a gesture is gone, or stands for another row or view.
     Outdated,
     /// A handler refused its gesture in the browser with this message.

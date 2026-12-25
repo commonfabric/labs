@@ -913,6 +913,25 @@ describe("directory instances", { ignore: unavailable }, () => {
       },
     );
   });
+  it("keeps the typed text when a new version of the pattern arrives", async () => {
+    const source = new URL("./optional-draft.fixture.tsx", import.meta.url);
+    await exerciseInstance(source, async (page, _key, update) => {
+      const draft = page.locator("cf-input input");
+      await draft.waitFor();
+      await draft.pressSequentially("Milk");
+      const shown = page.locator('span:text-is("Milk")');
+      await shown.waitFor();
+      await update((text) =>
+        text.replace("<section>", '<section title="Next">')
+      );
+      await page.locator('section[title="Next"]').waitFor();
+      await shown.waitFor();
+      expect(await draft.inputValue()).toBe("Milk");
+      await page.getByRole("button", { name: "Save draft" }).click();
+      await page.locator('p:text-is("Milk")').waitFor();
+      expect(await draft.inputValue()).toBe("");
+    });
+  });
   it("shows what a fresh page shows while the server leaves out unchanged parts", async () => {
     await exerciseInstance(
       new URL("./reused-parts.fixture.tsx", import.meta.url),

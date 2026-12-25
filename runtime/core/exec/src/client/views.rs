@@ -1871,11 +1871,7 @@ pub(super) fn overlay(
     // browser cannot replay its writes. A synthesized default is not a draft.
     let edited: PlanSet<_> = local
         .iter()
-        .filter(|state| {
-            state.space == request.space
-                && state.instance == request.instance
-                && state.plan == request.plan
-        })
+        .filter(|state| state.belongs(&request.space, &request.instance, plan.header.lineage))
         .flat_map(|state| &state.edits)
         .filter_map(|edit| match &edit.change {
             RowChange::Set(key, field, _) => Some((key.relation, *field)),

@@ -216,12 +216,21 @@ impl Core {
             return presence::receive(self, read).or_else(|_| Ok(Writer::success()));
         }
         if fragment == 0x47 {
+            // A number names one view, whose session goes on.
+            let ended = read.remaining().is_empty();
+            let resumed = if ended {
+                self.browser.resume_session()
+            } else {
+                Vec::from_iter(self.browser.resume_view(read.u32()?))
+            };
             read.finish()?;
             let mut edits = Vec::new();
-            for (sub, values) in self.browser.resume_session() {
+            for (sub, values) in resumed {
                 edits.push((sub, resumed_values(values)?));
             }
-            self.browser.reconnect();
+            if ended {
+                self.browser.reconnect();
+            }
             let mut output = Writer::success();
             if !edits.is_empty() {
                 count(&mut output, edits.len())?;
@@ -1047,8 +1056,8 @@ fn event_message(event: &Event) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Encodes the values that a new session gets. One that the message cannot hold
-/// stays in this tab alone.
+/// Encodes the values that a `subscribe` carries. One that the message cannot
+/// hold stays in this tab alone.
 fn resumed_values(values: SessionFields) -> Result<Vec<u8>> {
     let encode = |values: &SessionFields| session_values(values, &Default::default());
     let mut room = MAX_SESSION_VALUES;

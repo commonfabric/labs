@@ -323,6 +323,7 @@ impl Trees {
                     | Change::Rekey { list, .. } => id(explicit(&mut list.instance))?,
                     Change::Refused { .. }
                     | Change::Baseline
+                    | Change::TextLost
                     | Change::Outdated
                     | Change::Threw { .. } => {}
                 },
@@ -766,7 +767,7 @@ impl render::Snapshot for Library<'_> {
             self.state,
             &self.request.space,
             &instance,
-            hash,
+            &verified,
             self.policy.partition,
         );
         let mut arrays = PlanTable::new();

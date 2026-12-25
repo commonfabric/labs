@@ -6606,15 +6606,27 @@ mod editors;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn compile_pattern(source: &str) -> Box<commonfabric_core_compiler::CompiledPlan> {
+    compile_version(source, None)
+}
+
+/// Compiles a new pattern, or the next version of the pattern with this lock.
+#[cfg(not(target_arch = "wasm32"))]
+fn compile_version(
+    source: &str,
+    lock: Option<commonfabric_core_compiler::PlanLock>,
+) -> Box<commonfabric_core_compiler::CompiledPlan> {
     use commonfabric_core_compiler::{
         CompileRequest, CompileResponse, LockMode, compile_in_process,
     };
     let response = compile_in_process(&CompileRequest {
         entry: "main.tsx".into(),
         modules: [("main.tsx".into(), source.into())].into(),
-        lock: None,
+        lock_mode: match lock {
+            Some(_) => LockMode::Update,
+            None => LockMode::Init,
+        },
+        lock,
         edits: Default::default(),
-        lock_mode: LockMode::Init,
         limits: Default::default(),
     });
     let CompileResponse::Analyzed {
@@ -6638,6 +6650,10 @@ mod handler_admission;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/session_draft.rs"]
 mod session_draft;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/updated_pattern.rs"]
+mod updated_pattern;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/arrays.rs"]

@@ -25,6 +25,8 @@ mod new_rows;
 mod reviewed_arguments;
 #[path = "gesture_delivery/tab_lists.rs"]
 mod tab_lists;
+#[path = "gesture_delivery/updated_pattern.rs"]
+mod updated_pattern;
 
 use commonfabric_core_abi::event_arguments;
 use commonfabric_core_compiler::CompiledPlan;
@@ -1457,17 +1459,6 @@ async fn a_saved_draft_stays_away_after_the_reply_to_the_save_was_lost() {
     assert_eq!(app.view(0).one("p").text, "Bread");
     let kept = app.resumed_values(0).unwrap();
     assert!(!kept.windows(5).any(|text| text == b"Bread"), "{kept:?}");
-    app.shutdown().await;
-}
-
-/// CLIENT-7: another plan can use the same field for something else.
-#[tokio::test]
-async fn a_new_session_takes_no_draft_from_a_tab_without_the_plan() {
-    let [_, source] = draft_pages();
-    let mut app = Harness::install(compile(&source), &[1]).await;
-    app.fire(0, edit("Bread")).await;
-    app.reconnect_holding(0, vec![]).await;
-    assert_eq!(app.view(0).one("span").text, "");
     app.shutdown().await;
 }
 

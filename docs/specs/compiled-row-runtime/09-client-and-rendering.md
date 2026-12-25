@@ -66,18 +66,18 @@ dedicated worker.
   ends, and continues with it on the next session (CONN-15), so a draft in
   a session-scope field survives a lost connection for as long as the page
   stays open. The server evaluates some of the views that read such a field,
-  and a new session starts without its value. The `subscribe` that continues a
-  view therefore carries the values that the tab gave to the session-scope
-  fields that the view reads, encoded as in an `event`, and the `first` is
-  evaluated with them. They carry no labels, so the client leaves out a value
-  that has a confidentiality label or refers to a row, and forgets it. It
+  and a new session starts without its value. So does a view of a new version of
+  the pattern (CLIENT-26). The `subscribe` that continues a view therefore
+  carries the values that the tab gave to the session-scope fields that the view
+  reads, encoded as in an `event`, and the `first` is evaluated with them. They
+  carry no labels, so the client leaves out a value that has a confidentiality
+  label or refers to a row. It forgets such a value if the session has ended. It
   keeps, but does not send, values that are too large for the message, and a
   value that an event may have replaced, if the event has no outcome yet or
   ended without the client knowing which value it left. If it leaves out a
-  value, or sends one, the `subscribe` names no positions, because changes
-  alone would not correct a view that shows it. The server
-  drops all values of the message if it does not name the plan, or if
-  one of them is not a value that an edit in that plan could have sent. The
+  value, or sends one, the `subscribe` names no positions, because changes alone
+  would not correct a view that shows it. The server drops a value that an edit
+  in the plan of the `first` could not have sent. The
   fields of an embedded pattern are not carried. A view of a branch does not
   continue, because its branch ends with the connection. A client that keeps
   a replica holds the confirmed rows, the plans, the pending events, and the
@@ -441,7 +441,23 @@ states what a committed outcome and a refusal carry:
   Views whose template hash changed are mounted again. The client does not
   send the refused event again, because the action the person took was
   drawn by a plan that no longer applies. It tells the person that the
-  action was not applied.
+  action was not applied. An update of the pattern also ends its open views,
+  and the client subscribes to them again in the same way. A view can end for
+  another reason, such as a lost access. The server then refuses the new
+  subscription, and the client removes the view. The values that the
+  tab gave to its session-scope fields stay with the instance, because a field
+  keeps its number in every version of the pattern
+  ([DATA-6](05-data-model.md)). A field that nobody edited shows the
+  default of the new version. The client shows a value only if the new version
+  still has the field with the session scope and its type takes the value, and
+  the server applies the same rule to the values of the `subscribe`. An event
+  that is unanswered during the update changes these fields as it does
+  without one: if it commits, its writes replace the values that the person
+  gave before it, and if it is refused, the values stay. The elements of the
+  view are made again, so the focus, the place of the caret, and what a person
+  opened or scrolled are lost. If the new version has no place for a text that
+  the person typed into a field of the instance that the view shows, the
+  client says once that a typed text could not be kept.
 
 ### Templates and holes
 

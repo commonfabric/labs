@@ -269,8 +269,14 @@ struct SessionOverlay {
     ordinal: u64,
     space: Vec<u8>,
     instance: Vec<u8>,
+    /// The version of the pattern in which the person made the edits.
     plan: PlanHash,
+    /// The pattern. Its versions number a field alike, and no version gives a
+    /// number that it no longer uses to another field (DATA-6).
+    lineage: LineageId,
     edits: Vec<Staged>,
+    /// Whether the person typed the text that the edits set.
+    typed: bool,
     /// The fields that a later event can have changed on the server. This
     /// browser cannot tell, because it could not repeat the server's run or
     /// repeated it on newer rows.
@@ -280,19 +286,20 @@ struct SessionOverlay {
 impl SessionOverlay {
     /// Notes that `event`, which has ended, can have changed these fields.
     fn doubt(&mut self, event: &Pending) {
-        if self.ordinal < event.ordinal
-            && self.space == event.space
-            && self.instance == event.instance
-            && self.plan == event.plan
-        {
+        if self.ordinal < event.ordinal && self.reaches(event) {
             self.uncertain.extend(event.session_writes.iter().cloned());
         }
     }
 
-    fn belongs(&self, request: &BrowserSubscription) -> bool {
-        self.space == request.space
-            && self.instance == request.instance
-            && self.plan == request.plan
+    /// Whether these are edits to the fields of this instance, in any version
+    /// of its pattern.
+    fn belongs(&self, space: &[u8], instance: &[u8], lineage: LineageId) -> bool {
+        self.space == space && self.instance == instance && self.lineage == lineage
+    }
+
+    /// Whether `event` writes the fields that these edits belong to.
+    fn reaches(&self, event: &Pending) -> bool {
+        self.belongs(&event.space, &event.instance, event.lineage)
     }
 
     /// A later gesture owns the fields it edited, even if a pending
@@ -318,14 +325,52 @@ fn apply_session(
     overlays: &[SessionOverlay],
     space: &[u8],
     instance: &[u8],
-    plan: PlanHash,
+    plan: &crate::VerifiedPlan,
     partition: u32,
 ) {
     for local in overlays {
-        if local.space == space && local.instance == instance && local.plan == plan {
-            crate::runtime::apply_rows(world, &local.edits, &partition.to_le_bytes());
+        if !local.belongs(space, instance, plan.header.lineage) {
+            continue;
         }
+        let mut edits = std::borrow::Cow::Borrowed(&local.edits);
+        if local.plan != plan.hash() {
+            edits.to_mut().retain(|edit| fits(plan, edit));
+        }
+        crate::runtime::apply_rows(world, &edits, &partition.to_le_bytes());
     }
+}
+
+/// Whether an edit from another version of a pattern has a place in `plan`.
+fn fits(plan: &ExecutablePlan, edit: &Staged) -> bool {
+    let (RowChange::Set(key, ..)
+    | RowChange::Create(key, _)
+    | RowChange::Remove(key)
+    | RowChange::MoveAfter(key, _)) = &edit.change
+    else {
+        return false;
+    };
+    let Some(relation) = plan.relations.get(&key.relation) else {
+        return false;
+    };
+    let holds = |field: &FieldId, value: &Datum| {
+        relation.fields.get(field).is_some_and(|def| {
+            let value = crate::eval::types::content(plan, &def.ty, value).unwrap_or(value);
+            valid_input(plan, &def.ty, value)
+        })
+    };
+    relation.scope == Scope::PerSession
+        && match &edit.change {
+            RowChange::Set(_, field, value) => holds(field, value),
+            // Without the edit that creates a row, its other edits do nothing.
+            RowChange::Create(_, row) => {
+                row.fields.iter().all(|(field, value)| holds(field, value))
+                    && relation
+                        .fields
+                        .iter()
+                        .all(|(field, def)| def.ty.optional || row.fields.contains_key(field))
+            }
+            _ => true,
+        }
 }
 
 struct Snapshot {
@@ -367,6 +412,7 @@ struct Pending {
     space: Vec<u8>,
     instance: Vec<u8>,
     plan: PlanHash,
+    lineage: LineageId,
     ordinal: u64,
     time: i64,
     handler: Option<HandlerId>,
@@ -463,6 +509,8 @@ pub struct BrowserCore {
     last_event: u32,
     // A submission can reuse only a fully published paint at this cut.
     painted: Option<(u64, i64)>,
+    /// Whether the next paint tells the person that a typed text is gone.
+    text_lost: bool,
     counters: EvalCounters,
     /// The bound that refused the last delivery or paint, where the viewer
     /// may learn it.
@@ -625,15 +673,26 @@ impl BrowserCore {
     pub fn resume_session(&mut self) -> Vec<(u32, SessionFields)> {
         let ids = self.snapshots.keys().copied().collect::<Vec<_>>();
         ids.into_iter()
-            .filter_map(|id| {
-                let values = self.resume_fields(id).unwrap_or(Some(Default::default()));
-                Some((id, values?))
-            })
+            .filter_map(|id| self.resumed(id, true))
             .collect()
     }
 
-    /// Returns nothing if no view of the subscription reads an edited field.
-    fn resume_fields(&mut self, id: u32) -> Result<Option<SessionFields>, Refusal> {
+    /// As `resume_session`, for one view that subscribes again in the same
+    /// session, for example because its pattern has a new version. The tab
+    /// keeps every value.
+    pub fn resume_view(&mut self, id: u32) -> Option<(u32, SessionFields)> {
+        self.snapshots.contains_key(&id).then_some(())?;
+        self.resumed(id, false)
+    }
+
+    fn resumed(&mut self, id: u32, ended: bool) -> Option<(u32, SessionFields)> {
+        let values = self.resume_fields(id, ended);
+        Some((id, values.unwrap_or(Some(Default::default()))?))
+    }
+
+    /// Returns nothing if no view of the subscription reads an edited field. A
+    /// tab whose session has `ended` forgets what it does not return.
+    fn resume_fields(&mut self, id: u32, ended: bool) -> Result<Option<SessionFields>, Refusal> {
         let snapshot = &self.snapshots[&id];
         let request = snapshot.request.clone();
         let installed = self.plans[&request.plan].clone();
@@ -661,15 +720,16 @@ impl BrowserCore {
             overlay.uncertain.contains(input)
                 || self.pending.iter().any(|event| {
                     event.ordinal > overlay.ordinal
-                        && event.space == overlay.space
-                        && event.instance == overlay.instance
-                        && event.plan == overlay.plan
+                        && overlay.reaches(event)
                         && event.session_writes.contains(input)
                 })
         };
         let mut edited = PlanKeys::new();
         let mut found = false;
-        for overlay in self.session_local.iter().filter(|o| o.belongs(&request)) {
+        let lineage = verified.header.lineage;
+        let ours =
+            |overlay: &SessionOverlay| overlay.belongs(&request.space, &request.instance, lineage);
+        for overlay in self.session_local.iter().filter(|overlay| ours(overlay)) {
             for (key, field) in overlay.edits.iter().filter_map(input) {
                 found = true;
                 let input = FieldUse {
@@ -716,9 +776,9 @@ impl BrowserCore {
                 values.insert((key, field), value.clone());
             }
         }
-        if !lost.is_empty() {
+        if ended && !lost.is_empty() {
             for overlay in &mut self.session_local {
-                if overlay.belongs(&request) {
+                if ours(overlay) {
                     overlay
                         .edits
                         .retain(|edit| input(edit).is_none_or(|slot| !lost.contains(&slot)));
@@ -913,6 +973,7 @@ impl BrowserCore {
         }) {
             self.trees.remove(id);
             self.subscriptions.unsubscribe(id, &mut self.staged);
+            self.drop_misfits(id, &plans[&self.snapshots[&id].request.plan].verified());
         }
         self.painted = None;
         if self.session.is_none() {
@@ -924,6 +985,49 @@ impl BrowserCore {
         self.last_sequence = first.sequence;
         self.rebase();
         Ok(())
+    }
+
+    /// Drops the edits of the tab that have no place in the version of the
+    /// pattern that the subscription `id` shows now.
+    fn drop_misfits(&mut self, id: u32, plan: &crate::VerifiedPlan) {
+        let request = &self.snapshots[&id].request;
+        let pending = &self.pending;
+        let mut lost = PlanTable::new();
+        for local in &mut self.session_local {
+            if !local.belongs(&request.space, &request.instance, plan.header.lineage) {
+                continue;
+            }
+            let current = local.plan == request.plan;
+            // A press can have saved the text. If the server refuses it, the
+            // page says so.
+            let sent: PlanKeys<FieldUse> = (pending.iter())
+                .filter(|event| event.ordinal > local.ordinal && local.reaches(event))
+                .flat_map(|event| event.session_writes.iter().cloned())
+                .chain(local.uncertain.iter().cloned())
+                .collect();
+            let typed = local.typed;
+            local.edits.retain(|edit| {
+                let keep = current || fits(plan, edit);
+                if let RowChange::Set(key, field, value) = &edit.change {
+                    let slot = FieldUse {
+                        relation: key.relation,
+                        field: *field,
+                    };
+                    let value = match &*value.value {
+                        Value::Some(content) => content,
+                        _ => value,
+                    };
+                    let text = !keep
+                        && matches!(&*value.value, Value::Text(text)
+                        if !text.index_key().is_empty())
+                        && !sent.contains(&slot);
+                    // Only the last edit of a field had an effect.
+                    lost.insert((key.clone(), *field), typed && text);
+                }
+                keep
+            });
+        }
+        self.text_lost |= lost.into_values().any(|text| text);
     }
 
     /// Applies a frame atomically and replays remaining pending events.
@@ -1139,11 +1243,7 @@ impl BrowserCore {
             } else if completed.contains(&entry.id) {
                 if let Some((key, field)) = &entry.remote_reset {
                     for overlay in &mut self.session_local {
-                        if overlay.ordinal < entry.ordinal
-                            && overlay.space == entry.space
-                            && overlay.instance == entry.instance
-                            && overlay.plan == entry.plan
-                        {
+                        if overlay.ordinal < entry.ordinal && overlay.reaches(&entry) {
                             overlay.edits.retain(|edit| {
                                 !matches!(&edit.change, RowChange::Set(k, f, _) if k == key && f == field)
                             });
@@ -1204,7 +1304,9 @@ impl BrowserCore {
                         space: entry.space,
                         instance: entry.instance,
                         plan: entry.plan,
+                        lineage: entry.lineage,
                         edits,
+                        typed: false,
                         uncertain: Default::default(),
                     });
                 }
@@ -1505,6 +1607,7 @@ impl BrowserCore {
         let target_instance = child
             .as_ref()
             .and_then(|_| self.snapshots[&id].policy.targets.get(&plan).copied());
+        let typed = matches!(gesture.event_type.index_key(), b"cf-input" | b"input");
         let route = child.as_ref().and_then(|c| c.projected);
         let projected = route.is_some();
         let child_binding;
@@ -1861,7 +1964,9 @@ impl BrowserCore {
                 space: request.space,
                 instance: request.instance,
                 plan,
+                lineage: verified.header.lineage,
                 edits,
+                typed,
                 uncertain: Default::default(),
             });
             refresh
@@ -1911,6 +2016,7 @@ impl BrowserCore {
                     space: request.space.clone(),
                     instance: request.instance.clone(),
                     plan,
+                    lineage: verified.header.lineage,
                     ordinal,
                     time: session.event_time(),
                     handler,
@@ -2132,8 +2238,12 @@ impl BrowserCore {
         if self.snapshots.values().any(|s| s.needs_paint) {
             batch.roots.changes.push(Change::Baseline);
         }
+        if self.text_lost {
+            batch.roots.changes.push(Change::TextLost);
+        }
         let result = publish(batch)?;
         self.show(time, subscriptions, trees);
+        self.text_lost = false;
         Ok(result)
     }
 
@@ -2288,7 +2398,7 @@ impl BrowserCore {
             &self.session_local,
             &request.space,
             &request.instance,
-            request.plan,
+            &plan,
             snapshot.policy.partition,
         );
         for ((sub, field), rows) in &self.presence {
@@ -2370,12 +2480,18 @@ impl BrowserCore {
     /// this browser computed.
     fn replace_session(&mut self, index: usize, result: &SessionResult, edits: &mut Vec<Staged>) {
         let event = &self.pending[index];
-        let policy = &self.snapshots[&event.subscription].policy;
+        let Snapshot {
+            policy, request, ..
+        } = &self.snapshots[&event.subscription];
         let plan = self.plans[&event.plan].verified();
         let Ok(instance) = event.instance.as_slice().try_into() else {
             return;
         };
-        let owner = if same_target(&self.snapshots[&event.subscription].request, event) {
+        // The view can show a newer version of the pattern than the event.
+        let owner = if request.space == event.space
+            && request.instance == event.instance
+            && self.plans[&request.plan].verified().header.lineage == event.lineage
+        {
             instance
         } else {
             slots::child_owner(policy, event.plan, Id::from_bytes(instance))
@@ -2393,10 +2509,7 @@ impl BrowserCore {
             return;
         }
         for current in &mut self.session_local {
-            if current.space == overlay.space
-                && current.instance == overlay.instance
-                && current.plan == overlay.plan
-            {
+            if current.belongs(&overlay.space, &overlay.instance, overlay.lineage) {
                 if current.ordinal > overlay.ordinal {
                     overlay.edits.retain(|edit| !current.replaces(edit));
                 } else {
