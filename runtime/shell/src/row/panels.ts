@@ -393,43 +393,60 @@ export async function describeRunnable(
 const loadingDelay = 500;
 
 /**
- * Says beside `app` that the page is loading if it is still empty after a short
- * delay. The notice goes away with the first content, or when it is disposed.
- * Screen readers announce only what changes in a status line, so the line is
- * there from the start and gets its text later.
+ * Says beside a page's content that the page is loading if it is still empty
+ * after a short delay. The notice goes away with the first content, or at its
+ * end. Screen readers announce only what changes in a status line, so the line
+ * is there from the start and gets its text later.
  */
-export function loadingNotice(app: HTMLElement) {
-  const notice = element("p");
-  notice.setAttribute("role", "status");
-  app.after(notice);
-  const stop = () => {
-    clearTimeout(timer);
-    content.disconnect();
-    notice.remove();
-  };
-  const content = new MutationObserver(() => {
-    // A pattern draws into a theme element that is empty at first.
-    if (app.textContent || app.querySelector(":not(cf-theme)")) stop();
-  });
-  content.observe(app, { childList: true, subtree: true });
-  const timer = setTimeout(() => {
-    notice.textContent = "Loading…";
-  }, loadingDelay);
-  let drawing = false;
-  return {
-    /** Keeps the notice after its disposal until `settled` ends. */
-    keepUntil(settled: Promise<void>) {
-      drawing = true;
-      settled.then(stop, stop);
-    },
-    [Symbol.dispose]() {
-      if (!drawing) stop();
-    },
-  };
+export class LoadingNotice {
+  #stop = () => {};
+  #drawing = false;
+
+  /** Starts to watch `app`, which is in the page and empty. */
+  show(app: HTMLElement) {
+    const notice = element("p");
+    notice.setAttribute("role", "status");
+    app.after(notice);
+    this.#stop = () => {
+      clearTimeout(timer);
+      content.disconnect();
+      notice.remove();
+    };
+    const content = new MutationObserver(() => {
+      // A pattern draws into a theme element that is empty at first.
+      if (app.textContent || app.querySelector(":not(cf-theme)")) this.#stop();
+    });
+    content.observe(app, { childList: true, subtree: true });
+    const timer = setTimeout(() => {
+      notice.textContent = "Loading…";
+    }, loadingDelay);
+  }
+
+  /** Keeps the notice after `end()` until `settled` ends. */
+  keepUntil(settled: Promise<void>) {
+    this.#drawing = true;
+    settled.then(this.#stop, this.#stop);
+  }
+
+  /** Opening the page is over, also when it failed. */
+  end() {
+    if (!this.#drawing) this.#stop();
+  }
 }
 
-/** Mounts a fresh subscription, reusing the same event journal across reconnects. */
+/** Draws what an address shows, and says that it is loading in the meantime. */
 export async function displayPanels(
+  ...view: PanelArguments
+): Promise<Panels | undefined> {
+  const loading = new LoadingNotice();
+  try {
+    return await drawPanels(loading, ...view);
+  } finally {
+    loading.end();
+  }
+}
+
+type PanelArguments = [
   state: RowLocation,
   device: DeviceIdentity,
   session: RowSession,
@@ -438,6 +455,21 @@ export async function displayPanels(
   identitiesControl?: IdentityControls,
   mountInline?: MountInline,
   recording?: ReturnType<typeof registrationStatus>,
+];
+
+/** Mounts a fresh subscription, reusing the same event journal across reconnects. */
+async function drawPanels(
+  loading: LoadingNotice,
+  ...[
+    state,
+    device,
+    session,
+    connect,
+    mount,
+    identitiesControl,
+    mountInline,
+    recording,
+  ]: PanelArguments
 ): Promise<Panels | undefined> {
   const principal = device.principal;
   const did = localSpace(state.address);
@@ -523,7 +555,7 @@ export async function displayPanels(
   if (directoryFirst) page.append(notices, app);
   else page.append(app, notices);
   document.body.replaceChildren(page);
-  using loading = loadingNotice(app);
+  loading.show(app);
 
   const connection = await connecting;
   // The page outlives its connection. `reconnected` replaces the driver.

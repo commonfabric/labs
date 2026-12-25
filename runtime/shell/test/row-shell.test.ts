@@ -63,7 +63,7 @@ import {
 import {
   describeRunnable,
   empty,
-  loadingNotice,
+  LoadingNotice,
   registrationStatus,
 } from "../src/row/panels.ts";
 import { previewExport } from "../src/row/pattern-history.ts";
@@ -839,7 +839,7 @@ describe("empty()", () => {
   });
 });
 
-describe("loadingNotice()", () => {
+describe("LoadingNotice", () => {
   /** An empty page whose status lines the test can read. */
   function emptyPage() {
     const lines = new Set<{ textContent: string; role?: string }>();
@@ -886,10 +886,17 @@ describe("loadingNotice()", () => {
     };
   }
 
+  /** Opening a page, which is over at the end of the block. */
+  function opening(app: HTMLElement) {
+    const notice = new LoadingNotice();
+    notice.show(app);
+    return Object.assign(notice, { [Symbol.dispose]: () => notice.end() });
+  }
+
   it("says that a page is loading until its first content", () => {
     using time = new FakeTime();
     using page = emptyPage();
-    using _notice = loadingNotice(page.app);
+    using _notice = opening(page.app);
     time.tick(499);
     expect(page.status()).toEqual(["status: "]);
     time.tick(1);
@@ -901,7 +908,7 @@ describe("loadingNotice()", () => {
   it("says nothing on a page that shows its content at once", () => {
     using time = new FakeTime();
     using page = emptyPage();
-    using _notice = loadingNotice(page.app);
+    using _notice = opening(page.app);
     page.draw();
     time.tick(1000);
     expect(page.status()).toEqual([]);
@@ -911,7 +918,7 @@ describe("loadingNotice()", () => {
     using time = new FakeTime();
     using page = emptyPage();
     {
-      using notice = loadingNotice(page.app);
+      using notice = opening(page.app);
       page.addTheme();
       notice.keepUntil(new Promise(() => {}));
     }
@@ -926,7 +933,7 @@ describe("loadingNotice()", () => {
     using page = emptyPage();
     for (const settled of [Promise.resolve(), Promise.reject(new Error())]) {
       {
-        using notice = loadingNotice(page.app);
+        using notice = opening(page.app);
         notice.keepUntil(settled);
       }
       expect(page.status()).toHaveLength(1);
@@ -940,13 +947,13 @@ describe("loadingNotice()", () => {
     using time = new FakeTime();
     using page = emptyPage();
     {
-      using _shown = loadingNotice(page.app);
+      using _shown = opening(page.app);
       time.tick(500);
       expect(page.status()).toHaveLength(1);
     }
     expect(page.status()).toEqual([]);
     {
-      using _early = loadingNotice(page.app);
+      using _early = opening(page.app);
     }
     time.tick(1000);
     expect(page.status()).toEqual([]);
