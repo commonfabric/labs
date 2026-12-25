@@ -1,7 +1,7 @@
 // @jsxImportSource @commonfabric/pattern-language
 // @jsxImportSourceTypes @commonfabric/pattern-language
 
-/** Two buttons name an instance of another space. The others need only this one. */
+/** Two buttons read an instance of another space. The others need only this one. */
 
 import {
   type Default,
@@ -19,6 +19,11 @@ interface Guest {
   plan: Plan;
 }
 
+interface Person {
+  plan: Plan;
+  title: string;
+}
+
 interface Item {
   text: string;
   done: boolean;
@@ -28,7 +33,7 @@ interface State {
   other?: Plan;
   title: PerSpace<Default<string, "Plan">>;
   published: PerSpace<Default<string, "nothing">>;
-  people: PerSpace<Default<Guest[], []>>;
+  people: PerSpace<Default<Person[], []>>;
   items: PerSpace<Default<Item[], []>>;
 }
 
@@ -37,13 +42,13 @@ const connect = handler<Guest, Pick<State, "other">>(({ plan }, state) => {
 });
 
 const join = handler<Guest, Pick<State, "people">>(({ plan }, state) => {
-  state.people.push({ plan });
+  state.people.push({ plan, title: plan.title });
 });
 
 const sign = handler<Guest, Pick<State, "title" | "people">>(
   ({ plan }, state) => {
-    state.title = "Signed plan";
-    state.people.push({ plan });
+    state.title = `Signed ${plan.title}`;
+    state.people.push({ plan, title: plan.title });
   },
 );
 

@@ -11,6 +11,8 @@ import {
   decodeServerMessage,
   FrameReader,
   FrameWriter,
+  spaceArguments,
+  spaceVerbs,
 } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
@@ -298,6 +300,23 @@ async function nameInstance(
   expect(reply.kind).toBe("committed");
 }
 
+/** Lets everybody read a space of the driver's person. */
+async function openSpace(driver: RowDriver, space: string) {
+  const outcome = await driver.forSpace(space).invokeReviewed({
+    space,
+    handler: spaceVerbs.grant,
+    arguments: spaceArguments(
+      new Map([
+        [1, { kind: "bytes", value: new Uint8Array() }],
+        [2, { kind: "enum", value: 1 }],
+      ]),
+    ),
+    createdAtMs: Date.now(),
+    dispose() {},
+  });
+  expect(outcome.kind).toBe("committed");
+}
+
 /** Saves source with its imported siblings and opens a new instance in a fresh space or beside the installed root. */
 async function exerciseInstance(
   source: URL,
@@ -566,7 +585,7 @@ describe("directory instances", { ignore: unavailable }, () => {
         async (deployment, _, assets) => {
           const dir = dirname(assets);
           const { url, identity } = deployment;
-          // Ada may use both spaces, and Ben only the first.
+          // Ada may change both spaces, and Ben only the first.
           const { space } = await createSpace(
             url,
             identity,
@@ -591,6 +610,8 @@ describe("directory instances", { ignore: unavailable }, () => {
           );
           try {
             await nameInstance(driver, instance, "connect", elsewhere);
+            // The first space keeps values that its changes read there.
+            await openSpace(driver, elsewhere.space);
           } finally {
             await driver.close();
           }
@@ -621,7 +642,7 @@ describe("directory instances", { ignore: unavailable }, () => {
               await reader.getByText("Tea is done").waitFor({
                 timeout: 90_000,
               });
-              // What names the other space waits, and so does what follows.
+              // What reads the other space waits, and so does what follows.
               const waiting =
                 /waits for another space\. 3 changes are not saved/;
               await page.getByText(waiting).waitFor({ timeout: 60_000 });
@@ -631,7 +652,7 @@ describe("directory instances", { ignore: unavailable }, () => {
               await Deno.remove(closed);
               await Deno.rename(closed + ".aside", closed);
               // The server waits up to 30 seconds before it tries again.
-              await reader.getByText("Published: Signed plan").waitFor({
+              await reader.getByText("Published: Signed Plan").waitFor({
                 timeout: 90_000,
               });
               await reader.getByText("People: 2").waitFor();
