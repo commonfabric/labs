@@ -146,13 +146,25 @@ the socket or with `--stdio`. Give `configuration.json` a `requests` array with
 one entry for each person and request pattern the worker serves. Each entry has
 these fields.
 
-| Field         | Meaning                                                                                                                                                                                                                                         |
-| ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `fabric`      | The Fabric provider settings. Set `target` to the instance address of `HarnessRequests`, `deployment` to the deployment DID, `identity` to the worker's seed file, `delegation` to the ordered link files and `journal` to a private directory. |
-| `home`        | Set to `true` to follow the issuer's private Home notices. The worker resolves each request against the signed stock queue plan at the same deployment. Defaults to `false` for a direct queue.                                                 |
-| `profile`     | The named profile for this queue. Its ceiling declares the read bound of the acts-for session. Any Fabric provider in the profile or its children uses the same deployment, key and delegation.                                                 |
-| `lease_ms`    | The lease to claim and renew, in milliseconds. The default is 30000. The engine clock advances in whole seconds. Choose a duration longer than one second and within the connector's cap.                                                       |
-| `progress_ms` | The minimum interval between progress writes in milliseconds. The default is 1000.                                                                                                                                                              |
+| Field         | Meaning                                                                                                                                                                                                                                                                                                                |
+| ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `fabric`      | The Fabric provider settings. Set `target` to the instance address of `HarnessRequests`, `deployment` to the deployment DID, `identity` to the worker's seed file, `delegation` to the ordered link files and `journal` to a private directory.                                                                        |
+| `home`        | Set to `true` to follow the issuer's private Home notices. The worker resolves each request against the signed stock queue plan at the same deployment. Defaults to `false` for a direct queue.                                                                                                                        |
+| `profiles`    | The named profiles that a request may ask for, at least one. A request that names none gets the first. The ceiling of each declares the read bound of its runs. Any Fabric provider in a profile or its children uses the same deployment, key and delegation. `profile` with one name does the same as a list of one. |
+| `lease_ms`    | The lease to claim and renew, in milliseconds. The default is 30000. The engine clock advances in whole seconds. Choose a duration longer than one second and within the connector's cap.                                                                                                                              |
+| `progress_ms` | The minimum interval between progress writes in milliseconds. The default is 1000.                                                                                                                                                                                                                                     |
+| `unlisted_ms` | How long a request that names a profile outside the list waits before the worker ends it with an error, in milliseconds. The default is 60000. Another harness of the same person can claim it in that time.                                                                                                           |
+
+One person needs one queue. A pattern names a profile with `profile` in the
+options of `agent()`, so one harness can do the work of patterns that need
+different tools or limits. The worker follows the queue under the ceilings of
+all listed profiles together, so the delegation has to cover them together. The
+worker sends no model request for a profile that its queue does not list. If no
+other harness claims such a request within `unlisted_ms`, the worker claims it
+and the pattern gets an error. The worker's standard error names the request and
+the profile. A harness that has its limit of runs in flight claims nothing until
+one ends. So where two harnesses of one person list different profiles, set
+`unlisted_ms` in both to more than the longest wait for a free place.
 
 A request gives no direct command, whoever wrote its text. A prompt part whose
 label names another person or an outside source is quoted material, and every
@@ -471,6 +483,21 @@ cargo build --locked --workspace --bin cf-harness --bin harness-kit
 HARNESS_KIT_DUMP=dump target/debug/harness-kit run \
   --binary target/debug/cf-harness finish-ends-the-turn-with-its-message
 ```
+
+## Child runs
+
+A run starts a child with the loop's tool `delegate`. Allow it in `loop_tools`,
+and name the profiles of the children in `child_profiles`. To prepare a trip,
+one response can start a child that reads mail, one that looks for trains and
+one that reads the calendar. The three run at the same time if the tools of
+their profiles only read. A child that can change something runs alone, in its
+place among the calls.
+
+`child_runs_at_once` in the parent's profile says how many run at the same time,
+and four do where it is absent. The parent waits for all of them. A child that
+fails leaves the others running, and the parent is shown each return or failure.
+All of them count toward the parent's limits on cost and elapsed time, and
+canceling the parent cancels them.
 
 ## Browsing
 
