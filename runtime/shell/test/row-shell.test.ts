@@ -684,7 +684,7 @@ describe("loadingNotice()", () => {
     using page = emptyPage();
     using _notice = loadingNotice(page.app);
     time.tick(499);
-    expect(page.status()).toEqual([]);
+    expect(page.status()).toEqual(["status: "]);
     time.tick(1);
     expect(page.status()).toEqual(["status: Loading…"]);
     page.draw();

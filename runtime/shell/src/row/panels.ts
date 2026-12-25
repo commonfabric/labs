@@ -395,10 +395,13 @@ const loadingDelay = 500;
 /**
  * Says beside `app` that the page is loading if it is still empty after a short
  * delay. The notice goes away with the first content, or when it is disposed.
+ * Screen readers announce only what changes in a status line, so the line is
+ * there from the start and gets its text later.
  */
 export function loadingNotice(app: HTMLElement): Disposable {
-  const notice = element("p", "Loading…");
+  const notice = element("p");
   notice.setAttribute("role", "status");
+  app.after(notice);
   const stop = () => {
     clearTimeout(timer);
     content.disconnect();
@@ -406,7 +409,9 @@ export function loadingNotice(app: HTMLElement): Disposable {
   };
   const content = new MutationObserver(stop);
   content.observe(app, { childList: true });
-  const timer = setTimeout(() => app.after(notice), loadingDelay);
+  const timer = setTimeout(() => {
+    notice.textContent = "Loading…";
+  }, loadingDelay);
   return { [Symbol.dispose]: stop };
 }
 
