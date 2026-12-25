@@ -42,6 +42,8 @@ mod source_event;
 mod source_stage;
 pub(crate) mod steps;
 mod text;
+mod unwanted;
+pub use unwanted::{asked, is_unwanted, read_unless, work_to_end};
 
 #[cfg(test)]
 mod event_crash_tests;
@@ -2345,14 +2347,16 @@ impl Drop for Reader {
 
 impl Reader {
     fn open(path: &Path, gate: Arc<ReadGate>, memory: bool) -> Result<Self> {
+        let db = if memory {
+            let db = Database::memory(path)?;
+            db.batch("PRAGMA query_only = ON")?;
+            db
+        } else {
+            Database::open(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?
+        };
+        unwanted::watch(&db.db);
         Ok(Self {
-            db: if memory {
-                let db = Database::memory(path)?;
-                db.batch("PRAGMA query_only = ON")?;
-                db
-            } else {
-                Database::open(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?
-            },
+            db,
             catalog: None,
             reader_id: gate.combined.reader(),
             pinned: None,
@@ -2406,6 +2410,7 @@ impl Reader {
 
     /// Runs one request inside a read transaction.
     pub fn read<T>(&mut self, f: impl FnOnce(&Snapshot<'_>) -> Result<T>) -> Result<T> {
+        unwanted::check()?;
         let _request = self
             .pinned
             .is_none()
