@@ -897,8 +897,13 @@ impl Execution<'_> {
         let delegated = peer
             .filter(|p| installed.branch.is_none() && p.session.principal == actor)
             .and_then(|p| {
-                let person = p.verified.reader(&self.core.space_id())?;
-                self.core.role(person)?.can_read().then_some(person)
+                let core = &self.core;
+                let person = p.verified.reader(&core.space_id())?;
+                (core.role(person)?.can_read()
+                    && p.verified.admits_read_space(
+                        &commonfabric_core_exec::roles::SpaceRoles::new(core.store().members()),
+                    ))
+                .then_some(person)
             });
         let principal = actor.0;
         let partition = u32::from_le_bytes(principal[..4].try_into().ok()?).max(1);
@@ -2166,8 +2171,12 @@ impl Execution<'_> {
             if let Some(person) = delegated.or(fallback.person) {
                 let permitted = crate::describe::clearance_at(person, &store, time);
                 let auth = &peer?.verified;
-                let direct = self.core.role(actor).is_some_and(|r| r.can_read())
-                    && auth.covers(&self.core.space_id())
+                let core = &self.core;
+                let direct = core.role(actor).is_some_and(|r| r.can_read())
+                    && auth.admits_space(&commonfabric_core_exec::roles::SpaceRoles::new(
+                        core.store().members(),
+                    ))
+                    && auth.covers(&core.space_id())
                     && auth.cap().can_read();
                 let admitted = |shape: &commonfabric_core_kernel::FactoredLabel| {
                     let label = bindings::portable(shape)?;

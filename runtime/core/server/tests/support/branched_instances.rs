@@ -20,6 +20,15 @@ async fn page_shows(desk: &mut Desk, app: &App, branch: u64, text: &str) -> bool
     holds(&first.rows, text)
 }
 
+/// Merges a branch. The main line accepts each of its events.
+async fn merged(desk: &mut Desk, branch: u64, events: usize) {
+    let n = desk.next();
+    let id = one(branch.to_le_bytes());
+    let merge = event(desk.space, n, SpaceVerbId::Merge, id, None);
+    let merge = invoke(&mut desk.owner, merge).await;
+    assert_merge(result(&merge), &vec![None; events]);
+}
+
 /// The rows of the root and of another instance are in the same tables. The
 /// main line removes the other instance after the branch was made.
 #[tokio::test]
@@ -50,6 +59,9 @@ async fn a_verb_on_a_branch_reads_the_lists_of_the_root() {
         assert!(page_shows(&mut desk, &root, branch, "saw 2").await);
     }
     counted(&mut desk, &root, None, 1).await;
+    merged(&mut desk, removed, 1).await;
+    counted(&mut desk, &root, None, 2).await;
+    assert!(gets(&mut desk, root.address, "seen", None, "saw 2").await);
     desk.server.stop().await;
 }
 
@@ -111,12 +123,14 @@ async fn keeps_an_owned_field(mut desk: Desk, app: App) {
     let at = app.address;
     desk.add(&app).await;
     granted(&mut desk, OTHER, Role::Owner).await;
+    let mut own = None;
     for (person, texts) in [
         (1, ["not yet", "by the owner"]),
         (OTHER, ["by the owner"; 2]),
     ] {
         desk.owner = desk.server.connect(person).await;
         let branch = desk.branch().await;
+        own.get_or_insert(branch);
         for line in [None, Some(branch)] {
             assert!(
                 gets(&mut desk, at, "owned", line, texts[0]).await,
@@ -148,6 +162,10 @@ async fn keeps_an_owned_field(mut desk: Desk, app: App) {
         assert_eq!(answers, [person == OTHER; 2]);
         assert!(page_shows(&mut desk, &app, branch, texts[1]).await);
     }
+    desk.owner = desk.server.connect(1).await;
+    merged(&mut desk, own.unwrap(), 2).await;
+    shows(&mut desk, at, "count", None, 2).await;
+    assert!(gets(&mut desk, at, "owned", None, "by the owner").await);
     desk.server.stop().await;
 }
 
