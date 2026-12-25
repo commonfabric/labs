@@ -560,6 +560,35 @@ impl Read<'_> {
         if cursor::check_loads() {
             // Compare complete checked windows, including child mounts.
             let expected = self.fresh(verified, demand);
+            let busy = || {
+                let links = self.host.directory_links.get(&self.actor.id);
+                links.is_some_and(|links| links.busy())
+            };
+            let same = |a: &HostResult<world::Output>, b: &HostResult<world::Output>| {
+                a.as_ref().map_err(ToString::to_string) == b.as_ref().map_err(ToString::to_string)
+            };
+            if !same(&actual, &expected) {
+                let in_use = busy();
+                let again = self.fresh(verified, demand);
+                let part = |o: &HostResult<world::Output>| match o {
+                    Ok((image, plans, places)) => format!(
+                        "views {} plans {} places {}",
+                        image.len(),
+                        plans.len(),
+                        places.is_some()
+                    ),
+                    Err(error) => format!("error {error}"),
+                };
+                eprintln!(
+                    "LOADS editor page differs: in use {in_use}, then {}; first {}; second {}; third {}; third is first {} and second {}",
+                    busy(),
+                    part(&actual),
+                    part(&expected),
+                    part(&again),
+                    same(&again, &actual),
+                    same(&again, &expected),
+                );
+            }
             assert!(
                 actual.as_ref().map_err(ToString::to_string)
                     == expected.as_ref().map_err(ToString::to_string),

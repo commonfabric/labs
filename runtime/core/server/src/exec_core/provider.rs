@@ -1561,9 +1561,17 @@ pub(super) fn project_handles(
                     }
                     resolved.push(target);
                 }
-                Err(reason) => crate::directory::application::unavailable_instance(
-                    world, plan, id, interface, audience, reason,
-                ),
+                Err(reason) => {
+                    if cursor::check_loads() {
+                        eprintln!(
+                            "LOADS editor page, no value of an instance: {reason:?}, in use {}",
+                            resolver.is_some_and(|links| links.busy())
+                        );
+                    }
+                    crate::directory::application::unavailable_instance(
+                        world, plan, id, interface, audience, reason,
+                    )
+                }
             }
         }
     }

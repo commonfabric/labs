@@ -192,6 +192,20 @@ impl Window {
                     None
                 };
                 let checked = checked.as_ref().unwrap_or(&full);
+                if result.1.map(|f| f.0) != checked.1.map(|f| f.0)
+                    || result.0.is_some() != checked.0.is_some()
+                {
+                    let third = compute(None);
+                    eprintln!(
+                        "LOADS page differs: narrowed {:?} {}, full {:?} {}, full again {:?} {}",
+                        result.1,
+                        result.0.is_some(),
+                        checked.1,
+                        checked.0.is_some(),
+                        third.1,
+                        third.0.is_some()
+                    );
+                }
                 assert_eq!(
                     result.1.map(|f| f.0),
                     checked.1.map(|f| f.0),
