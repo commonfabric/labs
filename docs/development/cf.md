@@ -290,6 +290,12 @@ cf read "$app/count"
   that stays beside it. The record describes one working copy:
   keep it out of version control, and keep it with the source and lock when you
   move them. A lock whose lineage the space does not hold makes a first save.
+- When a save with a recorded or given revision ends without an answer, for
+  example because the client stopped waiting, repeat the command. Within the
+  retry window it finds the same save in the journal, sends that again and
+  returns its result, so a save that the server did finish is not refused for
+  the revision that it raised itself. A save with other source or options, with
+  `--first` or with `--event-id` is a new one.
 - When the space holds the lineage and there is no record, for example because
   the lock came from version control, `save` and `check` are refused with class
   `guard` and no `revision`. After either `guard` refusal over a revision, find
