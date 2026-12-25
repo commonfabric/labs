@@ -295,9 +295,10 @@ impl Service {
             .collect::<Result<Vec<Method>, _>>()
             .map_err(|_| "A name in \"methods\" is not an HTTP method")?;
         let response_headers = self.response_headers;
-        let lower = (response_headers.iter().flatten())
-            .map(|name| name.to_ascii_lowercase())
-            .collect::<BTreeSet<_>>();
+        let lower = response_headers.as_ref().map(|names| {
+            let lower = names.iter().map(|name| name.to_ascii_lowercase());
+            lower.collect::<BTreeSet<_>>()
+        });
         // A page can only read, and reading twice is the same as reading once.
         let (repeatable, idempotent) = match self.kind {
             Kind::Model => (true, true),
@@ -317,7 +318,7 @@ impl Service {
         if limits.max_requests == 0 {
             return Err("The limit \"max_requests\" must not be 0".into());
         }
-        let sink_id = service_id(name, self.kind.name(), &lower);
+        let sink_id = service_id(name, self.kind.name(), lower.as_ref());
         let spec = SinkSpec {
             sink_id,
             integrity: vec![answered_by(name)],
@@ -493,8 +494,10 @@ mod tests {
         post["kind"] = json!("post");
         assert_ne!(first, id("one", post));
         let mut headers = http(1);
-        headers["response_headers"] = json!(["ETag"]);
-        assert_ne!(first, id("one", headers));
+        for names in [json!([]), json!(["ETag"])] {
+            headers["response_headers"] = names;
+            assert_ne!(first, id("one", headers.clone()));
+        }
     }
 
     /// A pattern writes `fetch({ sink: "hook", method: "POST", url: "/", body })`.

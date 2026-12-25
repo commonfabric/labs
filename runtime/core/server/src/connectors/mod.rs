@@ -107,8 +107,9 @@ pub trait Connector {
 /// Identifies a service in the stored requests of a space. The address is not a
 /// part, so a request that waits goes to the new one after the operator changes
 /// it, and one that was answered is not sent again. A service that is not the
-/// same any more needs another name.
-pub fn service_id(name: &str, kind: &str, response_headers: &BTreeSet<String>) -> SinkId {
+/// same any more needs another name. Without `response_headers` the service has
+/// the ones of its kind.
+pub fn service_id(name: &str, kind: &str, response_headers: Option<&BTreeSet<String>>) -> SinkId {
     let parts = (name, kind, response_headers);
     let bytes = serde_json::to_vec(&parts).expect("the parts of a service are text");
     commonfabric_core_ir::bundle::content_hash(&[b"service\0".as_slice(), &bytes].concat())
