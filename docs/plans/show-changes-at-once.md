@@ -20,15 +20,36 @@ they were made.
 | Step | Today | After the step |
 | --- | --- | --- |
 | 0. A sign | A press on most controls changes nothing until the answer | After 150 ms the pressed control pulses until the answer, in every pattern |
-| 1. Rows of a short list | The server computes every list | Nothing new. The page of a short list needs fewer bytes |
+| 1. Rows of a short list | The server computes every list. A choice of this tab, such as the selected row, also waits | A choice of this tab shows at once, except inside the rows of a list. The page of a short list needs fewer bytes |
 | 2. Choices, ticks, new and removed rows | A tick changes the box, and the page still says "1 left, 0 done". "Edit" on a row waits | The row, the count, the list and the editor change at once |
 | 3. New rows with a time | The row appears with the answer | The row appears at once. Its time can change by some seconds with the answer |
 | 4. Handlers that read a whole list | "Clear completed" waits | It shows at once if the page holds the whole list |
 | 5. Long lists: Topics, chats | Almost everything waits | Steps 2 and 3 work for the rows that are shown |
 
-Only steps 1 and 2 together show a person something. A slow connection makes
-every step more visible. With the server nearby, they save one round trip and
-the server's own time.
+A change of stored rows, such as a tick, shows at once only with steps 1 and 2
+together. A choice of this tab needs only step 1, because the browser runs its
+handler already. A slow connection makes every step more visible. With the
+server nearby, they save one round trip and the server's own time.
+
+Fourteen example pages with real data have 44 presses. On 31 of them the
+handler changes only this tab or this person's session, and the page waits
+because it holds finished views. On 13 of these 31 the press also changes a part
+of the page that reads no list.
+
+A trial with small patterns on a root page shows what step 1 can give. There the
+browser holds the rows:
+
+| What depends on the choice | Before the answer |
+| --- | --- |
+| A text beside the buttons | Complete |
+| The same, on a page with a title | Nothing. The title makes the page a finished view |
+| A text beside the buttons, and a mark in each row of a list | The text. The marks come with the answer |
+| A mark in each row, where each row is an embedded pattern that gets plain values | Complete |
+| The same, beside an embedded pattern that gets the whole list | Nothing |
+| A text, where the buttons are in an embedded pattern | Nothing |
+
+So marks inside the rows of a list need step 2 as well, and the last two cases
+need the embedded patterns to be decided one by one.
 
 ## Why the page waits
 
