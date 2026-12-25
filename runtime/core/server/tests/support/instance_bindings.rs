@@ -1964,11 +1964,8 @@ pub(super) async fn link(
     source: FieldSource,
     n: u8,
 ) -> FrameMessage {
-    let local = *page
-        .fields
-        .values()
-        .find_map(|fields| fields.active.get("title"))
-        .unwrap();
+    let state = page.relations.active["entry#Page/PerSpace"];
+    let local = page.fields[&state].active["title"];
     let field = Value::Int(source.field.into());
     let link = Value::Record(
         [

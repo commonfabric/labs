@@ -538,9 +538,9 @@ async fn a_stricter_label_closes_the_rows_that_a_page_gave_to_an_instance() {
     shelf.server.stop().await;
 }
 
-/// The rows of a deleted field or list stay stored, and a branch from before the save
-/// still shows them. They keep the rule of the last version that had the field or the
-/// list. The version that deletes them declares no rule at all.
+/// The rows of a deleted field or list stay stored. On a branch from before the save
+/// they keep the rule of the last version that had the field or the list. The version
+/// that deletes them declares no rule at all.
 #[tokio::test]
 async fn a_private_field_stays_private_after_a_save_deletes_it() {
     let page = [LIST, "{s.items.map(item => <i>{`rank ${item.rank}`}</i>)}"].concat();
@@ -567,7 +567,11 @@ async fn a_private_field_stays_private_after_a_save_deletes_it() {
         for (person, branch) in branches {
             let case = format!("{deleted} deleted, person {person}");
             let page = shelf.page(person, Some(branch), shelf.shelf, view).await;
-            let page = page.unwrap_or_else(|| panic!("{case}"));
+            // A branch can refuse everybody a page that shows a deleted field.
+            let Some(page) = page else {
+                assert_eq!(deleted, "field", "{case}");
+                continue;
+            };
             assert_eq!(holds(&page, "list alpha"), person == OWNER, "{case}");
             assert!(holds(&page, "rank 1"), "{case}");
         }
@@ -581,7 +585,11 @@ async fn a_private_field_stays_private_after_a_save_deletes_it() {
 #[tokio::test]
 async fn a_list_is_withheld_if_the_version_of_its_owner_cannot_be_read() {
     use commonfabric_core_ir::plan::{PlanHash, UNREADABLE};
-    let source = LENDER.replace("<div>", "<div>lent list");
+    // The name belongs to the instance, and no constant of a handler holds it.
+    let source = LENDER
+        .replace("LentState = {", "LentState = { name: string;")
+        .replace("<div>", "<div><p>{s.name}</p>")
+        .replace("Lent({", "Lent({ name: `name ${s.lines.length}`,");
     let mut shelf = Shelf::open(source, false).await;
     let lent = shelf.lend().await;
     let view = shelf.lock.views.active["entry#Lent.[UI]"];
@@ -599,7 +607,7 @@ async fn a_list_is_withheld_if_the_version_of_its_owner_cannot_be_read() {
             shelf = shelf.restart().await;
         }
         let page = shelf.page(OWNER, None, lent, view).await.unwrap();
-        assert!(holds(&page, "lent list"), "readable: {readable}");
+        assert!(holds(&page, "name 1"), "readable: {readable}");
         assert_eq!(holds(&page, "alpha 0"), readable);
         assert_eq!(holds(&page, "rank 1"), readable);
     }

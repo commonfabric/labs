@@ -346,7 +346,10 @@ impl Snapshot<'_> {
     }
 
     /// Returns the versions that a lineage ran before the last installation of
-    /// `plan`, the latest first (LIFE-62).
+    /// `plan`, the latest first (LIFE-62). Versions from before the space kept a
+    /// history are not among them. No reader rule is lost with them: a save of that
+    /// time could make the label of stored rows stricter only by writing it into the
+    /// rows, and the history has every later save.
     pub fn versions_before(&self, lineage: LineageId, plan: PlanHash) -> Result<Vec<PlanHash>> {
         if !has_history(self.db())? {
             return Ok(vec![]);
