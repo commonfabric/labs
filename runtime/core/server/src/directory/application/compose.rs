@@ -1028,6 +1028,8 @@ impl Live {
             );
             // The provider can have read other instances of this space.
             dependencies.append(&mut worker.read_back.take());
+            // Its own ones are behind its published head, which is observed below.
+            live.application.read_back.take();
             // Loading a cold relation can republish the same batch. Record
             // the resulting head while we still own the provider turn.
             self.observe(address.space)?;
