@@ -3043,27 +3043,29 @@ impl Execution<'_> {
                     {
                         continue;
                     }
-                    let projected = projected
-                        .ok_or_else(|| live.unprojected(target))
-                        .and_then(|projected| projected.map_err(|_| ReasonClass::Invalid));
-                    if let Err(class) = projected {
-                        if let Some((world, observed, missing)) = before {
-                            host.world = world;
-                            self.application.observed.replace(observed);
-                            self.application.remote.borrow_mut().missing = missing;
-                            continue;
-                        }
-                        // Only a handler that reads what a lookup found needs it
-                        // (LANG-114).
-                        if wished {
-                            let edge = (id, interface, audience);
-                            let reason = live.absence(target);
-                            live.without_projection(&mut host.world, plan, edge, target, reason);
-                            continue;
-                        }
-                        self.application.remote.borrow_mut().missing.clear();
-                        return Err(class);
+                    if matches!(projected, Some(Ok(_))) {
+                        continue;
                     }
+                    if let Some((world, observed, missing)) = before {
+                        host.world = world;
+                        self.application.observed.replace(observed);
+                        self.application.remote.borrow_mut().missing = missing;
+                        continue;
+                    }
+                    // Only a handler that reads what a lookup found needs it
+                    // (LANG-114).
+                    if wished {
+                        let edge = (id, interface, audience);
+                        let reason = live.absence(target);
+                        live.without_projection(&mut host.world, plan, edge, target, reason);
+                        continue;
+                    }
+                    self.application.remote.borrow_mut().missing.clear();
+                    // The whole event waits for a closed space from here on.
+                    return Err(match projected {
+                        Some(_) => ReasonClass::Invalid,
+                        None => live.unprojected(target),
+                    });
                 }
                 if self.application.awaits_image() {
                     return Err(ReasonClass::Unavailable);
