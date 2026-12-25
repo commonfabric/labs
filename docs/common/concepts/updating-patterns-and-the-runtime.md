@@ -249,14 +249,14 @@ they exist:
   stored plans out of it (`predecessor` in `runtime/core/verify/src/plan/`)
   where an upgrade does not rely on it. An upgrade also checks the plan that it
   replaces (LIFE-98).
-- If installed patterns should get a compiler fix without a save, add the version
-  that brought it to `INSTALLED_FIXES` in `runtime/core/compiler/src/version.rs`,
-  once the fix is on `main`. Say what a plan from before it lacks. The reason has
-  to be a wrong result, or a saving that you measured on installed patterns.
-  Every pattern from before the fix is then compiled once, and an open page of
-  one whose plan changes loads again. If
-  one form of plan is wrong and most plans do not have it, name the form in
-  `outdated()` in `runtime/core/exec/src/space_instance/recompile.rs` instead.
+- If installed patterns should get a compiler fix without a save, wait until the
+  fix is on `main`, and add its version to `INSTALLED_FIXES` in
+  `runtime/core/compiler/src/version.rs`. Say what a plan from before it lacks.
+  The reason has to be a wrong result, or a saving that you measured on
+  installed patterns. Every pattern from before the fix is then compiled once,
+  and an open page of one whose plan changes loads again. If one form of plan is
+  wrong and most plans do not have it, name the form in `outdated()` in
+  `runtime/core/exec/src/space_instance/recompile.rs` instead.
 - Do not build a stricter rule as a stand-in for the missing parts.
 
 Four cases still have no solution. An owner's save does not help in the
