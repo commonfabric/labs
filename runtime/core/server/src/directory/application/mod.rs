@@ -16,9 +16,11 @@ pub(super) use context::Edit;
 mod event;
 pub(super) use event::calls::{Answer, Delivered, Delivery};
 pub(crate) mod exports;
+mod lookups;
 mod member;
 pub(super) use member::Members;
 mod root;
+pub(crate) use root::{queried, wished};
 mod subscription;
 use crate::exec_core::cursor;
 pub(crate) use cursor::prediction_windows;
@@ -119,6 +121,8 @@ pub(super) struct Worker {
     pub sources: RefCell<BTreeMap<super::SpaceId, super::create::Turn>>,
     pub observed: RefCell<BTreeMap<super::SpaceId, compose::Observation>>,
     pub foreign: RefCell<compose::ForeignReads>,
+    /// The spaces behind the root of another space that lookups of a person read.
+    pub passed: RefCell<lookups::Sources>,
     pub leases: BTreeMap<crate::exec_core::Target, super::SpaceId>,
     pub catalog_edges: BTreeMap<super::SpaceId, super::catalog::EdgeKind>,
     pub watching: std::collections::BTreeSet<super::SpaceId>,
@@ -411,6 +415,7 @@ impl Worker {
             sources: Default::default(),
             observed: Default::default(),
             foreign: Default::default(),
+            passed: Default::default(),
             leases: Default::default(),
             catalog_edges: Default::default(),
             watching: Default::default(),
@@ -557,6 +562,7 @@ struct Projection {
     session: BrowserSession,
     world: World,
     home_inputs: BTreeMap<InputId, commonfabric_core_exec::Datum>,
+    homes: crate::exec_core::roots::WishInputs,
     labels: LabelDictionary,
     classes: LabelStore,
     positions: Positions,
@@ -728,7 +734,7 @@ impl Live {
             installed,
             skip,
             &mut LabelDictionary::new(),
-            &Trail::new(instance),
+            &Trail::page(instance),
         )
     }
 
@@ -756,7 +762,7 @@ impl Live {
             &mut LabelDictionary::new(),
             named,
         )?;
-        self.compose_projection(peer, installed, skip, current, &Trail::new(instance))
+        self.compose_projection(peer, installed, skip, current, &Trail::page(instance))
     }
 }
 
@@ -814,9 +820,10 @@ impl Offer {
             // To its readers a root that does not run is as if removed (LIFE-98).
             return Some(Self::NoRoot);
         }
+        // A spread can pass on what the plan does not declare.
         let missing = plan.is_some_and(|plan| {
             let mut outputs = plan.interface.outputs.values();
-            outputs.all(|output| output.name.current != *name)
+            plan.interface.delegate.is_none() && outputs.all(|output| output.name.current != *name)
         });
         Some(if missing {
             Self::Missing(root.id)
@@ -1928,7 +1935,7 @@ impl Execution<'_> {
             && inputs::member_input(plan).is_none()
             && rows.len() <= 4096;
         let mut requests = None;
-        let (page, world, origins, home_inputs) = if direct {
+        let (page, world, origins, home_inputs, homes) = if direct {
             (
                 Some(crate::exec_core::window::Inputs {
                     rows,
@@ -1937,6 +1944,7 @@ impl Execution<'_> {
                 World::default(),
                 BTreeMap::new(),
                 BTreeMap::new(),
+                Default::default(),
             )
         } else {
             let mut world = client::materialize(&policy, plan, rows, labels, &classes).ok()?;
@@ -2126,7 +2134,7 @@ impl Execution<'_> {
                 policy.access.facts.push(fact.clone());
                 policy.access.display.push(fact);
             }
-            (None, world, origins, home_inputs)
+            (None, world, origins, home_inputs, fallback)
         };
         if !mounted.sites.is_empty() {
             mounted.classes = classes;
@@ -2158,6 +2166,7 @@ impl Execution<'_> {
             classes: store,
             session,
             home_inputs,
+            homes,
             dependencies,
             omissions: Default::default(),
             positions,

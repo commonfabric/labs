@@ -84,6 +84,23 @@ pub(super) struct Read<'a> {
 }
 
 impl Read<'_> {
+    pub(super) fn lookups<'a>(
+        &'a self,
+        visible: &'a dyn Fn(Id) -> bool,
+        depth: usize,
+    ) -> passed_on::Lookups<'a, 'a> {
+        passed_on::Lookups {
+            host: self.host,
+            actor: self.actor,
+            browser: self.session,
+            labels: self.labels,
+            source: columns::Source::Store(self.store),
+            visible,
+            time: self.policy.time,
+            depth,
+        }
+    }
+
     pub(super) fn release_links(
         &self,
         plan: &ExecutablePlan,
@@ -518,6 +535,18 @@ impl Read<'_> {
                 row.fields.insert(field.field, value);
             }
             let (session, display) = checked(self.policy.session(self.session, 0, dictionary))?;
+            let visible =
+                |id| crate::describe::visible(self.store, self.actor.principal, self.labels, id);
+            let wishes = demand.wishes.clone();
+            self.lookups(&visible, 0).supply(
+                &homes,
+                plan,
+                |id| wishes.contains(id),
+                world,
+                dictionary,
+                worlds,
+                Some(&mut *demand),
+            );
             let supplied = homes.bind_selected(
                 verified,
                 world,

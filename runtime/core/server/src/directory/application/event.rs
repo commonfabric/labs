@@ -2594,7 +2594,8 @@ impl Execution<'_> {
             policy,
             session,
             mut world,
-            home_inputs,
+            mut home_inputs,
+            homes,
             mut external_fields,
             mut borrowed,
             mut labels,
@@ -2610,6 +2611,29 @@ impl Execution<'_> {
         }
         if let Some(peer) = peer {
             let changed = prefix.is_some_and(|rows| !rows.is_empty());
+            let read = super::wished(plan, definition).collect();
+            let supplied = self
+                .supply_event(
+                    peer,
+                    (instance, installed),
+                    &read,
+                    &homes,
+                    changed,
+                    &mut world,
+                    &mut labels,
+                )
+                .ok_or(ReasonClass::Invalid)?;
+            if supplied && homes.needs_binding() {
+                let (caller, _) = policy.session(&session, 0, &labels)?;
+                let inputs = homes.bind(
+                    &installed.plan.verified(),
+                    &mut world,
+                    &caller,
+                    &self.application.identity,
+                    &mut labels,
+                );
+                home_inputs.extend(inputs.map_err(|_| ReasonClass::Policy)?);
+            }
             self.attach_root(
                 peer,
                 (instance, installed),
@@ -3478,7 +3502,7 @@ impl Execution<'_> {
             let destination = provider.declaration();
             let mut recipient = live
                 .execution()
-                .composed(peer, forwarded, false, &mut labels, &Trail::new(id))
+                .composed(peer, forwarded, false, &mut labels, &Trail::page(id))
                 .ok_or(ReasonClass::Policy)?;
             let mut frame = recipient.frame(forwarded.hash).ok_or(ReasonClass::Policy)?;
             if let Input::Call(call) = input {

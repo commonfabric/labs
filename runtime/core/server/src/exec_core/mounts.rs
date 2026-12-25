@@ -1149,6 +1149,16 @@ impl Source for Windows<'_, '_> {
             self.demand,
             true,
         );
+        let lookups = read.lookups(&visible, trail.depth());
+        lookups.supply(
+            &homes,
+            &verified,
+            |_| true,
+            &mut world,
+            &mut labels,
+            self.worlds,
+            Some(self.demand),
+        );
         homes
             .bind(&verified, &mut world, &session, read.identity, &mut labels)
             .ok()?;
@@ -1182,6 +1192,9 @@ impl Source for Windows<'_, '_> {
         labels: &mut LabelDictionary,
     ) -> Option<()> {
         let read = self.read;
+        let visible =
+            |id| crate::describe::visible(read.store, read.actor.principal, read.labels, id);
+        let worlds = &mut *self.worlds;
         let supplied = read
             .roots
             .look_up(
@@ -1194,6 +1207,18 @@ impl Source for Windows<'_, '_> {
                 labels,
                 read.policy.time,
                 self.demand,
+                |homes, world, labels, demand| {
+                    // A part can show the page that it is on.
+                    read.lookups(&visible, 0).supply(
+                        homes,
+                        part,
+                        |id| open.contains(id),
+                        world,
+                        labels,
+                        worlds,
+                        Some(demand),
+                    );
+                },
             )
             .ok()?;
         let bindings = Default::default();

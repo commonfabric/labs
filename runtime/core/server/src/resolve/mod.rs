@@ -68,6 +68,11 @@ impl<'a> PathReader<'a> {
         self
     }
 
+    /// The wrappers that the paths of this reader have gone through.
+    pub(crate) fn passed(&self) -> Vec<Identifier> {
+        self.steps.borrow().keys().copied().collect()
+    }
+
     /// The label of an input, if this person may read it: the audiences of its
     /// policies and the class of the stored reference. The flag tells whether to
     /// follow the reference. They may read nothing through one whose class they may

@@ -515,6 +515,70 @@ impl LinkReads {
     fn absence(&self, directory: &Shared, target: &ExternalInstance) -> UnavailableReason {
         self.remote.absence(directory, target, &self.busy)
     }
+
+    /// Runs `read` in the space of `turn` for a read of the space `reader`, and
+    /// records the sources that it consults for `wrapper`, a session and the
+    /// handle that it read through. Returns the result and whether every source
+    /// was free and showed one cut, or `None` if the space is not loaded.
+    fn lend<T>(
+        &mut self,
+        directory: &Shared,
+        reader: SpaceId,
+        wrapper: (SpaceId, SpaceId),
+        turn: &super::create::Turn,
+        read: impl FnOnce(&Live) -> T,
+    ) -> Option<(T, bool)> {
+        let live = turn.slot.live.as_deref()?;
+        // Both the primary projection and inherited owners can consult
+        // another space. Return their exact observations to the reader.
+        let worker = &live.application;
+        let previous = worker.observed.take();
+        let mut attempt = super::application::Attempt::default();
+        attempt.swap(worker);
+        let reserved = worker.sources.replace(std::mem::take(&mut self.reserved));
+        let path = worker.held.replace(vec![reader]);
+        let cuts = worker.cuts.take();
+        let touched = std::mem::take(&mut self.remote.touched);
+        worker.remote.replace(std::mem::take(&mut self.remote));
+        let result = read(live);
+        self.reserved.extend(worker.sources.replace(reserved));
+        worker.held.replace(path);
+        worker.cuts.replace(cuts);
+        self.remote = worker.remote.take();
+        let images = std::mem::replace(&mut self.remote.touched, touched);
+        self.remote.touched.extend(&images);
+        let observed = worker.observed.replace(previous);
+        attempt.swap(worker);
+        let sources = self.upstream.entry(wrapper).or_default();
+        sources.extend(observed.keys().copied());
+        sources.extend(attempt.all());
+        sources.extend(&attempt.busy);
+        sources.extend(images);
+        sources.remove(&reader);
+        let mut ready = attempt.busy.is_empty();
+        self.busy
+            .extend(attempt.obstacles().filter(|&s| s != reader));
+        for (space, cut) in observed {
+            if cut.cut.image().is_some() {
+                continue;
+            }
+            if let Some(head) = cut.cut.head()
+                && self
+                    .observed
+                    .get(&space)
+                    .is_none_or(|prior| Arc::ptr_eq(prior, &head))
+            {
+                ready &= !self
+                    .remote
+                    .contradicts(directory.remote.as_ref(), &head.basis());
+                self.observed.insert(space, head);
+            } else {
+                self.busy.insert(space);
+                ready = false;
+            }
+        }
+        Some((result, ready))
+    }
 }
 
 #[tokio::test]
@@ -877,72 +941,24 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         let Some(turn) = reads.target(&directory, target.space) else {
             return Ok(Err(reads.absence(&directory, &target)));
         };
-        let Some(remote) = turn.slot.live.as_ref() else {
-            return refused;
-        };
-        // Both the primary projection and inherited owners can consult
-        // another space. Return their exact observations to the reader.
-        let worker = &remote.application;
-        let previous = worker.observed.take();
-        let mut attempt = super::application::Attempt::default();
-        attempt.swap(worker);
-        let reserved = worker.sources.replace(std::mem::take(&mut reads.reserved));
-        let path = worker.held.replace(vec![self.space]);
-        let cuts = worker.cuts.take();
-        let touched = std::mem::take(&mut reads.remote.touched);
-        worker.remote.replace(std::mem::take(&mut reads.remote));
-        let result = remote.project_external_handle(
-            &peer,
-            reader,
-            world,
-            session,
-            (handle, interface, audience),
-            target,
-            labels,
-        );
-        reads.reserved.extend(worker.sources.replace(reserved));
-        worker.held.replace(path);
-        worker.cuts.replace(cuts);
-        reads.remote = worker.remote.take();
-        let images = std::mem::replace(&mut reads.remote.touched, touched);
-        reads.remote.touched.extend(&images);
-        let observed = worker.observed.replace(previous);
-        attempt.swap(worker);
+        let wrapper = (peer.id, *handle.as_bytes());
+        let read = reads.lend(&directory, self.space, wrapper, &turn, |remote| {
+            remote.project_external_handle(
+                &peer,
+                reader,
+                world,
+                session,
+                (handle, interface, audience),
+                target,
+                labels,
+            )
+        });
         if held {
             reads.reserved.insert(target.space, turn);
         }
-        let sources = reads
-            .upstream
-            .entry((peer.id, *handle.as_bytes()))
-            .or_default();
-        sources.extend(observed.keys().copied());
-        sources.extend(attempt.all());
-        sources.extend(&attempt.busy);
-        sources.extend(images);
-        sources.remove(&self.space);
-        let mut ready = attempt.busy.is_empty();
-        reads
-            .busy
-            .extend(attempt.obstacles().filter(|&s| s != self.space));
-        for (space, cut) in observed {
-            if cut.cut.image().is_some() {
-                continue;
-            }
-            if let Some(head) = cut.cut.head()
-                && reads
-                    .observed
-                    .get(&space)
-                    .is_none_or(|prior| Arc::ptr_eq(prior, &head))
-            {
-                ready &= !reads
-                    .remote
-                    .contradicts(directory.remote.as_ref(), &head.basis());
-                reads.observed.insert(space, head);
-            } else {
-                reads.busy.insert(space);
-                ready = false;
-            }
-        }
+        let Some((result, ready)) = read else {
+            return refused;
+        };
         match result {
             Some(Ok(expiry)) if ready => Ok(Ok((target, expiry))),
             Some(Err(error)) => Ok(Err(failure(&*error))),
@@ -950,6 +966,76 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             _ if !ready => Ok(Err(UnavailableReason::Syncing)),
             _ => Ok(Err(reads.absence(&directory, &target))),
         }
+    }
+
+    fn look_up(
+        &self,
+        (space, root): (SpaceId, SpaceId),
+        name: &commonfabric_core_ir::plan::Text,
+        labels: &mut commonfabric_core_kernel::LabelDictionary,
+        display: bool,
+    ) -> Option<crate::exec_core::passed_on::Found> {
+        use commonfabric_core_exec::wish::Unavailable;
+        let unread = |reason| crate::exec_core::passed_on::Found {
+            supplied: Err(reason),
+            root,
+            expiry: Default::default(),
+        };
+        let withheld = Some(unread(Unavailable::Withheld));
+        let Some(peer) = self.peer.upgrade() else {
+            return withheld;
+        };
+        if !peer.active()
+            || space == self.space
+            || !peer.verified.covers(&self.space)
+            || !peer.verified.covers(&space)
+            || peer.verified.live(crate::lifecycle::now()).is_err()
+        {
+            return withheld;
+        }
+        let Some(directory) = self.directory.upgrade() else {
+            return withheld;
+        };
+        let mut reads = self.reads.lock().unwrap();
+        // The root is a direct dependency even when the first acquire needs a
+        // retry.
+        let wrapper = (peer.id, root);
+        reads.upstream.entry(wrapper).or_default().insert(space);
+        reads.remote.begin(&peer, display);
+        // No server has the root of a home that another server holds.
+        if directory.elsewhere(space) {
+            return withheld;
+        }
+        let held = reads.reserved.contains_key(&space);
+        let Some(turn) = reads.target(&directory, space) else {
+            let busy = reads.busy.contains(&space);
+            return if busy {
+                Some(unread(Unavailable::Syncing))
+            } else {
+                withheld
+            };
+        };
+        let read = reads.lend(&directory, self.space, wrapper, &turn, |live| {
+            live.passed_output(
+                &peer,
+                name,
+                Some(super::views::members_label(live)),
+                labels,
+                &mut Default::default(),
+                &super::application::Trail::outside(),
+            )
+        });
+        if held {
+            reads.reserved.insert(space, turn);
+        }
+        let Some((found, ready)) = read else {
+            return withheld;
+        };
+        let mut found = found?;
+        if !ready {
+            found.supplied = Err(Unavailable::Syncing);
+        }
+        Some(found)
     }
 }
 

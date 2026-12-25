@@ -72,8 +72,20 @@ pub(crate) trait DirectoryLinks: Send + Sync {
     > {
         Ok(Err(UnavailableReason::Refused))
     }
+    /// Reads the output `name` of the root of another space, given as the space
+    /// and its root, if that root passes the output on from another instance.
+    fn look_up(
+        &self,
+        _root: ([u8; 32], [u8; 32]),
+        _name: &Text,
+        _labels: &mut commonfabric_core_kernel::LabelDictionary,
+        _display: bool,
+    ) -> Option<passed_on::Found> {
+        None
+    }
 }
 pub use links::{LinkResolver, LinkWindow};
+pub(crate) mod passed_on;
 mod projection;
 pub(crate) use projection::restore_editor;
 mod provider;
@@ -1184,7 +1196,7 @@ impl BrowserBindings {
             None,
             0,
         )?;
-        let projection = &mut *guard;
+        let (projection, worlds) = guard.split();
         self.roots
             .check_local(actor, labels, projection.classes.keys().copied())?;
         self.bind_local_roles(
@@ -1289,6 +1301,36 @@ impl BrowserBindings {
             };
             return Ok(result);
         }
+        let wished = {
+            use crate::directory::application::{queried, wished};
+            let handler = plan.handlers.get(&handler);
+            let held = handler
+                .into_iter()
+                .flat_map(|handler| wished(plan, handler));
+            let asked = rule.into_iter().flat_map(|rule| queried(plan, rule.query));
+            held.chain(asked).collect::<BTreeSet<_>>()
+        };
+        let lookups = passed_on::Lookups {
+            host: self,
+            actor,
+            browser: &browser(&self.connections, actor),
+            labels,
+            source: columns::Source::Overlay(overlay),
+            visible: &|id| {
+                crate::describe::visible_in(overlay.durable_snapshot(), actor.principal, labels, id)
+            },
+            time: policy.time,
+            depth: 0,
+        };
+        lookups.supply(
+            &homes,
+            plan,
+            |id| wished.contains(id),
+            world,
+            dictionary,
+            worlds,
+            None,
+        );
         let mut home_inputs = homes.bind(
             &verified,
             world,

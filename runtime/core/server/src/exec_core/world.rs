@@ -51,6 +51,7 @@ pub struct Worlds {
     entries: BTreeMap<(Viewer, Option<SessionId>), Box<Projection>>,
     clock: u64,
     touched: BTreeSet<StoredKey>,
+    pub(super) supplying: super::passed_on::Path,
 }
 
 // Keep only decoded storage rows. Every read still seeks the live prefix,

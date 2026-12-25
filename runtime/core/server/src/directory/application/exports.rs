@@ -254,6 +254,11 @@ impl SourceRead<'_> {
             .foreign
             .borrow_mut()
             .retain(|(peer, ..), _| *peer != self.peer.id);
+        self.live
+            .application
+            .passed
+            .borrow_mut()
+            .retain(|(peer, _), _| *peer != self.peer.id);
         let read = isolated.finish();
         let (mut fields, expiry) = match projected {
             Some(projected) => projected,

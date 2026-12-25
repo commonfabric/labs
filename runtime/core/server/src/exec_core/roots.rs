@@ -326,7 +326,7 @@ impl WishInputs {
     }
 
     /// The space that a wish reads, and the root there that supplies it.
-    fn source<'a>(
+    pub(super) fn source<'a>(
         &'a self,
         roots: &'a Roots,
         actor: ActingSession,
@@ -334,16 +334,24 @@ impl WishInputs {
     ) -> ([u8; 32], Option<&'a Arc<Snapshot>>) {
         match wish.source {
             WishSource::Space => (roots.space, roots.local.get(&actor.principal.0)),
-            WishSource::Home => {
-                let root = self.home(&wish.name);
-                let profile = self.profile.as_ref().map(|(_, profile)| profile);
-                let person = match (root, profile) {
-                    (Some(root), Some(profile)) if Arc::ptr_eq(root, profile) => actor.principal,
-                    _ => self.person.unwrap_or(actor.principal),
-                };
-                (person.0, root)
-            }
+            WishSource::Home => self.home_source(actor.principal, &wish.name),
         }
+    }
+
+    /// The home that a lookup of `name` by `actor` reads, and the root there that
+    /// supplies it.
+    pub(crate) fn home_source(
+        &self,
+        actor: PrincipalId,
+        name: &Text,
+    ) -> ([u8; 32], Option<&Arc<Snapshot>>) {
+        let root = self.home(name);
+        let profile = self.profile.as_ref().map(|(_, profile)| profile);
+        let person = match (root, profile) {
+            (Some(root), Some(profile)) if Arc::ptr_eq(root, profile) => actor,
+            _ => self.person.unwrap_or(actor),
+        };
+        (person.0, root)
     }
 
     /// The end of the period that the time inputs of the Home exports hold
@@ -412,6 +420,9 @@ impl WishInputs {
                 .iter()
                 .filter(|(id, _)| selected.is_none_or(|ids| ids.contains(id)))
         };
+        for (&input, _) in inputs() {
+            world.wishes.release(plan.hash(), input);
+        }
         let mut values = BTreeMap::new();
         let mut withheld = vec![];
         // A versioned refusal takes precedence over the materializable
@@ -949,6 +960,23 @@ impl Snapshot {
         ProviderExpiry::views(plan, export.map(|(id, _)| id), now)
     }
 
+    pub(crate) fn instance(&self) -> [u8; 32] {
+        self.policy.instance
+    }
+
+    /// Whether the output `name` can come from another instance. The snapshot
+    /// has no lock, so this counts each input without a column or a lookup of
+    /// its own as a member of an instance.
+    pub(crate) fn may_pass_on(&self, name: &Text) -> bool {
+        let plan = wish::Root::plan(self);
+        !self.refused.contains(name)
+            && composition::passes_on(&plan, name, |input| {
+                let own =
+                    |def: &InputDef| def.wish.is_some() || self.policy.inputs.contains_key(input);
+                plan.inputs.get(input).is_none_or(|def| !own(def))
+            })
+    }
+
     pub(crate) fn exports(&self, name: &Text) -> bool {
         wish::Root::plan(self)
             .interface
@@ -1195,7 +1223,7 @@ impl Roots {
     }
 
     /// Supplies the wishes `open` of a part, which its page does not bind, and
-    /// records what they read.
+    /// records what they read. `supply` adds the outputs that a root passes on.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn look_up(
         &self,
@@ -1208,6 +1236,7 @@ impl Roots {
         labels: &mut LabelDictionary,
         time: u64,
         demand: &mut Demand,
+        supply: impl FnOnce(&WishInputs, &mut World, &mut LabelDictionary, &mut Demand),
     ) -> HostResult<BTreeMap<InputId, Datum>> {
         let homes = self.designate(actor, part, world);
         for id in open {
@@ -1219,6 +1248,7 @@ impl Roots {
                 }
             }
         }
+        supply(&homes, world, labels, demand);
         homes.bind_selected(part, world, session, identity, labels, Some(open))
     }
 }
@@ -1350,7 +1380,27 @@ impl BrowserBindings {
             .ok_or("Unknown root")?
             .installed
             .verified();
-        self.promote_exports(store, image, &plan, *root.id.as_bytes())
+        self.promote_exports(store, image, &plan, *root.id.as_bytes())?;
+        if self.passes_on_a_lookup(root.plan) {
+            self.promote_instances(image, store, *root.id.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// Whether an installed plan looks up an output that the root, which runs
+    /// `plan`, passes on from another instance.
+    fn passes_on_a_lookup(&self, plan: PlanHash) -> bool {
+        let Some(program) = self.programs.get(&plan) else {
+            return false;
+        };
+        let root = program.declaration();
+        let home = self.principals.contains(&PrincipalId(self.roots.space));
+        let mut assets = self.assets.installed_plans();
+        assets.any(|(_, asset)| {
+            asset.wishes().any(|wish| {
+                (wish.source == WishSource::Space || home) && root.passes_on(&wish.name)
+            })
+        })
     }
 
     pub(super) fn promote_exports(

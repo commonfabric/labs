@@ -675,6 +675,11 @@ impl Subscription {
                 self.upstream.extend(provider.upstream());
             }
         }
+        for ((recipient, home), sources) in live.application.passed.borrow().iter() {
+            if *recipient == peer.id && dependencies.contains(home) {
+                self.upstream.extend(sources);
+            }
+        }
         use crate::exec_core::Target;
         let mut targets = BTreeSet::new();
         if !dependencies.is_disjoint(&live.application.remote_dependencies.borrow()) {

@@ -21,7 +21,7 @@ type MemberText<'a> =
     dyn FnMut(Member, InterfaceId, ExportFieldId, &mut LabelDictionary) -> Option<Datum> + 'a;
 
 /// What one person can reach through the references of an image.
-struct Reach<'a> {
+pub(super) struct Reach<'a> {
     visible: &'a dyn Fn(Id) -> bool,
     /// Whether the existence of an instance has a label of its own. Every
     /// member of a wrapper asks this for the same instances.
@@ -812,7 +812,7 @@ impl BrowserBindings {
     /// this image. A lookup never changes the principal or the reader handle.
     /// An input that the reader may not read ends it. The label of the inputs
     /// that led to the provider belongs to everything that is read from it.
-    fn field_provider<'a>(
+    pub(super) fn field_provider<'a>(
         &'a self,
         mut edge: &'a commonfabric_core_store::instances::InstanceSource,
         token: &str,
@@ -891,7 +891,7 @@ impl BrowserBindings {
         Ok(path.ends(owner))
     }
 
-    fn reach<'a, 'store: 'a>(
+    pub(super) fn reach<'a, 'store: 'a>(
         &'a self,
         actor: ActingSession,
         time: u64,
@@ -928,6 +928,111 @@ impl BrowserBindings {
             labels,
             time,
         }
+    }
+
+    /// Projects a provider under its own policies, with the instances that it
+    /// reads itself. Returns a reason if the actor may not read the provider, or
+    /// if one of its wishes is refused.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(super) fn provider_frame<'w>(
+        &self,
+        plan: &VerifiedPlan<'w>,
+        provider: Id,
+        worlds: &'w mut Worlds,
+        actor: ActingSession,
+        browser: &BrowserSession,
+        time: u64,
+        labels: &LabelStore,
+        source: columns::Source,
+        visible: &dyn Fn(Id) -> bool,
+        mut demand: Option<&mut Demand>,
+        depth: usize,
+    ) -> HostResult<Result<(composition::Frame, world::Projected<'w>, Role), UnavailableReason>>
+    {
+        let instance = *provider.as_bytes();
+        let root = self.root.as_ref().ok_or("Missing image")?;
+        let identity = self.identity.as_ref().ok_or("Missing identity")?;
+        let Some(policy) = self.reader_policy(
+            instance,
+            plan,
+            labels,
+            actor,
+            time.saturating_mul(1000).try_into()?,
+        )?
+        else {
+            return Ok(Err(UnavailableReason::Refused));
+        };
+        let mut guard = worlds.project(
+            plan,
+            self.viewer(actor, instance, source),
+            &policy,
+            labels,
+            root,
+            source.overlay(),
+        )?;
+        self.compose_inputs(
+            &mut guard,
+            actor,
+            browser,
+            &policy,
+            labels,
+            source,
+            visible,
+            demand.as_deref_mut(),
+            depth + 1,
+        )?;
+        let rows = source;
+        let (source, worlds) = guard.split();
+        self.roots
+            .check_local(actor, labels, source.classes.keys().copied())?;
+        let (session, _) = checked(policy.session(browser, 0, &source.dictionary))?;
+        let mut world = source.world.clone();
+        let homes = self.roots.attach(actor, plan, &mut world);
+        if let Some(demand) = demand.as_deref_mut() {
+            demand
+                .expiry
+                .include(ProviderExpiry::plan(plan, policy.time));
+            demand.expiry.include(source.next_expiry(policy.time));
+            homes.track(&self.roots, actor, plan, &policy, demand, true);
+        }
+        let lookups = passed_on::Lookups {
+            host: self,
+            actor,
+            browser,
+            labels,
+            source: rows,
+            visible,
+            time: policy.time,
+            depth: depth + 1,
+        };
+        lookups.supply(
+            &homes,
+            plan,
+            |_| true,
+            &mut world,
+            &mut source.dictionary,
+            worlds,
+            demand.as_deref_mut(),
+        );
+        if let Err(error) = homes.bind(plan, &mut world, &session, identity, &mut source.dictionary)
+        {
+            // A refused wish withdraws this provider. The caller continues with
+            // the others, so that the consumer can recover in any order.
+            if demand.is_some() && error.is::<roots::WishRefused>() {
+                return Ok(Err(UnavailableReason::Refused));
+            }
+            return Err(error);
+        }
+        let frame = composition::Frame::directory(
+            plan.hash(),
+            provider,
+            browser.clone(),
+            session,
+            world,
+            root.positions().space_position,
+        );
+        let role = policy.viewer_role.ok_or("Missing reader role")?;
+        Ok(Ok((frame, guard, role)))
     }
 
     /// Follows authenticated input edges in the reader's image. The provider
@@ -1187,79 +1292,30 @@ impl BrowserBindings {
                     continue;
                 };
                 let plan = provider.declaration().plan;
-                let Some(nested) = self.reader_policy(
-                    edge.instance,
+                let framed = self.provider_frame(
                     &plan,
-                    labels,
-                    actor,
-                    policy.time.saturating_mul(1000).try_into()?,
-                )?
-                else {
-                    unavailable(parent)?;
-                    continue;
-                };
-                let mut guard = worlds.project(
-                    &plan,
-                    self.viewer(actor, edge.instance, source),
-                    &nested,
-                    labels,
-                    root,
-                    source.overlay(),
-                )?;
-                self.compose_inputs(
-                    &mut guard,
+                    provider_id,
+                    worlds,
                     actor,
                     browser,
-                    &nested,
+                    policy.time,
                     labels,
                     source,
                     visible,
                     demand.as_deref_mut(),
-                    depth + 1,
+                    depth,
                 )?;
-                let source = &mut *guard;
-                self.roots
-                    .check_local(actor, labels, source.classes.keys().copied())?;
-                let (session, _) = checked(nested.session(browser, 0, &source.dictionary))?;
-                let mut world = source.world.clone();
-                let homes = self.roots.attach(actor, &plan, &mut world);
-                if let Some(demand) = demand.as_deref_mut() {
-                    demand
-                        .expiry
-                        .include(ProviderExpiry::plan(&plan, nested.time));
-                    demand.expiry.include(source.next_expiry(nested.time));
-                    homes.track(&self.roots, actor, &plan, &nested, demand, true);
-                }
-                if let Err(error) = homes.bind(
-                    &plan,
-                    &mut world,
-                    &session,
-                    identity,
-                    &mut source.dictionary,
-                ) {
-                    // A refused wish withdraws this provider. Continue tracking
-                    // siblings so the consumer can recover in any order.
-                    if demand.is_some() && error.is::<roots::WishRefused>() {
-                        unavailable(parent)?;
-                        continue;
-                    }
-                    return Err(error);
-                }
-                let frame = composition::Frame::directory(
-                    plan.hash(),
-                    provider_id,
-                    browser.clone(),
-                    session,
-                    world,
-                    root.positions().space_position,
-                );
+                let Ok((frame, mut guard, role)) = framed else {
+                    unavailable(parent)?;
+                    continue;
+                };
                 let site = composition::ReferenceSite {
                     handle: id,
                     interface,
                     selected,
                     audience: audience.clone(),
                     path: path.clone(),
-                    role: nested.viewer_role.ok_or("Missing reader role")?,
+                    role,
                 };
                 // A query may run after this projection returns. Its dictionary
                 // must stay paired with the owned world until the final call.
@@ -1332,7 +1388,7 @@ fn existence_class(source: columns::Source, id: Id) -> HostResult<u32> {
 
 /// The label of an instance's existence. The values of the instance carry it,
 /// because a handle whose label does not tell of the instance can name it too.
-fn instance_existence(
+pub(super) fn instance_existence(
     source: columns::Source,
     classes: &LabelStore,
     id: Id,

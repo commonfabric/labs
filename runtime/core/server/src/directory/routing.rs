@@ -2782,6 +2782,11 @@ impl Shared {
                 });
                 retained && entry.current(self.heads.get(source).as_ref())
             });
+        let read = &live.subscribers;
+        live.application
+            .passed
+            .get_mut()
+            .retain(|(peer, _), _| read.contains_key(peer));
         let mut watchers = self.watchers.lock().unwrap();
         for source in std::mem::take(&mut live.application.watching) {
             if let Some(entries) = watchers.get_mut(&source) {

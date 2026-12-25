@@ -8,8 +8,8 @@ use commonfabric_core_exec::{Refusal, World, eval::member::SourcePlan, wish::Roo
 use commonfabric_core_ir::{
     identity::{Id, SpaceIdentity},
     plan::{
-        ExecutablePlan, HandlerDef, HandlerId, InputId, ParameterSource, ViewId, ViewInput,
-        WishSource,
+        ExecutablePlan, HandlerDef, HandlerId, InputId, ParameterSource, QueryId, ViewId,
+        ViewInput, WishSource,
     },
 };
 use commonfabric_core_kernel::LabelDictionary;
@@ -64,7 +64,9 @@ impl Execution<'_> {
         let names = wished(plan, definition)
             .filter(|input| !world.inputs.contains_key(input))
             .filter_map(|input| plan.inputs[&input].wish.as_ref())
-            .filter(|wish| wish.source == WishSource::Space)
+            .filter(|wish| {
+                wish.source == WishSource::Space && !world.wishes.passes_on(wish.source, &wish.name)
+            })
             .map(|wish| &wish.name)
             .collect::<Vec<_>>();
         if names.is_empty() || installed.branch.is_some() {
@@ -157,23 +159,27 @@ impl Execution<'_> {
 
 /// The inputs that a handler gets, and those that its queries read, directly or
 /// through a view, or take as parameters.
-fn wished<'a>(
+pub(crate) fn wished<'a>(
     plan: &'a ExecutablePlan,
     handler: &'a HandlerDef,
 ) -> impl Iterator<Item = InputId> + 'a {
     let queries = handler.effects.reads.queries.iter();
-    let queried = queries.flat_map(move |id| {
-        let query = &plan.queries[id];
-        let inputs = demand::dependencies(plan, query.inputs.iter().cloned());
-        let read = inputs.into_iter().filter_map(|input| match input {
-            ViewInput::Binding { input } => Some(input),
-            _ => None,
-        });
-        let taken = query.parameters.iter().filter_map(|p| match p.source {
-            ParameterSource::Input { input } => Some(input),
-            _ => None,
-        });
-        read.chain(taken)
-    });
+    let queried = queries.flat_map(move |&id| queried(plan, id));
     handler.state.values().copied().chain(queried)
+}
+
+/// The inputs that a query reads, directly or through a view, or takes as
+/// parameters.
+pub(crate) fn queried(plan: &ExecutablePlan, query: QueryId) -> impl Iterator<Item = InputId> + '_ {
+    let query = &plan.queries[&query];
+    let inputs = demand::dependencies(plan, query.inputs.iter().cloned());
+    let read = inputs.into_iter().filter_map(|input| match input {
+        ViewInput::Binding { input } => Some(input),
+        _ => None,
+    });
+    let taken = query.parameters.iter().filter_map(|p| match p.source {
+        ParameterSource::Input { input } => Some(input),
+        _ => None,
+    });
+    read.chain(taken)
 }

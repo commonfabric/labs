@@ -85,7 +85,8 @@ struct DirectoryWindows<'a> {
 impl DirectoryWindows<'_> {
     /// Lets each optional wish of a part read as absent if the root of the space
     /// does not declare it and the viewer may read the space. This route holds no
-    /// values of that root, so a wish stays unavailable if the root declares it.
+    /// rows of that root, so a wish for a value that the root computes from its
+    /// own rows stays unavailable.
     fn look_up_in_space(
         &mut self,
         part: &VerifiedPlan,
@@ -213,6 +214,19 @@ impl mounts::Source for DirectoryWindows<'_> {
         let expiry = home.expiry(part, |id| open.contains(id), self.windows.time);
         self.windows.expiry.include(expiry);
         self.look_up_in_space(part, open, world)?;
+        if self.windows.branch.is_none() {
+            let found = live.look_up(
+                peer,
+                open.iter().filter_map(|id| part.inputs[id].wish.as_ref()),
+                &home,
+                &mut world.wishes,
+                labels,
+                &mut self.windows.dependencies,
+                // A part can show the page that it is on.
+                &Trail::outside(),
+            );
+            self.windows.expiry.include(found.unwrap_or_default());
+        }
         let supplied = home
             .bind_selected(part, world, page.session, page.identity, labels, Some(open))
             .ok()?;
@@ -487,7 +501,7 @@ impl Live {
         execution.render_positions = Some(action.positions);
         let labels = &mut LabelDictionary::new();
         let mut original =
-            execution.composed(peer, installed, true, labels, &Trail::new(instance))?;
+            execution.composed(peer, installed, true, labels, &Trail::page(instance))?;
         self.review_action(
             peer,
             instance,
@@ -533,7 +547,7 @@ impl Live {
         let mut fresh;
         let (projection, dictionary) = match source {
             Review::Fresh(dictionary) => {
-                let trail = Trail::new(instance);
+                let trail = Trail::page(instance);
                 fresh = self
                     .execution()
                     .composed(peer, &installed, true, dictionary, &trail)?;
