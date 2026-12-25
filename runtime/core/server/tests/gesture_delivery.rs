@@ -3370,6 +3370,100 @@ async fn rows_over_the_rate_are_asked_for_when_the_next_interval_starts() {
     assert_eq!(answers_for_a_viewer(100).await, [64, 36, 1]);
 }
 
+/// Both pages are computed before either request is sent. The request that is
+/// sent second counts the first one.
+#[tokio::test]
+async fn the_requests_of_all_viewers_count_toward_the_rate() {
+    use commonfabric_core_abi::Core;
+    use commonfabric_core_ir::plan::{HandlerId, PlanHash};
+    use commonfabric_core_server::protocol::ServerMessage;
+    use commonfabric_core_store::{binding::Store, schema::Value};
+    use futures_util::SinkExt;
+    use std::collections::BTreeSet;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let source = r#"
+import {generateText,handler,pattern,UI,type Default,type PatternState,type PerUser} from "@commonfabric/pattern-language";
+type State = {people: Default<number, 0>; ready: Default<boolean, false>; name: PerUser<Default<string, "">>};
+const step = handler<void, State>((_, s) => {
+  if (s.name === "") {
+    s.people = s.people + 1;
+    s.name = `person ${s.people}`;
+  } else {
+    s.ready = true;
+  }
+});
+export default pattern((s: PatternState<State>) => {
+  const reply = generateText({prompt: s.ready ? s.name : "", maxRequests: 1});
+  return {
+    step: step(s),
+    [UI]: <div>
+      <button onClick={step(s)}>Step</button>
+      <p>{reply.pending ? "pending" : reply.error ?? reply.result ?? "idle"}</p>
+    </div>
+  };
+});
+"#;
+    let compiled = compile(source);
+    let dir = tempfile::tempdir().unwrap();
+    install_source(dir.path(), source, &compiled);
+    installed::writer(dir.path(), 7, 2);
+    let models = json!({"model":{"default":"small","allowed":["small"]}});
+    let server = serve_requests(dir.path(), &compiled, "model", models).await;
+    let prompts = Default::default();
+    let service = tokio::spawn(answer_prompts(server.service, prompts, Default::default()));
+    let hash = PlanHash(compiled.plan_hash);
+    let lock = &compiled.updated_lock;
+    let ui = lock.views.active[&format!("{}.[UI]", compiled.root)];
+    let mut browsers = vec![];
+    for signer in [1, 2] {
+        let address = server.ready.address;
+        let (browser, _) = socket::connect_view(address, 7, hash, signer, false, ui).await;
+        browsers.push(browser);
+    }
+    // Each person takes a name, and then the first one lets both pages ask.
+    for (click, person) in [(1, 0), (2, 1), (3, 0)] {
+        let browser = &mut browsers[person];
+        let mut event = socket::browser_event(browser, 7, hash, &[click; 32]);
+        event.handler = HandlerId(lock.handlers.active["entry#step"]);
+        event.arguments.clear();
+        let event = Message::Binary(Core::encode_event(&event).unwrap().into());
+        browser.send(event).await.unwrap();
+        loop {
+            let ServerMessage::Frame(frame) = socket::receive(browser).await else {
+                panic!("Expected an update")
+            };
+            if !frame.outcomes.is_empty() {
+                break;
+            }
+        }
+    }
+    for (browser, answer) in browsers.iter_mut().zip(["<person 1>", "<person 2>"]) {
+        loop {
+            let ServerMessage::Frame(frame) = socket::receive(browser).await else {
+                panic!("Expected an update")
+            };
+            if frame.deltas.iter().any(|d| has_text(&d.delta, answer)) {
+                break;
+            }
+        }
+    }
+    drop(browsers);
+    server.ready.stop.send(()).unwrap();
+    server.task.await.unwrap().unwrap();
+    service.abort();
+    let store = Store::open(installed::path(dir.path(), 7)).unwrap();
+    let mut rows = store.reader().unwrap();
+    let requests = rows
+        .read(|s| s.scan_relation(server.site.relation))
+        .unwrap();
+    let seconds = requests.iter().map(|row| match row.fields[&6] {
+        Value::Int(start) => start / 1000,
+        _ => panic!("missing start"),
+    });
+    assert_eq!(seconds.collect::<BTreeSet<_>>().len(), 2);
+}
+
 /// Shows an answer for each of `count` rows, then adds one row. Nothing but
 /// the clock and the answers can cause a request after each click.
 async fn answers_for_a_viewer(count: usize) -> Vec<usize> {
