@@ -2229,15 +2229,12 @@ async fn a_file_here_that_another_server_names_follows_the_label_it_states() -> 
 /// A page with a shared text, whose events the page engine runs. Only `greet`
 /// reads the profile.
 const NOTEBOOK: &str = r#"
-import {pattern, handler, UI, type PatternState, type InstanceRef, type Default, type Text,
-    type PerUser, type MaxConfidentiality, type CurrentPrincipal}
+import {pattern, handler, UI, type PatternState, type InstanceRef, type Default, type Text}
     from "@commonfabric/pattern-language";
-type Private = readonly [{type:"https://commonfabric.org/cfc/atom/User";
-    subject:CurrentPrincipal}];
 type Entry = {profile:InstanceRef<{name:string}>};
 type State = {body:Default<Text,"">; profile?:InstanceRef<{name:string}>;
     presses:Default<number,0>;
-    greeting:PerUser<MaxConfidentiality<Default<string,"none">,Private>>};
+    greeting:Default<string,"none">};
 const follow = handler<Entry,State>(({profile},s)=>{s.profile=profile;});
 const greet = handler<void,State>((_,s)=>{s.greeting=s.profile?.name ?? "nobody";});
 const count = handler<void,State>((_,s)=>{s.presses+=1;});
