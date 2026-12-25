@@ -373,7 +373,8 @@ labels, and never from the hidden value.
 entries, and the example `count_pages` of the crate `commonfabric-core-server`
 reads them. Its first lines have the command. It uses the server's own
 `Demand::new` for the reasons, so they cannot differ from what the server does.
-`exec_core/facts.rs` places the views and the controls.
+`exec_core/facts.rs` places the views and the controls, and the compiler's
+`needs.rs` reads what their functions do.
 
 - The counts say what is possible. Whether a person may read every row of a list
   follows from the labels of the rows and not from the plan.
