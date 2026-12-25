@@ -6414,6 +6414,36 @@ fn an_event_arrow_joins_what_the_event_sends_with_values_of_the_view() {
     }
 }
 
+/// The form is for text that the person types. What the arrow takes from the
+/// event is that text, and other text has to be disclosed (LANG-122).
+#[test]
+fn a_reviewed_form_takes_the_typed_text_through_an_arrow() {
+    let source = r#"
+import {handler,pattern,UI,type Default,type PatternState,type TrustedActionWrite} from "@commonfabric/pattern-language";
+interface State {
+  title:Default<string,"Garden room">; saved:Default<string,"Text from the view">;
+  notes:TrustedActionWrite<{text:string}[],typeof add,"Send","Room">;
+}
+const add=handler<{message:string},State>(({message},s)=>{s.notes.push({text:message});});
+export default pattern((s:PatternState<State>)=>{
+  const send=add(s);
+  return {[UI]:<div><strong>{s.title}</strong>
+    <cf-message-input data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Send"
+      discloses={[s.title]} oncf-send={(e)=>send({message:e.message})}/></div>};
+});"#;
+    let (_, plan) = accepted(&request(source));
+    assert_eq!(event_arguments(&plan), (vec!["message".to_owned()], 0));
+    accepted(&request(
+        &source.replace("message:e.message", "message:s.title"),
+    ));
+    assert!(matches!(
+        parity(&request(
+            &source.replace("message:e.message", "message:s.saved")
+        )),
+        CompileResponse::Rejected(_)
+    ));
+}
+
 #[test]
 fn an_event_arrow_says_what_it_cannot_do() {
     const UNCHANGED: &str = "passes a value of the event unchanged";

@@ -1229,6 +1229,56 @@ export const selection=test("passes a nested handle to a verb",t=>{
 }
 
 #[test]
+fn an_event_arrow_sends_what_the_person_entered_with_the_shown_value() {
+    let main = r#"import {type Default, handler, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+type Item = { title: string; done: boolean };
+type State = { round: Default<number, 47>; items: Default<Item[], []>; notes: Default<string, ""> };
+const add = handler<{ round: number; text: string }, State>((e, s) => {
+  s.items.push({ title: `${e.round} ${e.text}`, done: false });
+});
+const rename = handler<{ item: Item; title: string }, State>((e, s) => { e.item.title = e.title; });
+const tick = handler<{ item: Item; done: boolean }, State>((e, s) => { e.item.done = e.done; });
+const next = handler<void, State>((_, s) => { s.round = s.round + 1; });
+export default pattern((s: PatternState<State>) => {
+  const send = add(s);
+  const name = rename(s);
+  const mark = tick(s);
+  return {
+    items: s.items.map((item) => ({ title: item.title, done: item.done })),
+    [UI]: <main>
+      <button onClick={next(s)}>Next</button>
+      <cf-message-input aria-label="Note" buttonText="Pin"
+        oncf-send={(e) => send({ round: s.round, text: e.message })} />
+      <ul>{s.items.map((item) => <li>
+        <input aria-label={`Name ${item.title}`} onChange={(e) => name({ item, title: e.value })} />
+        <input type="checkbox" aria-label={`Done ${item.title}`}
+          onChange={(e) => mark({ item, done: e.checked })} />
+      </li>)}</ul>
+    </main>,
+  };
+});"#;
+    let tests = r#"import {button, control, test} from "@commonfabric/pattern-language/test";
+import Page from "./main.tsx";
+export const joined = test("joined", t => {
+  const ada = t.owner("Ada");
+  const page = Page({});
+  return [
+    ada.fills(control("textbox", "Note"), "fig"),
+    ada.presses(control("textbox", "Note")),
+    ada.presses(button("Next")),
+    ada.fills(control("textbox", "Note"), "pear"),
+    ada.presses(control("textbox", "Note")),
+    ada.sees(page.items, [{ title: "47 fig", done: false }, { title: "48 pear", done: false }]),
+    ada.fills(control("textbox", "Name 48 pear"), "plum"),
+    ada.fills(control("checkbox", "Done 47 fig"), true),
+    ada.sees(page.items, [{ title: "47 fig", done: true }, { title: "plum", done: false }]),
+  ];
+});"#;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
 fn array_inputs_render_in_order_and_the_pressed_item_supplies_its_argument() {
     let main = r#"import {type Default, handler, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
 type State = { labels: Default<string[], []>; scores: number[]; chosen: Default<string, ""> };
