@@ -132,9 +132,10 @@ fn a_control_that_may_not_show_its_field_gets_the_same_empty_text() {
         let window = views::pack_window(&eval, clearance, VIEW, &output.unwrap(), &mut labels);
         window.unwrap().rows[0].fields[&KEY.0].clone()
     };
-    assert_ne!(packed("first", true).labels, [Label::default()]);
+    let shown = packed("first", true);
+    assert_ne!(shown.labels, [Label::default()]);
     let empty = packed("", false);
-    assert_eq!(empty.labels, [Label::default()]);
+    assert_eq!(empty.labels, shown.labels);
     for text in ["first", "another text"] {
         assert_eq!(packed(text, false), empty);
     }

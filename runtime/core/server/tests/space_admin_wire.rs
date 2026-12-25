@@ -1938,6 +1938,60 @@ async fn public_profile_with_confidential_session_draft() {
     public_profile("PerSession").await;
 }
 
+/// A session that may read public data only gets the same bytes before and
+/// after a person stores a private text that a control of the page shows.
+#[tokio::test]
+async fn a_limited_session_cannot_tell_whether_a_private_text_is_stored() {
+    for scope in ["PerUser", "PerSession"] {
+        for value in ["s.draft", "s.draft ?? ''"] {
+            let dir = tempfile::tempdir().unwrap();
+            let server = Server::start(dir.path(), 99).await;
+            let source = r#"
+import {pattern, handler, type PatternState, type Confidential, type CurrentPrincipal, type SCOPE, UI}
+    from '@commonfabric/pattern-language';
+type State = {draft: SCOPE<Confidential<string, readonly [{
+    type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
+}]> | undefined>};
+const edit = handler<{detail: {value: string}},State>(({detail},s)=>{s.draft=detail.value;});
+const write = handler<void,State>((_,s)=>{s.draft="unpublished";});
+export const Profile = pattern((s: PatternState<State>) => ({
+    write: write(s), [UI]: <cf-input value={VALUE} oncf-input={edit(s)} />
+}));
+"#
+            .replace("SCOPE", scope)
+            .replace("VALUE", value);
+            let (frame, lock) =
+                instantiate_root(&server, "main.tsx", &[("main.tsx", &source)]).await;
+            let Value::Bytes(instance) = result(&frame) else {
+                panic!("{frame:?}")
+            };
+            let app = (id(10), instance.as_slice().try_into().unwrap());
+            let view = lock.views.active["entry#Profile.[UI]"];
+            let limit = Scope {
+                reads: Some(vec![]),
+                ..Scope::ALL
+            };
+            let (mut limited, welcome) = server
+                .scoped(1, vec![], Some(limit.encode().unwrap()))
+                .await;
+            assert!(matches!(welcome, Control::Welcome { .. }));
+            let mut full = server.connect(1).await;
+            let before = read_bytes(&mut limited, app, view, vec![], None).await;
+            // Each session has a `PerSession` text of its own.
+            invoke_unit(&mut full, app, "write", 5).await;
+            invoke_unit(&mut limited, app, "write", 6).await;
+            let after = read_bytes(&mut limited, app, view, vec![], None).await;
+            assert_eq!(before, after, "{scope} {value}");
+            assert!(!contains_value(&after, Value::text(&"unpublished".into())));
+            assert_value(
+                &rows(&mut full, app, view, None).await,
+                Value::text(&"unpublished".into()),
+            );
+            server.stop().await;
+        }
+    }
+}
+
 #[tokio::test]
 async fn confidential_drafts_follow_the_authenticated_user() {
     let dir = tempfile::tempdir().unwrap();

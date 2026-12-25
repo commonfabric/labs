@@ -5145,3 +5145,53 @@ async fn a_control_that_edits_a_private_text_keeps_it_beside_one_that_shows_it()
         }
     }
 }
+
+/// A condition can choose the handler of a control. The control shows the text
+/// while its handler edits the field, so nobody types over a text unseen.
+#[tokio::test]
+async fn a_control_shows_its_private_text_while_its_handler_edits_it() {
+    let texts = [
+        ("Confidential<string, Mine> | undefined", "undefined"),
+        (r#"Confidential<Default<string, "">, Mine>"#, r#""""#),
+    ];
+    for scope in ["PerSession", "PerUser"] {
+        for (text, empty) in texts {
+            for handlers in [
+                "s.turns % 2 ? undefined : edit(s)",
+                "s.turns % 2 ? rename(s) : edit(s)",
+                "s.turns % 2 === 0 ? edit(s) : undefined",
+                "s.turns % 2 === 0 ? edit(s) : rename(s)",
+            ] {
+                let form = format!("{scope} {text} {handlers}");
+                let rename = r#"const rename = handler<{ detail: { value: string } }, Pick<State, "title">>(
+  ({ detail }, s) => { s.title = detail.value; }
+);
+export default"#;
+                let source = PRIVATE_DRAFT
+                    .replace(
+                        "SCOPE<Confidential<string, Mine> | undefined>",
+                        &format!("SCOPE<{text}>"),
+                    )
+                    .replace("s.draft = undefined;", &format!("s.draft = {empty};"))
+                    .replace("SCOPE", scope)
+                    .replace(
+                        "oncf-input={edit(s)}",
+                        &format!("oncf-input={{{handlers}}}"),
+                    )
+                    .replace("export default", rename)
+                    .replace("VALUE", "s.draft")
+                    .replace("ANSWER", "");
+                let mut app = Harness::install(compile(&source), &[1]).await;
+                app.fire(0, edit("Milk")).await;
+                assert_eq!(app.view(0).one("cf-input").value, "Milk", "{form}");
+                for (press, expected) in [("Next", ""), ("Next", "Milk"), ("Clear", "")] {
+                    app.fire(0, click(press)).await;
+                    assert_eq!(app.view(0).one("cf-input").value, expected, "{form}");
+                    app.reconnect(0).await;
+                    assert_eq!(app.view(0).one("cf-input").value, expected, "{form}");
+                }
+                app.shutdown().await;
+            }
+        }
+    }
+}

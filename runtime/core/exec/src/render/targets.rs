@@ -65,6 +65,19 @@ pub(crate) struct Target {
 }
 
 impl Target {
+    /// Whether the hole is the text of a control that is a component. If the
+    /// component may not receive the text, the control is blank and the rest
+    /// of the page stays (CLIENT-62).
+    pub fn text_control(self, plan: &ExecutablePlan, hole: &HoleDef) -> bool {
+        let mut ty = hole.ty;
+        while let TypeDef::Optional { value } = plan.types[ty.0 as usize] {
+            ty = value;
+        }
+        !self.local
+            && matches!(&hole.sink, SinkClass::ComponentProperty { property } if property.index_key() == b"value")
+            && plan.types[ty.0 as usize] == TypeDef::String
+    }
+
     pub fn display(
         self,
         template: TemplateId,
