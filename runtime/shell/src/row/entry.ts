@@ -807,7 +807,9 @@ async function browserRuntime(
                   : undefined,
                 onSubmit: history.preserve,
                 onCommit: history.changed,
-                onWithdrawn() {
+                onWithdrawn(opened) {
+                  // The message about a page that never opened stays.
+                  if (!opened) return;
                   // Open the address again, which says why it is refused.
                   release();
                   primary.socket.close();

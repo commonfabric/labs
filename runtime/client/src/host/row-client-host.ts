@@ -124,6 +124,8 @@ export interface RowClientHostOptions {
 
   readonly onRenderIssues?: (issues: readonly RenderIssue[]) => void;
   readonly onLoadingChange?: (subId: number, loading: boolean) => void;
+  /** The server answered a `subscribe` with the view. */
+  readonly onSubscriptionOpened?: (subId: number) => void;
   /**
    * The server refused a request of a subscription. After a refused
    * `subscribe` it sends nothing more for it. `bound` is the limit that the
@@ -2459,7 +2461,10 @@ export class RowClientHost {
 
   #completeRequest(sub: Subscription): void {
     sub.confirmedWindow = sub.request?.window;
-    if (sub.request?.kind === "subscribe") sub.opened = sub.request.requestId;
+    if (sub.request?.kind === "subscribe") {
+      sub.opened = sub.request.requestId;
+      this.#options.onSubscriptionOpened?.(sub.view.subId);
+    }
     this.#cancelRequest(sub);
     this.#syncWindow(sub);
   }

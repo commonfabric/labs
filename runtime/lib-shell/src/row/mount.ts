@@ -137,8 +137,9 @@ export function holderLocation({ guestHolder }: PatternAssets) {
  * The page moves the view to another connection with `reconnect`, after a
  * renewal or a lost connection. The view subscribes from the positions it
  * holds, and keeps its drawing and the values that belong to this tab. Where
- * the server refuses that subscription, the view removes what it has drawn and
- * calls `onWithdrawn`.
+ * the server refuses a subscription, the view removes what it has drawn and
+ * calls `onWithdrawn` with whether the server had sent the view before. If it
+ * had not, opening the address again would only repeat the refusal.
  */
 export async function mountPattern(
   root: HTMLElement,
@@ -153,7 +154,7 @@ export async function mountPattern(
     input: Readonly<Record<string, unknown>>,
     planHash: string,
   ) => Promise<void>,
-  callbacks: MountCallbacks & { onWithdrawn?: () => void } = {},
+  callbacks: MountCallbacks & { onWithdrawn?: (opened: boolean) => void } = {},
 ) {
   // The events that this view has issued, on any of its connections.
   const issued = new Set<string>();
@@ -358,13 +359,15 @@ export async function mountPattern(
         console.warn("Pattern rendering issues", issues),
       onSubscriptionRefused(_, request, bound) {
         report(new Error(viewRefusalMessage(bound)));
-        if (request === "subscribe" && !closed) withdraw();
+        if (request === "subscribe" && !closed) withdraw(opened);
       },
+      onSubscriptionOpened: () => opened = true,
     });
+    let opened = false;
     // The person may no longer read what the view shows.
-    const withdraw = () => {
+    const withdraw = (opened: boolean) => {
       drawing.unmount(sub.subId);
-      callbacks.onWithdrawn?.();
+      callbacks.onWithdrawn?.(opened);
     };
     drawing.subscribe(sub);
     root.replaceChildren(provider);
@@ -391,7 +394,7 @@ export async function mountPattern(
         return closing;
       },
       /** Removes what the view has drawn, and calls `onWithdrawn`. */
-      withdraw,
+      withdraw: () => withdraw(true),
       send: live.send.bind(live),
       owns: (id: string) => issued.has(id),
       matches: (space: string, instance: string) =>
@@ -821,7 +824,11 @@ export async function mountAddress(
             connection,
             report,
             undefined,
-            { ...options, theme, onWithdrawn: reopen },
+            {
+              ...options,
+              theme,
+              onWithdrawn: (opened) => opened && reopen(),
+            },
           );
           if (!active) {
             // A fresh subscription the session asked for mounted instead,

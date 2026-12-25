@@ -826,6 +826,32 @@ describe("directory instances", { ignore: unavailable }, () => {
       },
     );
   });
+  it("says that the server refuses a page, and does not open it again", async () => {
+    await exerciseInstance(
+      new URL("./refused-page.fixture.tsx", import.meta.url),
+      async (page) => {
+        await page.evaluate(() => {
+          const closing: Promise<unknown>[] = [];
+          Object.assign(globalThis, { closing });
+          const close = WebSocket.prototype.close;
+          WebSocket.prototype.close = function (...args) {
+            closing.push(
+              new Promise((done) => this.addEventListener("close", done)),
+            );
+            close.apply(this, args);
+          };
+        });
+        const message = page.getByText("The server could not load this view");
+        await message.waitFor();
+        // A page that opened again would have closed its connection by now.
+        await page.evaluate(() =>
+          Promise.all(Reflect.get(globalThis, "closing") as Promise<unknown>[])
+        );
+        expect(await page.locator(".row-interruption").count()).toBe(0);
+        expect(await message.count()).toBe(1);
+      },
+    );
+  });
   it("shows what a fresh page shows while the server leaves out unchanged parts", async () => {
     await exerciseInstance(
       new URL("./reused-parts.fixture.tsx", import.meta.url),
