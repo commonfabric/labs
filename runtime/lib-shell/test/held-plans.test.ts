@@ -1,4 +1,5 @@
 import { expect } from "@std/expect";
+import { stub } from "@std/testing/mock";
 
 import { binaryRecords, recordBytes } from "@commonfabric/client/host";
 import {
@@ -275,6 +276,34 @@ describe("held plans", () => {
     expect(plans).toEqual(whole);
     // That page repaired the entry.
     expect(claim((await browser.page(device, named)).open)).toEqual([hash]);
+  });
+
+  it("are not stored when the link cannot be read, and the page stays open", async () => {
+    const browser = new Browser();
+    const device = await browser.link(new SigningKey());
+    await binaryRecords(browser.storage).write("cf.row.device.v1", {
+      chain: [Uint8Array.of(1)],
+    });
+    using warn = stub(console, "warn");
+
+    const { plans } = await browser.page(device, whole);
+
+    expect(plans).toEqual(whole);
+    expect(await browser.records()).toEqual([]);
+    expect(warn.calls.map(({ args }) => args[0])).toEqual([
+      "Cannot keep the plans",
+    ]);
+  });
+
+  it("are not stored for a page of another space than the session's", async () => {
+    const browser = new Browser();
+    const device = await browser.link(new SigningKey());
+    const { connection } = await browser.open(device);
+
+    connection.keepPlans("44".repeat(32), whole);
+    await turn();
+
+    expect(await browser.records()).toEqual([]);
   });
 
   it("are removed when the link is removed", async () => {
