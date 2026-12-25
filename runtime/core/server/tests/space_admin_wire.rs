@@ -2724,8 +2724,60 @@ export const Page = pattern((s: PatternState<{notes:Default<{text:string}[],[]>}
         }
     }
     commit(&mut owner, target, 16, SpaceVerb::Revoke(person(2))).await;
-    let (_, ended) = FrameMessage::decode_batch(&receive(&mut ana).await).unwrap();
-    assert_eq!(ended.len(), 1);
+    let ended = receive(&mut ana).await;
+    assert!(FrameMessage::decode_batch(&ended).is_err(), "{ended:?}");
+    server.stop().await;
+}
+
+/// The browser makes the list of members itself. It gets the members again when
+/// one of them has another role, also if nothing else on the page changes.
+#[tokio::test]
+async fn a_page_gets_the_members_again_when_a_role_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {members,pattern,UI,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s: PatternState<{}>) => ({
+    [UI]:<div>{members().map(m=><p>{m.role==="reader"?"Guest":"Member"}</p>)}</div>
+}));
+"#;
+    let modules = [("main.tsx", source)];
+    let made = instantiate_bound_root(&server, "main.tsx", &modules, |_| Default::default());
+    let (frame, lock, target) = made.await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let view = lock.views.active["entry#Page.[UI]"];
+    let mut owner = server.connect(1).await;
+    commit(
+        &mut owner,
+        target,
+        11,
+        SpaceVerb::Grant(person(3), Role::Reader),
+    )
+    .await;
+    let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
+    let (mut ana, first) =
+        socket::subscription(browser, target.0.to_vec(), instance.clone(), false, view).await;
+    // A member's entry has the role, a flag, and the person.
+    let has = |bytes: &[u8], role: Role| {
+        let mut entry = vec![role as u8, 1];
+        let Subject::Principal(ben) = person(3) else {
+            unreachable!()
+        };
+        entry.extend(ben.0);
+        bytes.windows(entry.len()).any(|part| part == entry)
+    };
+    assert!(has(&first.dictionaries.identifiers, Role::Reader));
+    for (nonce, role, before) in [
+        (12, Role::Writer, Role::Reader),
+        (13, Role::Reader, Role::Writer),
+    ] {
+        commit(&mut owner, target, nonce, SpaceVerb::Grant(person(3), role)).await;
+        let (frame, _) = FrameMessage::decode_batch(&receive(&mut ana).await).unwrap();
+        let members = &frame.dictionaries.identifiers;
+        assert!(has(members, role) && !has(members, before), "{role:?}");
+    }
     server.stop().await;
 }
 
