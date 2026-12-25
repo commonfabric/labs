@@ -1089,6 +1089,7 @@ impl Live {
                     // A refused commit leaves no marker. A second pass records
                     // the refusal, so the call reads as an error (LANG-136).
                     let start = Instant::now();
+                    let mut sent = false;
                     let mut refused = None;
                     let user = did(&actor.0);
                     loop {
@@ -1264,6 +1265,7 @@ impl Live {
                                 replay: None,
                             }),
                         )?;
+                        sent = true;
                         let applied = report.outcomes.iter().any(|(_, o)| o.applied());
                         if applied {
                             crate::directory::restore::materialized_issue(store.path(), target)?;
@@ -1290,7 +1292,7 @@ impl Live {
                         let reason = report.outcomes.iter().find_map(|(_, o)| refusal(o));
                         refused = Some((reason.unwrap_or(ReasonClass::Policy), observed));
                     }
-                    round.sent(place, start);
+                    round.tried(place, start, sent);
                 }
             }
             if !passes.advance() {

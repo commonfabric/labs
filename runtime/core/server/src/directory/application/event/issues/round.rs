@@ -41,9 +41,12 @@ impl Round {
         }
     }
 
-    /// Records that `rule` has sent an event, which it began at `began`.
-    pub(super) fn sent(&mut self, rule: ([u8; 32], RuleId), began: Instant) {
-        self.served.insert(rule);
+    /// Records the time since `began`, in which `rule` has `sent` an event or
+    /// found that it was sent before.
+    pub(super) fn tried(&mut self, rule: ([u8; 32], RuleId), began: Instant, sent: bool) {
+        if sent {
+            self.served.insert(rule);
+        }
         self.sending += began.elapsed();
     }
 

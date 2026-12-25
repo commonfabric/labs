@@ -886,9 +886,9 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   same, in a first run, after a change of a single value, and in a retry.
   A row has the whole fuel of the rule's budget, and all rows together have the
   fuel of eight, so that the time of one evaluation has a limit. The rows of a
-  collection with more than eight rows divide this equally. The common rows, whose existence everyone who may
-  read the collection may know, divide it among themselves and are evaluated
-  first. For any other row, the share counts the common rows and those with the
+  collection with more than eight rows divide this equally. The common rows,
+  whose existence everyone who may read the collection may know, divide it among
+  themselves and are evaluated first. For any other row, the share counts the common rows and those with the
   same readers. So neither the number nor the cost of rows with fewer readers
   decides whether a common row sends its event. Rows with different readers can
   together ask for more than the common rows have left. The last of them then

@@ -1704,10 +1704,11 @@ Write the callback so that this does not stop the other rows:
   work that the others leave. An order that needs more sends nothing, and the server's log names the call. Pass
   a long stored text unchanged instead of building a new one around it.
 
-One change can make the calls of many orders due. The server sends them in
-groups, so that people can use the space in between. An order whose event is
-`undefined` again when its turn comes sends nothing, so let the condition last as
-long as the calls need.
+One change can make the calls of many orders due. The server sends up to 64 of
+them right after a person's change and the others in groups, so that people can
+use the space in between. After a change in another space, it sends all of them
+in groups. An order whose event is `undefined` again when its turn comes sends
+nothing, so let the condition last as long as the calls need.
 
 ## Name requests, searches and pattern references
 
