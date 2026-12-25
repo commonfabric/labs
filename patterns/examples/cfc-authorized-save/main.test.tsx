@@ -101,3 +101,5 @@ export const untrusted = controlTest(
     ];
   },
 );
+
+// CI runs a pattern test only if its file changes.

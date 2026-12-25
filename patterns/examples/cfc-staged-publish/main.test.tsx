@@ -238,3 +238,5 @@ export const resave =
       alice.sees(control("group", "Published body").textContent, "One"),
     ];
   });
+
+// CI runs a pattern test only if its file changes.
