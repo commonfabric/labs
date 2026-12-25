@@ -180,8 +180,9 @@ pub enum Pending {
     /// The instance has no such export, the viewer may not read it, or its
     /// value cannot leave the source.
     Unavailable,
-    /// The instance inherits it from another plan than the image's. A watch
-    /// of its own reads it.
+    /// The instance inherits it from another plan than the image's, or through
+    /// inputs whose label the image's audience does not have. A watch of its
+    /// own reads it.
     Separate,
 }
 
@@ -217,7 +218,7 @@ pub enum EndReason {
     Moving,
     /// The space is closed and has to be woken.
     Parking,
-    /// The source server is stopping.
+    /// The source server is stopping, or cannot read the space now.
     Closing,
     /// The viewer's evidence expired or was revoked.
     EvidenceExpired,

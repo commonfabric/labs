@@ -127,10 +127,12 @@ canonical envelopes.
   contiguous u64 delivery number starting at one. The tag's high nibble
   identifies a live delivery (0), replacement first (1), deferred frame fragment
   (2), or window refusal (3). The reply echoes the applied number followed by a
-  sorted list of plan hashes. If the core canceled events, a list of their
-  identifiers follows the hashes. A gap or repeat fails the call. The host
-  advances confirmed positions, settles events, and stops retries for canceled
-  events on this acknowledgment, before the next paint.
+  sorted list of the hashes of the plans that the core holds. After a first,
+  this list has no other version of the pattern that the view shows, and the
+  host sends it when it continues that view. If the core canceled events, a list
+  of their identifiers follows the hashes. A gap or repeat fails the call. The
+  host advances confirmed positions, settles events, and stops retries for
+  canceled events on this acknowledgment, before the next paint.
 - Before delivering views from a new authenticated session to a retained core,
   the host calls `deliver` with a local reconnect control. Its CRAB header is
   followed by kind `0x47` and a zero u32 body length. It consumes no delivery
@@ -162,8 +164,11 @@ canonical envelopes.
   with u32 0xffffffff and one target — tag 0 with u32 handler and captured value
   list, tag 1 with a 32-byte verb handle, or tag 2 with row target and u32
   field. The session input blob is empty or a list of row target, u32 field, and
-  value triples. An expected refusal succeeds with a Refused, a Threw, or an
-  Outdated command and no outbound event.
+  value triples. If the event carries lists of the tab, a list of them follows:
+  each is a u32 relation and a list of its rows in order, which can be empty,
+  and each row is its 32-byte identifier and a list of u32 field numbers and
+  values. An expected refusal succeeds with a Refused, a Threw, or an Outdated
+  command and no outbound event.
 - `tick` accepts only the binary64 host time and replies with a render batch.
   When a future stored deadline exists, the earliest one follows the batch as
   u64 seconds. The host schedules another paint at that deadline, even if the

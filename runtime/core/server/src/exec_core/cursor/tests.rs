@@ -1125,6 +1125,9 @@ fn t_view_26_dominant_group_builds_once_and_decodes_only_the_window() {
         }),
         ..window()
     };
+    // The first sequencer of a store adds a table, and a change of the tables
+    // builds the order again.
+    Sequencer::open(&mut store, Default::default()).unwrap();
     let mut connection = store.reader().unwrap();
     connection.take_work();
     for turn in 0..2 {
@@ -1514,6 +1517,8 @@ fn windows_and_projection_admission_are_bounded_by_the_request() {
         delegated: &|_| false,
     };
     assert!(!viewer.admits_projection_class(1));
+    let mut def = fixture().relations[&REL].clone();
+    def.fields.insert(COUNT, def.fields[&KEY].clone());
     let cold = |store: &Store| {
         let mut reader = store.reader().unwrap();
         reader.read(|_| Ok(())).unwrap();
@@ -1539,7 +1544,7 @@ fn windows_and_projection_admission_are_bounded_by_the_request() {
         let mut reader = cold(&store);
         assert!(
             reader
-                .read(|s| viewer.projection_admitted(s, key, &[2; 32]))
+                .read(|s| viewer.projection_admitted(s, key, &[2; 32], &def))
                 .unwrap()
         );
         let work = reader.take_work();

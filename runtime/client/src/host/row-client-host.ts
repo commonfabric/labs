@@ -255,6 +255,13 @@ interface Subscription {
   window: ViewWindow;
   confirmedWindow?: ViewWindow;
   positions?: Positions;
+
+  /**
+   * The plans that the core held at the last baseline of this view. Of the
+   * view's own pattern, only the version that it shows is one of them.
+   */
+  heldPlanHashes?: readonly string[];
+
   /** The answered request that a server names when it ends the open view. */
   opened?: number;
   render?: { seq: bigint; labels: ReviewLabels };
@@ -951,6 +958,12 @@ export class RowClientHost {
         : undefined;
     };
     edits.start(event);
+    // A press that waits in the line also shows nothing of what it does.
+    const signs = this.#renderer.pendingSigns;
+    signs.start(
+      event,
+      (callback, delayMs) => this.#scheduler.delay(callback, delayMs),
+    );
     const submit = () => {
       const { core, codec } = this.#options;
       if (this.#closing || signal?.aborted) return edits.finish(event);
@@ -1004,6 +1017,7 @@ export class RowClientHost {
           undefined,
           sub.positions?.generation ?? 0n,
         );
+        signs.sent(event, invocation.clientEventId);
         if (epoch === this.#recoveryEpoch && this.#connected) {
           this.#renderer.pendingDisplays.start(
             event,
@@ -1050,7 +1064,12 @@ export class RowClientHost {
             }
           }
           submitted?.(result);
-          if (result.event) edits.sent(event, result.event.clientEventId);
+          if (result.event) {
+            edits.sent(event, result.event.clientEventId);
+            if (result.changes.length) {
+              signs.finish(result.event.clientEventId);
+            }
+          }
           this.#apply(result, unpainted && edits.open ? undefined : event);
           edits.finish(event);
           if (!preview || !dispatched) this.#flushEvents();
@@ -1079,7 +1098,10 @@ export class RowClientHost {
         // paint. Paint that first, so that it cannot pass for the gesture's
         // result. A press then also names a new row as the server does.
         const painted = edits.open || press ? this.#tick() : undefined;
-        return painted ? painted.then(submit) : submit();
+        const entered = painted ? painted.then(submit) : submit();
+        // The sign of a gesture that made no event ends here.
+        if (entered) return entered.finally(() => signs.finish(event));
+        signs.finish(event);
       },
     };
     this.#enqueue(gesture.run);
@@ -2079,6 +2101,7 @@ export class RowClientHost {
           sub.render = render(message.rows);
           this.#renderer.validateReviewPresses();
           sub.positions = message.positions;
+          sub.heldPlanHashes = this.#heldPlanHashes;
           sub.includeChanges = false;
           if (
             !live && epoch === this.#recoveryEpoch &&
@@ -2357,7 +2380,7 @@ export class RowClientHost {
         // Changes alone would leave them there.
         positions: sub.sessionValues ? undefined : positions,
         includeChanges: sub.includeChanges,
-        heldPlanHashes: this.#heldPlanHashes,
+        heldPlanHashes: sub.heldPlanHashes ?? this.#heldPlanHashes,
         sessionValues: sub.sessionValues,
       }
       : { kind, requestId, subId, window };
@@ -2562,9 +2585,9 @@ export class RowClientHost {
   }
 
   #clearInactiveDisplays(): void {
-    this.#renderer.pendingDisplays.clear((id) =>
-      !this.#pending.hasTransmission(id)
-    );
+    const waits = (id: string) => this.#pending.hasTransmission(id);
+    this.#renderer.pendingDisplays.clear((id) => !waits(id));
+    this.#renderer.pendingSigns.clear(waits);
   }
 
   #cancel(id: string): void {

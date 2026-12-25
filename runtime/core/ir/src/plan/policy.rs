@@ -46,6 +46,17 @@ pub struct UiContract {
     pub required_event_integrity: Vec<String>,
 }
 
+record! {
+    /// A control whose press leaves evidence, with the handler that it sends to.
+    #[derive(Ord, PartialOrd)]
+    CommandControl {
+        handler: HandlerId,
+        action: Text,
+        surface: Text,
+        integrity: Vec<Text>,
+    }
+}
+
 impl PolicyDef {
     pub fn has_write_conditions(&self) -> bool {
         [
@@ -388,6 +399,16 @@ impl ExecutablePlan {
             .filter(move |id| seen.insert(*id))
             .filter_map(|id| self.policies.get(&id)?.condition(atom_kind::UI_ACTION))
             .filter(move |atom| atom.binds(handler))
+    }
+
+    /// Returns true if the plan lets only a reviewed press of a person send this
+    /// verb. A deployment can require one for further verbs.
+    pub fn needs_gesture(&self, verb: &ExportVerb) -> bool {
+        let caller = verb.caller_requirements;
+        self.interface.reviewed_writers.contains(&verb.handler)
+            || self.interface.trusted_actions.contains_key(&verb.handler)
+            || caller.is_some_and(|id| self.policies[&id].condition(atom_kind::UI_ACTION).is_some())
+            || self.field_actions(verb.handler).next().is_some()
     }
 
     /// Adds bound field writers to the routing index. Export-only verbs use

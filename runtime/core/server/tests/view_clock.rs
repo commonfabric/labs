@@ -295,7 +295,14 @@ async fn send(socket: &mut Socket, message: Vec<u8>) {
     socket.send(Message::Binary(message.into())).await.unwrap();
 }
 
-async fn subscribe(socket: &mut Socket, sub_id: u32, view: u32, positions: Option<Positions>) {
+/// Subscribes to a view. With `held`, a page continues the view that it got at
+/// these positions under this plan.
+async fn subscribe(
+    socket: &mut Socket,
+    sub_id: u32,
+    view: u32,
+    held: Option<(Positions, PlanHash)>,
+) {
     let request = ClientMessage::Subscribe(SubscribeMessage {
         sub_id,
         request_id: 42,
@@ -307,8 +314,8 @@ async fn subscribe(socket: &mut Socket, sub_id: u32, view: u32, positions: Optio
             cursor: vec![],
             count: 1,
         },
-        held_plan_hashes: vec![],
-        positions,
+        held_plan_hashes: held.iter().map(|(_, plan)| plan.0).collect(),
+        positions: held.map(|(positions, _)| positions),
         include_changes: false,
         session_values: vec![],
     });
@@ -524,10 +531,10 @@ async fn an_expired_row_leaves_a_child_pattern_with_no_write() {
 async fn first(
     socket: &mut Socket,
     lock: &PlanLock,
-    positions: Option<Positions>,
+    held: Option<(Positions, PlanHash)>,
 ) -> ServerMessage {
     let page = lock.views.active["entry#Clock.[UI]"];
-    subscribe(socket, 1, page, positions).await;
+    subscribe(socket, 1, page, held).await;
     receive(socket).await
 }
 
@@ -595,7 +602,7 @@ async fn reconnect(source: &str, seconds: u64, private: bool) -> Option<(ServerM
     invoke(&mut writer, &lock, hash, "entry#add", 3).await;
 
     let mut reader = open(addr, hash, 1, browser()).await;
-    let reply = first(&mut reader, &lock, Some(held.positions)).await;
+    let reply = first(&mut reader, &lock, Some((held.positions, hash))).await;
     drop((reader, writer));
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();

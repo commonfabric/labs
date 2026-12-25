@@ -70,6 +70,9 @@ These decisions govern the modules listed here.
 | Every interaction is signed with zero pre-flight nonce exchange; reviewed actions verify current-value disclosure digests at commit; and high-frequency burst edits reflect live to other clients as pending overlays that revert automatically if unsealed at their deadline | The owner. D52 | STORE-86, STORE-88, STORE-89, LABEL-111, CLIENT-65 to CLIENT-72, CLIENT-80, CLIENT-90, CLIENT-112 to CLIENT-116, CONN-26, SPACE-25 |
 | A session of the principal's own key deletes, with no evidence of a gesture, a space that nobody else can read | The owner, 2026-12-22 | SPACE-26, which also refuses a space with a publication or an active invitation. Every other `delete` needs evidence of a gesture (SPACE-18), and a session under a delegation or with a scope deletes nothing without it |
 | An agent's access lasts 30 days by default | The owner, 2026-12-23 | IDENT-8, for a delegation of the kind `acts-for`. A deployment may set another bound. The lifetimes of the other kinds are not part of this ruling |
+| What a person removes leaves the space's file after 30 days, and the backups follow after a time of their own | The owner, 2026-12-25 | STORE-64, SERVER-46, EFFECT-60. A deployment may state another window. A lifetime that a pattern declares, and how a store stays verifiable after a deletion, are open questions of module 06 |
+| Work that a person's own device left waiting goes ahead after the device is removed | The owner, 2026-12-25 | IDENT-20 |
+| One event may make several instances, up to a stated bound | The owner, 2026-12-25 | LANG-88 |
 | A row with no ruling is built as proposed, marked, and behind a setting where it relaxes a rule | Module 08, rule 7 of the plan | Every rule of modules 21 to 23 on principals and members is built this way |
 
 ## Proposed decisions
@@ -193,7 +196,6 @@ built as proposed and marked.
 | Invitations by a secret | An invitation redeemed by a secret | SHARE-4 | `invitation_by_secret` |
 | Administration | An owner reads the bundle of a lineage with no instance. An owner reads the times of a space's positions | LIFE-68, LIFE-72 | None |
 | Following | Ruled by the owner: the acting principal of an upgrade under a follow, a follow whose issuer is no longer an owner, what a release may add, who records a follow, and the installer of a rule a release adds. Open: what a follow conveys, who reads a publication, and what a follower's read tells the source | LABEL-99, FOLLOW-7, FOLLOW-10, FOLLOW-12, FOLLOW-27, FOLLOW-28, FOLLOW-32 to FOLLOW-34, FOLLOW-43 | None |
-| Links | The exchange rules that release a composed URL to its destination, their guards, and the release ceiling. The owner has ruled that a link's URL leaves by such a release and that no surface of the host reviews it | LABEL-109, CLIENT-110 | None |
 | Trust in a successor | A release statement as a succession statement, a follow as naming who states successions for its owners' statements, and a replacement map as the one statement that joins two lineages | LABEL-97, FOLLOW-37, FOLLOW-58 | `successor_trust`, which the owner ruled is removed when the row is ruled |
 
 The specification has no model of identity or of one principal acting

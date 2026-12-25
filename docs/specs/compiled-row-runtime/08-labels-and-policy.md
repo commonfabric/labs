@@ -358,6 +358,21 @@ Checks run in four places:
   asymmetric signature verified through `@commonfabric/identity`. A keyed
   hash is called a keyed hash, and the holders of its key are named as
   trusted.
+- **LABEL-129.** `PromptSlotBound` in the integrity of a text is the evidence
+  that a person gave this text by a press. It names the person, the control, the
+  event of the press and the digest of the text. The interface section of a plan
+  can list the text fields in which the press of a control leaves this evidence
+  (`commands`). A server opens a space that has such a text, and runs a plan
+  that has such a list. Neither is made yet: the compiler writes no list, and no
+  press leaves the evidence.
+  The evidence is a claim about one value, as authorship is. An unchanged copy
+  that a firing writes keeps it (LABEL-108), and any other value and a join do
+  not. It adds no reader of the text. It goes to another space or server with
+  the rest of the label. It does not go to a harness: a press counts only for
+  the run that it started, and the request of a run does not say which press
+  that is. A harness that gets it takes no text as a command because of it.
+  [specs#169](https://github.com/commonfabric/specs/pull/169) proposes when the
+  text of a press is a command.
 - **LABEL-110.** When evaluating exchange rules and policy clauses that
   name a space, the kernel generates the `HasRole` point fact (`reader` or
   higher under
@@ -428,6 +443,35 @@ the meaning. In summary:
   another one is a new value too, and each field keeps what it had. A constant
   chosen by a condition has no author either, also where a person wrote what
   the condition reads.
+- **LABEL-117.** An array, a record, a `Map`, a `Set`, or an optional value that
+  a function makes has a label of its own, and each value in it keeps the label
+  it came with.
+  The container's own label covers how many values it holds and where they
+  are. It carries the labels of what decided that: the position given to
+  `list[i] = value`, the positions given to `fill`, the position and the count
+  given to `splice`, the key of a `Map`, and each value of a `Set`, which leaves
+  out a value that it holds already. The branch label covers a change under a
+  condition (LABEL-30). So `own.push(text)` leaves `own.length` public if `text`
+  is private, and `if (text === "x") own.push("a")` makes it private.
+  - A use of the whole container carries the label of everything in it at that
+    moment. Examples are a text from `join` or `JSON.stringify`, a stored field,
+    an argument of an event, and an argument of a new instance. An array inside
+    a record counts with what it holds then, not with what it held when the
+    record was made.
+  - What a view shows has the label of everything that was read for it, not only
+    of its result. A page that counts such an array is still refused for a
+    person who may not read an element.
+  - A value that is too deep to go into another fails with the label of
+    everything in it and of everything that the function has read. An element
+    that `pop`, `shift` or `list[i] = value` took away can still count toward
+    the depth ([open questions](#open-questions)).
+  - A value that is added takes away the container's own integrity that it does
+    not have too.
+  - CFC §8.5.6.1 keeps the confidentiality of a container's members apart from
+    that of its structure. This label is narrower than the join of all that the
+    function read, which §8.9.1 allows to a trusted implementation: the
+    interpreter in the core, which gives each operation its explicit inputs
+    (§8.9.1.2).
 - **LABEL-31.** Ending a branch's contribution where the branch ends is a
   narrowing, and this design has none (PLAN-40). A list of the values the
   arms assign is not enough to make one sound: an arm that returns, faults,
@@ -583,9 +627,12 @@ timing the engine reports, and an audit record.
   session that acts for a principal is the delegate's (LABEL-112), and an
   `ExternalIngest` atom that the server mints at the upload, bound to the
   hash, with the upload as its channel and the space as its audience, as the
-  atom registry of the CFC specification defines that atom. Stored, the
-  reference has the label of the field that holds it, joined with what
-  flowed into the write, and the bytes are released only as that value is
+  atom registry of the CFC specification defines that atom. A stored
+  reference can say that a server downloaded the file from a web address that
+  somebody gave. Its channel is then `picture-address`, which does not say
+  from where. A server reads such a reference, and none writes one yet.
+  Stored, the reference has the label of the field that holds it, joined with
+  what flowed into the write, and the bytes are released only as that value is
   (EFFECT-59). The media type and the size carry the reference's label. The
   same bytes held by two fields are released under each field's label apart,
   and whether one exists is not observable through the other (EFFECT-57).
@@ -627,26 +674,30 @@ timing the engine reports, and an audit record.
   any.
 - **LABEL-109.** A title and the address of an inside link are values shown to
   the viewer, and each is checked as any hole is, the address under the label
-  its reference carries (DATA-12). An outside link is an egress. Following it
-  sends the URL to its destination: the site an `http` or `https` URL names,
-  the mail program and the addressee for `mailto`, and the dialer for `tel`. An
-  inside link whose target is on another deployment sends that deployment the
-  address, as the person ([ADDR-5](18-addresses.md#the-authority)). The label
-  kernel decides each as it decides any release: the value is sent to the
-  client only where its label flows to the destination under the release
-  ceiling that applies, and it is refused otherwise. What admits a release is
-  the integrity of where the URL came from, and the person's activation is the
-  act that sends it. A URL that is a constant of the plan carries the plan's
-  integrity and no data. A URL that carries a person's authorship and reached
-  the hole unchanged is that person's own (LABEL-46), also where the view chose
-  it from several (LABEL-116). The label of what led to the choice is added to
-  the URL's, so a choice that depends on data the destination may not have is
-  refused. A URL that code composed from other values, a search location built
-  from a query included, is released only by an exchange rule whose guard is
-  intent stated upstream, such as the authored query it was built from. The
-  rules are those §13.13 of the specification gives an agent's browser session
-  for a navigation, read for a person's own browser. No surface of the host
-  reviews a URL, and nothing is sent before the person acts
+  its reference carries (DATA-12). An inside link whose target is on another
+  deployment sends that deployment the address, as the person
+  ([ADDR-5](18-addresses.md#the-authority)). Following an outside link is the
+  person's act. It sends the URL to its destination, and it releases that the
+  link was there, so the labels of its row and of its view do not count. The
+  label kernel decides from the labels of the URL and of what chose it
+  (LABEL-116) whether a viewer is sent the URL:
+
+  | The URL | Who is sent it |
+  | --- | --- |
+  | A person entered it, and it reached the hole unchanged (LABEL-46) | Each viewer whom every limit on it names as a reader |
+  | A constant of the plan | Everyone, if its labels admit everyone |
+  | A `mailto` or `tel` location | Each viewer who may read it, because the program on the person's device shows the draft or the number before anything is sent |
+
+  Any other URL is withheld. A URL that code composed is withheld also where its
+  labels admit everyone, because a value of a private space carries no label
+  that says so. A constant has the labels of what decided that it is drawn
+  (LABEL-116), such as those of the row that code draws it for. It is withheld
+  where they do not admit everyone, because a pattern could otherwise tell a
+  site a private value by which of its own URLs it shows. Spaces around a stored
+  URL are not part of it, and the viewer is sent the URL without them. Whoever
+  reads for another person by a grant is the viewer here: the grant lets them
+  read what that person may read, and not send it to a site. No surface of the
+  host reviews a URL, and nothing is sent before the person acts
   ([CLIENT-110](09-client-and-rendering.md#links-and-the-title)).
 - **LABEL-35.** The paired-worlds test in
   [Verification](14-verification.md) holds every program to this: two states
@@ -1189,17 +1240,19 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
 - **T-LABEL-42. Links and labels.** Two members read a list of bookmarks, and
   one of them may not read one row. That member's bytes hold neither the URL
   nor a refusal that differs from an absent row's, in two worlds that differ
-  only in that row. A URL that a person typed and a handler stored unchanged
-  is sent, as is a URL that is a constant of the plan, and a `tel` and a
-  `mailto` location under the same rule. A search location that a handler
-  built from a query the person authored is sent where an exchange rule
-  releases it, and is refused where the query came from a connector's response
-  or a model's result. A URL that holds a field above the release ceiling is
-  refused whatever its link's text shows. An inside link whose reference was
-  taken from a list the viewer may not read is refused though its target is
-  public. A view can choose between URLs that a person typed. The link is
-  refused where the viewer alone may read what the choice depends on. No
-  request leaves the client for any of these before an activation.
+  only in that row. The other member, whom the row's limit names, is sent the
+  URL. A URL that a person typed and a handler stored unchanged is sent, as is
+  a constant of the plan, and a `tel` and a `mailto` location. A constant that a
+  view draws for each row of a list that only the viewer may read is not sent.
+  A typed URL that is stored with spaces around it is sent without them. An
+  agent whose reads are limited gets the rest of a view whose typed URL is
+  outside of its limit. A URL that a handler composed, or that came from a
+  connector's response or a model's result, is not sent, also in a space that
+  everyone may read. A person whom one limit on a typed URL does not name is
+  not sent it. An inside link whose reference was taken from a list the
+  viewer may not read is refused though its target is public. A view can choose
+  between URLs that a person typed. No request leaves the client for any of
+  these before an activation.
 - **T-LABEL-33. Wishes.** A home offers, under the name a plan wishes
   for, a profile that represents another principal. The wisher's input,
   which requires a profile that represents the acting principal, is
@@ -1383,7 +1436,7 @@ correspondence procedure, which is where its text and its proof belong.
 | Who reads the member list | A principal whose role is `reader` or higher reads the list of a space's members, and a pattern reads it as its reader, labeled with the space (SPACE-16, SPACE-21, LANG-125, LANG-129). The record of membership changes stays with owners. The list is to move under a label of its own, which module 21 lists as an open question. |
 | The label of a presence entry | An entry, with its principal and the fact that its session is connected, is released to every session that may read the presence field. A published value is relayed under the label that the client's kernel derived, where the server finds that the label flows to the field's (LABEL-106). |
 | What a guest frame's label starts from, and who is looking | A frame's label is empty when the frame is made and grows with each thing delivered. The handle of the viewer's own principal adds nothing to it. The frame's label is the label of each argument a guest sends and of each presence value it publishes (LABEL-107). |
-| Following a link | A link's URL leaves by a release that the label kernel decides under a release ceiling, by the integrity of where the URL came from. No surface of the host reviews it, `mailto` and `tel` follow the same rule, and nothing is opened with no gesture (LABEL-109). |
+| Following a link | Following a link is the person's act. The label kernel decides from the URL's labels and from who entered it whether the person is sent it. No surface of the host reviews it, and nothing is opened with no gesture (LABEL-109). |
 | The acting principal of a firing that a person's write caused | An event issued once in the space scope runs as the creator of the instance. One in the user scope runs as its user, and an agent's run as the person whose event began the chain that made it due. Each is checked for access when it runs, and carries no evidence of a gesture and no new authorship (VIEW-90, LABEL-108). [specs#165](https://github.com/commonfabric/specs/pull/165) states the rule. |
 | Point space membership in labels, and zero-round-trip signed interactions with speculative burst overlays | Space membership generates the `HasRole` point fact per cached `(principal, space)` pair from published space roles before fixed-point evaluation (LABEL-110, §4.9.3, §18.4.5). Discrete events, installing saves, and reviewed gestures sign the session anchor with no pre-flight server nonce, reconstructing the labeled action render slice and recomputing current-value disclosure digests at commit (CLIENT-65, CLIENT-72, pending `commonfabric/specs` filing for compact template-slice reconstruction), and burst micro-frames reflect only non-reviewed, side-effect-free checked overlays that revert if unsealed by their deadline (LABEL-111, CLIENT-113 to CLIENT-116). |
 | Deletion with no evidence of a gesture | A session of the principal's own key, with no delegation and no scope, deletes with no evidence a space in which no other subject has an entry of any role (a `sender` in a home space excepted), which has no publication, and to which no invitation is active ([SPACE-26](21-spaces-and-membership.md#the-end-of-a-space)). Every other `delete` needs evidence (SPACE-18). §3.6.2 lets an owner delete a space and names no gesture for it. |
@@ -1420,7 +1473,6 @@ proposed.
 | Binding a prompt slot | LABEL-101 proposes the evidence that binds a role to one capture and the lifetime of its influence. The specification has to settle which fields and checks are required. |
 | Admission by origin | LABEL-102 extends the ingest row above. The confidentiality added by each origin and the distinct claims of URL and tool receipts need a ruling. |
 | Session-scope values recorded as event inputs in the batch log | A value that lives only in a session is written to a durable log when a handler reads it |
-| The exchange rules that release a link's URL | LABEL-109 releases a composed URL, a search location included, only by an exchange rule guarded by intent stated upstream, after §13.13. The specification has to state those rules, their guards, and the release ceiling for a person's own browser, and for `mailto` and `tel` |
 | The acting principal of a sent event | CORE-102 runs an event one handler sends to another instance's verb as the principal of the event that caused it, with the sender's plan counted in its integrity. The specification has to say whose authority a sent event carries. |
 | The labels of a text field's version, its anchors, and presence in it | LABEL-95 gives an anchor's offset the join of its writer's label and the text field's label, gives the version the field's label, and releases carets only to sessions that may read the field. The specification has to state what a position in a labeled text reveals. |
 | An integrity a reader requires | LABEL-92 and LABEL-93 treat a value that does not carry an integrity its reader requires as withheld from that reader, so strict and `skip` apply as they do for confidentiality, a handler that requires it is not run, and a derived value is unavailable. The owner's direction is that this is the same case as confidentiality. The specification has to state it, and what the outcome's label is. One consequence to decide: a reader that requires integrity over a collection is refused by any member that permits no `skip`, though the reader chose the requirement. Whether the reader's own requirement is enough to drop such a row is part of this ruling. |
@@ -1473,6 +1525,14 @@ proposed.
   an owner may fetch it, and the row above asks for the ruling. Whether
   the principal that saved the plan may also fetch it, where that
   principal is no longer an owner, is not proposed.
+- **What the limit of 32 levels tells.** A function that nests a value close to
+  the limit (CORE-72) goes on if the value fits and fails if it does not. What
+  is nested in the value decides that, and a run that goes on does not carry its
+  label. A run that fails lacks the label of an element that is gone and that
+  the function never read. So a pattern written for this purpose can tell one
+  bit about a private value. A limit on the depth of the types would tell
+  nothing. The verifier admits types of up to 48 levels today, and whether a
+  value can be deeper than its type is not examined.
 - **Which kinds of atom are kept as they are.** LABEL-62 names exchange
   units. Whether other kinds belong in the kernel's table, and how often
   two labels of one class then get two identifiers in the pattern corpus,

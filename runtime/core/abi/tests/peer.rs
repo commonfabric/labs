@@ -8,7 +8,7 @@ use commonfabric_core_ir::{
     bundle::content_hash,
     plan::{PlanHash, RelationId, UnavailableReason},
 };
-use commonfabric_core_kernel::{Atom, Label};
+use commonfabric_core_kernel::{Atom, CommandCapture, IntegrityAtom, Label};
 use commonfabric_core_store::schema::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,6 +16,21 @@ fn readers(people: &[&str]) -> Label {
     Label {
         confidentiality: vec![people.iter().map(|p| Atom::User((*p).into())).collect()],
         integrity: vec![],
+    }
+}
+
+/// The label of a text that Alice gave as a command by a press (LABEL-129).
+fn commanded() -> Label {
+    let capture = CommandCapture {
+        kernel_name: "commonfabric-server".into(),
+        subject: "alice".into(),
+        surface: "bakery".into(),
+        event_id: "e1".into(),
+        value_digest: [7; 32],
+    };
+    Label {
+        integrity: vec![IntegrityAtom::PromptSlotBound(capture.into())],
+        ..readers(&["alice"])
     }
 }
 
@@ -87,7 +102,7 @@ fn image() -> Image {
                     wrapped: false,
                     reason: None,
                     value: Some(Value::text(&"Kettle".into())),
-                    labels: vec![readers(&["alice"])],
+                    labels: vec![commanded()],
                     references: [([2; 32], RelationId(4)), ([1; 32], RelationId(3))]
                         .into_iter()
                         .collect(),

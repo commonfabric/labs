@@ -3,8 +3,8 @@
 use commonfabric_core_kernel::join_labels;
 use harness_loop::{Call, Fault};
 use harness_records::{
-    Attachment, Class, Content, DescribedTool, Disposition, Label, ModelView, RunsIn, Span,
-    ToolDescriptor, ToolEffect, ToolName, ToolOutcome,
+    Attachment, Class, Content, DescribedTool, Disposition, Label, ModelView, RunsIn, SourceRead,
+    Span, ToolDescriptor, ToolEffect, ToolName, ToolOutcome,
 };
 use serde_json::{Value, json};
 
@@ -204,6 +204,10 @@ impl Output {
 
     pub async fn outcome(self, call: Call<'_>) -> Result<ToolOutcome, Fault> {
         let shell = call.tool.as_str() == "bash";
+        let file = |bytes: &[u8]| {
+            let path = call.input["path"].as_str().unwrap_or_default();
+            SourceRead::file(path.into(), bytes)
+        };
         let mut out = if !shell && self.code != 0 {
             refused(if self.code == 74 {
                 "An edit did not match uniquely."
@@ -212,6 +216,7 @@ impl Output {
             })
         } else if call.tool.as_str() == "view_image" {
             if let Some(kind) = image_type(&self.stdout) {
+                let source = file(&self.stdout);
                 let file = call.files.put(self.stdout, Some(kind.into())).await?;
                 let mut out = ToolOutcome::of(Disposition::Ok);
                 out.view = Some(ModelView {
@@ -223,6 +228,7 @@ impl Output {
                     ..Default::default()
                 });
                 out.raw = Some(Content::File(file));
+                out.sources = vec![source];
                 out
             } else {
                 refused("The file is not a supported image.")
@@ -254,6 +260,13 @@ impl Output {
             } else {
                 Content::Inline(json!(text))
             });
+            if call.tool.as_str() == "read_file" {
+                out.sources = vec![SourceRead {
+                    // Bytes that are not text were replaced.
+                    whole: text.as_bytes() == self.stdout,
+                    ..file(&self.stdout)
+                }];
+            }
             out.view = Some(ModelView {
                 text: vec![Span::Text(text)],
                 ..Default::default()

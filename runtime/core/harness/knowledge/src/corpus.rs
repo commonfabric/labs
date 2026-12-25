@@ -11,7 +11,7 @@ use std::{
 };
 
 use harness_loop::{Canceled, Fault};
-use harness_records::{Class, Label, ToolOutcome};
+use harness_records::{Class, Label, SourceRead, ToolOutcome};
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, open, openat, statat};
 use serde_json::{Value, json};
 
@@ -152,21 +152,23 @@ impl Corpus {
             entries: MAX_ENTRIES,
             bytes: MAX_BYTES,
             passages: vec![],
+            sources: vec![],
         };
-        let passages = tokio::task::spawn_blocking(move || {
+        let (passages, sources) = tokio::task::spawn_blocking(move || {
             for (number, root) in roots.iter().enumerate() {
                 search.walk(root, &PathBuf::from((number + 1).to_string()), 0)?;
                 if search.passages.len() == RESULTS {
                     break;
                 }
             }
-            Ok::<_, io::Error>(search.passages)
+            Ok::<_, io::Error>((search.passages, search.sources))
         })
         .await
         .map_err(|_| Class::fault())?
         .map_err(|_| Class::fault())?;
         let mut outcome = success(json!({"passages":passages}));
         outcome.label = Some(self.label.clone());
+        outcome.sources = sources;
         Ok(outcome)
     }
 }
@@ -178,6 +180,8 @@ struct Search {
     entries: usize,
     bytes: u64,
     passages: Vec<Value>,
+    /// The documents that hold the passages.
+    sources: Vec<SourceRead>,
 }
 
 impl Search {
@@ -260,16 +264,28 @@ impl Search {
         if bytes.len() as u64 > MAX_FILE {
             return Ok(());
         }
+        let before = self.passages.len();
+        let mut whole = true;
         for (line, passage) in text.lines().enumerate() {
             if self.canceled.is_canceled() || self.passages.len() == RESULTS {
+                whole = false;
                 break;
             }
-            if let Some(at) = passage.to_ascii_lowercase().find(&self.phrase) {
-                let start = passage.floor_char_boundary(at.saturating_sub(96));
-                let end = passage.floor_char_boundary((start + MAX_PASSAGE).min(passage.len()));
-                self.passages
-                    .push(json!({"document":path, "line":line+1, "quoted":&passage[start..end]}));
-            }
+            let Some(at) = passage.to_ascii_lowercase().find(&self.phrase) else {
+                whole = false;
+                continue;
+            };
+            let start = passage.floor_char_boundary(at.saturating_sub(96));
+            let end = passage.floor_char_boundary((start + MAX_PASSAGE).min(passage.len()));
+            whole &= end - start == passage.len();
+            self.passages
+                .push(json!({"document":path, "line":line+1, "quoted":&passage[start..end]}));
+        }
+        if self.passages.len() > before {
+            self.sources.push(SourceRead {
+                whole,
+                ..SourceRead::file(path.to_string_lossy().into(), &bytes)
+            });
         }
         Ok(())
     }
@@ -297,6 +313,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tool_6_a_document_is_a_whole_source_where_the_passages_hold_all_of_it() {
+        for (text, whole) in [
+            ("One loaf of rye\nTwo loaves of rye\n".into(), true),
+            ("One loaf of rye\nTwo loaves of spelt\n".into(), false),
+            ("rye ".repeat(MAX_PASSAGE), false),
+            ("One loaf of rye\n".repeat(RESULTS + 1), false),
+        ] {
+            let dir = TempDir::new("whole").unwrap();
+            let path = dir.path().join("docs");
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("orders.md"), &text).unwrap();
+            let docs = Corpus::open(std::slice::from_ref(&path), Label::default(), &[]).unwrap();
+            let found = docs.search("rye").await.unwrap();
+            assert_eq!(found.sources[0].whole, whole, "{text}");
+        }
+    }
+
+    #[tokio::test]
     async fn search_stays_with_the_open_root_and_bounds_files_passages_and_results() {
         let dir = TempDir::new("pinned").unwrap();
         let path = dir.path().join("docs");
@@ -311,14 +345,16 @@ mod tests {
         fs::rename(&path, dir.path().join("original")).unwrap();
         symlink(dir.path(), &path).unwrap();
         fs::write(dir.path().join("replacement.md"), "rye outside").unwrap();
-        let fields = docs
-            .search("rye")
-            .await
-            .unwrap()
-            .view
-            .unwrap()
-            .fields
-            .unwrap();
+        let found = docs.search("rye").await.unwrap();
+        let document = format!("{}Rye{}\n", "é".repeat(300), "🍞".repeat(200)).repeat(30);
+        assert_eq!(
+            found.sources,
+            [SourceRead {
+                whole: false,
+                ..SourceRead::file("1/b.txt".into(), document.as_bytes())
+            }]
+        );
+        let fields = found.view.unwrap().fields.unwrap();
         let passages = fields["passages"].as_array().unwrap();
         assert_eq!(passages.len(), RESULTS);
         for passage in passages {

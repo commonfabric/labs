@@ -1128,60 +1128,67 @@ async fn agent_18_the_child_closes_its_call_before_its_parent_ends() {
 }
 
 #[tokio::test]
-async fn agent_18_a_run_resumed_after_its_cancel_cancels_the_child_it_had_started() {
-    let mut world = world(parent(), helper(&["peek"]), kit_tools());
-    // The parent's opening, start, attempt, message, decisions, and child,
-    // the child's opening and start, and the request to cancel: the count
-    // is read from a first run, and the second ends at it.
-    let mut halt = None;
-    loop {
-        world.restart(halt);
-        world.script.push([delegate("wait"), Reply::Hang]);
-        let session = world.open(if halt.is_none() { "one" } else { "two" }).await;
-        let start = TurnStart {
-            parts: vec![part(PromptRole::Context, "go")],
-            ..TurnStart::default()
-        };
-        world.harness.start(&session, start).await.unwrap();
-        let asked = child_requests(&world).len();
-        let (ended, _) = tokio::join!(world.harness.drive(&session), async {
-            until(
-                || child_requests(&world).len(),
-                |requests| *requests > asked,
-            )
-            .await;
-            world.harness.cancel(&session).await
-        });
-        let child = child_of(&world, &session).unwrap();
-        if halt.is_none() {
-            assert_eq!(ended.unwrap().outcome, RunOutcome::Cancelled);
-            let events = world.events(&session);
-            let asked = events
-                .iter()
-                .position(|event| event.body.kind() == EventKind::CancelRequested)
-                .unwrap();
-            halt = Some((asked + 1 + 2) as u64);
-            continue;
+async fn agent_18_a_run_resumed_after_its_cancel_cancels_the_children_it_had_started() {
+    for started in [1, 3] {
+        let mut world = world(parent(), helper(&["peek"]), kit_tools());
+        // The parent's opening, start, attempt, message, decisions, and
+        // children, the opening and start of each child, and the request to
+        // cancel: the count is read from a first run, and the second ends at
+        // it.
+        let mut halt = None;
+        loop {
+            world.restart(halt);
+            world
+                .script
+                .push([delegate_all(&vec![("wait", "helper"); started])]);
+            world.script.push((0..started).map(|_| Reply::Hang));
+            let session = world.open(if halt.is_none() { "one" } else { "two" }).await;
+            let start = TurnStart {
+                parts: vec![part(PromptRole::Context, "go")],
+                ..TurnStart::default()
+            };
+            world.harness.start(&session, start).await.unwrap();
+            let asked = child_requests(&world).len();
+            let (ended, _) = tokio::join!(world.harness.drive(&session), async {
+                until(
+                    || child_requests(&world).len(),
+                    |requests| *requests == asked + started,
+                )
+                .await;
+                world.harness.cancel(&session).await
+            });
+            if halt.is_none() {
+                assert_eq!(ended.unwrap().outcome, RunOutcome::Cancelled);
+                let events = world.events(&session);
+                let asked = events
+                    .iter()
+                    .position(|event| event.body.kind() == EventKind::CancelRequested)
+                    .unwrap();
+                halt = Some((asked + 1 + 2 * started) as u64);
+                continue;
+            }
+            assert!(ended.is_err());
+            world.restart(None);
+            assert_eq!(
+                world.events(&session).last().unwrap().body.kind(),
+                EventKind::CancelRequested
+            );
+
+            world.harness.restore(&session, None).await.unwrap();
+            let report = world.harness.drive(&session).await.unwrap();
+
+            assert_eq!(report.outcome, RunOutcome::Cancelled);
+            assert_eq!(report.children.len(), started);
+            for child in &report.children {
+                assert_eq!(child.state, Some(TerminalState::Cancelled));
+                assert_eq!(
+                    world.events(&child.session).last().unwrap().body.kind(),
+                    EventKind::RunCancelled
+                );
+            }
+            assert!(world.store.sessions_in_flight().unwrap().is_empty());
+            break;
         }
-        assert!(ended.is_err());
-        world.restart(None);
-        assert_eq!(
-            world.events(&session).last().unwrap().body.kind(),
-            EventKind::CancelRequested
-        );
-
-        world.harness.restore(&session, None).await.unwrap();
-        let report = world.harness.drive(&session).await.unwrap();
-
-        assert_eq!(report.outcome, RunOutcome::Cancelled);
-        assert_eq!(report.children.len(), 1);
-        assert_eq!(report.children[0].state, Some(TerminalState::Cancelled));
-        assert_eq!(
-            world.events(&child).last().unwrap().body.kind(),
-            EventKind::RunCancelled
-        );
-        assert!(world.store.sessions_in_flight().unwrap().is_empty());
-        break;
     }
 }
 
@@ -1610,4 +1617,374 @@ async fn delegated_child_honors_parent_active_deadline_across_wall_clock_sleep()
         matches!(report.outcome, RunOutcome::Failed { failure } if failure.limit == Some(LimitName::ElapsedTime))
     );
     assert_eq!(report.children[0].state, Some(TerminalState::Failed));
+}
+
+/// The goals of three children that one response starts.
+const GOALS: [&str; 3] = ["read the mail", "look for trains", "read the calendar"];
+
+/// A response that starts a child of `profile` for each goal.
+fn delegate_all(children: &[(&str, &str)]) -> Reply {
+    let children: Vec<_> = children
+        .iter()
+        .map(|(goal, profile)| ("delegate", json!({ "goal": goal, "profile": profile })))
+        .collect();
+    calls(&children)
+}
+
+fn helpers() -> Reply {
+    delegate_all(&GOALS.map(|goal| (goal, "helper")))
+}
+
+/// Answers each request by the run that makes it: the goal of a child or
+/// `None` for the parent, with the number of outcomes the run was shown.
+fn answer(world: &World, reply: impl Fn(Option<&str>, usize) -> Reply + Send + Sync + 'static) {
+    let script = world.script.clone();
+    *world.script.on_request.lock().unwrap() = Some(Box::new(move |seen| {
+        let goal = seen.session.as_str().starts_with("child-").then(|| {
+            *GOALS
+                .iter()
+                .find(|goal| seen.shown.contains(**goal))
+                .unwrap()
+        });
+        script.push([reply(goal, shown_outcomes(&seen.context).len())]);
+    }));
+}
+
+/// `reply` from a service that reports a cost of one dollar.
+fn for_a_dollar(reply: Reply) -> Reply {
+    let Reply::Respond(mut response) = reply else {
+        panic!("only a response costs something");
+    };
+    response.usage = Some(Usage {
+        model: "model".into(),
+        tokens: TokenCounts::default(),
+        reported_cost: Some(Money {
+            amount: 1.0,
+            currency: "USD".into(),
+        }),
+        estimated_cost: None,
+        estimate_gap: None,
+        observed_model: None,
+    });
+    Reply::Respond(response)
+}
+
+/// A tool of the children that returns once `at_once` calls of it are in
+/// flight.
+fn meeting(at_once: usize) -> KitTool {
+    let mut peek = tool("peek", ToolEffect::Read, "");
+    peek.behavior = Behavior::Overlap(
+        at_once,
+        std::sync::Arc::new(|_| Ok(outcome("a page", Some(Label::default())))),
+    );
+    peek
+}
+
+/// The starts and ends of children and the outcomes of calls, as the
+/// parent's log orders them.
+fn order(world: &World, parent: &SessionId) -> Vec<&'static str> {
+    world
+        .events(parent)
+        .iter()
+        .filter_map(|event| match event.body {
+            EventBody::ChildStarted(_) => Some("start"),
+            EventBody::ChildCompleted(_) => Some("end"),
+            EventBody::ToolCallOutcome(_) => Some("outcome"),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn t_agent_9_children_that_only_read_overlap_and_one_that_fails_leaves_the_others() {
+    let world = world(parent(), helper(&["peek"]), vec![meeting(3)]);
+    answer(&world, |goal, outcomes| match (goal, outcomes) {
+        (None, 0) => helpers(),
+        (None, _) => says("done"),
+        (Some(_), 0) => calls(&[("peek", json!({}))]),
+        (Some("look for trains"), _) => fails(Class::gateway(), false),
+        (Some(goal), _) => says(&format!("I did: {goal}")),
+    });
+    let session = world.open("one").await;
+
+    // Each child waits for the call of the two others.
+    let report = world
+        .turn(&session, vec![part(PromptRole::Context, "plan the trip")])
+        .await;
+
+    assert!(matches!(report.outcome, RunOutcome::Completed { .. }));
+    let states: Vec<_> = report.children.iter().map(|child| child.state).collect();
+    assert_eq!(
+        states,
+        [
+            Some(TerminalState::Completed),
+            Some(TerminalState::Failed),
+            Some(TerminalState::Completed)
+        ]
+    );
+    // The parent is shown the outcomes in the order of its calls.
+    let last = world.script.seen().pop().unwrap();
+    let shown = shown_outcomes(&last.context);
+    assert_eq!(shown.len(), 3);
+    assert_eq!(
+        shown[0],
+        (Disposition::Ok, "I did: read the mail".to_owned())
+    );
+    assert!(matches!(shown[1].0, Disposition::Failed { .. }));
+    assert_eq!(
+        shown[2],
+        (Disposition::Ok, "I did: read the calendar".to_owned())
+    );
+}
+
+#[tokio::test]
+async fn agent_13_a_child_that_cannot_start_leaves_the_others_running() {
+    let world = world(parent(), helper(&["peek"]), vec![meeting(2)]);
+    answer(&world, |goal, outcomes| match (goal, outcomes) {
+        (None, 0) => delegate_all(&[
+            (GOALS[0], "helper"),
+            (GOALS[1], "stranger"),
+            (GOALS[2], "helper"),
+        ]),
+        (Some(_), 0) => calls(&[("peek", json!({}))]),
+        _ => says("done"),
+    });
+    let session = world.open("one").await;
+
+    // Each child waits for the call of the other.
+    world
+        .turn(&session, vec![part(PromptRole::Context, "plan the trip")])
+        .await;
+
+    let outcomes: Vec<_> = world
+        .outcomes(&session)
+        .into_iter()
+        .map(|outcome| outcome.record.outcome.disposition)
+        .collect();
+    let unknown = Disposition::Failed {
+        class: Class::not_found(),
+        correctable: true,
+    };
+    assert_eq!(outcomes, [Disposition::Ok, unknown, Disposition::Ok]);
+}
+
+#[tokio::test]
+async fn agent_43_a_run_that_stops_closes_the_children_it_planned_and_starts_none() {
+    let (mut parent, mut helper) = (parent(), helper(&["peek"]));
+    parent.limits.elapsed_ms = 500;
+    helper.limits.elapsed_ms = 500;
+    let world = world(parent, helper, kit_tools());
+    answer(&world, |_, _| helpers());
+    let session = world.open("one").await;
+    // The time runs out while the first child is planned.
+    let clock = world.clock.clone();
+    *world.kit.on_open.lock().unwrap() = Some(Box::new(move || clock.advance_active(500)));
+
+    let report = world
+        .turn(&session, vec![part(PromptRole::Context, "plan the trip")])
+        .await;
+
+    assert!(
+        matches!(report.outcome, RunOutcome::Failed { failure } if failure.limit == Some(LimitName::ElapsedTime))
+    );
+    assert!(report.children.is_empty());
+    assert_eq!(child_directories(&world).len(), 1);
+    assert_eq!(world.kit.closed.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn agent_13_a_child_that_can_change_something_keeps_its_place_in_the_order() {
+    let mut parent = parent();
+    parent.child_profiles.push("writer".into());
+    let world = World::with(parent, kit_tools(), |config| {
+        config.profiles.insert("helper".into(), helper(&["peek"]));
+        config.profiles.insert("writer".into(), helper(&["change"]));
+    });
+    answer(&world, |goal, outcomes| match (goal, outcomes) {
+        (None, 0) => delegate_all(&[
+            (GOALS[0], "helper"),
+            (GOALS[1], "writer"),
+            (GOALS[2], "helper"),
+        ]),
+        _ => says("done"),
+    });
+    let session = world.open("one").await;
+
+    world.turn(&session, vec![command("plan the trip")]).await;
+
+    assert_eq!(
+        order(&world, &session),
+        ["start", "end", "outcome"].repeat(3)
+    );
+}
+
+#[tokio::test]
+async fn agent_13_a_profile_says_how_many_children_run_at_once() {
+    let alone = ["start", "end", "outcome"].repeat(3);
+    let paired = [
+        "start", "start", "end", "end", "outcome", "outcome", "start", "end", "outcome",
+    ];
+    for (at_once, expected) in [(1, &alone[..]), (2, &paired[..])] {
+        let mut parent = parent();
+        parent.child_runs_at_once = std::num::NonZeroU32::new(at_once);
+        let world = world(parent, helper(&["peek"]), kit_tools());
+        answer(&world, |goal, outcomes| match (goal, outcomes) {
+            (None, 0) => helpers(),
+            _ => says("done"),
+        });
+        let session = world.open("one").await;
+        world
+            .turn(&session, vec![part(PromptRole::Context, "plan the trip")])
+            .await;
+        assert_eq!(order(&world, &session), expected);
+    }
+}
+
+#[tokio::test]
+async fn t_agent_15_canceling_a_run_cancels_every_child_that_goes_on() {
+    let world = world(parent(), helper(&["peek"]), kit_tools());
+    answer(&world, |goal, _| match goal {
+        None => helpers(),
+        Some(_) => Reply::Hang,
+    });
+    let session = world.open("one").await;
+    let start = TurnStart {
+        parts: vec![part(PromptRole::Context, "plan the trip")],
+        ..TurnStart::default()
+    };
+    world.harness.start(&session, start).await.unwrap();
+
+    let (report, ()) = tokio::join!(world.harness.drive(&session), async {
+        until(|| child_requests(&world).len(), |requests| *requests == 3).await;
+        world.harness.cancel(&session).await.unwrap();
+    });
+
+    let report = report.unwrap();
+    assert_eq!(report.outcome, RunOutcome::Cancelled);
+    let states: Vec<_> = report.children.iter().map(|child| child.state).collect();
+    assert_eq!(states, [Some(TerminalState::Cancelled); 3]);
+    assert_eq!(world.outcomes(&session).len(), 3);
+    assert!(world.store.sessions_in_flight().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn agent_10_children_together_stop_at_their_parents_limit_on_cost() {
+    // The parent's request costs a dollar, and so does each of a child's.
+    for (at_once, most) in [(1, 4.0), (3, 6.0)] {
+        let limit = Some(CostLimit {
+            amount: 4.0,
+            currency: "USD".into(),
+        });
+        let mut parent = parent();
+        parent.child_runs_at_once = std::num::NonZeroU32::new(at_once);
+        parent.limits.cost = limit.clone();
+        let mut helper = helper(&["peek"]);
+        helper.limits.cost = limit;
+        let world = world(parent, helper, kit_tools());
+        answer(&world, |goal, _| {
+            for_a_dollar(match goal {
+                None => helpers(),
+                Some(_) => calls(&[("peek", json!({}))]),
+            })
+        });
+        let session = world.open("one").await;
+
+        let report = world
+            .turn(&session, vec![part(PromptRole::Context, "plan the trip")])
+            .await;
+
+        let RunOutcome::Failed { failure } = &report.outcome else {
+            panic!("the parent went on past its limit");
+        };
+        assert_eq!(failure.limit, Some(LimitName::Cost));
+        for child in &report.children {
+            let EventBody::RunFailed(ended) = world.events(&child.session).pop().unwrap().body
+            else {
+                panic!("a child did not fail");
+            };
+            let RunOutcome::Failed { failure } = ended.report.outcome else {
+                panic!("a child did not fail");
+            };
+            assert_eq!(failure.limit, Some(LimitName::Cost));
+        }
+        // Only a request that was under way when the limit was reached goes
+        // past it: none where one child runs at a time.
+        let spent = report.usage.with_children.records as f64;
+        assert!((4.0..=most).contains(&spent), "{at_once}: {spent}");
+    }
+}
+
+#[tokio::test]
+async fn agent_47_a_resumed_run_takes_up_every_child_that_was_running() {
+    let trip = || {
+        // The last child goes on after its siblings have ended. The ten
+        // requests of the four runs cost a dollar each, which stays below the
+        // limit where a resumed run counts each of them once.
+        let (mut parent, mut helper) = (parent(), helper(&["peek"]));
+        for profile in [&mut parent, &mut helper] {
+            profile.limits.cost = Some(CostLimit {
+                amount: 10.5,
+                currency: "USD".into(),
+            });
+        }
+        let world = world(parent, helper, kit_tools());
+        answer(&world, |goal, outcomes| {
+            for_a_dollar(match (goal, outcomes) {
+                (None, 0) => helpers(),
+                (None, _) => says("done"),
+                (Some(goal), read) if read == 0 || (goal == GOALS[2] && read < 3) => {
+                    calls(&[("peek", json!({}))])
+                }
+                (Some(goal), _) => says(&format!("I did: {goal}")),
+            })
+        });
+        world
+    };
+    let start = || TurnStart {
+        parts: vec![part(PromptRole::Context, "plan the trip")],
+        ..TurnStart::default()
+    };
+    let whole = trip();
+    let session = whole.open("one").await;
+    whole.harness.start(&session, start()).await.unwrap();
+    let opened = whole.events(&session).len() as u64;
+    whole.harness.drive(&session).await.unwrap();
+    let all: u64 = whole
+        .store
+        .sessions()
+        .unwrap()
+        .iter()
+        .map(|listed| whole.events(&listed.id).len() as u64)
+        .sum();
+
+    // The process ends after each event the four sessions store.
+    for halt in opened + 1..all {
+        let mut world = trip();
+        world.restart(Some(halt));
+        let session = world.open("one").await;
+        world.harness.start(&session, start()).await.unwrap();
+        world.harness.drive(&session).await.unwrap_err();
+        world.restart(None);
+
+        world.harness.restore(&session, None).await.unwrap();
+        let report = world.harness.drive(&session).await.unwrap();
+
+        assert!(
+            matches!(report.outcome, RunOutcome::Completed { .. }),
+            "{halt}"
+        );
+        assert_eq!(world.store.sessions().unwrap().len(), 4, "{halt}");
+        assert_eq!(report.children.len(), 3, "{halt}");
+        let returned: Vec<_> = world
+            .outcomes(&session)
+            .into_iter()
+            .map(|outcome| outcome.record.outcome.view.unwrap().text)
+            .collect();
+        assert_eq!(
+            returned,
+            GOALS.map(|goal| format!("I did: {goal}")),
+            "{halt}"
+        );
+        assert!(world.store.sessions_in_flight().unwrap().is_empty());
+    }
 }

@@ -47,6 +47,7 @@ import {
   sourceModules,
   unitSources,
   unitsReached,
+  unitSteps,
   workstationRegistry,
 } from "./test-gap.ts";
 import { LABS } from "./ci-repository.ts";
@@ -309,6 +310,19 @@ describe("test-gap", () => {
     });
   });
 
+  describe("unitSteps()", () => {
+    it("returns what each suite says of the change, under its own name", () => {
+      const changed = new Set(["lib.rs"]);
+      const suite: Suite = {
+        ...bakery({ "a.rs": [], "b.rs": [] }),
+        stepsFrom: (files) => new Map(files === changed ? [["a.rs", 2]] : []),
+      };
+      expect(unitSteps([suite, bakery({ "c.rs": [] })], changed)).toEqual(
+        new Map([["bakery\ta.rs", 2]]),
+      );
+    });
+  });
+
   describe("unitsReached()", () => {
     // `near.test.ts` is one step from the change and `far.test.ts` three.
     // The member's unit runs `member/a.test.ts`, two steps out, and
@@ -334,6 +348,22 @@ describe("test-gap", () => {
         new Map([
           ["bakery\tnear.test.ts", 1],
           ["bakery\tfar.test.ts", 3],
+          ["bakery\tmember", 2],
+        ]),
+      );
+    });
+
+    it("returns a unit reached through what it is built from, at the nearer of both ways", () => {
+      const built = new Map([
+        ["bakery\tnear.test.ts", 2],
+        ["bakery\tfar.test.ts", 2],
+        ["bakery\tother.test.ts", 1],
+      ]);
+      expect(unitsReached(new Set(["lib.ts"]), reach, sources, built)).toEqual(
+        new Map([
+          ["bakery\tnear.test.ts", 1],
+          ["bakery\tfar.test.ts", 2],
+          ["bakery\tother.test.ts", 1],
           ["bakery\tmember", 2],
         ]),
       );
@@ -1132,6 +1162,108 @@ describe("test-gap", () => {
       );
     });
 
+    it("names every unit left out, under each reason once, and ends with their number", () => {
+      const units = (kind: string, count: number) =>
+        Array.from({ length: count }, (_, at) => ({
+          suite: "bakery",
+          unit: `${kind}-${at}.rs`,
+          hops: 1,
+          selections: [{
+            entry: entry("a test", `${kind}-${at}.rs`),
+            reason: "changed" as const,
+            repeats: 1,
+          }],
+          partly: false,
+        }));
+      const lines = describeGap(
+        {
+          reached: 31,
+          covered: 0,
+          chosen: [],
+          over: units("dear", 20),
+          apart: [
+            ...units("rust", 10).map((unit) => ({ unit, reason: "no Cargo" })),
+            { unit: units("mount", 1)[0]!, reason: "no FUSE" },
+          ],
+          projectedSeconds: 0,
+          budgetSeconds: 60,
+        },
+        1,
+        "main",
+      );
+      const named = lines.filter((line) => line.startsWith("  "));
+      expect(named.length).toBe(31);
+      expect(named).toContain(
+        "  dear-19.rs (bakery; 1 step from the change; 1 test)",
+      );
+      for (const reason of ["no Cargo", "no FUSE"]) {
+        expect(lines.filter((line) => line.includes(reason)).length).toBe(1);
+      }
+      expect(lines.at(-1)).toBe(
+        "test-gap: neither the pull request nor this run covers 31 test " +
+          "units with 31 tests: 20 test units with 20 tests left out for " +
+          "the time limit, and 11 test units with 11 tests that test-gap " +
+          "does not run on this machine.",
+      );
+    });
+
+    it("returns the commands that run what it only names", () => {
+      const unit = {
+        suite: "cargo",
+        unit: "core/sums/tests/figures.rs",
+        hops: 1,
+        selections: [],
+        partly: false,
+      };
+      const cargo: Suite = {
+        id: "cargo",
+        needs: [],
+        recordSurfaces: [],
+        units: [unit.unit],
+        unavailable: [],
+        whole: [],
+        byHand: (units) => units.map((name) => `run ${name}`),
+        locate: () => undefined,
+        command: () => Promise.resolve([]),
+      };
+      const lines = describeGap(
+        {
+          reached: 1,
+          covered: 0,
+          chosen: [],
+          over: [],
+          apart: [{ unit, reason: "no Cargo" }],
+          projectedSeconds: 0,
+          budgetSeconds: 60,
+        },
+        1,
+        "main",
+        [cargo],
+      );
+      expect(lines.slice(-3, -1)).toEqual([
+        "test-gap: these commands run them, from the root of the repository:",
+        "  run core/sums/tests/figures.rs",
+      ]);
+      const check = { ...unit, suite: "checks", unit: "tidy" };
+      const mixed = describeGap(
+        {
+          reached: 2,
+          covered: 0,
+          chosen: [],
+          over: [],
+          apart: [unit, check].map((unit) => ({ unit, reason: "no Cargo" })),
+          projectedSeconds: 0,
+          budgetSeconds: 60,
+        },
+        1,
+        "main",
+        [cargo],
+      );
+      expect(mixed).toContain(
+        "test-gap: these commands run 1 of them, from the root of the repository:",
+      );
+    });
+
     it("returns that nothing runs where nothing was chosen", () => {
       expect(
         describeGap(
@@ -1146,8 +1278,11 @@ describe("test-gap", () => {
           },
           1,
           "main",
-        ).at(-1),
-      ).toBe("test-gap: nothing to run.");
+        ).slice(-2),
+      ).toEqual([
+        "test-gap: nothing to run.",
+        "test-gap: no test unit that it found is left out.",
+      ]);
     });
   });
 
@@ -1196,24 +1331,30 @@ describe("test-gap", () => {
       expect(lines).toContain("  could not remove /tmp/x: busy");
       expect(lines).toContain("  unit/bakery: flaky > fails");
       expect(lines.join("\n")).toContain(
-        "that this machine does not run:\n" +
-          "  fuse-exec.sh exec (cli-fuse; 1 step from the change; 0 tests): " +
-          "no FUSE",
+        "that test-gap does not run on this machine (no FUSE):\n" +
+          "  fuse-exec.sh exec (cli-fuse; 1 step from the change; 0 tests)",
       );
       expect(lines.join("\n")).toContain(
         "far.test.ts (bakery; 2 steps from the change; 0 tests)",
       );
     });
 
-    it("returns nothing where nothing was excused or left out", () => {
+    it("returns that nothing is left out where nothing is", () => {
+      const run = {
+        ok: true,
+        summary: { tests: [], commands: [], seconds: 1 },
+        excused: [],
+        leftovers: [],
+      };
+      const lines = ["", "test-gap: no test unit that it found is left out."];
+      expect(afterSummaryLines({ ...gap, over: [] }, run)).toEqual(lines);
       expect(
-        afterSummaryLines({ ...gap, over: [] }, {
-          ok: true,
-          summary: { tests: [], commands: [], seconds: 1 },
-          excused: [],
-          leftovers: [],
-        }),
-      ).toEqual([]);
+        afterSummaryLines({ ...gap, over: [] }, { ...run, stopped: true }),
+      ).toEqual([
+        "",
+        "test-gap: the run was stopped, so not every unit it chose ran.",
+        lines[1],
+      ]);
     });
   });
 
@@ -1365,6 +1506,25 @@ describe("test-gap", () => {
       expect(printed.some((line) => line.includes(" test summary "))).toBe(
         false,
       );
+    });
+
+    it("reaches the test that opens a data file the change edits", async () => {
+      await git(root, "checkout", "-q", "lib.ts");
+      await Deno.writeTextFile(
+        join(root, "reached.test.ts"),
+        'Deno.readTextFileSync("vectors/frames.json");\n',
+      );
+      await Deno.mkdir(join(root, "vectors"));
+      await Deno.writeTextFile(join(root, "vectors/frames.json"), "[]");
+      await git(root, "add", ".");
+      await git(root, "commit", "-q", "-m", "a test that opens a data file");
+      await git(root, "tag", "-f", "base");
+      await Deno.writeTextFile(join(root, "vectors/frames.json"), "[1]");
+      expect(await command(["--dry-run", "--base", "base"])).toBe(0);
+      const text = printed.join("\n");
+      expect(text).toContain("the change touches 1 file(s)");
+      expect(text).toContain("reached.test.ts");
+      expect(text).not.toContain("apart.test.ts");
     });
 
     it("measures the change against `upstream/main` where it is given no base", async () => {

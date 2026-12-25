@@ -269,6 +269,7 @@ fn world(
             row: row.into(),
         });
     }
+    super::layout::fit_earlier_plan(plan, snapshot, store, &mut rows).ok()?;
     // The store has no row of a person who has not written one.
     let held = |key: RelationKey, _: &[u8; 32]| {
         let mut relations = rows.iter().map(|row| row.relation);

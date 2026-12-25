@@ -38,8 +38,8 @@ use commonfabric_core_server::{
     exec_core::Bootstrap,
     http::PlanAssets,
     protocol::{
-        ClientMessage, FirstMessage, FrameMessage, Outcome, ReasonClass, Refusal, ServerMessage,
-        SubscribeMessage, ViewWindow,
+        ClientMessage, FirstMessage, FrameMessage, Outcome, Reason, ReasonClass, Refusal,
+        ServerMessage, SubscribeMessage, Unsupported, ViewWindow,
     },
 };
 use commonfabric_core_store::{
@@ -629,7 +629,7 @@ async fn routes_exported_verbs_and_browser_handlers_on_the_same_board() {
     send(&mut reader, &denied).await;
     let outcome = receipt(&mut reader, &denied).await;
     assert!(
-        matches!(&outcome, Outcome::Refused { reason } if reason.class() == ReasonClass::NotFound),
+        matches!(&outcome, Outcome::Refused { reason } if reason.class() == ReasonClass::Role(Role::Writer)),
         "{outcome:?}"
     );
     let (mut browser, after) = socket::connect_view(addr, 7, hash, 1, false, view).await;
@@ -719,7 +719,7 @@ async fn routes_exported_verbs_and_browser_handlers_on_the_same_board() {
     refresh.target = Some(client::Target::Refresh);
     let relation = lock.relations.active["entry#Topics/PerSession"];
     let partition = u32::from_le_bytes(installed::id(1)[..4].try_into().unwrap()).max(1);
-    refresh.session_values.insert(
+    refresh.session_values.fields.insert(
         (
             client::session_key(browser.instance, RelationId(relation), partition),
             FieldId(lock.fields[&relation].active["draft"]),
@@ -1435,6 +1435,9 @@ struct Upgraded {
     first: Outcome,
     resent: Outcome,
     resent_before_mount: Outcome,
+    /// The answer to a new click that is sent before the page subscribes to a
+    /// view.
+    unmounted: Outcome,
     /// The answers to a new click of the same button, sent twice.
     stale: [Outcome; 2],
     dir: tempfile::TempDir,
@@ -1442,10 +1445,32 @@ struct Upgraded {
 }
 
 async fn click_across_an_upgrade(handler: &str, edited: &str) -> Upgraded {
-    assert_ne!(edited, NOTES);
-    let (dir, hash, lock) = seed_pattern(NOTES);
+    call_across_an_upgrade(NOTES, edited, handler, &[]).await
+}
+
+/// The older page sends `texts` as the arguments, numbered from zero.
+async fn call_across_an_upgrade(
+    source: &str,
+    edited: &str,
+    handler: &str,
+    texts: &[&str],
+) -> Upgraded {
+    assert_ne!(edited, source);
+    let public = LabelDictionary::new().public();
+    let texts = texts
+        .iter()
+        .map(|&text| Datum::new(Value::Text(text.into()), public.clone()));
+    let arguments: std::collections::BTreeMap<_, _> = (0..).zip(texts).collect();
+    let click = |tab: &socket::Socket, hash, lock: &PlanLock, handler: &str, id| {
+        let mut event = click(tab, hash, lock, handler, id);
+        for (&number, text) in &arguments {
+            event.arguments.insert(number, text.clone());
+        }
+        event
+    };
+    let (dir, hash, lock) = seed_pattern(source);
     let (addr, stop, task) = installed::serve(dir.path()).await;
-    let revision = save(addr, &lock, 1, NOTES).await;
+    let revision = save(addr, &lock, 1, source).await;
     let view = lock.views.active["entry#Topics.[UI]"];
     let (mut page, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
     let event = click(&page, hash, &lock, handler, 1);
@@ -1461,6 +1486,8 @@ async fn click_across_an_upgrade(handler: &str, edited: &str) -> Upgraded {
     assert_eq!(status, 200);
     page.instance = event.instance.as_slice().try_into().unwrap();
     let resent_before_mount = settle(&mut page, &event).await;
+    let unseen = click(&page, hash, &lock, handler, 3);
+    let unmounted = settle(&mut page, &unseen).await;
     let space = installed::id(7).to_vec();
     let (mut page, _) =
         socket::subscription(page, space, event.instance.clone(), false, view).await;
@@ -1477,10 +1504,15 @@ async fn click_across_an_upgrade(handler: &str, edited: &str) -> Upgraded {
         first,
         resent,
         resent_before_mount,
+        unmounted,
         stale,
         dir,
         lock,
     }
+}
+
+fn shown(text: &str) -> commonfabric_core_store::schema::Value {
+    commonfabric_core_store::schema::Value::text(&text.into())
 }
 
 fn number(n: u32) -> commonfabric_core_store::schema::Value {
@@ -1493,12 +1525,94 @@ async fn a_click_of_an_older_page_runs_its_own_handler_once_after_a_markup_chang
     let upgraded = click_across_an_upgrade("add", &edited).await;
     assert_eq!(upgraded.resent_before_mount, upgraded.first);
     assert_eq!(upgraded.resent, upgraded.first);
+    expect_later_clicks(&upgraded);
+    let unmounted = &upgraded.unmounted;
+    assert!(
+        matches!(unmounted, Outcome::Committed { .. }),
+        "{unmounted:?}"
+    );
+    assert_eq!(
+        stored(upgraded.dir.path(), &upgraded.lock, "count"),
+        [number(3)]
+    );
+}
+
+/// Checks that a new click of the older page, sent twice, committed once.
+fn expect_later_clicks(upgraded: &Upgraded) {
     let [stale, again] = &upgraded.stale;
     assert!(matches!(stale, Outcome::Committed { .. }), "{stale:?}");
     assert_eq!(again, stale);
+}
+
+/// `transfer` numbers its arguments in the order of their names.
+const TRANSFER: &str = r#"
+import {
+  handler, pattern, UI, type Default, type PatternState,
+} from "@commonfabric/pattern-language";
+type Board = { shown: Default<string, "none"> };
+const transfer = handler<{ from: string; to: string }, Board>(({ from, to }, s) => {
+  s.shown = `${s.shown}, ${from} to ${to}`;
+});
+export const Topics = pattern((s: PatternState<Board>) => {
+  const send = transfer(s);
+  return {
+    transfer: send,
+    [UI]: <div>
+      <p>{s.shown}</p>
+      <button onClick={() => send({ from: "Ann", to: "Bob" })}>Send</button>
+    </div>
+  };
+});
+"#;
+
+/// CALL-8. The new argument sorts before the others, so each number of the
+/// older page belongs to another argument now.
+#[tokio::test]
+async fn an_older_page_calls_a_verb_that_got_an_optional_argument() {
+    let edited = TRANSFER
+        .replace("{ from: string;", "{ amount?: number; from: string;")
+        .replace("({ from, to }, s)", "({ amount, from, to }, s)")
+        .replace("${from} to ${to}", "${from} to ${to} ${amount ?? 0}");
+    let texts = ["Ann", "Bob"];
+    let upgraded = call_across_an_upgrade(TRANSFER, &edited, "transfer", &texts).await;
+    assert_eq!(upgraded.resent_before_mount, upgraded.first);
+    assert_eq!(upgraded.resent, upgraded.first);
+    expect_later_clicks(&upgraded);
+    let unmounted = &upgraded.unmounted;
+    assert!(
+        matches!(unmounted, Outcome::Committed { .. }),
+        "{unmounted:?}"
+    );
     assert_eq!(
-        stored(upgraded.dir.path(), &upgraded.lock, "count"),
-        [number(2)]
+        stored(upgraded.dir.path(), &upgraded.lock, "shown"),
+        [shown("none, Ann to Bob, Ann to Bob 0, Ann to Bob 0")]
+    );
+}
+
+/// CALL-8. The numbers and types of the arguments stay the same here, and the
+/// values would change places.
+#[tokio::test]
+async fn an_older_page_never_fills_an_argument_of_another_name() {
+    let edited = TRANSFER
+        .replace(
+            "{ from: string; to: string }",
+            "{ receiver: string; sender: string }",
+        )
+        .replace("({ from, to }, s)", "({ receiver, sender }, s)")
+        .replace("${from} to ${to}", "${sender} to ${receiver}")
+        .replace(
+            "{ from: \"Ann\", to: \"Bob\" }",
+            "{ sender: \"Ann\", receiver: \"Bob\" }",
+        );
+    let texts = ["Ann", "Bob"];
+    let upgraded = call_across_an_upgrade(TRANSFER, &edited, "transfer", &texts).await;
+    assert_eq!(upgraded.resent_before_mount, upgraded.first);
+    assert_eq!(upgraded.resent, upgraded.first);
+    assert_eq!(upgraded.unmounted, Outcome::PlanChanged);
+    assert_eq!(upgraded.stale, [Outcome::PlanChanged, Outcome::PlanChanged]);
+    assert_eq!(
+        stored(upgraded.dir.path(), &upgraded.lock, "shown"),
+        [shown("none, Ann to Bob")]
     );
 }
 
@@ -1513,6 +1627,7 @@ async fn a_click_of_an_older_page_never_runs_another_handler_of_the_same_export(
     );
     assert_eq!(upgraded.resent_before_mount, upgraded.first);
     assert_eq!(upgraded.resent, upgraded.first);
+    assert_eq!(upgraded.unmounted, Outcome::PlanChanged);
     assert_eq!(upgraded.stale, [Outcome::PlanChanged, Outcome::PlanChanged]);
 }
 
@@ -1527,9 +1642,7 @@ async fn a_resent_click_gets_its_receipt_when_its_handler_now_creates_an_instanc
     let upgraded = click_across_an_upgrade("add", &edited).await;
     assert_eq!(upgraded.resent_before_mount, upgraded.first);
     assert_eq!(upgraded.resent, upgraded.first);
-    let [stale, again] = &upgraded.stale;
-    assert!(matches!(stale, Outcome::Committed { .. }), "{stale:?}");
-    assert_eq!(again, stale);
+    expect_later_clicks(&upgraded);
     let (dir, lock) = (upgraded.dir.path(), &upgraded.lock);
     assert_eq!(stored(dir, lock, "count"), [number(2)]);
     assert_eq!(stored(dir, lock, "piece").len(), 1);
@@ -1541,9 +1654,7 @@ async fn a_click_that_creates_an_instance_runs_once_across_an_upgrade() {
     let upgraded = click_across_an_upgrade("make", &edited).await;
     assert_eq!(upgraded.resent_before_mount, upgraded.first);
     assert_eq!(upgraded.resent, upgraded.first);
-    let [stale, again] = &upgraded.stale;
-    assert!(matches!(stale, Outcome::Committed { .. }), "{stale:?}");
-    assert_eq!(again, stale);
+    expect_later_clicks(&upgraded);
     assert_eq!(
         stored(upgraded.dir.path(), &upgraded.lock, "piece").len(),
         2
@@ -1571,7 +1682,14 @@ async fn create_after_an_edit(source: &str, edited: &str) -> Outcome {
     let (mut other, _) = socket::connect_view(addr, 7, hash, 2, false, view).await;
     let make = click(&page, hash, &lock, "make", 2);
     let second = settle(&mut page, &make).await;
-    assert_eq!(settle(&mut page, &make).await, second);
+    let repeated = settle(&mut page, &make).await;
+    if let Outcome::Refused { reason } = &second {
+        // The stored refusal has a class that earlier releases read.
+        let recorded = Reason::new(reason.class().recorded());
+        assert_eq!(repeated, Outcome::Refused { reason: recorded });
+    } else {
+        assert_eq!(repeated, second);
+    }
     // Neither page loses its connection, and other buttons work.
     for (tab, id) in [(&mut other, 3), (&mut page, 4)] {
         let add = click(tab, hash, &lock, "add", id);
@@ -1606,9 +1724,9 @@ fn noted_line() -> String {
 }
 
 #[track_caller]
-fn expect_unavailable(outcome: &Outcome) {
+fn expect_other_tables(outcome: &Outcome) {
     assert!(
-        matches!(outcome, Outcome::Refused { reason, .. } if reason.class() == ReasonClass::Unavailable),
+        matches!(outcome, Outcome::Refused { reason, .. } if reason.class() == ReasonClass::Unsupported(Unsupported::Tables)),
         "{outcome:?}"
     );
 }
@@ -1620,14 +1738,14 @@ async fn an_instance_whose_pattern_got_a_field_is_refused() {
         r#"type NoteInput = { title: Default<string, "Note"> };"#,
         r#"type NoteInput = { title: Default<string, "Note">; color: Default<string, "red"> };"#,
     );
-    expect_unavailable(&create_after_an_edit(NOTES, &field).await);
+    expect_other_tables(&create_after_an_edit(NOTES, &field).await);
 }
 
 #[tokio::test]
 async fn an_instance_with_rows_whose_list_got_a_field_is_refused() {
     let lines = noted_line();
     let column = lines.replace("by?: string };", "by?: string; tone?: string };");
-    expect_unavailable(&create_after_an_edit(&lines, &column).await);
+    expect_other_tables(&create_after_an_edit(&lines, &column).await);
 }
 
 #[tokio::test]
@@ -1637,7 +1755,7 @@ async fn an_instance_whose_list_got_another_index_is_refused() {
         "s.lines.map(",
         "s.lines.toSorted((a, b) => b.rank - a.rank).slice(0, 5).map(",
     );
-    expect_unavailable(&create_after_an_edit(&ranked, &sorted).await);
+    expect_other_tables(&create_after_an_edit(&ranked, &sorted).await);
 }
 
 #[tokio::test]
@@ -2246,7 +2364,7 @@ export const Note = pattern((s: PatternState<Shared>) => ({
         let expected = match &outcome {
             Outcome::Committed { .. } => kind == "keeps",
             Outcome::Refused { reason } => {
-                kind == "shares" && reason.class() == ReasonClass::Policy
+                kind == "shares" && reason.class() == ReasonClass::Unsupported(Unsupported::Linked)
             }
             _ => false,
         };
@@ -2681,7 +2799,7 @@ impl Shelves {
         let instance = event.instance.as_slice().try_into().unwrap();
         let row = client::session_key(instance, RelationId(relation), partition);
         let value = Datum::new(value, LabelDictionary::new().public());
-        event.session_values.insert((row, field), value);
+        event.session_values.fields.insert((row, field), value);
     }
 
     /// Who made each call that the shelf ran, from the rows that the shelf owns.
@@ -2805,6 +2923,176 @@ async fn a_button_calls_an_instance_and_changes_what_its_page_holds() {
     assert_eq!(shelves.callers(), [person(1), person(1)]);
 }
 
+/// A board whose buttons read the shelf that the tab keeps, or only look whether
+/// it keeps one. The directory serves the page because it shows an answer.
+fn labeled_shelves() -> String {
+    let mut source = SHELVES.to_owned();
+    for (from, to) in [
+        ("note: Verb<void> }", "note: Verb<void>; label: string }"),
+        (
+            "  note: note(s),\n",
+            "  note: note(s),\n  label: s.notes.length === 0 ? \"Empty\" : \"Used\",\n",
+        ),
+        ("  handler, pattern,", "  generateText, handler, pattern,"),
+        (
+            "<i>{s.presses}</i>",
+            "<i>{s.presses}</i><b>{generateText({ prompt: \"\" }).result ?? \"idle\"}</b>",
+        ),
+        (r#"Pick<Board, "open">"#, r#"Pick<Board, "open" | "marks">"#),
+        (
+            "const shelf = s.open;\n  if (shelf !== undefined) shelf.note();",
+            "const shelf = s.open;\n  if (shelf !== undefined) s.marks.push({ mark: shelf.label });",
+        ),
+        (
+            "const tellFirst =",
+            r#"const look = handler<void, Pick<Board, "open" | "marks">>((_, s) => {
+  s.marks.push({ mark: s.open === undefined ? "None" : "Open" });
+});
+const forget = handler<void, Pick<Board, "shelf" | "shelves">>((_, s) => {
+  s.shelf = undefined;
+  for (const row of s.shelves) s.shelves.remove(row);
+});
+const tellFirst ="#,
+        ),
+        (
+            "<button onClick={press(s)}>",
+            "<button onClick={look(s)}>Look</button>
+      <button onClick={forget(s)}>Forget</button>
+      <button onClick={press(s)}>",
+        ),
+    ] {
+        assert_eq!(source.matches(from).count(), 1, "{from}");
+        source = source.replace(from, to);
+    }
+    source
+}
+
+/// Presses `handler` on a page that keeps the instance `open`.
+async fn press_with_open(
+    shelves: &Shelves,
+    page: &mut socket::Socket,
+    (handler, id): (&str, u8),
+    member: u8,
+    open: [u8; 32],
+) -> Outcome {
+    use commonfabric_core_exec::Reference;
+    use commonfabric_core_ir::identity::Id;
+    let mut press = shelves.press(page, handler, id);
+    let open = Value::Reference(Reference::Handle(Id::from_bytes(open)));
+    shelves.with_session(&mut press, member, "open", open);
+    settle(page, &press).await
+}
+
+/// The handler reads a field of the instance that its tab keeps, whether a row
+/// of the page names that instance or not.
+#[tokio::test]
+async fn a_button_reads_the_instance_that_its_page_holds() {
+    let shelves = Shelves::new(&labeled_shelves()).await;
+    let (addr, stop, task) = installed::serve(shelves.dir.path()).await;
+    let mut page = shelves.page(addr, 1).await;
+    let named = press_with_open(&shelves, &mut page, ("entry#tellOpen", 1), 1, shelves.shelf).await;
+    let forget = shelves.press(&page, "entry#forget", 2);
+    let forgotten = settle(&mut page, &forget).await;
+    let unnamed =
+        press_with_open(&shelves, &mut page, ("entry#tellOpen", 3), 1, shelves.shelf).await;
+    drop(page);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    for outcome in [&named, &forgotten, &unnamed] {
+        assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    }
+    let marks = stored(shelves.dir.path(), &shelves.lock, "mark");
+    let text = commonfabric_core_store::schema::Value::text(&"Empty".into());
+    assert_eq!(marks, [text.clone(), text]);
+}
+
+/// Only a read of the instance is refused, with the same answer whether the
+/// person may not read the instance, it was removed, or it never existed.
+#[tokio::test]
+async fn a_button_does_not_read_an_instance_that_is_closed_to_the_person() {
+    use commonfabric_core_abi::space::arguments;
+    use commonfabric_core_exec::space_instance::SpaceVerbId;
+    use commonfabric_core_ir::identity::Id;
+    use commonfabric_core_kernel::{Atom, Label};
+    use commonfabric_core_server::{
+        protocol::{EventMessage, call},
+        resolve::space_instance,
+    };
+    use commonfabric_core_store::labels::LabelStore;
+
+    for removed in [false, true] {
+        let shelves = Shelves::new(&labeled_shelves()).await;
+        let mut store = Store::open(installed::path(shelves.dir.path(), 7)).unwrap();
+        let reserved = space_instance(&store).unwrap();
+        if !removed {
+            let owner = Atom::User(socket::key(1).did().to_string());
+            let mut labels = LabelStore::open(&store).unwrap();
+            let class = labels
+                .write(&mut store, |tx| {
+                    tx.intern_class(Label {
+                        confidentiality: vec![vec![owner]],
+                        ..Default::default()
+                    })
+                })
+                .unwrap();
+            store
+                .write(|w| w.label_instance(Id::from_bytes(shelves.shelf), class))
+                .unwrap();
+        }
+        store.park().unwrap();
+        let (addr, stop, task) = installed::serve(shelves.dir.path()).await;
+        // The page can only name an instance that the server showed to it.
+        let mut page = shelves.page(addr, 2).await;
+        if removed {
+            let mut owner = shelves.page(addr, 1).await;
+            let forget = shelves.press(&owner, "entry#forget", 80);
+            settle(&mut owner, &forget).await;
+            let shelf = call::Value::Bytes(shelves.shelf.to_vec());
+            let remove = ClientMessage::Event(EventMessage {
+                space: installed::id(7).to_vec(),
+                instance: reserved.as_bytes().to_vec(),
+                handler: SpaceVerbId::Remove as u32,
+                client_event_id: vec![81; 32],
+                plan: None,
+                created_at_ms: forget.created_at,
+                arguments: arguments(&[(1, shelf)].into()).unwrap(),
+                evidence: None,
+                session_values: vec![],
+                owning_row: None,
+                dependencies: vec![],
+            });
+            owner
+                .send(Message::Binary(remove.encode().unwrap().into()))
+                .await
+                .unwrap();
+            let reply = socket::receive(&mut owner).await;
+            assert!(
+                matches!(&reply, ServerMessage::Frame(frame)
+                if matches!(frame.outcomes[0].kind, Outcome::Committed { .. })),
+                "{reply:?}"
+            );
+        }
+        let looked =
+            press_with_open(&shelves, &mut page, ("entry#look", 1), 2, shelves.shelf).await;
+        let closed =
+            press_with_open(&shelves, &mut page, ("entry#tellOpen", 2), 2, shelves.shelf).await;
+        let unknown = press_with_open(&shelves, &mut page, ("entry#tellOpen", 3), 2, [9; 32]).await;
+        drop(page);
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        assert!(matches!(looked, Outcome::Committed { .. }), "{looked:?}");
+        assert!(
+            matches!(&closed, Outcome::Refused { reason } | Outcome::Rejected { reason }
+                if reason.class() == ReasonClass::NotFound),
+            "{closed:?}"
+        );
+        assert_eq!(closed, unknown);
+        let marks = stored(shelves.dir.path(), &shelves.lock, "mark");
+        let text = commonfabric_core_store::schema::Value::text(&"Open".into());
+        assert_eq!(marks, [text]);
+    }
+}
+
 #[tokio::test]
 async fn a_button_calls_an_instance_only_as_the_person_who_presses() {
     let source = SHELVES.replace(
@@ -2832,7 +3120,11 @@ async fn a_button_calls_an_instance_only_as_the_person_who_presses() {
             Outcome::Refused { reason } | Outcome::Rejected { reason } => reason,
             _ => panic!("{outcome:?}"),
         };
-        assert_eq!(reason.class(), ReasonClass::Policy, "{outcome:?}");
+        assert_eq!(
+            reason.class(),
+            ReasonClass::Role(Role::Owner),
+            "{outcome:?}"
+        );
     }
     assert!(matches!(marked, Outcome::Committed { .. }), "{marked:?}");
     assert!(matches!(told, Outcome::Committed { .. }), "{told:?}");
@@ -2911,7 +3203,7 @@ async fn a_readers_button_sends_a_verb_that_admits_readers() {
                 let row = client::session_key(instance, RelationId(relation), partition);
                 let draft = Value::Text("my reason".into());
                 let draft = Datum::new(draft, LabelDictionary::new().public());
-                event.session_values.insert((row, field), draft);
+                event.session_values.fields.insert((row, field), draft);
             }
             let outcome = settle(&mut page, &event).await;
             let class = match outcome {
@@ -2932,13 +3224,13 @@ async fn a_readers_button_sends_a_verb_that_admits_readers() {
             (2, "vote", None),
             (2, "hidden", None),
             (2, "add", None),
-            (2, "close", Some(ReasonClass::Policy)),
+            (2, "close", Some(ReasonClass::Role(Role::Owner))),
             (3, "vote", None),
-            (3, "hidden", Some(ReasonClass::NotFound)),
-            (3, "add", Some(ReasonClass::NotFound)),
-            (3, "close", Some(ReasonClass::NotFound)),
+            (3, "hidden", Some(ReasonClass::Role(Role::Writer))),
+            (3, "add", Some(ReasonClass::Role(Role::Writer))),
+            (3, "close", Some(ReasonClass::Role(Role::Owner))),
             (3, "vote", None),
-            (3, "hidden", Some(ReasonClass::NotFound)),
+            (3, "hidden", Some(ReasonClass::Role(Role::Writer))),
             (3, "vote", Some(ReasonClass::NotFound)),
         ]
     );
@@ -2966,4 +3258,50 @@ async fn a_readers_button_sends_a_verb_that_admits_readers() {
     ];
     expected.sort_by_key(|vote| format!("{vote:?}"));
     assert_eq!(votes, expected);
+}
+
+/// A call from outside a page has no tab, so nobody states its lists (CLIENT-53).
+/// The handler runs on the declared default.
+#[tokio::test]
+async fn a_call_without_a_page_finds_no_list_of_a_tab() {
+    let board = [
+        (
+            "title: Default",
+            "lines: PerSession<Default<{ text: string }[], []>>;\n  title: Default",
+        ),
+        (
+            r#"const file = handler<void, Pick<Board, "title">>((_, s) => {
+  s.title = "Filed";"#,
+            r#"const file = handler<void, Pick<Board, "title" | "lines">>((_, s) => {
+  s.title = `Filed ${s.lines.length}`;"#,
+        ),
+    ];
+    let engine = board.iter().fold(BOARD.to_string(), |source, (old, new)| {
+        assert!(source.contains(old));
+        source.replacen(old, new, 1)
+    });
+    let directory = engine
+        .replacen("handler, pattern,", "generateText, handler, pattern,", 1)
+        .replacen(
+            "<span>{s.title}",
+            r#"<b>{generateText({ prompt: "" }).result ?? "idle"}</b><span>{s.title}"#,
+            1,
+        );
+    for source in [engine, directory] {
+        let (dir, hash, lock, _) = seed_source(&source, false);
+        let (addr, stop, task) = installed::serve(dir.path()).await;
+        let mut caller = board_caller(addr).await;
+        let mut event = socket::browser_event(&caller, 7, hash, &[1; 32]);
+        event.handler = HandlerId(lock.exports.active["verb:entry#Topics.file"]);
+        event.arguments.clear();
+        let outcome = settle(&mut caller, &event).await;
+        assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+        drop(caller);
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        let stored = stored(dir.path(), &lock, "title");
+        let title = commonfabric_core_ir::plan::Text::from("Filed 0");
+        let title = commonfabric_core_store::schema::Value::Text(title.index_key().to_vec());
+        assert_eq!(stored, [title]);
+    }
 }

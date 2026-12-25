@@ -470,6 +470,119 @@ fn an_undo_accepts_the_column_of_another_version() {
     recover(&mut store, 1, input(7)).unwrap();
 }
 
+/// The plan with an ordered index over one of its fields.
+fn indexed(field: u32) -> ExecutablePlan {
+    let mut plan = plan();
+    let relation = plan.relations.get_mut(&R.relation).unwrap();
+    let keys = vec![plan::OrderKey {
+        column: plan::OrderColumn::Field {
+            field: FieldId(field),
+        },
+        direction: plan::Direction::Ascending,
+    }];
+    let index = plan::IndexDef::Ordered { keys };
+    relation.indexes.insert(plan::SearchIndexId(1), index);
+    plan
+}
+
+/// Stores a label that only one person may read.
+fn private(store: &mut Store) -> u32 {
+    let label = Label {
+        confidentiality: vec![vec![Atom::User("writer".into())]],
+        integrity: vec![],
+    };
+    LabelStore::open(store)
+        .unwrap()
+        .write(store, |tx| tx.intern_class(label))
+        .unwrap()
+}
+
+/// Whether only one person may read the entry of a row in the ordered index.
+fn entry_is_private(store: &Store, row: &Row) -> bool {
+    let labels = LabelStore::open(store).unwrap();
+    let label = labels.class_shape(row.visibility[&Index::Declared(1)]);
+    label.unwrap().confidentiality() == [vec![Atom::User("writer".into())]]
+}
+
+/// A later version can remove an index or add one. The entry of a restored row
+/// for an added index has the label of the column that the index orders by,
+/// also if the row has no value there.
+#[test]
+fn a_restored_row_has_the_indexes_of_the_installed_version() {
+    for (added, recovery) in [(true, true), (true, false), (false, true), (false, false)] {
+        for field in [1, 2] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = setup(&dir.path().join("space"));
+            let class = private(&mut store);
+            let mut written = row(1, 1);
+            written.field_labels.insert(field, class);
+            if !added {
+                store.install_plan(&indexed(field)).unwrap();
+                written.visibility.insert(Index::Declared(1), class);
+            }
+            submit(&mut store, 1, writes(vec![written.clone()], &[]));
+            submit(&mut store, 2, writes(vec![], &[1]));
+            let later = if added { indexed(field) } else { plan() };
+            store.install_plan(&later).unwrap();
+
+            if recovery {
+                recover(&mut store, 1, input(3)).unwrap();
+            } else {
+                undo(&mut store, 2, input(3)).unwrap();
+            }
+            let restored = get(&store, 1).unwrap();
+            assert_eq!(restored.fields, written.fields);
+            assert_eq!(restored.field_labels, written.field_labels);
+            assert_eq!(restored.visibility.len(), if added { 2 } else { 1 });
+            assert!(!added || entry_is_private(&store, &restored));
+        }
+    }
+}
+
+/// The version of a created instance orders the index by another column than
+/// the installed version, whose layout the table has.
+#[test]
+fn a_restored_index_entry_has_the_label_of_the_column_that_the_table_orders_by() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = created(&dir.path().join("space"), &[indexed(2)]);
+    let class = private(&mut store);
+    let mut written = owned(0)[0].clone();
+    written.field_labels.insert(1, class);
+    written.visibility.insert(Index::Declared(1), 0);
+    submit_owned(&mut store, 1, vec![written.clone()]);
+    submit(&mut store, 2, writes(vec![], &[written.id[0]]));
+    store.install_plan(&indexed(1)).unwrap();
+    undo(&mut store, 2, input(3)).unwrap();
+    let restored = get(&store, written.id[0]).unwrap();
+    assert_eq!(restored.fields, written.fields);
+    assert!(entry_is_private(&store, &restored));
+}
+
+/// A merge that changes a policy gives each row its labels again. The version of
+/// a created instance orders the index by another column than the table does.
+#[test]
+fn a_merged_policy_keeps_the_label_of_the_column_that_the_table_orders_by() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = created(&dir.path().join("space"), &[indexed(2)]);
+    store.install_plan(&indexed(1)).unwrap();
+    let class = private(&mut store);
+    let mut written = owned(0)[0].clone();
+    written.field_labels.insert(1, class);
+    written.visibility.insert(Index::Declared(1), class);
+    submit_owned(&mut store, 1, vec![written.clone()]);
+
+    let mut branch = Branch::fork(&mut store, OWNER, 9, 0).unwrap();
+    let readers = declaration(&["member"], None);
+    branch.tighten(&mut store, OWNER, P, readers).unwrap();
+    let report = merge_branch(&mut store, &branch, input(2), |_, _| unreachable!()).unwrap();
+    assert!(report.policy_batch.is_some());
+    let merged = get(&store, written.id[0]).unwrap();
+    let labels = LabelStore::open(&store).unwrap();
+    let entry = labels.class_shape(merged.visibility[&Index::Declared(1)]);
+    let writer = vec![Atom::User("writer".into())];
+    assert!(entry.unwrap().confidentiality().contains(&writer));
+}
+
 /// The first own row of a person can be on a branch. The main line then has no
 /// partition for this person.
 #[test]

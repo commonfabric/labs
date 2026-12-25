@@ -167,6 +167,11 @@ browser (D1). Both builds are held to one result for one input.
 - **CORE-19.** The two builds make the same observations on one recorded
   sequence of calls ([The four tests](#the-four-tests)).
 
+A panic in the served build traps at once, without writing its text. The error
+that the page reports for a stopped core has this trap as its cause, with a
+stack that numbers the functions. The build writes the names of the functions
+to a file that no page loads.
+
 ### The entry points
 
 A host calls the core through the functions below and through nothing else.
@@ -562,7 +567,8 @@ boundary.
   it draws the same values.
 - **CORE-67.** The executor produces the same record of observations as the
   reference interpreter for every function run: result, labels, staged
-  effects, fault code, and fuel.
+  effects, fault code, and fuel. The fuel can be less where the run shares
+  work with other runs of the same query (CORE-68).
 - **CORE-68.** A fused pipeline, a pushed-down predicate, a shared operator,
   and a static label derivation are optimizations. Each is admitted with an
   argument that the rows, the labels, the refusals, and the per-row faults
@@ -570,25 +576,47 @@ boundary.
   Counts of work belong to the executor's plan and are not compared with the
   reference. They are held to
   [Targets and measurement](01-targets-and-measurement.md#counts-of-work).
+  The functions of one query evaluation share the positions of the rows in a
+  list that they search, such as with `indexOf`, `includes` or `findIndex`. The
+  evaluation is charged once for each element of the list, and then for each
+  search a number of units that grows with the logarithm of its length. If the
+  list has an element that is not a row, the evaluation is charged for the
+  elements up to the first such one, and then for every search in full. The
+  reference interpreter compares every element in every search.
 
 ### Fuel
 
 Fuel is the count of work a function run is charged. It is a function of the
-run's inputs and of nothing else.
+run's inputs and of nothing else, except in a query, where a run is not charged
+for work that an earlier run of the same evaluation has done for it (CORE-68).
 
 - **CORE-69.** Each operation of the representation has a fixed charge in
   the cost table. An operation whose work depends on the size of a value
   (a string or byte operation, a regular-expression match, an array
   operation, a scan) is charged per byte or per element it examines.
   `array.shift` examines one element and moves the others, which is charged one
-  unit for each 64 of them.
+  unit for each 64 of them. An executor knows the length of a string without
+  reading it, and finds a position in it by reading at most 128 bytes. An
+  operation on a part of a string is therefore charged for that part
+  (LANG-156).
 - **CORE-70.** A charge is made before the work it pays for. A run that
-  cannot pay faults without doing the work.
+  cannot pay faults without doing the work. The distance to a match is not
+  known before the search, so a search in a string reads only as many bytes as
+  the remaining fuel pays for, and is then charged for the bytes that it read.
 - **CORE-71.** A regular expression is matched by simulating all of its
   states together, with no backtracking, so a match takes time proportional
   to the text's length times the expression's size. Finding every match of
   an expression in a text does not examine any part of the text twice for
-  one state.
+  one state. Positions whose states have the same continuations share one row
+  of states. Each code unit of the text costs a few units of fuel. In
+  addition, each different character costs one for each state and one for each
+  part of a class, and each different row costs four for each state. Its causes
+  are the kind of the character, the row after it and the assertions that hold
+  there, such as `^` and `\b`. A match also costs its texts and the size of its
+  record. A text of ordinary lines has few such pairs, so the size of the
+  expression matters little. In the worst text each position has a row of its
+  own, and fuel pays for its memory too. A class of whole texts, such as
+  `\p{RGI_Emoji}`, needs a row for each position.
 - **CORE-72.** A run has a memory limit. Every value a run allocates is
   counted against it, and a single value has its own size limit and its
   own limit on how deep its records and arrays nest. A value past the
@@ -751,6 +779,10 @@ is a data version of the build (CORE-113).
   integrity (LABEL-116). The label of the new list is the join of the labels
   of the lists it is made of, of the positions and counts, and of the branch.
   `toSorted` compares all elements, so their labels are in the join as well.
+  The operations that put a value into a container that the function made
+  (`push`, `unshift`, `splice`, `fill`, `list[i] = value`, `map.set` and
+  `new Map`) are an exception too: the value keeps its label, and the container
+  does not take it over (LABEL-117).
 - **CORE-93.** The library passes vectors generated by running each
   operation in a JavaScript engine, in both builds. The vectors include
   characters outside the basic plane, unpaired surrogates, the edges of

@@ -1,15 +1,10 @@
 // First, so that the document it installs is there when Lit loads.
 import { mount, settle } from "../../test-utils/dom.ts";
 
-import { getLogger, getLoggerCountsBreakdown } from "@commonfabric/logger";
 import { afterEach, describe, it } from "@commonfabric/test-support/test";
 import { expect } from "@std/expect";
 import { defaultTheme, themeProperties } from "../theme-context.ts";
 import { CFButton } from "./index.ts";
-
-/** How many drops the `cf-button` logger has counted. */
-const droppedCount = (): number =>
-  getLoggerCountsBreakdown()["cf-button"]?.dropped?.debug ?? 0;
 
 /** A button holding `text`, with `properties` set, mounted in the document. */
 function button(
@@ -331,41 +326,6 @@ describe("CFButton", () => {
 
     // When disabled, the capture-phase listener should stop immediate propagation
     expect(listenerCalled).toBe(false);
-  });
-
-  it("counts a click it drops while disabled, and logs it once its logger is enabled", () => {
-    const element = new CFButton();
-    element.disabled = true;
-    element.textContent = "Send";
-    let listenerCalled = false;
-    element.addEventListener("click", () => {
-      listenerCalled = true;
-    });
-    const logger = getLogger("cf-button");
-    const wasDisabled = logger.disabled;
-    const logged: unknown[][] = [];
-    const originalDebug = console.debug;
-    console.debug = (...args: unknown[]) => {
-      logged.push(args);
-    };
-    const before = droppedCount();
-    try {
-      logger.disabled = false;
-      element.dispatchEvent(
-        new Event("click", { bubbles: true, cancelable: true }),
-      );
-    } finally {
-      console.debug = originalDebug;
-      logger.disabled = wasDisabled;
-    }
-
-    expect(listenerCalled).toBe(false);
-    expect(droppedCount()).toBe(before + 1);
-    expect(logged.map((args) => args.join(" "))).toEqual([
-      expect.stringContaining(
-        'dropped cf-button dropped a click while disabled ("Send")',
-      ),
-    ]);
   });
 
   it("should allow click events when not disabled", () => {

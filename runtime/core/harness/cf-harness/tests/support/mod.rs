@@ -108,6 +108,13 @@ impl World {
         Self::with_endpoint(steps, bakery(), 0)
     }
 
+    /// A world with the bakery's endpoint, where `change` is a merge patch of
+    /// the kit's base profile.
+    pub fn with_changed_bakery(steps: Vec<Value>, change: Value) -> Self {
+        let endpoint = Some((bakery(), Duration::ZERO));
+        Self::with(steps, change, endpoint, Tier::First, WireFormat::Responses)
+    }
+
     /// A world whose endpoint holds each response for `delay` milliseconds.
     pub fn with_endpoint(steps: Vec<Value>, script: EndpointScript, delay: u64) -> Self {
         let delay = std::time::Duration::from_millis(delay);

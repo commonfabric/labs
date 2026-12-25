@@ -10,6 +10,7 @@ use commonfabric_core_abi::describe::{
 use commonfabric_core_exec::roles::Role;
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_store::events::PrincipalId;
+use commonfabric_core_verify::upgrade::Arguments;
 pub(crate) use delivery::Delivery;
 pub use space::{ROW, ReferencedRow};
 pub(crate) use space::{clearance, clearance_at, visible, visible_in};
@@ -315,11 +316,12 @@ fn effects(summary: &EffectSummary) -> Vec<String> {
 pub(crate) fn describe_path<T>(
     store: &commonfabric_core_store::binding::Store,
     request: &Describe,
+    reader: &crate::resolve::PathReader,
     mut describe: impl FnMut(&Describe, &mut Names) -> Option<(Declared, Described)>,
     mut finish: impl FnMut(Described) -> Option<T>,
 ) -> Option<T> {
     Names::project(|names| {
-        let description = assemble(store, request, |m| describe(m, names))?;
+        let description = assemble(store, request, reader, |m| describe(m, names))?;
         if names.retry {
             return None;
         }
@@ -329,9 +331,12 @@ pub(crate) fn describe_path<T>(
 
 /// Merges the public declarations of authenticated providers. Mask names from
 /// the plan before filtering by role so a withheld verb still shadows its peer.
+/// A provider behind an input that the reader may not read is left out, as one
+/// that is not there.
 fn assemble(
     store: &commonfabric_core_store::binding::Store,
     request: &Describe,
+    reader: &crate::resolve::PathReader,
     mut describe: impl FnMut(&Describe) -> Option<(Declared, Described)>,
 ) -> Option<Described> {
     use commonfabric_core_abi::describe::ExportOrigin;
@@ -340,12 +345,16 @@ fn assemble(
     if plan.interface.delegate.is_none() {
         return Some(result);
     }
-    let mut path = crate::resolve::ExportPath::default();
+    let mut path = crate::resolve::ExportPath::new(reader);
     let mut origins = std::collections::BTreeMap::new();
     let mut reserved = std::collections::BTreeSet::new();
     let mut hash = result.plan_hash;
-    while let Some(instance) = path.next(store, current.instance, hash, &plan).ok()? {
+    while plan.interface.delegate.is_some() {
         let reservations = crate::resolve::lock::retained(store, hash, plan.header.lineage).ok()?;
+        let next = path.next(store, current.instance, hash, &plan);
+        let Some(instance) = next.ok()? else {
+            break;
+        };
         crate::resolve::lock::names(&plan, &reservations, |name, _, _, _| {
             reserved.insert(name.to_owned());
             Ok(())
@@ -494,15 +503,7 @@ pub(crate) fn describe_plan(
             continue;
         }
         let required = verb_role(plan, v.handler);
-        let mut requirements = vec![
-            match required {
-                Role::Sender => "sender",
-                Role::Owner => "owner",
-                Role::Writer => "writer",
-                Role::Reader => "reader",
-            }
-            .into(),
-        ];
+        let mut requirements = vec![required.name().into()];
         if let Some(policy) = v.caller_requirements {
             requirements.push(format!("policy({})", policy.0));
         }
@@ -537,11 +538,7 @@ pub(crate) fn describe_plan(
             } else {
                 schema.ty(v.result, 0)?
             }),
-            needs_person: interface.reviewed_writers.contains(&v.handler)
-                || interface.trusted_actions.contains_key(&v.handler)
-                || v.caller_requirements
-                    .is_some_and(|id| plan.policies[&id].condition(atom_kind::UI_ACTION).is_some())
-                || plan.field_actions(v.handler).next().is_some(),
+            needs_person: plan.needs_gesture(v),
             callable: Some(callable),
             effects: effects(&v.effects),
             requirements,
@@ -679,9 +676,34 @@ pub(crate) fn verb_role(plan: &ExecutablePlan, handler: HandlerId) -> Role {
     }
 }
 
+/// CALL-8. Returns the arguments of an event for the verb `id` of `previous`
+/// under the numbers of `current`, if `current` takes them.
+pub(crate) fn moved_arguments(
+    previous: &ExecutablePlan,
+    current: &ExecutablePlan,
+    id: VerbId,
+    arguments: &[u8],
+) -> Option<Vec<u8>> {
+    if !same_call(previous, current, id) {
+        return None;
+    }
+    // Admission refuses an event without an argument record.
+    if arguments.is_empty() {
+        return Some(Vec::new());
+    }
+    let sent = Arguments::exported(previous, id)?;
+    let received = Arguments::exported(current, id)?;
+    let public = commonfabric_core_kernel::LabelDictionary::new().public();
+    commonfabric_core_abi::Core::renumbered_arguments(arguments, &public, |id| {
+        Some(sent.slot(FieldId(id), &received)?.0)
+    })
+}
+
 /// CALL-8 compares the permanent verb's input and caller requirements across
 /// retained plans. A body, result type or display name can change independently.
-pub(crate) fn same_call(previous: &ExecutablePlan, current: &ExecutablePlan, id: VerbId) -> bool {
+/// The arguments are matched by name, and the later plan can have more optional
+/// ones. Two plans of which one states no names have to have equal rows.
+fn same_call(previous: &ExecutablePlan, current: &ExecutablePlan, id: VerbId) -> bool {
     let (Some(a), Some(b)) = (
         previous.interface.verbs.get(&id),
         current.interface.verbs.get(&id),
@@ -702,9 +724,45 @@ pub(crate) fn same_call(previous: &ExecutablePlan, current: &ExecutablePlan, id:
     {
         return false;
     }
+    let (Some(sent), Some(received)) = (
+        Arguments::exported(previous, id),
+        Arguments::exported(current, id),
+    ) else {
+        return false;
+    };
+    let (Some(TypeDef::Row { fields: a }), Some(TypeDef::Row { fields: b })) = (
+        previous.types.get(sent.row.0 as usize),
+        current.types.get(received.row.0 as usize),
+    ) else {
+        return false;
+    };
+    let named = sent.names.is_some() && received.names.is_some();
+    if !named && a.len() != b.len() {
+        return false;
+    }
+    let same_field = |a: &FieldType, b: &FieldType| {
+        a.optional == b.optional && same_policy(a.requires_integrity, b.requires_integrity)
+    };
+    let mut pending = Vec::new();
+    let mut supplied = std::collections::BTreeSet::new();
+    for (&id, field) in a {
+        let slot = sent.slot(id, &received);
+        let Some((slot, other)) = slot.and_then(|slot| Some((slot, b.get(&slot)?))) else {
+            return false;
+        };
+        if !same_field(field, other) {
+            return false;
+        }
+        supplied.insert(slot);
+        pending.push((field.ty, other.ty));
+    }
+    if b.iter()
+        .any(|(id, field)| !field.optional && !supplied.contains(id))
+    {
+        return false;
+    }
     // Compare the type graph directly. The public description intentionally
     // presents sets as arrays and hides the distinction between reference kinds.
-    let mut pending = vec![(a.argument_row_type, b.argument_row_type)];
     let mut seen = std::collections::BTreeSet::new();
     while let Some((x, y)) = pending.pop() {
         if !seen.insert((x, y)) {
@@ -721,8 +779,7 @@ pub(crate) fn same_call(previous: &ExecutablePlan, current: &ExecutablePlan, id:
         };
         let mut field = |left: &FieldType, right: &FieldType| {
             pending.push((left.ty, right.ty));
-            left.optional == right.optional
-                && same_policy(left.requires_integrity, right.requires_integrity)
+            same_field(left, right)
         };
         match (x, y) {
             (TypeDef::Row { fields: a }, TypeDef::Row { fields: b }) => {
@@ -873,4 +930,141 @@ fn repeated_names_share_the_wire_limit_and_fall_back_together() {
     });
     assert_eq!(result, Some(false));
     assert_eq!(Names::project(|_| None::<()>), None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonfabric_core_abi::Core;
+    use commonfabric_core_compiler::{
+        CompileRequest, CompileResponse, LockMode, PlanLock, compile_in_process,
+    };
+    use commonfabric_core_exec::Value;
+    use commonfabric_core_kernel::LabelDictionary;
+    use commonfabric_core_protocol::argument::{Argument, encode_arguments};
+
+    /// Compiles a pattern whose only verb has these arguments.
+    fn version(arguments: &str, lock: Option<PlanLock>) -> (ExecutablePlan, PlanLock) {
+        let source = r#"
+import {pattern,handler,type PatternState,type Default} from "@commonfabric/pattern-language";
+type State = {n:Default<number,0>};
+const move = handler<ARGUMENTS,State>((_,s)=>{s.n=s.n+1;});
+export const Page = pattern((s:PatternState<State>)=>({move:move(s)}));
+"#;
+        let response = compile_in_process(&CompileRequest {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), source.replace("ARGUMENTS", arguments))].into(),
+            lock_mode: match lock {
+                Some(_) => LockMode::Update,
+                None => LockMode::Init,
+            },
+            lock,
+            edits: Default::default(),
+            limits: Default::default(),
+        });
+        let CompileResponse::Analyzed {
+            executable: Some(compiled),
+            ..
+        } = response
+        else {
+            panic!("{response:?}")
+        };
+        let plan = decode_executable(&compiled.plan_bytes).unwrap();
+        (plan, compiled.updated_lock)
+    }
+
+    /// The numbers that an event with the texts "a", "b", … has under `next`.
+    fn moved(old: &ExecutablePlan, next: &ExecutablePlan) -> Option<Vec<(u32, String)>> {
+        let (&verb, export) = old.interface.verbs.first_key_value().unwrap();
+        let TypeDef::Row { fields } = &old.types[export.argument_row_type.0 as usize] else {
+            panic!()
+        };
+        let texts = ["a", "b", "c"].map(|text| Argument::Text(text.into()));
+        let arguments = (0..).zip(texts).take(fields.len()).collect();
+        let bytes = encode_arguments(&arguments).unwrap();
+        let moved = moved_arguments(old, next, verb, &bytes)?;
+        let public = LabelDictionary::new().public();
+        let Value::Record(fields) = &*Core::pending_arguments(&moved, &public).unwrap().value
+        else {
+            panic!()
+        };
+        let fields = fields.iter().map(|(&id, field)| {
+            let Value::Text(text) = &*field.value else {
+                panic!("{field:?}")
+            };
+            (id, String::from_utf16(&text.to_utf16()).unwrap())
+        });
+        Some(fields.collect())
+    }
+
+    #[test]
+    fn an_event_of_an_earlier_plan_moves_its_arguments_by_name() {
+        let (old, lock) = version("{from:string;to:string}", None);
+        let next = |arguments| version(arguments, Some(lock.clone())).0;
+        let unnamed = |plan: &ExecutablePlan| {
+            let mut plan = plan.clone();
+            plan.interface.verb_arguments.clear();
+            plan
+        };
+        let texts = |fields: [(u32, &str); 2]| {
+            let fields = fields.map(|(id, text)| (id, text.to_string()));
+            Some(fields.to_vec())
+        };
+        let same = next("{to:string;from:string}");
+        let renamed = next("{sender:string;receiver:string}");
+        let wider = next("{amount?:number;from:string;to:string}");
+        let stricter = next("{amount:number;from:string;to:string}");
+        let unlike = next("{from:string;to:number}");
+        let swapped = next("{from:string;until:string}");
+        assert_eq!(moved(&old, &same), texts([(0, "a"), (1, "b")]));
+        assert_eq!(moved(&old, &wider), texts([(1, "a"), (2, "b")]));
+        for next in [&renamed, &stricter, &unlike, &swapped] {
+            assert_eq!(moved(&old, next), None);
+        }
+        // Without names only the numbers and types can be compared. A verb
+        // with a further argument has other numbers.
+        for next in [&same, &renamed] {
+            let kept = texts([(0, "a"), (1, "b")]);
+            assert_eq!(moved(&unnamed(&old), next), kept);
+            assert_eq!(moved(&old, &unnamed(next)), kept);
+        }
+        for next in [&wider, &stricter, &unlike] {
+            assert_eq!(moved(&unnamed(&old), next), None);
+            assert_eq!(moved(&old, &unnamed(next)), None);
+        }
+    }
+
+    /// The page names such a row by the event that creates it and by its place
+    /// there, because the row has no identifier before that event has run.
+    #[test]
+    fn an_event_moves_an_argument_that_a_waiting_event_creates() {
+        let (old, lock) = version("{from:string;to:string}", None);
+        let (wider, _) = version("{amount?:number;from:string;to:string}", Some(lock));
+        let (&verb, _) = old.interface.verbs.first_key_value().unwrap();
+        let event = |numbers: [u32; 2]| {
+            let mut write = commonfabric_core_protocol::wire::Writer::payload();
+            write.u32(2).unwrap();
+            write.u32(numbers[0]).unwrap();
+            write.byte(20).unwrap();
+            write.u32(3).unwrap();
+            commonfabric_core_protocol::payload::blob_out(&mut write, &[7; 32]).unwrap();
+            write.bytes(&[8; 32]).unwrap();
+            write.u64(1).unwrap();
+            write.u32(numbers[1]).unwrap();
+            write.bytes(&[1, 1]).unwrap();
+            write.finish()
+        };
+        let moved = |next| moved_arguments(&old, next, verb, &event([0, 1]));
+        assert_eq!(moved(&old), Some(event([0, 1])));
+        assert_eq!(moved(&wider), Some(event([1, 2])));
+    }
+
+    #[test]
+    fn an_event_without_arguments_reaches_a_verb_that_got_an_optional_one() {
+        let (old, lock) = version("void", None);
+        let (wider, _) = version("{amount?:number}", Some(lock.clone()));
+        let (stricter, _) = version("{amount:number}", Some(lock));
+        assert_eq!(moved(&old, &wider), Some(vec![]));
+        assert_eq!(moved(&old, &stricter), None);
+    }
 }

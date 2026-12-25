@@ -45,4 +45,32 @@ describe("the Markdown renderer", () => {
     expect(link?.textContent).toBe("a b & c");
     expect(link?.querySelector("strong")?.textContent).toBe("b");
   });
+
+  for (
+    const [address, target] of [
+      ["https://example.test/", "_blank"],
+      ["//example.test/", "_blank"],
+      ["mailto:a@example.test", "_blank"],
+      ["#part", null],
+      ["/part", null],
+    ] as const
+  ) {
+    it(`opens ${address} ${target ? "in a new tab" : "in the page"}`, () => {
+      const link = rendered(`[Text](${address} "another.test")`)
+        .querySelector("a");
+      expect(link?.getAttribute("href")).toBe(address);
+      expect(link?.getAttribute("rel")).toBe("noopener noreferrer");
+      expect(link?.getAttribute("target")).toBe(target);
+      expect(link?.hasAttribute("title")).toBe(false);
+    });
+  }
+
+  it("opens links in a new tab inside headings, lists and quotes", () => {
+    const link = "[a](https://example.test/)";
+    const page = rendered(`# ${link}\n\n- *${link}*\n\n> ~~${link}~~`);
+    const links = page.querySelectorAll(
+      'h1 > a[target="_blank"], li a[target="_blank"], blockquote a[target="_blank"]',
+    );
+    expect(links.length).toBe(3);
+  });
 });

@@ -92,6 +92,7 @@ a:hover,a:focus{border-color:currentColor}a span{float:right}
         "content-type": "text/html;charset=utf-8",
         "cache-control": "private, no-store",
         "referrer-policy": "no-referrer",
+        "x-dns-prefetch-control": "off",
       },
     },
   );

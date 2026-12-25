@@ -667,6 +667,7 @@ test("the run report checks out the commit it reports on", async () => {
 
 interface Step {
   name?: string;
+  "continue-on-error"?: string | boolean;
   id?: string;
   if?: string;
   uses?: string;
@@ -1895,6 +1896,30 @@ test("compiled row releases pin both binaries while Watershed consumes Linux", a
     assertStringIncludes(summary.run!, "ref: $ENV.GITHUB_REF");
     assertStringIncludes(summary.run!, "binary_sha256");
   }
+});
+
+test("the check of a published deployment reports and stops no publication", async () => {
+  const release = await parsedWorkflow("compiled-row-publish.yml");
+  const job = release.jobs["open-previous-deployment"];
+  assertEquals(job.needs, "build");
+  // Watershed rolls a run that is successful as a whole.
+  assertEquals(job["continue-on-error"], true);
+  for (const [id, { needs }] of Object.entries(release.jobs)) {
+    assert(
+      ![needs].flat().includes("open-previous-deployment"),
+      `${id} waits for a check that only reports`,
+    );
+  }
+  const check = job.steps!.find((step) =>
+    step.run?.includes("deno task open-previous-deployment")
+  )!;
+  assertStringIncludes(check.run!, "--next publication/cf");
+  assertEquals(check.if, undefined);
+  // The job shows as failed only when its step does.
+  assertEquals(check["continue-on-error"], undefined);
+  const last = job.steps!.at(-1)!;
+  assertEquals(last.if, "${{ failure() }}");
+  assertStringIncludes(last.run!, "::error::");
 });
 
 test("a merge lets the publication in progress finish", async () => {

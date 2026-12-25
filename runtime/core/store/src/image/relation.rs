@@ -179,9 +179,18 @@ impl OrderState {
         arena: &MemoryAccounting,
         build: impl FnOnce() -> Result<OrderedIndex>,
     ) -> Result<&OrderedIndex> {
-        if let Some(index) = self.index.get() {
-            return Ok(index);
+        match self.index.get() {
+            Some(index) => Ok(index),
+            None => self.build_alone(arena, build),
         }
+    }
+
+    /// Builds the index unless it was built while this reader waited for the lock.
+    fn build_alone(
+        &self,
+        arena: &MemoryAccounting,
+        build: impl FnOnce() -> Result<OrderedIndex>,
+    ) -> Result<&OrderedIndex> {
         let mut pending = self.patch.lock().expect("Ordered index state is available");
         if let Some(index) = self.index.get() {
             return Ok(index);
@@ -976,6 +985,9 @@ fn store_39_concurrent_readers_build_one_index() {
         }
     });
     assert_eq!(builds.load(Relaxed), 1);
+    // A reader that saw no index takes the lock after the build has ended.
+    let late = order.build_alone(&arena, || panic!("The index exists"));
+    assert!(std::ptr::eq(late.unwrap(), order.index.get().unwrap()));
 }
 
 impl RelationImage {

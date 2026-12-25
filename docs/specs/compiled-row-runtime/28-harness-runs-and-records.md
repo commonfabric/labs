@@ -154,10 +154,11 @@ agent's work
   event of a decision says what was decided and not what it was decided on
   (AGENT-34). A terminal report as a caller is sent it names each resource of
   TOOL-6 by its kind, how long it is kept, and how it is removed, and not how it
-  is found, and it holds a failure's class, boundary, and message and not the
-  operator's detail (AGENT-14). A session's state as `session.get` returns it
-  holds the session's ceiling, which the profile states, and no other label. Raw
-  records are reached by `export` alone.
+  is found. It does not say what the run read, and it holds a failure's class,
+  boundary, and message and not the operator's detail (AGENT-14). A session's
+  state as `session.get` returns it holds the session's ceiling, which the
+  profile states, and no other label. Raw records are reached by `export`
+  alone.
 - **RUN-11.** Opening a session may carry a _caller's record_: one JSON
   object of at most 16 KiB that the harness stores with the snapshot and
   never reads. A caller puts its own identifiers there. The
@@ -232,7 +233,13 @@ and this section is built on its proposal.
   ([EFFECT-64](10-effects-and-agents.md)), which it finds from the person's
   principal. It reaches each request through its notice's reference
   ([READ-14](19-interface-and-reads.md)). It takes no request of a person it
-  holds no chain for. For each request it takes:
+  holds no chain for. The configuration lists the profiles that a person's
+  requests may name. A request gets the one that it names, or the first where it
+  names none. Two harnesses that act for one person can list different profiles
+  and do not know each other's. So a request that names a profile outside the
+  list waits for a stated time, in which another harness can claim it. After
+  that time the harness claims it and records a failure, and sends no model
+  request. For each request it takes:
 
   1. It claims the request by a verb whose guard on the row's version
      admits one claimant ([STORE-22](06-store-and-commit.md)). The claim
@@ -322,8 +329,11 @@ and this section is built on its proposal.
   AUD clauses listed below, and requirements of modules 26 to 28 that an
   export can show, each under its own number. It verifies the seal against
   the files it read, and against the signer a caller names where one is
-  named. A failure names the first clause that does not hold. The audit
-  links no crate of the harness other than the records crate.
+  named. A failure names the first clause that does not hold. The result
+  counts the gaps that `observe` recorded (AGENT-33) in the session and its
+  children, by check, by the kind of subject, and by tool where the subject
+  is a call. The audit links no crate of the harness other than the records
+  crate.
 
   - **AUD-1.** The snapshot, its profile and each terminal report state
     one model, one set of providers, one enforcement mode and one list of
@@ -351,7 +361,8 @@ and this section is built on its proposal.
   - **AUD-8.** The conversation's label never falls, and an assumed label
     stays marked.
   - **AUD-9.** The raw record behind each message, prompt part and outcome
-    is present.
+    is present. A terminal report lists the resources and the sources of the
+    run's outcomes, and no others.
   - **AUD-13.** An unvouched provider is disclosed and absent under
     `enforce-strict`. Under an enforcing mode, an unvouched provider and
     one labeled by origin each have a default label.
@@ -424,10 +435,13 @@ and this section is built on its proposal.
   shown. A credential shorter than 16 bytes is a placeholder and is not looked
   for in a response. `config init` writes the first configuration and the first
   profile of a home that has neither. The gateway's address and the model's name
-  are its arguments (AGENT-6). The profile's ceiling is public, its limits are
+  are its arguments (AGENT-6). The profile's ceiling and the gateway's
+  label name the person of the Fabric entry, or are public without one. The
+  profile's limits are
   stated, and it has no mount, no network and no provider other than a Fabric
   entry the caller names. The command writes no secret, changes no file that
-  exists, and prints the commands that lead to a first run.
+  exists, and prints the commands that lead to a first run. `config person`
+  names that person in both labels of files that exist.
 
 ### The console
 
@@ -501,9 +515,9 @@ Each test runs through
   nothing of its content, and the bytes it receives are the same in two
   worlds that differ only in that content. No message of the control
   protocol other than the response to `export` holds an address, how a
-  resource is found, the operator's detail of a failure, a label a
-  decision compared other than the session's
-  ceiling, or an entry of the handle table.
+  resource is found, what a run read, the operator's detail of a failure, a
+  label a decision compared other than the session's ceiling, or an entry of the
+  handle table.
 - **T-RUN-7. The caller's record.** An object of the caller's is in the
   snapshot and the export, byte for byte. One over 16 KiB refuses the
   session. A field of it that has the name of a protocol field has no
@@ -513,10 +527,12 @@ Each test runs through
   schemas. The generated schemas equal the committed ones.
 - **T-RUN-9. The audit.** The audit passes on the export of each scenario
   of the kit, and reports the expected clause for each of a set of exports
-  with one defect introduced. An export holds everything AH-ART-1 and
-  AH-CFC-16 list, and writing one creates no file outside its directory.
-  With `export` killed partway, no file under a final name is
-  incomplete.
+  with one defect introduced. For a prompt from a caller and for a request
+  of a pattern, the gaps it counts in a run under `observe` are the calls
+  that the same run is refused under `enforce-explicit`. An export holds
+  everything AH-ART-1 and AH-CFC-16 list, and writing one creates no file
+  outside its directory. With `export` killed partway, no file under a
+  final name is incomplete.
   A closed session older than the configured age is removed with its
   files, after an export where the configuration asks for one (RUN-20).
 - **T-RUN-10. The console.** The console's pages, loaded from the binary,
@@ -542,7 +558,11 @@ Each test runs through
   the row holds the second one's result. With it killed and not restarted, the
   second harness takes the request after the lease ends, its first prompt
   says an earlier run may have acted, and the pattern holds one result and
-  both claimants.
+  both claimants. One harness that lists two profiles serves a request that
+  names none with the first and a request that names the second with the second.
+  A request that names a third is left to a harness that claims it in the stated
+  time. If none does, the pattern reads an error and the gateway receives
+  nothing for it.
 - **T-RUN-13. Exit and failure.** `run` exits with the status of RUN-23 for
   each terminal state, and a failure at each boundary names that boundary
   and shows the model nothing of the operator's detail. A session in

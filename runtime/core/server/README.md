@@ -326,10 +326,12 @@ if the two evaluations disagree on rows, labels, positions, dependencies,
 bounds, or the events of the rule. It also evaluates each rule that a commit
 skips because nothing that its query reads has changed, and panics if that rule
 has an event to send. The spaces that an event reads are not compared, because
-the full load can read more of them. The comparison deliberately scans relations
-and disables page reuse. Leave it unset when measuring indexed read costs. It
-does not apply to projections over already resident inputs. The server reads the
-setting once at startup. It has no field in the configuration file.
+the full load can read more of them. It also computes each open page that a
+commit leaves out because nothing that the page shows has changed, and panics if
+the page differs from what the browser has. The comparison deliberately scans
+relations and disables page reuse. Leave it unset when measuring indexed read
+costs. It does not apply to projections over already resident inputs. The server
+reads the setting once at startup. It has no field in the configuration file.
 
 For a reverse proxy, terminate TLS at the proxy and set `CF_AUTHORITY` to the
 authority used in the signed exchange. For a loopback development proxy an exact

@@ -332,6 +332,121 @@ fn an_assignment_is_refused_where_its_value_is_used() {
     }
 }
 
+/// The last expression of a function can be a change. The function gives no
+/// value then, and only a caller that needs one is refused.
+#[test]
+fn a_function_can_end_with_a_change() {
+    let state = "s: PatternState<State>";
+    for helpers in [
+        format!("const act = ({state}) => s.visible = 3;"),
+        format!("const act = ({state}) => {{ s.visible = 3; }};"),
+        format!(
+            "const act = ({state}) => {{ return void_(s); }}; const void_ = ({state}) => {{ s.visible = 3; }};"
+        ),
+        format!(
+            "const act = ({state}) => set(s, 3); const set = ({state}, n: number) => s.visible = n;"
+        ),
+        format!(
+            "const act = ({state}) => {{ if (s.gate) return set(s); s.visible = 1; }}; const set = ({state}) => {{ s.visible = 3; }};"
+        ),
+        format!("const act = ({state}) => {{ return s.visible = 3; }};"),
+        format!(
+            "const act = ({state}) => {{ return set(s, 3); }}; const set = ({state}, n: number) => s.visible = n;"
+        ),
+        format!(
+            "const act = ({state}) => {{ const seen = new Set<number>(); [1, 2].forEach((n) => seen.add(n)); note(seen, 3); s.visible = seen.size; }}; const note = (seen: Set<number>, n: number) => seen.add(n);"
+        ),
+    ] {
+        accepted(&handler_with(&helpers, "act(s);"));
+        accepted(&handler_with(&helpers, "return act(s);"));
+        accepted(&handler_with(
+            &helpers,
+            "if (s.gate) return act(s);\ns.out = 'a';",
+        ));
+    }
+    let set = format!("const set = ({state}) => s.visible = 3;");
+    let number = format!("const set = ({state}): number => s.visible = 3;");
+    for (helper, body) in [(&set, "const n = set(s);"), (&number, "set(s);")] {
+        let d = refused(&handler_with(helper, body), "PLAN-61");
+        assert!(d.message.contains("gives no value here"), "{body} {d:?}");
+    }
+}
+
+/// A field that admits `null` takes it in a function of one assignment too.
+#[test]
+fn a_function_can_end_with_an_assignment_of_null() {
+    let source = "
+import { handler, pattern, type PatternState } from '@commonfabric/pattern-language';
+type State = { picked: string | null };
+const pick = (s: PatternState<State>, id: string | null) => s.picked = id;
+const drop = (s: PatternState<State>) => pick(s, null);
+const choose = handler<{ id: string }, State>(({ id }, s) => {
+  if (id === '') return drop(s);
+  pick(s, id);
+});
+export default pattern((s: PatternState<State>) => ({ picked: s.picked, choose: choose(s) }));";
+    accepted(&request(source));
+}
+
+/// The only expression of a function can be a query of another instance.
+#[test]
+fn a_function_can_end_with_a_query_of_another_instance() {
+    for body in ["store.grep({ query })", "{ return store.grep({ query }); }"] {
+        accepted(&request(&format!(
+            "
+import {{ type InstanceRef, pattern, type PatternState }} from '@commonfabric/pattern-language';
+type Store = InstanceRef<{{ grep: (q: {{ query: string }}) => string[] }}>;
+const find = (store: Store, query: string) => {body};
+export default pattern((s: PatternState<{{ store: Store }}>) => ({{ found: find(s.store, 'a') }}));"
+        )));
+    }
+}
+
+/// The explanation of a handler and the check of its labels follow a change in
+/// a `return` as they follow the same change in a statement.
+#[test]
+fn a_returned_change_depends_on_what_decided_it() {
+    let clear = "const clear = (s: PatternState<State>) => s.out = 'a';";
+    for stop in ["return clear(s);", "{ clear(s); return; }"] {
+        let body = format!("if (s.secret > 0) {stop}");
+        let d = refused(&handler_with(clear, &body), "D18");
+        assert!(d.message.contains("reads secret"), "{body} {d:?}");
+        let body = format!("if (s.gate) {stop}\ns.visible = 1;");
+        let (compiled, _) = accepted(&handler_with(clear, &body));
+        assert!(compiled.diagnostics.is_empty(), "{body}");
+    }
+    // The write does not follow the read of the secret on any path.
+    for write in [
+        "(s: PatternState<State>) => s.visible = 1",
+        "(s: PatternState<State>) => { s.visible = 1; }",
+    ] {
+        let act = format!("const act = {write};");
+        let body = "if (s.gate) return act(s);\nif (s.secret > 0) return;";
+        let (compiled, _) = accepted(&handler_with(&act, body));
+        assert!(
+            compiled.diagnostics.is_empty(),
+            "{write} {:?}",
+            compiled.diagnostics
+        );
+    }
+}
+
+/// The answer of a verb comes from one place. A function has no such limit.
+#[test]
+fn a_handler_that_gives_a_value_returns_once() {
+    for body in [
+        "if (s.gate)\nreturn 3;\nreturn 4;",
+        "if (s.gate)\nreturn;\nreturn s.visible;",
+    ] {
+        let d = refused(&handler(body), "PLAN-61");
+        assert_eq!(d.line, 6, "{body} {d:?}");
+        assert!(d.message.contains("move the statements"), "{body} {d:?}");
+    }
+    let work = "function work(s: PatternState<State>): number | undefined { if (s.gate) return; s.visible = 1; return s.visible; }";
+    accepted(&handler_with(work, "return work(s);"));
+    accepted(&handler("if (s.gate) return;\ns.visible = 1;"));
+}
+
 /// Each body runs for a row of the collection that it can remove.
 #[test]
 fn a_case_carries_a_removal_only_to_the_code_that_follows_it() {
@@ -356,5 +471,25 @@ fn a_case_carries_a_removal_only_to_the_code_that_follows_it() {
     ] {
         let d = refused(&removal(drop, body), "LANG-44");
         assert_eq!(d.line, 9, "{body} {d:?}");
+    }
+}
+
+/// Moving work to a later event takes `once`, and the error says so.
+#[test]
+fn a_handler_that_calls_a_handler_of_its_pattern_is_told_what_to_write() {
+    let source = |body: &str| {
+        request(&format!(
+            "import {{ handler, pattern, type Default, type PatternState }} from '@commonfabric/pattern-language';
+type State = {{ count: Default<number, 0> }};
+const add = handler<{{ by: number }}, State>(({{ by }}, s) => {{ s.count += by; }});
+const twice = handler<void, State>((_, s) => {{ {body} }});
+export default pattern((s: PatternState<State>) => ({{ count: s.count, add: add(s), twice: twice(s) }}));"
+        ))
+    };
+    accepted(&source("s.count += 2;"));
+    let error = refused(&source("add(s)({ by: 1 });"), "LANG-41");
+    assert_eq!(error.line, 4);
+    for way in ["to a function", "`once`"] {
+        assert!(error.message.contains(way), "{error:?}");
     }
 }

@@ -107,6 +107,18 @@ impl App {
         event: Value,
         viewer: &str,
     ) -> (Run, Option<Disposition>) {
+        let (run, outcome) = self.outcome(handler, event, viewer);
+        (run, outcome.err())
+    }
+
+    /// Runs a handler as Alice. Returns the run, and the outcome that `viewer`
+    /// receives.
+    pub(super) fn outcome(
+        &mut self,
+        handler: &str,
+        event: Value,
+        viewer: &str,
+    ) -> (Run, Result<Disposition, Disposition>) {
         let handler = self.handler(handler);
         let verified = self.installed.verified();
         let sender = session(&self.labels, "alice", 0);
@@ -131,7 +143,7 @@ impl App {
         let clearance = clearance(viewer);
         let outcome = eval
             .invoke(handler, args, 1, &mut self.labels, 1_000_000, &clearance)
-            .err();
+            .map(|(_, outcome)| outcome);
         (run, outcome)
     }
 

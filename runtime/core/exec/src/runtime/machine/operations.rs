@@ -199,13 +199,14 @@ impl Machine<'_, '_, '_> {
             }
         };
         self.charge(entries.len() as u64)?;
-        let shape = self.operands.clone();
-        for entry in entries {
-            // A failed property leaves the others available (VIEW-79).
-            let value = self.datum(frame.slot(entry.value)?)?;
-            fields.push((entry.field, self.record_field(ty, entry.field, value)?));
-        }
-        self.operands = shape;
+        self.members(|vm| {
+            for entry in entries {
+                // A failed property leaves the others available (VIEW-79).
+                let value = vm.datum(frame.slot(entry.value)?)?;
+                fields.push((entry.field, vm.record_field(ty, entry.field, value)?));
+            }
+            Ok(())
+        })?;
         Ok(Value::Record(crate::table(fields)))
     }
 
@@ -225,8 +226,16 @@ impl Machine<'_, '_, '_> {
             }
             _ => 0,
         };
+        let in_place = commonfabric_core_oplib::profile::operation(op.0)
+            .is_some_and(|operation| operation.reads_in_place());
         for argument in &arguments {
-            self.inspect(argument, false)?;
+            if in_place {
+                self.operand(&argument.label)?;
+                self.branch_on()?;
+                self.charge(1)?;
+            } else {
+                self.inspect(argument, false)?;
+            }
         }
         Ok((arguments, unspent))
     }
@@ -567,7 +576,10 @@ impl Machine<'_, '_, '_> {
                                 self.overlay.reads.read_member(instance, true);
                                 self.use_label(&list.label)?;
                             }
-                            None => self.use_read_label(&list.label)?,
+                            None => {
+                                self.overlay.reads.people = true;
+                                self.use_read_label(&list.label)?;
+                            }
                         }
                         if list.rows.len() > commonfabric_core_oplib::collections::MAX_ELEMENTS {
                             return Err(Failure::limit());
@@ -668,13 +680,19 @@ impl Machine<'_, '_, '_> {
                                     .get(&slot)
                                     .filter(|_| kind == LibraryOpId::MEMBER_WINDOW);
                                 let Some(array) = array else {
-                                    // VIEW-83. The refusal carries the label of the reason.
-                                    if kind == LibraryOpId::MEMBER_WINDOW
-                                        && let Some(reason) = world.member_unavailable.get(&slot)
-                                    {
-                                        self.use_label(&reason.label)?;
-                                    }
-                                    return Err(Failure::read_refused());
+                                    // An instance without values has no queries either.
+                                    let window = kind == LibraryOpId::MEMBER_WINDOW;
+                                    let slot = (handle, interface, window.then_some(field));
+                                    let name = if window {
+                                        contract.outputs.get(&field).map(|o| &o.name)
+                                    } else {
+                                        let query = contract.queries.get(&ExportQueryId(field.0));
+                                        query.map(|q| &q.name)
+                                    };
+                                    return self.missing_member(
+                                        world.member_unavailable.get(&slot),
+                                        name.map(|name| &name.current),
+                                    );
                                 };
                                 crate::eval::member::window(
                                     array,
@@ -732,6 +750,7 @@ impl Machine<'_, '_, '_> {
                         let answer = match *status.value {
                             Value::Bool(missing) => missing && kind != LibraryOpId::MEMBER_SYNCING,
                             Value::Reason(UnavailableReason::Syncing) => true,
+                            Value::Reason(_) => kind != LibraryOpId::MEMBER_SYNCING,
                             _ => return Err(Failure::invalid_value()),
                         };
                         let plain = world.plain_members.contains(&member);
@@ -749,11 +768,12 @@ impl Machine<'_, '_, '_> {
                     let plain = world.plain_members.contains(&slot);
                     self.overlay.reads.read_member(handle, plain);
                     let Some(mut value) = world.member_values.get(&slot).cloned() else {
-                        // VIEW-83. The refusal carries the label of the reason.
-                        if let Some(reason) = world.member_unavailable.get(&slot) {
-                            self.use_label(&reason.label)?;
-                        }
-                        return Err(Failure::read_refused());
+                        let contract = self.plan.interface.requires.get(&interface);
+                        let output = contract.and_then(|c| c.outputs.get(&field));
+                        return self.missing_member(
+                            world.member_unavailable.get(&slot),
+                            output.map(|output| &output.name.current),
+                        );
                     };
                     self.use_label(&value.label)?;
                     self.whole(&value)?;
@@ -867,9 +887,15 @@ impl Machine<'_, '_, '_> {
                 if unavailable.is_some() && self.handler.is_some() {
                     return Err(Failure::read_refused());
                 }
-                if unavailable.is_none() {
-                    self.read_field(key, *field, &link)?;
-                }
+                // A row can lack the field, and a view then goes on without it.
+                let unavailable = match unavailable {
+                    None => match self.read_field(key, *field, &link) {
+                        Ok(_) => None,
+                        Err(failure) if self.isolated => Some(failure.reason().ok_or(failure)?),
+                        Err(failure) => return Err(failure),
+                    },
+                    unavailable => unavailable,
+                };
                 Value::Bool(unavailable.is_some_and(|r| reason.is_none_or(|wanted| wanted == r)))
             }
             MyRole { viewer, reference } => {
@@ -973,9 +999,7 @@ impl Machine<'_, '_, '_> {
             }
             OptionalNone => Value::Undefined,
             OptionalSome { value } | UnionNew { value, .. } => {
-                let shape = self.operands.clone();
-                let payload = self.arg(frame, *value)?;
-                self.operands = shape;
+                let payload = self.members(|vm| vm.arg(frame, *value))?;
                 match instruction.operation {
                     UnionNew { tag, .. } => Value::Union { tag, payload },
                     _ => Value::Some(payload),
@@ -1191,7 +1215,7 @@ impl Machine<'_, '_, '_> {
                 bindings,
             } => {
                 let reference = self.arg(frame, *reference)?;
-                self.pattern_bind(frame, &reference, bindings)?
+                self.pattern_bind(frame, &reference, bindings, false)?
             }
             InstanceCreate { sub_plan, bindings } => {
                 let reference = Datum::new(
@@ -1556,11 +1580,14 @@ impl Machine<'_, '_, '_> {
         Ok(reply.record(self.plan, output, &label))
     }
 
+    /// Adds arguments to a pattern. With `freeze`, a later change of an array no
+    /// longer reaches them.
     fn pattern_bind(
         &mut self,
         frame: &Frame<'_>,
         reference: &Datum,
         additions: &PlanTable<InputId, ValueId>,
+        freeze: bool,
     ) -> Step<Value> {
         let Reference::Pattern { use_id, bindings } = Self::reference(reference)? else {
             return Err(Failure::invalid_value());
@@ -1568,7 +1595,11 @@ impl Machine<'_, '_, '_> {
         self.inspect(reference, false)?;
         let mut bindings = bindings.clone();
         for (input, value) in additions {
-            let value = self.arg(frame, *value)?;
+            let value = if freeze {
+                self.frozen_arg(frame, *value)?
+            } else {
+                self.arg(frame, *value)?
+            };
             self.inspect(&value, false)?;
             if bindings.insert(*input, value).is_some() {
                 return Err(Failure::invalid_value());
@@ -1593,7 +1624,10 @@ impl Machine<'_, '_, '_> {
             .get(&use_id)
             .ok_or_else(Failure::invalid_plan)?
             .site;
-        let mut target = self.pattern_bind(frame, reference, bindings)?;
+        // An array can have changed since it went into an argument. The new
+        // instance gets what is there now, and its label.
+        let reference = self.freeze(reference.clone(), 0)?;
+        let mut target = self.pattern_bind(frame, &reference, bindings, true)?;
         let mut captured = PlanTable::new();
         if let Some(captures) = self.plan.interface.verb_captures.get(&use_id) {
             let Value::Reference(Reference::Pattern { bindings, .. }) = &mut target else {
@@ -1610,8 +1644,11 @@ impl Machine<'_, '_, '_> {
                 );
             }
         }
+        // An argument can have as many levels as a value can, and the instance
+        // adds one.
+        self.allocate_value(&target)?;
         let label = self.operation_label()?;
-        let target = self.freeze(Datum::new(target, label), 0)?;
+        let target = Datum::new(target, label);
         let instance = Value::Reference(Reference::Handle(self.created_id(site)?));
         let label = self.operation_label()?;
         let instance = Datum::new(instance, label.clone());

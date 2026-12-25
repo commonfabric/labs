@@ -20,7 +20,9 @@ import {
   cargoSuite,
   type CargoTarget,
   cargoTargets,
+  crateReach,
   featuresOff,
+  sourceReads,
 } from "@commonfabric/ci/cargo";
 import type { CoverageMember } from "@commonfabric/ci/repository";
 import {
@@ -28,6 +30,7 @@ import {
   commandSuite,
   fileSuite,
   type MeasuredSet,
+  type ReachedBy,
   type Suite,
 } from "@commonfabric/ci/suite";
 import { existsSync } from "@std/fs/exists";
@@ -81,6 +84,37 @@ const CLOCK = core("harness/cf-harness/tests/clock.rs");
 /** The exec test that reads the Topics scale fixtures. */
 const TOPICS_SCALE = core("exec/tests/topics_scale.rs");
 
+/**
+ * The crates whose integration tests a change to the crate does not make
+ * mandatory, because running them all takes a lane more than a minute. The
+ * score chooses among them, and `deno task test-gap` lists those it leaves
+ * out. The integration tests of any other crate take at most half a minute.
+ */
+const SLOW_CRATES: readonly string[] = [
+  "cf",
+  "compiler",
+  "exec",
+  "harness/cf-harness",
+  "server",
+  "store",
+  "workloads",
+].map(core);
+
+/**
+ * What makes the integration tests of a crate mandatory beside the crate's
+ * own files, by the crate. The plan generator's tests are the tests of other
+ * crates: they hold the verifier to rejecting each kind of invalid plan, and
+ * compare the reference interpreter with the executor. The generator also
+ * reads the operations it has to generate from the source declaring them.
+ */
+const TESTED_FROM: ReadonlyMap<string, ReachedBy> = new Map([
+  [core("testgen"), [
+    core("verify/"),
+    core("reference/"),
+    core("ir/src/plan/function.rs"),
+  ]],
+]);
+
 /** What every suite of the runtime's tests shares. */
 const RUNTIME = {
   needs: ["deno", "cargo"],
@@ -92,6 +126,7 @@ const RUNTIME = {
 /** The build of `cf`, which the Fabric test starts beside the harness. */
 const CF = {
   bins: ["cf"],
+  packages: ["commonfabric-core-cf"],
   for: [FABRIC],
 };
 
@@ -141,6 +176,41 @@ export async function crateMembers(root: string): Promise<CoverageMember[]> {
         ).sort(),
     };
   }));
+}
+
+/**
+ * What makes every test of each integration test of `crates` mandatory, by
+ * the target's unit, but for the crates that {@link SLOW_CRATES} names: a file
+ * of the crate, a file of the target that is outside the crate, and what
+ * {@link TESTED_FROM} adds. A Markdown file reaches none of them, and neither
+ * does an example, a benchmark or the root file of another integration test,
+ * since no other target is built from those.
+ *
+ * @throws where a constant here names a directory that holds no crate.
+ */
+function integrationReach(
+  crates: ReadonlyMap<string, readonly CargoTarget[]>,
+): Map<string, ReachedBy> {
+  for (const crate of [...SLOW_CRATES, ...TESTED_FROM.keys()]) {
+    if (!crates.has(crate)) throw new Error(`${crate} holds no crate`);
+  }
+  return new Map(
+    [...crates].filter(([crate]) => !SLOW_CRATES.includes(crate))
+      .flatMap(([crate, targets]) =>
+        targets.filter(({ kind }) => kind === "test").map((target) => [
+          target.unit,
+          [
+            `${crate}/`,
+            ...target.sources.filter((file) => !file.startsWith(`${crate}/`)),
+            ...TESTED_FROM.get(crate) ?? [],
+            "!**/*.md",
+            `!${crate}/tests/*.rs`,
+            `!${crate}/examples/`,
+            `!${crate}/benches/`,
+          ],
+        ])
+      ),
+  );
 }
 
 /** A check of the runtime's, run in its workspace. */
@@ -321,6 +391,19 @@ function cargoChecks(built: Built): Check[] {
       ".",
     ),
     inCore(
+      "check-system-patterns",
+      "gate",
+      [Deno.execPath(), "task", "check-system-patterns"],
+      [
+        ...systemPatternInputs(built),
+        "tasks/check-row-patterns.ts",
+        "tasks/check-system-patterns.ts",
+        "tasks/compare-row-plans.ts",
+        "tasks/test-topology/cargo.ts", // Names the patterns' sources.
+      ],
+      ".",
+    ),
+    inCore(
       "native-compiler-agreement",
       "gate",
       denoRun("base/pattern-language/test/harness/agreement.ts"),
@@ -388,6 +471,29 @@ function compilerInputs(built: Built): string[] {
   ];
 }
 
+/**
+ * What decides whether a server saves its own patterns again at its start: the
+ * patterns, the compiler, and the code that saves them. Where these are the
+ * same, the plans are the installed ones, and the start saves nothing.
+ */
+function systemPatternInputs(built: Built): string[] {
+  return [
+    ...compilerInputs(built),
+    `${CORE}/server/src/directory/source.rs`,
+    `${CORE}/server/src/directory/system.rs`,
+    `${CORE}/server/src/directory/system/`,
+    `${CORE}/server/tests/system_update.rs`,
+    "patterns/system/home/",
+    "patterns/system/profile/",
+    "patterns/system/proposals/",
+  ];
+}
+
+/** {@link systemPatternInputs} of the repository at `root`. */
+export async function systemPatternSources(root: string): Promise<string[]> {
+  return systemPatternInputs(builtFrom(await cargoCrates(root, CORE)));
+}
+
 /** {@link compilerInputs} of the repository at `root`. */
 export async function compilerSources(root: string): Promise<string[]> {
   return compilerInputs(builtFrom(await cargoCrates(root, CORE)));
@@ -414,6 +520,7 @@ const PYTHON_CHECKS: readonly Check[] = [
       "test_results.py",
       "floors/test_check_test_catalog.py",
       "wasm/test_layout.py",
+      "wasm/test_panics.py",
     ],
     [`${CORE}/*.py`, `${CORE}/floors/`, `${CORE}/wasm/*.py`],
   ),
@@ -443,9 +550,20 @@ export async function loadCargoSuites(root: string): Promise<Suite[]> {
   const files = await filesIn(root, LIBRARY_TESTS);
   if (files.length === 0) throw new Error(`${LIBRARY_TESTS} holds no tests`);
   const byCrate = await crates(root);
-  const checks = cargoChecks(builtFrom(await cargoCrates(root, CORE)));
+  const graph = await cargoCrates(root, CORE);
+  const checks = cargoChecks(builtFrom(graph));
   const isBudget = ({ name }: Check) => name === "browser-startup-budget";
   const targets = [...byCrate.values()].flat();
+  const runtime = {
+    ...RUNTIME,
+    reach: crateReach({
+      workspace: CORE,
+      crates: graph,
+      targets,
+      reads: (changed) =>
+        sourceReads({ root, workspace: CORE, crates: graph, targets, changed }),
+    }),
+  };
   const named = (units: readonly string[]): CargoTarget[] =>
     units.map((unit) => {
       const target = targets.find((candidate) => candidate.unit === unit);
@@ -482,14 +600,18 @@ export async function loadCargoSuites(root: string): Promise<Suite[]> {
     }),
     cargoSuite({
       id: "cargo",
-      ...RUNTIME,
+      ...runtime,
       targets: built,
+      reachedBy: integrationReach(
+        Map.groupBy(built, ({ unit }) => crateOf(root, unit)),
+      ),
       measured,
       builds: [
         // The server's paired worker fixtures start the harness built
         // beside them.
         {
           bins: ["cf-harness"],
+          packages: ["harness-binary"],
           for: server.map(({ unit }) => unit),
         },
         CF,
@@ -505,7 +627,7 @@ export async function loadCargoSuites(root: string): Promise<Suite[]> {
     cargoSuite({
       id: "cargo-ignored",
       variant: "ignored",
-      ...RUNTIME,
+      ...runtime,
       targets: named([FABRIC, RELEASE]),
       ignored: "only",
       builds: [CF],
@@ -535,14 +657,14 @@ export async function loadCargoSuites(root: string): Promise<Suite[]> {
     cargoSuite({
       id: "cargo-faults",
       variant: "faults",
-      ...RUNTIME,
+      ...runtime,
       targets: named(FAULTS),
       features: ["harness-binary/faults"],
     }),
     cargoSuite({
       id: "cargo-clock",
       variant: "faults",
-      ...RUNTIME,
+      ...runtime,
       targets: named([CLOCK]),
       features: ["harness-binary/faults"],
       jobs: 1,

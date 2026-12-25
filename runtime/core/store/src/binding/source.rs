@@ -161,6 +161,26 @@ impl<'a> SourcePlan<'a> {
     }
 }
 
+/// Retrieves the content-addressed lock without loading source modules
+/// or debug data into an ordinary view or event.
+fn source_lock(db: &Database, hash: PlanHash) -> Result<Option<Vec<u8>>> {
+    let Some(manifest) = db
+        .query(
+            "SELECT bundle_hash FROM plans
+             WHERE hash=? AND has_files=1 AND bundle_hash IS NOT NULL",
+            [hash.0],
+            |row| row.get::<_, Hash>(0),
+        )?
+        .pop()
+    else {
+        return Ok(None);
+    };
+    let lock = SourceManifest::decode(&blob(db, &manifest)?)?
+        .lock_hash
+        .ok_or(Error::Format("Stored source has no lock"))?;
+    blob(db, &lock).map(Some)
+}
+
 impl Store {
     /// Installs one executable with an optional self-contained bundle.
     /// A plan-only install preserves any source already held for that hash.
@@ -311,25 +331,9 @@ impl Store {
             .pop())
     }
 
-    /// Retrieves the content-addressed lock without loading source modules
-    /// or debug data into an ordinary view or event.
+    /// The lock that was saved with a plan, or `None` for one without source.
     pub fn source_lock(&self, hash: PlanHash) -> Result<Option<Vec<u8>>> {
-        let Some(manifest) = self
-            .db
-            .query(
-                "SELECT bundle_hash FROM plans
-                 WHERE hash=? AND has_files=1 AND bundle_hash IS NOT NULL",
-                [hash.0],
-                |row| row.get::<_, Hash>(0),
-            )?
-            .pop()
-        else {
-            return Ok(None);
-        };
-        let lock = SourceManifest::decode(&blob(&self.db, &manifest)?)?
-            .lock_hash
-            .ok_or(Error::Format("Stored source has no lock"))?;
-        blob(&self.db, &lock).map(Some)
+        source_lock(&self.db, hash)
     }
 
     /// Reads source on demand. The caller checks plan delivery permission
@@ -340,6 +344,11 @@ impl Store {
 }
 
 impl Snapshot<'_> {
+    /// The lock that was saved with a plan, or `None` for one without source.
+    pub fn source_lock(&self, hash: PlanHash) -> Result<Option<Vec<u8>>> {
+        source_lock(self.db, hash)
+    }
+
     /// Reads the authorized plan's source in this request's snapshot.
     pub fn source_bundle(&self, hash: PlanHash) -> Result<Option<StoredSourceBundle>> {
         read(self.db(), hash)

@@ -123,6 +123,25 @@ impl Named {
         }
     }
 
+    /// The same rows, with a scan of each relation whose indexes the table
+    /// does not have (`Snapshot::has_indexes`).
+    pub(crate) fn over_stored_indexes(mut self, stored: impl Fn(RelationId) -> bool) -> Self {
+        let indexed: BTreeSet<_> = self
+            .seeks
+            .iter()
+            .map(|&(relation, _)| relation)
+            .chain(self.windows.keys().copied())
+            .collect();
+        for relation in indexed {
+            if !stored(relation) {
+                self.seeks.retain(|&(r, _)| r != relation);
+                self.windows.remove(&relation);
+                self.relations.insert(relation);
+            }
+        }
+        self
+    }
+
     pub(crate) fn searching(&self) -> bool {
         self.search.is_some()
     }
@@ -640,9 +659,12 @@ fn query(plan: &ExecutablePlan, id: QueryId) -> Option<BTreeSet<RelationId>> {
 }
 
 /// The relations that the trigger query of `rule` reads, with the markers of
-/// the calls that it reaches. One of them is the marker relation of `rule`.
+/// the calls that it reaches, and the relation of the markers or the requests
+/// of `rule`.
 pub(crate) fn rule(plan: &ExecutablePlan, rule: RuleId) -> Option<Named> {
-    Some(scans(query(plan, plan.rules.get(&rule)?.query)?))
+    let mut relations = query(plan, plan.rules.get(&rule)?.query)?;
+    relations.insert(RelationId(rule.0));
+    Some(scans(relations))
 }
 
 /// The relations that the exported `views` and their queries read, with the
@@ -857,8 +879,10 @@ impl Viewer<'_> {
         snapshot: &Snapshot<'_>,
         key: RelationKey,
         owner: &[u8; 32],
+        def: &RelationDef,
     ) -> commonfabric_core_store::binding::Result<bool> {
-        snapshot.projection_admitted(key, owner, |id| self.admits_projection_class(id))
+        let reads = |id| def.fields.contains_key(&FieldId(id));
+        snapshot.projection_admitted(key, owner, reads, |id| self.admits_projection_class(id))
     }
 
     pub(crate) fn withheld_membership(

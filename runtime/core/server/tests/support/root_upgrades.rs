@@ -100,18 +100,18 @@ const DROPPED: &[(&str, &str)] = &[
 ];
 
 /// The revision that a save replaces, and the ID of the save's event.
-struct Saved {
+pub(super) struct Saved {
     revision: u64,
     id: u8,
 }
 
-const FIRST_SAVE: Saved = Saved {
+pub(super) const FIRST_SAVE: Saved = Saved {
     revision: 1,
     id: 21,
 };
 
 /// Saves the next revision.
-async fn upgrade(
+pub(super) async fn upgrade(
     owner: &mut Socket,
     space: [u8; 32],
     source: String,
@@ -874,11 +874,10 @@ async fn check_link(card: &str, public: bool) {
 
 /// Changes the label of the bound card in a store that no server has open and
 /// that has no shared row yet.
-fn label_link(dir: &Path, app: Space, lock: &PlanLock, class: u32) {
+pub(super) fn label_link(dir: &Path, app: Space, lock: &PlanLock, class: u32) {
     use commonfabric_core_ir::plan::{InputId, RelationId};
     use commonfabric_core_store::{binding::Store, instances::Source, schema::RelationKey};
-    let database = sharded_path(&dir.join("directory/data"), app.0).join("space.sqlite");
-    let mut store = Store::open(database).unwrap();
+    let mut store = Store::open(super::instance_bindings::database(dir, app.0)).unwrap();
     let (root, slot) = (Id::from_bytes(app.1), InputId(input(lock, "card")));
     let relation = RelationId(lock.relations.active["entry#Page/PerSpace"]);
     let (mut bindings, rows) = store

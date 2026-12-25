@@ -530,6 +530,83 @@ fn a_context_write_carries_its_input_label_and_the_audit_checks_the_sink() {
     harness_audit::audit(&path, None).unwrap();
 }
 
+/// The tool of each call the gate refused, in the order of the decisions.
+fn refused_tools(files: &harness_kit::expect::Export) -> Vec<Value> {
+    let entries = event_lines(&files["transcript.jsonl"]);
+    let calls: Vec<&Value> = entries
+        .iter()
+        .filter_map(|entry| entry["body"]["calls"].as_array())
+        .flatten()
+        .collect();
+    event_lines(&files["decisions.jsonl"])
+        .iter()
+        .filter(|event| event["body"]["check"] == "gate" && event["body"]["verdict"] == "refused")
+        .map(|event| {
+            let call = &event["body"]["subject"]["call"];
+            calls.iter().find(|found| &found["call"] == call).unwrap()["tool"].clone()
+        })
+        .collect()
+}
+
+#[test]
+fn audit_counts_what_an_observing_run_did_that_an_enforcing_one_refuses() {
+    let order = || calls("place_order", json!({"loaves":2}));
+    let run = |mode| {
+        let mut world = World::with_bakery(vec![
+            order(),
+            calls("list_flavors", json!({})),
+            order(),
+            calls(
+                "delegate",
+                json!({"goal":"Order two loaves.","profile":"helper"}),
+            ),
+            // Under `observe` the child takes this step and the next one.
+            order(),
+            says("Ordered."),
+            says("Done."),
+        ]);
+        world.profile.enforcement = mode;
+        let helper = world.profile.clone();
+        world.profile.loop_tools = vec![harness_records::LoopTool::Delegate];
+        world.profile.child_profiles = vec!["helper".into()];
+        world.write_named(&[("main", &world.profile), ("helper", &helper)]);
+        let mut serving = world.serve();
+        let client = &mut serving.client;
+        let session = client.open(None).unwrap().session;
+        client.say(&session, "The shelf is empty.").unwrap();
+        client.after_runs(&session, 1);
+        let path = world.export_directory("observed");
+        let files = client.export(&session, &path);
+        let verified = harness_audit::audit(&path, None).unwrap();
+        let orders = world.endpoint.as_ref().unwrap().effects("place_order");
+        (
+            orders,
+            serde_json::to_value(&verified.gaps).unwrap(),
+            refused_tools(&files),
+        )
+    };
+
+    let (orders, gaps, refused) = run(harness_records::EnforcementMode::Observe);
+    assert_eq!(orders, 3);
+    assert_eq!(
+        gaps,
+        json!([
+            {"check":"gate","subject":"call","tool":"place_order","count":3},
+            {"check":"gate","subject":"call","tool":"delegate","count":1},
+        ])
+    );
+    assert_eq!(refused, Vec::<Value>::new());
+
+    // The parent makes the child's order itself, since no child starts.
+    let (orders, gaps, refused) = run(harness_records::EnforcementMode::EnforceExplicit);
+    assert_eq!(orders, 0);
+    assert_eq!(gaps, json!([]));
+    assert_eq!(
+        refused,
+        ["place_order", "place_order", "delegate", "place_order"]
+    );
+}
+
 #[test]
 fn export_and_audit_reopen_the_previous_store_revisions() {
     // The old writer had no assumption marker on an unvouched read.
@@ -980,6 +1057,14 @@ fn audit_checks_the_provider_effect_and_reason_of_each_call() {
             json!({}),
             vec![("/body/record/outcome/view/text", json!("pla"))],
             "AUD-20: undisclosed omission",
+        ),
+        (
+            json!({}),
+            vec![(
+                "/body/raw/outcome/sources",
+                json!([{"kind":"page","url":"https://mill.example/","digest":"0".repeat(64),"whole":true}]),
+            )],
+            "TOOL-6: list of sources",
         ),
         (
             json!({}),

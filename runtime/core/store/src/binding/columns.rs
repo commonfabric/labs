@@ -1,7 +1,9 @@
 //! Adds stored columns without rewriting the rows that predate them.
 
 use super::{Database, Error, Result, Row, Snapshot, from_bytes, rows, to_bytes};
-use crate::schema::{RelationKey, Schema, Value, table};
+use crate::schema::{
+    Column, Field, Index, RelationKey, Schema, Value, index_id, index_name, table,
+};
 use commonfabric_core_ir::plan::{ExecutablePlan, RelationId};
 use rusqlite::params;
 use std::collections::BTreeMap;
@@ -10,10 +12,17 @@ use std::collections::BTreeMap;
 // leaves old rows in place and supplies that value on every read until a
 // write replaces it. The declaration survives later plan default changes.
 fn additive(previous: &Schema, schema: &Schema) -> bool {
-    previous
-        .fields
-        .iter()
-        .all(|(field, def)| schema.fields.get(field) == Some(def))
+    let retained = |(id, field): (&u32, &Field)| {
+        // A field that becomes optional keeps its column.
+        let next = schema.fields.get(id);
+        next.is_some_and(|next| {
+            next.keeps_values(field)
+                && (next.kind, next.column, next.reference)
+                    == (field.kind, field.column, field.reference)
+                && next.path == field.path
+        })
+    };
+    previous.fields.iter().all(retained)
         && previous.indexes == schema.indexes
         && schema
             .fields
@@ -140,6 +149,11 @@ pub(super) fn add(
         }
     };
     if additive(previous, schema) {
+        if schema.fields.keys().eq(previous.fields.keys()) {
+            // Readers load the catalog again when SQLite's schema version has
+            // changed. A field that becomes optional changes no table.
+            db.batch("CREATE TABLE catalog_change (id); DROP TABLE catalog_change")?;
+        }
         let mut charge = 0;
         for (&field, def) in &schema.fields {
             if previous.fields.contains_key(&field) {
@@ -225,7 +239,8 @@ impl Snapshot<'_> {
             if through >= batch
                 && let Some(field) = schema.fields.get(&id)
             {
-                if !field.accepts(&value) || !field.requires_top_level_value() {
+                // A later save can have made the field optional.
+                if !field.accepts(&value) {
                     return Err(Error::Format("Invalid column introduction"));
                 }
                 added.insert(id, value);
@@ -259,5 +274,28 @@ impl LaterColumns<'_> {
             row.fields.insert(id, value.clone());
             row.field_labels.insert(id, 0);
         }
+        // The log keeps a label for each column that the row had. A column
+        // without a value needs none once the table has lost it. A value
+        // stays, so that the history refuses the row.
+        let fields = &row.fields;
+        let kept = |id: &u32| self.is_stored(*id) || fields.contains_key(id);
+        row.field_labels.retain(|id, _| kept(id));
+        row.reference_labels.retain(|id, _| kept(id));
+    }
+
+    /// The indexes for which a stored row has an entry.
+    pub(crate) fn indexes(&self) -> impl Iterator<Item = Index> {
+        self.schema.indexes.keys().map(|name| index_id(name))
+    }
+
+    /// The columns by which the table orders one of its indexes. The version
+    /// that wrote a row can order an index with the same ID by others.
+    pub(crate) fn index_keys(&self, index: Index) -> impl Iterator<Item = u32> {
+        let access = self.schema.indexes.get(&index_name(index));
+        let keys = access.into_iter().flat_map(|access| &access.keys);
+        keys.filter_map(|(column, _)| match *column {
+            Column::Field(id) => Some(id),
+            _ => None,
+        })
     }
 }
