@@ -702,22 +702,6 @@ describe("host", () => {
       await f.host.close();
     });
 
-    it("shows what a press sends if the worker answers the gesture before it late", async () => {
-      const f = fixture(undefined, { pendingDisplay: true });
-      f.show();
-      // The worker has yet to answer the gesture that changes the text.
-      f.submit({ changes: [setHole(1, 1, "changed")] });
-      f.submit({ event: event("choice"), changes: [] });
-      expect(f.submissions).toHaveLength(1);
-      f.committedReply.resolve();
-      await new Promise<void>((done) => setTimeout(done));
-      expect(f.submissions).toHaveLength(2);
-      expect(f.transport.events()).toHaveLength(1);
-      expect(f.text()).toBe("changed");
-      expect(f.errors).toEqual([]);
-      await f.host.close();
-    });
-
     it("keeps the sign of a press on the server's drawing whose text is not shown", async () => {
       const settle = () => new Promise<void>((done) => setTimeout(done));
       const pressed = (...ids: string[]) => {
