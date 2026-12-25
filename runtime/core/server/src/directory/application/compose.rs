@@ -4796,7 +4796,7 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
                     .replace("prompt:s.card.title", "prompt:\"Note alone\"")
                     .replace("title:answer", "title:s.card.title===\"\"?\"\":answer");
             }
-            let (page, lock) = install_bound(&mut client, 20, &code, &note).await?;
+            let (page, lock) = install_bound(&mut client, 20, &code, &[("card", &note)]).await?;
             let Some(Entity::Row(instance)) = page.entity() else {
                 panic!()
             };
