@@ -208,12 +208,12 @@ async fn name_a_main_page(owner: &mut Socket, space: Space) -> Space {
 async fn follow_the_main_page(owner: &mut Socket, main: Space, tabs: [Tab; 2]) {
     let [mut own, mut guest] = tabs;
     send_text(owner, main, "write", "text-1", 34).await;
-    own.follow("the owner", vec!["open text-1", "own secret-1"])
-        .await;
+    own.follow("the owner", vec!["open text-1"]).await;
     guest.follow("a member", vec!["open text-1"]).await;
     send_text(owner, main, "write", "text-2", 35).await;
     own.follow("the owner", vec!["open text-2"]).await;
     guest.follow("a member", vec!["open text-2"]).await;
+    // A page that opened after the main page has had it from the start.
     assert!(own.received("secret-1"));
     assert!(!guest.received("secret-1"));
 }

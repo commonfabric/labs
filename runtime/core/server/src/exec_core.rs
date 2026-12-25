@@ -2761,7 +2761,10 @@ impl Bindings for BrowserBindings {
                     delivery.frames.insert(id, frame);
                 }
             }
-            Err(_) => delivery.disconnect.push(id),
+            Err(error) => {
+                diagnostics::disconnected(&*error);
+                delivery.disconnect.push(id);
+            }
         }
         Ok(delivery)
     }
@@ -3580,7 +3583,10 @@ impl BrowserBindings {
                             delivery.frames.insert(id, frame);
                         }
                     }
-                    Err(_) => delivery.disconnect.push(id),
+                    Err(error) => {
+                        diagnostics::disconnected(&*error);
+                        delivery.disconnect.push(id);
+                    }
                 }
             }
         }
