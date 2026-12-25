@@ -269,18 +269,25 @@ impl BrowserBindings {
         )
     }
 
-    /// Collects the rows a reader sees, with the defaults of absent user state.
+    /// Collects the rows that a page gets for its reader, with the defaults of
+    /// absent user state.
     pub(super) fn reader_rows(
         &self,
         root: &image::Root,
-        plan: &ExecutablePlan,
-        policy: &BrowserPolicy,
-        principal: PrincipalId,
+        release: Release,
+        actor: ActingSession,
         labels: &LabelStore,
         relations: &BTreeSet<RelationId>,
     ) -> HostResult<Vec<ConfirmedRow>> {
-        let reader = self.reader(principal, policy.instance);
+        let (plan, policy) = (release.plan.executable(), release.policy);
+        let reader = self.reader(actor.principal, policy.instance);
         let mut rows = world::rows(root, plan, reader.clone(), relations.iter().copied())?;
+        if let Some(states) = self.call_states(release, actor, labels, relations)? {
+            rows = rows
+                .into_iter()
+                .filter_map(|row| states.held(row))
+                .collect();
+        }
         let defaults = self.user_defaults(plan, policy, &reader, labels, |r| {
             !relations.contains(&r) || rows.iter().any(|row| row.relation == r)
         })?;

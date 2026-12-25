@@ -1294,19 +1294,50 @@ impl Machine<'_, '_, '_> {
                     &key.value,
                 )
                 .map_err(|_| Failure::invalid_value())?;
-                let row = crate::RowKey {
+                let mut row = crate::RowKey {
                     relation: RelationId(rule.0),
-                    id: marker,
+                    id: crate::issues::held(*rule, owner.unwrap_or(instance)),
                 };
-                if let Some(prior) = world
-                    .rows
-                    .get(&row)
-                    .filter(|_| self.environment.in_scope(&row))
-                {
-                    self.use_read_label(&prior.existence)?;
-                    if let Some(out) = prior.fields.get(&FieldId(11)) {
+                if !world.rows.contains_key(&row) {
+                    row.id = marker;
+                }
+                let state = (world.rows.get(&row)).filter(|_| self.environment.in_scope(&row));
+                let mut out = state.and_then(|state| state.fields.get(&FieldId(11)).cloned());
+                let mut state = state.map(|state| &state.existence);
+                // A viewer reads a state that they may not know of as if nothing
+                // was sent. A result that they may not read withholds only the
+                // expression that shows it (VIEW-79). A page gets neither. The
+                // same holds for a session that may read less than its person.
+                #[cfg(not(target_arch = "wasm32"))]
+                match world.unread_states.get(&row) {
+                    Some(true) => out = None,
+                    Some(false) => state = None,
+                    None => {}
+                }
+                if cfg!(not(target_arch = "wasm32")) && self.isolated {
+                    let viewer = self.environment.session.clearance();
+                    if let Some(existence) = state
+                        && !self.labels.can_access_id(viewer, existence)?
+                    {
+                        state = None;
+                    }
+                    if let Some(output) = &out
+                        && !crate::cfc::readable(output, viewer, self.labels)?
+                    {
+                        out = None;
+                    }
+                }
+                if let Some(existence) = state {
+                    self.use_read_label(existence)?;
+                    if let Some(out) = out {
                         self.use_read_label(&out.label)?;
-                        return Ok(Some(Slot::immutable(self.with_branch(out.clone())?)));
+                        return Ok(Some(Slot::immutable(self.with_branch(out)?)));
+                    }
+                    if !self.environment.unread_as_pending {
+                        if let Some(needed) = self.environment.needed_unread {
+                            needed.set(true);
+                        }
+                        return Err(Failure::unavailable());
                     }
                 } else if let Some(pending) = &world.issues
                     && pending.rule == *rule

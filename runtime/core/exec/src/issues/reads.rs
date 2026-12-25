@@ -85,6 +85,41 @@ pub fn markers(
     Some(found.into_inner())
 }
 
+/// Whether no call that `functions` can reach has a key. An owner then has one
+/// state of each.
+pub fn keyless(
+    plan: &ExecutablePlan,
+    functions: impl IntoIterator<Item = FunctionId>,
+) -> Option<bool> {
+    let empty = |op: &Operation| {
+        matches!(op, Operation::Constant { constant }
+            if matches!(plan.constants.get(constant.0 as usize),
+                Some(Constant::Value { value: Literal::String { value }, .. }) if value.index_key().is_empty()))
+    };
+    for id in reachable(plan, functions)? {
+        let mut blocks = vec![&plan.functions.get(id.0 as usize)?.body];
+        while let Some(block) = blocks.pop() {
+            let mut next = block.parameters.len() as u32;
+            let mut absent = BTreeSet::new();
+            for step in &block.instructions {
+                if let Operation::Issue { key, .. } = &step.operation
+                    && !absent.contains(key)
+                {
+                    return Some(false);
+                }
+                step.operation.push_blocks(&mut blocks);
+                if step.result.is_some() {
+                    if empty(&step.operation) {
+                        absent.insert(ValueId(next));
+                    }
+                    next += 1;
+                }
+            }
+        }
+    }
+    Some(true)
+}
+
 /// `functions` with every function that they call, also through a query.
 pub(super) fn reachable(
     plan: &ExecutablePlan,
@@ -306,6 +341,21 @@ export const Tasks=pattern((s:PatternState<State>)=>{{
             let markers = markers.filter(|r| plan.rules.contains_key(&RuleId(r.0)));
             assert_eq!(markers.count(), agents + 1, "{event}");
             assert!(!reads.viewer && reads.inputs.is_empty(), "{event}");
+        }
+    }
+
+    #[test]
+    fn a_call_with_any_third_argument_but_the_empty_text_has_a_key() {
+        for (arguments, expected) in [
+            ("{text:task.text}", true),
+            (r#"{text:task.text},"""#, true),
+            (r#"{text:task.text},"a""#, false),
+            ("{text:task.text},task.text", false),
+        ] {
+            let (plan, _) = once("", arguments);
+            let query = &plan.queries[&plan.rules.values().next().unwrap().query];
+            let functions = query.dependencies(&plan).functions;
+            assert_eq!(keyless(&plan, functions), Some(expected), "{arguments}");
         }
     }
 

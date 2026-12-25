@@ -146,6 +146,10 @@ pub(super) struct Projection {
     pub world: World,
     pub dictionary: LabelDictionary,
     pub classes: BTreeMap<u32, TimedLabel>,
+    /// The classes of the states of calls, and, for a plan with calls, the
+    /// classes of everything else.
+    pub(super) states: BTreeMap<RowKey, calls::Classes>,
+    others: BTreeSet<u32>,
     pub(super) loaded: BTreeSet<RelationId>,
     // Complete for this reader only. No partial window belongs in this set.
     pub(super) activated: BTreeSet<RelationId>,
@@ -262,6 +266,8 @@ pub(super) fn promote_with(
                 .reader(query.actor.principal, query.policy.instance);
             if !columns::private(plan)
                 && !reader.selection.scoped()
+                // The scan does not know whose state a stored one is.
+                && h.demand.calls.is_empty()
                 && h.worlds.touched.is_empty()
                 && (width == 1 || pending.len() <= width)
             {
@@ -723,6 +729,7 @@ impl Projected<'_> {
         })?;
         let projection = self.projection.as_deref_mut().expect("live projection");
         for id in classes.into_inner() {
+            projection.others.insert(id);
             if let std::collections::btree_map::Entry::Vacant(e) = projection.classes.entry(id) {
                 e.insert(
                     projection
@@ -869,6 +876,7 @@ impl Worlds {
             return;
         }
         projection.world.instance_roles = Default::default();
+        projection.world.unread_states = Default::default();
         roots::Roots::detach(plan, &mut projection.world);
         self.entries.remove(&(key, projection.session));
         let mut rows = projection.world.rows.len() + projection.pages.rows.len();
@@ -884,6 +892,7 @@ impl Worlds {
             + projection.references.len() * size_of::<([u8; 32], RelationId)>()
             + projection.expired.len() * size_of::<RelationId>()
             + projection.classes.len() * 128
+            + projection.states.len() * size_of::<(RowKey, calls::Classes)>()
             + projection.local_classes.len() * 128;
         let mut bytes = projection.retained_bytes;
         if rows > MAX_CACHED_PROJECTION_ROWS || bytes > MAX_CACHED_PROJECTION_BYTES {
@@ -1173,6 +1182,14 @@ impl Worlds {
 }
 
 impl Projection {
+    /// The classes of the rows that are no states of calls.
+    pub(super) fn row_classes(&self) -> Vec<u32> {
+        match self.states.is_empty() {
+            true => self.classes.keys().copied().collect(),
+            false => self.others.iter().copied().collect(),
+        }
+    }
+
     /// The next expiry of a loaded row after an evaluation at `time`.
     pub(super) fn next_expiry(&self, time: u64) -> ProviderExpiry {
         ProviderExpiry::row(self.expiry, time)
@@ -1246,7 +1263,7 @@ impl Projection {
             let mut slots = vec![];
             let input = inputs.contains(&relation);
             for slot in source.slots() {
-                let row = source.row_header(slot).ok_or("Missing live row")?;
+                let row = calls::header(plan, relation, source, slot).ok_or("Missing live row")?;
                 if !reader.visible(plan, relation, &row) || self.dirty.contains(&(key, row.id)) {
                     continue;
                 }
@@ -1359,6 +1376,20 @@ impl Projection {
                         }
                     });
                     self.expired.insert(row.relation);
+                }
+            }
+        }
+        if calls::any(plan) {
+            self.others.extend(policy.bindings.values());
+            for ConfirmedRow { relation, row } in &changed {
+                if calls::caller(plan, *relation).is_some() {
+                    let key = RowKey {
+                        relation: *relation,
+                        id: Id::from_bytes(row.id),
+                    };
+                    self.states.insert(key, calls::classes(row));
+                } else {
+                    self.others.extend(row_classes(row));
                 }
             }
         }

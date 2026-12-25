@@ -3,7 +3,7 @@
 use crate::{Datum, Refusal, Value, eval::order::Key};
 use commonfabric_core_ir::{
     identity::{Cause, Derivation, Id, IdentityKey, SpaceIdentity, mint},
-    plan::{PlanTable, RuleId, SiteId},
+    plan::{PlanTable, RelationId, RuleId, SiteId},
 };
 use std::{cell::RefCell, rc::Rc};
 
@@ -14,7 +14,7 @@ mod rows;
 #[cfg(not(target_arch = "wasm32"))]
 mod trigger;
 #[cfg(not(target_arch = "wasm32"))]
-pub use reads::{Reads, markers, reads};
+pub use reads::{Reads, keyless, markers, reads};
 #[cfg(not(target_arch = "wasm32"))]
 pub use rows::RowSteps;
 #[cfg(not(target_arch = "wasm32"))]
@@ -36,6 +36,14 @@ impl Candidates {
             events: Default::default(),
         }
     }
+}
+
+/// The identifier under which a page holds the state of the call of `rule` that
+/// `owner` makes: the calling row, or the instance. A page cannot compute the
+/// stored one, whose key stays on the host. Only a call without a key has one
+/// state for each owner.
+pub fn held(rule: RuleId, owner: Id) -> Id {
+    crate::client::session_key(*owner.as_bytes(), RelationId(rule.0), 0).id
 }
 
 pub fn marker(

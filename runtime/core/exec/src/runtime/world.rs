@@ -473,6 +473,10 @@ pub enum ArraySource {
 #[derive(Clone, Default)]
 pub struct World {
     pub issue_instance: Option<Id>,
+    /// The states of calls that the reader's session may not read. For `true` it
+    /// may know that there is a state, and only the result is out of its reach.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub unread_states: std::collections::BTreeMap<RowKey, bool>,
     /// Set only on a writer's trigger evaluation. A normal read cannot schedule work.
     pub issues: Option<crate::issues::Candidates>,
     /// Without a host, evaluating a request in a derived value is refused.

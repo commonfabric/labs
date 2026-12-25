@@ -75,7 +75,7 @@ impl projection::Read<'_> {
             None,
         )?;
         self.roots
-            .check_local(self.actor, self.labels, projection.classes.keys().copied())?;
+            .check_projection(self.actor, self.labels, projection)?;
         let world = &projection.world;
         let dictionary = &mut projection.dictionary;
         let address =
@@ -1101,8 +1101,7 @@ impl BrowserBindings {
                     depth + 1,
                 )?;
                 let source = &mut *guard;
-                self.roots
-                    .check_local(actor, labels, source.classes.keys().copied())?;
+                self.roots.check_projection(actor, labels, source)?;
                 let (session, _) = checked(nested.session(browser, 0, &source.dictionary))?;
                 let mut world = source.world.clone();
                 let homes = self.roots.attach(actor, &plan, &mut world);

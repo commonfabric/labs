@@ -2,6 +2,7 @@
 use super::*;
 use commonfabric_core_exec::{
     Reference,
+    availability::Outcome,
     eval::{DerivationCounters, QueryOutput},
 };
 use commonfabric_core_ir::identity::Id;
@@ -207,7 +208,13 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
 
     /// Reads the list as a view does, where a failed row fails by itself. In a
     /// pattern with a user interface this is the list that it renders.
-    pub(super) fn view(&mut self) -> commonfabric_core_exec::availability::Outcome<QueryOutput> {
+    pub(super) fn view(&mut self) -> Outcome<QueryOutput> {
+        self.measured_view().0
+    }
+
+    /// As `view`, with what the evaluation cost.
+    pub(super) fn measured_view(&mut self) -> (Outcome<QueryOutput>, EvalCounters) {
+        let mut counts = EvalCounters::default();
         let verified = verify_plan(&self.plan).unwrap();
         let alice = session(&self.labels, "alice", 1);
         let identity = SpaceIdentity::new(&[8; 32]);
@@ -216,7 +223,7 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
         let mut queries = self.plan.views.values().map(|view| view.query);
         let is_list = |query: &QueryId| self.plan.queries[query].parameters.is_empty();
         let query = queries.rfind(is_list).unwrap();
-        Evaluator::new(
+        let output = Evaluator::new(
             &verified,
             &self.world,
             &alice,
@@ -224,13 +231,8 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
             &bindings,
             &authority,
         )
-        .available_query(
-            query,
-            &[],
-            &mut self.labels,
-            1_000_000,
-            &mut EvalCounters::default(),
-        )
+        .available_query(query, &[], &mut self.labels, 1_000_000, &mut counts);
+        (output, counts)
     }
 
     /// Checks that `value` has every label that `expected` has.

@@ -325,6 +325,10 @@ impl Read<'_> {
             batch: pos.batch,
             inputs,
         };
+        for &relation in demand.calls.get(&view).into_iter().flatten() {
+            let input = ViewInput::Relation { relation };
+            result.inputs.insert(input, revision(relation));
+        }
         result.tick(self.policy.time);
         result
     }
@@ -489,7 +493,7 @@ impl Read<'_> {
                 .read_accounted(|snapshot| projection.restore_text(plan, self.labels, snapshot))?;
         }
         self.roots
-            .check_local(self.actor, self.labels, projection.classes.keys().copied())?;
+            .check_projection(self.actor, self.labels, projection)?;
         self.host.bind_local_roles(
             plan,
             self.policy,
@@ -1345,6 +1349,26 @@ impl ExecSpaceCore {
         if !demand.remote.is_empty() && read_old.lost_row(plan, &relations, since)? {
             return Err("A row expired since the retained position".into());
         }
+        // It also hides, on both sides, what the reader may no longer read.
+        let calls = demand.calls.values().flatten().copied().collect();
+        let release = Release {
+            plan: &verified,
+            policy: &policy,
+            session: &peer.session,
+        };
+        if let Some(states) = host.call_states(release, actor, read.labels, &calls)? {
+            // The positions do not say which limits an earlier session had. What
+            // this session may not know of must not decide the answer.
+            if !same_session && host.roots.limits_reads(actor) {
+                return Err("The page can hold states of calls outside a limit".into());
+            }
+            let reader = host.reader(actor.principal, policy.instance);
+            for state in world::rows(old.sequenced(), plan, reader, calls)? {
+                if !states.returns(&state.row, same_session)? {
+                    return Err("The page can hold another state of a call".into());
+                }
+            }
+        }
         let (views, applied, mounts) = read_old.project_at(
             &verified,
             &mut demand,
@@ -1355,9 +1379,12 @@ impl ExecSpaceCore {
         let inputs = policy.inputs.clone();
         let mut rows = host.reader_rows(
             old.sequenced(),
-            plan,
-            &policy,
-            actor.principal,
+            Release {
+                plan: &verified,
+                policy: &policy,
+                session: &peer.session,
+            },
+            actor,
             read.labels,
             &demand.relations,
         )?;
@@ -1438,14 +1465,14 @@ impl ExecSpaceCore {
         }
         policy.inputs = inputs;
         let root = host.root.as_ref().ok_or("Missing current image")?;
-        let mut rows = host.reader_rows(
-            root,
-            plan,
-            &policy,
-            actor.principal,
-            read.labels,
-            &current.relations,
-        )?;
+        let release = Release {
+            plan: &verified,
+            policy: &policy,
+            session: &peer.session,
+        };
+        let mut rows = with_release_reader(reader.clone(), || {
+            host.reader_rows(root, release, actor, read.labels, &current.relations)
+        })?;
         rows.extend(current.prediction_rows(
             Release {
                 plan: &verified,

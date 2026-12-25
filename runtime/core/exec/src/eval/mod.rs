@@ -188,6 +188,10 @@ pub struct Evaluator<'a> {
     /// reason in its place (VIEW-79). For a handler, an effect or a rule the
     /// whole query fails.
     pub(crate) isolated: bool,
+    /// A finished call whose result the reader may not read reads as pending.
+    pub(crate) unread_as_pending: bool,
+    /// Set once an expression of the query needed such a result.
+    pub(crate) needed_unread: Option<&'a std::cell::Cell<bool>>,
 }
 
 impl<'a> Evaluator<'a> {
@@ -261,6 +265,8 @@ impl<'a> Evaluator<'a> {
             empty_rooms: None,
             depth: 0,
             isolated: false,
+            unread_as_pending: false,
+            needed_unread: None,
         }
     }
 

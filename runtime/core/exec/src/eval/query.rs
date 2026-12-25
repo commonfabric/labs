@@ -3,7 +3,7 @@
 use crate::try_map;
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::BTreeMap;
-use std::{cmp::Ordering, rc::Rc};
+use std::{cell::Cell, cmp::Ordering, rc::Rc};
 
 use crate::runtime::{ExecutionOrigin, Limit, QueryCursor, QueryInputs, QueryOrder};
 use commonfabric_core_ir::{
@@ -186,10 +186,16 @@ pub(super) fn evaluate(
     counts.refused_wish = None;
     counts.waiting = false;
     counts.clearance_denied = false;
+    let own = Cell::new(false);
+    let needed_unread = evaluator.needed_unread.unwrap_or(&own);
+    let watched = Evaluator {
+        needed_unread: Some(needed_unread),
+        ..*evaluator
+    };
     let mut read = Read {
-        evaluator,
+        evaluator: &watched,
         observation: branch.clone(),
-        shared: branch,
+        shared: branch.clone(),
         labels,
         counts,
         fuel: Fuel::new(budget),
@@ -233,6 +239,37 @@ pub(super) fn evaluate(
     // Comparisons and operation-library calls charge the shared meter directly.
     if matches!(result, Err(Refusal::Limit)) && read.fuel.exhausted() {
         read.out_of_fuel();
+    }
+    // A query can need the result of a call to choose or order its rows. The
+    // reader would lose the whole list if they may not read it, so the query
+    // runs again, and such a call then reads as pending (LANG-136). The fuel of
+    // the first run does not count, so nobody reaches a limit only because of
+    // what they may not read.
+    #[cfg(not(target_arch = "wasm32"))]
+    let grouped = read.grouped_counts.is_some();
+    #[cfg(target_arch = "wasm32")]
+    let grouped = false;
+    if evaluator.isolated
+        && !evaluator.unread_as_pending
+        && !grouped
+        && needed_unread.get()
+        && result.is_err()
+        && let Some(outcome) = &read.counts.unavailable
+        && matches!(outcome.reason, crate::availability::Reason::Error { .. })
+    {
+        return evaluate(
+            &Evaluator {
+                unread_as_pending: true,
+                ..*evaluator
+            },
+            (query, arguments, display),
+            branch,
+            read.labels,
+            budget,
+            read.counts,
+            #[cfg(not(target_arch = "wasm32"))]
+            None,
+        );
     }
     read.counts.fuel_used += budget - read.fuel.remaining();
     if let Some(outcome) = &mut read.counts.unavailable {
