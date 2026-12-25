@@ -453,6 +453,7 @@ impl Subscription {
         background: Option<&std::sync::Arc<Peer>>,
     ) -> Option<Released> {
         let _display = live.application.display(peer);
+        let _read = super::compose::ViewRead::new(&live.application);
         self.limit = None;
         self.missing_requests.clear();
         self.deferred = false;
@@ -611,7 +612,13 @@ impl Subscription {
                 (Some(image.clone()), None, deps.clone())
             } else {
                 let result = evaluate()?;
-                if let Some(image) = &result.0 {
+                // An image that lacks a source is not kept, because its next
+                // viewer would not learn that something is missing. The
+                // dependencies do not name each such source: those of an
+                // instance that fails are not among them.
+                if let Some(image) = &result.0
+                    && live.application.busy_sources.borrow().is_empty()
+                {
                     cache.images.insert(key, (image.clone(), result.2.clone()));
                 }
                 result
