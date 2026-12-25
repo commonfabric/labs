@@ -843,6 +843,33 @@ impl<'p> Machine<'p, '_, '_> {
         self.result(value, false).map(Some)
     }
 
+    /// Reads a member that has no value. One that its provider failed to
+    /// supply makes only the expression around it in a view unavailable
+    /// (VIEW-80), and refuses an event by the member's name (VIEW-84). In any
+    /// other run, such as a rule, and for any other reason it ends the read.
+    /// Each carries the label of the reason (VIEW-83).
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn missing_member(
+        &mut self,
+        status: Option<&Datum>,
+        name: Option<&Text>,
+    ) -> Step<Option<Slot>> {
+        if let Some(status) = status {
+            self.use_label(&status.label)?;
+            let failed = status.reason() == Some(UnavailableReason::Error);
+            if failed && self.isolated {
+                return self.immutable_result(Value::Reason(UnavailableReason::Error));
+            }
+            if failed && self.handler.is_some() {
+                let mut message: Vec<u16> = "The value \"".encode_utf16().collect();
+                message.extend(name.map(Text::to_utf16).unwrap_or_default());
+                message.extend("\" of another instance is not available.".encode_utf16());
+                return Err(RunFault::FailedAssertion(Text::from_utf16(&message)).into());
+            }
+        }
+        Err(Failure::read_refused())
+    }
+
     /// Publishes the result of a library operation. An array is new, so the
     /// function can change it.
     fn library_result(&mut self, value: Value) -> Step<Option<Slot>> {

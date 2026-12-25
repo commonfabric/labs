@@ -164,11 +164,11 @@
   "records": [
     {
       "name": "Message",
-      "revision": 8
+      "revision": 9
     },
     {
       "name": "Request",
-      "revision": 8
+      "revision": 9
     },
     {
       "name": "Response",
@@ -192,7 +192,7 @@
     },
     {
       "name": "DescribeParams",
-      "revision": 7
+      "revision": 8
     },
     {
       "name": "CapabilityDescription",
@@ -200,7 +200,7 @@
     },
     {
       "name": "SessionOpenParams",
-      "revision": 7
+      "revision": 8
     },
     {
       "name": "SessionParams",
@@ -276,7 +276,7 @@
     },
     {
       "name": "Snapshot",
-      "revision": 7
+      "revision": 8
     },
     {
       "name": "TerminalReport",
@@ -308,11 +308,11 @@
     },
     {
       "name": "Profile",
-      "revision": 6
+      "revision": 7
     },
     {
       "name": "ProfileSet",
-      "revision": 6
+      "revision": 7
     },
     {
       "name": "ToolDescriptor",
