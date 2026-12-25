@@ -3327,12 +3327,14 @@ impl Execution<'_> {
             );
         }
         // The labels of a call into another space can depend on every row.
-        if !full
-            && let [entry] = run.changes.as_slice()
-            && let Change::SendMember(target, ..) = &entry.change
-            && let Some(handle) = target.instance()
-            && self.foreign_instance(&external, handle).is_some()
-        {
+        let leaves = |change: &Change| {
+            let Change::SendMember(target, ..) = change else {
+                return false;
+            };
+            let known = |id| self.foreign_instance(&external, id);
+            target.instance().and_then(known).is_some()
+        };
+        if !full && run.changes.iter().any(|entry| leaves(&entry.change)) {
             return self.prepare(
                 input, installed, instance, handler, event, registry, true, prefix,
             );
