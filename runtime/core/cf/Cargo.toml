@@ -39,9 +39,13 @@ tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 commonfabric-core-abi = { path = "../abi" }
+commonfabric-core-address = { path = "../address" }
 commonfabric-core-exec = { path = "../exec" }
 commonfabric-core-kernel = { path = "../kernel" }
 commonfabric-core-server = { path = "../server", features = ["measure"] }
+commonfabric-core-verify = { path = "../verify", features = ["measure"] }
 harness-fabric = { path = "../harness/fabric" }
+harness-kit = { path = "../harness/kit" }
+harness-loop = { path = "../harness/loop" }
 harness-records = { path = "../harness/records" }
 rusqlite = { version = "0.32.1", features = ["bundled"] }
