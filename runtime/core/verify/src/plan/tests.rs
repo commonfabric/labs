@@ -6086,6 +6086,97 @@ fn private_detail_editor_requires_a_single_verified_write_destination() {
 }
 
 #[test]
+fn a_value_of_the_row_goes_with_files_and_with_a_selection() {
+    let mut plan = text_editor_plan(Scope::PerUser);
+    let base = plan.types.len() as u32;
+    let [selection, blob, file, files, argument] = [0, 1, 2, 3, 4].map(|i| TypeId(base + i));
+    let record = |types: &[TypeId]| TypeDef::Record {
+        fields: (0..).zip(types.iter().map(|&ty| field(ty))).collect(),
+    };
+    plan.types.extend([
+        record(&[NUMBER, BOOL, NUMBER, NUMBER]),
+        TypeDef::Blob,
+        record(&[blob, STRING]),
+        TypeDef::Array { element: file },
+        TypeDef::Row {
+            fields: [(FIELD, field(files))].into(),
+        },
+    ]);
+    plan.types[HANDLER_SIG.0 as usize] = TypeDef::Signature {
+        parameters: vec![argument, ROW_REF, WRITABLE],
+        result: UNIT,
+    };
+    plan.functions[0].body.parameters[0] = argument;
+    plan.handlers.get_mut(&HANDLE).unwrap().argument_row_type = argument;
+    // The event sends each name, and the last field takes a value of the row.
+    let verified = |event: &str, sent: &[(TypeId, &str)], row: bool| {
+        let mut plan = plan.clone();
+        let mut fields: Vec<_> = sent.iter().map(|&(ty, _)| field(ty)).collect();
+        let mut arguments: Vec<_> = sent
+            .iter()
+            .map(|&(_, name)| EventArgument::Payload { name: name.into() })
+            .collect();
+        if row {
+            fields.push(field(STRING));
+            arguments.push(EventArgument::Column { field: FIELD });
+        }
+        plan.types[argument.0 as usize] = TypeDef::Row {
+            fields: (0..).map(FieldId).zip(fields).collect(),
+        };
+        let binding = EventBinding {
+            target: EventBindingTarget::Handler { handler: HANDLE },
+            argument_row_type: argument,
+            arguments: (0..).map(FieldId).zip(arguments).collect(),
+            lookups: vec![],
+            session_reads: Default::default(),
+            prediction: Prediction::ConfirmedOnly,
+        };
+        let tag = if event == "cf-files" {
+            "cf-file"
+        } else {
+            "cf-code-editor"
+        };
+        plan.templates.get_mut(&TEMPLATE).unwrap().root = TemplateNode::Component {
+            component: tag.into(),
+            properties: Default::default(),
+            children: vec![],
+            events: [(event.into(), binding)].into(),
+        };
+        verify_plan(&plan).map(|_| ())
+    };
+    const FILES: &str = "cf-files";
+    const SELECTION: &str = "cf-selection-change";
+    let moved = [
+        (NUMBER, "to"),
+        (NUMBER, "version"),
+        (BOOL, "hasUnconfirmedBefore"),
+    ];
+    for (event, sent, row) in [
+        (FILES, &[(files, "files")][..], false),
+        (FILES, &[(files, "files")], true),
+        (SELECTION, &[(selection, "detail")], false),
+        (SELECTION, &[(NUMBER, "from")], true),
+        (SELECTION, &moved, true),
+    ] {
+        verified(event, sent, row).unwrap_or_else(|e| panic!("{event} {sent:?}: {e:?}"));
+    }
+    for (event, sent, row) in [
+        (FILES, &[(files, "files"), (files, "files")][..], false),
+        (FILES, &[(files, "other")], true),
+        (FILES, &[(STRING, "files")], true),
+        (FILES, &[], true),
+        (SELECTION, &[(selection, "detail")], true),
+        (SELECTION, &[(STRING, "detail")], false),
+        (SELECTION, &[(file, "detail")], false),
+        (SELECTION, &[(BOOL, "from")], true),
+        (SELECTION, &[(STRING, "text")], true),
+        (SELECTION, &[], true),
+    ] {
+        assert_rejection(verified(event, sent, row).unwrap_err(), InvalidEventBinding);
+    }
+}
+
+#[test]
 fn a_finder_hands_a_handler_one_principal_and_holds_no_children() {
     let mut plan = text_editor_plan(Scope::PerUser);
     let principal = TypeId(plan.types.len() as u32);
