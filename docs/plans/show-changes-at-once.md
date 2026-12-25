@@ -144,12 +144,13 @@ server has to do these things:
   has one, so that rule has to change too.
 
 If a later change breaks one of the conditions, the server sends finished views
-from then on. Whether that may happen without a further rule is an open ruling
-of REPLICA-10. For example, Ada and Ben share a list, and Ben's ticks show at
+from then on. The owner decided on December 25, 2026 that it may do so without a
+further rule. For example, Ada and Ben share a list, and Ben's ticks show at
 once. Ada adds an item that Ben may not read. Ben's page does not show it, but
 from then on each tick waits for the server. Ben can conclude that the list
-holds something withheld. This step waits for the ruling and adds no refusal for
-the case.
+holds something withheld, but not what it is. The list then works as it does
+today. This step writes the decision into REPLICA-10 and adds no refusal for the
+case.
 
 A browser that holds the rows does the same work as the server. In a check list
 each row looks for its own position in the list (`indexOf`), so the work grows
@@ -291,16 +292,20 @@ The limit of the module is 655,360 compressed bytes, of which about 626,000 are
 used. The page's script may have 750,000 bytes before compression, and has about
 740,000.
 
-## Open decisions
+## Decisions
 
-1. Should a new row look different until it is confirmed? The recommendation is
-   no: only a refusal is shown. A page full of changing styles is harder to
-   read, and refusals are rare. For example, a new item "Milk" appears in normal
-   text. If the server refuses it, it goes away and the reason appears.
-2. May the time of a new row change by some seconds with the answer? The
-   recommendation is yes. Otherwise such a row waits. Only step 3 needs this.
-3. May the server change from rows to finished views without a further rule?
-   This is the open ruling of REPLICA-10, and step 1 waits for it.
+The owner decided the first three on December 25, 2026.
+
+1. A new row looks like every other row before it is confirmed. If the server
+   refuses it, it goes away and the reason appears. For example, a new item
+   "Milk" appears in normal text.
+2. The time of a new row may change by some seconds with the answer, and rows
+   that are sorted by time can then change places once. Step 3 uses this.
+3. The server may change from the rows of a list to finished views without a
+   further rule. Step 1 uses this.
+
+One is open:
+
 4. May a control wait on one row and not on another, as described under "What
    may reach the page"? Step 5 waits for this ruling of the CFC specification.
 
