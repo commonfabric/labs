@@ -6,7 +6,7 @@ use std::cell::OnceCell;
 
 use super::*;
 use crate::{
-    Reference, Row, VerifiedPlan,
+    Reference, Row, VerifiedPlan, cfc,
     render::{ChildKey, Command, Parent, SlotRef, replaced},
 };
 
@@ -673,6 +673,7 @@ impl Windows {
             rows
         };
         let mut rendered: Vec<Option<usize>> = vec![None; mounts.len()];
+        let mut policies = PlanTable::new();
         'mount: for (index, m) in mounts.iter().enumerate() {
             let host_plan = if m.parent == 0 {
                 root.plan
@@ -961,12 +962,17 @@ impl Windows {
             let mut image = views::Image::new();
             views::apply(&mut image, &m.changes)?;
             let mut delivered = views::restore(&child, &image, labels)?;
+            // The delivery does not name the space of a member of another space.
+            let own = policies
+                .entry(m.plan)
+                .or_insert_with(|| cfc::PartPolicies::new(&child, &root.session, None, labels));
             let session_world = matches!(site, TemplateNode::Application { .. })
                 .then(|| {
                     child_session_world(
                         child.executable(),
                         evaluator.plan(),
                         policy,
+                        &root.session,
                         classes,
                         overlays,
                         &captured,
@@ -979,6 +985,7 @@ impl Windows {
                 .flatten();
             let has_session = session_world.is_some();
             let mut world = session_world.unwrap_or_default();
+            own.enter(&mut world);
             let mut server_session_fields = PlanSet::new();
             if has_session {
                 match refresh_session_views(
@@ -1311,6 +1318,7 @@ fn child_session_world(
     child: &ExecutablePlan,
     root_plan: &ExecutablePlan,
     policy: &BrowserPolicy,
+    session: &Session,
     classes: &PlanTable<u32, TimedLabel>,
     overlays: &[SessionOverlay],
     captured: &PlanTable<InputId, Datum>,
@@ -1334,9 +1342,7 @@ fn child_session_world(
     evidence
         .bindings
         .retain(|id, _| root_plan.policies.get(id) == child.policies.get(id));
-    evidence
-        .floors
-        .retain(|id, _| root_plan.policies.get(id) == child.policies.get(id));
+    evidence.floors = session.floors(child).ok()?;
     crate::cfc::resolve(child, &evidence, classes, labels, &mut world).ok()?;
     let owner = slots::child_owner(policy, plan, host_instance);
     // Resolve any captured value for each child FieldUse (preferring the
