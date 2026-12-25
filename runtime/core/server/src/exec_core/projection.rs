@@ -94,6 +94,12 @@ pub(super) struct Read<'a> {
 }
 
 impl Read<'_> {
+    /// Whether the viewer's page can show why a list has no rows.
+    pub(super) fn list_reasons(&self) -> bool {
+        let session = self.roots.sessions.get(&self.actor.id);
+        session.is_some_and(|session| session.list_reason)
+    }
+
     pub(super) fn release_links(
         &self,
         plan: &ExecutablePlan,
@@ -948,18 +954,24 @@ impl Read<'_> {
                             demand.project_children,
                             Refusal::Refused,
                         );
-                        if attempt.is_err() {
+                        // A list can fail for want of rows that are not loaded.
+                        if attempt.as_ref().map_or(true, |(output, _)| output.is_err())
+                            && !missing_inputs.is_empty()
+                        {
                             needed.extend(&missing_inputs);
+                            return Err(attempt.err().unwrap_or(Refusal::Missing));
                         }
                         let (output, mut packed) = attempt?;
-                        if let Some(properties) = demand.text_properties.get(&id) {
+                        if let Ok(output) = &output
+                            && let Some(properties) = demand.text_properties.get(&id)
+                        {
                             step = "component_property";
                             redact_properties(
                                 &evaluator,
                                 &display,
                                 id,
                                 properties,
-                                &output,
+                                output,
                                 &mut packed,
                                 dictionary,
                             )?;
@@ -1021,10 +1033,15 @@ impl Read<'_> {
                     if demand.remote.contains(&id) {
                         result.insert((id, slot), window.pop_first().expect("single window").1);
                     }
-                    Ok(restored
+                    let restored = restored
                         .remove(&(view.query, slot))
-                        .ok_or(Refusal::Missing)?
-                        .rows)
+                        .ok_or(Refusal::Missing)?;
+                    // Such a page may also compute the list itself, so it is
+                    // not enough to look for the reason in what it gets.
+                    if restored.is_err() && !self.list_reasons() {
+                        return Err(Refusal::Refused);
+                    }
+                    Ok(restored.map(|output| output.rows))
                 });
                 if let Some(error) = page_error {
                     // Do not reuse the walk's placeholder refusal on retry.
@@ -1092,7 +1109,19 @@ impl Read<'_> {
                 }
                 return Err(Box::new(UnavailableProjection));
             }
-            walk.map_err(|e| Failure::new(step, e).at("projection", view_id))?;
+            if let Err(error) = walk {
+                let failure = Failure::new(step, error).at("projection", view_id);
+                let bound = counters.limit.filter(|_| error == Refusal::Limit);
+                // Which limit was reached depends on every row given to the
+                // evaluation, and on what its query read from elsewhere, such
+                // as an index or a wish. The label of the query covers that.
+                let visible = bound.is_some()
+                    && counters.take_failure_or_bound().is_some_and(|read| {
+                        dictionary.can_access_id(&display, &read.label) == Ok(true)
+                    })
+                    && world.visible(&display, dictionary);
+                return Err(Box::new(failure.reached(bound, visible)));
+            }
             let evaluator = Evaluator::new(
                 verified,
                 world,

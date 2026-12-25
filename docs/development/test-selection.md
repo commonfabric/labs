@@ -622,27 +622,32 @@ It works in three steps.
    is read by `changeReach` in `tasks/typecheck.ts`, the walk the type-check
    groups map a change by, over the imports `deno info` resolves. A changed
    path is reached at no steps, and a module importing a reached module is one
-   step further out. A reached member manifest reaches every module in its
-   member one step further out, and a declaration file a manifest names in
-   `compilerOptions.types` reaches that manifest. A change to the root
-   `deno.json`, `deno.jsonc` or `deno.lock` reaches everything. A unit is as
-   far from the change as the nearest file it runs: the file it is named for,
-   or, for a unit that is not one file, the files its suite's `sourcesOf`
-   declares, such as the test files of a member that runs whole or of a
-   browser half, every file beside a shell suite's scripts together with the
-   module `cf` runs, since a step can source, call or deploy any of them, or
-   the pattern a compatibility gate judges. A Rust test program is reached
-   through its crate as well, by its suite's `stepsFrom`: a crate is one step
-   from a change to a file in its directory, or to a file outside that a string
-   literal of its sources names, such as one it includes or a fixture that a
-   test opens. Every crate that depends on it, or that builds a program of it by
-   name, is one step further out. A file that only test programs are written in
-   reaches those programs alone, and the workspace's manifest, lockfile,
-   toolchain and Cargo configuration reach every crate. Three things are not found: a file whose path a
-   Rust source puts together from smaller parts, other than a directory and what
-   is below it; what a TypeScript file that a Rust test runs or compiles imports
-   in its turn; and what the shell, browser and Deno tests that start `cf` or a
-   server owe to the crates.
+   step further out. So is a module whose string literals name a changed file,
+   such as a test that opens a table of test vectors, and a module for tests
+   whose literals name a directory around it (`tasks/file-reads.ts`). A reached
+   member manifest reaches every module in its member one step further out, and
+   a declaration file a manifest names in `compilerOptions.types` reaches that
+   manifest. A change to the root `deno.json`, `deno.jsonc` or `deno.lock`
+   reaches everything. A unit is as far from the change as the nearest file it
+   runs: the file it is named for, or, for a unit that is not one file, the
+   files its suite's `sourcesOf` declares, such as the test files of a member
+   that runs whole or of a browser half, every file beside a shell suite's
+   scripts together with the module `cf` runs, since a step can source, call or
+   deploy any of them, or the pattern a compatibility gate judges. A Rust test
+   program is reached through its crate as well, by its suite's `stepsFrom`: a
+   crate is one step from a change to a file in its directory, or to a file
+   outside that a string literal of its sources names, such as one it includes
+   or a fixture that a test opens. Every crate that depends on it, or that
+   builds a program of it by name, is one step further out. A file that only
+   test programs are written in reaches those programs alone, and the
+   workspace's manifest, lockfile, toolchain and Cargo configuration reach every
+   crate. Four things are not found: a file whose path a Rust source puts
+   together from smaller parts, other than a directory and what is below it; a
+   file whose path a TypeScript module does not write in literals, and one where
+   the module names only the package around it, a directory that holds the
+   module itself, or one at the repository's root; what a TypeScript file that a
+   Rust test runs or compiles imports in its turn; and what the shell, browser
+   and Deno tests that start `cf` or a server owe to the crates.
    A unit running no file, such as a repository gate, is reached only by a
    change touching it; the units its suite maps a change onto are mandatory in
    the lanes already.
