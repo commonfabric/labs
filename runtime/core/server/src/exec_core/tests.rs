@@ -914,6 +914,13 @@ fn a_change_during_the_wait_of_a_refused_page_is_not_lost() -> HostResult<()> {
     let (mut core, mut store, mut labels, actor, request) = prepared_scan(dir.path());
     let relation = key(&fixture(), REL);
     let instance: [u8; 32] = request.instance.as_slice().try_into()?;
+    let indexes = store.indexes(relation)?;
+    for n in [1, 2] {
+        let mut row = empty([n; 32], instance, 0, &indexes);
+        row.version = 1;
+        row.fields.insert(KEY.0, Stored::Int(n.into()));
+        store.write(|w| w.upsert(relation, &row))?;
+    }
     let mut worlds = Worlds::default();
     let seconds = std::time::Duration::from_secs;
     let refused = std::time::Instant::now();
@@ -933,17 +940,15 @@ fn a_change_during_the_wait_of_a_refused_page_is_not_lost() -> HostResult<()> {
     let root = core.image.as_ref().unwrap().sequenced().clone();
     core.bindings.publish(&root);
 
-    let indexes = store.indexes(relation)?;
+    // The published image holds the short list with both rows, as the image
+    // before a commit does when the commit removes one of them.
     let mut asked = vec![];
     for n in [1, 2] {
-        let mut row = empty([n; 32], instance, 0, &indexes);
-        row.version = 1;
-        row.fields.insert(KEY.0, Stored::Int(n.into()));
-        store.write(|w| w.upsert(relation, &row))?;
+        let id = [n; 32];
+        store.write(|w| w.delete(relation, &id))?;
         let now = refused + seconds(10 * u64::from(n));
-        let changed = [(relation, row.id)];
         let bindings = &mut core.bindings;
-        asked.extend(bindings.take_changed(&store, &labels, &changed, time, now));
+        asked.extend(bindings.take_changed(&store, &labels, &[(relation, id)], time, now));
     }
     let reopen = crate::queue::Reopen {
         session: actor.id,
