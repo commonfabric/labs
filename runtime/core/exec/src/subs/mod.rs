@@ -1,7 +1,6 @@
 //! Per-frame recomputation, viewer-class sharing, and output deltas.
 
 pub mod handles;
-use crate::Traced as _;
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 use commonfabric_core_ir::{identity::Id, plan::*};
@@ -441,16 +440,11 @@ impl<'a> Frame<'a> {
         args: &[Datum],
         display: &Clearance,
     ) -> Result<(), Refusal> {
-        let label = evaluator
-            .view_label(&view.label, view.query, args, self.labels)
-            .tr()?;
-        if self
-            .allowed(evaluator.session.clearance(), display, &label)
-            .tr()?
-        {
+        let label = evaluator.view_label(&view.label, view.query, args, self.labels)?;
+        if self.allowed(evaluator.session.clearance(), display, &label)? {
             Ok(())
         } else {
-            Err(Refusal::Refused).tr()
+            Err(Refusal::Refused)
         }
     }
 
@@ -483,16 +477,15 @@ impl<'a> Frame<'a> {
         evaluator: &Evaluator,
         view: &ViewDef,
     ) -> Result<Vec<OutputRow>, Refusal> {
-        if !self.allowed(viewer, display, &output.existence).tr()? {
-            return Err(Refusal::Refused).tr();
+        if !self.allowed(viewer, display, &output.existence)? {
+            return Err(Refusal::Refused);
         }
         let start = if let Some(after) = window.after {
             output
                 .rows
                 .iter()
                 .position(|row| row.id == after)
-                .ok_or(Refusal::Refused)
-                .tr()?
+                .ok_or(Refusal::Refused)?
                 + 1
         } else {
             0
@@ -508,8 +501,8 @@ impl<'a> Frame<'a> {
             .skip(start)
             .take(window.count.map_or(usize::MAX, |n| n as usize))
         {
-            if !self.allowed(viewer, display, &row.record.label).tr()? {
-                return Err(Refusal::Refused).tr();
+            if !self.allowed(viewer, display, &row.record.label)? {
+                return Err(Refusal::Refused);
             }
             if *row.record.value == Value::Undefined {
                 rows.push(row.clone());
@@ -517,13 +510,9 @@ impl<'a> Frame<'a> {
             }
             // Keep the original record when every field survives the sink checks.
             let mut filtered = None;
-            for (&id, value) in row.fields().tr()? {
-                if cfc::readable(value, viewer, self.labels)
-                    .map_err(|_| Refusal::Refused)
-                    .tr()?
-                    && cfc::readable(value, display, self.labels)
-                        .map_err(|_| Refusal::Refused)
-                        .tr()?
+            for (&id, value) in row.fields()? {
+                if cfc::readable(value, viewer, self.labels).map_err(|_| Refusal::Refused)?
+                    && cfc::readable(value, display, self.labels).map_err(|_| Refusal::Refused)?
                 {
                     let mut allowed = true;
                     if let Some((template_id, template, targets)) = &template {
@@ -539,18 +528,17 @@ impl<'a> Frame<'a> {
                                     evaluator,
                                     display,
                                     self.labels,
-                                )
-                                .tr()?
+                                )?
                                 .is_some();
                         }
                     }
                     if allowed {
                         continue;
                     } else if self.releasing {
-                        return Err(Refusal::Refused).tr();
+                        return Err(Refusal::Refused);
                     }
                 }
-                let fields = row.fields().tr()?;
+                let fields = row.fields()?;
                 filtered.get_or_insert_with(|| fields.clone()).remove(&id);
             }
             let mut checked = row.clone();
@@ -654,23 +642,17 @@ fn evaluate(
     previous: Option<&Mounted>,
 ) -> Result<(Vec<OutputRow>, render::Scene), Refusal> {
     let plan = evaluator.plan();
-    let view = plan.views.get(&request.view).ok_or(Refusal::Missing).tr()?;
-    frame
-        .check_view(evaluator, view, &request.parameters, &request.display)
-        .tr()?;
-    let output = frame
-        .query(evaluator, view.query, &request.parameters)
-        .tr()?;
-    let rows = frame
-        .project(
-            &output,
-            evaluator.session.clearance(),
-            &request.display,
-            &request.window,
-            evaluator,
-            view,
-        )
-        .tr()?;
+    let view = plan.views.get(&request.view).ok_or(Refusal::Missing)?;
+    frame.check_view(evaluator, view, &request.parameters, &request.display)?;
+    let output = frame.query(evaluator, view.query, &request.parameters)?;
+    let rows = frame.project(
+        &output,
+        evaluator.session.clearance(),
+        &request.display,
+        &request.window,
+        evaluator,
+        view,
+    )?;
     let frame = RefCell::new(frame);
     let scene = render::scene(
         plan,
@@ -679,7 +661,7 @@ fn evaluate(
         &rows,
         previous,
         &mut |view, window| {
-            let view = plan.views.get(&view).ok_or(Refusal::Missing).tr()?;
+            let view = plan.views.get(&view).ok_or(Refusal::Missing)?;
             let frame = &mut **frame.borrow_mut();
             let args = if plan.queries[&view.query]
                 .parameters
@@ -690,38 +672,29 @@ fn evaluate(
             } else {
                 &[]
             };
-            frame
-                .check_view(evaluator, view, args, &request.display)
-                .tr()?;
+            frame.check_view(evaluator, view, args, &request.display)?;
             let output = if let Some(window) = window
-                && let Some(output) = evaluator
-                    .delivered_window(
+                && let Some(output) = evaluator.delivered_window(
+                    view.query,
+                    window,
+                    args,
+                    frame.labels,
+                    frame.fuel,
+                    frame.counters,
+                )? {
+                Rc::new(output.clone())
+            } else {
+                let output = frame.query(evaluator, view.query, args)?;
+                match window {
+                    Some(window) => Rc::new(evaluator.window_from_rows(
                         view.query,
                         window,
                         args,
+                        &output,
                         frame.labels,
                         frame.fuel,
                         frame.counters,
-                    )
-                    .tr()?
-            {
-                Rc::new(output.clone())
-            } else {
-                let output = frame.query(evaluator, view.query, args).tr()?;
-                match window {
-                    Some(window) => Rc::new(
-                        evaluator
-                            .window_from_rows(
-                                view.query,
-                                window,
-                                args,
-                                &output,
-                                frame.labels,
-                                frame.fuel,
-                                frame.counters,
-                            )
-                            .tr()?,
-                    ),
+                    )?),
                     None => output,
                 }
             };
@@ -736,17 +709,14 @@ fn evaluate(
         },
         &mut |template, id, target, datum| {
             let mut frame = frame.borrow_mut();
-            if let Some(shown) = target
-                .display(
-                    template,
-                    id,
-                    datum,
-                    evaluator,
-                    &request.display,
-                    frame.labels,
-                )
-                .tr()?
-            {
+            if let Some(shown) = target.display(
+                template,
+                id,
+                datum,
+                evaluator,
+                &request.display,
+                frame.labels,
+            )? {
                 let hole = &plan.templates[&template].holes[&id];
                 if let SinkClass::Trusted { policy } = hole.sink
                     && let Value::Text(text) = &*datum.value
@@ -758,13 +728,12 @@ fn evaluate(
                 }
                 Ok(Some(shown))
             } else if frame.releasing {
-                Err(Refusal::Refused).tr()
+                Err(Refusal::Refused)
             } else {
                 Ok(None)
             }
         },
-    )
-    .tr()?;
+    )?;
     Ok((rows, scene))
 }
 

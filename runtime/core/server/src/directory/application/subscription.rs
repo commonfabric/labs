@@ -2,7 +2,6 @@
 
 use super::{Live, Peer, Projection, ProviderExpiry};
 use crate::exec_core::cursor::check_loads;
-use crate::exec_core::mounts::Traced as _;
 use crate::{
     auth::did,
     directory::views::{Demand, InstancePlan},
@@ -540,17 +539,15 @@ impl Subscription {
                         crate::directory::measurement::Observation::Refresh(live.core.space_id()),
                     );
                 }
-                let mut projection = live
-                    .projection_of(
-                        peer,
-                        self.instance,
-                        &installed,
-                        skip,
-                        named,
-                        &windows,
-                        Some(super::Capture::Window),
-                    )
-                    .tr()?;
+                let mut projection = live.projection_of(
+                    peer,
+                    self.instance,
+                    &installed,
+                    skip,
+                    named,
+                    &windows,
+                    Some(super::Capture::Window),
+                )?;
                 if scan.is_some() {
                     projection.search = scan.take();
                 }
@@ -559,7 +556,7 @@ impl Subscription {
                 }
                 dependencies = std::mem::take(&mut projection.dependencies);
                 if delta && !dependencies.is_disjoint(&live.application.busy_sources.borrow()) {
-                    return None.tr();
+                    return None;
                 }
                 self.project(
                     live,

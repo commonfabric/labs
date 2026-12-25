@@ -2,7 +2,6 @@
 //! bindings as a top-level subscription. Mount identity includes the parent
 //! slot, so repeated occurrences of one instance keep separate DOM nodes.
 
-use crate::Traced as _;
 use std::cell::OnceCell;
 
 use super::*;
@@ -188,7 +187,7 @@ pub fn owners(
     image: &views::Image,
     labels: &mut LabelDictionary,
 ) -> Result<Vec<(TemplateId, crate::eval::OutputRow)>, Refusal> {
-    let delivered = views::restore(eval.plan(), image, labels).tr()?;
+    let delivered = views::restore(eval.plan(), image, labels)?;
     let sub = Subscription {
         plan: request.plan,
         instance: request.instance.clone(),
@@ -207,8 +206,7 @@ pub fn owners(
         delivered: Some((&delivered, &sub.parameters)),
         ..*eval
     };
-    let scene =
-        crate::subs::compose(&evaluator, &sub, labels, &mut Default::default(), BUDGET).tr()?;
+    let scene = crate::subs::compose(&evaluator, &sub, labels, &mut Default::default(), BUDGET)?;
     scene_owners(eval.plan(), scene)
 }
 

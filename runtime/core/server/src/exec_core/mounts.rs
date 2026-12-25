@@ -246,7 +246,7 @@ pub(crate) fn collect<'a>(
     labels: &mut LabelDictionary,
     with_members: &impl Fn(&LabelDictionary) -> Option<&'a commonfabric_core_exec::cfc::Session>,
 ) -> Option<()> {
-    let trail = Trail::new(request.instance.as_slice().try_into().tr().ok()?);
+    let trail = Trail::new(request.instance.as_slice().try_into().ok()?);
     walk(
         source,
         eval,
@@ -280,9 +280,7 @@ fn walk<'a>(
     }
     let owners = match source.checked_owners() {
         Some(owners) => owners,
-        None => projected::owners(eval, request, display.clone(), image, labels)
-            .tr()
-            .ok()?,
+        None => projected::owners(eval, request, display.clone(), image, labels).ok()?,
     };
     for (template, row) in owners {
         let def = &host.templates[&template];
@@ -306,7 +304,7 @@ fn walk<'a>(
                 continue;
             }
             let TemplateNode::MemberView { .. } = node else {
-                return None.tr();
+                return None;
             };
             let places = source.places();
             places.mounts.truncate(mounts);
@@ -354,31 +352,29 @@ fn mount<'a>(
             interface,
             view,
         } => {
-            let value = row.field(def.holes[member].field).tr().ok()?;
+            let value = row.field(def.holes[member].field).ok()?;
             if *value.value == Value::Undefined || value.reason().is_some() {
                 return Some(());
             }
-            let id = projected::member(value).tr()?;
+            let id = projected::member(value)?;
             // The page is read again when a failed member changes.
             source.observe(*id.as_bytes());
             next = trail.enter(*id.as_bytes());
-            let member = source.member(id, labels, next.as_ref().tr()?).tr()?;
+            let member = source.member(id, labels, next.as_ref()?)?;
             let hash = member.hash;
             context = member.context;
-            let contract = host.interface.requires.get(interface).tr()?;
-            let query = contract.queries.get(&ExportQueryId(view.0)).tr()?;
-            let assets = source.assets(hash).tr()?;
-            let asset = assets.entries.get(&hash).tr()?;
+            let contract = host.interface.requires.get(interface)?;
+            let query = contract.queries.get(&ExportQueryId(view.0))?;
+            let assets = source.assets(hash)?;
+            let asset = assets.entries.get(&hash)?;
             let provider = asset.installed.verified();
             if !host.accepts_mount(*interface, &provider) || !query.parameters.is_empty() {
-                return None.tr();
+                return None;
             }
             if query.name.current.index_key() != b"[UI]" {
-                return None.tr();
+                return None;
             }
-            let view = web_view(&provider)
-                .or(provider.interface.delegate_mount)
-                .tr()?;
+            let view = web_view(&provider).or(provider.interface.delegate_mount)?;
             nested = &mut member_parts;
             (hash, id, view, member.world, assets)
         }
@@ -393,9 +389,9 @@ fn mount<'a>(
                     let commonfabric_core_ir::plan::Binding::Column { field } =
                         host.interface.ref_sites[sub_plan]
                     else {
-                        return None.tr();
+                        return None;
                     };
-                    let value = row.field(field).tr().ok()?;
+                    let value = row.field(field).ok()?;
                     let value = match &*value.value {
                         Value::Some(v) => v,
                         _ => value,
@@ -404,7 +400,7 @@ fn mount<'a>(
                         return Some(());
                     };
                     let Some((origin, program)) =
-                        source.program(request.instance.as_slice().try_into().tr().ok()?, *use_id)
+                        source.program(request.instance.as_slice().try_into().ok()?, *use_id)
                     else {
                         return Some(());
                     };
@@ -414,7 +410,7 @@ fn mount<'a>(
                     else {
                         return Some(());
                     };
-                    let assets = source.assets(d.plan.hash()).tr()?;
+                    let assets = source.assets(d.plan.hash())?;
                     let Some(asset) = assets.entries.get(hash) else {
                         return Some(());
                     };
@@ -426,9 +422,7 @@ fn mount<'a>(
                     for (id, binding) in &captures {
                         let input =
                             &host.interface.requires[&interface].inputs[&ExportFieldId(id.0)];
-                        let name = String::from_utf16(&input.name.current.to_utf16())
-                            .tr()
-                            .ok()?;
+                        let name = String::from_utf16(&input.name.current.to_utf16()).ok()?;
                         let mut ids = d.lock.exports.active.iter().filter_map(|(path, n)| {
                             let id = InputId(*n);
                             (path.starts_with("input:")
@@ -457,21 +451,19 @@ fn mount<'a>(
                     *hash
                 }
             };
-            let assets = source
-                .assets(if matches!(site.target, SubPlanTarget::Plan { .. }) {
-                    host.hash()
-                } else {
-                    hash
-                })
-                .tr()?;
-            let child = assets.entries.get(&hash).tr()?.installed.verified();
+            let assets = source.assets(if matches!(site.target, SubPlanTarget::Plan { .. }) {
+                host.hash()
+            } else {
+                hash
+            })?;
+            let child = assets.entries.get(&hash)?.installed.verified();
             let Some((values, relations)) =
                 captured(eval, &child, row, &captures, configured, labels)
             else {
                 if matches!(site.target, SubPlanTarget::Reference { .. }) {
                     return Some(());
                 }
-                return None.tr();
+                return None;
             };
             // A position whose child has a failed input shows nothing (LANG-92).
             if values.values().any(|value| value.reason().is_some()) {
@@ -494,7 +486,7 @@ fn mount<'a>(
                             None => Found::Failed,
                             Some(()) => {
                                 let session = if child.reads_space_members() {
-                                    with_members(labels).tr()?
+                                    with_members(labels)?
                                 } else {
                                     eval.session
                                 };
@@ -529,7 +521,7 @@ fn mount<'a>(
                 if matches!(site.target, SubPlanTarget::Reference { .. }) {
                     return Some(());
                 }
-                return None.tr();
+                return None;
             };
             // A lookup that fails empties only its own part (LANG-92).
             if matches!(part.found, Found::Failed) {
@@ -549,7 +541,7 @@ fn mount<'a>(
             };
             (
                 hash,
-                Id::from_bytes(request.instance.as_slice().try_into().tr().ok()?),
+                Id::from_bytes(request.instance.as_slice().try_into().ok()?),
                 view,
                 world,
                 assets,
@@ -561,12 +553,12 @@ fn mount<'a>(
         Some((dictionary, reader, ceiling)) => (dictionary, &*reader, &*ceiling),
         None => (&mut *labels, eval.session, display),
     };
-    let verified = assets.entries.get(&hash).tr()?.installed.verified();
+    let verified = assets.entries.get(&hash)?.installed.verified();
     if verified.reads_membership() {
         source.membership();
     }
     let session = if verified.reads_space_members() {
-        with_members(labels).tr()?
+        with_members(labels)?
     } else {
         session
     };
@@ -603,7 +595,6 @@ fn mount<'a>(
             labels,
             child.plan().views.values(),
         )
-        .tr()
         .ok()?;
         child.query_bindings = Some(&arrays);
     }
@@ -617,7 +608,7 @@ fn mount<'a>(
         && !verified.reads_space_members()
     {
         projected::leaf_input(&child, view, labels)
-            .and_then(|input| Some((source.leaves().tr()?, input)))
+            .and_then(|input| Some((source.leaves()?, input)))
     } else {
         None
     };
@@ -661,21 +652,18 @@ fn mount<'a>(
     }
     source.release(&verified, &mut image);
     if member || dynamic {
-        source.deliver(&assets, instance, hash, member).tr()?;
+        source.deliver(&assets, instance, hash, member)?;
     }
-    let ordinal = source
-        .places()
-        .push(views::Mount {
-            parent,
-            template,
-            row: row.id,
-            slot: slot as u32,
-            instance,
-            plan: hash,
-            view,
-            changes: views::diff(&Default::default(), &image),
-        })
-        .tr()?;
+    let ordinal = source.places().push(views::Mount {
+        parent,
+        template,
+        row: row.id,
+        slot: slot as u32,
+        instance,
+        plan: hash,
+        view,
+        changes: views::diff(&Default::default(), &image),
+    })?;
     if verified.views[&view].template.is_none() || !has_slots(&verified) {
         return Some(());
     }
@@ -810,34 +798,25 @@ fn captured(
     let mut relations = std::collections::BTreeSet::new();
     for (&id, binding) in captures {
         let value = match *binding {
-            Capture::Column { field } => row.field(field).tr().ok()?.clone(),
+            Capture::Column { field } => row.field(field).ok()?.clone(),
             Capture::Input { input } => {
-                let value = eval.input(input, labels).tr().ok()?;
+                let value = eval.input(input, labels).ok()?;
                 if let Value::Reference(Reference::Field { row, field, .. }) = &*value.value
                     && !matches!(
-                        child.types[child.inputs.get(&id).tr()?.ty.0 as usize],
+                        child.types[child.inputs.get(&id)?.ty.0 as usize],
                         TypeDef::Reference { .. }
                     )
                 {
-                    let mut datum = eval
-                        .world
-                        .rows
-                        .get(row)
-                        .tr()?
-                        .fields
-                        .get(field)
-                        .tr()?
-                        .clone();
-                    datum.label = labels.join_ids(&datum.label, &value.label).tr().ok()?;
+                    let mut datum = eval.world.rows.get(row)?.fields.get(field)?.clone();
+                    datum.label = labels.join_ids(&datum.label, &value.label).ok()?;
                     datum
                 } else {
                     value
                 }
             }
-            Capture::Constant { constant } => eval.constant(constant, labels).tr().ok()?,
+            Capture::Constant { constant } => eval.constant(constant, labels).ok()?,
             Capture::Compute { function } => {
                 eval.computed_capture(function, Some(row), labels, 16_777_216)
-                    .tr()
                     .ok()?
                     .0
             }
@@ -857,7 +836,7 @@ fn captured(
             _ => return None,
         };
         if values.insert(id, value).is_some() {
-            return None.tr();
+            return None;
         }
     }
     Some((values, relations))
@@ -876,7 +855,7 @@ fn application(
     use commonfabric_core_exec::{
         eval::with_presence, runtime::ArraySource, space_instance::instance_interface,
     };
-    let array_input = |id| Some(child.is_list(child.inputs.get(&id).tr()?.ty));
+    let array_input = |id| Some(child.is_list(child.inputs.get(&id)?.ty));
     let mut arrays = BTreeMap::new();
     let mut withheld = BTreeMap::new();
     // The child reads an instance through its parent's projection. Both plans
@@ -890,9 +869,9 @@ fn application(
         };
         let (Value::Reference(Reference::Handle(handle)), Some(interface)) = (
             &*instance.value,
-            instance_interface(child, child.inputs.get(&member.instance).tr()?),
+            instance_interface(child, child.inputs.get(&member.instance)?),
         ) else {
-            return None.tr();
+            return None;
         };
         let export = member.export;
         let slot = (*handle, interface, Some(export));
@@ -903,7 +882,7 @@ fn application(
         let Some(mut value) = projected_member(eval.world, *handle, interface, export) else {
             continue;
         };
-        value.label = labels.observe(&value.label, &instance.label).tr().ok()?;
+        value.label = labels.observe(&value.label, &instance.label).ok()?;
         if array_input(id)? && !matches!(*value.value, Value::Reason(_)) {
             arrays.insert(id, ArraySource::Passed(*handle, value.clone()));
         }
@@ -923,7 +902,7 @@ fn application(
                 .entry(id)
                 .or_insert_with(|| ArraySource::Capture(row, value.clone()));
         }
-        let value = with_presence(child, child.inputs.get(&id).tr()?.ty, value);
+        let value = with_presence(child, child.inputs.get(&id)?.ty, value);
         for (&q, query) in &child.queries {
             for param in &query.parameters {
                 if matches!(param.source,ParameterSource::Input{input} if input==id) {
@@ -1600,30 +1579,5 @@ type Named = {text:string;name?:Wish<string,"space","title">};
                     .is_none()
             );
         }
-    }
-}
-
-/// TEMPORARY: names the line at which a page was given up.
-pub(crate) trait Traced: Sized {
-    fn tr(self) -> Self;
-}
-
-impl<T> Traced for Option<T> {
-    #[track_caller]
-    fn tr(self) -> Self {
-        if self.is_none() {
-            eprintln!("TRACE none at {}", std::panic::Location::caller());
-        }
-        self
-    }
-}
-
-impl<T, E: std::fmt::Debug> Traced for Result<T, E> {
-    #[track_caller]
-    fn tr(self) -> Self {
-        if let Err(error) = &self {
-            eprintln!("TRACE {error:?} at {}", std::panic::Location::caller());
-        }
-        self
     }
 }
