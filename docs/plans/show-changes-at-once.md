@@ -153,6 +153,16 @@ smallest form of the new drawing is measured with 50 and with 1,000 rows. If a
 press takes longer than 16 ms at 1,000 rows, this design changes or the bound of
 step 1 is lower.
 
+**Which new row is which.** Today a predicted row is matched with the server's
+row by the statement that created both and by their order there (CLIENT-46). In
+a loop this can be the wrong row. For example, a handler copies all open items.
+The page knows of B, and the server also has A, so the page takes its B for the
+server's A. A press on B before the answer is refused and reaches no other row,
+which has tests. But the element of B then becomes that of A, with the focus and
+the text that somebody typed there. So the values that the page predicted are
+compared with those of the confirmed row before the element is kept. This part
+comes first, on its own.
+
 **A view that the server evaluates**, such as a search, keeps its confirmed rows
 until the answer (CLIENT-49).
 
@@ -200,7 +210,7 @@ topic is open, so they come with the answer in any case.
 | Refused | Takes the change and all changes that build on it back, and shows the reason | Yes (CLIENT-48) |
 | Another order | Moves the element. Focus and text stay | Yes (CLIENT-33) |
 | A filter hides the row | The prediction uses the same filter. If the server's rows differ, the row goes with the answer | With step 2 |
-| The server created other rows | Rows are matched by the statement that created them and by their order there. The others are removed | Yes (CLIENT-46) |
+| The server created other rows | A predicted row becomes the server's row only if their values agree. Otherwise it is removed, and the server's row is added | With step 2 |
 | Somebody else changed the row | The handler runs again on the new row | Yes (CLIENT-45) |
 
 A trusted place always shows confirmed values. A predicted row is no evidence of
