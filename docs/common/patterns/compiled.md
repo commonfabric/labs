@@ -210,11 +210,18 @@ of its changes are saved.
 
 The first instance of a pattern gives the space the tables for all its later
 instances. If you then add, change or remove a field in the created pattern, an
-event that creates an instance is refused with `unavailable`. The same happens
-when its view starts to need another index, for example for the first five rows
-of a list in another order. The server's log names the pattern or the list whose
-fields or indexes changed. Creation works again when you save the earlier
-version. A new list is no problem, because it gets a table of its own.
+event that creates an instance is refused with `unavailable`. The instances that
+exist keep their version of the pattern and go on working. A row that one of
+them adds has the default of each field that its version lacks. What a person
+enters there for a field that you removed is not kept. Two things can fail in
+them. They cannot add a row if a field that their version lacks has no default,
+or one whose readers depend on the person. A value that they show from a field
+that you removed is not available if that field had no such default. Creation is
+also refused when its view starts to need another index, for example for the
+first five rows of a list in another order. The server's log names the pattern
+or the list whose fields or indexes changed. Creation works again when you save
+the earlier version. A new list is no problem, because it gets a table of its
+own.
 
 ```tsx
 // Shown as a compiled pattern.
@@ -2412,6 +2419,6 @@ for revision guards and examples.
 
 You can change what the source asks of the instances that its rows refer to, as
 the `Shown` in `InstanceRef<Shown>`. If a stored instance does not give one of
-these fields, an export that reads that field is refused, and a handler that
-reads it refuses its event. The other exports stay. An instance that is bound to
-an input still has to give all fields, or the save is refused.
+these fields, the field is unavailable to the source, as described in
+[Read another instance's rows](#read-another-instances-rows). An instance that is
+bound to an input still has to give all fields, or the save is refused.

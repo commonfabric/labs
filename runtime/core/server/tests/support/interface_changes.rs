@@ -202,9 +202,9 @@ async fn a_stored_instance_can_give_less_than_its_page_asks() {
     // The note of the first card has its name too, and is on the page twice.
     assert_eq!(room.page(["Ann", "Bob"]).await, [4, 2]);
     assert_eq!(room.page(["note of Ann", "no note"]).await, [2, 2]);
-    // A read of the list by itself has no place for a note that is missing.
-    let notes = room.lock.views.active["entry#Page.notes"];
-    assert_hidden(&mut room.owner, room.app, notes).await;
+    // So does the list of the notes. Two of its rows have no text.
+    let notes = room.read("notes", ["note of Ann", "none"]).await;
+    assert_eq!(notes, [1, 0]);
     room.add("Dan").await;
     assert_eq!(room.read("cards", ["Bob", "Dan"]).await, [1, 1]);
     assert_eq!(room.page(["Bob", "Dan"]).await, [2, 4]);
@@ -225,19 +225,14 @@ async fn a_source_cannot_ask_more_than_a_bound_instance_gives() {
 #[tokio::test]
 async fn an_optional_field_of_another_type_is_not_absent() {
     let source = with_notes().replace("note:string;", "note?:string;");
-    for (note, name, absent) in [("", "Eve", true), ("note:3,", "Bob", false)] {
+    for (note, name, absent) in [("", "Eve", 1), ("note:3,", "Bob", 0)] {
         let mut room = Room::new(PEER).await;
         let peer = PEER.replace("note:\"note of \"+s.name,", note);
         let peer = room.peer(room.space, &peer, name).await;
         room.call("keep", "card", Argument::Handle(peer.1)).await;
         assert!(room.save(&source).await);
         assert_eq!(room.read("cards", [name]).await, [1]);
-        if absent {
-            assert_eq!(room.read("notes", ["none"]).await, [1]);
-        } else {
-            let notes = room.lock.views.active["entry#Page.notes"];
-            assert_hidden(&mut room.owner, room.app, notes).await;
-        }
+        assert_eq!(room.read("notes", ["none"]).await, [absent], "{note}");
     }
 }
 
@@ -459,11 +454,14 @@ async fn a_page_does_not_read_a_changed_line_as_a_stored_one() {
         "s.lines.map(l=>({text:l.text+\"!\",other:l.other,rank:l.rank}))",
     ] {
         let source = LINES.replace("GIVEN", OWN).replace("TEXTS", "s.lines");
+        // Both fields have a text, so a page that takes the wrong one shows it.
+        let source = source.replace("other:\"\",rank:1", "other:\"second\",rank:1");
         let mut room = Room::install(&source.replace("OUTER", texts)).await;
         let card = room.another(room.space).await;
         room.tell(card, "fill", "text", "first").await;
         room.call("keep", "card", Argument::Handle(card.1)).await;
-        assert!(room.seen(1, room.app, "shown").await.is_none(), "{texts}");
+        let shown = room.read("shown", ["first", "second"]).await;
+        assert_eq!(shown, [0, 0], "{texts}");
         // The card works by itself.
         let given = room.seen(1, card, "texts").await.unwrap();
         assert_eq!(times(&given, "first"), 1, "{texts}");

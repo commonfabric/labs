@@ -445,11 +445,18 @@ over authenticated peer connections as follows:
   the person is shown: one from a rule, a response, a branch or a replayed
   event, or from an event with a paired edit; one that is not its handler's
   only change; an argument that holds a reference, a file, an opaque value, a
-  vector, or reviewed text; a verb that needs a reviewed gesture, or that
-  calls another instance or reads its exports; and a space that this server
-  does not hold. A call waits without an outcome while the called space cannot
-  run it, or if that space leaves this server after the call is recorded. A
-  call to an instance whose plan the core cannot run does not wait (LIFE-98).
+  vector, or reviewed text; a verb that needs a reviewed gesture, or that calls
+  into a further space; and a space that this server does not hold. A called
+  verb can send one event to another instance of its space, if that is its only
+  change and the receiver has no effects. The runtime does not pass on a label
+  with such an event yet, so it refuses the call if its argument, or what decided
+  it, is not public. For example, data that the calling space has stored has the
+  readers of that space. As after a direct call, a called verb can read the
+  exports of other instances, create an instance, and store a pattern with
+  arguments.
+  A call waits without an outcome while the called space cannot run it, or if
+  that space leaves this server after the call is recorded. A call to an
+  instance whose plan the core cannot run does not wait (LIFE-98).
 
 ### Two commits
 
