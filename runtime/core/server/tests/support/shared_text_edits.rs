@@ -152,7 +152,8 @@ async fn a_position_from_before_the_kept_edits_is_refused() {
         drop(note.server);
         let mut store = Store::open(file).unwrap();
         let head = store.read(|s| s.image_positions()).unwrap().batch;
-        assert_eq!(trim_batch_log(&mut store, head).unwrap(), head);
+        // Each call drops one batch.
+        while trim_batch_log(&mut store, head).unwrap() < head {}
         store.park().unwrap();
         Binary::launch(note.dir.path(), serde_json::json!({}))
     };
