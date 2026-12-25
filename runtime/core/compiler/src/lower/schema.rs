@@ -916,8 +916,8 @@ impl Lower<'_, '_> {
     /// Resolves each writer by lexical binding into one clause of alternatives.
     ///
     /// The rows of another pattern can name a handler that this plan does not have. A
-    /// card gets such rows, and a part gets the record of its page. This plan leaves that handler out. A clause without alternatives admits
-    /// none of its handlers.
+    /// card gets such rows, and a part gets the record of its page. This plan leaves that
+    /// handler out. A clause without alternatives admits none of its handlers.
     fn writer(
         &mut self,
         path: &str,
