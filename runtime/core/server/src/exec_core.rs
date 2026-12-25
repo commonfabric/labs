@@ -2255,11 +2255,6 @@ impl BrowserBindings {
                     });
                     // An event can bring a value of the tab and change no row.
                     let named = self.names_removed(peer.actor);
-<<<<<<< HEAD
-                    let mut moved = moved || named && demand.chosen != demand.chosen(plan);
-                    // What the person may read can change without a change of a row.
-                    if named && !moved {
-=======
                     let loaded = std::mem::replace(&mut demand.loaded, self.loaded) != self.loaded;
                     let mut moved =
                         moved || named && (loaded || demand.chosen != demand.chosen(plan));
@@ -2277,7 +2272,6 @@ impl BrowserBindings {
                         && !self.roots.has_read_grant(peer.actor);
                     demand.rights = rights.map(Box::new);
                     if named && !moved && !same {
->>>>>>> claude/removed-targets
                         let shown = peer.recipient.policy(sub).ok_or("Missing policy")?;
                         let gone: BTreeSet<_> = shown.removed.iter().map(Id::as_bytes).collect();
                         if !gone.is_empty() || !demand.chosen.is_empty() {
