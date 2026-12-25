@@ -691,7 +691,6 @@ export class RowDriver {
         : [],
       includeChanges: false,
       positions,
-      sentAtMs: Date.now(),
       ...options,
       ...(this.#connection.engine && { rows: true }),
       space,

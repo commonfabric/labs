@@ -79,7 +79,6 @@ fn shared_subscribe_vectors() {
                     once: true,
                     projection: Some(vec![0, 4]),
                     rows: false,
-                    sent_at_ms: None,
                 }
             );
             assert_eq!(
@@ -628,26 +627,6 @@ async fn the_opening_address_is_single_bounded_utf8_and_engine_only() {
     ] {
         let (_, reply) = server.open(kind, 1, &fields).await;
         assert!(matches!(reply, Control::Refused { .. }));
-    }
-    server.stop().await;
-}
-
-#[tokio::test]
-async fn an_opening_states_the_time_of_its_page_as_whole_milliseconds() {
-    let server = Server::start(plan(), 1, None).await;
-    let address = format!("cf://{}/{}/~root", server.addr, did(&installed::id(1)));
-    for (time, welcome) in [
-        (1_766_600_000_000_u64.to_le_bytes().as_slice(), true),
-        (u64::MAX.to_le_bytes().as_slice(), false),
-        ([1; 7].as_slice(), false),
-    ] {
-        let kind = engine_kind();
-        let fields = [address.as_bytes()];
-        let opened =
-            first_view::open_at(server.addr, server.instance, kind, 1, &fields, Some(time));
-        let (_, reply) = opened.await;
-        let welcomed = matches!(reply, Control::Welcome { .. });
-        assert_eq!(welcomed, welcome, "{time:?}");
     }
     server.stop().await;
 }

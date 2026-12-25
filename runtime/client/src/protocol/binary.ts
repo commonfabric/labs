@@ -366,24 +366,3 @@ export function readCoreReply(bytes: Bytes): Bytes {
       throw new TypeError("Invalid core reply status");
   }
 }
-
-/** Encodes the page's time of a request, in milliseconds (CLIENT-68). */
-export function requestTime(nowMs: number): Bytes {
-  if (!Number.isSafeInteger(nowMs) || nowMs < 0) {
-    throw new RangeError("Invalid request time");
-  }
-  const writer = new FrameWriter("payload");
-  writer.u64(BigInt(nowMs));
-  return writer.finish();
-}
-
-/** Decodes what `requestTime()` encodes. */
-export function readRequestTime(bytes: Bytes): number {
-  const reader = new FrameReader(bytes, "payload");
-  const nowMs = Number(reader.u64());
-  reader.end();
-  if (!Number.isSafeInteger(nowMs)) {
-    throw new RangeError("Invalid request time");
-  }
-  return nowMs;
-}

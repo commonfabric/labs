@@ -275,7 +275,7 @@ that a reader can skip
 
 | Message | Direction | Carries |
 | --- | --- | --- |
-| `subscribe` | Client to server | A subscription number, the instance and the exported view, the view's parameters, a window (a cursor and a count), and the hashes of the plans the client already holds (for a view that continues, SERVER-18); from a view that continues on a new session, also the tab's session-scope values (CLIENT-7); the device's time when it sends the message, on the clock of `created_at_ms` (CLIENT-68) |
+| `subscribe` | Client to server | A subscription number, the instance and the exported view, the view's parameters, a window (a cursor and a count), and the hashes of the plans the client already holds (for a view that continues, SERVER-18); from a view that continues on a new session, also the tab's session-scope values (CLIENT-7) |
 | `window` | Client to server | A subscription number and a new cursor and count |
 | `unsubscribe` | Client to server | A subscription number |
 | `event` | Client to server | A client event identifier, the instance and the handler, which is an exported verb or a bound handler, or the instance and an input that holds a verb reference (CORE-108), the owning row where the handler belongs to a sub-pattern applied per row, the arguments, the session-scope values the handler reads, the client event identifiers it depends on, an optional `sealed_burst` descriptor when sealing or replaying an open micro-frame burst (CLIENT-115, CALL-2), the session's `session_slot` and per-space `event_seq`, and the event's inline ML-DSA-65 signature (or signed gesture evidence where the action is trusted, CLIENT-65, CLIENT-112) |
@@ -1252,51 +1252,31 @@ collaboration were compared against the real-time targets:
   $B_{\text{render}}$ without exposing that batch number on the wire
   (STORE-44). In valid gesture evidence, `rendered_positions` is no later than
   the space's current durable positions, and the delivery is valid when the
-  action commits. Two limits decide that, and both are `render_validity_ms`
-  (CONN-9).
-  - _The delivery._ It is valid for as long as it is the latest one of its
-    subscription, because the page shows it for all of that time. A person may
-    think about a message for an hour before they send it. Once the server has
-    sent the next delivery, at `replaced_at_ms`, the earlier one stays valid
-    for the limit, in which the next one can reach the page.
-  - _The press._ It commits within the limit after the person made it. CFC
-    §6.4.4 says that a click is for an immediate action, and that an intent
-    which lasts longer is shown and can be cancelled. A click that a broken
-    connection held back for ten minutes is not something the person still
-    expects. The time counts from the press, also if the press had to wait in
-    the page for the answer to the typing before it (CLIENT-65). The section
-    names 5 seconds for a short intent. This rule reads them as the life of the
-    intent itself, which the server makes and consumes within one transaction.
-    The way of the press to the server comes before it and takes longer on a
-    slow network, so it has the limit of the other way.
+  action commits. A delivery is valid for as long as it is the latest one of
+  its subscription, because the page shows it for all of that time. A person
+  may think about a message for an hour before they send it. Once the server
+  has sent the next delivery, the earlier one stays valid for
+  `render_validity_ms` (CONN-9), in which the next one can reach the page. An
+  action on a delivery that is no longer valid settles as `Refused` with reason
+  class `stale-render` ([CALL-14](20-invocation-and-outcomes.md)). Activity
+  that does not change what the subscription shows has no effect on this
+  (CALL-13, T-CALL-1). The shell then refreshes the subscription's confirmed
+  state at a new `render_seq` and asks for a fresh gesture.
 
-  The device states when the person pressed (`created_at_ms`), and its clock
-  can be wrong by minutes. Each `subscribe`, and an `open` that asks for a
-  first view (CONN-8), therefore also states the time of that same clock when
-  it is sent. The server notes how far its own clock is ahead of it, and reads
-  the time of the press by that. An error of the clock is in both times and
-  has no effect. The clock is the wall clock, which goes on while the device
-  sleeps. If it is set back while a page is open, the limit is shorter by as
-  much. A press that is refused for that makes the page subscribe again, and
-  the next one is accepted. If it is set forward, or if the `subscribe` was
-  slow, the limit is longer by as much. A page that was loaded before
-  `subscribe` had this field states no time. Its press counts as made when the
-  delivery was sent, which was the rule before. That can go when no such page
-  can connect any longer.
+  The age of a delivery does not show that anything changed. The server can
+  also fail to send a change, because the connection is gone or the session is
+  asleep, and the page then still shows a valid delivery. What the action
+  discloses and sends, and what the person may do, are therefore checked
+  against current state at commit (CLIENT-67, CLIENT-72).
 
-  The limit guards a person against their own late press. The device states the
-  time itself, so the limit is no check of the device.
+  No rule limits how long a press may be on its way. One that an open
+  connection held back still commits if nothing that it discloses or sends has
+  changed. If the person has meanwhile done the same on another device, it is
+  done twice. The control shows that its press has no answer yet. Over a new
+  connection the press is refused, because it names a delivery of another
+  session. CFC §6.4.4 limits the life of an intent, which the server makes and
+  consumes within one transaction.
 
-  An action on a delivery that is no longer valid, or one that comes too late,
-  settles as `Refused` with reason class `stale-render`
-  ([CALL-14](20-invocation-and-outcomes.md)). Activity that does not change
-  what the subscription shows has no effect on this (CALL-13, T-CALL-1). The
-  shell refreshes the subscription's confirmed state at a new `render_seq` and
-  asks for a fresh gesture. The age of a delivery does
-  not show that anything changed. The server can also fail to send a change,
-  because the connection is gone or the session is asleep, and the page then
-  still shows a valid delivery. What the action discloses and what the person
-  may do are therefore checked against current state at commit (CLIENT-72).
   A refused action is recorded with the state that its delivery showed.
   Rebuilding the state after $B_{\text{render}}$ under STORE-31 reads only
   `Prior values` of batches $B > B_{\text{render}}$ (all committed at or after
@@ -1305,15 +1285,15 @@ collaboration were compared against the real-time targets:
   `history_window_ms >= render_validity_ms` and never trim any batch
   $B > B_{\text{render}}$ of such a delivery in an open session, even when
   $B_{\text{render}}$ itself committed before an idle span older than
-  `history_window_ms`. For an older one the record holds no such state.
-  `rendered_at_ms` and `replaced_at_ms` are the server's times.
-  The `created_at_ms` that the evidence signs is the device's. It
-  is within the bounds of [CALL-6](20-invocation-and-outcomes.md), as for
-  every event. It is not compared with the time of the delivery, and can be
-  earlier, because a press right after typing waits for the delivery that
-  holds the typed text (CLIENT-65). The shell names only a delivery that it
-  has received, and for a direct activation only one that holds what the
-  control showed at the press.
+  `history_window_ms`. For an older delivery the record holds no such state.
+
+  These times are the server's. The `created_at_ms` that the evidence signs is
+  the device's. It is within the bounds of
+  [CALL-6](20-invocation-and-outcomes.md), as for every event, and is compared
+  with none of them. It can be earlier than the delivery, because a press right
+  after typing waits for the delivery that holds the typed text (CLIENT-65).
+  The shell names only a delivery that it has received, and for a direct
+  activation only one that holds what the control showed at the press.
 - **CLIENT-69.** The digest of the signed gesture evidence is consumed in
   the transaction that commits the handler, in the monotone plane of
   LABEL-51 (LABEL-77). A redelivery of the same `(principal, target,
@@ -1334,12 +1314,11 @@ collaboration were compared against the real-time targets:
 - **CLIENT-72.** Authorization, grants, and labels are evaluated at commit
   against current state. For an action on a valid delivery (CLIENT-68),
   the core reconstructs the action's labeled render slice from
-  `(template_hash, action_node, instance, owning_row)` in the memory image and
-  records the verified slice in `batch_log`'s `Events` entry, so audit and
-  replay survive later trims. If the action is refused, the core also
-  reconstructs what the delivery showed, for the record. It retrieves those
-  historical values from retained `batch_log` entries under STORE-31. For
-  configured members that reconstruction uses the interface versions
+  `(template_hash, action_node, instance, owning_row)` in the memory image
+  (retrieving historical values at that batch from retained `batch_log`
+  entries under STORE-31 where needed and recording the verified slice in
+  `batch_log`'s `Events` entry so audit and replay survive later trims).
+  For configured members the reconstruction uses the interface versions
   and source rows at the same render batch. The core recomputes both
   `snapshot_digest` (covering the bindings'
   canonical label records, component provenance, and integrity thresholds
@@ -2196,13 +2175,8 @@ run in a native application in place of a browser.
   gesture that names a replaced delivery commits within `render_validity_ms`
   of the next one if the disclosed value is what it was, and settles after it
   as `Refused` with class `stale-render`. A fresh gesture on the latest
-  delivery then commits. A gesture that arrives 61 seconds after the press, on
-  a connection that stayed open and carried nothing in between, settles in the
-  same way, also from a device whose clock is five minutes behind the
-  server's. One that arrives after 59 seconds commits. The page keeps the text
-  that the person typed. A page that does not state its time can act for
-  `render_validity_ms` after a delivery. A person who lost the right to act
-  since the delivery is refused for that. A gesture commits on a device whose clock is five
+  delivery then commits. A person who lost the right to act since the delivery
+  is refused for that. A gesture commits on a device whose clock is five
   minutes behind the server's and on one whose clock is ahead by less than the
   bound of CALL-6. On one that is further ahead it is `rejected` as `expired`,
   as any event is.

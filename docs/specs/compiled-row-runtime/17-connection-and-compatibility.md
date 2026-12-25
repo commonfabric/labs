@@ -228,9 +228,7 @@ closes that connection without an `open`.
   in `understands` may include one address in tag 15 of `open` (1 to
   2,048 UTF-8 bytes). This requests reads on the authenticated session.
   The address grants no authority and does not enter the signature or
-  the session anchor. The client states its time beside it, in tag 17 (8
-  bytes, milliseconds), as a `subscribe` does (CLIENT-68). It is not signed
-  either.
+  the session anchor.
   When enrolling a device, the client may include the issuer's signed
   home-space genesis as a `create` message in tag 12. The issuer must be
   both the space identifier and its first owner. This requires one direct,
@@ -250,8 +248,8 @@ closes that connection without an `open`.
 - **CONN-9.** `welcome` carries the session's principal, the session's
   expiry, a nonce for renewal, the retry window
   ([CALL-22](20-invocation-and-outcomes.md#finding-an-outcome-again)) and
-  `render_validity_ms`, the limit for a press on a reviewed control and for the
-  delivery it names ([CLIENT-68](09-client-and-rendering.md#trusted-actions)), the
+  reviewed-render validity window `render_validity_ms`
+  ([CLIENT-68](09-client-and-rendering.md#trusted-actions)), the
   limits the server applies to the session (the largest message, the
   largest event and the largest value of
   [CALL-30](20-invocation-and-outcomes.md#what-an-outcome-holds), the

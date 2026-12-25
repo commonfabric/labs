@@ -2123,39 +2123,9 @@ async fn signed_template_uses_the_confirmed_delivery_without_a_nonce_request() {
 async fn t_client_24_a_press_commits_on_a_page_that_stood_longer_than_the_validity() {
     let reply = press_template(Press {
         validity_ms: 1,
-        late_ms: NOT_LATE,
         ..Default::default()
     });
     assert_committed(&reply.await.unwrap());
-}
-
-#[tokio::test]
-async fn t_client_24_a_press_that_was_late_on_its_way_is_refused() {
-    for clock_ms in [0, -300_000, 50_000] {
-        let reply = press_template(Press {
-            clock_ms,
-            late_ms: 61_000,
-            ..Default::default()
-        });
-        assert_eq!(reply.await.unwrap_err(), wire::Reason::StaleRender);
-    }
-}
-
-#[tokio::test]
-async fn t_client_24_a_page_that_does_not_state_its_time_can_press_for_the_validity() {
-    let reply = press_template(Press {
-        states_time: false,
-        late_ms: 61_000,
-        ..Default::default()
-    });
-    assert_committed(&reply.await.unwrap());
-    let reply = press_template(Press {
-        states_time: false,
-        late_ms: NOT_LATE,
-        validity_ms: 1,
-        ..Default::default()
-    });
-    assert_eq!(reply.await.unwrap_err(), wire::Reason::StaleRender);
 }
 
 #[tokio::test]
@@ -2179,7 +2149,6 @@ async fn t_client_24_a_press_is_judged_by_what_is_true_when_it_commits() {
 async fn t_client_24_a_press_cannot_name_a_delivery_replaced_before_the_validity() {
     let reply = press_template(Press {
         validity_ms: 1,
-        late_ms: NOT_LATE,
         meanwhile: &[Meanwhile::Title("Hall"), Meanwhile::Title("Room")],
         ..Default::default()
     });
@@ -2195,22 +2164,12 @@ enum Meanwhile {
     Role(Role),
 }
 
-/// The time of a press lies ahead, so that its way takes no part of a validity
-/// of a millisecond. An event can lie a minute ahead of the server (CALL-6).
-const NOT_LATE: i64 = -50_000;
-
 /// How a person presses a reviewed control.
 struct Press {
     /// How far the clock of the device is ahead of the server's.
     clock_ms: i64,
 
-    /// Whether the page states its time when it subscribes.
-    states_time: bool,
-
-    /// How long ago the person pressed when the press leaves the device.
-    late_ms: i64,
-
-    /// How long a press can be on its way, and can name a replaced delivery.
+    /// How long a press can name a replaced delivery.
     validity_ms: u64,
 
     /// What happens before the press. The page still shows what it showed.
@@ -2221,8 +2180,6 @@ impl Default for Press {
     fn default() -> Self {
         Self {
             clock_ms: 0,
-            states_time: true,
-            late_ms: 0,
             validity_ms: 60_000,
             meanwhile: &[],
         }
@@ -2343,13 +2300,14 @@ export default pattern((s: PatternState<State>) => ({
     let writer = SpaceVerb::Grant(person(2), Role::Writer);
     commit(&mut owner, target, 41, writer).await;
     let (browser, session) = signed_socket_as(&server, 2).await;
-    let request = socket::subscribe(target.0.to_vec(), instance.to_vec(), true, template.view.0);
-    let device_time = || now().saturating_add_signed(press.clock_ms);
-    let options = ReadOptions {
-        sent_at_ms: press.states_time.then(device_time),
-        ..Default::default()
-    };
-    let (mut browser, first) = socket::subscription_with(browser, &request, &options).await;
+    let (mut browser, first) = socket::subscription(
+        browser,
+        target.0.to_vec(),
+        instance.to_vec(),
+        true,
+        template.view.0,
+    )
+    .await;
     let mut positions = json!({"space":first.positions.space});
     let mut rendered_positions = first.positions.space.to_le_bytes().to_vec();
     if let Some(user) = first.positions.user {
@@ -2382,7 +2340,7 @@ export default pattern((s: PatternState<State>) => ({
     while press.validity_ms < 1000 && now() <= changed.max(delivered) + press.validity_ms {
         tokio::task::yield_now().await;
     }
-    let created = device_time().saturating_add_signed(-press.late_ms);
+    let created = now().saturating_add_signed(press.clock_ms);
     let payload = json!({
         "plan_hash":hex::encode(hash),"template_hash":hex::encode(template_hash),"action_node":"0",
         "instance":hex::encode(instance),"owning_row":hex::encode(instance),"positions":positions,

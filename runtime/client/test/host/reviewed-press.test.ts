@@ -309,9 +309,6 @@ async function page(
   const predictions: Change[][] = [];
   let events = 0;
 
-  /** The page's time in each subscription. */
-  const requestedAt: (number | undefined)[] = [];
-
   /** The gestures that the core has taken, in order. */
   const taken: unknown[] = [];
 
@@ -349,10 +346,7 @@ async function page(
           sent.push(message);
           heldAt.set(message.clientEventId, held);
         }
-        if (message.kind === "subscribe") {
-          request = message.requestId;
-          requestedAt.push(message.sentAtMs);
-        }
+        if (message.kind === "subscribe") request = message.requestId;
         return true;
       },
       close() {},
@@ -498,7 +492,6 @@ async function page(
     sent,
     taken,
     refusals,
-    requestedAt,
     made,
     predictions,
     confirmations,
@@ -673,23 +666,6 @@ describe("a press on a reviewed control", () => {
     expect(f.sent).toHaveLength(1);
     f.expectSigned(f.sent[0], { 1: "$10" });
     expect(f.refusals).toEqual([]);
-  });
-
-  it("can be made again when it was too late, and keeps the typed text", async () => {
-    await using f = await page([1]);
-    await f.press();
-    f.type("Hello");
-    expect(f.requestedAt).toEqual([1000]);
-    f.later();
-    f.deliver({}, [{
-      kind: "rejected",
-      clientEventId: eventId(1),
-      reason: { class: "stale-render" },
-    }]);
-    await f.settled();
-    expect(f.field.value).toBe("Hello");
-    // The page subscribes again, and states its time again.
-    expect(f.requestedAt).toEqual([1000, 2000]);
   });
 
   it("shows the newer value after a refusal when the person restored the text", async () => {

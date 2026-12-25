@@ -2492,11 +2492,7 @@ export class RowClientHost {
 
   #send(message: KnownClientMessage): boolean {
     if (!this.#connected || this.#closing) return false;
-    return this.#options.transport.send(encodeMessage(
-      message.kind === "subscribe"
-        ? { ...message, sentAtMs: this.#clock.now() }
-        : message,
-    ));
+    return this.#options.transport.send(encodeMessage(message));
   }
 
   #flushEvents(): void {

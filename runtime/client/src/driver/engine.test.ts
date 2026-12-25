@@ -64,7 +64,6 @@ describe("EngineView", () => {
   it("subscribes again after the named delay when the server is busy", async () => {
     using time = new FakeTime();
     const { view, sent, busy, first } = openingView();
-    const start = Date.now();
     const screen = view.open(sub);
     for (let asked = 1; asked < 3; asked++) {
       expect(sent).toHaveLength(asked);
@@ -72,11 +71,7 @@ describe("EngineView", () => {
       time.tick(49);
       expect(sent).toHaveLength(asked);
       time.tick(1);
-      // The same request, with the time of this sending.
-      expect(decodeClientMessage(sent[asked])).toEqual({
-        ...decodeClientMessage(sent[0]),
-        sentAtMs: start + 50 * asked,
-      });
+      expect(sent[asked]).toEqual(sent[0]);
     }
     first(1);
     expect((await screen).requestId).toBe(1);

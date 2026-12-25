@@ -7,7 +7,6 @@ import {
   type Bytes,
   decodeClientMessage,
   decodeServerMessage,
-  encodeMessage,
   FrameReader,
 } from "../protocol/mod.ts";
 import { type DomHost, Renderer, type SinkClass } from "../render/mod.ts";
@@ -252,15 +251,9 @@ export function firstTransport(
     },
     send(bytes) {
       if (!pending) return live.send(bytes);
-      // The page states its time with each request, and the prefilled one has
-      // none.
-      const opening = decodeClientMessage(bytes);
-      const untimed = opening.kind === "subscribe"
-        ? encodeMessage({ ...opening, sentAtMs: undefined })
-        : bytes;
       if (
-        untimed.length !== request.length ||
-        !untimed.every((v, i) => v === request[i])
+        bytes.length !== request.length ||
+        !bytes.every((v, i) => v === request[i])
       ) throw new Error("Unrelated first subscription");
       const early = pending;
       pending = undefined;

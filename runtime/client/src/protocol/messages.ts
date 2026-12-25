@@ -45,11 +45,6 @@ export interface SubscribeMessage extends Session {
    * A new session starts without them (CLIENT-7).
    */
   readonly sessionValues?: Bytes;
-  /**
-   * The page's time when it sends the message, on the clock that also gives the
-   * time of a press (CLIENT-68).
-   */
-  readonly sentAtMs?: number;
 }
 
 /** Moves a subscription's window. */

@@ -5,8 +5,6 @@ import {
   FrameReader,
   FrameWriter,
   readEnvelope,
-  readRequestTime,
-  requestTime,
   type Session,
 } from "./binary.ts";
 import {
@@ -66,14 +64,11 @@ export type Open =
 
     client?: { name: string; build: string };
   }
-  & ({ clientKind: "row"; firstView?: never; sentAtMs?: never } | {
+  & ({ clientKind: "row"; firstView?: never } | {
     clientKind: "engine";
     core: CoreSupport;
     /** Canonical UI address requested with an engine proof. */
     firstView?: string;
-
-    /** The page's time, for the subscription of the first view (CLIENT-68). */
-    sentAtMs?: number;
   });
 
 /** The authenticated session and its out-of-band request credential. */
@@ -264,7 +259,6 @@ export function encodeControl(m: Control): Bytes {
           throw new TypeError("Invalid first view");
         }
         put(15, address);
-        if (m.sentAtMs !== undefined) put(17, requestTime(m.sentAtMs));
       }
       break;
     case "welcome":
@@ -340,12 +334,11 @@ export function decodeControl(bytes: Bytes): Control {
   if (lastTag === undefined) throw new TypeError("Unknown session control");
   const fields = new Map<number, Bytes>();
   const route = new FrameReader(body, "payload").endMessage((tag, b) => {
-    // An `open` also holds its first view in tag 15, its issuers' keys in tag 16
-    // and the page's time in tag 17. Tags 13 and 14 belong to the route and the
-    // interaction binding.
+    // An `open` also holds its first view in tag 15 and its issuers' keys in
+    // tag 16. Tags 13 and 14 belong to the route and the interaction binding.
     if (
       tag < 1 || (kind === 15 && tag === 13) ||
-      (tag > lastTag && !(kind === 14 && tag >= 15 && tag <= 17))
+      (tag > lastTag && !(kind === 14 && (tag === 15 || tag === 16)))
     ) return;
     if (fields.has(tag)) throw new TypeError("Duplicate session field");
     fields.set(tag, b);
@@ -454,7 +447,6 @@ export function decodeControl(bytes: Bytes): Control {
         ...(type === 0 ? { clientKind: "row" as const } : {
           clientKind: "engine" as const,
           ...(address && { firstView: decoder.decode(address) }),
-          ...(fields.has(17) && { sentAtMs: readRequestTime(field(17)) }),
           core: read(
             9,
             (r) => ({

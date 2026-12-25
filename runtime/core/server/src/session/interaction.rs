@@ -9,7 +9,7 @@ use commonfabric_core_protocol::{
     source::{SaveResult, SourceMessage},
     wire::Writer,
 };
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 
 use super::Lease;
 
@@ -470,43 +470,22 @@ impl Sequences {
 use crate::protocol::{ClientMessage, FrameMessage, Positions, ServerMessage};
 use commonfabric_core_kernel::trusted::interaction::Review;
 
-/// What the pages of a session show. A press names one of these deliveries.
 #[derive(Default)]
 pub(crate) struct Renders {
-    subscriptions: BTreeMap<u32, Shown>,
+    subscriptions: BTreeMap<u32, (Vec<u8>, Vec<u8>, u32)>,
 
-    /// Number of kept deliveries.
-    kept: usize,
+    /// Deliveries by subscription and sequence number.
+    history: BTreeMap<(u32, u64), Render>,
 }
 
-/// One open subscription.
-struct Shown {
-    space: Vec<u8>,
-    instance: Vec<u8>,
-    view: u32,
-
-    /// How far the server's clock was ahead of the device's when the view was
-    /// requested, if the page stated its time.
-    ahead_ms: Option<i64>,
-
-    /// Its deliveries in the order of their sequence numbers. The last one is
-    /// what the page shows once it has arrived.
-    deliveries: VecDeque<Delivery>,
-}
-
-struct Delivery {
-    seq: u64,
-    positions: Positions,
-    at: u64,
-}
-
-/// The delivery that a press names.
+#[derive(Clone)]
 pub(crate) struct Render {
     pub view: u32,
     pub positions: Positions,
     pub at: u64,
 
-    /// Until when the press can commit.
+    /// Until when a press can name this delivery. There is no end while it is
+    /// the latest one of its subscription.
     pub until: u64,
 }
 
@@ -518,65 +497,52 @@ impl Render {
     }
 }
 
-/// Bounds the memory that the deliveries of a session take. Each subscription
-/// keeps its latest one besides.
-const MAX_DELIVERIES: usize = 65536;
-
 impl Renders {
-    /// Follows the subscriptions of the session. `sent_at_ms` is the device's
-    /// time of the request, and `now` the server's.
-    pub(crate) fn request(
-        &mut self,
-        request: &ClientMessage,
-        main: bool,
-        sent_at_ms: Option<u64>,
-        now: u64,
-    ) {
-        let (id, opened) = match request {
-            ClientMessage::Subscribe(m) => (m.sub_id, Some(m)),
-            ClientMessage::Unsubscribe(m) => (m.sub_id, None),
+    pub(crate) fn request(&mut self, request: &ClientMessage, main: bool) {
+        let id = match request {
+            ClientMessage::Subscribe(m) => {
+                self.subscriptions.remove(&m.sub_id);
+                if main && self.subscriptions.len() < 65536 {
+                    self.subscriptions
+                        .insert(m.sub_id, (m.space.clone(), m.instance.clone(), m.view));
+                }
+                m.sub_id
+            }
+            ClientMessage::Unsubscribe(m) => {
+                self.subscriptions.remove(&m.sub_id);
+                m.sub_id
+            }
             _ => return,
         };
-        if let Some(closed) = self.subscriptions.remove(&id) {
-            self.kept -= closed.deliveries.len();
-        }
-        if let Some(m) = opened.filter(|_| main && self.subscriptions.len() < 65536) {
-            self.subscriptions.insert(
-                id,
-                Shown {
-                    space: m.space.clone(),
-                    instance: m.instance.clone(),
-                    view: m.view,
-                    ahead_ms: sent_at_ms.map(|sent| now as i64 - sent as i64),
-                    deliveries: VecDeque::new(),
-                },
-            );
-        }
+        self.history.retain(|(sub, _), _| *sub != id);
     }
 
     pub(crate) fn delivered(&mut self, bytes: &[u8], seq: u64, at: u64, validity: u64) {
         if self.subscriptions.is_empty() || !matches!(bytes[5], 4 | 5) {
             return;
         }
-        let kept = &mut self.kept;
-        let mut add = |sub, positions| {
-            let Some(Shown { deliveries, .. }) = self.subscriptions.get_mut(&sub) else {
+        let mut add = |sub: u32, positions| {
+            let Some((_, _, view)) = self.subscriptions.get(&sub) else {
                 return;
             };
-            // One message can hold two parts for a subscription.
-            if let Some(last) = deliveries.back_mut().filter(|d| d.seq == seq) {
-                last.positions = positions;
-                return;
+            let earlier = (sub, 0)..(sub, seq);
+            if let Some((_, replaced)) = self.history.range_mut(earlier.clone()).next_back() {
+                replaced.until = at.saturating_add(validity);
             }
-            // The next delivery replaced the first one at the time it was sent.
-            while deliveries.get(1).is_some_and(|next| {
-                at.saturating_sub(next.at) > validity || *kept >= MAX_DELIVERIES
-            }) {
-                deliveries.pop_front();
-                *kept -= 1;
+            while let Some((&oldest, render)) = self.history.range(earlier.clone()).next()
+                && (render.until < at || self.history.len() >= 65536)
+            {
+                self.history.remove(&oldest);
             }
-            deliveries.push_back(Delivery { seq, positions, at });
-            *kept += 1;
+            self.history.insert(
+                (sub, seq),
+                Render {
+                    view: *view,
+                    positions,
+                    at,
+                    until: u64::MAX,
+                },
+            );
         };
         if bytes[5] == 4
             && let Ok(ServerMessage::First(m)) = ServerMessage::decode(bytes)
@@ -591,11 +557,10 @@ impl Renders {
         }
     }
 
-    /// Returns the delivery that a review names, if the press can still commit.
+    /// Returns the delivery that a review names, if a press can still name it.
     /// It can while the delivery is the latest one of its subscription, and for
-    /// `validity` after the next one replaced it, because that one can still be
-    /// on its way to the page. It can also be `validity` on its own way, and not
-    /// longer (CLIENT-68).
+    /// `validity` after the next one was sent, which can still be on its way to
+    /// the page (CLIENT-68).
     pub(crate) fn resolve(
         &self,
         event: &EventMessage,
@@ -604,27 +569,10 @@ impl Renders {
         validity: u64,
     ) -> Option<Render> {
         let sub = u32::from_le_bytes(r.path.get(..4)?.try_into().ok()?);
-        let Shown {
-            space,
-            instance,
-            view,
-            ahead_ms,
-            deliveries,
-        } = self.subscriptions.get(&sub)?;
-        let i = deliveries
-            .binary_search_by_key(&r.render_seq, |d| d.seq)
-            .ok()?;
-        let Delivery { positions, at, .. } = &deliveries[i];
-        // The error of the device's clock is in both of its times.
-        let pressed = ahead_ms.map_or(*at, |ahead| {
-            (event.created_at_ms as i64).saturating_add(ahead).max(0) as u64
-        });
-        let until = deliveries
-            .get(i + 1)
-            .map_or(pressed, |next| next.at.min(pressed))
-            .saturating_add(validity);
-        let mut pos = positions.space.to_le_bytes().to_vec();
-        if let Some(user) = positions.user {
+        let (space, instance, view) = self.subscriptions.get(&sub)?;
+        let render = self.history.get(&(sub, r.render_seq))?;
+        let mut pos = render.positions.space.to_le_bytes().to_vec();
+        if let Some(user) = render.positions.user {
             pos.extend(user.to_le_bytes());
         }
         (validity != 0
@@ -635,13 +583,8 @@ impl Renders {
             && r.row_handle == event.owning_row.as_ref().unwrap_or(instance).as_slice()
             && r.path.get(4..8)? == view.to_le_bytes()
             && pos == r.rendered_positions
-            && (*at..=until).contains(&now))
-        .then_some(Render {
-            view: *view,
-            positions: *positions,
-            at: *at,
-            until,
-        })
+            && (render.at..=render.until).contains(&now))
+        .then(|| render.clone())
     }
 }
 
@@ -652,20 +595,13 @@ mod tests {
 
     const SUB: u32 = 1;
     const VIEW: u32 = 4;
-    const VALIDITY: u64 = 60_000;
-
-    /// When a page whose clock is right subscribes.
-    const OPENED: u64 = 1_000_000;
-
-    /// Much later than `OPENED`.
-    const LATER: u64 = 5_000_000;
+    const VALIDITY: u64 = 60;
     const POSITIONS: Positions = Positions {
         space: 7,
         user: None,
     };
 
-    /// Subscribes at `OPENED`. The device states `sent_at_ms`, if it does.
-    fn subscribe(renders: &mut Renders, sent_at_ms: Option<u64>) {
+    fn subscribe(renders: &mut Renders) {
         let subscribe = ClientMessage::Subscribe(SubscribeMessage {
             sub_id: SUB,
             request_id: 1,
@@ -682,7 +618,7 @@ mod tests {
             include_changes: false,
             session_values: vec![],
         });
-        renders.request(&subscribe, true, sent_at_ms, OPENED);
+        renders.request(&subscribe, true);
     }
 
     /// Sends the subscription a view as the message `seq`.
@@ -730,81 +666,40 @@ mod tests {
         (event, review)
     }
 
-    /// Until when a press at `pressed` on the message `render_seq` can commit,
-    /// if it can when it arrives at `now`.
-    fn until(renders: &Renders, render_seq: u64, pressed: u64, now: u64) -> Option<u64> {
-        let (event, review) = press(render_seq, pressed as f64);
-        let render = renders.resolve(&event, &review, now, VALIDITY)?;
-        Some(render.until)
+    /// Whether a press on the message `render_seq` can commit at `now`.
+    fn valid(renders: &Renders, render_seq: u64, now: u64) -> bool {
+        // The clock of the device takes no part in it.
+        let [slow, right, fast] = [0., now as f64, 1e12].map(|created_at_ms| {
+            let (event, review) = press(render_seq, created_at_ms);
+            renders.resolve(&event, &review, now, VALIDITY).is_some()
+        });
+        assert_eq!((slow, fast), (right, right), "{render_seq} {now}");
+        right
     }
 
     #[test]
     fn a_press_can_name_what_a_page_shows_for_as_long_as_it_shows_it() {
         let mut renders = Renders::default();
-        subscribe(&mut renders, Some(OPENED));
-        deliver(&mut renders, 5, OPENED);
-        let at_once = |renders: &Renders, seq, now| until(renders, seq, now, now);
-        assert_eq!(at_once(&renders, 5, OPENED - 1), None);
-        assert_eq!(at_once(&renders, 5, OPENED), Some(OPENED + VALIDITY));
-        assert_eq!(at_once(&renders, 5, LATER), Some(LATER + VALIDITY));
-        assert_eq!(at_once(&renders, 6, LATER), None);
+        subscribe(&mut renders);
+        deliver(&mut renders, 5, 1000);
+        assert!(!valid(&renders, 5, 999));
+        assert!(valid(&renders, 5, 1000));
+        assert!(valid(&renders, 5, 900_000));
+        assert!(!valid(&renders, 6, 900_000));
 
-        // The page can still show a view that a newer one is to replace.
-        deliver(&mut renders, 8, LATER);
-        let end = LATER + VALIDITY;
-        assert_eq!(at_once(&renders, 5, end), Some(end));
-        assert_eq!(at_once(&renders, 5, end + 1), None);
-        assert_eq!(at_once(&renders, 8, end + 1), Some(end + 1 + VALIDITY));
-    }
-
-    #[test]
-    fn a_press_that_was_late_on_its_way_is_refused_by_the_clock_of_the_device_alone() {
-        // The connection stays open, and nothing is sent between the view and
-        // the press. The device's clock is wrong by minutes, or is right.
-        for wrong_by in [-300_000, 0, 300_000] {
-            let device = |time: u64| time.checked_add_signed(wrong_by).unwrap();
-            let mut renders = Renders::default();
-            subscribe(&mut renders, Some(device(OPENED)));
-            deliver(&mut renders, 5, OPENED);
-            let arrives = |after| until(&renders, 5, device(LATER), LATER + after);
-            let end = Some(LATER + 60_000);
-            assert_eq!(arrives(0), end, "{wrong_by}");
-            assert_eq!(arrives(59_000), end, "{wrong_by}");
-            assert_eq!(arrives(61_000), None, "{wrong_by}");
-        }
-    }
-
-    #[test]
-    fn a_device_whose_clock_is_set_back_can_press_again_after_it_subscribes_again() {
-        let mut renders = Renders::default();
-        subscribe(&mut renders, Some(OPENED));
-        deliver(&mut renders, 5, OPENED);
-        let device = OPENED - 300_000;
-        assert_eq!(until(&renders, 5, device, OPENED), None);
-        subscribe(&mut renders, Some(device));
-        deliver(&mut renders, 6, OPENED);
-        assert!(until(&renders, 6, device, OPENED).is_some());
-    }
-
-    #[test]
-    fn a_page_that_does_not_state_its_time_can_press_until_its_view_is_too_old() {
-        let mut renders = Renders::default();
-        subscribe(&mut renders, None);
-        deliver(&mut renders, 5, OPENED);
-        for pressed in [0, OPENED, LATER] {
-            let arrives = |now| until(&renders, 5, pressed, now);
-            assert_eq!(arrives(OPENED + 59_000), Some(OPENED + 60_000), "{pressed}");
-            assert_eq!(arrives(OPENED + 61_000), None, "{pressed}");
-        }
+        // The page can still show a view while the next one is on its way.
+        deliver(&mut renders, 8, 900_000);
+        assert!(valid(&renders, 5, 900_060));
+        assert!(!valid(&renders, 5, 900_061));
+        assert!(valid(&renders, 8, 900_061));
     }
 
     #[test]
     fn a_page_that_stood_longer_than_the_validity_is_not_rebuilt() {
         let mut renders = Renders::default();
-        subscribe(&mut renders, Some(OPENED));
-        deliver(&mut renders, 5, OPENED);
-        let end = OPENED + VALIDITY;
-        for (now, recent) in [(OPENED, true), (end, true), (end + 1, false)] {
+        subscribe(&mut renders);
+        deliver(&mut renders, 5, 1000);
+        for (now, recent) in [(1000, true), (1060, true), (1061, false)] {
             let (event, review) = press(5, now as f64);
             let render = renders.resolve(&event, &review, now, VALIDITY).unwrap();
             assert_eq!(render.is_recent(now, VALIDITY), recent, "{now}");
@@ -814,19 +709,19 @@ mod tests {
     #[test]
     fn a_session_keeps_only_the_deliveries_that_a_press_can_name() {
         let mut renders = Renders::default();
-        subscribe(&mut renders, Some(OPENED));
-        let second = OPENED + 10_000;
-        let third = second + VALIDITY;
-        for (seq, at) in [(5, OPENED), (6, second), (7, third), (8, third + 1)] {
+        subscribe(&mut renders);
+        for (seq, at) in [(5, 1000), (6, 1010), (7, 1070), (8, 1071)] {
             deliver(&mut renders, seq, at);
         }
-        // The second one replaced the first, and more than the validity passed.
-        assert_eq!(until(&renders, 5, third, third), None);
-        assert_eq!(until(&renders, 6, third, third + 1), Some(third + VALIDITY));
-        assert_eq!(renders.kept, 3);
+        // The second one replaced the first at 1010, and 60 passed since then.
+        let kept: Vec<_> = renders.history.keys().map(|(_, seq)| *seq).collect();
+        assert_eq!(kept, [6, 7, 8]);
+        assert!(valid(&renders, 6, 1130));
+        assert!(!valid(&renders, 6, 1131));
 
-        subscribe(&mut renders, Some(OPENED));
-        assert_eq!(until(&renders, 8, third, third + 1), None);
-        assert_eq!(renders.kept, 0);
+        // The view of an earlier subscription is not one of the present one.
+        subscribe(&mut renders);
+        assert!(!valid(&renders, 8, 1071));
+        assert!(renders.history.is_empty());
     }
 }

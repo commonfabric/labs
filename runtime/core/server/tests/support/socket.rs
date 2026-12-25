@@ -385,24 +385,13 @@ pub(super) async fn connect_root(
 }
 
 pub(super) async fn subscription(
-    socket: Socket,
+    mut socket: Socket,
     space: Vec<u8>,
     instance: Vec<u8>,
     paint: bool,
     view: u32,
 ) -> (Socket, FirstMessage) {
-    let request = subscribe(space, instance, paint, view);
-    subscription_with(socket, &request, &Default::default()).await
-}
-
-/// The request that [`subscription`] sends.
-pub(super) fn subscribe(
-    space: Vec<u8>,
-    instance: Vec<u8>,
-    paint: bool,
-    view: u32,
-) -> SubscribeMessage {
-    SubscribeMessage {
+    let request = ClientMessage::Subscribe(SubscribeMessage {
         sub_id: 1,
         request_id: 42,
         space,
@@ -417,21 +406,11 @@ pub(super) fn subscribe(
         positions: None,
         include_changes: paint,
         session_values: vec![],
-    }
-}
-
-/// Sends a request with its options, and waits for the first view.
-pub(super) async fn subscription_with(
-    mut socket: Socket,
-    request: &SubscribeMessage,
-    options: &ReadOptions,
-) -> (Socket, FirstMessage) {
+    });
     let mut attempts = 0..100;
     let first = loop {
         socket
-            .send(Message::Binary(
-                request.encode_read(options).unwrap().into(),
-            ))
+            .send(Message::Binary(request.encode().unwrap().into()))
             .await
             .unwrap();
         match receive(&mut socket).await {
@@ -450,7 +429,7 @@ pub(super) async fn subscription_with(
     assert_eq!(first.request_id, 42);
     assert!(!first.dictionaries.plans.is_empty());
     assert!(!first.rows.is_empty());
-    assert_eq!(first.changes.is_some(), request.include_changes);
+    assert_eq!(first.changes.is_some(), paint);
     let ids = &first.dictionaries.identifiers;
     socket.instance = if ids.len() == 73 {
         // C.6 plan-free Row delivery header: sub(4) | instance(32) | plan_hash(32) | export(4) | more(1).
@@ -460,7 +439,9 @@ pub(super) async fn subscription_with(
         let start = 40 + units * 2 + 40;
         ids[start..start + 32].try_into().unwrap()
     };
-    if !request.instance.is_empty() {
+    if let ClientMessage::Subscribe(request) = request
+        && !request.instance.is_empty()
+    {
         assert_eq!(socket.instance.as_slice(), request.instance);
     }
     (socket, first)

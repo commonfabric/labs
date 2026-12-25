@@ -634,34 +634,6 @@ describe("CLIENT-7", () => {
   });
 });
 
-describe("CLIENT-68", () => {
-  const message = {
-    kind: "subscribe" as const,
-    subId: 1,
-    requestId: 2,
-    space: "0100",
-    instance: "0080",
-    view: 0,
-    parameters: new Uint8Array(),
-    window: { cursor: new Uint8Array(), count: 10 },
-    heldPlanHashes: [],
-    includeChanges: false,
-  };
-
-  it("subscribes with the time of the page", () => {
-    for (const sentAtMs of [0, 1_766_600_000_000, Number.MAX_SAFE_INTEGER]) {
-      const timed = { ...message, sentAtMs };
-      expect(decodeClientMessage(encodeMessage(timed))).toEqual(timed);
-    }
-  });
-
-  it("refuses a time that is no whole number of milliseconds", () => {
-    for (const sentAtMs of [-1, 0.5, NaN, 2 ** 53]) {
-      expect(() => encodeMessage({ ...message, sentAtMs })).toThrow(RangeError);
-    }
-  });
-});
-
 describe("CLIENT-88", () => {
   it("subscribes to a space without naming an instance", () => {
     const message = {

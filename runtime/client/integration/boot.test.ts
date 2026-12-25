@@ -130,10 +130,7 @@ describe("first screen", () => {
     });
     expect(received).toEqual([]);
     expect(() => transport.send(Uint8Array.of(0))).toThrow();
-    const other = { ...subscription, view: subscription.view + 1 };
-    expect(() => transport.send(encodeMessage(other))).toThrow("Unrelated");
-    // The host states the page's time with its request.
-    transport.send(encodeMessage({ ...subscription, sentAtMs: 1000 }));
+    transport.send(request);
     expect(received).toEqual([1, 2]);
     reset!();
     expect(openings).toEqual([undefined, "positionReset"]);

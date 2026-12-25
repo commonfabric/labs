@@ -109,9 +109,6 @@ pub struct ReadOptions {
     pub generation: Option<u64>,
     pub once: bool,
     pub projection: Option<Vec<u32>>,
-
-    /// The device's time when it sent the request (CLIENT-68).
-    pub sent_at_ms: Option<u64>,
 }
 
 fn decode_with_generation<T>(
@@ -230,11 +227,6 @@ fn decode_extended<T>(
                     return Err(CodecError("Invalid session values").into());
                 }
                 *session_values = value;
-            } else if kind == 0 && tag == 11 {
-                if options.sent_at_ms.is_some() {
-                    return Err(CodecError("Duplicate request time").into());
-                }
-                options.sent_at_ms = Some(request_time(&value)?);
             } else if kind == 0 && tag == 3 {
                 if once.is_some() || !matches!(value.as_slice(), [0] | [1]) {
                     return Err(CodecError("Invalid once flag").into());
@@ -265,17 +257,6 @@ fn decode_extended<T>(
     options.once = once.unwrap_or(false);
     r.end()?;
     Ok((message, options))
-}
-
-/// Reads the device's time of a request, in milliseconds. A page states it as
-/// a number that a JavaScript integer can hold.
-pub fn request_time(bytes: &[u8]) -> Result<u64> {
-    bytes
-        .try_into()
-        .map(u64::from_le_bytes)
-        .ok()
-        .filter(|time| *time < 1 << 53)
-        .ok_or(CodecError("Invalid request time"))
 }
 
 /// Adds the generation to a locally encoded subscribe, first or frame.
@@ -658,9 +639,6 @@ impl SubscribeMessage {
         }
         if !session_values.is_empty() {
             fields.push((10, session_values));
-        }
-        if let Some(time) = options.sent_at_ms {
-            fields.push((11, time.to_le_bytes().to_vec()));
         }
         bytes.truncate(bytes.len() - 4);
         bytes.extend_from_slice(&(fields.len() as u32).to_le_bytes());
@@ -1505,25 +1483,15 @@ mod tests {
         };
         let plain = ClientMessage::Subscribe(message.clone()).encode().unwrap();
         message.session_values = vec![7, 8, 9];
-        let mut options = ReadOptions {
+        let options = ReadOptions {
             rows: true,
             ..Default::default()
         };
-        for time in [None, Some(0), Some((1 << 53) - 1)] {
-            options.sent_at_ms = time;
-            let bytes = message.encode_scoped(&options, Some(4)).unwrap();
-            assert_eq!(
-                ClientMessage::decode_scoped(&bytes).unwrap(),
-                (
-                    ClientMessage::Subscribe(message.clone()),
-                    options.clone(),
-                    Some(4)
-                )
-            );
-        }
-        options.sent_at_ms = Some(1 << 53);
-        let bytes = message.encode_read(&options).unwrap();
-        assert!(ClientMessage::decode_read(&bytes).is_err());
+        let bytes = message.encode_scoped(&options, Some(4)).unwrap();
+        assert_eq!(
+            ClientMessage::decode_scoped(&bytes).unwrap(),
+            (ClientMessage::Subscribe(message.clone()), options, Some(4))
+        );
         let subscribe = ClientMessage::Subscribe(message);
         let bytes = subscribe.encode().unwrap();
         assert_eq!(ClientMessage::decode(&bytes).unwrap(), subscribe);

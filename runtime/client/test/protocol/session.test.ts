@@ -117,19 +117,6 @@ describe("session", () => {
         .toBe(vectors.valid);
     });
 
-    it("states the time of the page beside its first view, and not without one", () => {
-      const open = {
-        ...decodeOpen(vectors.valid),
-        clientKind: "engine" as const,
-        core: { formats: [1], profiles: ["00".repeat(32)] },
-      };
-      const view = { ...open, firstView: "/space/instance", sentAtMs: 1000 };
-
-      expect(decodeOpen(encodeControl(view).toHex())).toEqual(view);
-      expect(encodeControl({ ...open, sentAtMs: 1000 }))
-        .toEqual(encodeControl(open));
-    });
-
     it("throws given an `open` whose keys are not each 1,952 bytes, though they add up to two keys", () => {
       const open = decodeOpen(vectors.delegated);
       const keys = [new Uint8Array(1951), new Uint8Array(1953)];

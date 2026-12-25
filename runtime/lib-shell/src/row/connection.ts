@@ -17,7 +17,6 @@ import {
 
 import { browserSupport } from "../../../client/src/boot/manifest.ts";
 import { EngineSession } from "../../../client/src/driver/engine.ts";
-import { browserClock } from "../../../client/src/host/scheduler.ts";
 import { arrivedAt } from "../../../client/src/host/session-sockets.ts";
 import { directorySocket } from "../../../client/src/host/transport.ts";
 import {
@@ -116,9 +115,7 @@ export async function connectDevice(
           const { message: open } = made;
           socket.send(
             encodeControl(
-              open.clientKind === "engine"
-                ? { ...open, firstView, sentAtMs: browserClock.now() }
-                : open,
+              open.clientKind === "engine" ? { ...open, firstView } : open,
             ),
           );
         }).catch(fail);

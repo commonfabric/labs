@@ -29,18 +29,6 @@ pub(super) async fn open(
     signer: u8,
     addresses: &[&[u8]],
 ) -> (Socket, Control) {
-    open_at(addr, instance, kind, signer, addresses, None).await
-}
-
-/// Opens a session with a page's time beside its address.
-pub(super) async fn open_at(
-    addr: SocketAddr,
-    instance: [u8; 32],
-    kind: ClientKind,
-    signer: u8,
-    addresses: &[&[u8]],
-    time: Option<&[u8]>,
-) -> (Socket, Control) {
     let mut request = format!("ws://{addr}/ws").into_client_request().unwrap();
     request
         .headers_mut()
@@ -89,18 +77,13 @@ pub(super) async fn open_at(
     let (tag, mut fields) = Reader::message(&bytes).unwrap();
     let mut writer = Writer::message(tag);
     writer
-        .u32(fields.u32().unwrap() + (addresses.len() + time.iter().len()) as u32)
+        .u32(fields.u32().unwrap() + addresses.len() as u32)
         .unwrap();
     writer.bytes(fields.remaining()).unwrap();
     for address in addresses {
         writer.byte(15).unwrap();
         writer.len(address.len()).unwrap();
         writer.bytes(address).unwrap();
-    }
-    if let Some(time) = time {
-        writer.byte(17).unwrap();
-        writer.len(time.len()).unwrap();
-        writer.bytes(time).unwrap();
     }
     let response = exchange(&mut s, writer.finish_fields()).await;
     let reply = Control::decode(&response).unwrap();

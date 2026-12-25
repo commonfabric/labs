@@ -57,7 +57,7 @@ pub struct SessionConfig {
     pub builds: Vec<Build>,
     pub server_build: String,
     pub events_per_second: u32,
-    /// How long a press can be on its way, and can name a replaced delivery.
+    /// How long a press can name a delivery after the next one replaced it.
     pub render_validity_ms: u64,
     /// Allow large signed test frames to finish verification in debug builds.
     #[cfg(feature = "measure")]

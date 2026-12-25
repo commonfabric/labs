@@ -1,6 +1,5 @@
 /** One authenticated engine transcript shared by directory reads and mounted views. */
 
-import { browserClock } from "../host/scheduler.ts";
 import {
   bindBootstrapKey,
   onSigningLookup,
@@ -286,8 +285,8 @@ export class EngineView {
   #initial?: number;
   #early?: Bytes[];
 
-  /** The opening subscription, kept so that it can be sent again. */
-  #subscribe?: SubscribeMessage;
+  /** The opening subscription, encoded so that it can be sent again. */
+  #subscribe?: Bytes;
 
   /** The server's delay is over, and the subscription is not sent again yet. */
   #repeatDue = false;
@@ -330,13 +329,17 @@ export class EngineView {
     const requestId = this.nextRequest();
     const ready = this.expectFirst(requestId);
     this.repeatWith({ ...sub, requestId, heldPlanHashes: [] });
-    this.#send();
+    sendInOrder(this.#socket, this.#subscribe!);
     return ready;
   }
 
   /** Names the subscription to send again while the server is too busy for it. */
   repeatWith(sub: Omit<SubscribeMessage, "kind">) {
-    this.#subscribe = { ...sub, kind: "subscribe", subId: this.#id };
+    this.#subscribe = encodeMessage({
+      ...sub,
+      kind: "subscribe",
+      subId: this.#id,
+    });
     this.#repeat();
   }
 
@@ -344,15 +347,9 @@ export class EngineView {
   #repeat() {
     if (!this.#repeatDue || !this.#subscribe) return;
     this.#repeatDue = false;
-    if (this.#socket.readyState === WebSocket.OPEN) this.#send();
-  }
-
-  /** Sends the opening subscription with the time of this sending. */
-  #send() {
-    sendInOrder(
-      this.#socket,
-      encodeMessage({ ...this.#subscribe!, sentAtMs: browserClock.now() }),
-    );
+    if (this.#socket.readyState === WebSocket.OPEN) {
+      sendInOrder(this.#socket, this.#subscribe);
+    }
   }
 
   /** Reserves a session-wide request ID for this host. */
