@@ -518,16 +518,22 @@ async fn resumed(
     viewer: u8,
     app: Space,
     lock: &PlanLock,
-    positions: Positions,
+    (positions, plan): (Positions, [u8; 32]),
 ) -> ServerMessage {
     let request = subscription(app.0, app.1, lock.views.active["entry#Page.[UI]"]);
     let ClientMessage::Subscribe(mut request) = ClientMessage::decode(&request).unwrap() else {
         panic!("Expected a subscribe")
     };
     request.positions = Some(positions);
+    request.held_plan_hashes = vec![plan];
     let request = ClientMessage::Subscribe(request).encode().unwrap();
     let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), viewer).await;
     open_view(&mut tab, request).await
+}
+
+/// The plan that the first message of a page brought.
+fn drawn_by(page: &FirstMessage) -> [u8; 32] {
+    page.dictionaries.plans[4..36].try_into().unwrap()
 }
 
 /// The rows of a whole page, or the changes to them.
@@ -567,7 +573,9 @@ export const Page = pattern((s:PatternState<State>)=>({set:set(s), clear:clear(s
         let (mut owner, target) = setup(&server).await;
         let page = pattern(&mut owner, target, &SOURCE.replace("SCOPE", scope), 1).await;
         let app = instance(&mut owner, target, &page, 2, &[]).await;
-        let mut positions = shows(open(&server, 1, app, &page).await, cleared[0]).positions;
+        let first = shows(open(&server, 1, app, &page).await, cleared[0]);
+        let plan = drawn_by(&first);
+        let mut positions = first.positions;
         let mut nonce = 3;
         for (missed, expected) in [
             (&["set"][..], &set[..]),
@@ -580,7 +588,7 @@ export const Page = pattern((s:PatternState<State>)=>({set:set(s), clear:clear(s
                 invoke_unit(&mut owner, app, name, nonce).await;
                 nonce += 1;
             }
-            let change = match resumed(&server, 1, app, &page, positions).await {
+            let change = match resumed(&server, 1, app, &page, (positions, plan)).await {
                 ServerMessage::Frame(mut frame) => frame.deltas.remove(0),
                 whole => panic!("{scope} {missed:?}: {whole:?}"),
             };
@@ -609,7 +617,8 @@ async fn a_page_that_reconnects_shows_the_new_value_of_a_linked_field() {
         let page = shows(link.read(1).await, "bound");
         let mut writer = link.writer().await;
         link.write(&mut writer, 8, "entry#rename").await;
-        let reply = resumed(&link.server, 1, link.consumer, &link.page, page.positions).await;
+        let held = (page.positions, drawn_by(&page));
+        let reply = resumed(&link.server, 1, link.consumer, &link.page, held).await;
         let debug = format!("{label:?}: {reply:?}");
         assert!(
             contains_value(&delivered(reply), text("updated")),
@@ -627,14 +636,15 @@ async fn a_page_that_reconnects_shows_the_value_that_an_input_was_bound_to() {
     let card = pattern(&mut owner, target, CARD, 11).await;
     let app = instance(&mut owner, target, &card, 12, &[("title", text("bound"))]).await;
     let page = shows(open(&server, 1, app, &card).await, "bound");
+    let plan = drawn_by(&page);
     bind_title(&mut owner, target, app.1, &card, 13, text("updated")).await;
     let page = shows(
-        resumed(&server, 1, app, &card, page.positions).await,
+        resumed(&server, 1, app, &card, (page.positions, plan)).await,
         "updated",
     );
     // Only a page from before that change gets everything again.
     instance(&mut owner, target, &card, 14, &[("title", text("other"))]).await;
-    match resumed(&server, 1, app, &card, page.positions).await {
+    match resumed(&server, 1, app, &card, (page.positions, plan)).await {
         ServerMessage::Frame(frame) => assert!(frame.deltas[0].delta.is_empty(), "{frame:?}"),
         whole => panic!("{whole:?}"),
     }
@@ -667,7 +677,8 @@ async fn a_home_that_reconnects_shows_the_value_that_an_input_was_bound_to() {
     let page = shows(open(&server, 1, home, &card).await, "bound");
     bind_title(&mut owner, space, home.1, &card, 42, text("updated")).await;
     shows(open(&server, 1, home, &card).await, "updated");
-    let reply = resumed(&server, 1, home, &card, page.positions).await;
+    let held = (page.positions, drawn_by(&page));
+    let reply = resumed(&server, 1, home, &card, held).await;
     assert_value(&delivered(reply), text("updated"));
     server.stop().await;
 }
@@ -689,7 +700,8 @@ async fn a_page_that_reconnects_after_an_update_gets_the_new_version() {
         "{updated:?}"
     );
     instance(&mut owner, target, &card, 14, &[("title", text("other"))]).await;
-    let reply = resumed(&server, 1, app, &card, page.positions).await;
+    let held = (page.positions, drawn_by(&page));
+    let reply = resumed(&server, 1, app, &card, held).await;
     shows(reply, "new bound");
     server.stop().await;
 }
@@ -707,18 +719,19 @@ async fn a_page_that_reconnects_follows_who_is_in_the_team() {
     let bindings = [("team", team(2)), ("title", text("protected"))];
     let app = instance(&mut owner, target, &card, 12, &bindings).await;
     let page = shows(open(&server, 2, app, &card).await, "protected");
+    let held = (page.positions, drawn_by(&page));
 
     let roster = card.exports.active["input:entry#Page.team"];
     bind_input(&mut owner, target, app.1, roster, 13, team(1)).await;
     bind_title(&mut owner, target, app.1, &card, 14, text("secret")).await;
     assert!(matches!(
-        resumed(&server, 2, app, &card, page.positions).await,
+        resumed(&server, 2, app, &card, held).await,
         ServerMessage::Refusal(_)
     ));
 
     bind_title(&mut owner, target, app.1, &card, 15, text("new title")).await;
     bind_input(&mut owner, target, app.1, roster, 16, team(2)).await;
-    let rows = delivered(resumed(&server, 2, app, &card, page.positions).await);
+    let rows = delivered(resumed(&server, 2, app, &card, held).await);
     assert_value(&rows, text("new title"));
     assert!(!contains_value(&rows, text("secret")));
     server.stop().await;

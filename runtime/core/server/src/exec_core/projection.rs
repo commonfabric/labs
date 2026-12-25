@@ -1269,8 +1269,9 @@ impl ExecSpaceCore {
         actor: ActingSession,
         sub: u32,
         requested: crate::protocol::Positions,
+        held_plans: &[[u8; 32]],
     ) -> HostResult<crate::protocol::FrameMessage> {
-        self.resume_window(read, actor, sub, requested, false)
+        self.resume_window(read, actor, sub, requested, held_plans, false)
     }
 
     pub(crate) fn resume_window(
@@ -1279,6 +1280,7 @@ impl ExecSpaceCore {
         actor: ActingSession,
         sub: u32,
         requested: crate::protocol::Positions,
+        held_plans: &[[u8; 32]],
         same_session: bool,
     ) -> HostResult<crate::protocol::FrameMessage> {
         let host = &self.bindings;
@@ -1289,6 +1291,11 @@ impl ExecSpaceCore {
             .ok_or("Unknown session")?;
         let current = peer.demand.get(&sub).ok_or("Unknown subscription")?;
         let subscription = current.subscription.clone();
+        // Changes to rows leave a page on the plan that drew it. A live session
+        // gets a whole page after these changes.
+        if !same_session && !held_plans.contains(&subscription.plan.0) {
+            return Err("The page does not hold the current plan".into());
+        }
         let verified = host.assets.entries[&subscription.plan].installed.verified();
         let plan = verified.executable();
         let mut policy = host.policy(
@@ -1298,16 +1305,13 @@ impl ExecSpaceCore {
             actor,
             policy_time(read.sequencer)?,
         )?;
-        let directory = host.installations[&policy.instance]
-            .selection
-            .directory
-            .as_ref();
+        let installation = &host.installations[&policy.instance];
         let mut demand = Demand::new(
             &host.assets,
             plan,
             subscription.clone(),
             &policy,
-            directory.is_some(),
+            installation.selection.directory.is_some(),
         )?;
         // These inputs have no historical representation in the row log.
         if collaborative::enabled(plan)
@@ -1325,8 +1329,7 @@ impl ExecSpaceCore {
         let relations = retained_relations(plan, &policy, &demand);
         let old = retained_image(&read, requested, policy.partition, plan, &relations)?;
         // The projection reads the values that are bound to the inputs now.
-        let rebound = directory.and_then(|inputs| inputs.rebound);
-        if rebound > Some(old.sequenced().positions().batch) {
+        if installation.rebound > Some(old.sequenced().positions().batch) {
             return Err("An input was bound again since the retained position".into());
         }
         // The old image is evaluated at the current time, which hides the end
