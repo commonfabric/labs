@@ -1027,7 +1027,7 @@ impl ExecutablePlan {
 
     /// Whether `stored_readers` names any.
     pub fn keeps_readers(&self, relation: RelationId, field: Option<FieldId>) -> bool {
-        let readers = self.stored_readers(relation, field, &Text::default());
+        let readers = self.stored_readers(relation, field, &"".into());
         !readers.clauses.is_empty()
     }
 
