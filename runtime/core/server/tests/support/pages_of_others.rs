@@ -73,7 +73,9 @@ struct Tab {
 
 impl Tab {
     async fn open(server: &Server, person: u8, app: Space, lock: &PlanLock) -> Self {
-        let mut socket = server.connect(person).await;
+        // A connection of another kind gets rows, which the browser cannot read.
+        let url = format!("ws://{}/ws", server.addr);
+        let mut socket = socket::authenticate_url(url, person).await;
         let request = subscription(app.0, app.1, lock.views.active["entry#Page.[UI]"]);
         let first = open_view(&mut socket, request).await;
         assert!(matches!(first, ServerMessage::First(_)), "{first:?}");
