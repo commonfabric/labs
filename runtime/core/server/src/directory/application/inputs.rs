@@ -1053,7 +1053,7 @@ fn collection_input(
     bindings: &BTreeMap<InputId, Binding>,
 ) -> Option<InputId> {
     let rows = plan.relations.get(&relation)?.row_type;
-    let input = |(&input, slot): (&InputId, &InputSlot)| {
+    let input = |(&input, slot): (&InputId, &InputDef)| {
         let collection = TypeDef::Reference {
             kind: RefKind::Collection { row_type: rows },
         };
@@ -1069,7 +1069,7 @@ pub(super) fn lent_lists(
     plan: &ExecutablePlan,
     bindings: impl FnOnce() -> commonfabric_core_store::binding::Result<BTreeMap<InputId, Binding>>,
 ) -> Vec<RelationId> {
-    let list = |slot: &InputSlot| {
+    let list = |slot: &InputDef| {
         let ty = &plan.types[slot.ty.0 as usize];
         matches!(
             ty,

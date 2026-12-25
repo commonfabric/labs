@@ -80,6 +80,20 @@ pub(super) struct DirectoryInputs {
     pub roles: BTreeMap<InputId, Vec<String>>,
 }
 
+/// Reads a plan for its declarations, from the loaded plans if it is one of them.
+fn declared_plan(
+    assets: &PlanAssets,
+    snapshot: &binding::Snapshot<'_>,
+    hash: PlanHash,
+) -> binding::Result<Option<Declared>> {
+    Ok(match assets.installed_plan(hash) {
+        Some(asset) => Some(Declared::Verified(asset.clone())),
+        None => snapshot
+            .plan_bytes(hash)?
+            .and_then(|bytes| declared(hash, &bytes)),
+    })
+}
+
 impl DirectoryInputs {
     #[cfg(test)]
     pub(super) fn unbound(instance: [u8; 32], creator: PrincipalId, plan: PlanHash) -> Self {
@@ -177,14 +191,7 @@ impl DirectoryInputs {
         assets: &PlanAssets,
         live: impl Fn(Id) -> bool,
     ) -> binding::Result<Option<inputs::References>> {
-        let plan = |hash| {
-            Ok(match assets.installed_plan(hash) {
-                Some(asset) => Some(Declared::Verified(asset.clone())),
-                None => snapshot
-                    .plan_bytes(hash)?
-                    .and_then(|bytes| declared(hash, &bytes)),
-            })
-        };
+        let plan = |hash| declared_plan(assets, snapshot, hash);
         let mut references = inputs::References::new();
         for (&input, binding) in self.external() {
             let Some(reference) = inputs::reference(snapshot, labels, binding, plan, &live)? else {
@@ -615,7 +622,7 @@ impl BrowserBindings {
                         &plan,
                         relation,
                         &mut bindings,
-                        |hash| self.assets.declared(snapshot, hash),
+                        |hash| declared_plan(&self.assets, snapshot, hash),
                         |id| space.live_instance(id),
                     )? {
                         borrowed.insert(relation, lender.instance);
