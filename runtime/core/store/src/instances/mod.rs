@@ -1,6 +1,6 @@
 //! Composition metadata and sparse state share the space writer and snapshot.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use commonfabric_core_ir::{
     identity::{Cause, Id, SiteId, SpaceIdentity, mint},
@@ -208,6 +208,24 @@ impl Store {
             SiteId(lineage.0),
             0,
         ))
+    }
+
+    /// Returns the plans of one instance, or of all, with the live ones last.
+    /// A removed instance has the plan that it ran at the end.
+    pub(crate) fn instance_plans(&self, id: Option<[u8; 32]>) -> Result<Vec<([u8; 32], PlanHash)>> {
+        let tables = "SELECT 1 FROM sqlite_schema WHERE name='retired_instances'";
+        if self.db().query(tables, [], |_| Ok(()))?.is_empty() {
+            return Ok(vec![]);
+        }
+        let filter = if id.is_some() { "=?" } else { ">=?" };
+        self.db().query(
+            &format!(
+                "SELECT id,plan,0 AS live,removed_batch AS at FROM retired_instances WHERE id{filter}1
+                 UNION ALL SELECT id,plan,1,0 FROM instances WHERE id{filter}1 ORDER BY live,at"
+            ),
+            [&id.unwrap_or_default()[..]],
+            |row| Ok((row.get(0)?, PlanHash(row.get(1)?))),
+        )
     }
 
     /// The initial root principal for a space without a populated ACL.
@@ -682,6 +700,13 @@ impl Snapshot<'_> {
     /// Returns the installed identity without evaluating any input.
     pub fn instance(&self, id: Id) -> Result<Option<Instance>> {
         stored_instance(self.db(), id)
+    }
+
+    /// Returns which of `ids` are instances of this space.
+    pub fn held_instances(&self, ids: &[Id]) -> Result<BTreeSet<Id>> {
+        let prefix = "SELECT id FROM instances WHERE id";
+        let held = read_window(self.db(), prefix, &[], ids, |_, _| Ok(()))?;
+        Ok(held.into_keys().collect())
     }
 
     /// Returns the physical owners sharing a schema, including retained rows

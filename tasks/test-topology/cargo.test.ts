@@ -79,17 +79,99 @@ describe("cargo", () => {
       expect(checks).toContain("wasm-library-tests");
       expect(checks).toContain("native-compiler-agreement");
       expect(checks).toContain("compare-row-plans");
+      expect(checks).toContain("check-system-patterns");
       // A pattern's own change leaves the compiler as it is.
       expect(reached("cargo-checks", "patterns/apps/topics/main.ts"))
         .not.toContain("compare-row-plans");
       expect(reached("cargo-checks", "base/pattern-language/src/dom.d.ts"))
         .toContain("compare-row-plans");
+      // The server embeds its own patterns and saves them at its start.
+      for (
+        const file of [
+          "patterns/system/home/model.ts",
+          "runtime/core/server/src/directory/source.rs",
+          "runtime/core/server/src/directory/system/publication.rs",
+          "runtime/core/compiler/src/lib.rs",
+        ]
+      ) {
+        expect(reached("cargo-checks", file)).toContain(
+          "check-system-patterns",
+        );
+      }
+      for (
+        const file of [
+          "patterns/apps/topics/main.ts",
+          "runtime/core/server/src/lib.rs",
+        ]
+      ) {
+        expect(reached("cargo-checks", file)).not.toContain(
+          "check-system-patterns",
+        );
+      }
       expect(reached("cargo-checks", "tasks/test-topology/cargo.ts"))
         .toContain("compare-row-plans");
       // A source file changes no lockfile, and a crate's manifest can.
       expect(checks).not.toContain("review-lockfile");
       expect(reached("cargo-checks", "runtime/core/oplib/Cargo.toml"))
         .toContain("review-lockfile");
+    });
+
+    it("reaches the test programs that read or start what is outside their crate", async () => {
+      const suites = await loadCargoSuites(ROOT);
+      const cargo = suites.find((suite) => suite.id === "cargo")!;
+      const pairs = [
+        ["base/pattern-language/src/dom.d.ts", "compiler/src/lib.rs"],
+        ["base/pattern-language/src/unicode-data.json", "oplib/src/lib.rs"],
+        ["docs/development/cf.md", "cf/src/main.rs"],
+        ["patterns/apps/topics/board.ts", "server/tests/indexed_views.rs"],
+        [
+          "patterns/examples/counter/main.tsx",
+          "workloads/src/bin/load_test/main.rs",
+        ],
+        ["patterns/system/home-protocols/main.tsx", "cf/tests/directory.rs"],
+        ["patterns/system/home/main.tsx", "server/src/lib.rs"],
+        ["runtime/core/abi/vectors/messages.json", "protocol/src/lib.rs"],
+        ["runtime/core/abi/vectors/open.json", "identity/tests/identity.rs"],
+        ["runtime/core/browser-support.json", "server/src/lib.rs"],
+        ["runtime/core/cf/src/main.rs", "server/tests/verify23_contracts.rs"],
+        ["runtime/core/wasm/src/lib.rs", "workloads/tests/production.rs"],
+        [
+          "runtime/harness-console/src/console.css",
+          "harness/cf-harness/src/lib.rs",
+        ],
+      ];
+      for (const [file, unit] of pairs) {
+        const reached = cargo.stepsFrom!(new Set([file!]));
+        expect([file, reached.has(`runtime/core/${unit}`)])
+          .toEqual([file, true]);
+      }
+    });
+
+    it("runs a crate's library by hand with the features that other crates turn on", async () => {
+      const suites = await loadCargoSuites(ROOT);
+      const cargo = suites.find((suite) => suite.id === "cargo")!;
+      const [command] = cargo.byHand!(["runtime/core/ir/src/lib.rs"]);
+      expect(command).toContain("commonfabric-core-ir/measure");
+    });
+
+    it("says how far a change is from the test programs of a crate and of the crates using it", async () => {
+      const suites = await loadCargoSuites(ROOT);
+      const steps = (id: string, file: string) =>
+        suites.find((suite) => suite.id === id)!.stepsFrom!(new Set([file]));
+      const server = steps("cargo", "runtime/core/server/src/lib.rs");
+      const program = "runtime/core/server/tests/t_tgt_15.rs";
+      expect(server.get(program)).toBe(1);
+      expect(server.get("runtime/core/workloads/src/lib.rs")).toBe(2);
+      expect(server.has("runtime/core/store/tests/store.rs")).toBe(false);
+      expect(steps("cargo", program)).toEqual(new Map());
+      // The server's tests start the harness, and the harness's test of the
+      // Fabric provider starts `cf`.
+      const harness = "runtime/core/harness/cf-harness";
+      expect(steps("cargo", `${harness}/src/lib.rs`).has(program)).toBe(true);
+      expect(
+        steps("cargo-ignored", "runtime/core/cf/src/main.rs")
+          .get(`${harness}/tests/fabric.rs`),
+      ).toBe(2);
     });
 
     it("reaches the lints through what they read and the formatting through nothing", async () => {
