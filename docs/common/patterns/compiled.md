@@ -485,10 +485,10 @@ while its server cannot be reached. `isUnavailable` is true then too, so test
 `isSyncing` first, and show "Loading…" for a value that is on its way. Every
 other reason, such as a reader without access, leaves `isSyncing` false.
 
-A provider can itself read an instance in another space. Such a chain can
-pass through 16 spaces. An instance beyond that, or one that lies in a space
-the chain already passed through, is unavailable to its reader. For example,
-when two pages in different spaces read each other, each page shows the
+A provider can itself read an instance, in its own space or in another one. Such
+a chain can have 16 instances after the page. An instance beyond that, or one
+that lies in a space the chain already left, is unavailable to its reader. For
+example, when two pages in different spaces read each other, each page shows the
 other's own fields, and what the other reads back from it is unavailable.
 
 ## Choose with a switch
@@ -617,6 +617,12 @@ If the instance was removed, the reader has no access to it, or its view fails,
 its place shows "This item is not available." and the rest of the page stays.
 The pattern cannot tell that this happened. An instance is never drawn inside
 itself, so two boards that show each other end in the same text.
+
+A page that shows or reads an instance can have up to 16 instances and
+sub-patterns inside each other, in all spaces and on all servers together. The
+place of a deeper one shows that text too. The same limit applies to a value that
+one instance reads from another, which reads it from a third, and so on. Past the
+limit, the value is unavailable.
 
 An instance of another space, on this server or on another one, shows that text
 too, because only instances of the page's own space are drawn. Its exported
@@ -2095,6 +2101,13 @@ control discloses is fixed at that moment.
 
 `TrustedActionUiContract<T, "Reserve", "Bakery">` requires the gesture
 independently of any restriction on which handler writes the field.
+
+A handler can add a row and leave out a field that needs a press or names its
+writer. The row then starts with the default that you declare for the field.
+Nobody wrote that default, so it does not count as pressed or written by the
+named writer. The same holds for a field that belongs to one person: somebody
+else can add the row, and only that person can fill the field later. A handler that gives the field a value, in the new row or later, has to
+meet every restriction that the field declares.
 
 For a conditional event binding, put the three attributes on the control
 itself and show the disclosed values inside it. Each branch has its own
