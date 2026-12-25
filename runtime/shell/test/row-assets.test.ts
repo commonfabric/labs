@@ -2938,6 +2938,67 @@ async function typeInEditor(page: Page, index: number, text: string) {
   await page.keyboard.type(text);
 }
 
+for (const [routed, asWriter] of [[true, true], [false, true], [false, false]]) {
+  it(`shared text probe routed=${routed} writer=${asWriter}`, () =>
+    withPatterns(async ({ page, install, open, writer }) => {
+      const address = await install(sharedTexts, "root");
+      if (asWriter) await writer(address);
+      if (routed) {
+        await page.routeWebSocket("**/*", async (route) => {
+          await Promise.resolve();
+          route.connectToServer();
+        });
+      }
+      const log: string[] = [];
+      const note = (way: string, payload: string | Uint8Array) => {
+        if (typeof payload === "string") return;
+        const kind = new DataView(new Uint8Array(payload).buffer).getUint8(0);
+        const bytes = new Uint8Array(payload);
+        log.push(
+          `${way} first=${kind} length=${bytes.length} ` +
+            bytes.slice(0, 400).toHex(),
+        );
+      };
+      page.on("websocket", (socket) => {
+        log.push("socket " + socket.url());
+        socket.on("framesent", ({ payload }) => note("sent", payload));
+        socket.on("framereceived", ({ payload }) => note("got", payload));
+        socket.on("close", () => log.push("closed"));
+      });
+      page.on("console", (m) => log.push("console " + m.text()));
+      page.on("pageerror", (e) => log.push("error " + e));
+      await open(address);
+      const editors = page.locator("cf-code-editor textarea");
+      const look = async (when: string) => {
+        log.push("--- " + when);
+        for (const area of await editors.all()) {
+          log.push(
+            await area.evaluate((a: HTMLTextAreaElement) =>
+              JSON.stringify([
+                a.readOnly,
+                a.outerHTML.slice(0, 200),
+                (a.closest("cf-code-editor") ??
+                  (a.getRootNode() as ShadowRoot).host)?.outerHTML.slice(0, 300),
+              ])
+            ),
+          );
+        }
+      };
+      await editors.first().waitFor();
+      await look("shown");
+      await new Promise((resolve) => setTimeout(resolve, 3000));
+      await look("later");
+      await page.getByRole("button", { name: "Notes" }).click();
+      await new Promise((resolve) => setTimeout(resolve, 3000));
+      await look("pressed");
+      console.log("PROBE\n" + log.join("\n"));
+      expect(await editors.count()).toBe(2);
+      expect(
+        await page.locator("cf-code-editor textarea:not([readonly])").count(),
+      ).toBe(2);
+    }));
+}
+
 it("keeps two people in one shared text when one of them reconnects", () =>
   withPatterns(async ({ page, install, open, writer, secondDevice }) => {
     const address = await install(sharedTexts, "root");
