@@ -2432,8 +2432,8 @@ fn a_child_reads_a_field_that_only_its_page_writes() {
 import {UI,pattern,handler,type Default,type PatternState,type PerSession,type Verb,type WriteAuthorizedBy} from '@commonfabric/pattern-language';
 interface Row {name:WriteAuthorizedBy<string,typeof add>}
 interface State {title:POLICY; rows:Default<Row[],[]>}
-const add=handler<{text:string},State>(({text},s)=>{s.title=text;s.rows.push({name:text});});
-interface Part {text:string; rows:Row[]; save:Verb<{text:string}>; presses:PerSession<Default<number,0>>}
+const add=handler<void,State>((_,s)=>{s.title="Pear";s.rows.push({name:"Pear"});});
+interface Part {text:string; rows:Row[]; save:Verb<void>; presses:PerSession<Default<number,0>>}
 const use=handler<void,Part>((_,s)=>{BODY});
 const Memo=pattern((s:PatternState<Part>)=>({
     [UI]:<button onClick={use(s)}>{s.text} {s.rows.length} {s.presses}</button>
@@ -2450,10 +2450,7 @@ export const App=pattern((s:PatternState<State>)=>({
     let several = r#"WriteAuthorizedBy<Default<string,"">,readonly [typeof add]>"#;
     for policy in [one, several] {
         linked(&source(policy, r#"if(s.text==="Pear") s.presses+=1;"#));
-        linked(&source(
-            policy,
-            r#"if(s.text==="Pear") s.save({text:"Plum"});"#,
-        ));
+        linked(&source(policy, r#"if(s.text==="") s.save();"#));
         for (body, field) in [
             (r#"s.text="Plum";"#, "text"),
             (r#"for(const row of s.rows) row.name="Plum";"#, "name"),

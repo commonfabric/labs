@@ -470,11 +470,10 @@ interface Part {
   uses: PerSession<Default<number, 0>>;
 }
 const use = handler<void, Part>((_, s) => { if (s.text === "Pear") s.uses += 1; });
-const eat = handler<void, Part>((_, s) => { if (s.text === "Pear") s.rename({ text: "Core" }); });
 const Memo = pattern((s: PatternState<Part>) => ({
   [UI]: <div>
     <button onClick={use(s)}>Use</button>
-    <button onClick={eat(s)}>Eat</button>
+    <button onClick={() => s.rename({ text: "Core" })}>Eat</button>
     <h4>{`${s.text || "nothing"} ${s.uses}`}</h4>
   </div>,
 }));
