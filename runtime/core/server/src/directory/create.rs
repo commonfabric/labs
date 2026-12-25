@@ -3252,6 +3252,44 @@ async fn settlement_keeps_an_earlier_sorting_subscriber_with_its_hub() -> HostRe
     Ok(())
 }
 
+/// SQLite makes the index of the write-ahead log for whoever opens the database,
+/// which can be while its directory is removed.
+#[test]
+fn the_files_of_a_space_go_while_others_open_its_database() -> HostResult<()> {
+    use commonfabric_core_store::binding::ParkedRead;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let id = [7; 32];
+    let dir = tempfile::tempdir()?;
+    fs::create_dir(dir.path().join("data"))?;
+    let kept = dir.path().join("space.sqlite");
+    Store::open(&kept)?.park()?;
+    let data = layout::prepare(&dir.path().join("data"), id)?;
+    let file = data.join("space.sqlite");
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    let _ = ParkedRead::open(&file);
+                }
+            });
+        }
+        let removals = || -> HostResult<()> {
+            for _ in 0..200 {
+                fs::create_dir(&data)?;
+                fs::copy(&kept, &file)?;
+                std::thread::yield_now();
+                remove_data(dir.path(), id)?;
+                assert_eq!(fs::read_dir(data.parent().unwrap())?.count(), 0);
+            }
+            Ok(())
+        };
+        let removed = removals();
+        done.store(true, Ordering::Relaxed);
+        removed
+    })
+}
+
 #[test]
 fn a_removal_of_an_unfinished_creation_can_stop_after_every_file() -> HostResult<()> {
     let id = [7; 32];
