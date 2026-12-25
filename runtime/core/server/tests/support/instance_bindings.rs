@@ -4493,7 +4493,7 @@ export const Page = pattern((s:PatternState<{{card:InstanceRef<{contract}>}}>)=>
 }
 
 /// Reads frames until one satisfies the test.
-async fn until(reader: &mut Socket, test: impl Fn(&FrameMessage, usize) -> bool) {
+pub(super) async fn until(reader: &mut Socket, test: impl Fn(&FrameMessage, usize) -> bool) {
     loop {
         let bytes = receive(reader).await;
         let (frame, ended) =

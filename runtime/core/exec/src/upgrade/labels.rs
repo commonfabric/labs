@@ -208,26 +208,14 @@ pub(super) fn project(plan: &ExecutablePlan, relation: RelationId, row: &mut Row
         Index::Inverse(i) => def.fields.contains_key(&FieldId(*i)),
         Index::Owner => true,
     });
-    for (id, field) in &def.fields {
-        if row.fields.contains_key(&id.0) || row.field_labels.contains_key(&id.0) {
-            continue;
+    let missing = missing_defaults(plan, relation, |id| {
+        row.fields.contains_key(&id) || row.field_labels.contains_key(&id)
+    })?;
+    for given in missing {
+        if let Some(value) = given.value {
+            row.fields.insert(given.field, value);
         }
-        let Some(default) = field.default else {
-            continue;
-        };
-        let Constant::Value { value, .. } = &plan.constants[default.0 as usize] else {
-            return Err(Error::InvalidGeneration);
-        };
-        let datum = crate::eval::constant_datum(value, &LabelDictionary::new().public());
-        if !matches!(*datum.value, crate::Value::Undefined)
-            || matches!(plan.types[field.ty.ty.0 as usize], TypeDef::Unit)
-        {
-            row.fields.insert(
-                id.0,
-                crate::client::encode_field(plan, field.ty.ty, &datum)?,
-            );
-        }
-        row.field_labels.insert(id.0, 0);
+        row.field_labels.insert(given.field, 0);
     }
     Ok(())
 }
@@ -276,6 +264,41 @@ pub(super) fn existence_rules(
         policies.write_ceiling,
     ];
     ids.into_iter().flatten()
+}
+
+/// The default that a plan declares for a field. A row stores it without a
+/// label (LIFE-6).
+pub struct FieldDefault {
+    pub field: u32,
+    /// A default of `undefined` has no value.
+    pub value: Option<Stored>,
+}
+
+/// The defaults that `plan` declares for the fields that a row lacks.
+pub fn missing_defaults(
+    plan: &ExecutablePlan,
+    relation: RelationId,
+    has: impl Fn(u32) -> bool,
+) -> Result<Vec<FieldDefault>> {
+    let mut missing = vec![];
+    for (id, field) in &plan.relations[&relation].fields {
+        let Some(default) = field.default.filter(|_| !has(id.0)) else {
+            continue;
+        };
+        let Constant::Value { value, .. } = &plan.constants[default.0 as usize] else {
+            return Err(Error::InvalidGeneration);
+        };
+        let datum = crate::eval::constant_datum(value, &LabelDictionary::new().public());
+        let value = if !matches!(*datum.value, crate::Value::Undefined)
+            || matches!(plan.types[field.ty.ty.0 as usize], TypeDef::Unit)
+        {
+            Some(crate::client::encode_field(plan, field.ty.ty, &datum)?)
+        } else {
+            None
+        };
+        missing.push(FieldDefault { field: id.0, value });
+    }
+    Ok(missing)
 }
 
 pub(super) fn declaration(

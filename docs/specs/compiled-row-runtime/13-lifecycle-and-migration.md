@@ -438,6 +438,20 @@ that space's queue.
   holds one layout of the pattern's relations and one set of its handlers.
   This is not built for an instance that another instance creates. It keeps
   the plan that it was created with when its lineage is saved.
+  Where such an instance runs an earlier plan, the tables of the lists that
+  both plans declare have the fields and the indexes of the installed one. The
+  instance does not see a field that only the installed plan has. A row that
+  it changes keeps the value and the label of such a field. A row that it adds
+  has the default without a label, as a row that the save converted (LIFE-6),
+  and each read adds the readers that the plan declares for the field. An event
+  that would add a row without a value for a required field is refused with
+  `unavailable`. A field that the save removed has the default of the earlier
+  plan in every row. What the instance writes there is dropped, and the
+  server's log names the field. A removed field without such a default is
+  unavailable. A view then shows the rest of the row (VIEW-79), and an event
+  whose handler takes the row whole is refused. Where a table lacks an index
+  that the earlier plan declares, the instance reads the rows without it. It
+  never reads an index with another key.
 - **LIFE-16.** An upgrade of a space that holds real data is first run on a
   branch or on a writable copy, following
   [the rehearsal procedure](../../development/space-clone-rehearsal.md).
@@ -1057,6 +1071,8 @@ an outcome, a retry key, and a place in the batch log
   holds, each handler input, an empty value, and each text-matching rule of
   the original.
 - **T-LIFE-10. Migration cases.** Each case in the migration table passes.
+  After each save that adds or removes a field, an instance that still runs the
+  earlier plan shows its rows, and its handlers change and add some (LIFE-15).
 - **T-LIFE-11. Tools.** A tool's session reads only what its principal may
   read. A write by a tool has an ingress identifier and an outcome. The
   inspector's output for a space equals what the server reads for an
