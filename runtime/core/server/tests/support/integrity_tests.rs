@@ -140,3 +140,40 @@ async fn each_viewer_finds_the_rows_that_they_wrote() {
         }
     }
 }
+
+/// An optional field without a value has no author. That makes the answer for the
+/// whole row false, and does not change the answer for another field.
+#[tokio::test]
+async fn an_empty_optional_field_has_no_claim() {
+    const EMPTY: bool = false;
+    let line = "interface Line {text:AuthoredByCurrentUser<WriteAuthorizedBy<string,typeof add>>}";
+    let two = r#"
+type Writers = readonly [typeof add,typeof full];
+type Written = AuthoredByCurrentUser<WriteAuthorizedBy<string,Writers>>;
+interface Line {text:Written;note?:Written}"#;
+    let full = r#"
+const full = handler<{text:string},State>(({text},s)=>{s.lines.push({text,note:text});});
+export const Page"#;
+    assert!(BOARD.contains(line));
+    let source = BOARD
+        .replace(line, two)
+        .replace("export const Page", full)
+        .replace("add:add(s),", "add:add(s),full:full(s),");
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let lock = PlanLock::new(hex::encode([100; 32])).unwrap();
+    let lock = save_with(&mut owner, space, &source, 1, lock).await;
+    let app = instance(&mut owner, space, &lock, 2, &[]).await;
+    call(&mut owner, app, "add", 3, texts(&[("text", "short")])).await;
+    call(&mut owner, app, "full", 4, texts(&[("text", "long")])).await;
+    let (_, shown) = Tab::open(&server, "Page", app, &lock).await;
+    for (text, shows) in [
+        ("mine long", true),
+        ("yes long", true),
+        ("mine short", EMPTY),
+        ("yes short", true),
+    ] {
+        assert_eq!(paints(&shown, text), shows, "{text}");
+    }
+}

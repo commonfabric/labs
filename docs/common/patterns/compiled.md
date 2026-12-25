@@ -1998,13 +1998,15 @@ pattern can treat other values differently instead of losing them. With
 page shows who wrote a text:
 `{hasIntegrity<Author>(note.text) ? "You wrote this" : "From somebody else"}`.
 Call it in the body of a pattern or a handler. A row or a record has the claim
-if each of its fields does, so a field without a value makes the answer false.
-Test the rows of a list one by one:
-`s.notes.filter((note) => hasIntegrity<Author>(note))`. A list of rows, and a
-record with a row in a field, are not supported yet. Their references tell who
-chose the row and not who wrote it. Test the row itself instead. The answer is
-as private as the value, so a handler cannot store the answer about a private
-text in a public field.
+if each of its fields does. An optional field without a value has no claim, so a
+row with one is not found by
+`s.notes.filter((note) => hasIntegrity<Author>(note))`. Test the fields that
+matter instead: `s.notes.filter((note) => hasIntegrity<Author>(note.text))`.
+
+`hasIntegrity` does not support a list of rows or a record with a row in a field
+yet. Their references tell who chose the row and not who wrote it. Test the row
+itself. The answer is as private as the value, so a handler cannot store the
+answer about a private text in a public field.
 
 The compiler [checks handler flows](../../specs/compiled-row-runtime/03-compiler-and-plan.md#static-flow-checking)
 by default. If the compiler can establish that a write fails on every path
