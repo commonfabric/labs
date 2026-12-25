@@ -228,12 +228,30 @@ export interface Suite {
   sourcesOf?(unit: Unit): readonly string[];
 
   /**
+   * How many steps each unit is from a change to `changed` through what the
+   * unit is built from, for a suite whose units are built from more than the
+   * files `sourcesOf` declares, as a Rust test is from the crates it uses. A
+   * unit the change does not reach so is absent. This makes no unit
+   * mandatory: `deno task test-gap` reads it, to find the tests that a pull
+   * request leaves out.
+   */
+  stepsFrom?(changed: ReadonlySet<string>): ReadonlyMap<Unit, number>;
+
+  /**
+   * The shell commands that run every test of `units` without the lanes, in
+   * order, each from the repository root, for a suite that has them. `deno
+   * task test-gap` prints them for the units that it names and does not run.
+   */
+  byHand?(units: readonly Unit[]): readonly string[];
+
+  /**
    * The repository files `test`, one of the tests of `unit`, is written in,
    * for a suite whose units hold tests written in different files, as a
    * Rust target's tests are written in its modules' files. A change
    * touching such a unit makes mandatory only its tests written in a file
-   * the change names. Absent, a change touching a unit makes all its tests
-   * mandatory.
+   * the change names, unless `unitsForChange` maps the change onto the unit,
+   * which makes all its tests mandatory. Absent, a change touching a unit
+   * makes all its tests mandatory.
    */
   filesOfTest?(unit: Unit, test: TestIdentity): readonly string[];
 

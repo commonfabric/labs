@@ -319,6 +319,7 @@ impl Trees {
                     }
                     Change::ListMove { list, .. }
                     | Change::ListRemove { list, .. }
+                    | Change::ListReason { list, .. }
                     | Change::Rekey { list, .. } => id(explicit(&mut list.instance))?,
                     Change::Refused { .. }
                     | Change::Baseline
@@ -519,7 +520,7 @@ impl<'a> Library<'a> {
                 let TypeDef::Row { fields } = &parent.types[def.row_type.0 as usize] else {
                     return Err(Refusal::InvalidInput);
                 };
-                let Some(output) = delivered.get(&(def.query, slot)) else {
+                let Some(Ok(output)) = delivered.get(&(def.query, slot)) else {
                     continue;
                 };
                 for row in &output.rows {
@@ -682,7 +683,8 @@ impl render::Snapshot for Library<'_> {
             {
                 for (&id, field) in &row.fields {
                     let ty = &relation.fields.get(&id).ok_or(Refusal::InvalidInput)?.ty;
-                    if !valid_input(plan, ty, field) {
+                    // A value that the row lacks fails only where it is used.
+                    if !field.failed() && !valid_input(plan, ty, field) {
                         return Err(Refusal::InvalidInput);
                     }
                 }

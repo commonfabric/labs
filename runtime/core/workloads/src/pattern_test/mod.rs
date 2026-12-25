@@ -387,7 +387,12 @@ impl Runner<'_> {
                         target.instance,
                         handler,
                         arg,
-                        review.as_ref().map(gesture::Surface::Named),
+                        match &review {
+                            Some(review) => {
+                                execution::Cause::Reviewed(gesture::Surface::Named(review))
+                            }
+                            None => execution::Cause::Verb,
+                        },
                     )?
                 };
                 match (outcome, &result) {

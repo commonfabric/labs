@@ -11,8 +11,8 @@ use fluent_uri::{Uri, UriRef};
 use harness_loop::{BoxFuture, Call, Canceled, Fault, Opening, Provider};
 use harness_records::{
     Boundary, CallId, Class, Content, DescribedTool, Destination, Digest, Disposition, EffectClass,
-    Health, IngestSource, ModelView, ProviderEntry, ProviderSource, RunsIn, Span, StatedOrigin,
-    Timestamp, ToolDescriptor, ToolEffect, ToolName, ToolOutcome, TrustKind,
+    Health, IngestSource, ModelView, ProviderEntry, ProviderSource, RunsIn, SourceRead, Span,
+    StatedOrigin, Timestamp, ToolDescriptor, ToolEffect, ToolName, ToolOutcome, TrustKind,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -101,6 +101,8 @@ async fn fetch(
                 media,
                 text,
             } => {
+                let digest = Digest::of(text.as_bytes());
+                let page = SourceRead::page(current.clone(), digest.clone());
                 let origin = StatedOrigin {
                     origin: IngestSource::UrlFetch {
                         url,
@@ -110,7 +112,7 @@ async fn fetch(
                     received_at: OffsetDateTime::now_utc()
                         .format(&Rfc3339)
                         .map_err(|_| Error::Network)?,
-                    value_digest: Digest::of(text.as_bytes()),
+                    value_digest: digest,
                 };
                 let mut outcome = ToolOutcome::of(if (200..300).contains(&status) {
                     Disposition::Ok
@@ -120,6 +122,7 @@ async fn fetch(
                         correctable: (400..500).contains(&status),
                     }
                 });
+                outcome.sources = vec![page];
                 outcome.origin = Some(origin);
                 outcome.raw = Some(Content::Inline(
                     json!({"status":status,"media":media,"text":text}),

@@ -1061,6 +1061,14 @@ fn audit_checks_the_provider_effect_and_reason_of_each_call() {
         (
             json!({}),
             vec![(
+                "/body/raw/outcome/sources",
+                json!([{"kind":"page","url":"https://mill.example/","digest":"0".repeat(64),"whole":true}]),
+            )],
+            "TOOL-6: list of sources",
+        ),
+        (
+            json!({}),
+            vec![(
                 "/body/record/outcome/view/cut",
                 json!({"shown_bytes":3,"whole_bytes":5}),
             )],

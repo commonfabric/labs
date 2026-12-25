@@ -443,6 +443,35 @@ the meaning. In summary:
   another one is a new value too, and each field keeps what it had. A constant
   chosen by a condition has no author either, also where a person wrote what
   the condition reads.
+- **LABEL-117.** An array, a record, a `Map`, a `Set`, or an optional value that
+  a function makes has a label of its own, and each value in it keeps the label
+  it came with.
+  The container's own label covers how many values it holds and where they
+  are. It carries the labels of what decided that: the position given to
+  `list[i] = value`, the positions given to `fill`, the position and the count
+  given to `splice`, the key of a `Map`, and each value of a `Set`, which leaves
+  out a value that it holds already. The branch label covers a change under a
+  condition (LABEL-30). So `own.push(text)` leaves `own.length` public if `text`
+  is private, and `if (text === "x") own.push("a")` makes it private.
+  - A use of the whole container carries the label of everything in it at that
+    moment. Examples are a text from `join` or `JSON.stringify`, a stored field,
+    an argument of an event, and an argument of a new instance. An array inside
+    a record counts with what it holds then, not with what it held when the
+    record was made.
+  - What a view shows has the label of everything that was read for it, not only
+    of its result. A page that counts such an array is still refused for a
+    person who may not read an element.
+  - A value that is too deep to go into another fails with the label of
+    everything in it and of everything that the function has read. An element
+    that `pop`, `shift` or `list[i] = value` took away can still count toward
+    the depth ([open questions](#open-questions)).
+  - A value that is added takes away the container's own integrity that it does
+    not have too.
+  - CFC §8.5.6.1 keeps the confidentiality of a container's members apart from
+    that of its structure. This label is narrower than the join of all that the
+    function read, which §8.9.1 allows to a trusted implementation: the
+    interpreter in the core, which gives each operation its explicit inputs
+    (§8.9.1.2).
 - **LABEL-31.** Ending a branch's contribution where the branch ends is a
   narrowing, and this design has none (PLAN-40). A list of the values the
   arms assign is not enough to make one sound: an arm that returns, faults,
@@ -598,9 +627,12 @@ timing the engine reports, and an audit record.
   session that acts for a principal is the delegate's (LABEL-112), and an
   `ExternalIngest` atom that the server mints at the upload, bound to the
   hash, with the upload as its channel and the space as its audience, as the
-  atom registry of the CFC specification defines that atom. Stored, the
-  reference has the label of the field that holds it, joined with what
-  flowed into the write, and the bytes are released only as that value is
+  atom registry of the CFC specification defines that atom. A stored
+  reference can say that a server downloaded the file from a web address that
+  somebody gave. Its channel is then `picture-address`, which does not say
+  from where. A server reads such a reference, and none writes one yet.
+  Stored, the reference has the label of the field that holds it, joined with
+  what flowed into the write, and the bytes are released only as that value is
   (EFFECT-59). The media type and the size carry the reference's label. The
   same bytes held by two fields are released under each field's label apart,
   and whether one exists is not observable through the other (EFFECT-57).
@@ -1496,6 +1528,14 @@ proposed.
   an owner may fetch it, and the row above asks for the ruling. Whether
   the principal that saved the plan may also fetch it, where that
   principal is no longer an owner, is not proposed.
+- **What the limit of 32 levels tells.** A function that nests a value close to
+  the limit (CORE-72) goes on if the value fits and fails if it does not. What
+  is nested in the value decides that, and a run that goes on does not carry its
+  label. A run that fails lacks the label of an element that is gone and that
+  the function never read. So a pattern written for this purpose can tell one
+  bit about a private value. A limit on the depth of the types would tell
+  nothing. The verifier admits types of up to 48 levels today, and whether a
+  value can be deeper than its type is not examined.
 - **Which kinds of atom are kept as they are.** LABEL-62 names exchange
   units. Whether other kinds belong in the kernel's table, and how often
   two labels of one class then get two identifiers in the pattern corpus,

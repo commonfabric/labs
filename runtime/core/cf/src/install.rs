@@ -53,6 +53,11 @@ fn describe_refusal(reply: &mut Value, json_only: bool) {
             reply["class"] = json!("incompatible");
             "Incompatible upgrade. The installed source is unchanged."
         }
+        (Some("refused"), Some("guard"), _) if reply["unanswered"].is_string() => {
+            "Revision mismatch. An earlier try of this save got no answer, and the server can no \
+             longer say what became of it. The installed source can be yours: compare it with your files. \
+             `cf lineages` and `cf source` show it."
+        }
         (Some("refused"), Some("guard"), _) if reply["revision"].is_u64() => {
             "Revision mismatch. The installed source is unchanged."
         }
@@ -65,6 +70,23 @@ fn describe_refusal(reply: &mut Value, json_only: bool) {
     if !json_only {
         eprintln!("{message}");
     }
+}
+
+/// The error of a save. One without an answer says how to find out more.
+fn unanswered(error: Box<dyn std::error::Error + Send + Sync>) -> Failure {
+    let mut reply = crate::failure(error);
+    // The same command gets no other answer once the session has lost its rights.
+    let closing = reply["status"] == "closing" && reply["reason"] != "authority";
+    if reply["status"] == "unreachable" || closing {
+        let message = reply["message"]
+            .as_str()
+            .unwrap_or("The server closed the session");
+        reply["message"] = json!(format!(
+            "{message}. The save can still have been installed. Repeat the same command to get its \
+             result."
+        ));
+    }
+    Failure(reply)
 }
 
 /// The local refusal of a save whose source has no recorded revision. The
@@ -154,19 +176,21 @@ pub async fn save(client: &mut Client, cli: &Cli, args: &Install) -> Result<Valu
             if args.watch {
                 previous = Some(bundle.modules.clone());
             }
-            let mut result = crate::source::save(
-                client,
-                &space,
-                Save {
-                    condition: revision.map_or(Condition::First, Condition::Revision),
-                    edits: args.rename.iter().chain(&args.retire).cloned().collect(),
-                    update_lock: lock.is_some() && (args.update_lock || args.watch),
-                    bundle,
-                    check,
-                    event_id: event_id(cli)?,
-                },
-            )
-            .await?;
+            let save = Save {
+                condition: revision.map_or(Condition::First, Condition::Revision),
+                edits: args.rename.iter().chain(&args.retire).cloned().collect(),
+                update_lock: lock.is_some() && (args.update_lock || args.watch),
+                bundle,
+                check,
+                event_id: event_id(cli)?,
+            };
+            // A caller that names the event decides itself what to send again.
+            let mut result = if cli.event_id.is_some() || check || revision.is_none() {
+                crate::source::save(client, &space, save).await?
+            } else {
+                let result = crate::source::save_again(client, &space, save).await;
+                result.map_err(unanswered)?
+            };
             describe_refusal(&mut result, args.json);
             if result["status"] == "committed" && !check && (path.is_some() || args.watch) {
                 let text = result["lock"].as_str().ok_or("Missing committed lock")?;

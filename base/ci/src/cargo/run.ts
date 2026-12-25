@@ -164,7 +164,20 @@ interface Build {
    * the units it may serve: those of its own package, or those a build step
    * was run for.
    */
-  started: { executable: string; serves: ReadonlySet<string> }[];
+  started: Program[];
+}
+
+/** A binary that a build wrote to run as itself. */
+interface Program {
+  executable: string;
+  serves: ReadonlySet<string>;
+
+  /**
+   * Another link to the binary as the build left it, where the batch measures
+   * anything. A later build, by the plan or by a test, can put a different
+   * binary at `executable`.
+   */
+  kept?: string;
 }
 
 /** One test a batch accounts for. */
@@ -225,9 +238,12 @@ const SIGNAL_NUMBERS = { SIGINT: 2, SIGTERM: 15 } as const;
  * script: a POSIX shell such as dash drops each variable whose name is not
  * one of its own, and Cargo names a binary an integration test starts in
  * such a variable, `CARGO_BIN_EXE_<name>`, whose name may hold a hyphen.
+ * A test that builds for wasm uses it too, and no toolchain has a profiler
+ * runtime for that target.
  */
 const WRAPPER = "#!/usr/bin/env perl\n" +
-  'exec { $ARGV[0] } @ARGV, "-C", "instrument-coverage"\n' +
+  "my $wasm = grep { /^wasm32-/ } @ARGV;\n" +
+  'exec { $ARGV[0] } @ARGV, $wasm ? () : ("-C", "instrument-coverage")\n' +
   '  or die "cannot run $ARGV[0]: $!\\n";\n';
 
 /** The variable a loader searches for libraries in, as Cargo sets it. */
@@ -271,6 +287,10 @@ class Batch {
    * its working directory, which for most is in the checkout.
    */
   #unmeasured: string | undefined;
+
+  /** The links `#keep()` made, by the file each names, and their directory. */
+  readonly #kept = new Map<string, string>();
+  #keptIn: string | undefined;
 
   /** How the batch runs a command to completion, as an `Exec` does. */
   readonly #exec: Exec = async (command, args, options = {}) => {
@@ -344,6 +364,10 @@ class Batch {
       }
     } catch (error) {
       if (this.#stopped === undefined) throw error;
+    } finally {
+      if (this.#keptIn !== undefined) {
+        await Deno.remove(this.#keptIn, { recursive: true });
+      }
     }
     if (this.#stopped !== undefined) return 128 + SIGNAL_NUMBERS[this.#stopped];
     const { passed, failed, skipped } = this.#tally;
@@ -422,7 +446,7 @@ class Batch {
       cwd: this.#plan.workspace,
       env: {
         ...this.#plan.env,
-        ...(wrapper === undefined ? {} : { RUSTC_WORKSPACE_WRAPPER: wrapper }),
+        ...instrumented(wrapper),
       },
       stderr: "inherit",
     });
@@ -543,7 +567,7 @@ class Batch {
       ...features.length === 0 ? [] : ["--features", features.join(",")],
       ...this.#plan.cargoArgs,
     ];
-    const started: Build["started"] = [];
+    const started: Program[] = [];
     // The binaries a build step makes are started by the tests, so the
     // native libraries their build scripts named are searched for too.
     const linked: string[] = [];
@@ -563,7 +587,13 @@ class Batch {
       for (const directory of messages.linked) linked.push(directory);
       const serves = new Set(step.units);
       for (const { executable } of messages.artifacts) {
-        started.push({ executable, serves });
+        started.push({
+          executable,
+          serves,
+          ...wrapper === undefined
+            ? {}
+            : { kept: await this.#keep(executable, toolchain) },
+        });
       }
     }
     // Each kind and name once: two targets of one name in two packages are
@@ -582,14 +612,42 @@ class Batch {
     }
     const build = builtFrom(this.#plan.targets, messages, exited, {
       CARGO: cargo,
+      // A program that a test builds itself is instrumented too, so the report
+      // can read it where the batch built one there before.
+      ...instrumented(wrapper),
       ...rustupToolchain(toolchain.sysroot),
       ...this.#searchPath(
         { ...messages, linked: [...linked, ...messages.linked] },
         toolchain,
       ),
     });
+    if (wrapper !== undefined) {
+      for (const program of build.started) {
+        program.kept = await this.#keep(program.executable, toolchain);
+      }
+    }
     for (const step of started) build.started.push(step);
     return build;
+  }
+
+  /**
+   * Links to `executable` as it is now, for the coverage report, and returns
+   * the link's path. Cargo replaces a binary by removing it, so the link goes
+   * on naming this one. It is in the target directory, because no link reaches
+   * across file systems, or across two mounts of one.
+   */
+  async #keep(executable: string, toolchain: Toolchain): Promise<string> {
+    const { ino, dev } = await Deno.stat(executable);
+    const known = this.#kept.get(`${dev}/${ino}`);
+    if (known !== undefined) return known;
+    this.#keptIn ??= await Deno.makeTempDir({
+      dir: toolchain.targetDirectory,
+      prefix: "kept-programs-",
+    });
+    const kept = path.join(this.#keptIn, String(this.#kept.size));
+    await Deno.link(executable, kept);
+    this.#kept.set(`${dev}/${ino}`, kept);
+    return kept;
   }
 
   /**
@@ -791,8 +849,13 @@ class Batch {
         if (units.includes(target.unit)) objects.add(executable);
       }
       if (objects.size === 0) continue;
-      for (const { executable, serves } of build.started) {
-        if (units.some((unit) => serves.has(unit))) objects.add(executable);
+      for (const { executable, serves, kept } of build.started) {
+        // A batch that measures anything kept every program.
+        if (kept === undefined || !units.some((unit) => serves.has(unit))) {
+          continue;
+        }
+        objects.add(kept);
+        if (await replaced(executable, kept)) objects.add(executable);
       }
       const written: string[] = [];
       for (const unit of units) {
@@ -838,6 +901,24 @@ function rustupToolchain(sysroot: string): Record<string, string> {
   return path.basename(path.dirname(sysroot)) === "toolchains"
     ? { RUSTUP_TOOLCHAIN: path.basename(sysroot) }
     : {};
+}
+
+/**
+ * Whether `executable` is there and is another file than `kept`. A test that
+ * was stopped while Cargo built can leave none.
+ */
+async function replaced(executable: string, kept: string): Promise<boolean> {
+  if (!await exists(executable, { isFile: true })) return false;
+  const [now, before] = await Promise.all([
+    Deno.stat(executable),
+    Deno.stat(kept),
+  ]);
+  return now.ino !== before.ino || now.dev !== before.dev;
+}
+
+/** What makes Cargo instrument the workspace's crates, where there is a wrapper. */
+function instrumented(wrapper: string | undefined): Record<string, string> {
+  return wrapper === undefined ? {} : { RUSTC_WORKSPACE_WRAPPER: wrapper };
 }
 
 /**
