@@ -167,7 +167,7 @@ firings with no session-event ancestor).
   timeout, so none is lost because the space was busy at its deadline. Where a
   turn runs the events of several responses or of a rule, one publication shows
   their commits together, so the pages that show them are computed once. A commit
-  waits for this at most 50 ms and the commit that is running then. The pages see
+  waits for this at most 50 ms and the step that is running then. The pages see
   the commits in the order in which they were stored. The event of a single
   response is published at once. If a rule of another space reads this one, each
   commit has its own publication, which names the person who caused it.

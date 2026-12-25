@@ -443,8 +443,7 @@ fn rows_can_share_a_value_computed_from_a_list() {
     tasks.insert(1, PUBLIC, "a", None);
     assert_eq!(send(&mut tasks).unwrap().events.len(), 1);
     tasks.insert(2, PUBLIC, "z", None);
-    let sent = send(&mut tasks);
-    assert!(sent.is_err() || sent.unwrap().events.is_empty());
+    assert!(send(&mut tasks).is_err());
 }
 
 /// The rows do not repeat the shared work, and it has the fuel of one row.

@@ -48,14 +48,30 @@ impl Live {
         Ok(!spaces.is_empty())
     }
 
-    /// Shows a commit in `instance` to the pages that read it.
-    pub(in crate::directory) fn publish_response(&mut self, instance: SpaceId) -> HostResult<()> {
+    /// Counts a commit in `instance` that an evaluation makes. Where publications
+    /// are not collected, the caller publishes after the evaluation.
+    pub(super) fn publish_commit(&mut self, instance: SpaceId) -> HostResult<()> {
+        match self.application.unpublished {
+            Some(_) => self.publish_response(instance),
+            None => Ok(()),
+        }
+    }
+
+    /// Shows the commits in `instance` that an evaluation made, unless
+    /// [`Self::publish_commit`] has counted them.
+    pub(super) fn publish_evaluation(&mut self, instance: SpaceId) -> HostResult<()> {
+        match self.application.unpublished {
+            Some(_) => self.publish_due(),
+            None => self.publish_now(instance),
+        }
+    }
+
+    /// Publishes the commits that have waited for the limit.
+    pub(super) fn publish_due(&mut self) -> HostResult<()> {
         let Some(waiting) = &mut self.application.unpublished else {
-            return self.publish_now(instance);
+            return Ok(());
         };
-        waiting.instances.insert(instance);
-        let since = *waiting.since.get_or_insert_with(Instant::now);
-        if since.elapsed() < waiting.limit {
+        if (waiting.since).is_none_or(|since| since.elapsed() < waiting.limit) {
             return Ok(());
         }
         waiting.since = None;
@@ -63,5 +79,15 @@ impl Live {
             self.publish_now(instance)?;
         }
         Ok(())
+    }
+
+    /// Shows a commit in `instance` to the pages that read it.
+    pub(in crate::directory) fn publish_response(&mut self, instance: SpaceId) -> HostResult<()> {
+        let Some(waiting) = &mut self.application.unpublished else {
+            return self.publish_now(instance);
+        };
+        waiting.instances.insert(instance);
+        waiting.since.get_or_insert_with(Instant::now);
+        self.publish_due()
     }
 }

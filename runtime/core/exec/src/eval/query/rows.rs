@@ -86,7 +86,7 @@ impl Evaluator<'_> {
         let list = list.take_while(|(key, _)| key.relation == steps.relation);
         let list = list.filter(|(key, _)| self.in_scope(key));
         let prepared = read.prepare(query, steps, list.clone().next().is_none());
-        let prepared = prepared.map_err(|refusal| read.refused(refusal))?;
+        let mut prepared = prepared.map_err(|refusal| read.refused(refusal))?;
         let shared = read.observation.clone();
         let mut common = Common::new(&shared, read.labels)?;
         let mut circles = [Vec::new(), Vec::new()];
@@ -110,7 +110,7 @@ impl Evaluator<'_> {
                 read.fuel = Fuel::new(budget);
                 let result = read.scan_row(key, row, true).and_then(|row| {
                     read.charge(1)?;
-                    read.steps(row, &prepared)
+                    read.steps(row, &mut prepared)
                 });
                 match result.map_err(|refusal| read.refused(refusal)) {
                     Ok(()) => done(key.id, Ok(read.observation.clone()), read.labels),
@@ -142,13 +142,23 @@ impl<'a> Read<'a, '_> {
     ) -> Result<Vec<Step<'a>>, Refusal> {
         let query = &self.evaluator.plan().queries[&id];
         let (params, _) = self.parameters(id, query, &[])?;
-        self.scope_legacy_guards(query, &node_uses(query))?;
+        let demand = node_uses(query);
+        self.scope_legacy_guards(query, &demand)?;
         let mut lists = vec![Vec::new(); query.nodes.len()];
         if !is_empty {
             for node in &steps.shared {
                 let at = node.0 as usize;
                 self.charge(1)?;
                 let rows = self.node(id, query, &query.nodes[at], &lists, &params, None)?;
+                let references = matches!(
+                    self.evaluator.plan.types[query.nodes[at].row_type.0 as usize],
+                    TypeDef::Reference {
+                        kind: RefKind::RowRef { .. }
+                    }
+                );
+                if rows.len() > MAX_ELEMENTS && !demand[at].windowed && !references {
+                    return Err(self.bound(Limit::Elements, MAX_ELEMENTS as u64));
+                }
                 self.charge(rows.len())?;
                 lists[at] = rows;
             }
@@ -184,12 +194,17 @@ impl<'a> Read<'a, '_> {
     }
 
     /// Runs the steps for `row` until a filter leaves it out.
-    fn steps(&mut self, mut row: OutputRow, steps: &[Step<'_>]) -> Result<(), Refusal> {
+    fn steps(&mut self, mut row: OutputRow, steps: &mut [Step<'_>]) -> Result<(), Refusal> {
         for step in steps {
             let mut output = Vec::new();
             let arguments = (&step.arguments[..], &step.guarded[..], &step.inputs);
             self.charge(1)?;
             self.transform_row(step.operator, &row, arguments, &mut output)?;
+            // Only the row changes after the first call. Checking a large array
+            // again would cost its length for every row.
+            if step.guarded.len() != step.arguments.len() {
+                step.guarded = (0..step.arguments.len()).collect();
+            }
             // Only the last step can return several rows.
             let Some(next) = output.pop() else {
                 return Ok(());

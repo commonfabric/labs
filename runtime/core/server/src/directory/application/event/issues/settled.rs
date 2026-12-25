@@ -6,7 +6,7 @@ use commonfabric_core_exec::issues::Turn;
 use commonfabric_core_store::log::{PlaneRecord, read_batch};
 
 /// The batches that one check reads before it evaluates the query instead.
-const LIMIT: u64 = 64;
+const LIMIT: u64 = 256;
 
 /// The rules that one space remembers. Forgetting them costs an evaluation.
 const ENTRIES: usize = 4096;
@@ -54,10 +54,14 @@ struct Rows {
     after: After,
     /// The rows that each cause still has to evaluate.
     rounds: BTreeMap<Cause, Round>,
-    /// Rows that the next evaluation takes, whatever causes it: a person can
-    /// become able to read a row without a change to it, and the key of a request
-    /// is final only once it is sent.
+    /// Rows that the next evaluation takes, whatever causes it, because a person
+    /// can become able to read a row without a change to it.
     again: BTreeSet<Id>,
+    /// Rows with a request that is not sent. The key of a request is final only
+    /// once it is sent.
+    unsent: BTreeSet<Id>,
+    /// The time in milliseconds from which an evaluation takes them.
+    send_at: u64,
     /// The relations of responses, and the rows that looked up each response.
     responses: (BTreeSet<RelationId>, BTreeMap<Id, BTreeSet<Id>>),
     /// The time in milliseconds at which the next turn of a round may start.
@@ -113,6 +117,8 @@ pub(super) struct Taken {
     pub responses: BTreeMap<Id, BTreeSet<Id>>,
     /// The rows that any later evaluation has to take again.
     pub again: BTreeSet<Id>,
+    /// The rows with a request that had no answer and was not sent before.
+    pub unsent: BTreeSet<Id>,
     pub elapsed: std::time::Duration,
 }
 
@@ -349,6 +355,11 @@ impl Live {
         if is_new && rows.rounds.len() >= ROUNDS {
             return Ok(everything);
         }
+        let round = rows.rounds.get(&cause);
+        let short = round.is_none_or(|round| {
+            let unreached = round.unreached.as_ref();
+            unreached.is_some_and(BTreeSet::is_empty)
+        });
         if known {
             // The last change of a row decides whose event it is.
             for (_, round) in rows.rounds.iter_mut().filter(|(other, _)| **other != cause) {
@@ -363,10 +374,10 @@ impl Live {
             }
             rows.responses.1.clear();
             rows.again.clear();
+            rows.unsent.clear();
             settled.relations = None;
         }
         let round = (rows.rounds.entry(cause)).or_insert_with(|| Round::new(writer));
-        let short = round.unreached.as_ref().is_some_and(BTreeSet::is_empty);
         if !known || is_new && resumes.is_some() {
             round.unreached = None;
         }
@@ -379,6 +390,9 @@ impl Live {
         if first {
             found.append(&mut round.held);
             found.append(&mut rows.again);
+            if time >= rows.send_at {
+                found.append(&mut rows.unsent);
+            }
         }
         let turn = if takes {
             let unreached = round.unreached.replace(BTreeSet::new());
@@ -483,6 +497,8 @@ impl Live {
             after: Default::default(),
             rounds: BTreeMap::new(),
             again: BTreeSet::new(),
+            unsent: BTreeSet::new(),
+            send_at: 0,
             responses: Default::default(),
             resume_at: 0,
         });
@@ -492,6 +508,10 @@ impl Live {
             rows.responses.1.entry(response).or_default().extend(asked);
         }
         rows.again.extend(taken.again);
+        if !taken.unsent.is_empty() {
+            rows.unsent.extend(taken.unsent);
+            rows.send_at = 0;
+        }
         // A short turn for a few rows does not end the pause after a long one.
         rows.resume_at = rows.resume_at.max(self.issue_now() + pause);
         let round = (rows.rounds.entry(cause)).or_insert_with(|| Round::new(writer));
@@ -501,6 +521,53 @@ impl Live {
         let person = personal.then_some(writer.actor);
         self.remember((instance, rule, person), settled);
         Ok(())
+    }
+
+    /// Notes from which time on more requests of `rule` can be sent, or that the
+    /// requests of the rows `asked` are all sent.
+    pub(super) fn wait_for_rate(
+        &mut self,
+        (instance, rule, actor): ([u8; 32], RuleId, PrincipalId),
+        asked: &BTreeSet<Id>,
+        held: Option<u64>,
+    ) {
+        for person in [None, Some(actor)] {
+            let settled = self
+                .application
+                .settled_rules
+                .get_mut(&(instance, rule, person));
+            if let Some(rows) = settled.and_then(|settled| settled.rows.as_mut()) {
+                match held {
+                    Some(at) => rows.send_at = at,
+                    None => rows.unsent.retain(|row| !asked.contains(row)),
+                }
+            }
+        }
+    }
+
+    /// Leaves the rows that `cause` still had to take to the next evaluation,
+    /// because the cause ends and its person may not send the events.
+    pub(super) fn abandon_turns(&mut self, instance: Option<[u8; 32]>, cause: Cause) {
+        self.application.settled_rules.retain(|(id, ..), settled| {
+            let Some(rows) = &mut settled.rows else {
+                return true;
+            };
+            if instance.is_some_and(|instance| *id != instance) {
+                return true;
+            }
+            let Some(round) = rows.rounds.remove(&cause) else {
+                return true;
+            };
+            rows.again.extend(round.held);
+            match round.unreached {
+                Some(unreached) => {
+                    rows.again.extend(unreached);
+                    true
+                }
+                // The next evaluation takes the whole list.
+                None => false,
+            }
+        });
     }
 
     /// Keeps the rows of `listed` with an event over its allowance for `cause`.
@@ -568,6 +635,7 @@ impl Live {
         };
         let rows = settled?.rows.as_ref()?;
         owed.extend(&rows.again);
+        owed.extend(&rows.unsent);
         for round in rows.rounds.values() {
             owed.extend(round.unreached.as_ref()?);
             owed.extend(&round.held);

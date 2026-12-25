@@ -914,7 +914,8 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   evaluates the rows whose event it can change. These are the rows that it
   wrote, and the rows whose `once` call or model request it answered. A row that
   the writer may not read is evaluated again after every commit, because the
-  writer can become able to read it. A commit evaluates all rows if it changes
+  writer can become able to read it. A row whose model request waits for the
+  rate limit is evaluated again when the next requests can be sent. A commit evaluates all rows if it changes
   anything else that the query reads, such as a single value or a row that rows
   of the collection refer to. It also evaluates all rows where a clock, a wish
   or another instance can change an event. Where a row can refer to another row

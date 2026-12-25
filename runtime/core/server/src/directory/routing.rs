@@ -16476,7 +16476,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         // Compares each evaluation with that of the whole list.
         crate::exec_core::cursor::CHECKS.set(true);
         let own = "s.greeting";
-        for (steps, shared, alone) in [
+        for (steps, value, alone) in [
             (".filter(task=>task.text!==s.greeting)", own, true),
             (
                 ".toSorted((a,b)=>a.text<b.text?-1:1).slice(0,3)",
@@ -16507,7 +16507,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
  return {add:add(s),edit:edit(s),remove:remove(s),greet:greet(s),write:write(s),send,
  tasks:s.tasksSTEPS.map(task=>({pending:once(send,{text:`${SHARED} ${task.text}`},task.text).pending}))};
 });"#;
-            let code = code.replace("STEPS", steps).replace("SHARED", shared);
+            let code = code.replace("STEPS", steps).replace("SHARED", value);
             let space = RuleSpace::install(&directory, &first, &code, |_| {}).await?;
             let mut turn = shared.turn(space.id).await.unwrap();
             turn.slot.wake(shared, space.id)?;

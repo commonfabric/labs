@@ -10,9 +10,9 @@ pub struct Reads {
     /// The relations of the responses that only the rows which asked for them
     /// read. The key of a response tells which rows these are.
     pub responses: BTreeSet<RelationId>,
-    /// The relations in which it follows a reference or looks up a key, and those
-    /// from which it computes a value that rows share. A row of such a list can
-    /// decide the event of another one.
+    /// The relations in which it follows a reference to another row or looks up a
+    /// key, and those from which it computes a value that rows share. A row of such
+    /// a list can decide the event of another one.
     pub referenced: BTreeSet<RelationId>,
     /// The bindings whose values decide them.
     pub inputs: BTreeSet<InputId>,
@@ -106,18 +106,35 @@ pub fn reads(plan: &ExecutablePlan, query: QueryId) -> Option<Reads> {
             false
         });
     }
+    let mut other_rows = OtherRows {
+        plan,
+        walked: BTreeSet::new(),
+        found: BTreeSet::new(),
+    };
+    for node in &query.nodes {
+        if let Operator::Filter {
+            predicate: function,
+            ..
+        }
+        | Operator::Map { function, .. }
+        | Operator::Project { function, .. } = &node.operator
+        {
+            // The last parameter is the row that the step is for.
+            let body = &plan.functions.get(function.0 as usize)?.body;
+            let row = body.parameters.len().checked_sub(1)?;
+            other_rows.function(*function, BTreeSet::from([ValueId(row as u32)]))?;
+        }
+    }
     let requests = std::cell::RefCell::new(BTreeSet::new());
-    let referenced = std::cell::RefCell::new(BTreeSet::new());
     for id in reachable(plan, functions.iter().copied())? {
+        if !other_rows.walked.iter().any(|(walked, _)| *walked == id) {
+            other_rows.function(id, BTreeSet::new())?;
+        }
         let body = &plan.functions.get(id.0 as usize)?.body;
         if body.contains_op(|op| match op {
             Operation::Request { rule, .. } => {
                 requests.borrow_mut().insert(*rule);
                 !answered_once(plan, *rule)
-            }
-            Operation::RowSeek { relation, .. } | Operation::RowResolve { relation, .. } => {
-                referenced.borrow_mut().insert(*relation);
-                false
             }
             op => !computes(op),
         }) {
@@ -130,9 +147,79 @@ pub fn reads(plan: &ExecutablePlan, query: QueryId) -> Option<Reads> {
     reads
         .responses
         .retain(|relation| !everywhere.contains(relation));
-    reads.referenced.extend(referenced.into_inner());
+    reads.referenced.extend(other_rows.found);
     reads.relations.extend(markers(plan, functions)?);
     Some(reads)
+}
+
+/// Finds the relations in which functions read another row than the one that
+/// they are called for: through a reference, or by a key.
+struct OtherRows<'p> {
+    plan: &'p ExecutablePlan,
+    /// The functions, with the values in which they receive their own row.
+    walked: BTreeSet<(FunctionId, BTreeSet<ValueId>)>,
+    found: BTreeSet<RelationId>,
+}
+
+impl OtherRows<'_> {
+    fn function(&mut self, id: FunctionId, own: BTreeSet<ValueId>) -> Option<()> {
+        if !self.walked.insert((id, own.clone())) {
+            return Some(());
+        }
+        let plan = self.plan;
+        self.block(&plan.functions.get(id.0 as usize)?.body, own)
+    }
+
+    /// Follows the own row, which `own` names, through `block`. A value that a
+    /// loop passes to its next turn counts as another row.
+    fn block(&mut self, block: &Block, mut own: BTreeSet<ValueId>) -> Option<()> {
+        let passed = |own: &BTreeSet<ValueId>, arguments: &[ValueId]| {
+            let parameters = (0..).map(ValueId).zip(arguments);
+            let own = parameters.filter(|(_, argument)| own.contains(argument));
+            own.map(|(parameter, _)| parameter).collect()
+        };
+        let mut next = block.parameters.len() as u32;
+        for instruction in &block.instructions {
+            let mut is_own = false;
+            match &instruction.operation {
+                Operation::RowResolve { row, .. } if own.contains(row) => is_own = true,
+                Operation::RowResolve { relation, .. } | Operation::RowSeek { relation, .. } => {
+                    self.found.insert(*relation);
+                }
+                Operation::Call {
+                    function,
+                    arguments,
+                } => self.function(*function, passed(&own, arguments))?,
+                Operation::ArraySort { compare, .. } => self.function(*compare, BTreeSet::new())?,
+                Operation::Query { query, .. } => {
+                    let query = self.plan.queries.get(query)?;
+                    for id in query.dependencies(self.plan).functions {
+                        self.function(id, BTreeSet::new())?;
+                    }
+                }
+                Operation::Block { arm } => self.block(&arm.body, passed(&own, &arm.arguments))?,
+                Operation::If { yes, no, .. } => {
+                    for arm in [yes, no] {
+                        self.block(&arm.body, passed(&own, &arm.arguments))?;
+                    }
+                }
+                Operation::Switch { arms, default, .. } => {
+                    for arm in arms.values().chain(default.as_deref()) {
+                        self.block(&arm.body, passed(&own, &arm.arguments))?;
+                    }
+                }
+                Operation::Loop { body, .. } => self.block(body, BTreeSet::new())?,
+                _ => {}
+            }
+            if instruction.result.is_some() {
+                if is_own {
+                    own.insert(ValueId(next));
+                }
+                next += 1;
+            }
+        }
+        Some(())
+    }
 }
 
 /// The steps that give the lists which the callback of another step reads as a
@@ -140,7 +227,8 @@ pub fn reads(plan: &ExecutablePlan, query: QueryId) -> Option<Reads> {
 pub(super) fn shared_nodes(query: &QueryDef) -> BTreeSet<NodeId> {
     let mut found = BTreeSet::new();
     // A step comes after its inputs.
-    for (at, node) in query.nodes.iter().enumerate().rev() {
+    let used = query.nodes.iter().take(query.output.node.0 as usize + 1);
+    for (at, node) in used.enumerate().rev() {
         if found.contains(&NodeId(at as u32)) {
             node.operator.visit_inputs(|edge| {
                 found.insert(edge.node);
@@ -494,6 +582,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{{
             reads.referenced.contains(&steps.unwrap().relation)
         };
         for (event, linked) in [
+            ("{text:task.text}", false),
+            ("{text:task.text?task.text+s.greeting:\"none\"}", false),
             ("{text:`${task.text} ${s.names.length}`}", false),
             (
                 "{text:`${task.text} ${s.names.map(row=>row.name).join()}`}",
@@ -513,7 +603,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{{
             "",
             "reply.result?{text:task.text+reply.result}:undefined",
         );
-        assert!(reads.is_none_or(|reads| reads.responses.is_empty()));
+        assert!(reads.unwrap().responses.is_empty());
     }
 
     #[test]
