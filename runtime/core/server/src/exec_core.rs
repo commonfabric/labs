@@ -5143,9 +5143,10 @@ fn row_plan(
     row: &Row,
     plans: Option<&SpacePlans>,
 ) -> binding::Result<Option<(PlanHash, Declared)>> {
-    let load = |hash: PlanHash| -> binding::Result<Option<(PlanHash, Declared)>> {
+    use std::ops::ControlFlow::{self, Break, Continue};
+    let load = |hash: PlanHash| -> binding::Result<ControlFlow<Option<(PlanHash, Declared)>>> {
         let Some(bytes) = snapshot.plan_bytes(hash)? else {
-            return Ok(None);
+            return Ok(Continue(()));
         };
         // Match the snapshot bytes as well as the store key before sharing
         // the verified executable with receipt visibility checks.
@@ -5153,21 +5154,28 @@ fn row_plan(
             Some(plans) => plans.declared_in_snapshot(hash, &bytes),
             None => declared(hash, &bytes),
         };
-        Ok(plan
-            .filter(|plan| {
-                plan.header.lineage == key.lineage && plan.relations.contains_key(&key.relation)
-            })
-            .map(|plan| (hash, plan)))
+        Ok(match plan {
+            // This build cannot tell what the plan declares. Another plan can
+            // declare the relation with looser labels.
+            None => Break(None),
+            Some(plan)
+                if plan.header.lineage == key.lineage
+                    && plan.relations.contains_key(&key.relation) =>
+            {
+                Break(Some((hash, plan)))
+            }
+            Some(_) => Continue(()),
+        })
     };
     if let Some(installed) = snapshot.instance(Id::from_bytes(row.owner))?
         && installed.lineage == key.lineage
-        && let Some(found) = load(installed.plan)?
+        && let Break(found) = load(installed.plan)?
     {
-        return Ok(Some(found));
+        return Ok(found);
     }
     for hash in snapshot.instance_plans(key.lineage)? {
-        if let Some(found) = load(hash)? {
-            return Ok(Some(found));
+        if let Break(found) = load(hash)? {
+            return Ok(found);
         }
     }
     Ok(None)

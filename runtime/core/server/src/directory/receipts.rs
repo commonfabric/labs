@@ -249,10 +249,14 @@ impl super::Directory {
                     let Some(events) = Branch::receipt_events(s, actor, id)? else {
                         return Ok(JournalRead::Changed);
                     };
-                    Ok(JournalRead::Resolved(
-                        branch_installation_receipt(&events, actor, &event)?
-                            .map_or(BranchOutcome::NotFound(0), BranchOutcome::Install),
-                    ))
+                    let receipt = match branch_installation_receipt(&events, actor, &event) {
+                        // This build does not decode the plan that was saved.
+                        Err(binding::Error::Plan(_)) => BranchOutcome::Denied,
+                        receipt => {
+                            receipt?.map_or(BranchOutcome::NotFound(0), BranchOutcome::Install)
+                        }
+                    };
+                    Ok(JournalRead::Resolved(receipt))
                 })
                 .await?
             } else {
@@ -756,6 +760,7 @@ impl Live {
                     }
                     AdminError::Refused(c) => c,
                     AdminError::Save(r) => r.class(),
+                    AdminError::History(history::Error::Undecoded(_)) => ReasonClass::Unavailable,
                     _ => ReasonClass::Guard,
                 };
                 // Nothing is recorded for a provider that cannot be read, so

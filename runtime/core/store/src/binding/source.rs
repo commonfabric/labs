@@ -449,6 +449,8 @@ fn has_history(db: &Database) -> Result<bool> {
 
 /// Migrates on the first source write so opening a space never reads history.
 /// Only a unique retained version identifies a legacy predecessor unambiguously.
+/// A plan that this build cannot decode can belong to any lineage, and then no
+/// version is known to be unique. The predecessors stay unknown after that.
 pub(super) fn prepare_history(db: &Database) -> Result<()> {
     if has_history(db)? {
         return Ok(());
@@ -460,12 +462,17 @@ pub(super) fn prepare_history(db: &Database) -> Result<()> {
     ) WITHOUT ROWID",
     )?;
     let mut prior = BTreeMap::new();
+    let mut complete = true;
     db.scan(
         "SELECT hash, executable, bundle_hash FROM plans WHERE bundle_hash IS NOT NULL",
         [],
         |row| {
             let (key, plan) = super::retained_plan_row(row)?;
             let bundle: Hash = row.get(2)?;
+            let Ok(plan) = plan else {
+                complete = false;
+                return Ok(true);
+            };
             prior
                 .entry(plan.header.lineage)
                 .and_modify(|version| *version = None)
@@ -473,6 +480,9 @@ pub(super) fn prepare_history(db: &Database) -> Result<()> {
             Ok(true)
         },
     )?;
+    if !complete {
+        return Ok(());
+    }
     for (lineage, version) in prior {
         if let Some((hash, bundle)) = version {
             db.execute(

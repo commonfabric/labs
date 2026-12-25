@@ -16,7 +16,7 @@ use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_verify::VerifiedPlan;
 use std::{rc::Rc, sync::Arc};
 
-use super::{Execution, InstancePlan, Peer, compose::Program, cursor};
+use super::{Execution, InstancePlan, Offer, Peer, compose::Program, cursor};
 use crate::{exec_core::demand, protocol::ReasonClass};
 
 /// The rows of a root, with labels of the dictionary of the event that reads
@@ -89,6 +89,10 @@ impl Execution<'_> {
             .instance_plan(peer, *root.id.as_bytes(), None)
             .filter(|provider| provider.existence == Default::default())
         else {
+            let mut reader = live.reader.borrow_mut();
+            if let Some(Offer::NoRoot) = Offer::read(&mut reader, live, None, names[0]) {
+                world.wishes.no_root(live.core.space_id());
+            }
             return Ok(());
         };
         // No two exports of a plan share a name, so this loads one view for
