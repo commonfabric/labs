@@ -137,6 +137,9 @@ pub(super) struct Worker {
     pub busy_sources: RefCell<std::collections::BTreeSet<super::SpaceId>>,
     /// The providers that a space behind them blocked for the current reads.
     pub blocked: RefCell<BTreeMap<super::SpaceId, Blocked>>,
+    /// What the event in preparation has to wait for if its handler reads an
+    /// instance of one of these spaces. Empty outside of an event.
+    pub(super) unread: RefCell<Option<compose::Unread>>,
     /// The spaces whose turns the callers of the current read hold,
     /// outermost first. Empty while this space reads for itself.
     pub held: RefCell<Vec<super::SpaceId>>,
@@ -430,6 +433,7 @@ impl Worker {
             remote_dependencies: Default::default(),
             busy_sources: Default::default(),
             blocked: Default::default(),
+            unread: Default::default(),
             held: Default::default(),
             remote: Default::default(),
             cuts: Default::default(),

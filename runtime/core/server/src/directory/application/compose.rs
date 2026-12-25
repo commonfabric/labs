@@ -11,7 +11,7 @@ use crate::{
 use commonfabric_core_exec::{Reference, Value};
 
 use crate::directory::{
-    remote::{ExportImage, ImageKey, RemoteLookup, SourceCut},
+    remote::{ExportImage, ImageKey, Missing, RemoteLookup, SourceCut},
     wave::MAX_DERIVATION_HOPS,
 };
 use crate::exec_core::composition::Unfit;
@@ -114,6 +114,49 @@ impl Attempt {
         }
         self.asked.append(&mut other.asked);
         self.busy.extend(other.busy);
+    }
+}
+
+/// What a read could not get yet.
+#[derive(Default)]
+pub(in crate::directory) struct Waits {
+    attempt: Attempt,
+    images: Missing,
+}
+
+/// By the space of the instance that was read.
+pub(in crate::directory) type Unread = BTreeMap<Space, Waits>;
+
+impl Waits {
+    /// Exchanges this with what `worker` currently records.
+    fn swap(&mut self, worker: &Worker) {
+        self.attempt.swap(worker);
+        std::mem::swap(&mut self.images, &mut worker.remote.borrow_mut().missing);
+    }
+
+    fn merge(&mut self, other: Waits) {
+        self.attempt.merge(other.attempt);
+        self.images.extend(other.images);
+    }
+}
+
+/// Lets an event go on without the instances that cannot be read now, until
+/// this drops.
+pub(super) struct EventReads<'a> {
+    worker: &'a Worker,
+    outer: Option<Unread>,
+}
+
+impl<'a> EventReads<'a> {
+    pub fn new(worker: &'a Worker) -> Self {
+        let outer = worker.unread.replace(Some(Default::default()));
+        Self { worker, outer }
+    }
+}
+
+impl Drop for EventReads<'_> {
+    fn drop(&mut self) {
+        self.worker.unread.replace(self.outer.take());
     }
 }
 
@@ -301,6 +344,44 @@ impl Worker {
         !remote.missing.is_empty() || !remote.touched.is_disjoint(&self.busy_sources.borrow())
     }
 
+    /// Reads an instance of `space` for the event in preparation. `read` also
+    /// returns whether the instance is withheld from the handler. The event then
+    /// waits for what this read lacks only if its handler reads the instance
+    /// ([`Self::wait_for`]).
+    pub(super) fn apart<T>(&self, space: Option<Space>, read: impl FnOnce() -> (T, bool)) -> T {
+        let Some(space) = space.filter(|_| self.unread.borrow().is_some()) else {
+            return read().0;
+        };
+        let mut earlier = Waits::default();
+        earlier.swap(self);
+        let (value, withheld) = read();
+        let mut found = Waits::default();
+        found.swap(self);
+        if withheld {
+            // Another try reserves every space that this one asked for.
+            earlier.attempt.asked.extend(&found.attempt.asked);
+            if let Some(unread) = self.unread.borrow_mut().as_mut() {
+                unread.entry(space).or_default().merge(found);
+            }
+        } else {
+            earlier.merge(found);
+        }
+        earlier.swap(self);
+        value
+    }
+
+    /// Lets the current event wait for a withheld instance of `space`.
+    pub(super) fn wait_for(&self, space: Space) {
+        let mut unread = self.unread.borrow_mut();
+        let found = unread.as_mut().and_then(|unread| unread.remove(&space));
+        drop(unread);
+        let mut waits = Waits::default();
+        waits.swap(self);
+        waits.merge(found.unwrap_or_default());
+        waits.attempt.busy.insert(space);
+        waits.swap(self);
+    }
+
     /// Classifies a failure in a world whose remote values are withheld. A
     /// failure after a read of one says nothing about the event, so it stays
     /// unsettled.
@@ -312,21 +393,24 @@ impl Worker {
         let Some(space) = world.withheld.read() else {
             return class;
         };
-        self.busy_sources.borrow_mut().insert(space);
+        self.wait_for(space);
         crate::protocol::ReasonClass::Unavailable
     }
 
     /// Classifies a failure to reproduce what the viewer saw. What they saw
-    /// can include remote values that this evaluation withholds.
+    /// can include values that this evaluation withholds.
     pub(super) fn unshown(
         &self,
         class: crate::protocol::ReasonClass,
     ) -> crate::protocol::ReasonClass {
-        let remote = self.remote.borrow();
-        if remote.touched.is_empty() {
+        let mut spaces = self.remote.borrow().touched.clone();
+        spaces.extend(self.unread.borrow().iter().flat_map(BTreeMap::keys));
+        if spaces.is_empty() {
             return class;
         }
-        self.busy_sources.borrow_mut().extend(&remote.touched);
+        for space in spaces {
+            self.wait_for(space);
+        }
         crate::protocol::ReasonClass::Unavailable
     }
 
@@ -2320,6 +2404,55 @@ impl Live {
         Err(self.absence(external))
     }
 
+    /// Projects the instance `id` into the world of its reader, or says there why
+    /// it has no values.
+    #[allow(clippy::too_many_arguments)]
+    fn project_edge(
+        &self,
+        peer: &Peer,
+        host: &mut Frame,
+        reader: &commonfabric_core_exec::VerifiedPlan,
+        (id, interface): (Id, InterfaceId),
+        external: Option<commonfabric_core_store::instances::ExternalInstance>,
+        (labels, dependencies): (&mut LabelDictionary, &mut std::collections::BTreeSet<Space>),
+        trail: &Trail,
+    ) -> ProviderExpiry {
+        let space = external.map(|address| address.space);
+        self.application.apart(space, || {
+            let mut audience = labels.public();
+            let projected = self.project_handle(
+                peer,
+                host,
+                reader,
+                (id, interface, &mut audience),
+                external,
+                (&mut *labels, dependencies),
+                trail,
+            );
+            match self.available(external, projected) {
+                Ok(expiry) => (expiry, false),
+                Err(reason) => {
+                    let world = &mut host.world;
+                    self.without(world, reader, (id, interface, audience), external, reason);
+                    (ProviderExpiry::default(), world.withheld.withholds(&id))
+                }
+            }
+        })
+    }
+
+    /// Says in the world of `reader` why an instance has no values.
+    pub(super) fn without(
+        &self,
+        world: &mut World,
+        reader: &ExecutablePlan,
+        (id, interface, audience): (Id, InterfaceId, commonfabric_core_kernel::TimedLabel),
+        external: Option<commonfabric_core_store::instances::ExternalInstance>,
+        reason: UnavailableReason,
+    ) {
+        unavailable_instance(world, reader, id, interface, audience, reason);
+        self.withhold_busy(world, id, external);
+    }
+
     /// Projects the instances that wishes of `reader` return into its world.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn project_wished(
@@ -2362,30 +2495,10 @@ impl Live {
                 dependencies.insert(address.space);
             }
             for interface in contracts {
-                let mut audience = labels.public();
-                let projected = self.project_handle(
-                    peer,
-                    host,
-                    reader,
-                    (id, interface, &mut audience),
-                    external,
-                    (&mut *labels, &mut *dependencies),
-                    trail,
-                );
-                match self.available(external, projected) {
-                    Ok(expiry) => expires.include(expiry),
-                    Err(reason) => {
-                        unavailable_instance(
-                            &mut host.world,
-                            reader,
-                            id,
-                            interface,
-                            audience,
-                            reason,
-                        );
-                        self.withhold_busy(&mut host.world, id, external);
-                    }
-                }
+                let context = (&mut *labels, &mut *dependencies);
+                let edge = (id, interface);
+                let expiry = self.project_edge(peer, host, reader, edge, external, context, trail);
+                expires.include(expiry);
             }
             if let Some(address) = external {
                 opened.finish(address.space);
@@ -2409,8 +2522,9 @@ impl Live {
     }
 
     /// Withholds an instance that could not be loaded from a request to a service
-    /// if that can be because a space is in use. For an instance of this space it
-    /// is one that the instance reads.
+    /// if that can be because a space is in use, and from an event also if the
+    /// space is closed for now. For an instance of this space it is one that the
+    /// instance reads.
     fn withhold_busy(
         &self,
         world: &mut World,
@@ -2418,13 +2532,17 @@ impl Live {
         external: Option<commonfabric_core_store::instances::ExternalInstance>,
     ) {
         let worker = &self.application;
-        if !worker.remote.borrow().request {
+        let remote = worker.remote.borrow();
+        let unread = worker.unread.borrow();
+        if !remote.request && unread.is_none() {
             return;
         }
         let busy = worker.busy_sources.borrow();
+        let closed = unread.iter().flat_map(|_| &remote.closed);
+        let mut spaces = busy.iter().chain(closed);
         let space = match external {
-            Some(address) => busy.get(&address.space),
-            None => busy.first(),
+            Some(address) => spaces.find(|space| **space == address.space),
+            None => spaces.chain(unread.iter().flat_map(BTreeMap::keys)).next(),
         };
         if let Some(&space) = space {
             world.withheld.instance(id, space);
@@ -2586,26 +2704,18 @@ impl Live {
             if let Some(address) = external {
                 current.dependencies.insert(address.space);
                 for (_, _, interface) in edges {
-                    let mut audience = current.labels.public();
-                    let projected = self.project_handle(
+                    // This comes before `external_arguments`, which also withholds
+                    // the arguments of a withheld instance.
+                    let expiry = self.project_edge(
                         peer,
                         &mut members.host,
                         &d.plan,
-                        (id, interface, &mut audience),
+                        (id, interface),
                         external,
                         (&mut current.labels, &mut current.dependencies),
                         trail,
                     );
-                    match self.available(external, projected) {
-                        Ok(expiry) => current.provider_expiry.include(expiry),
-                        Err(reason) => {
-                            let world = &mut members.host.world;
-                            unavailable_instance(world, &d.plan, id, interface, audience, reason);
-                            // This comes before `external_arguments`, which also
-                            // withholds the arguments of a withheld instance.
-                            self.withhold_busy(world, id, external);
-                        }
-                    }
+                    current.provider_expiry.include(expiry);
                     current.home_inputs.extend(
                         program
                             .external_arguments(

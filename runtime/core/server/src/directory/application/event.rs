@@ -49,7 +49,7 @@ use commonfabric_core_store::{
 use std::{borrow::Cow, collections::BTreeMap};
 
 use super::{
-    compose::{Effects, Trail, unavailable_instance},
+    compose::{Effects, EventReads, Trail, unavailable_instance},
     layout,
 };
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
@@ -2391,6 +2391,17 @@ fn verb_access(
     Ok((handler, verb_role(plan, handler)))
 }
 
+/// What names an instance to a handler.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Named {
+    /// An argument of the event.
+    Argument,
+    /// A lookup of the page.
+    Wish,
+    /// A value of the tab, of which the handler can read a field.
+    Tab,
+}
+
 impl Execution<'_> {
     pub(super) fn run(
         &self,
@@ -2446,6 +2457,97 @@ impl Execution<'_> {
         .map_err(|_| ReasonClass::Unavailable)?
     }
 
+    /// Gives a handler the values of an instance, or says there why it has none.
+    /// Returns an error if the event cannot do without them.
+    #[allow(clippy::too_many_arguments)]
+    fn instance_for(
+        &self,
+        live: &Live,
+        peer: &Peer,
+        reader: &commonfabric_core_exec::VerifiedPlan,
+        ((id, interface), target): (
+            (Id, InterfaceId),
+            Option<commonfabric_core_store::instances::ExternalInstance>,
+        ),
+        named: Named,
+        (host, labels): (
+            &mut crate::exec_core::composition::Frame,
+            &mut commonfabric_core_kernel::LabelDictionary,
+        ),
+        trail: &Trail,
+    ) -> Result<(), ReasonClass> {
+        let mut audience = labels.public();
+        if let Some(target) = target
+            && let Some(directory) = self.application.directory.upgrade()
+            && directory.elsewhere(target.space)
+        {
+            // A handler cannot read the fields of an instance on another server.
+            if named == Named::Tab {
+                return Ok(());
+            }
+            let edge = (id, interface);
+            let found = live.project_argument(&directory, peer, host, reader, edge, target, labels);
+            if named == Named::Argument || host.world.withheld.withholds(&id) {
+                return found;
+            }
+            let world = &mut host.world;
+            let reason = match found {
+                // The other server has not answered yet, or cannot be reached.
+                Ok(()) | Err(ReasonClass::Unavailable) => {
+                    world.withheld.instance(id, target.space);
+                    UnavailableReason::Syncing
+                }
+                Err(_) => UnavailableReason::Refused,
+            };
+            unavailable_instance(world, reader, id, interface, audience, reason);
+            return Ok(());
+        }
+        // The handler can still pass on an instance of the tab that it cannot
+        // read, or call it. Only a read of its fields is refused then, and the
+        // receipt names no position of it.
+        let before = (named == Named::Tab).then(|| {
+            (
+                host.world.clone(),
+                self.application.observed.borrow().clone(),
+            )
+        });
+        let projected = live
+            .project_handle(
+                peer,
+                host,
+                reader,
+                (id, interface, &mut audience),
+                target,
+                (&mut *labels, &mut Default::default()),
+                trail,
+            )
+            // An argument does not say that its instance is protected.
+            // A handler could store it where others can read it.
+            .filter(|_| target.is_some() || named == Named::Wish || labels.is_public(&audience))
+            .ok_or(ReasonClass::NotFound)
+            .and_then(|projected| projected.map_err(|_| ReasonClass::Invalid));
+        let Err(class) = projected else {
+            return Ok(());
+        };
+        if let Some((world, observed)) = before {
+            host.world = world;
+            self.application.observed.replace(observed);
+            live.withhold_busy(&mut host.world, id, target);
+            if !host.world.withheld.withholds(&id) {
+                self.application.remote.borrow_mut().missing.clear();
+            }
+            return Ok(());
+        }
+        if named == Named::Argument {
+            return Err(class);
+        }
+        // Only a handler that reads what a lookup found needs it (LANG-114).
+        let reason = live.absence(target);
+        let edge = (id, interface, audience);
+        live.without(&mut host.world, reader, edge, target, reason);
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn prepare(
         &self,
@@ -2458,6 +2560,7 @@ impl Execution<'_> {
         full: bool,
         prefix: Option<&Prefix>,
     ) -> Result<Prepared, ReasonClass> {
+        let _reads = EventReads::new(self.application);
         let plan = &installed.plan;
         let assets;
         let checked;
@@ -2937,71 +3040,36 @@ impl Execution<'_> {
                 );
                 // An event can name the instance that it is sent to.
                 let trail = Trail::outside();
-                for &(id, interface) in edges.union(&wishes).chain(&kept) {
-                    // The handler can still pass on an instance of the tab that it
-                    // cannot read, or call it. Only a read of its fields is
-                    // refused then, and the receipt names no position of it.
-                    let before = kept.contains(&(id, interface)).then(|| {
-                        let missing = self.application.remote.borrow().missing.clone();
-                        let observed = self.application.observed.borrow().clone();
-                        (host.world.clone(), observed, missing)
-                    });
+                for &edge in edges.union(&wishes).chain(&kept) {
+                    let (id, _) = edge;
                     // A page names an instance of another space by the handle
                     // that this space stored for it.
                     let target = self.foreign_instance(&external, id);
-                    if let Some(target) = target
-                        && let Some(directory) = self.application.directory.upgrade()
-                        && directory.elsewhere(target.space)
-                    {
-                        // A handler cannot read the fields of an instance on
-                        // another server.
-                        if before.is_none() {
-                            let edge = (id, interface);
-                            live.project_argument(
-                                &directory,
-                                peer,
-                                &mut host,
-                                &verified,
-                                edge,
-                                target,
-                                &mut labels,
-                            )?;
-                        }
-                        continue;
-                    }
-                    let wished = before.is_none() && !edges.contains(&(id, interface));
-                    let mut audience = labels.public();
-                    let projected = live
-                        .project_handle(
+                    let named = if edges.contains(&edge) {
+                        Named::Argument
+                    } else if wishes.contains(&edge) {
+                        Named::Wish
+                    } else {
+                        Named::Tab
+                    };
+                    let space = target.map(|target| target.space);
+                    let found = self.application.apart(space, || {
+                        let context = (&mut host, &mut labels);
+                        let found = self.instance_for(
+                            live,
                             peer,
-                            &mut host,
                             &verified,
-                            (id, interface, &mut audience),
-                            target,
-                            (&mut labels, &mut Default::default()),
+                            (edge, target),
+                            named,
+                            context,
                             &trail,
-                        )
-                        // An argument does not say that its instance is protected.
-                        // A handler could store it where others can read it.
-                        .filter(|_| target.is_some() || wished || labels.is_public(&audience))
-                        .ok_or(ReasonClass::NotFound)
-                        .and_then(|projected| projected.map_err(|_| ReasonClass::Invalid));
-                    if let Err(class) = projected {
-                        if let Some((world, observed, missing)) = before {
-                            host.world = world;
-                            self.application.observed.replace(observed);
-                            self.application.remote.borrow_mut().missing = missing;
-                            continue;
+                        );
+                        (found, host.world.withheld.withholds(&id))
+                    });
+                    if let Err(class) = found {
+                        if class != ReasonClass::Unavailable {
+                            self.application.remote.borrow_mut().missing.clear();
                         }
-                        // Only a handler that reads what a lookup found needs it
-                        // (LANG-114). One that is away for now still ends the event.
-                        let reason = live.absence(target);
-                        if wished && !matches!(reason, UnavailableReason::Syncing) {
-                            let world = &mut host.world;
-                            unavailable_instance(world, plan, id, interface, audience, reason);
-                            continue;
-                        }
-                        self.application.remote.borrow_mut().missing.clear();
                         return Err(class);
                     }
                 }
@@ -3548,7 +3616,7 @@ impl Execution<'_> {
                 return Err(ReasonClass::Invalid);
             };
             if let Some(space) = world.withheld.withheld_by(&id) {
-                self.application.busy_sources.borrow_mut().insert(space);
+                self.application.wait_for(space);
                 return Err(ReasonClass::Unavailable);
             }
             let contract_verb = installed
