@@ -24,7 +24,7 @@ is class 0, in memory `LabelDictionary::public()`.
 | `cfc::resolve` (`exec/src/cfc/mod.rs`): `None => public` for a relation, field or existence without a declaration | constants of the plan, the clock |
 | `World::my_role`, local case (`exec/src/runtime/membership.rs`) | a declared empty list, such as `MaxConfidentiality<T, readonly []>` |
 | New instances: `first_rows` (`server/src/exec_core/composition/mod.rs`) and its copy in `directory/application/compose.rs` refuse any other label; `roles_with_references` (`application/inputs.rs`), through `LabelStore::is_public` | HTTP requests: `Request::public` (`exec/src/outbox/native.rs`), `exec/src/runtime/machine/operations.rs`, `server/src/exec_core/outbox.rs`, `server/src/directory/application/demand.rs` |
-| `target.existence != Default::default()` in `compose.rs` and `visible` in `directory/remote.rs` | `links::can_release` (`kernel/src/links.rs`), with `LinkAudience` (`exec/src/client/views.rs`) to compensate; component properties (`exec/src/cfc/sinks.rs`, `check_public` in `compiler/src/flow.rs`) |
+| `target.existence != Default::default()` in `compose.rs` and `visible` in `directory/remote.rs` | `links::may_follow` (`kernel/src/links.rs`), which refuses every composed web address; component properties (`exec/src/cfc/sinks.rs`, `check_public` in `compiler/src/flow.rs`) |
 
 **A value that leaves its space gets a list of people.** `members_label`
 (`server/src/directory/views.rs`) makes one clause with every reader, or the
@@ -89,8 +89,16 @@ spaces, a missing answer. +350 −60. _Person:_ nothing, as in 2 and 3a.
 already has. Remove what passes `Atom::SpaceReader` on: `take_reader`,
 `with_release_reader`, `policy_space`. Every check for the empty label (see the
 table) asks one kernel function whether the label fits `Space(here)`. Plans 3
-and 6 replace those checks and `LinkAudience`. `sender_may_read_row` keeps using
-the stored label alone, because the `sender` role cannot read the space. Until
+and 6 replace those checks, and change 3 of plan 14 replaces `may_follow`.
+In `may_follow`, a typed address with the limit `Space(here)` leaves for whoever
+may read this space. A web address that code composed stays refused until change
+3 of plan 14, which lets it leave if its labels admit everyone. With this change
+the labels say so for a value of a private space too. A constant of the plan
+that is drawn for a row of this space gets `Space(here)` from the row. Its link
+opens today, and goes on opening: for a constant, `may_follow` accepts that
+limit until change 3 of plan 14.
+`sender_may_read_row` keeps using the stored label alone, because the `sender`
+role cannot read the space. Until
 change 4, the callers of `members_label` replace `Space(here)` by the list of
 people, also inside a clause with alternatives: `User(Ana) or Space(here)`
 becomes Ana or one of the list. This change also removes the condition of
@@ -132,8 +140,8 @@ into another space. In `server/tests/`, a list whose titles have the type
 rule of `patterns/examples/cfc-exchange-rules/direct-release.tsx`: the owner
 opens the page while the list is empty, adds a row and sees it. Another reader
 of the space sees it too, and a person with the role `sender` does not. Compare
-CPU for 1,000 rows (`server/tests/topics_scale.rs`). +380 −250. Depends on 1,
-labs#11075, and change 1 of plan 14 on every server.
+CPU for 1,000 rows (`server/tests/topics_scale.rs`). +380 −250. Depends on 1
+and labs#11075.
 
 **3a. Membership of any space on the same server.** `Live` answers `Unknown`
 from the member table of that space, and a change of members evaluates the views

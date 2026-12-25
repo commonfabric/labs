@@ -787,7 +787,7 @@ impl Turn<'_, '_> {
         let now = self.event.admitted_at_ms;
         Ok(dest.expires_at_ms > now
             && (!external || !sink.repeatable)
-            && !sink.integrity.iter().any(IntegrityAtom::is_authorship)
+            && !sink.integrity.iter().any(IntegrityAtom::is_of_one_value)
             && senders.admits(self.dialog.principal, false)
             && senders.may_send(sink, self.dialog.principal, &value, now))
     }

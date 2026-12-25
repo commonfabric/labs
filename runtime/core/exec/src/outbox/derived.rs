@@ -634,7 +634,7 @@ impl DerivedRequests {
         let sink = senders.sink(&binding.sink_id).filter(|s| {
             s.repeatable
                 && binding.allow_demand
-                && !s.integrity.iter().any(IntegrityAtom::is_authorship)
+                && !s.integrity.iter().any(IntegrityAtom::is_of_one_value)
         });
         let mut errors = BTreeMap::new();
         let budget = &self.site.budget;
