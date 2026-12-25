@@ -1837,7 +1837,7 @@ describe("Row shell browser", () => {
 
   it("ends the invitation when a join fails after its expiry (SHARE-27)", async () => {
     using page = browser(link + "#" + fragment);
-    const { client, terms } = invitations();
+    const { terms } = invitations();
     await bootRowShell({
       preview: () => Promise.resolve({ ...terms, expires: 500n }),
       join: () => Promise.reject(new Error("Refused")),
