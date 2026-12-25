@@ -78,7 +78,7 @@ import type {
   CoreReply,
   EntryCounter,
 } from "../worker/mod.ts";
-import type { HostCoreCodec, RenderBatch } from "./core-codec.ts";
+import type { GestureWait, HostCoreCodec, RenderBatch } from "./core-codec.ts";
 import { type Gesture, GestureLine } from "./gesture-line.ts";
 import {
   EVENT_WINDOW,
@@ -293,6 +293,20 @@ interface PreparedReview {
   readonly event: EventMessage;
 }
 
+/** A press that the core keeps until earlier ones have their answers. */
+interface HeldPress {
+  readonly wait: GestureWait;
+
+  /** Makes the gesture again. */
+  readonly run: Job["run"];
+
+  /** Ends the press without an event. */
+  readonly end: () => void;
+
+  /** Whether `run` is queued. */
+  taken?: boolean;
+}
+
 interface Job {
   readonly run: () => void | Promise<void>;
   readonly connectionScoped: boolean;
@@ -376,6 +390,9 @@ export class RowClientHost {
 
   /** Gestures from the first press on that waits for an answer. */
   readonly #line = new GestureLine();
+
+  /** Presses that the core keeps until earlier ones have their answers. */
+  #held: HeldPress[] = [];
 
   /** The last direct press that entered the core. */
   #pressed?: EnteredPress;
@@ -964,9 +981,18 @@ export class RowClientHost {
       event,
       (callback, delayMs) => this.#scheduler.delay(callback, delayMs),
     );
+    let wait: GestureWait | undefined;
+    let ended = false;
+    const end = () => {
+      ended = true;
+      edits.finish(event);
+      signs.finish(event);
+    };
     const submit = () => {
       const { core, codec } = this.#options;
-      if (this.#closing || signal?.aborted) return edits.finish(event);
+      const waited = wait;
+      wait = undefined;
+      if (this.#closing || ended || signal?.aborted) return edits.finish(event);
       let evidence = proof instanceof Uint8Array ? proof : undefined;
       let entered: EnteredPress | undefined;
       if (press) {
@@ -988,7 +1014,11 @@ export class RowClientHost {
       }
       let bytes: Bytes;
       try {
-        bytes = codec.encodeGesture(event, this.#baselines - baselines);
+        bytes = codec.encodeGesture(
+          event,
+          this.#baselines - baselines,
+          waited?.number,
+        );
       } catch (error) {
         if (!(error instanceof RangeError)) throw error;
         submitted?.();
@@ -1046,7 +1076,30 @@ export class RowClientHost {
         "submit",
         () => core.submit(bytes, now, undefined, () => dispatched = true),
         (payload) => {
-          const result = codec.decodeSubmit(payload);
+          let result = codec.decodeSubmit(payload);
+          this.#held = this.#held.filter((press) => press.wait !== waited);
+          // A press can wait again for others. If this host knows none of
+          // them, no answer would end the wait.
+          if (result.wait && (!waited || this.#open(result.wait))) {
+            wait = result.wait;
+            this.#held.push({ wait, run, end });
+            return this.#apply(result);
+          }
+          if (waited && !result.event) {
+            // The page has changed. A repeated press needs no message, since
+            // the first one did what the person wanted, or told why not.
+            const changes = result.changes.filter((change) =>
+              change.kind !== "Refused" || change.event !== undefined ||
+              change.reason.class !== "evidence"
+            );
+            if (
+              !waited.repeats &&
+              (result.wait || changes.length < result.changes.length)
+            ) {
+              this.#refuseChanged();
+            }
+            result = { ...result, changes };
+          }
           if (preview && dispatched) {
             if (
               !result.event || result.subId !== preview.subId ||
@@ -1092,17 +1145,23 @@ export class RowClientHost {
       waits: press && (() =>
         epoch === this.#recoveryEpoch &&
         (this.#awaits(repeated()) || press.waits())),
-      run: () => {
-        if (this.#line.keep(gesture)) return;
-        // The reply to a gesture also contains what the core has yet to
-        // paint. Paint that first, so that it cannot pass for the gesture's
-        // result. A press then also names a new row as the server does.
-        const painted = edits.open || press ? this.#tick() : undefined;
-        const entered = painted ? painted.then(submit) : submit();
+      run: () => this.#line.keep(gesture) ? undefined : run(),
+    };
+    const run = () => {
+      // The reply to a gesture also contains what the core has yet to paint.
+      // Paint that first, so that it cannot pass for the gesture's result. A
+      // press then also names a new row as the server does, and one that has
+      // waited uses the values that the page shows now.
+      const waited = wait;
+      const painted = edits.open || press || wait ? this.#tick() : undefined;
+      const entered = painted ? painted.then(submit) : submit();
+      const finish = () => {
         // The sign of a gesture that made no event ends here.
-        if (entered) return entered.finally(() => signs.finish(event));
-        signs.finish(event);
-      },
+        if (!wait) signs.finish(event);
+        this.#held = this.#held.filter((press) => press.wait !== waited);
+      };
+      if (entered) return entered.finally(finish);
+      finish();
     };
     this.#enqueue(gesture.run);
   }
@@ -1125,6 +1184,7 @@ export class RowClientHost {
       if (a.subId === subId) this.#activations.delete(id);
     }
     this.#pending.retire(subId);
+    this.#dropHeld(subId);
     this.#clearInactiveDisplays();
     this.#cancelEventRetry?.();
     this.#cancelEventRetry = undefined;
@@ -2410,6 +2470,7 @@ export class RowClientHost {
         sub.confirmedWindow = undefined;
         this.#journalUnsent();
         this.#pending.retire(message.subId);
+        this.#dropHeld(message.subId);
         this.#clearInactiveDisplays();
         this.#finishBaseline(sub);
       }
@@ -2681,9 +2742,41 @@ export class RowClientHost {
     this.#checkSettlement();
   }
 
+  /** Whether an earlier press still keeps back the one that waits. */
+  #open(wait: GestureWait): boolean {
+    return wait.earlier.some((id) =>
+      this.#pending.spaceFor(id) !== undefined ||
+      this.#held.some((press) => press.wait.id === id)
+    );
+  }
+
+  /**
+   * Takes the presses of which every earlier one has its answer. Each stays in
+   * `#held` until it has run, so that a later one still waits for it.
+   */
+  #takeAnswered(): void {
+    const ready = this.#held.filter((press) =>
+      !press.taken && !this.#open(press.wait)
+    );
+    for (const press of ready) press.taken = true;
+    this.#runFirst(ready);
+  }
+
+  /** Ends the presses of a view that is gone. */
+  #dropHeld(subId: number): void {
+    const gone = this.#held.filter(({ wait }) => wait.subId === subId);
+    this.#held = this.#held.filter((press) => !gone.includes(press));
+    for (const press of gone) press.end();
+  }
+
   /** Takes the gestures that waited, before those that came after them. */
   #takeWaiting(): void {
-    const ready = this.#line.release().map(({ run }) => ({
+    this.#runFirst(this.#line.release());
+    this.#takeAnswered();
+  }
+
+  #runFirst(gestures: readonly { readonly run: Job["run"] }[]): void {
+    const ready = gestures.map(({ run }) => ({
       run,
       connectionScoped: false,
       deliveryBytes: 0,

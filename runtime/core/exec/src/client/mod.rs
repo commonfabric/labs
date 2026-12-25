@@ -31,11 +31,13 @@ use commonfabric_core_ir::identity::Id;
 pub use prediction::{AllocationCause, Creation, Target};
 pub mod release;
 mod session;
+mod waiting;
 pub use image::{
     ConfirmedRow, RowEdit, decode_field, encode_field, encode_result, materialize, session_key,
     storage_columns, update_rows, valid_input,
 };
 pub use session::{SessionResult, session_values};
+pub use waiting::Wait;
 
 /// Authenticated evidence for a subscription, refreshed with its delivered rows.
 #[derive(Default, Clone, Eq, PartialEq)]
@@ -254,6 +256,9 @@ pub struct Submission {
     pub render: RenderBatch,
     pub children: Vec<render::Command>,
     pub event: Option<Event>,
+
+    /// Set if the press waits for the answer to an earlier one.
+    pub wait: Option<Wait>,
 }
 
 struct SessionOverlay {
@@ -365,6 +370,11 @@ struct Pending {
     remote_reset: Option<(crate::RowKey, FieldId)>,
     /// The session fields that the handler can write.
     session_writes: PlanKeys<FieldUse>,
+    /// Where the person pressed.
+    control: waiting::Control,
+    /// Whether this browser knows what the handler does to the tab. It ran the
+    /// handler to its end, and the run read nothing that the space stores.
+    known: bool,
     args: Vec<Datum>,
     session_values: PlanTable<(crate::RowKey, FieldId), Datum>,
     template: TemplateId,
@@ -388,8 +398,10 @@ impl Pending {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GestureMode {
     /// Submits the gesture. The page painted `behind` new baselines
-    /// ([`render::Change::Baseline`]) after the person made it.
-    Commit { behind: u32 },
+    /// ([`render::Change::Baseline`]) after the person made it. A press that
+    /// waited has the number that the core gave to it ([`Wait::number`]). For
+    /// every other gesture, `waited` is zero.
+    Commit { behind: u32, waited: u32 },
     /// Resolves a reviewed invocation without submitting it.
     Preview,
 }
@@ -437,6 +449,8 @@ pub struct BrowserCore {
     earlier: PlanMap<u32, Earlier>,
     trees: slots::Trees,
     pending: Vec<Pending>,
+    /// Presses that are no event yet, in the order in which they were made.
+    waiting: Vec<waiting::Waiting>,
     session_local: Vec<SessionOverlay>,
     // Only paints register templates. Changes queued between paints
     // survive a failed publication and precede the next diff.
@@ -1204,6 +1218,17 @@ impl BrowserCore {
                 pending.push(entry);
             }
         }
+        for press in &mut self.waiting {
+            press.over |= press
+                .repeats
+                .as_ref()
+                .is_some_and(|id| rejected.contains(id));
+            for value in press.fields.values_mut().chain(&mut press.shown) {
+                for (&old, &new) in &rekeys {
+                    rewrite_reference(value, old, new);
+                }
+            }
+        }
         for (
             id,
             Replacement {
@@ -1258,6 +1283,9 @@ impl BrowserCore {
         self.pending = pending;
         self.plans = plans;
         for overlay in finalized {
+            for press in &mut self.waiting {
+                press.follow(&overlay);
+            }
             self.finalize(overlay);
         }
         for (old, new) in rekeys {
@@ -1374,7 +1402,15 @@ impl BrowserCore {
         now_ms: f64,
         publish: impl FnOnce(Submission) -> Result<R, Refusal>,
     ) -> Result<R, Refusal> {
-        self.gesture_with(gesture, now_ms, GestureMode::Commit { behind: 0 }, publish)
+        self.gesture_with(
+            gesture,
+            now_ms,
+            GestureMode::Commit {
+                behind: 0,
+                waited: 0,
+            },
+            publish,
+        )
     }
 
     /// A preview resolves a reviewed invocation at the published cut. It
@@ -1392,14 +1428,10 @@ impl BrowserCore {
         publish: impl FnOnce(Submission) -> Result<R, Refusal>,
     ) -> Result<R, Refusal> {
         let time = seconds(now_ms)?;
-        let (preview, behind) = match mode {
-            GestureMode::Preview => (true, 0),
-            GestureMode::Commit { behind } => (false, behind),
+        let (preview, behind, waited) = match mode {
+            GestureMode::Preview => (true, 0, 0),
+            GestureMode::Commit { behind, waited } => (false, behind, waited),
         };
-        if preview && (self.painted != Some((self.last_sequence, time)) || !self.staged.is_empty())
-        {
-            return Err(Refusal::Refused);
-        }
         let outdated = || Submission {
             render: RenderBatch {
                 changes: vec![Change::Outdated],
@@ -1407,6 +1439,26 @@ impl BrowserCore {
             },
             ..Default::default()
         };
+        if preview && (self.painted != Some((self.last_sequence, time)) || !self.staged.is_empty())
+        {
+            return Err(Refusal::Refused);
+        }
+        let waited = if waited == 0 {
+            None
+        } else {
+            // The press ends with its view.
+            let Some(index) = self.waiting.iter().position(|w| w.number == waited) else {
+                return publish(outdated());
+            };
+            let press = self.waiting.remove(index);
+            // The host comes back when none of these waits any more. It has
+            // given up one that is still here.
+            self.waiting.retain(|w| !press.earlier.contains(&w.id));
+            Some(press)
+        };
+        if waited.as_ref().is_some_and(|w| w.over) {
+            return publish(outdated());
+        }
         let made = self.baselines.saturating_sub(behind);
         if !preview {
             // Gestures arrive in the order in which people made them.
@@ -1421,6 +1473,7 @@ impl BrowserCore {
             }
         }
         let mut gesture = gesture;
+        let control = (gesture.instance.clone(), gesture.binding);
         let (id, plan, template, row, child) = match self.shown(&gesture.instance, made, time)? {
             Shown::Mount(id, plan, template, row) => (id, plan, template, row, None),
             Shown::Outdated => return publish(outdated()),
@@ -1485,6 +1538,7 @@ impl BrowserCore {
             .and_then(|_| self.snapshots[&id].policy.targets.get(&plan).copied());
         let route = child.as_ref().and_then(|c| c.projected);
         let projected = route.is_some();
+        let shown_in = child.as_ref().map_or(template, |c| c.template);
         let child_binding;
         let (binding, child_world) = if let Some(child) = child {
             child_binding = child.binding;
@@ -1509,7 +1563,7 @@ impl BrowserCore {
             return publish(outdated());
         }
         let session_local = binding.prediction == Prediction::SessionLocal;
-        if !session_local && self.pending.len() >= MAX_PENDING {
+        if !session_local && self.pending.len() + self.waiting.len() >= MAX_PENDING {
             return Err(Refusal::Limit);
         }
         let identity = prediction_identity(&self.first_session);
@@ -1521,6 +1575,15 @@ impl BrowserCore {
             world
         } else {
             self.world(&request, &policy)?
+        };
+        let next_event = match &waited {
+            Some(press) => press.number,
+            None => self.last_event.checked_add(1).ok_or(Refusal::Limit)?,
+        };
+        let stated = match &waited {
+            Some(press) => press.values.clone(),
+            None if session_local || reviewed => Default::default(),
+            None => waiting::tab_values(&verified, &world, &self.session_local, &request),
         };
         let authority = PlanTable::new();
         let bindings = PlanTable::new();
@@ -1548,6 +1611,9 @@ impl BrowserCore {
             },
         );
 
+        if let Some(press) = &waited {
+            press.restore(&mut world, &self.session_local, &request);
+        }
         if session_local && let EventBindingTarget::Handler { handler } = binding.target {
             image::bind_unused(
                 &mut world,
@@ -1573,7 +1639,7 @@ impl BrowserCore {
             return Err(Refusal::Refused);
         }
         let mut observed = crate::runtime::Observations::default();
-        let fields = prediction::arguments(
+        let mut fields = prediction::arguments(
             &browser,
             &gesture,
             binding,
@@ -1582,6 +1648,39 @@ impl BrowserCore {
             &mut self.labels,
             &mut observed,
         )?;
+        // A text field sends its own text. The field that it shows can have
+        // another one by now.
+        let sent = if session_local || reviewed {
+            None
+        } else {
+            let template = &verified.executable().templates[&shown_in];
+            let sends =
+                |argument: &EventArgument| matches!(argument, EventArgument::Payload { .. });
+            render::event_control(&template.root, &mut (control.1 as usize))
+                .filter(|_| binding.arguments.values().any(sends))
+                .and_then(|(_, _, attributes)| {
+                    (attributes?.iter())
+                        .find(|(name, _)| matches!(name.index_key(), b"value" | b"checked"))
+                })
+                .and_then(|(_, attribute)| template.holes.get(&attribute.hole()?))
+                .map(|hole| hole.field)
+        };
+        let shows = |column| Some(row.as_ref()?.field(column).ok()?.clone());
+        if let Some(press) = &waited {
+            let same = |a: Option<&Datum>, b: Option<&Datum>| {
+                a.map(|datum| &datum.value) == b.map(|datum| &datum.value)
+            };
+            let arguments =
+                (press.open.iter()).all(|field| same(fields.get(field), press.fields.get(field)));
+            if !arguments
+                || press.shown.is_some()
+                    && !same(sent.and_then(shows).as_ref(), press.shown.as_ref())
+            {
+                return publish(outdated());
+            }
+            // An argument that depends on the space stays what the page showed.
+            fields.clone_from(&press.fields);
+        }
         // A checked directory view can omit durable state from the browser.
         // As with unbound wishes, only the server can resolve that state.
         let remote = match binding.target {
@@ -1637,7 +1736,6 @@ impl BrowserCore {
         )];
         crate::eval::types::check(verified.executable(), binding.argument_row_type, &args[0])
             .map_err(|_| Refusal::Refused)?;
-        let next_event = self.last_event.checked_add(1).ok_or(Refusal::Limit)?;
         let ordinal = u64::from(next_event);
         // Cores sharing a session count gestures independently. The host
         // assigns each mount a distinct subscription for the session's life.
@@ -1650,6 +1748,129 @@ impl BrowserCore {
             return Err(Refusal::Limit);
         }
         let mut session_fields = binding.session_reads.clone();
+        // The plan of the page has the handler unless a verb leads to another.
+        let own = route
+            .is_none_or(|target| target == plan)
+            .then_some(match &target {
+                Target::Handler(id, _) => Some(*id),
+                _ => None,
+            })
+            .flatten();
+        // Text and other entries go out in the order in which they are made.
+        let entry = matches!(
+            gesture.event_type.index_key(),
+            b"input" | b"change" | b"cf-input" | b"cf-change"
+        );
+        if !session_local
+            && !reviewed
+            && !entry
+            && !(self.pending.is_empty() && self.waiting.is_empty())
+        {
+            let mut computed = Vec::new();
+            let mut shown = PlanKeys::new();
+            let view = verified.executable().templates[&shown_in].view;
+            let used = |column| waiting::shown_by(&verified, &policy, view, column);
+            for (field, argument) in &binding.arguments {
+                let fields = match argument {
+                    EventArgument::Column { field } => used(Some(*field)),
+                    EventArgument::Compute { .. } => used(None),
+                    _ => continue,
+                };
+                shown.extend(fields.iter().cloned());
+                computed.push((field.0, fields));
+            }
+            let sent = sent.map(|column| (column, used(Some(column))));
+            shown.extend(sent.iter().flat_map(|(_, fields)| fields.iter().cloned()));
+            let mut read = session_fields.clone();
+            let handler = own.map(|id| &verified.handlers[&id]);
+            if let Some(def) = handler {
+                read.extend(session_reads(&verified, def, &policy));
+                read.extend(waiting::queried(&verified, &policy, def));
+            }
+            let writes = handler
+                .map(|def| session_writes(&verified, def))
+                .unwrap_or_default();
+            let press = waiting::Press {
+                request: &request,
+                number: next_event,
+                shown: &shown,
+                read: &read,
+                writes: &writes,
+                handler: own,
+                values: &stated,
+            };
+            let (earlier, changing) = self.waits_for(&verified, &press);
+            if !earlier.is_empty() {
+                let changes =
+                    |fields: &PlanKeys<FieldUse>| fields.iter().any(|slot| changing.contains(slot));
+                let open = (computed.iter())
+                    .filter(|(_, fields)| changes(fields))
+                    .map(|(argument, _)| *argument)
+                    .collect();
+                let sent = sent.filter(|(_, fields)| changes(fields));
+                let repeated = |event: &&Pending| {
+                    earlier.contains(&event.id)
+                        && event.control == control
+                        && event.args.first().map(|sent| &sent.value) == Some(&args[0].value)
+                };
+                let again = |press: &&waiting::Waiting| {
+                    earlier.contains(&press.id)
+                        && press.control == control
+                        && press.fields.len() == fields.len()
+                        && (press.fields.iter()).all(|(field, value)| {
+                            fields.get(field).map(|sent| &sent.value) == Some(&value.value)
+                        })
+                };
+                let repeats = (self.pending.iter().find(repeated).map(|event| &event.id))
+                    .or_else(|| self.waiting.iter().find(again).map(|press| &press.id))
+                    .cloned();
+                let press = waiting::Waiting {
+                    id: event_id.clone(),
+                    subscription: id,
+                    space: request.space,
+                    instance: request.instance,
+                    plan,
+                    number: next_event,
+                    control,
+                    fields,
+                    open,
+                    shown: sent.and_then(|(column, _)| shows(column)),
+                    values: stated,
+                    uses: shown.into_iter().chain(read).collect(),
+                    writes,
+                    handler: own,
+                    earlier: earlier.clone(),
+                    repeats,
+                    over: false,
+                };
+                // The first look decides what the person saw and typed.
+                let press = match waited {
+                    Some(first) => waiting::Waiting {
+                        id: press.id,
+                        earlier: press.earlier,
+                        repeats: first.repeats.clone().or(press.repeats),
+                        ..first
+                    },
+                    None => press,
+                };
+                let reply = publish(Submission {
+                    wait: Some(Wait {
+                        subscription: id,
+                        number: next_event,
+                        id: event_id,
+                        repeats: press.repeats.is_some(),
+                        earlier,
+                    }),
+                    ..Default::default()
+                })?;
+                let at = (self.waiting.iter().position(|w| w.number > next_event))
+                    .unwrap_or(self.waiting.len());
+                self.waiting.insert(at, press);
+                self.last_event = self.last_event.max(next_event);
+                return Ok(reply);
+            }
+        }
+        let mut known = false;
         let mut edits = vec![];
         let mut handler = None;
         let mut confirmed_mixed = None;
@@ -1707,6 +1928,8 @@ impl BrowserCore {
                         if run.result.is_ok()
                             || decides && !session_local && prediction::lacks_row(&run) =>
                     {
+                        known = run.result.is_ok()
+                            && !waiting::reads_space(verified.executable(), &run, &world);
                         observed.allocations = observed.extend_reads(run.observations);
                         edits = run.changes;
                     }
@@ -1863,10 +2086,11 @@ impl BrowserCore {
                     remote_reset: remote
                         .filter(|_| !projected)
                         .and_then(|id| session_reset(&verified, id, &world, &fields, &self.labels)),
-                    session_writes: handler
-                        .or(remote.filter(|_| !projected))
+                    session_writes: own
                         .map(|id| session_writes(&verified, &verified.handlers[&id]))
                         .unwrap_or_default(),
+                    control,
+                    known,
                     args,
                     session_values,
                     template,
@@ -1922,6 +2146,7 @@ impl BrowserCore {
                 render: render.roots,
                 children: render.children,
                 event,
+                wait: None,
             })
         };
         if preview {
@@ -1941,7 +2166,7 @@ impl BrowserCore {
             self.pending.pop();
         }
         let reply = result?;
-        self.last_event = next_event;
+        self.last_event = self.last_event.max(next_event);
         Ok(reply)
     }
 
@@ -2140,6 +2365,7 @@ impl BrowserCore {
         #[cfg(test)]
         self.reconcile_local_models();
         self.presence.retain(|(sub, _), _| *sub != id);
+        self.waiting.retain(|press| press.subscription != id);
         let mut retired = PlanSet::new();
         self.pending.retain(|event| {
             if event.subscription == id || event.dependencies.iter().any(|id| retired.contains(id))
@@ -2367,7 +2593,7 @@ impl BrowserCore {
                 .record(&mut pending, &mut world, &mut self.labels);
             } else {
                 for event in pending.iter_mut().filter(|event| event.subscription == id) {
-                    event.record(None);
+                    event.record(None, false);
                 }
             }
         }
@@ -2637,7 +2863,9 @@ impl Replay<'_> {
         {
             let run = event.replay(self, world, labels, None, &mut failed);
             if event.subscription == self.request.id {
-                event.record(run);
+                let known = (run.as_ref())
+                    .is_some_and(|run| !waiting::reads_space(self.plan.executable(), run, world));
+                event.record(run, known);
             }
         }
     }
@@ -2793,20 +3021,11 @@ fn seconds(now_ms: f64) -> Result<i64, Refusal> {
 fn session_writes(plan: &ExecutablePlan, def: &HandlerDef) -> PlanKeys<FieldUse> {
     let effects = &def.effects;
     let mut writes = effects.writes.iter().cloned().collect::<Vec<_>>();
-    for (param, fields) in &effects.writes_through_parameters {
-        let input = def.state.get(param).and_then(|id| plan.inputs.get(id));
-        let Some(TypeDef::Reference {
-            kind: RefKind::Writable { row_type, .. } | RefKind::RowRef { row_type },
-        }) = input.and_then(|input| plan.types.get(input.ty.0 as usize))
-        else {
-            continue;
-        };
-        for (&relation, target) in &plan.relations {
-            if target.row_type == *row_type {
-                writes.extend(fields.iter().map(|&field| FieldUse { relation, field }));
-            }
-        }
-    }
+    writes.extend(waiting::through(
+        plan,
+        def,
+        &effects.writes_through_parameters,
+    ));
     writes
         .into_iter()
         .filter(|field| plan.relations[&field.relation].scope == Scope::PerSession)

@@ -76,6 +76,8 @@ pub struct Observations {
     pub members: PlanTable<Id, bool>,
     /// The instances that references in fields named.
     pub instances: PlanTable<(RowKey, FieldId), Id>,
+    /// Whether the run read who belongs to its own space.
+    pub people: bool,
     /// Whether the run read anything else that its own space stores. Every
     /// read counts, except those that the machine knows to be something else.
     pub stored: bool,
@@ -119,6 +121,7 @@ impl Observations {
             self.read_member(instance, plain);
         }
         self.instances.extend(other.instances);
+        self.people |= other.people;
         self.stored |= other.stored;
         other.allocations
     }

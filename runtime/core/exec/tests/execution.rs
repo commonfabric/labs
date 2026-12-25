@@ -6635,6 +6635,10 @@ mod handler_admission;
 mod session_draft;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/waiting_press.rs"]
+mod waiting_press;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/arrays.rs"]
 mod arrays;
 

@@ -1,5 +1,5 @@
 //! Two presses of one person, both made before the first one has an answer
-//! (CLIENT-140).
+//! (CLIENT-141).
 
 use super::*;
 
@@ -16,6 +16,7 @@ interface State {
   title: PerSession<Default<string, "">>;
   picked: PerSession<Default<number, 0>>;
   step: PerSession<Default<number, 0>>;
+  note: PerSession<Default<string, "">>;
 }
 type Edit = { detail: { value: string } };
 const typed = handler<Edit, State>(({ detail }, s) => { s.title = detail.value; });
@@ -41,6 +42,17 @@ const count = handler<void, State>((_, s) => {
   s.topics.push({ title });
   s.title = "";
 });
+const trim = handler<void, State>((_, s) => {
+  s.votes = s.votes + 1;
+  s.title = s.title.trim();
+});
+const mark = handler<{ title: string; votes: number }, State>(({ title, votes }, s) => {
+  s.topics.push({ title: `${title} ${votes}` });
+});
+const noted = handler<Edit, State>(({ detail }, s) => {
+  s.votes = s.votes + 1;
+  s.note = detail.value;
+});
 const close = handler<void, State>((_, s) => { s.open = false; });
 const vote = handler<void, State>((_, s) => { s.votes = s.votes + 1; });
 const next = handler<void, State>((_, s) => {
@@ -61,7 +73,7 @@ const finish = handler<void, State>((_, s) => {
   if (task !== undefined) task.done = true;
 });
 export default pattern((s: PatternState<State>) => {
-  const filed = file(s), strictly = strict(s);
+  const filed = file(s), strictly = strict(s), marked = mark(s);
   return { [UI]: <main>
     <cf-input value={s.title} oncf-input={typed(s)} oncf-submit={entered(s)} />
     <button onClick={() => filed({ title: s.title })}>File</button>
@@ -69,7 +81,9 @@ export default pattern((s: PatternState<State>) => {
     <button onClick={count(s)}>Count</button><button onClick={close(s)}>Close</button>
     <button onClick={vote(s)}>Vote</button><button onClick={next(s)}>Next</button>
     <button onClick={add(s)}>Add</button><button onClick={pick(s)}>Pick</button>
-    <button onClick={finish(s)}>Finish</button>
+    <button onClick={finish(s)}>Finish</button><button onClick={trim(s)}>Trim</button>
+    <button onClick={() => marked({ title: s.title, votes: s.votes })}>Mark</button>
+    <cf-textarea value={s.note} oncf-input={noted(s)} />
     <p>{s.votes}</p><p>{s.total}</p><p>{s.tasks.filter((task) => !task.done).length}</p>
     <ol>{s.topics.map((topic) => <li>{topic.title}</li>)}</ol>
   </main> };
@@ -106,7 +120,8 @@ async fn both(app: &mut Harness, first: Gesture<'_>, second: Gesture<'_>) -> [De
 async fn a_second_press_does_not_use_a_text_again() {
     for name in ["File", "Count"] {
         let mut app = open().await;
-        both(&mut app, click(name), click(name)).await;
+        let [_, second] = both(&mut app, click(name), click(name)).await;
+        assert!(second.outcome.is_none(), "{name}");
         assert_eq!(texts(app.view(1), "li"), ["Lunch"], "{name}");
         assert!(!app.view(0).refused, "{name}");
         app.shutdown().await;
@@ -142,6 +157,28 @@ async fn a_press_with_a_newly_typed_text_does_not_wait() {
     committed(&app.settle(first).await);
     committed(&app.settle(second).await);
     assert_eq!(texts(app.view(1), "li"), ["Lunch", "Dinner"]);
+    app.shutdown().await;
+}
+
+/// The first press changes the stored number, and leaves the text as it is.
+#[tokio::test]
+async fn a_press_sends_the_stored_value_that_the_person_saw() {
+    let mut app = open().await;
+    let [_, marked] = both(&mut app, click("Trim"), click("Mark")).await;
+    committed(&marked);
+    assert_eq!(texts(app.view(1), "li"), ["Lunch 0"]);
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn typing_does_not_wait() {
+    let mut app = open().await;
+    let letters = ["a", "ab"]
+        .map(|text| app.submit(0, on("cf-textarea", "cf-input", json!({ "value": text }))));
+    assert!(letters.iter().all(|press| press.event.is_some()));
+    for letter in letters {
+        committed(&app.settle(letter).await);
+    }
     app.shutdown().await;
 }
 
