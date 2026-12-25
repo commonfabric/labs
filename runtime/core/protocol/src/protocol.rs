@@ -1581,8 +1581,9 @@ mod tests {
 
     #[test]
     fn a_subscription_with_a_malformed_or_repeated_field_is_invalid() {
+        type Fields<'a> = &'a [(u8, &'a [u8])];
         let plain = ClientMessage::Subscribe(page_request()).encode().unwrap();
-        let cases: [(&[(u8, &[u8])], &str); 19] = [
+        let cases: [(Fields, &str); 19] = [
             (&[(2, &[0; 7])], "Invalid generation"),
             (&[(2, &[0; 8]), (2, &[0; 8])], "Duplicate generation"),
             (&[(2, &[0; 8])], "Missing generation positions"),
