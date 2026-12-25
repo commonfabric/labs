@@ -193,7 +193,7 @@ impl Pattern {
             space: self.space.clone(),
         };
         worker.subscribe(self);
-        if self.trigger.is_some() {
+        if self.trigger.is_some() || !self.space.confidentiality.is_empty() {
             // Keep the subscription alive while the worker uses its
             // response-bound session for the result.
             let (ws, elevated, anchor) = self.open(signer);

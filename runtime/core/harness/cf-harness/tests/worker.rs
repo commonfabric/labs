@@ -89,7 +89,38 @@ fn a_private_key_refuses_a_public_profile_before_dispatch() {
     let mut worker = pattern.start(&world, 2, 30_000);
     let result = worker.event(RESULT);
     assert!(world.gateway.recorded().is_empty());
-    pattern.check_arguments(&worker, &result, "");
+    pattern.check_arguments(
+        &worker,
+        &result,
+        "Your agent did not run. The text for it holds something that its settings or the limit of \
+         this request do not let it see.",
+    );
+}
+
+#[test]
+fn a_public_profile_ends_each_request_of_a_private_space_with_the_reason() {
+    // The one without a task has the direct protocol.
+    let direct = Pattern {
+        history: vec![(2, now())],
+        until: now() + 30_000,
+        ..Pattern::new()
+    };
+    for mut pattern in [Pattern::private_key(), direct] {
+        pattern.space.confidentiality = vec![vec![commonfabric_core_kernel::Atom::User(did(1))]];
+        let world = World::new(vec![says("done")], json!({}));
+        let mut worker = pattern.start(&world, 2, 30_000);
+        let result = worker.event(RESULT);
+        pattern.check_arguments(
+            &worker,
+            &result,
+            "Your agent did not run. Not everyone can read this space, and your agent's settings \
+             admit only what everyone can read. To let it work here, name yourself in the \
+             profile's `ceiling` and in the gateway's `service` label. The command `cf-harness \
+             config person` does both.",
+        );
+        assert!(world.gateway.recorded().is_empty());
+        worker.reports("cf-harness config person --profile main");
+    }
 }
 
 #[test]
