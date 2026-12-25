@@ -71,7 +71,10 @@ const pendingWindowMs = 60 * 60 * 1000;
 
 type Pending = Pick<Storage, "getItem" | "setItem" | "removeItem">;
 
-/** Keeps only decoded bytes alive between explicit user actions. */
+/**
+ * Keeps only decoded bytes alive between explicit user actions. A request that
+ * fails leaves the invitation as it was, so the person can try again.
+ */
 function invitation(
   address: string,
   invitationId: string,
@@ -121,10 +124,11 @@ function invitation(
       const request = begin();
       try {
         await client.join(request);
+        cancel();
       } catch {
         throw new Error("Invitation unavailable");
       } finally {
-        cancel();
+        busy = false;
       }
     },
   };
@@ -243,23 +247,46 @@ export function mountJoinPage(client: InvitationClient, initialUrl?: string) {
   details.textContent = link.address;
   const preview = document.createElement("button");
   preview.textContent = "Preview invitation";
+  const problem = document.createElement("p");
+  problem.setAttribute("role", "alert");
   const join = document.createElement("button");
   join.textContent = "Join";
   const cancel = document.createElement("button");
   cancel.textContent = "Cancel";
-  document.body.replaceChildren(heading, details, preview, join, cancel);
+  document.body.replaceChildren(
+    heading,
+    details,
+    problem,
+    preview,
+    join,
+    cancel,
+  );
   globalThis.addEventListener("pagehide", link.release, { once: true });
   function finish(status: string) {
     link!.cancel();
     details.textContent = status;
+    problem.remove();
     preview.remove();
     join.remove();
     cancel.remove();
   }
+  /** Disables what would start another request while one runs. */
+  function begin() {
+    problem.textContent = "";
+    preview.disabled = join.disabled = true;
+  }
+  /** Says that a request failed, and lets the person repeat it. */
+  function fail() {
+    // The person can dismiss the invitation during a preview.
+    if (!join.isConnected) return;
+    problem.textContent = "Invitation unavailable. Your connection may have " +
+      "failed, or the invitation has ended. You can try again.";
+    preview.disabled = join.disabled = cancel.disabled = false;
+  }
   cancel.onclick = () => finish("Invitation dismissed");
   preview.onclick = async (event) => {
     if (!event.isTrusted) return;
-    preview.disabled = join.disabled = true;
+    begin();
     try {
       const terms = await link.preview();
       if (!join.isConnected) return;
@@ -274,17 +301,18 @@ export function mountJoinPage(client: InvitationClient, initialUrl?: string) {
       ].join("\n");
       join.disabled = false;
     } catch {
-      finish("Invitation unavailable");
+      fail();
     }
   };
   join.onclick = async (event) => {
     if (!event.isTrusted) return;
-    preview.disabled = join.disabled = cancel.disabled = true;
+    begin();
+    cancel.disabled = true;
     try {
       await link.join();
       finish("Joined");
     } catch {
-      finish("Invitation unavailable");
+      fail();
     }
   };
   return true;

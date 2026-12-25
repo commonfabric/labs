@@ -499,16 +499,11 @@ async function browserRuntime(
   /** Replaces the page with why it ended and how to open it again. */
   function showEnd(why: string) {
     document.body.replaceChildren(element("p", why));
-    if (current) {
-      action(document.body, "Reconnect", () => {
-        location.reload();
-        return Promise.resolve();
-      });
-    } else {
-      document.body.append(
-        element("p", "Reopen the invitation link to try again."),
-      );
-    }
+    // The tab keeps an open invitation, so a join page shows it again.
+    action(document.body, "Reconnect", () => {
+      location.reload();
+      return Promise.resolve();
+    });
   }
 
   /** Says that the page has lost its connection, and opens it on another. */
@@ -1031,14 +1026,22 @@ export async function startRowShell(
   async function invitation(address: string) {
     const did = localSpace(address);
 
-    joining ??= deployment().then((server) => browserRuntime(server, login))
-      .then(
-        async (app) => {
-          await startSession(app.runtime);
-          return app;
-        },
-      );
-    const app = await joining;
+    const starting = joining ??= deployment().then((server) =>
+      browserRuntime(server, login)
+    ).then(
+      async (app) => {
+        await startSession(app.runtime);
+        return app;
+      },
+    );
+    let app;
+    try {
+      app = await starting;
+    } catch (error) {
+      // The person can try again, which needs a session of its own.
+      if (joining === starting) joining = undefined;
+      throw error;
+    }
     const remote = await app.connect(did);
     return { ...app, did, remote };
   }
