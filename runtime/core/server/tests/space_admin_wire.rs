@@ -6290,6 +6290,8 @@ mod cross_space_verbs;
 mod instance_bindings;
 #[path = "support/linked_notes.rs"]
 mod linked_notes;
+#[path = "support/pages_with_instances.rs"]
+mod pages_with_instances;
 #[path = "support/part_lookups.rs"]
 mod part_lookups;
 #[path = "support/part_requirements.rs"]
