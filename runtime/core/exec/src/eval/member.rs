@@ -458,11 +458,13 @@ pub fn carry(
     Ok(())
 }
 
-/// Collects the stored rows that a value refers to.
+/// Collects the stored rows that a value refers to, by itself or by a field.
 fn named_rows(value: &Datum, keys: &mut Vec<RowKey>) {
     let mut stack = vec![value];
     while let Some(item) = stack.pop() {
-        if let Value::Reference(Reference::Row(key)) = &*item.value {
+        if let Value::Reference(Reference::Row(key) | Reference::Field { row: key, .. }) =
+            &*item.value
+        {
             keys.push(key.clone());
         }
         stack.extend(item.value.children());
@@ -524,7 +526,7 @@ fn refer(value: &mut Datum, names: &BTreeMap<RowKey, RowKey>) {
         return;
     }
     match Rc::make_mut(&mut value.value) {
-        Value::Reference(Reference::Row(key)) => {
+        Value::Reference(Reference::Row(key) | Reference::Field { row: key, .. }) => {
             if let Some(name) = names.get(key) {
                 *key = name.clone();
             }
@@ -2162,9 +2164,17 @@ export const Reader=pattern((s: PatternState<{store:Store}>)=>({first:s.store.al
             assert!(!rows.contains_key(&key(1)) && !rows.contains_key(&key(2)));
 
             // A row that did not come with the value could be one of the reader's.
-            let mut value = link(key(3));
-            rename(&mut value, &mut Rows::new(), handle);
-            assert_ne!(value, link(key(3)));
+            let place = Reference::Field {
+                row: key(3),
+                field: FieldId(0),
+                writable: true,
+            };
+            let place = Datum::new(Value::Reference(place), public.clone());
+            for foreign in [link(key(3)), place] {
+                let mut value = foreign.clone();
+                rename(&mut value, &mut Rows::new(), handle);
+                assert_ne!(value, foreign);
+            }
             named
         });
         assert!(first.iter().all(|name| !second.contains(name)));

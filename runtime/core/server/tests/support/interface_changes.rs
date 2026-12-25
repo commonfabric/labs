@@ -237,41 +237,106 @@ async fn an_optional_field_of_another_type_is_not_absent() {
 }
 
 /// A page that stores lines, and cards that give some of these or of their own. The
-/// page asks for references to stored lines, because it stores `Line` itself.
+/// page asks for references to stored lines, because it stores `Line` itself. It
+/// gives lines too, so that another instance of it can be one of the cards.
 const LINES: &str = r#"
 import {handler,pattern,UI,type Default,type InstanceRef,type JSX,type PatternState} from "@commonfabric/pattern-language";
-interface Line {text:string;other:string;rank:number}
+interface Line {text:string;other:string;rank:number;extra?:string}
 interface Shown {texts:Line[];[UI]:JSX.Element}
 type Lines = {lines:Line[]};
 type State = {lines:Line[];cards:Default<{card:InstanceRef<Shown>}[],[]>};
 const note = handler<{text:string},Lines>(({text},s)=>{s.lines.push({text,other:"",rank:3});});
 const Card = pattern((s:PatternState<Lines>)=>({
-    note:note(s), texts:TEXTS, all:s.lines.map(l=>({text:l.text})), [UI]:<b>card of {s.lines.length}</b>
+    note:note(s), texts:TEXTS, [UI]:<b>card of {s.lines.length}</b>
 }));
 const fill = handler<{text:string},State>(({text},s)=>{s.lines.push({text,other:"",rank:1});});
 const make = handler<{text:string},State>(({text},s)=>{
     const card:InstanceRef<Shown> = Card({lines:GIVEN});
     s.cards.push({card});
 });
+const keep = handler<{card:InstanceRef<Shown>},State>(({card},s)=>{s.cards.push({card});});
 const mark = handler<{text:string},State>(({text},s)=>{
     for (const c of s.cards) for (const line of c.card.texts) line.text = line.text + text;
 });
 export const Page = pattern((s:PatternState<State>)=>({
-    fill:fill(s), make:make(s), mark:mark(s), mine:s.lines.map(l=>({text:l.text})),
-    texts:s.cards.map(c=>({texts:c.card.texts.map(l=>({text:l.text}))})),
+    fill:fill(s), make:make(s), keep:keep(s), mark:mark(s), texts:OUTER,
+    mine:s.lines.map(l=>({text:l.text})),
+    shown:s.cards.map(c=>({texts:c.card.texts.map(l=>({text:l.text}))})),
     first:s.cards.map(c=>({texts:c.card.texts.slice(0,1).map(l=>({text:l.text}))})),
     [UI]:<ul>{s.lines.map(l=><i>{l.text}</i>)}{s.cards.map(c=><li>{c.card}</li>)}</ul>
 }));
 "#;
 const OWN: &str = "[{text,other:\"\",rank:2}]";
 
+/// Each line has a field that only its author can read.
+const FIELDS: &str = r#"
+import {handler,pattern,UI,type Confidential,type CurrentPrincipal,type Default,type InstanceRef,type JSX,type PatternState,type Verb} from "@commonfabric/pattern-language";
+type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
+interface Line {text:string;other:Confidential<string,Owner>;rank:number}
+interface Shown {texts:Line[];[UI]:JSX.Element}
+type State = {lines:Line[];cards:Default<{card:InstanceRef<Shown>}[],[]>};
+interface Out {
+  fill:Verb<{text:string}>;hide:Verb<{other:Confidential<string,Owner>}>; keep:Verb<{card:InstanceRef<Shown>}>;make:Verb<{}>; texts:Line[];
+  open:{texts:{text:string}[]}[]; closed:Confidential<string,Owner>; counts:{n:number}[];
+  [UI]:JSX.Element;
+}
+const fill = handler<{text:string},State>(({text},s)=>{s.lines.push({text,other:"",rank:1});});
+const hide = handler<{other:Confidential<string,Owner>},State>(({other},s)=>{for (const l of s.lines) l.other=other;});
+const keep = handler<{card:InstanceRef<Shown>},State>(({card},s)=>{s.cards.push({card});});
+const Card = pattern((s:PatternState<{lines:Line[]}>):Shown=>({texts:s.lines,[UI]:<b>card</b>}));
+const make = handler<{},State>((_,s)=>{const card:InstanceRef<Shown>=Card({lines:s.lines});s.cards.push({card});});
+export const Page = pattern((s:PatternState<State>):Out=>({
+    fill:fill(s), hide:hide(s), keep:keep(s), make:make(s), texts:s.lines,
+    open:s.cards.map(c=>({texts:c.card.texts.map(l=>({text:l.text}))})),
+    closed:s.cards.map(c=>c.card.texts.map(l=>l.other).join(",")).join(";"),
+    counts:s.cards.map(c=>({n:c.card.texts.length})),
+    [UI]:<ul>{s.lines.map(l=><i>{l.text}</i>)}</ul>
+}));
+"#;
+
+/// Only its author can read a line. The kernel lets a page export nothing that
+/// depends on such a line without the same readers.
+const PRIVATE: &str = r#"
+import {handler,pattern,UI,type Confidential,type CurrentPrincipal,type Default,type InstanceRef,type JSX,type PatternState,type Verb} from "@commonfabric/pattern-language";
+type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
+interface Line {text:string;other:string}
+type Private = Confidential<Line[],Owner>;
+interface Shown {texts:Private;[UI]:JSX.Element}
+type State = {lines:Private;cards:Default<{card:InstanceRef<Shown>}[],[]>};
+type Text = {text:Confidential<string,Owner>};
+interface Out {
+    fill:Verb<Text>; keep:Verb<{card:InstanceRef<Shown>}>; texts:Private;
+    open:Confidential<string,Owner>; counts:Confidential<string,Owner>; cards:{n:number}[]; [UI]:JSX.Element;
+}
+const fill = handler<Text,State>(({text},s)=>{s.lines.push({text,other:""});});
+const keep = handler<{card:InstanceRef<Shown>},State>(({card},s)=>{s.cards.push({card});});
+export const Page = pattern((s:PatternState<State>):Out=>({
+    fill:fill(s), keep:keep(s), texts:s.lines, cards:s.cards.map(_=>({n:1})),
+    open:s.cards.map(c=>c.card.texts.map(l=>l.text).join(",")).join(";"),
+    counts:s.cards.map(c=>`${c.card.texts.length} lines`).join(","),
+    [UI]:<p>page</p>
+}));
+"#;
+
 impl Room {
+    /// Installs this source and makes an instance of it. It is no card yet.
+    async fn install(source: &str) -> Self {
+        let mut room = Room::new(PEER).await;
+        room.lock = pattern(&mut room.owner, room.space, source, 90).await;
+        room.app = room.another(room.space).await;
+        room
+    }
+
+    /// Makes one more instance of the source in a space that has it.
+    async fn another(&mut self, space: Space) -> Space {
+        let n = self.next();
+        instance(&mut self.owner, space, &self.lock, n, &[]).await
+    }
+
     /// Installs [`LINES`], adds a line to the page and makes a card.
     async fn lines(given: &str, texts: &str) -> Self {
         let source = LINES.replace("GIVEN", given).replace("TEXTS", texts);
-        let mut room = Room::new(PEER).await;
-        room.lock = pattern(&mut room.owner, room.space, &source, 90).await;
-        room.app = instance(&mut room.owner, room.space, &room.lock, 91, &[]).await;
+        let mut room = Room::install(&source.replace("OUTER", "s.lines")).await;
         for (verb, text) in [("fill", "first"), ("make", "own")] {
             room.call(verb, "text", Argument::Text(text.into())).await;
         }
@@ -280,7 +345,7 @@ impl Room {
         room
     }
 
-    /// The one card of the page.
+    /// The one card that the page made.
     fn card(&self) -> Space {
         let path = database(self.dir.path(), self.app.0);
         let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
@@ -288,6 +353,34 @@ impl Room {
         let card = "SELECT id FROM linked_instances";
         let card = db.query_row(card, [], |row| row.get(0)).unwrap();
         (self.app.0, card)
+    }
+
+    /// Calls a verb of another instance with a text.
+    async fn tell(&mut self, target: Space, verb: &str, name: &str, text: &str) {
+        let n = self.next();
+        let text = vec![(name, Argument::Text(text.into()))];
+        call(&mut self.owner, target, verb, n, text).await;
+    }
+
+    /// Adds " marked" to each line of each card, through the page.
+    async fn mark(&mut self) -> Option<ReasonClass> {
+        let n = self.next();
+        let text = vec![("text", Argument::Text(" marked".into()))];
+        send(&mut self.owner, self.app, "mark", n, text).await
+    }
+
+    /// What an export of the page or of a card gives a person, unless it refuses.
+    async fn seen(&self, person: u8, app: Space, name: &str) -> Option<Vec<u8>> {
+        let mut socket = self.server.connect(person).await;
+        let view = self.lock.views.active[&format!("entry#Page.{name}")];
+        match read(&mut socket, app, view, vec![], None).await {
+            ServerMessage::First(first) => Some(first.rows),
+            ServerMessage::Refusal(refusal) => {
+                assert_eq!(refusal.reason, Refusal::NotFound, "{name}");
+                None
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }
 
@@ -298,32 +391,45 @@ async fn a_page_reads_the_lines_that_its_cards_give() {
     let by_rank = "s.lines.toSorted((a,b)=>b.rank-a.rank)";
     let top = format!("{by_rank}.slice(0,3)");
     let long = "s.lines.filter(l=>l.text.length>2)";
-    let same = "s.lines.map(l=>({text:l.text,other:l.other,rank:l.rank}))";
     for given in [OWN, "s.lines"] {
-        for texts in ["s.lines", by_rank, &top, long, same] {
+        for texts in ["s.lines", by_rank, &top, long] {
             let case = format!("{given} {texts}");
             let mut room = Room::lines(given, texts).await;
             let shown = if given == OWN { "own" } else { "first" };
-            for view in ["texts", "first"] {
+            for view in ["shown", "first"] {
                 assert_eq!(room.read(view, [shown]).await, [1], "{case} {view}");
             }
 
-            let text = vec![("text", Argument::Text(" marked".into()))];
-            let n = room.next();
-            let refusal = send(&mut room.owner, room.app, "mark", n, text).await;
+            let refusal = room.mark().await;
             assert_eq!(refusal.is_none(), given != OWN, "{case} {refusal:?}");
             let marked = usize::from(given != OWN);
-            for view in ["mine", "texts"] {
+            for view in ["mine", "shown"] {
                 let found = room.read(view, [" marked"]).await;
                 assert_eq!(found, [marked], "{case} {view}");
             }
 
             // A line that the card adds comes to the page.
-            let (n, card) = (room.next(), room.card());
-            let text = vec![("text", Argument::Text("noted".into()))];
-            call(&mut room.owner, card, "note", n, text).await;
-            assert_eq!(room.read("texts", ["noted"]).await, [1], "{case}");
+            let card = room.card();
+            room.tell(card, "note", "text", "noted").await;
+            assert_eq!(room.read("shown", ["noted"]).await, [1], "{case}");
         }
+    }
+}
+
+/// A list can hold a line twice. Each place shows the same line.
+#[tokio::test]
+async fn a_page_reads_a_line_that_a_card_gives_twice() {
+    for given in [OWN, "s.lines"] {
+        let mut room = Room::lines(given, "[...s.lines,...s.lines]").await;
+        let shown = if given == OWN { "own" } else { "first" };
+        assert_eq!(room.read("shown", [shown]).await, [2], "{given}");
+        assert_eq!(room.mark().await.is_none(), given != OWN, "{given}");
+        // The handler changed the same line at both places.
+        let twice = usize::from(given != OWN);
+        let found = room.read("mine", ["first marked marked"]).await;
+        assert_eq!(found, [twice], "{given}");
+        let found = room.read("shown", ["first marked marked"]).await;
+        assert_eq!(found, [2 * twice], "{given}");
     }
 }
 
@@ -336,17 +442,134 @@ async fn a_page_does_not_read_a_changed_line_as_a_stored_one() {
         "s.lines.map(l=>({text:l.other,other:l.text,rank:l.rank}))",
         "s.lines.map(l=>({text:l.text+\"!\",other:l.other,rank:l.rank}))",
     ] {
-        for given in [OWN, "s.lines"] {
-            let mut room = Room::lines(given, texts).await;
-            let view = room.lock.views.active["entry#Page.texts"];
-            assert_hidden(&mut room.owner, room.app, view).await;
+        let source = LINES.replace("GIVEN", OWN).replace("TEXTS", "s.lines");
+        let mut room = Room::install(&source.replace("OUTER", texts)).await;
+        let card = room.another(room.space).await;
+        room.tell(card, "fill", "text", "first").await;
+        room.call("keep", "card", Argument::Handle(card.1)).await;
+        assert!(room.seen(1, room.app, "shown").await.is_none(), "{texts}");
+        // The card works by itself.
+        let given = room.seen(1, card, "texts").await.unwrap();
+        assert_eq!(times(&given, "first"), 1, "{texts}");
+    }
+}
 
-            // The card works too, by itself.
-            let card = room.card();
-            let all = room.lock.views.active["entry#Card.all"];
-            let all = rows(&mut room.owner, card, all, None).await;
-            let shown = if given == OWN { "own" } else { "first" };
-            assert_eq!(times(&all, shown), 1, "{given} {texts}");
+/// A copy of a space has the identities of the first one. A line of it that is on
+/// a page in the first space is not the line that the page has itself.
+#[tokio::test]
+async fn a_page_does_not_change_its_own_line_through_that_of_another_space() {
+    let source = LINES.replace("GIVEN", OWN).replace("TEXTS", "s.lines");
+    let source = source.replace("OUTER", "s.lines");
+    let mut room = Room::install(&source).await;
+    room.call("fill", "text", Argument::Text("first".into()))
+        .await;
+
+    // The same source with the same numbers in another space.
+    let far = (id(11), create(&mut room.owner, &genesis(11, 1, 8)).await);
+    let lock = room.lock.to_json().unwrap().into_bytes();
+    let first = options(room.next(), Condition::First);
+    let (saved, _) = save(&mut room.owner, far, &source, Some(lock), first).await;
+    assert!(matches!(saved, SaveResult::Accepted { .. }), "{saved:?}");
+    let card = room.another(far).await;
+    room.tell(card, "fill", "text", "theirs").await;
+    let address = Argument::ExternalInstance {
+        space: card.0,
+        instance: card.1,
+    };
+    room.call("keep", "card", address).await;
+    assert_eq!(room.read("shown", ["theirs"]).await, [1]);
+
+    let own = ids(&room.seen(1, room.app, "mine").await.unwrap());
+    let theirs = ids(&room.seen(1, card, "mine").await.unwrap());
+    let ([own], [theirs]) = (own.as_slice(), theirs.as_slice()) else {
+        panic!("{own:?} {theirs:?}")
+    };
+    room.server.stop().await;
+    replace(&database(room.dir.path(), far.0), theirs, own);
+    room.server = Server::start(room.dir.path(), 99).await;
+    room.owner = room.server.connect(1).await;
+
+    let copy = room.seen(1, card, "mine").await.unwrap();
+    assert_eq!(ids(&copy), [*own]);
+    assert_eq!(room.read("shown", ["theirs", "first"]).await, [1, 0]);
+    assert!(room.mark().await.is_some());
+    assert_eq!(room.read("mine", ["first", " marked"]).await, [1, 0]);
+    assert_eq!(room.read("shown", [" marked"]).await, [0]);
+}
+
+/// Gives a row of a closed store the identity of another.
+fn replace(path: &Path, from: &[u8; 32], to: &[u8; 32]) {
+    let db = rusqlite::Connection::open(path).unwrap();
+    let columns = "SELECT m.name,c.name FROM sqlite_schema m JOIN pragma_table_info(m.name) c
+        WHERE m.type='table' AND m.name NOT LIKE 'sqlite_%'";
+    let mut columns = db.prepare(columns).unwrap();
+    let columns = columns
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<Vec<(String, String)>, _>>()
+        .unwrap();
+    for (table, column) in columns {
+        let change = format!("UPDATE \"{table}\" SET \"{column}\"=? WHERE \"{column}\"=?");
+        db.execute(&change, [to.as_slice(), from.as_slice()])
+            .unwrap();
+    }
+}
+
+/// A line that the page got from a card tells a reader no more than the card does.
+#[tokio::test]
+async fn a_page_hides_a_private_field_of_a_returned_line() {
+    for shared in [true, false] {
+        let mut room = Room::install(FIELDS).await;
+        let grant = SpaceVerb::Grant(person(2), Role::Reader);
+        commit(&mut room.owner, room.space, 91, grant).await;
+        let card = match shared {
+            true => room.app,
+            false => room.another(room.space).await,
+        };
+        room.tell(card, "fill", "text", "open text").await;
+        room.tell(card, "hide", "other", "closed text").await;
+        if shared {
+            let n = room.next();
+            call(&mut room.owner, room.app, "make", n, vec![]).await;
+        } else {
+            room.call("keep", "card", Argument::Handle(card.1)).await;
         }
+
+        for (person, private) in [(1, Some(1)), (2, None)] {
+            let case = format!("{shared} {person}");
+            let open = room.seen(person, room.app, "open").await;
+            let open = open.expect(&case);
+            assert_eq!(times(&open, "open text"), 1, "{case}");
+            assert_eq!(times(&open, "closed text"), 0, "{case}");
+            // The card gives no part of the list to somebody who cannot read a
+            // field of it.
+            for (app, name) in [(room.app, "closed"), (card, "texts")] {
+                let closed = room.seen(person, app, name).await;
+                let closed = closed.map(|closed| times(&closed, "closed text"));
+                assert_eq!(closed, private, "{case} {name}");
+            }
+        }
+    }
+}
+
+/// Somebody who cannot read a line learns neither its text nor that it is there.
+#[tokio::test]
+async fn a_page_hides_a_private_line_that_a_card_returns() {
+    let mut room = Room::install(PRIVATE).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut room.owner, room.space, 91, grant).await;
+    let card = room.another(room.space).await;
+    room.tell(card, "fill", "text", "closed text").await;
+    room.call("keep", "card", Argument::Handle(card.1)).await;
+
+    assert!(room.seen(2, room.app, "cards").await.is_some());
+    for (app, name, text) in [
+        (card, "texts", "closed text"),
+        (room.app, "open", "closed text"),
+        (room.app, "counts", "1 lines"),
+    ] {
+        let read = room.seen(1, app, name).await.expect(name);
+        assert_eq!(times(&read, text), 1, "{name}");
+        assert_eq!(room.seen(2, app, name).await, None, "{name}");
     }
 }

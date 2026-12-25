@@ -145,7 +145,7 @@ fn referenced(plan: &ExecutablePlan, ty: TypeId) -> Option<RelationId> {
 fn listed(plan: &ExecutablePlan, view: ViewId) -> Option<(RelationId, PlanTable<u32, FieldId>)> {
     let query = plan.queries.get(&plan.views.get(&view)?.query)?;
     let mut node = query.output.node.0 as usize;
-    let mut record = None;
+    let mut maps = Vec::new();
     loop {
         // Each of these keeps the identity of the row, except that a map can
         // change its fields.
@@ -160,16 +160,26 @@ fn listed(plan: &ExecutablePlan, view: ViewId) -> Option<(RelationId, PlanTable<
                 from,
                 function,
                 sub_key: None,
-            } if record.is_none() => {
-                record = Some(*function);
+            } => {
+                maps.push(*function);
                 from
             }
             Operator::Scan { relation } => {
                 let definition = plan.relations.get(relation)?;
                 let stored = matches!(definition.source, RelationSource::Stored);
                 let shared = definition.scope == Scope::PerSpace;
-                let columns = row_columns(plan, *relation, record?)?;
-                return (stored && shared).then_some((*relation, columns));
+                // The first map reads the row, and the others the record before.
+                let mut columns = copied(plan, Some(*relation), maps.pop()?)?;
+                while let Some(map) = maps.pop() {
+                    columns = copied(plan, None, map)?
+                        .into_iter()
+                        .map(|(column, from)| Some((column, *columns.get(&from)?)))
+                        .collect::<Option<_>>()?;
+                }
+                let fields = columns
+                    .into_iter()
+                    .map(|(column, id)| (column, FieldId(id)));
+                return (stored && shared).then(|| (*relation, fields.collect()));
             }
             _ => return None,
         };
@@ -182,27 +192,35 @@ fn listed(plan: &ExecutablePlan, view: ViewId) -> Option<(RelationId, PlanTable<
     }
 }
 
-/// The fields of its one row that a function returns as a record, if it does
-/// nothing else.
-fn row_columns(
+/// The field that each column of a function's record copies from its one argument,
+/// if the function does nothing else. The argument is a row of this relation, or
+/// else a record.
+fn copied(
     plan: &ExecutablePlan,
-    relation: RelationId,
+    relation: Option<RelationId>,
     function: FunctionId,
-) -> Option<PlanTable<u32, FieldId>> {
+) -> Option<PlanTable<u32, u32>> {
     let body = &plan.functions.get(function.0 as usize)?.body;
     let ([_], Some((record, reads))) = (body.parameters.as_slice(), body.instructions.split_last())
     else {
         return None;
     };
-    let mut rows = PlanKeys::from([ValueId(0)]);
+    let mut sources = PlanKeys::from([ValueId(0)]);
     let mut fields = PlanTable::new();
     for (value, instruction) in (1..).map(ValueId).zip(reads) {
         instruction.result?;
         match &instruction.operation {
-            Operation::RowResolve { relation: r, row } if *r == relation && rows.contains(row) => {
-                rows.insert(value);
+            Operation::RowResolve { relation: r, row }
+                if Some(*r) == relation && sources.contains(row) =>
+            {
+                sources.insert(value);
             }
-            Operation::RowGet { row, field } if rows.contains(row) => {
+            Operation::RowGet { row, field } if relation.is_some() && sources.contains(row) => {
+                fields.insert(value, field.0);
+            }
+            Operation::RecordGet { record, field }
+                if relation.is_none() && sources.contains(record) =>
+            {
                 fields.insert(value, *field);
             }
             _ => return None,
