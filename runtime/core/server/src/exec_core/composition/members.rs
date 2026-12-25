@@ -335,6 +335,10 @@ impl Frame {
         if site.selected.is_none() {
             world.member_queries.remove(&key);
         }
+        // A person without access does not learn whether the provider fits.
+        if !site.role.can_read() {
+            return Err("Unavailable instance".into());
+        }
         use commonfabric_core_exec::eval::member::Member;
         let mut queries = Vec::new();
         for (id, contract) in site.methods(reader) {
