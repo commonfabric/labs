@@ -1,7 +1,7 @@
 //! Client-side construction of publication statements and unreviewed
 //! owner calls. Only the session's local key signs a publication.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ops::ControlFlow};
 
 use commonfabric_core_identity::{
     Kind, MlDsa65Did,
@@ -235,43 +235,69 @@ async fn verify_history(
 /// How often a search goes back without finding a new row before it fails.
 const MAX_STEPS_BACK: usize = 64;
 
-/// Searches a list of the space instance for a row of the lineage. `page` reads
-/// the rows after the one whose identifier it gets. The server refuses a page
-/// after a row that was removed since, so the search then goes on from an
-/// earlier row.
-async fn search_pages(
-    name: &str,
-    lineage: Id,
-    accept: impl Fn(&Json) -> bool,
-    mut page: impl AsyncFnMut(Option<Id>) -> Result<Json>,
-) -> Result<Option<Json>> {
-    let column = match name {
-        "instances" => "2",
-        "follows" => "4",
-        _ => "1",
-    };
-    let mut path: Vec<Id> = vec![];
-    let mut seen = std::collections::BTreeSet::new();
-    let (mut back, mut steps_back) = (1, 0);
-    loop {
-        let after = path.last().copied();
-        let window = match page(after).await {
-            Err(error) if after.is_some() && steps_back < MAX_STEPS_BACK && not_found(&*error) => {
-                steps_back += 1;
-                path.truncate(path.len().saturating_sub(back));
-                back *= 2;
-                continue;
+/// Searches a list of the space instance, page by page, for a row of the
+/// lineage. The server refuses a page after a row that was removed since, so
+/// the search then goes on from an earlier row.
+struct Search<A> {
+    column: &'static str,
+    lineage: String,
+    accept: A,
+    /// The rows that were read, without those that it went back over.
+    path: Vec<Id>,
+    seen: std::collections::BTreeSet<Id>,
+    /// How many rows it goes back if the next page is refused.
+    back: usize,
+    /// How often it went back since the last new row.
+    steps_back: usize,
+}
+
+impl<A: Fn(&Json) -> bool> Search<A> {
+    fn new(name: &str, lineage: Id, accept: A) -> Self {
+        Self {
+            column: match name {
+                "instances" => "2",
+                "follows" => "4",
+                _ => "1",
+            },
+            lineage: hex::encode(lineage),
+            accept,
+            path: vec![],
+            seen: Default::default(),
+            back: 1,
+            steps_back: 0,
+        }
+    }
+
+    /// The row that the next page begins after.
+    fn after(&self) -> Option<Id> {
+        self.path.last().copied()
+    }
+
+    /// Takes the page after [`Self::after`]. Ends with the row, or with nothing
+    /// if the list has none.
+    fn take(&mut self, page: Result<Json>) -> Result<ControlFlow<Option<Json>>> {
+        let after = self.after();
+        let window = match page {
+            Err(error)
+                if after.is_some() && self.steps_back < MAX_STEPS_BACK && not_found(&*error) =>
+            {
+                self.steps_back += 1;
+                self.path
+                    .truncate(self.path.len().saturating_sub(self.back));
+                self.back *= 2;
+                return Ok(ControlFlow::Continue(()));
             }
-            window => window?,
+            page => page?,
         };
-        back = 1;
+        self.back = 1;
         let mut placed = Vec::new();
         for edit in window["edits"].as_array().ok_or("Missing catalog edits")? {
+            let fields = &edit["fields"];
             if edit["op"] == "update"
-                && edit["fields"][column] == hex::encode(lineage)
-                && accept(&edit["fields"])
+                && fields[self.column] == self.lineage.as_str()
+                && (self.accept)(fields)
             {
-                return Ok(Some(edit["fields"].clone()));
+                return Ok(ControlFlow::Break(Some(fields.clone())));
             }
             if edit["op"] == "place" {
                 let row = parse_lenient(field(edit, "address")?, None)?;
@@ -283,18 +309,19 @@ async fn search_pages(
         }
         // A page can end before its count where the values are long.
         if !window["more"].as_bool().ok_or("Missing continuation")? {
-            return Ok(None);
+            return Ok(ControlFlow::Break(None));
         }
         placed.sort();
         if placed.last().is_none_or(|(_, id)| after == Some(*id)) {
             return Err("Repeated catalog cursor".into());
         }
         for (_, id) in placed {
-            path.push(id);
-            if seen.insert(id) {
-                steps_back = 0;
+            self.path.push(id);
+            if self.seen.insert(id) {
+                self.steps_back = 0;
             }
         }
+        Ok(ControlFlow::Continue(()))
     }
 }
 
@@ -509,15 +536,18 @@ impl Client {
     ) -> Result<Option<Json>> {
         let address = export(base, name)?;
         let count = self.limits.window.min(100);
-        search_pages(name, lineage, accept, async |after| {
+        let mut search = Search::new(name, lineage, accept);
+        loop {
             let read = Read {
                 count: Some(count),
-                after,
+                after: search.after(),
                 ..Default::default()
             };
-            self.read(&address, read).await
-        })
-        .await
+            let page = self.read(&address, read).await;
+            if let ControlFlow::Break(found) = search.take(page)? {
+                return Ok(found);
+            }
+        }
     }
 
     async fn send_statement(
@@ -892,29 +922,36 @@ mod tests {
         (result, cursors)
     }
 
+    /// Reads pages with `page` until the search for `[wanted; 32]` ends.
+    fn run(wanted: u8, mut page: impl FnMut(Option<Id>) -> Result<Json>) -> Result<Option<Json>> {
+        let mut search = Search::new("instances", [wanted; 32], |_: &Json| true);
+        loop {
+            let read = page(search.after());
+            if let ControlFlow::Break(found) = search.take(read)? {
+                return Ok(found);
+            }
+        }
+    }
+
     /// Reads the row of the lineage `[wanted; 32]` from a list with the rows
     /// 1 to 6, two on a page. Each row has the lineage with its own number.
     /// The rows `gone` leave after the second page. Returns the cursors too.
-    async fn search(wanted: u8, gone: &[u8]) -> (Result<Option<Json>>, Vec<u8>) {
+    fn search(wanted: u8, gone: &[u8]) -> (Result<Option<Json>>, Vec<u8>) {
         let mut rows: Vec<u8> = (1..=6).collect();
         let mut cursors = vec![];
-        let found = search_pages(
-            "instances",
-            [wanted; 32],
-            |_| true,
-            async |after| {
-                if cursors.len() == 2 {
-                    rows.retain(|row| !gone.contains(row));
-                }
-                let row = after.map_or(0, |id| id[0]);
-                cursors.push(row);
-                let start = match rows.iter().position(|&n| n == row) {
-                    Some(at) => at + 1,
-                    None if row == 0 => 0,
-                    None => return Err(Failure(json!({"status":"not-found"})).into()),
-                };
-                let page = rows[start..].iter().take(2).enumerate();
-                let edits = page.flat_map(|(at, &n)| {
+        let found = run(wanted, |after| {
+            if cursors.len() == 2 {
+                rows.retain(|row| !gone.contains(row));
+            }
+            let row = after.map_or(0, |id| id[0]);
+            cursors.push(row);
+            let start = match rows.iter().position(|&n| n == row) {
+                Some(at) => at + 1,
+                None if row == 0 => 0,
+                None => return Err(Failure(json!({"status":"not-found"})).into()),
+            };
+            let page = rows[start..].iter().take(2).enumerate();
+            let edits = page.flat_map(|(at, &n)| {
                 let space = MlDsa65Did::from_digest(SOURCE);
                 let address = format!("cf://example.com/{space}/cfrow1:{}", hex::encode([n; 32]));
                 [
@@ -922,56 +959,53 @@ mod tests {
                     json!({"op":"update","address":address,"fields":{"2":hex::encode([n; 32])}}),
                 ]
             });
-                Ok(json!({"edits":edits.collect::<Vec<_>>(),"more":start + 2 < rows.len()}))
-            },
-        )
-        .await;
+            Ok(json!({"edits":edits.collect::<Vec<_>>(),"more":start + 2 < rows.len()}))
+        });
         (found, cursors)
     }
 
-    #[tokio::test]
-    async fn a_search_goes_on_after_the_last_row_of_a_page_was_removed() {
+    #[test]
+    fn a_search_goes_on_after_the_last_row_of_a_page_was_removed() {
         for (wanted, gone, cursors) in [
             (6, &[][..], &[0, 2, 4][..]),
             (6, &[4], &[0, 2, 4, 3]),
             // It goes back by one row, then by two, and then to the start.
             (6, &[1, 2, 3, 4], &[0, 2, 4, 3, 1, 0]),
         ] {
-            let (found, read) = search(wanted, gone).await;
+            let (found, read) = search(wanted, gone);
             assert!(found.unwrap().is_some(), "{gone:?}");
             assert_eq!(read, cursors, "{gone:?}");
         }
-        assert!(search(9, &[4]).await.0.unwrap().is_none());
+        assert!(search(9, &[4]).0.unwrap().is_none());
     }
 
-    #[tokio::test]
-    async fn a_search_ends_if_the_pages_make_no_progress() {
+    #[test]
+    fn a_search_ends_if_the_pages_make_no_progress() {
         let space = MlDsa65Did::from_digest(SOURCE);
         let page = |entity: String| {
             let address = format!("cf://example.com/{space}{entity}");
             json!({"edits":[{"op":"place","at":0,"address":address}],"more":true})
         };
         let row = page(format!("/cfrow1:{}", hex::encode([1; 32])));
-        let accept = |_: &Json| true;
 
         // The page after the only row is refused each time.
         let mut reads = 0;
-        let refused = search_pages("instances", [9; 32], accept, async |after| {
+        let refused = run(9, |after| {
             reads += 1;
             match after {
                 None => Ok(row.clone()),
                 Some(_) => Err(Failure(json!({"status":"not-found"})).into()),
             }
         });
-        assert!(not_found(&*refused.await.unwrap_err()));
+        assert!(not_found(&*refused.unwrap_err()));
         assert!(reads < 200, "{reads}");
 
         for (page, expected) in [
             (row, "Repeated catalog cursor"),
             (page(String::new()), "Invalid row address"),
         ] {
-            let found = search_pages("instances", [9; 32], accept, async |_| Ok(page.clone()));
-            assert_eq!(found.await.unwrap_err().to_string(), expected);
+            let found = run(9, |_| Ok(page.clone()));
+            assert_eq!(found.unwrap_err().to_string(), expected);
         }
     }
 

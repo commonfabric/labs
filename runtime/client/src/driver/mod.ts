@@ -86,8 +86,11 @@ type CallOptions = Pick<EventMessage, "branch" | "planHash" | "evidence"> & {
 
 /** A directory lookup or view unavailable to this session. */
 export class RowUnavailable extends Error {
-  /** `code` is set for an instance whose plan the server cannot run. */
-  constructor(message: string, readonly code?: "unavailable") {
+  /**
+   * `code` is set for an instance whose plan the server cannot run, and for a
+   * view that passes a limit.
+   */
+  constructor(message: string, readonly code?: "unavailable" | "budget") {
     super(message);
   }
 }
@@ -110,12 +113,8 @@ function refusedView(refusal: RefusalMessage) {
 }
 
 function unavailable(message: string, refusal: RefusalMessage) {
-  return new RowUnavailable(
-    message,
-    refusal.reason === "refused" && refusal.code === "unavailable"
-      ? refusal.code
-      : undefined,
-  );
+  const code = refusal.reason === "refused" ? refusal.code : undefined;
+  return new RowUnavailable(message, code === "not-found" ? undefined : code);
 }
 
 /** Rows that arrived, or the update of one of them. */

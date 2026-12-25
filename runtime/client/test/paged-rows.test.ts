@@ -68,13 +68,16 @@ describe("pagedRows()", () => {
       const rows = pagedRows(() => Promise.reject(error));
       await expect(rows.next()).rejects.toBe(error);
     }
-    // The server says with a code that it cannot run the plan of the view.
-    const error = new RowUnavailable("Unavailable", "unavailable");
-    const { all, cursors } = reader([1, 2], 1, (read) => {
-      if (read) throw error;
-    });
-    await expect(all()).rejects.toBe(error);
-    expect(cursors).toEqual([0]);
+    // The server says with a code that it cannot run the plan of the view, or
+    // that the view passes a limit. An earlier row does not help then.
+    for (const code of ["unavailable", "budget"] as const) {
+      const error = new RowUnavailable("Unavailable", code);
+      const { all, cursors } = reader([1, 2], 1, (read) => {
+        if (read) throw error;
+      });
+      await expect(all()).rejects.toBe(error);
+      expect(cursors).toEqual([0]);
+    }
   });
 
   it("stops if the server lists a row and always refuses the page after it", async () => {
