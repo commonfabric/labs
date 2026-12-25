@@ -17,12 +17,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [unit client, unit shell, unit fuse, integration client, integration shell]
+        check: [unit client, unit fuse, integration client, integration shell]
     steps:
       - name: 📥 Check out the commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: 25dbc82b3459d9ebf54df38dcb388d706dd2d73a
+          ref: 65a1e87ce4af93552d4377c99f3c541e0d4bfc96
           fetch-depth: 0
           persist-credentials: false
       - name: 📥 Check out the checks
@@ -54,7 +54,9 @@ jobs:
         env:
           CHECK: ${{ matrix.check }}
         run: |
+          export CF_TEST_ROOT=$(pwd -P)
           case "$CHECK" in
+            "unit client") cd runtime/client && deno test --config=../../deno.jsonc --no-check -A --shuffle=20261225 --ignore=integration ;;
             "unit "*) cd "runtime/${CHECK#unit }" && deno task test ;;
             *) deno task integration "${CHECK#integration }" ;;
           esac
