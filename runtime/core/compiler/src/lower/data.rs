@@ -1288,7 +1288,11 @@ impl<'a> Lower<'a, '_> {
         if let Expression::CallExpression(call) = e
             && matches!(self.graph.operation(&f.file,call)?, Ty::Method(t,n) if n=="bind" && matches!(**t,Ty::Pattern(..)))
         {
-            return self.instantiate(f, call, Some(ty));
+            let TypeDef::Optional { value } = self.plan.types[ty.0 as usize] else {
+                return self.instantiate(f, call, Some(ty));
+            };
+            let bound = self.instantiate(f, call, Some(value))?;
+            return self.cast_value(f, bound, ty, e.span());
         }
         let payload = if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize] {
             if self.undefined(f, e) {
