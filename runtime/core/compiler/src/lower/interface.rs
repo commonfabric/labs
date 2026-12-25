@@ -501,20 +501,20 @@ impl<'a> Lower<'a, '_> {
         Ok((v, interface, verb, def.argument_row_type))
     }
 
+    /// Lowers the arguments of a call of a verb. `names` and the row type `ty`
+    /// describe the event of the verb as `verb_row` returns them.
     pub(super) fn event_values(
         &mut self,
         f: &mut Frame,
-        interface: InterfaceId,
-        verb: VerbId,
+        names: &[String],
         ty: TypeId,
-        c: &'a CallExpression<'a>,
+        arguments: &'a [Argument<'a>],
     ) -> Result<Map<FieldId, Value>> {
-        let names = &self.event_names[&(interface, verb)].clone();
         let TypeDef::Row { fields } = self.plan.types[ty.0 as usize].clone() else {
             return Err(f.fail("expected an event row"));
         };
         let mut args = Map::new();
-        match c.arguments.as_slice() {
+        match arguments {
             [] if names.is_empty() => {}
             [Argument::ObjectExpression(o)] => {
                 for prop in &o.properties {

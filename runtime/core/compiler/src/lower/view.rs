@@ -161,7 +161,8 @@ impl<'a> Lower<'a, '_> {
         let receiver = FieldId(fields.len() as u32);
         let mut arguments = Map::new();
         if let Some(c) = call {
-            for (field, v) in self.event_values(f, interface, verb, ty, c)? {
+            let names = self.event_names[&(interface, verb)].clone();
+            for (field, v) in self.event_values(f, &names, ty, &c.arguments)? {
                 arguments.insert(field, EventArgument::Column { field: p.column(v) });
             }
         } else {
@@ -541,7 +542,20 @@ impl<'a> Lower<'a, '_> {
         })
     }
 
+    /// Binds one event of a control. A failure that has no place of its own
+    /// names the expression that handles the event.
     fn event(
+        &mut self,
+        f: &mut Frame,
+        p: &mut Projection,
+        e: &'a Expression<'a>,
+        event: &Text,
+    ) -> Result<EventBinding> {
+        self.event_binding(f, p, e, event)
+            .map_err(|error| self.locate(&f.file, e.span(), error))
+    }
+
+    fn event_binding(
         &mut self,
         f: &mut Frame,
         p: &mut Projection,
@@ -592,48 +606,31 @@ impl<'a> Lower<'a, '_> {
                     return Err(f.fail("invalid verb"));
                 };
                 let argument_row_type = parameters[0];
-                let TypeDef::Row { fields } = self.plan.types[argument_row_type.0 as usize].clone()
-                else {
-                    return Err(f.fail("expected an event row"));
-                };
-                let mut arguments = Map::new();
-                let call = invocation.ok_or_else(|| f.fail("supply the verb arguments"))?;
-                let Ty::Verb(event) = self.graph.operation(&f.file, call)? else {
+                let Ty::Verb(event) = self.graph.checked(&f.file, callee.span())?.clone() else {
                     return Err(f.fail("expected a verb"));
                 };
-                let names = event
-                    .fields()
-                    .ok_or_else(|| f.fail("expected a record event"))?
-                    .keys()
-                    .cloned()
-                    .collect::<Vec<_>>();
-                let [Argument::ObjectExpression(record)] = call.arguments.as_slice() else {
-                    return Err(f.fail("pass a record event"));
+                let (_, names) = self.verb_row(&event)?;
+                let given = match invocation {
+                    Some(call) => call.arguments.as_slice(),
+                    None if names.is_empty() => &[],
+                    None => {
+                        return Err(f.fail(
+                            "call the verb with its event in an arrow function, such as () => s.save({ text })",
+                        ));
+                    }
                 };
-                for prop in &record.properties {
-                    let ObjectPropertyKind::ObjectProperty(prop) = prop else {
-                        return Err(f.fail("name each event field"));
-                    };
-                    let key = prop
-                        .key
-                        .static_name()
-                        .ok_or_else(|| f.fail("expected a named event argument"))?;
-                    let id = FieldId(
-                        names
-                            .iter()
-                            .position(|n| n == &key)
-                            .ok_or_else(|| f.fail("unknown event field"))?
-                            as u32,
-                    );
-                    let want = self.read_type(&fields[&id]);
-                    let value = self.expected(f, &prop.value, want)?;
-                    arguments.insert(
-                        id,
-                        EventArgument::Column {
-                            field: p.column(value),
-                        },
-                    );
-                }
+                let arguments = self
+                    .event_values(f, &names, argument_row_type, given)?
+                    .into_iter()
+                    .map(|(field, value)| {
+                        (
+                            field,
+                            EventArgument::Column {
+                                field: p.column(value),
+                            },
+                        )
+                    })
+                    .collect();
                 self.unpredicted(f, e.span());
                 return Ok(EventBinding {
                     target: EventBindingTarget::VerbRef {

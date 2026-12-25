@@ -3735,7 +3735,8 @@ impl<'a> Lower<'a, '_> {
                 let receiver = self.expr(f, &m.object)?;
                 let (receiver, interface, verb, ty) =
                     self.member_verb(f, receiver, m.property.name.as_str())?;
-                let args = self.event_values(f, interface, verb, ty, c)?;
+                let names = self.event_names[&(interface, verb)].clone();
+                let args = self.event_values(f, &names, ty, &c.arguments)?;
                 let event = self.event_record(f, ty, args);
                 self.send_member(f, c.span, receiver, interface, verb, event)?;
                 Ok(())
