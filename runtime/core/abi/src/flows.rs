@@ -65,8 +65,10 @@ fn check(bytes: &[u8]) -> Result<Writer> {
         .collect::<Result<Vec<_>>>()?;
     let joined: Vec<_> = terms.iter().map(|terms| LabelExpr::Join(terms)).collect();
     let pairs: Vec<_> = joined
-        .chunks_exact(2)
-        .map(|pair| (&pair[0], &pair[1]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[a, b]| (a, b))
         .collect();
     let verdicts = decide(&declared, &pairs).map_err(|_| Error::Encoding)?;
     let mut output = Writer::success();

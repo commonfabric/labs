@@ -103,13 +103,14 @@ call has to read every row, `cf check` and `cf save` list a notice with the rule
 its rows hold a reference, a record or an array, or when the same handler also
 reads the list in another way.
 
-Declare an empty stored collection as `Default<Row[], []>`. An entry pattern
-can start a shared collection with public literals such as
+Declare an empty stored collection as `Default<Row[], []>`. An entry pattern can
+start a shared collection with public literals such as
 `Default<Row[], [{ flavor: "plum" }]>`. Use plain scalar fields without
 policies, scope overrides or field defaults. Passing rows at creation replaces
 the starting rows. Passing `[]` starts empty. In a handler, append an inline
 object literal with `rows.push({ flavor: "pear" })` or remove a row with
-`rows.remove(row)`. Read any field you still need into a `const` before you
+`rows.remove(row)`. A handler can add to one list in several places, such as the
+two branches of an `if`. Read any field you still need into a `const` before you
 remove its row. A loop collects the rows to remove in an array and removes them
 afterwards, unless each step removes only the row it visits. Never reassign the
 collection field.
@@ -294,9 +295,9 @@ A new instance starts with public data only:
 - An input that names the readers of the new instance, as `UserRole<"owner">`
   uses it, must name at least one person. Otherwise the event is refused with
   `invalid`.
-- A web address that a person typed opens as an outside link only from a row that
-  their event added with `push`. An address in an argument or a first row does
-  not open.
+- A web address that a person typed opens as an outside link only from a field
+  that their event wrote, or from a row that it added with `push`. An address in
+  an argument or a first row does not open.
 - A `PatternRef` takes no rows, because its caller does not know the columns of
   the pattern behind it.
 
@@ -674,9 +675,11 @@ unreadable text gives a `reason` that does not repeat it. `from`, for example
 `Temporal.PlainDate.from("2026-12-23")`, refuses the event instead, so use it for
 texts that you wrote yourself.
 
-- There is no `Temporal.Now`. A handler gets the time of its event in seconds:
-  `Temporal.Instant.fromEpochMilliseconds(context.time * 1000)`. A view gets the
-  start of the current period: [Show what depends on the time of
+- There is no `Temporal.Now`. A handler gets the time of its event as
+  `context.time`, in seconds since 1970. `Temporal.Instant` and `Date` take
+  milliseconds: `Temporal.Instant.fromEpochMilliseconds(context.time * 1000)` or
+  `new Date(context.time * 1000)`. A view gets the start of the current period,
+  also in seconds: [Show what depends on the time of
   day](#show-what-depends-on-the-time-of-day).
 - `pattern((s, { utcDay }) => ...)` gives a view the present day in UTC, in days
   since 1970. `new Temporal.PlainDate(1970, 1, 1).add({ days: utcDay })` is its
@@ -1040,6 +1043,49 @@ confidential, because the row then shows something about that value. So `push`
 cannot add such a row to a public list. Assign the value in another handler, in
 a later event. A field whose type is `Confidential` hides its own value, but not
 that the row exists.
+
+An optional wish reads as `undefined` only if the home or the space offers
+nothing under that name. A required wish refuses the whole page then. If there
+is an offer of another type, or one that this person may not read, either wish
+is unavailable. An expression that uses it then shows nothing, and the rest of
+the page stays. That also holds for a comparison with `undefined`. To show
+something else, ask `isUnavailable` first, and offer to make a profile only
+where the wish reads as `undefined`. If the page shows a list whose `filter`
+uses the wish, the whole page is refused. Show such a list only where
+`isUnavailable` is false:
+
+```tsx
+// Shown at module scope.
+import {
+  isUnavailable,
+  pattern,
+  type PatternState,
+  UI,
+  type Wish,
+} from "@commonfabric/pattern-language";
+
+interface State {
+  profile?: Wish<{ name: string }, "home", "profile">;
+}
+export const Greeting = pattern((s: PatternState<State>) => ({
+  [UI]: (
+    <p>
+      {isUnavailable(s.profile)
+        ? "Your profile cannot be shown here."
+        : s.profile === undefined
+        ? "You have no profile yet."
+        : `Hello ${s.profile.name}`}
+    </p>
+  ),
+}));
+```
+
+In a handler, an optional wish also reads as `undefined` if the caller may not
+read the offer. For example, an agent that may use only this space cannot read
+the person's home. So `undefined` in a handler does not prove that the person has
+no profile. A handler is refused with a message that names the wish if it uses a
+required wish without a value, or if the offer has another type. A handler that
+does not use the wish runs, even if its state type lists it.
 
 **Submit a guarded draft.** A baker edits a public notice in
 `draft: PerSession<string | undefined>`. If the edit handler checks the
@@ -1811,12 +1857,38 @@ yet.
 say how labels cross and which calls the runtime does not support yet, such as
 several calls in one handler and calls to a space on another server.
 
+## Act on a row that was just created
+
+A handler can create a row and select it, as in
+`s.lines.push({ text }); s.selected = s.lines.at(-1);`. A person can then press
+a second button that changes the selected row before the server has answered the
+first press. The server applies the second press to the row that the same `push`
+created on the same way through the handler. If the first press took another way,
+for example because another person changed what the handler checks, the second
+press changes nothing, and the person is asked to check the page and to try
+again. The same happens for a row that the handler created in a loop. Such a row
+can be used as soon as the server has answered.
+
 ## Show a pending action
 
 The browser shows the result of some events before the server answers. For each
 event binding where it cannot, `cf check` and `cf save` return a `CLIENT-50`
 notice, and the page shows the result only when the answer arrives. The notice
 is for information. It remains when the control shows a pending action.
+
+A pressed control that still waits for the server's answer after 150 ms, and
+whose result the page does not show yet, pulses slowly between 90 and 70 percent
+of its opacity, and the browser marks it `aria-busy`. With the reduced motion
+preference it fades to 70 percent and stays there. A checkbox, a select, a chip,
+a file picker, a submitting field and a row with `onClick` get this sign too. A
+control that a trusted surface confirms gets it after the confirmation. Typing
+does not, and neither does a set of tabs or a map. The control can still be
+used, and the sign ends when the server has accepted or refused every press of
+the control, or when the view is gone. While the connection is lost, the sign of
+a press stays. Only a press on a reviewed control that still waited in the page
+is refused then, with a message, and its sign ends. A control that sets
+`aria-busy` in the view keeps its own value and gets no sign. Neither does a
+control with a pending text, as the rest of this section describes.
 
 A browser may have enough information to show a proposed value even when a
 handler reads rows outside the window. Give a button or a submitting
@@ -1843,12 +1915,21 @@ confirmed result separate.
 
 ## Show a destination
 
-- An `a` with `href={row}` or an instance reference asks the host to show
-  that target. An outside link takes a string with scheme `http`, `https`,
-  `mailto` or `tel`. A string containing a Fabric address cannot stand in
-  for a reference. An absent or withheld destination leaves the children
-  visible. Use a constant or an unchanged URL entered by the person. The kernel
-  withholds URLs composed from query values.
+- An `a` with `href={row}` or an instance reference asks the host to show that
+  target. An outside link takes a string with scheme `http`, `https`, `mailto`
+  or `tel`. A string containing a Fabric address cannot stand in for a
+  reference. An absent or withheld destination leaves the children visible. A
+  `mailto` or `tel` address opens for everyone who sees the link. So does a
+  literal in the pattern, unless data that not everyone may read decides that it
+  is drawn, as in a row of a list whose type names its readers. A URL that a
+  person typed opens for each person whom its limits name, except in the
+  arguments and first rows of a [new
+  instance](#create-an-instance-in-a-handler). It counts as typed if a handler
+  stores the text of an input unchanged, before any check, branch or loop, and
+  the pattern does not export that handler. Do not trim it first: the link
+  ignores spaces around the address. Any other URL is composed by code, and its
+  link does not open. That includes a trimmed one, a template, a literal that
+  code chooses, and one that comes from another server.
 - To request navigation to a new row's address, end the handler with
   `return open(row)`. The result is `Opened<T>`. Only a confirmed gesture in
   the originating mounted view requests navigation. Other callers receive
@@ -2123,3 +2204,8 @@ to preserve an ID or `--retire SECTION:NAME` to reserve it permanently.
 Repeat the same flags with `cf save` after reviewing the changes. Only a
 successful save updates the lock. See [Spaces and source](../../development/cf.md#spaces-and-source)
 for revision guards and examples.
+
+An entry with `interface:` in its name is what the pattern declares of another
+one, such as the type in `InstanceRef<Board>`. The rest of the name changes with
+that type. Pass `--rename` for these entries, because an existing connection has
+their ID. After `--retire`, the save is refused while an instance is connected.

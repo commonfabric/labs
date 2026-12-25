@@ -142,7 +142,7 @@ async fn installed(
     (space, instance, lock)
 }
 
-async fn described(socket: &mut Socket, (space, instance): Space) -> Described {
+pub(super) async fn described(socket: &mut Socket, (space, instance): Space) -> Described {
     let describe = Describe {
         request_id: 1,
         space,
@@ -170,6 +170,7 @@ struct Spaces {
     view_home: Space,
     board_shape: Described,
     view_shape: Described,
+    board_lock: PlanLock,
     view_lock: PlanLock,
     nonce: u8,
 }
@@ -194,7 +195,7 @@ impl Spaces {
         settings["creators"] = serde_json::json!({(did(&id(1))): 4});
         fs::write(dir.path().join("creation.json"), settings.to_string()).unwrap();
         let server = Server::start(dir.path(), 99).await;
-        let (home, board, _) = installed(&server, 10, board, &[]).await;
+        let (home, board, board_lock) = installed(&server, 10, board, &[]).await;
         let (view_home, view, view_lock) = installed(&server, 11, source, inputs).await;
         let mut owner = server.connect(1).await;
         let mut tab = server.connect(2).await;
@@ -223,6 +224,7 @@ impl Spaces {
             view_home,
             board_shape,
             view_shape,
+            board_lock,
             view_lock,
             nonce: 20,
         };
@@ -424,7 +426,7 @@ impl Spaces {
     }
 }
 
-async fn reply(socket: &mut Socket, event: EventMessage) -> Outcome {
+pub(super) async fn reply(socket: &mut Socket, event: EventMessage) -> Outcome {
     answer(socket, event).await.1
 }
 
@@ -504,6 +506,15 @@ pub(super) fn refused(outcome: &Outcome) -> Option<ReasonClass> {
             other => panic!("{other:?}"),
         },
         other => panic!("{other:?}"),
+    }
+}
+
+/// Whether the called verb no longer takes the arguments of the call.
+pub(super) fn plan_changed(outcome: &Outcome) -> bool {
+    match outcome {
+        Outcome::PlanChanged => true,
+        Outcome::Receipt(receipt) => matches!(receipt.disposition, Disposition::PlanChanged),
+        _ => false,
     }
 }
 
@@ -1997,6 +2008,232 @@ async fn a_call_waits_while_the_other_space_fails_and_then_runs_once() {
     assert!(matches!(state, SettledState::Found(_)), "{state:?}");
     spaces.count(1.0).await;
     spaces.stop().await;
+}
+
+const TRANSFERS: &str = r#"
+import {pattern,handler,type PatternState,type Default,UI} from "@commonfabric/pattern-language";
+type State = {shown:Default<string,"none">};
+const transfer = handler<{from:string;to:string},State>(({from,to},s)=>{
+    s.shown=`${from} to ${to}`;
+});
+export const Board = pattern((s:PatternState<State>)=>({
+    shown:s.shown,transfer:transfer(s),[UI]:<p>{s.shown}</p>
+}));
+"#;
+
+const TRANSFERRING: &str = r#"
+import {pattern,handler,type PatternState,type InstanceRef,type Verb,UI}
+    from "@commonfabric/pattern-language";
+type Board = InstanceRef<{shown:string;transfer:Verb<{from:string;to:string}>}>;
+type State = {board?:Board};
+const connect = handler<{board:Board},State>(({board},s)=>{s.board=board;});
+const send = handler<void,State>((_,{board})=>{
+    if (board===undefined) throw new Error("Not connected.");
+    board.transfer({from:"Ann",to:"Bob"});
+});
+export const View = pattern((s:PatternState<State>)=>({
+    connect:connect(s),send:send(s),[UI]:<p>{s.board?.shown}</p>
+}));
+"#;
+
+/// CALL-8, XSPACE-38. An update gives each number of the caller's arguments to
+/// another argument. A call finds its arguments by name, whether it is made
+/// after the update or waited across it.
+#[tokio::test]
+async fn a_call_into_another_space_finds_its_arguments_by_name() {
+    let wider = TRANSFERS
+        .replace("{from:string;", "{amount?:number;from:string;")
+        .replace("({from,to},s)", "({amount,from,to},s)")
+        .replace("${from} to ${to}", "${from} to ${to} ${amount ?? 0}");
+    let renamed = TRANSFERS
+        .replace("{from:string;to:string}", "{receiver:string;sender:string}")
+        .replace("({from,to},s)", "({receiver,sender},s)")
+        .replace("${from} to ${to}", "${sender} to ${receiver}");
+    let required = TRANSFERS.replace("{from:string;", "{amount:number;from:string;");
+    for (board, shown) in [
+        (&wider, "Ann to Bob 0"),
+        (&renamed, "none"),
+        (&required, "none"),
+    ] {
+        let mut spaces = Spaces::with(TRANSFERS, TRANSFERRING).await;
+        let broken = |s: &Spaces| interrupt(&s.database(s.board), "INSERT ON events");
+        spaces.restart(broken).await;
+        let waiting = spaces.exported("send", []);
+        send(&mut spaces, &waiting).await;
+        assert_eq!(settled(&mut spaces, &waiting).await, SettledState::Admitted);
+        let repaired = |s: &Spaces| {
+            repair(&s.database(s.board));
+            // The call runs when the view opens. A server opens the spaces at
+            // its start that were open when it stopped.
+            let catalog = s.dir.path().join("spaces/catalog.sqlite");
+            let catalog = rusqlite::Connection::open(catalog).unwrap();
+            let parked = "DELETE FROM active WHERE space_id=?";
+            catalog.execute(parked, [s.view.0]).unwrap();
+        };
+        spaces.restart(repaired).await;
+        let (owner, target, lock) = (&mut spaces.owner, spaces.board, &spaces.board_lock);
+        let saved = super::instance_bindings::upgrade(owner, target, board, lock, 90, 1).await;
+        assert!(matches!(saved, SaveResult::Accepted { .. }), "{saved:?}");
+
+        let waited = reply(&mut spaces.tab, waiting).await;
+        let later = spaces.verb("send", []).await;
+        for called in [&waited, &later] {
+            if shown == "none" {
+                assert!(plan_changed(called), "{called:?}");
+            } else {
+                assert_eq!(refused(called), None, "{called:?}");
+            }
+        }
+        let value = Value::text(&shown.into());
+        spaces.board_shows("shown", value).await;
+        // Somebody who may not call the verb does not learn that it changed.
+        for role in [Some(Role::Reader), None] {
+            spaces.role(role).await;
+            let hidden = spaces.verb("send", []).await;
+            assert_eq!(refused(&hidden), Some(ReasonClass::NotFound), "{hidden:?}");
+        }
+        spaces.stop().await;
+    }
+}
+
+/// LABEL-77. The verb certainly did not run, so the same evidence serves again
+/// once both patterns use the same names.
+#[tokio::test]
+async fn a_call_refused_for_its_argument_names_does_not_use_up_the_review() {
+    let mut spaces = Spaces::new(VIEW).await;
+    let list = |s: &Spaces| {
+        super::instance_bindings::list_reviewed(s.dir.path(), &[adding(s)]);
+    };
+    spaces.restart(list).await;
+    let press = pressed(&mut spaces).await;
+    let renamed = BOARD
+        .replace("{by:number}", "{amount:number}")
+        .replace("({by},s,", "({amount:by},s,");
+    let mut lock = spaces.board_lock.clone();
+    for (revision, board) in [(1, renamed.as_str()), (2, BOARD)] {
+        let (owner, target, n) = (&mut spaces.owner, spaces.board, 90 + revision as u8);
+        let saved = super::instance_bindings::upgrade(owner, target, board, &lock, n, revision);
+        let SaveResult::Accepted { lock: next, .. } = saved.await else {
+            panic!("{board}")
+        };
+        lock = PlanLock::parse(std::str::from_utf8(&next).unwrap()).unwrap();
+        let event = confirmed(&mut spaces, &press);
+        let called = reply(&mut spaces.tab, event).await;
+        if revision == 1 {
+            assert!(plan_changed(&called), "{called:?}");
+        } else {
+            assert_eq!(refused(&called), None, "{called:?}");
+        }
+        spaces.count((revision - 1) as f64).await;
+    }
+    spaces.stop().await;
+}
+
+/// LIFE-98. A call ends as unavailable, whether the plan that does not run is
+/// that of the board or that of the view that made the call. Somebody who may
+/// not see the board learns as much as of a removed one.
+#[tokio::test]
+async fn a_call_ends_where_the_plan_of_the_view_or_the_board_does_not_run() {
+    use commonfabric_core_ir::plan::UNREADABLE;
+    use commonfabric_core_verify::REFUSED;
+    #[derive(Debug, PartialEq)]
+    enum Case {
+        Refused,
+        Undecodable,
+        PartRefused,
+    }
+    let cases = [
+        (true, Case::Refused),
+        (true, Case::Undecodable),
+        (true, Case::PartRefused),
+        (false, Case::Refused),
+        (false, Case::Undecodable),
+    ];
+    for (n, (of_board, case)) in (101..).zip(cases) {
+        // Other tests run the same patterns at the same time.
+        let board = BOARD
+            .replace("s.n=100", &format!("s.n={n}"))
+            .replace(
+                "export const Board",
+                &format!(
+                    "const Count = pattern((s:PatternState<{{n:number}}>)=>({{
+    [UI]:<b>{n}: {{s.n}}</b>
+}}));
+export const Board"
+                ),
+            )
+            .replace("<p>{s.n}</p>", "<p><Count n={s.n}/></p>");
+        let view = VIEW.replace("s.saved=6", &format!("s.saved={n}"));
+        let limits = serde_json::json!({ "sender_role": true });
+        let mut spaces = Spaces::configured(limits, &board, &view, &[]).await;
+        let broken = |s: &Spaces| interrupt(&s.database(s.board), "INSERT ON events");
+        spaces.restart(broken).await;
+        let event = spaces.exported("addOne", []);
+        send(&mut spaces, &event).await;
+        assert_eq!(settled(&mut spaces, &event).await, SettledState::Admitted);
+
+        let shape = if of_board {
+            &spaces.board_shape
+        } else {
+            &spaces.view_shape
+        };
+        let mut plan = PlanHash(shape.plan_hash.0);
+        if case == Case::PartRefused {
+            plan = refused_plans::linked_by(&spaces.database(spaces.board), plan);
+        }
+        let list = match case {
+            Case::Undecodable => &UNREADABLE,
+            Case::Refused | Case::PartRefused => &REFUSED,
+        };
+        list.lock().unwrap().insert(plan);
+        let repaired = |s: &Spaces| repair(&s.database(s.board));
+        spaces.restart(repaired).await;
+        let waited = reply(&mut spaces.tab, event).await;
+        let later = spaces.verb("addOne", []).await;
+        // This handler reads the board before it calls it, and gets the answer
+        // for a removed one.
+        let reads = spaces.verb("addSame", []).await;
+        let class = if of_board {
+            ReasonClass::NotFound
+        } else {
+            ReasonClass::Unavailable
+        };
+        assert_eq!(refused(&reads), Some(class), "{case:?} {reads:?}");
+        if of_board {
+            // Whoever may only send learns the reason too.
+            spaces.role(Some(Role::Sender)).await;
+            let sent = spaces.verb("addOne", []).await;
+            assert_eq!(
+                refused(&sent),
+                Some(ReasonClass::Unavailable),
+                "{case:?} {sent:?}"
+            );
+            spaces.role(None).await;
+            let hidden = spaces.verb("addOne", []).await;
+            assert_eq!(
+                refused(&hidden),
+                Some(ReasonClass::NotFound),
+                "{case:?} {hidden:?}"
+            );
+            spaces.role(Some(Role::Writer)).await;
+        } else {
+            spaces.count(0.0).await;
+        }
+        for called in [&waited, &later] {
+            assert_eq!(
+                refused(called),
+                Some(ReasonClass::Unavailable),
+                "{case:?} {called:?}"
+            );
+        }
+
+        list.lock().unwrap().remove(&plan);
+        spaces.restart(|_| ()).await;
+        let called = spaces.verb("addOne", []).await;
+        assert_eq!(refused(&called), None, "{case:?} {called:?}");
+        spaces.count(1.0).await;
+        spaces.stop().await;
+    }
 }
 
 /// Reading the board opens it. The view gets no request.
