@@ -729,6 +729,55 @@ async fn an_offer_stays_when_its_source_has_no_patterns() {
     let mut lock = (room.installer.clone(), 1);
     assert!(room.save(&without, &mut lock).await);
     assert_eq!(room.page(&["one", "Reds"]).await, [1, 0]);
+    // The binding of the removed instance stops no later save of the two sources.
+    let without = changed(
+        &without,
+        &[(
+            "second:InstanceRef<Team>}",
+            "second:InstanceRef<Team>;more?:string}",
+        )],
+    );
+    assert!(room.save(&without, &mut lock).await);
+    let chat = changed(
+        &format!("{TYPES}{CHAT}"),
+        &[("<li>{e.name}", "<li>{e.name+\".\"}")],
+    );
+    let mut lock = (room.chat.1.clone(), 1);
+    assert!(room.save(&chat, &mut lock).await);
+    assert_eq!(room.page(&["one."]).await, [1]);
+}
+
+/// A page can stop asking for an instance that was removed.
+#[tokio::test]
+async fn a_page_can_leave_out_the_input_of_a_removed_instance() {
+    let mut room = Room::new().await;
+    let n = room.next();
+    let host = pattern(&mut room.owner, room.space, &format!("{TYPES}{HOST}"), n).await;
+    let [left, right] = room.teams;
+    let n = room.next();
+    let bound = [("left", Value::Ref(left.1)), ("right", Value::Ref(right.1))];
+    let page = instance(&mut room.owner, room.space, &host, n, &bound).await;
+    room.remove(right).await;
+    let one = changed(
+        &format!("{TYPES}{HOST}"),
+        &[
+            (";right:InstanceRef<{[UI]:JSX.Element}>", ""),
+            ("{s.right}", ""),
+        ],
+    );
+    let mut lock = (host, 1);
+    assert!(room.save(&one, &mut lock).await);
+    for restarted in [false, true] {
+        if restarted {
+            room = room.restart().await;
+        }
+        let (_, render) = Tab::open(&room.server, "one team", page, &lock.0).await;
+        assert_eq!(times(&render, "Reds"), 1);
+    }
+    let again = changed(&one, &[("<div>", "<div>Only ")]);
+    assert!(room.save(&again, &mut lock).await);
+    let (_, render) = Tab::open(&room.server, "one team", page, &lock.0).await;
+    assert_eq!(["Only ", "Reds"].map(|text| times(&render, text)), [1, 1]);
 }
 
 /// The chat keeps an offer that the changed source of its installer does not

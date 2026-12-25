@@ -641,8 +641,9 @@ fields may carry.
   consumer's plan expects fails the binding. If a provider passes on the
   exports of an input ([LANG-61](02-pattern-language.md)) that leads out of
   the space, or that the check cannot follow for another reason, an upgrade
-  is checked against what the provider declares for that input. An upgrade does
-  not check a binding if either of its two instances has been removed. A verb
+  is checked against what the provider declares for that input. A save or a
+  release does not check a binding if either of its two instances has been
+  removed, except that an input which the plan keeps stays of its kind. A verb
   whose arguments fit at an upgrade by their numbers alone, and not by name
   (XSPACE-38), does not stop the upgrade. The binding stays, and a call of that
   verb has the outcome `plan-changed` until one of the two plans has the names

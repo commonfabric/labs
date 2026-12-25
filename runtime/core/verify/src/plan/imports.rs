@@ -19,6 +19,18 @@ impl<'a> Schema<'a> {
         )
     }
 
+    /// Checks a value of this plan that fills an input of `imported`. That plan
+    /// asks for the type, so it sends the events of a verb in it.
+    pub fn export_type(&self, given: TypeId, imported: &ExecutablePlan, asked: TypeId) -> Check {
+        let mut seen = TypePairs::new();
+        let (asked, given) = ((imported, asked), (self.plan, given));
+        let named = !self.predecessor;
+        require(
+            compatible_unless(&mut seen, self.budget, asked, given, named)?,
+            InvalidBinding,
+        )
+    }
+
     /// Returns false for incompatible shapes so the caller can try the
     /// next candidate. Invalid IDs and exhausted budgets stop the search.
     pub fn matches_import(
@@ -443,7 +455,12 @@ fn names_inputs(
     };
     supplied.inputs.values().all(|have| {
         let mut named = expected.inputs.values();
-        have.ty.optional || named.any(|want| have.name.accepts(&want.name))
+        have.ty.optional
+            || matches!(
+                imported.types.get(have.ty.ty.0 as usize),
+                Some(TypeDef::Optional { .. })
+            )
+            || named.any(|want| have.name.accepts(&want.name))
     })
 }
 

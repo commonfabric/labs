@@ -329,16 +329,16 @@ impl Writer<'_> {
                 };
                 if edge.consumer_moves {
                     target.consumer = hash.0;
-                    // Signature and collection type numbers are local to the consumer.
-                    // A removed instance keeps a binding that no longer fits.
-                    let Some(slot) = plan.inputs.get(&edge.input) else {
-                        return Ok(true);
-                    };
-                    let ty = match plan.types.get(slot.ty.0 as usize) {
+                    let ty = plan.inputs.get(&edge.input).map(|slot| slot.ty);
+                    let ty = ty.map(|ty| match plan.types.get(ty.0 as usize) {
                         Some(TypeDef::Optional { value }) => *value,
-                        _ => slot.ty,
-                    };
-                    target.interface = match plan.types.get(ty.0 as usize) {
+                        _ => ty,
+                    });
+                    // Signature and collection type numbers are local to the consumer.
+                    // A binding without a fitting input stays if one of its instances
+                    // was removed. It needs the new plans too, because every later
+                    // update and every load of a live consumer authenticates it.
+                    target.interface = match ty.and_then(|ty| plan.types.get(ty.0 as usize)) {
                         Some(TypeDef::Reference {
                             kind: RefKind::Instance { interface },
                         }) => interface.0,
@@ -348,7 +348,7 @@ impl Writer<'_> {
                         Some(TypeDef::Reference {
                             kind: RefKind::Collection { row_type },
                         }) => row_type.0,
-                        _ => return Ok(true),
+                        _ => target.interface,
                     };
                 }
                 if edge.provider_moves {

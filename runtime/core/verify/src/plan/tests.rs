@@ -7624,6 +7624,7 @@ fn what_a_reader_supplies_is_compared_the_other_way_round() {
         let event = add(TypeDef::Row {
             fields: [(FieldId(1), field(card))].into(),
         });
+        let text = add(TypeDef::Optional { value: STRING });
         let mut shown = contract();
         for (id, field) in (1..).zip(fields) {
             let id = ExportFieldId(id);
@@ -7634,7 +7635,8 @@ fn what_a_reader_supplies_is_compared_the_other_way_round() {
             .inputs
             .insert(ExportFieldId(11), member("card", card, false));
         if let Some(optional) = note {
-            let note = member("note", STRING, optional);
+            // The compiler states an optional input in the type.
+            let note = member("note", if optional { text } else { STRING }, false);
             pattern.inputs.insert(ExportFieldId(12), note);
         }
         let mut called = contract();

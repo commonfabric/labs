@@ -193,11 +193,15 @@ fn check_bindings<'a>(
             let external = edge.consumer_moves && !edge.provider_moves
                 && matches!(edge.binding.source,Source::Instance(_))
                 && view.find(home, |s| s.external_instance(edge.provider))?.is_some();
-            // A removed instance has nothing left that an update can break.
+            // A removed instance has nothing left that an update can break. Of an
+            // input that is bound to one, only the kind counts, if the plan keeps it.
             if let View::Home { removed } = view
                 && (removed(edge.child.id) || removed(edge.provider))
             {
-                return Ok(true);
+                return Ok(removed(edge.child.id)
+                    || !edge.consumer_moves
+                    || !new.inputs.contains_key(&edge.input)
+                    || input_fits(old, new, &edge));
             }
             if let View::Branch {
                 space,
