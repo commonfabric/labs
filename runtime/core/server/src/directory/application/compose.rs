@@ -2399,6 +2399,8 @@ impl Live {
                         Err(reason) => {
                             let world = &mut members.host.world;
                             unavailable_instance(world, &d.plan, id, interface, audience, reason);
+                            // This comes before `external_arguments`, which also
+                            // withholds the arguments of a withheld instance.
                             self.withhold_busy(world, id, external);
                         }
                     }
@@ -5429,7 +5431,7 @@ export const Page=pattern((s:PatternState<State>)=>({
             next.arguments.clear();
             let count = Value::Text("0 rows".into());
             let count = Datum::new(count, LabelDictionary::new().public());
-            next.session_values.insert((row, field), count);
+            next.session_values.fields.insert((row, field), count);
             let bytes = commonfabric_core_abi::Core::encode_event(&next).unwrap();
             let ClientMessage::Event(next) = ClientMessage::decode(&bytes)? else {
                 panic!("Expected an event")
