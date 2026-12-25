@@ -101,6 +101,7 @@ pub(crate) fn subscription(
     step: &'static str,
     error: &(dyn Error + 'static),
 ) {
+    eprintln!("TRACE subscription {step}: {error:?} {error}");
     report(None, Some(ViewId(request.view)), "delivery", step, error);
 }
 

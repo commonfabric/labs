@@ -4419,6 +4419,9 @@ impl Shared {
                 ClientMessage::Unsubscribe(m) => peer.engine && queued(m.sub_id),
                 _ => false,
             };
+            if let ClientMessage::Subscribe(m) = message {
+                eprintln!("TRACE subscribe view={} queue={session}", m.view);
+            }
             if session {
                 if !access.can_read() || !peer.verified.unrestricted() || peer.session.acts_for {
                     peer.refuse(&request);

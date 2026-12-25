@@ -799,20 +799,25 @@ impl crate::exec_core::DirectoryLinks for Destinations {
     {
         let refused = Ok(Err(UnavailableReason::Refused));
         let Some(peer) = self.peer.upgrade() else {
+            eprintln!("TRACE external refused at 1 for {handle:?}");
             return refused;
         };
         if !peer.active() || !peer.verified.covers(&self.space) {
+            eprintln!("TRACE external refused at 2 for {handle:?}");
             return refused;
         }
         if peer.verified.live(crate::lifecycle::now()).is_err() {
+            eprintln!("TRACE external refused at 3 for {handle:?}");
             return refused;
         }
         let Some(target) = external(handle)?
             .or_else(|| homes.external(peer.session.principal, Some(&peer.verified), handle))
         else {
+            eprintln!("TRACE external refused at 4 for {handle:?}");
             return refused;
         };
         if target.space == self.space || !peer.verified.covers(&target.space) {
+            eprintln!("TRACE external refused at 5 for {handle:?}");
             return refused;
         }
         let Some(directory) = self.directory.upgrade() else {
