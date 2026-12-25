@@ -291,6 +291,8 @@ export const Page = pattern((s:PatternState<{tags:Wish<ITEM[],"space","records">
 }));
 "#;
 
+/// Someone who may not read a field of the offered records gets none of them, also
+/// where the page does not name that field.
 #[tokio::test]
 async fn a_page_shows_no_field_of_a_list_that_its_viewer_may_not_read() {
     let dir = tempfile::tempdir().unwrap();
@@ -306,7 +308,7 @@ async fn a_page_shows_no_field_of_a_list_that_its_viewer_may_not_read() {
     let text = vec![("text", Argument::Text("Red".into()))];
     call(&mut owner, root, "hide", 91, text).await;
     let pages = [
-        ("{size:number}", "`size ${tag.size}`", ["size 7", "size 7"]),
+        ("{size:number}", "`size ${tag.size}`", ["size 7", "unavailable"]),
         (
             "{text:string;size:number}",
             "`size ${tag.size} of ${tag.text}`",
