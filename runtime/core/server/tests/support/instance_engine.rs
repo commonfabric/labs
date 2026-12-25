@@ -6,7 +6,7 @@ use crate::{
     compile::{CompileConfig, CompileMode},
     directory::Directory,
     exec_core::fixture,
-    protocol::{EventMessage, SubscribeMessage, ViewWindow},
+    protocol::{EventMessage, FirstMessage, SubscribeMessage, ViewWindow},
 };
 use commonfabric_core_client::{
     Address, Client, Condition, Credentials, Entity, Journal, Save, SourceBundle, at,
@@ -20,6 +20,8 @@ use serde_json::json;
 use socket::key;
 use tokio_tungstenite::tungstenite::Message;
 
+#[path = "first_drawing.rs"]
+mod first_drawing;
 #[allow(dead_code)]
 #[expect(
     clippy::duplicate_mod,
@@ -134,8 +136,21 @@ async fn an_unsubscribed_call_returns_its_result_through_the_engine() -> HostRes
 }
 
 const PRIVATE: &str = r#"
-import {pattern,type PatternState,type UserRole,type Confidential,type Principal,UI} from "@commonfabric/pattern-language";
-type State = {team:Principal[]; title:Confidential<string,readonly [UserRole<"team">]>};
+import {pattern,type Default,type PatternState,type UserRole,type Confidential,type Principal,UI} from "@commonfabric/pattern-language";
+type State = {team:Principal[]; others:Principal[]; title:Confidential<string,readonly [UserRole<"team">]>;
+  link:Confidential<Default<string,"https://example.org/restricted">,readonly [UserRole<"others">]>};
+export const Page = pattern((s:PatternState<State>)=>({[UI]: <p>{s.title}<a href={s.link}>Link</a></p>}));
+"#;
+/// The rule adds each reader of the space to the label of the title.
+const RELEASED: &str = r#"
+import {cfcPattern,exchangeRule,exchangeRules,pattern,THIS_POLICY,v,type Confidential,type PatternState,type PolicyOf,UI} from "@commonfabric/pattern-language";
+export const read = exchangeRule({
+  appliesTo: THIS_POLICY,
+  pre: {integrity: [cfcPattern.hasRole(v("who"), THIS_POLICY.subject, "reader")]},
+  post: {addAlternatives: [cfcPattern.user(v("who"))]},
+});
+export const rules = exchangeRules([read]);
+type State = {title:Confidential<string,readonly [PolicyOf<typeof rules>]>};
 export const Page = pattern((s:PatternState<State>)=>({[UI]: <p>{s.title}</p>}));
 "#;
 const LIST: &str = r#"
@@ -159,6 +174,25 @@ async fn role_rosters_limit_the_same_view_independently() -> HostResult<()> {
 }
 
 #[tokio::test]
+async fn a_module_policy_admits_a_reader_of_the_space_to_the_page() -> HostResult<()> {
+    exercise(RELEASED, false).await
+}
+
+#[tokio::test]
+async fn the_browser_core_draws_a_partly_hidden_page_as_the_directory_does() -> HostResult<()> {
+    exercise_on(PRIVATE, false, Route::Directory).await
+}
+
+/// The directory does not give the space of an instance to the policies that
+/// its pattern exports (change 2 in
+/// `docs/plans/runtime-layers/02-space-label-and-writes.md`). So it refuses the
+/// page also to the owner, and sends no drawing.
+#[tokio::test]
+async fn the_directory_refuses_a_page_with_a_module_policy() -> HostResult<()> {
+    exercise_on(RELEASED, false, Route::Directory).await
+}
+
+#[tokio::test]
 async fn collection_and_member_contracts_use_the_engine() -> HostResult<()> {
     exercise(LIST, false).await
 }
@@ -176,7 +210,44 @@ fn contains(bytes: &[u8], text: &str) -> bool {
     bytes.windows(encoded.len() - 8).any(|v| v == &encoded[8..])
 }
 
+/// What delivers the first view of a page to a browser.
+#[derive(Clone, Copy, PartialEq)]
+enum Route {
+    Engine,
+    /// The directory delivers a page that reads an instance.
+    Directory,
+}
+
+impl Route {
+    /// Adds a lookup that finds nothing to a page for the directory.
+    fn page(self, source: &str) -> String {
+        if self == Self::Engine {
+            return source.into();
+        }
+        let mut page = source.to_owned();
+        for (from, to) in [
+            (
+                "type PatternState",
+                "type PatternState,type Wish,type InstanceRef",
+            ),
+            (
+                "type State = {",
+                "type Profile = {name:string};\ntype State = {profile?:Wish<InstanceRef<Profile>,\"space\",\"profile\">; ",
+            ),
+            ("{s.title}", "{s.title}{s.profile?.name}"),
+        ] {
+            assert_eq!(page.matches(from).count(), 1, "{from}");
+            page = page.replace(from, to);
+        }
+        page
+    }
+}
+
 async fn exercise(source: &str, follow: bool) -> HostResult<()> {
+    exercise_on(source, follow, Route::Engine).await
+}
+
+async fn exercise_on(source: &str, follow: bool, route: Route) -> HostResult<()> {
     let scoped = source == SCOPED || source == PUSHED;
     let dir = tempfile::tempdir()?;
     let directory = Directory::open(
@@ -230,7 +301,7 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
             Save {
                 bundle: SourceBundle {
                     entry: "main.tsx".into(),
-                    modules: [("main.tsx".into(), source.into())].into(),
+                    modules: [("main.tsx".into(), route.page(source))].into(),
                     lock: None,
                 },
                 condition: Condition::First,
@@ -288,7 +359,10 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
     for (i, text) in ["first-title", "second-title"].into_iter().enumerate() {
         let bindings = match source {
             PRIVATE => {
-                json!({(input("team")):[key(i as u8+1).did().to_string()],(input("title")):text})
+                // The first person may read only the first title, which the
+                // second may read too, and neither link.
+                let people = [1, 2, 3].map(|n| key(n).did().to_string());
+                json!({(input("team")):people[i..2],(input("others")):people[2..],(input("title")):text})
             }
             LIST => json!({(input("cards")):[],(input("items")):[],(input("title")):text}),
             _ => json!({(input("title")):text}),
@@ -329,7 +403,7 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
                 },
                 held_plan_hashes: vec![],
                 positions: None,
-                include_changes: false,
+                include_changes: true,
                 session_values: vec![],
             })
             .encode()?
@@ -337,12 +411,26 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
         ))
         .await?;
         let reply = socket::receive(&mut tab).await;
+        if let ServerMessage::First(first) = &reply {
+            assert!(first.changes.is_some());
+            // The page numbers the deliveries of a core from 1.
+            let first = FirstMessage {
+                seq: 1,
+                ..first.clone()
+            };
+            first_drawing::check(&ServerMessage::First(first).encode()?);
+        }
         Ok((tab, reply))
+    };
+    let refused = |i| match source {
+        PRIVATE => i == 1,
+        RELEASED => route == Route::Directory,
+        _ => false,
     };
     let mut sockets = vec![];
     for (i, &instance) in instances.iter().enumerate() {
         let (tab, reply) = subscribe(instance, 1).await?;
-        if source == PRIVATE && i == 1 {
+        if refused(i) {
             assert!(matches!(reply, ServerMessage::Refusal(_)), "{reply:?}");
         } else {
             let ServerMessage::First(first) = reply else {
@@ -354,14 +442,25 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
             assert!(contains(&first.rows, ["first-title", "second-title"][i]));
             assert!(!contains(&first.rows, ["second-title", "first-title"][i]));
             assert!(!contains(&first.rows, "restricted"));
+            if [PRIVATE, RELEASED].contains(&source) {
+                assert!(first_drawing::redacts(&first.rows, key(1).did().as_str()));
+            }
+            if source == PRIVATE {
+                assert!(first_drawing::withholds_an_address(&first.rows));
+            }
         }
         sockets.push(tab);
     }
     let plan = {
         let turn = shared.turn(space).await.unwrap();
         let live = turn.slot.live.as_ref().unwrap();
-        assert!(live.subscribers.is_empty());
-        assert_eq!(live.engine.as_ref().unwrap().active(), 2);
+        let demands: usize = live.subscribers.values().map(|s| s.demands.len()).sum();
+        if route == Route::Engine {
+            assert_eq!(demands, 0);
+            assert_eq!(live.engine.as_ref().unwrap().active(), 2);
+        } else {
+            assert_eq!(demands, (0..2).filter(|&i| !refused(i)).count());
+        }
         let store = live.core.store();
         let row = store
             .read(|s| s.instance(commonfabric_core_ir::identity::Id::from_bytes(instances[0])))?
@@ -470,7 +569,7 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
         };
         assert!(frame.deltas.iter().any(|d| contains(&d.delta, "called")));
     }
-    if source != PRIVATE && source != ROSTER {
+    if ![PRIVATE, RELEASED, ROSTER].contains(&source) {
         let event = ClientMessage::Event(EventMessage {
             space: space.to_vec(),
             instance: instances[1].to_vec(),
