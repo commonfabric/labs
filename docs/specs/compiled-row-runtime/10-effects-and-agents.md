@@ -327,7 +327,14 @@ declares one.
   and what a rule sends waits for the next day. Nothing is stored for a request
   that waits, so its lifetime has not begun. The space stores the count, one row
   for each of the two numbers, after the commit that sends the requests. A server
-  that stops between the two forgets the requests of that commit. The numbers
+  that stops between the two forgets the requests of that commit. A page whose
+  request was over the number only when it was sent is evaluated again and shows
+  the error too. Two kinds of work do not wait: an event that a call from another
+  space sent is refused with the same bound, and an event of a person that a
+  later change of somebody else replaces is refused as VIEW-95 says. A call does
+  not say yet that nobody started its chain, so the called space counts its
+  requests as those of a person. The work of a limited session that has closed
+  counts as work that nobody started. The numbers
   limit requests and not their price, and a repeated attempt is not counted.
 - **EFFECT-53.** A request that demand triggers is sent for the person who
   reads the value, and it needs no other person: a page keeps its services
