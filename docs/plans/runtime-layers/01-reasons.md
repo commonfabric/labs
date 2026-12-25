@@ -288,10 +288,8 @@ with 1,000 rows, one of them private, the first view, an update and one event.
   VIEW-82: the row mode applies only if the refused value decided about the row,
   its place or an aggregate. LANG-92: a position whose value was refused shows
   "Not shown to you".
-- LABEL-39, LABEL-43: the page around a refused list stays. LABEL-85, by which a
-  row that the viewer may not know of causes no refusal, holds only where the
-  collection declares `skip`, and has to say so. LABEL-44 is withdrawn (plan
-  13).
+- LABEL-39, LABEL-43: the page around a refused list stays. LABEL-44 is
+  withdrawn (plan 13).
 - CFC §8.17.2 needs one sentence: "`fail` refuses the output that is computed
   from the set. A page that contains the output shows that it is withheld, which
   is the one bit that the refusal reveals for each read, and delivers its other
