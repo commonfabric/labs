@@ -2067,6 +2067,12 @@ impl Live {
         }
         let branch = installed.branch.as_ref().map(|(view, _)| view.branch_id);
         let trail = &trail.on(branch);
+        eprintln!(
+            "TRACE compose branch {:?} trail {:?} handles {:?}",
+            installed.branch.as_ref().map(|(view, _)| view.branch_id),
+            trail.branch,
+            current.handles.len()
+        );
         let mut targets = BTreeMap::new();
         for key in &current.handles {
             let Some(row) = current.world.rows.get(key) else {
@@ -2153,6 +2159,10 @@ impl Live {
                     followed.push(edge);
                 }
             }
+            eprintln!(
+                "TRACE instance {id:?} edges {} branch {branch:?}",
+                followed.len()
+            );
             let edges = followed;
             if edges.is_empty() {
                 continue;
@@ -2563,6 +2573,10 @@ impl Live {
                         )
                         .tr()
                         .ok()?;
+                    eprintln!(
+                        "TRACE export {name}: {:?}",
+                        export_value.as_ref().ok().map(|v| &v.datum)
+                    );
                     let mut value = match export_value {
                         Ok(value) => value,
                         Err(Unreadable::Refused(reason)) => {

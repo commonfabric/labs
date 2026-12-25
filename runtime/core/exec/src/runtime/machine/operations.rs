@@ -757,6 +757,11 @@ impl Machine<'_, '_, '_> {
                     let plain = world.plain_members.contains(&slot);
                     self.overlay.reads.read_member(handle, plain);
                     let Some(mut value) = world.member_values.get(&slot).cloned() else {
+                        eprintln!(
+                            "TRACE no value {slot:?}: unavailable {:?}, values {:?}",
+                            world.member_unavailable.get(&slot),
+                            world.member_values.keys().collect::<Vec<_>>()
+                        );
                         // VIEW-83. The refusal carries the label of the reason.
                         if let Some(reason) = world.member_unavailable.get(&slot) {
                             self.use_label(&reason.label)?;
