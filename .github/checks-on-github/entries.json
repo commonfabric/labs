@@ -49,7 +49,24 @@
     "kinds": [
       "previous deployment",
       "rust 1/2",
-      "rust 2/2"
+      "rust 2/2",
+      "counter-check"
+    ],
+    "previous": [
+      "57846c0882"
+    ],
+    "counter": "instances_check.sh"
+  },
+  {
+    "pulls": [
+      11223,
+      11222
+    ],
+    "kinds": [
+      "previous deployment",
+      "rust 1/2",
+      "rust 2/2",
+      "clippy"
     ],
     "previous": [
       "57846c0882"
