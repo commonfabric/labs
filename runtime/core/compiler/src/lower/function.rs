@@ -1267,6 +1267,7 @@ impl<'a> Lower<'a, '_> {
         .collect();
         Sink {
             write: true,
+            observes_replaced: false,
             direct: None,
             destination: Trace::new(),
             site,
@@ -1348,13 +1349,16 @@ impl<'a> Lower<'a, '_> {
             })?
             .id;
         let slot = &self.state[name];
-        let rel = &self.plan.relations[&slot.relation];
-        let def = rel.fields[&slot.field.ok_or_else(|| f.fail("use a singleton field"))?].clone();
-        let policies = rel.policies.clone();
+        let relation = slot.relation;
+        let field = slot.field.ok_or_else(|| f.fail("use a singleton field"))?;
+        let rel = &self.plan.relations[&relation];
+        let (def, policies) = (rel.fields[&field].clone(), rel.policies.clone());
         let ty = self.read_type(&def.ty);
         let value = self.cast_value(f, value, ty, span)?;
         self.graph.budget.charge(&f.file, 8 * f.calls.len())?;
+        let observes = self.plan.observes_replaced(relation, field);
         let sink = self.sink(f, span, name, value.trace, &policies, Some(&def))?;
+        sink.observes_replaced = observes;
         sink.direct = Some(flow::Assignment {
             span,
             field: name.into(),
@@ -3589,10 +3593,12 @@ impl<'a> Lower<'a, '_> {
         (name, span): (&str, Span),
         value: Value,
     ) -> Result<()> {
+        let observes = self.plan.observes_replaced(relation, field);
         let relation = &self.plan.relations[&relation];
         let (def, policies) = (relation.fields[&field].clone(), relation.policies.clone());
-        self.sink(f, span, name, value.trace, &policies, Some(&def))?
-            .destination = row.trace.clone();
+        let sink = self.sink(f, span, name, value.trace, &policies, Some(&def))?;
+        sink.observes_replaced = observes;
+        sink.destination = row.trace.clone();
         f.effect(Operation::RowSet {
             row: row.id,
             field,

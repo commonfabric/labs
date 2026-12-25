@@ -935,6 +935,41 @@ pub fn is_plain_scalar(types: &[TypeDef], ty: TypeId) -> bool {
 }
 
 impl ExecutablePlan {
+    /// Whether a write to the field depends on the value that it replaces.
+    ///
+    /// An edit of a collaborative text tells something of the text before it.
+    /// If the declared readers of a shared field or of its rows name the acting
+    /// person, also as a limit for a list, the value can belong to somebody else,
+    /// and the declaration does not tell the writer who finds it gone. Every other
+    /// write names its readers by itself: whoever may read the replaced value may
+    /// read what the field declares. A limit or a requirement of the field alone
+    /// declares no readers.
+    pub fn observes_replaced(&self, relation: RelationId, field: FieldId) -> bool {
+        let definition = self.relations.get(&relation);
+        let written = definition.and_then(|d| Some((d, d.fields.get(&field)?)));
+        let Some((definition, column)) = written else {
+            return true;
+        };
+        let scope = self
+            .interface
+            .field_scopes
+            .get(&FieldUse { relation, field });
+        let shared = definition.scope == Scope::PerSpace
+            && scope.is_none_or(|scope| *scope == Scope::PerSpace);
+        let declared = [
+            definition.policies.existence,
+            definition.policies.declared_floor,
+            definition.policies.write_ceiling,
+            column.floor,
+        ];
+        column.storage == StorageClass::CollaborativeText
+            || shared
+                && declared.into_iter().flatten().any(|id| {
+                    let policy = self.policies.get(&id);
+                    policy.is_none_or(|policy| policy.confidentiality.names_actor())
+                })
+    }
+
     /// Whether a value of the type can itself be a text.
     pub fn is_text(&self, ty: TypeId) -> bool {
         let mut seen = PlanKeys::new();

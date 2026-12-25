@@ -234,13 +234,13 @@ plan 5 lands first, `exec_core.rs` drops out.
    apply `release` to each disclosed argument, and to `trigger` if each of its
    clauses is a clause of a disclosed value. All other reads keep their labels,
    and the ordinary write check follows. Until change 5 of plan 2, `commit` in
-   both copies of the machine also joins the label of each value that a write
-   replaces (`previous_field_label`). For a disclosed field that still has the
-   displayed value, use the released label there. Without that, a handler that
-   posts a draft and clears it would be refused if the draft was filled from
-   another private field. After change 5b of plan 2, only a draft of type `Text`
-   needs this. The browser predicts with the same function. In
-   `cf test`, `.presses()` releases and `.sends()` does not.
+   both copies of the machine also joins the label of a value that a write
+   replaces, if it is a `Text` or can belong to another person
+   (`observes_replaced`). For a disclosed `Text` that still has the displayed
+   value, use the released label there. Without that, a handler that posts a
+   draft and clears it would be refused if the draft was filled from another
+   private field. The browser predicts with the same function. In `cf test`,
+   `.presses()` releases and `.sends()` does not.
    _Converted:_ the composers under `patterns/`,
    `patterns/examples/cfc-staged-publish` and
    `docs/common/patterns/compiled.md`.

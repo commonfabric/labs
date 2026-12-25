@@ -575,11 +575,37 @@ fn a_late_observation_affects_a_write_staged_before_the_guard() {
 }
 
 #[test]
-fn admission_observes_the_previous_label_of_another_overwritten_field() {
-    let handler = Handler::guarded("s.visible = 1; s.secret = 2;");
-    handler.check(CLOSED, false, PublicWrites(2));
-    handler.check(CLOSED, true, WriteRefused);
-    assert_eq!(handler.flows[0].decision, Decision::DecidedAtRunTime);
+fn a_replaced_value_does_not_limit_the_other_writes() {
+    for policy in ["MaxConfidentiality", "Confidential"] {
+        for body in [
+            "s.visible = 1; s.secret = 2;",
+            "s.secret = 2; s.visible = 1;",
+        ] {
+            let handler = Handler::guarded_by(policy, body);
+            for private in [false, true] {
+                handler.check(CLOSED, private, PublicWrites(2));
+            }
+            for flow in &handler.flows {
+                assert_eq!(flow.decision, Decision::Allowed, "{policy} {body}");
+            }
+        }
+    }
+}
+
+/// Only the replacing itself is free. Whatever reads the private value, also
+/// to compute the next one, still limits both writes.
+#[test]
+fn a_read_of_the_replaced_value_limits_the_other_writes() {
+    for read in [
+        "if (s.secret > 0) { s.visible = 1; s.secret = 2; }",
+        "s.visible = 1; s.secret += 1;",
+        "s.secret += 1; s.visible = 1;",
+        "s.visible = 1; s.secret = s.secret + 1;",
+    ] {
+        let handler = Handler::guarded(&format!("if (s.gate) {{ {read} }}"));
+        handler.check(OPEN_ONE, false, PublicWrites(2));
+        handler.check(OPEN_ONE, true, WriteRefused);
+    }
 }
 
 #[test]

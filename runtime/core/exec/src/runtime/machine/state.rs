@@ -1117,9 +1117,11 @@ impl Machine<'_, '_, '_> {
             }
         }
         let attempted = self.operation_label()?;
-        // Prior field labels bound the observation of atomic admission.
+        // The check of `readable_at` below keeps what decided a write from
+        // readers of the replaced value who may not know it.
         for entry in &changes {
             if let Change::Set(key, field, _) = &entry.change
+                && self.plan.observes_replaced(key.relation, *field)
                 && let Some(previous) = previous_field_label(self.snapshot, key, *field)
                     .cloned()
                     .or_else(|| {

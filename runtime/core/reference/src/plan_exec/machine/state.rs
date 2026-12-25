@@ -641,7 +641,7 @@ impl Machine<'_, '_, '_> {
         destination: &Destination,
         label: &TimedLabel,
         site: &InstructionSite,
-    ) -> Step<bool> {
+    ) -> Step<()> {
         let policy = self
             .environment
             .world
@@ -688,7 +688,7 @@ impl Machine<'_, '_, '_> {
         if !allowed {
             return Err(RunFault::WriteRefused(site.clone()).into());
         }
-        Ok(policy.integrity.is_some())
+        Ok(())
     }
 
     /// Checks the whole batch under the dependencies of atomic admission.
@@ -705,9 +705,11 @@ impl Machine<'_, '_, '_> {
             }
         }
         let attempted = self.operation_label()?;
-        // Prior field labels bound the observation of atomic admission.
+        // The check of `readable_at` below keeps what decided a write from
+        // readers of the replaced value who may not know it.
         for entry in &changes {
             if let Change::Set(key, field, _) = &entry.change
+                && self.plan.observes_replaced(key.relation, *field)
                 && let Some(previous) = previous_field_label(world, key, *field)
             {
                 self.operand(previous)?;
@@ -725,7 +727,7 @@ impl Machine<'_, '_, '_> {
             if let Change::Set(key, field, value) = &mut entry.change {
                 let label = self.joined(overwrite.as_ref(), &value.label)?;
                 let label = self.attest(key, *field, value, label, false)?;
-                let has_integrity_floor = self.admit(&entry.destination, &label, &entry.site)?;
+                self.admit(&entry.destination, &label, &entry.site)?;
                 // A replacement can reveal admission to readers of the old
                 // field, even if the write ceiling accepts the new label.
                 let declared = world
@@ -735,10 +737,6 @@ impl Machine<'_, '_, '_> {
                 let existence = self.relation_existence(key.relation)?;
                 let readable_at = self.labels.join_ids(declared, &existence)?;
                 if !self.labels.can_write_ids(&entry.label, &readable_at)? {
-                    return Err(RunFault::WriteRefused(entry.site.clone()).into());
-                }
-                // RULING-PENDING(LABEL-92)
-                if !has_integrity_floor && !self.preserves_field_integrity(key, *field, &label)? {
                     return Err(RunFault::WriteRefused(entry.site.clone()).into());
                 }
                 value.label = label;
@@ -792,27 +790,6 @@ impl Machine<'_, '_, '_> {
             observed.exchange_units().to_vec(),
         )?;
         Ok(self.labels.intern(label)?)
-    }
-
-    /// Checks the evidence that readers of the pre-commit snapshot can require.
-    fn preserves_field_integrity(
-        &self,
-        key: &RowKey,
-        field: FieldId,
-        replacement: &TimedLabel,
-    ) -> Step<bool> {
-        let Some(previous) = previous_field_label(self.environment.world, key, field) else {
-            return Ok(true);
-        };
-        let previous = self.labels.resolve(previous)?.integrity();
-        let replacement = self.labels.resolve(replacement)?.integrity();
-        // Authorship, a press and transformations belong to the previous value.
-        // A declared floor can require evidence for its replacement.
-        Ok(previous.iter().all(|atom| {
-            atom.is_of_one_value()
-                || matches!(atom, IntegrityAtom::TransformedBy(_))
-                || replacement.binary_search(atom).is_ok()
-        }))
     }
 
     pub(super) fn storable(value: &Datum) -> Step<()> {

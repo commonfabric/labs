@@ -122,7 +122,10 @@ An ordinary pattern needs only these declarations:
    the collection the clause that is stored with the row. Both take a policy
    from `world.policies`, not from `world.existence`, where the server also
    joins labels of rows that this person may not know
-   (`application/mod.rs:1913`). The same goes into
+   (`application/mod.rs:1913`). With this change a stored value names its own
+   readers. So take the declared readers (`existence`, `declared_floor`,
+   `floor`) out of `observes_replaced` (`ir/src/plan/mod.rs`), and keep `Text`
+   and a list whose `write_ceiling` names the acting person. The same goes into
    `reference/src/plan_exec/machine/state.rs` and the initial rows
    (`server/src/exec_core/seed.rs`, `workloads/src/pattern_test/setup.rs`).
    - _The person_ is `Machine::principal()`, whose session it is: Ada for their

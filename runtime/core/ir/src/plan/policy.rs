@@ -244,6 +244,21 @@ record! {
     }
 }
 
+impl Confidentiality {
+    /// Reports whether one of the readers is the acting person.
+    pub fn names_actor(&self) -> bool {
+        let mut atoms = self.clauses.iter().flat_map(|clause| &clause.alternatives);
+        atoms.any(|atom| {
+            matches!(
+                atom.parameters.as_slice(),
+                [AtomParameter::Context {
+                    value: ContextValue::Principal
+                }]
+            )
+        })
+    }
+}
+
 record! {
     #[derive(Ord, PartialOrd)]
     PolicyClause {

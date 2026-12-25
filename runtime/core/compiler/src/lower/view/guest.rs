@@ -495,16 +495,17 @@ impl<'a> Lower<'a, '_> {
                     .find(|(_, slot)| slot.writable == Some(input))
                     .ok_or_else(|| f.fail("missing guest field"))?;
                 let relation = &self.plan.relations[&slot.relation];
-                let column = &relation.fields
-                    [&slot.field.ok_or_else(|| f.fail("expected a guest field"))?];
-                self.guest_writes.push(self.write_flow(
+                let field = slot.field.ok_or_else(|| f.fail("expected a guest field"))?;
+                let mut write = self.write_flow(
                     f,
                     x.span,
                     name,
                     trace.clone(),
                     &relation.policies,
-                    Some(column),
-                ));
+                    Some(&relation.fields[&field]),
+                );
+                write.observes_replaced = self.plan.observes_replaced(slot.relation, field);
+                self.guest_writes.push(write);
             }
             if let EventBindingTarget::Handler { handler } = event.target {
                 let function = self.plan.handlers[&handler].function;

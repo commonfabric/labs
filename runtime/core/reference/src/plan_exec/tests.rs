@@ -1729,7 +1729,7 @@ fn secret_collection_admission_labels_success_refusal_and_the_whole_batch() {
 }
 
 #[test]
-fn uncertified_batch_admission_preserves_a_certified_field_for_later_reads() {
+fn a_refused_batch_keeps_a_certified_field_for_later_reads() {
     let mut fixture = Fixture::new();
     let mut plan = plan();
     let (certified, floor) = policy_certificate(&mut fixture, "field");
@@ -1817,26 +1817,26 @@ fn uncertified_batch_admission_preserves_a_certified_field_for_later_reads() {
     assert!(control.result.is_ok());
     assert_eq!(control.changes.len(), 2);
 
-    let mut views = Vec::new();
-    for id in [accepted, refused] {
-        let run = fixture.run(&plan, batch, inputs(id, &fixture.public), 128);
-        assert!(matches!(
-            run.result.as_ref().unwrap_err().fault,
-            RunFault::WriteRefused(_)
-        ));
-        assert!(run.changes.is_empty());
-        let mut snapshot = fixture.world.clone();
-        run.apply_rows(&mut snapshot);
-        let writer = std::mem::replace(&mut fixture.reader, floor.clone());
-        let later = fixture.run_in(&plan, read, vec![link.clone()], 96, &snapshot, false);
-        fixture.reader = writer;
-        assert_eq!(
-            later.result,
-            Ok(Datum::new(Value::Int(9), certified.clone()))
-        );
-        views.push(fixture.view(&later));
-    }
-    assert_eq!(views[0], views[1]);
+    // The field declares no requirement, so it takes a value without evidence.
+    let accepted = fixture.run(&plan, batch, inputs(accepted, &fixture.public), 128);
+    assert!(accepted.result.is_ok());
+    assert_eq!(accepted.changes.len(), 2);
+
+    let run = fixture.run(&plan, batch, inputs(refused, &fixture.public), 128);
+    assert!(matches!(
+        run.result.as_ref().unwrap_err().fault,
+        RunFault::WriteRefused(_)
+    ));
+    assert!(run.changes.is_empty());
+    let mut snapshot = fixture.world.clone();
+    run.apply_rows(&mut snapshot);
+    let writer = std::mem::replace(&mut fixture.reader, floor.clone());
+    let later = fixture.run_in(&plan, read, vec![link.clone()], 96, &snapshot, false);
+    fixture.reader = writer;
+    assert_eq!(
+        later.result,
+        Ok(Datum::new(Value::Int(9), certified.clone()))
+    );
 }
 
 #[test]
@@ -1932,16 +1932,14 @@ fn certified_overwrite_accepts_restricted_admission_that_fits_the_ceiling() {
         },
     );
 
-    let run = overwrite_field(&mut fixture, Datum::new(Value::Int(17), certified));
+    let replacement = Datum::new(Value::Int(17), restricted.clone());
+    let run = overwrite_field(&mut fixture, replacement.clone());
     assert!(run.result.is_ok(), "{:?}", run.result);
     assert_eq!(run.changes.len(), 1);
-    assert_eq!(run.changes[0].label, fixture.secret);
+    assert_eq!(run.changes[0].label, restricted);
     let mut snapshot = fixture.world.clone();
     run.apply_rows(&mut snapshot);
-    assert_eq!(
-        snapshot.rows[&fixture.row].fields[&FIELD],
-        Datum::new(Value::Int(17), restricted)
-    );
+    assert_eq!(snapshot.rows[&fixture.row].fields[&FIELD], replacement);
 }
 
 /// Checks admission and the stored label for a certified replacement.
@@ -1991,7 +1989,7 @@ fn overwrite_field(fixture: &mut Fixture, replacement: Datum) -> Run {
 }
 
 #[test]
-fn a_hidden_previous_field_witness_cannot_reveal_write_admission() {
+fn the_label_of_a_replaced_value_does_not_decide_a_write() {
     let mut fixture = Fixture::new();
     fixture.reader = fixture.viewer.clone();
     fixture
@@ -2035,8 +2033,17 @@ fn a_hidden_previous_field_witness_cannot_reveal_write_admission() {
     let write = handler(&mut plan, body.finish(ret(1)), &[]);
     let inputs = vec![fixture.link(), fixture.public(Value::Int(17))];
 
+    let mut secret = fixture.world.clone();
+    let previous = secret
+        .rows
+        .get_mut(&fixture.row)
+        .unwrap()
+        .fields
+        .get_mut(&FIELD);
+    previous.unwrap().label = fixture.secret.clone();
+
     let mut views = Vec::new();
-    for (previous, admitted) in [(fixture.secret.clone(), true), (certified, false)] {
+    for previous in [fixture.secret.clone(), certified] {
         let mut world = fixture.world.clone();
         world
             .rows
@@ -2047,20 +2054,19 @@ fn a_hidden_previous_field_witness_cannot_reveal_write_admission() {
             .unwrap()
             .label = previous;
         let run = fixture.run_in(&plan, write, inputs.clone(), 128, &world, false);
-        if admitted {
-            assert_eq!(*run.result.as_ref().unwrap().value, Value::Int(17));
-            assert_eq!(run.changes.len(), 2);
-        } else {
-            let fault = run.result.as_ref().unwrap_err();
-            assert!(matches!(fault.fault, RunFault::WriteRefused(_)));
-            assert!(run.changes.is_empty());
-        }
+        assert_eq!(*run.result.as_ref().unwrap().value, Value::Int(17));
+        assert_eq!(run.changes.len(), 2);
         views.push(fixture.view(&run));
     }
     assert_eq!(views[0], views[1]);
-    assert_eq!(views[0].outcome, Visible::Refused);
-    assert!(views[0].changes.is_empty());
-    assert_eq!(views[0].fuel, Visible::Refused);
+    assert_ne!(views[0].outcome, Visible::Refused);
+
+    // An edit of a collaborative text tells something of the text before it.
+    let relation = plan.relations.get_mut(&RELATION).unwrap();
+    relation.fields.get_mut(&FIELD).unwrap().storage = StorageClass::CollaborativeText;
+    let run = fixture.run_in(&plan, write, inputs, 128, &secret, false);
+    assert!(run.result.is_ok());
+    assert_eq!(fixture.view(&run).outcome, Visible::Refused);
 }
 
 /// Creates a witness and the clearance that requires it.

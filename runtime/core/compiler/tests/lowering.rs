@@ -295,6 +295,36 @@ export default pattern((s: PatternState<State>) => ({{ items: s.items.length, ad
     }
 }
 
+/// The label of a replaced value is known only at run time, and it counts only
+/// where the value can belong to somebody else.
+#[test]
+fn a_public_write_depends_on_a_replaced_value_of_another_person_only() {
+    use flow::Decision::{Allowed, DecidedAtRunTime};
+
+    for (mine, decision) in [
+        ("Private<Default<string, \"\">>", DecidedAtRunTime),
+        ("PerUser<Private<Default<string, \"\">>>", Allowed),
+        ("MaxConfidentiality<Default<string, \"\">, Me>", Allowed),
+    ] {
+        let source = format!(
+            r#"
+import {{handler,pattern,type Confidential,type CurrentPrincipal,type Default,type MaxConfidentiality,type PatternState,type PerUser}} from '@commonfabric/pattern-language';
+type Me=readonly [{{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}}];
+type Private<T>=Confidential<T,Me>;
+interface State {{ title: Default<string, "">; mine: {mine} }}
+const save=handler<void, State>((_, s) => {{ s.title = "a"; s.mine = "b"; }});
+export default pattern((s: PatternState<State>) => ({{ save: save(s) }}));"#
+        );
+        let (compiled, _) = accepted(&request(&source));
+        let title = compiled
+            .flows
+            .iter()
+            .find(|flow| flow.sink == "write to title")
+            .unwrap();
+        assert_eq!(title.decision, decision, "{mine}");
+    }
+}
+
 #[test]
 fn a_private_text_is_shown_only_by_the_control_that_edits_it() {
     let source = |fields: &str, body: &str, view: &str| {

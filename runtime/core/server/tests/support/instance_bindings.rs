@@ -2132,6 +2132,162 @@ export const Page = pattern((s:PatternState<State>)=>({
     server.stop().await;
 }
 
+/// One "Save" changes a field that everyone reads and one that only its owner
+/// reads. The value that was private before decides neither.
+#[tokio::test]
+async fn a_handler_changes_a_public_and_a_private_field_of_an_existing_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, target, 10, grant).await;
+    let source = r#"
+import {pattern,handler,type PatternState,type Confidential,type Default,type Principal,type UserRole,UI} from "@commonfabric/pattern-language";
+type Private<T> = Confidential<T, readonly [UserRole<"owner">]>;
+type State = {owner:Principal;draft:Private<Default<string,"draft price">>;tags:Private<Default<string[],[]>>;items:Default<{title:string;price:Private<string>}[],[]>};
+const add = handler<void,State>((_,s)=>{s.items.push({title:"first title",price:"first price"});});
+const keep = handler<void,State>((_,s)=>{
+    s.tags=[s.draft];
+    for(const item of s.items) item.price=s.draft;
+});
+const save = handler<void,State>((_,s)=>{
+    for(const item of s.items) { item.title="second title"; item.price="second price"; }
+});
+const reversed = handler<void,State>((_,s)=>{
+    for(const item of s.items) { item.price="third price"; item.title="third title"; }
+});
+const compared = handler<void,State>((_,s)=>{
+    for(const item of s.items) if(item.price!=="nothing") item.title="compared title";
+});
+const extended = handler<void,State>((_,s)=>{
+    for(const item of s.items) { item.title="extended title"; item.price+=" and more"; }
+});
+const tagged = handler<void,State>((_,s)=>{
+    s.tags=[...s.tags,"more"];
+    for(const item of s.items) item.title="tagged title";
+});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), keep:keep(s), save:save(s), reversed:reversed(s), compared:compared(s), extended:extended(s), tagged:tagged(s), prices:s.items.map(item=>({price:item.price})),
+    titles:s.items.map(item=>({title:item.title})), [UI]: <p>{s.items.length}</p>
+}));
+"#;
+    let page = pattern(&mut owner, target, source, 1).await;
+    let role = [("owner", text(&did(&id(1))))];
+    let app = instance(&mut owner, target, &page, 2, &role).await;
+    invoke_unit(&mut owner, app, "add", 3).await;
+    // This value brings its own label.
+    invoke_unit(&mut owner, app, "keep", 6).await;
+    let titles = page.views.active["entry#Page.titles"];
+    let prices = page.views.active["entry#Page.prices"];
+    let mut reader = server.connect(2).await;
+    for (verb, nonce, order) in [("save", 7, "second"), ("reversed", 9, "third")] {
+        invoke_unit(&mut owner, app, verb, nonce).await;
+        let shown = rows(&mut reader, app, titles, None).await;
+        assert!(holds(&shown, &format!("{order} title")), "{verb}");
+        let price = format!("{order} price");
+        assert!(
+            holds(&rows(&mut owner, app, prices, None).await, &price),
+            "{verb}"
+        );
+        let reply = exchange(&mut reader, subscription(app.0, app.1, prices)).await;
+        assert!(!holds(&reply, &price), "{verb}");
+        invoke_unit(&mut owner, app, "keep", nonce + 1).await;
+    }
+    // The old price is private here, and these handlers read it.
+    for (verb, nonce) in [("compared", 11), ("extended", 12), ("tagged", 13)] {
+        let event = unit_event(&mut owner, app, verb, nonce).await;
+        let reply = invoke(&mut owner, event).await;
+        let class = refused(&reply.replies[0].kind);
+        assert_eq!(class, Some(ReasonClass::Policy), "{verb}");
+        let shown = rows(&mut reader, app, titles, None).await;
+        assert!(holds(&shown, "third title"), "{verb}");
+    }
+    server.stop().await;
+}
+
+/// A write still depends on the value that it replaces if that value can belong to
+/// another person, and if it is a collaborative text.
+#[tokio::test]
+async fn a_replaced_text_or_value_of_another_person_limits_a_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut ana, space) = setup(&server).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Writer);
+    commit(&mut ana, space, 10, grant).await;
+    let source = r#"
+import {handler, pattern, UI, type Confidential, type CurrentPrincipal, type Default,
+    type MaxConfidentiality, type PatternState, type PerUser, type Text}
+    from "@commonfabric/pattern-language";
+type Person<P> = {type: "https://commonfabric.org/cfc/atom/User"; subject: P};
+type Mine = readonly [Person<CurrentPrincipal>];
+type Notes = Default<{note: string}[], []>;
+type State = {
+    mine: PerUser<Confidential<Default<string, "my own">, Mine>>;
+    declared: Default<{note: Confidential<string, Mine>}[], []>;
+    limited: MaxConfidentiality<Notes, Mine>;
+    body: Confidential<Default<Text, "">, readonly [Person<"ANA">]>;
+    title: Default<string, "first title">;
+};
+const fill = handler<void, State>((_, s) => {
+    s.declared.push({note: "new"});
+    s.limited.push({note: "new"});
+});
+const keepDeclared = handler<void, State>((_, s) => { for (const i of s.declared) i.note = s.mine; });
+const keepLimited = handler<void, State>((_, s) => { for (const i of s.limited) i.note = s.mine; });
+const keepText = handler<void, State>((_, s) => { s.body = s.mine; });
+const wipeDeclared = handler<void, State>((_, s) => { for (const i of s.declared) i.note = ""; });
+const wipeLimited = handler<void, State>((_, s) => { for (const i of s.limited) i.note = ""; });
+const rewrite = handler<void, State>((_, s) => { s.body = "new"; s.title = "with the text"; });
+const rename = handler<void, State>((_, s) => { s.title = "second title"; });
+export const Page = pattern((s: PatternState<State>) => ({
+    fill: fill(s), keepDeclared: keepDeclared(s), keepLimited: keepLimited(s), keepText: keepText(s),
+    wipeDeclared: wipeDeclared(s), wipeLimited: wipeLimited(s),
+    rewrite: rewrite(s), rename: rename(s), title: s.title,
+    inDeclared: s.declared.map(i => ({note: i.note})),
+    inLimited: s.limited.map(i => ({note: i.note})), [UI]: <p>{s.title}</p>
+}));
+"#
+    .replace("ANA", &did(&id(1)));
+    let page = pattern(&mut ana, space, &source, 1).await;
+    let app = instance(&mut ana, space, &page, 2, &[]).await;
+    for (verb, nonce) in [
+        ("fill", 3),
+        ("keepDeclared", 4),
+        ("keepLimited", 5),
+        ("keepText", 6),
+        ("rename", 7),
+    ] {
+        invoke_unit(&mut ana, app, verb, nonce).await;
+    }
+    let mut ben = server.connect(2).await;
+    for (verb, nonce, list) in [
+        ("wipeDeclared", 11, "inDeclared"),
+        ("wipeLimited", 12, "inLimited"),
+    ] {
+        let event = unit_event(&mut ben, app, verb, nonce).await;
+        let reply = invoke(&mut ben, event).await;
+        let written = match &reply.replies[0].kind {
+            Outcome::Committed { .. } => true,
+            Outcome::Receipt(r) => matches!(r.disposition, Disposition::Committed { .. }),
+            _ => false,
+        };
+        assert!(!written, "{verb}: {reply:?}");
+        let list = page.views.active[&format!("entry#Page.{list}")];
+        let kept = rows(&mut ana, app, list, None).await;
+        assert!(holds(&kept, "my own"), "{verb}");
+    }
+    let event = unit_event(&mut ana, app, "rewrite", 13).await;
+    let reply = invoke(&mut ana, event).await;
+    let class = refused(&reply.replies[0].kind);
+    assert_eq!(class, Some(ReasonClass::Policy), "{reply:?}");
+    let title = page.views.active["entry#Page.title"];
+    assert!(holds(
+        &rows(&mut ben, app, title, None).await,
+        "second title"
+    ));
+    server.stop().await;
+}
+
 /// A rule runs for a person who has no session, and an event on a branch stores
 /// no value for a person or a session. A new row can have only the default
 /// there.
