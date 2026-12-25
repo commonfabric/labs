@@ -1489,6 +1489,33 @@ describe("Compiled-row shell", () => {
     expect(original.baseline("aa", 1)).toBeUndefined();
   });
 
+  it("follows the positions of a frame and drops refused and released baselines", async () => {
+    const { original, order } = run(disk());
+    for (const subId of [1, 2, 3]) {
+      await original.receive("aa", first(1n, subId));
+    }
+    const moved = { generation: 1n, space: 9n };
+    const applied = await original.receive("aa", {
+      ...first(1n),
+      kind: "frame",
+      deltas: [{ subId: 1, positions: moved, delta: Uint8Array.of(5) }],
+      refusals: [{ subId: 2, requestId: 7, code: "not-found" }],
+      outcomes: [],
+    });
+    expect(applied).toBe(true);
+    original.releaseBaseline("aa", 3);
+    expect([1, 2, 3].map((subId) => original.baseline("aa", subId)))
+      .toEqual([Uint8Array.of(77), undefined, undefined]);
+    // The next image starts below the frame's position, so it is a regression.
+    expect(
+      await original.receive("aa", {
+        ...first(1n),
+        positions: { ...moved, space: 8n },
+      }),
+    ).toBe(false);
+    expect(order).toEqual(["regression aa", "fresh aa"]);
+  });
+
   for (const kind of ["first", "frame"]) {
     it(
       "discards all old baselines on a new `" + kind + "` generation (CONN-16)",
