@@ -96,6 +96,7 @@ fn save(
                 compiler_version: "test",
                 lock: &lock,
                 previous_lock,
+                recompiled: None,
                 consumers: &[],
                 diagnostics: vec![],
             })

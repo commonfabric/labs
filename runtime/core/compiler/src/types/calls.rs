@@ -857,7 +857,10 @@ impl<'a> Checker<'a, '_> {
                         self.events.insert(key);
                     }
                 }
-                let (result, _) = self.callback(cb, &[event.clone(), fields, context], None)?;
+                self.result_unused = true;
+                let result = self.callback(cb, &[event.clone(), fields, context], None);
+                self.result_unused = false;
+                let (result, _) = result?;
                 let opened =
                     direct_return.is_some_and(|key| !self.facts.handler_returns.remove(&key));
                 if !opened && !matches!(result, T::Void | T::Undefined) && !decodable(&result) {
@@ -1690,7 +1693,9 @@ impl<'a> Checker<'a, '_> {
                         {
                             self.inline_reducer = Some(&a.body);
                         }
+                        self.result_unused = n == "forEach";
                         let callback = self.callback(x, &ps, target);
+                        self.result_unused = false;
                         self.inline_reducer = prior_reducer;
                         self.for_each = prior;
                         let (t, write) = callback?;

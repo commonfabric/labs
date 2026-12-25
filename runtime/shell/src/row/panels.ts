@@ -389,6 +389,45 @@ export async function describeRunnable(
   }
 }
 
+/** How long a page stays empty before it says that it is loading. */
+const loadingDelay = 500;
+
+/**
+ * Says beside `app` that the page is loading if it is still empty after a short
+ * delay. The notice goes away with the first content, or when it is disposed.
+ * Screen readers announce only what changes in a status line, so the line is
+ * there from the start and gets its text later.
+ */
+export function loadingNotice(app: HTMLElement) {
+  const notice = element("p");
+  notice.setAttribute("role", "status");
+  app.after(notice);
+  const stop = () => {
+    clearTimeout(timer);
+    content.disconnect();
+    notice.remove();
+  };
+  const content = new MutationObserver(() => {
+    // A pattern draws into a theme element that is empty at first.
+    if (app.textContent || app.querySelector(":not(cf-theme)")) stop();
+  });
+  content.observe(app, { childList: true, subtree: true });
+  const timer = setTimeout(() => {
+    notice.textContent = "Loading…";
+  }, loadingDelay);
+  let drawing = false;
+  return {
+    /** Keeps the notice after its disposal until `settled` ends. */
+    keepUntil(settled: Promise<void>) {
+      drawing = true;
+      settled.then(stop, stop);
+    },
+    [Symbol.dispose]() {
+      if (!drawing) stop();
+    },
+  };
+}
+
 /** Mounts a fresh subscription, reusing the same event journal across reconnects. */
 export async function displayPanels(
   state: RowLocation,
@@ -484,6 +523,7 @@ export async function displayPanels(
   if (directoryFirst) page.append(notices, app);
   else page.append(app, notices);
   document.body.replaceChildren(page);
+  using loading = loadingNotice(app);
 
   const connection = await connecting;
   // The page outlives its connection. `reconnected` replaces the driver.
@@ -738,7 +778,11 @@ export async function displayPanels(
         () => driver,
         address,
         ui,
-        mount,
+        async (...view) => {
+          const mounted = await mount(...view);
+          if (mounted) loading.keepUntil(mounted.whenSettled());
+          return mounted;
+        },
         showTitle,
         historyLink,
         state,
@@ -750,6 +794,7 @@ export async function displayPanels(
         "p",
         "Connection interrupted. Reconnecting…",
       );
+      interruption.className = "row-interruption";
       interruption.setAttribute("role", "status");
       return {
         frame: {

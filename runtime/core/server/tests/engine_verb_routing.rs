@@ -1435,6 +1435,9 @@ struct Upgraded {
     first: Outcome,
     resent: Outcome,
     resent_before_mount: Outcome,
+    /// The answer to a new click that is sent before the page subscribes to a
+    /// view.
+    unmounted: Outcome,
     /// The answers to a new click of the same button, sent twice.
     stale: [Outcome; 2],
     dir: tempfile::TempDir,
@@ -1442,10 +1445,32 @@ struct Upgraded {
 }
 
 async fn click_across_an_upgrade(handler: &str, edited: &str) -> Upgraded {
-    assert_ne!(edited, NOTES);
-    let (dir, hash, lock) = seed_pattern(NOTES);
+    call_across_an_upgrade(NOTES, edited, handler, &[]).await
+}
+
+/// The older page sends `texts` as the arguments, numbered from zero.
+async fn call_across_an_upgrade(
+    source: &str,
+    edited: &str,
+    handler: &str,
+    texts: &[&str],
+) -> Upgraded {
+    assert_ne!(edited, source);
+    let public = LabelDictionary::new().public();
+    let texts = texts
+        .iter()
+        .map(|&text| Datum::new(Value::Text(text.into()), public.clone()));
+    let arguments: std::collections::BTreeMap<_, _> = (0..).zip(texts).collect();
+    let click = |tab: &socket::Socket, hash, lock: &PlanLock, handler: &str, id| {
+        let mut event = click(tab, hash, lock, handler, id);
+        for (&number, text) in &arguments {
+            event.arguments.insert(number, text.clone());
+        }
+        event
+    };
+    let (dir, hash, lock) = seed_pattern(source);
     let (addr, stop, task) = installed::serve(dir.path()).await;
-    let revision = save(addr, &lock, 1, NOTES).await;
+    let revision = save(addr, &lock, 1, source).await;
     let view = lock.views.active["entry#Topics.[UI]"];
     let (mut page, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
     let event = click(&page, hash, &lock, handler, 1);
@@ -1461,6 +1486,8 @@ async fn click_across_an_upgrade(handler: &str, edited: &str) -> Upgraded {
     assert_eq!(status, 200);
     page.instance = event.instance.as_slice().try_into().unwrap();
     let resent_before_mount = settle(&mut page, &event).await;
+    let unseen = click(&page, hash, &lock, handler, 3);
+    let unmounted = settle(&mut page, &unseen).await;
     let space = installed::id(7).to_vec();
     let (mut page, _) =
         socket::subscription(page, space, event.instance.clone(), false, view).await;
@@ -1477,10 +1504,15 @@ async fn click_across_an_upgrade(handler: &str, edited: &str) -> Upgraded {
         first,
         resent,
         resent_before_mount,
+        unmounted,
         stale,
         dir,
         lock,
     }
+}
+
+fn shown(text: &str) -> commonfabric_core_store::schema::Value {
+    commonfabric_core_store::schema::Value::text(&text.into())
 }
 
 fn number(n: u32) -> commonfabric_core_store::schema::Value {
@@ -1493,12 +1525,94 @@ async fn a_click_of_an_older_page_runs_its_own_handler_once_after_a_markup_chang
     let upgraded = click_across_an_upgrade("add", &edited).await;
     assert_eq!(upgraded.resent_before_mount, upgraded.first);
     assert_eq!(upgraded.resent, upgraded.first);
+    expect_later_clicks(&upgraded);
+    let unmounted = &upgraded.unmounted;
+    assert!(
+        matches!(unmounted, Outcome::Committed { .. }),
+        "{unmounted:?}"
+    );
+    assert_eq!(
+        stored(upgraded.dir.path(), &upgraded.lock, "count"),
+        [number(3)]
+    );
+}
+
+/// Checks that a new click of the older page, sent twice, committed once.
+fn expect_later_clicks(upgraded: &Upgraded) {
     let [stale, again] = &upgraded.stale;
     assert!(matches!(stale, Outcome::Committed { .. }), "{stale:?}");
     assert_eq!(again, stale);
+}
+
+/// `transfer` numbers its arguments in the order of their names.
+const TRANSFER: &str = r#"
+import {
+  handler, pattern, UI, type Default, type PatternState,
+} from "@commonfabric/pattern-language";
+type Board = { shown: Default<string, "none"> };
+const transfer = handler<{ from: string; to: string }, Board>(({ from, to }, s) => {
+  s.shown = `${s.shown}, ${from} to ${to}`;
+});
+export const Topics = pattern((s: PatternState<Board>) => {
+  const send = transfer(s);
+  return {
+    transfer: send,
+    [UI]: <div>
+      <p>{s.shown}</p>
+      <button onClick={() => send({ from: "Ann", to: "Bob" })}>Send</button>
+    </div>
+  };
+});
+"#;
+
+/// CALL-8. The new argument sorts before the others, so each number of the
+/// older page belongs to another argument now.
+#[tokio::test]
+async fn an_older_page_calls_a_verb_that_got_an_optional_argument() {
+    let edited = TRANSFER
+        .replace("{ from: string;", "{ amount?: number; from: string;")
+        .replace("({ from, to }, s)", "({ amount, from, to }, s)")
+        .replace("${from} to ${to}", "${from} to ${to} ${amount ?? 0}");
+    let texts = ["Ann", "Bob"];
+    let upgraded = call_across_an_upgrade(TRANSFER, &edited, "transfer", &texts).await;
+    assert_eq!(upgraded.resent_before_mount, upgraded.first);
+    assert_eq!(upgraded.resent, upgraded.first);
+    expect_later_clicks(&upgraded);
+    let unmounted = &upgraded.unmounted;
+    assert!(
+        matches!(unmounted, Outcome::Committed { .. }),
+        "{unmounted:?}"
+    );
     assert_eq!(
-        stored(upgraded.dir.path(), &upgraded.lock, "count"),
-        [number(2)]
+        stored(upgraded.dir.path(), &upgraded.lock, "shown"),
+        [shown("none, Ann to Bob, Ann to Bob 0, Ann to Bob 0")]
+    );
+}
+
+/// CALL-8. The numbers and types of the arguments stay the same here, and the
+/// values would change places.
+#[tokio::test]
+async fn an_older_page_never_fills_an_argument_of_another_name() {
+    let edited = TRANSFER
+        .replace(
+            "{ from: string; to: string }",
+            "{ receiver: string; sender: string }",
+        )
+        .replace("({ from, to }, s)", "({ receiver, sender }, s)")
+        .replace("${from} to ${to}", "${sender} to ${receiver}")
+        .replace(
+            "{ from: \"Ann\", to: \"Bob\" }",
+            "{ sender: \"Ann\", receiver: \"Bob\" }",
+        );
+    let texts = ["Ann", "Bob"];
+    let upgraded = call_across_an_upgrade(TRANSFER, &edited, "transfer", &texts).await;
+    assert_eq!(upgraded.resent_before_mount, upgraded.first);
+    assert_eq!(upgraded.resent, upgraded.first);
+    assert_eq!(upgraded.unmounted, Outcome::PlanChanged);
+    assert_eq!(upgraded.stale, [Outcome::PlanChanged, Outcome::PlanChanged]);
+    assert_eq!(
+        stored(upgraded.dir.path(), &upgraded.lock, "shown"),
+        [shown("none, Ann to Bob")]
     );
 }
 
@@ -1513,6 +1627,7 @@ async fn a_click_of_an_older_page_never_runs_another_handler_of_the_same_export(
     );
     assert_eq!(upgraded.resent_before_mount, upgraded.first);
     assert_eq!(upgraded.resent, upgraded.first);
+    assert_eq!(upgraded.unmounted, Outcome::PlanChanged);
     assert_eq!(upgraded.stale, [Outcome::PlanChanged, Outcome::PlanChanged]);
 }
 
@@ -1527,9 +1642,7 @@ async fn a_resent_click_gets_its_receipt_when_its_handler_now_creates_an_instanc
     let upgraded = click_across_an_upgrade("add", &edited).await;
     assert_eq!(upgraded.resent_before_mount, upgraded.first);
     assert_eq!(upgraded.resent, upgraded.first);
-    let [stale, again] = &upgraded.stale;
-    assert!(matches!(stale, Outcome::Committed { .. }), "{stale:?}");
-    assert_eq!(again, stale);
+    expect_later_clicks(&upgraded);
     let (dir, lock) = (upgraded.dir.path(), &upgraded.lock);
     assert_eq!(stored(dir, lock, "count"), [number(2)]);
     assert_eq!(stored(dir, lock, "piece").len(), 1);
@@ -1541,9 +1654,7 @@ async fn a_click_that_creates_an_instance_runs_once_across_an_upgrade() {
     let upgraded = click_across_an_upgrade("make", &edited).await;
     assert_eq!(upgraded.resent_before_mount, upgraded.first);
     assert_eq!(upgraded.resent, upgraded.first);
-    let [stale, again] = &upgraded.stale;
-    assert!(matches!(stale, Outcome::Committed { .. }), "{stale:?}");
-    assert_eq!(again, stale);
+    expect_later_clicks(&upgraded);
     assert_eq!(
         stored(upgraded.dir.path(), &upgraded.lock, "piece").len(),
         2

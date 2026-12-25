@@ -1,7 +1,7 @@
 {
   "schema": {
     "name": "TerminalReport",
-    "revision": 2
+    "revision": 3
   },
   "session": "ses_7f3a",
   "turn": "turn_1",
@@ -142,5 +142,35 @@
         "removal": "Removed by `DELETE /reports/flavors-2026-12-18.csv`."
       }
     }
-  ]
+  ],
+  "sources": {
+    "listed": [
+      {
+        "kind": "query",
+        "address": "cf://bakery.example/did:peer:3zQmciu4u5hG44r7Ge9q9dBLkFNLYuQU6M98L2WzpxUaqDLV/cfrow1:ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12/flavors",
+        "input": {
+          "day": "Friday"
+        },
+        "position": 81,
+        "user_position": 12,
+        "before": 0,
+        "rows": 2,
+        "more": false,
+        "whole": false,
+        "label": {
+          "confidentiality": [
+            [
+              {
+                "user": "did:key:z6MkAda"
+              }
+            ]
+          ],
+          "integrity": []
+        },
+        "calls": [
+          "run_1:resp_1:0"
+        ]
+      }
+    ]
+  }
 }

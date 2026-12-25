@@ -112,10 +112,12 @@ a restart and through a restore that the restore journal covers
   contract_ is its event type and the requirements a caller has to meet
   (PLAN-51). Where the plan an event states (CALL-2) is not the plan its
   target's lineage runs, the server compares the verb's argument contract in
-  the two plans. Where the verb is still exported under its permanent
-  identifier and the contracts are equal, the event runs under the plan the
-  lineage runs. Where they differ, or the server no longer holds the stated
-  plan, the outcome is `plan-changed`. A difference of the hash alone
+  the two plans. It matches the arguments by name (XSPACE-38). Where the verb
+  is still exported under its permanent identifier, the matched arguments have
+  equal types and requirements, and every other argument of the later plan is
+  optional, the event runs under the plan the lineage runs. Each value goes to
+  the argument of the same name. Otherwise, or where the server no longer holds
+  the stated plan, the outcome is `plan-changed`. A difference of the hash alone
   refuses nothing. An event that names a bound handler is compared by the
   verb that handler exports in the stated plan, and it runs that handler or
   none. Where the plan the lineage runs exports the verb through another
@@ -236,11 +238,11 @@ enum Shown<T> { Value(T), Withheld }
   | `dependency` | An event this one depends on was refused, or is not known (CLIENT-47) | The identifier of that event | Refused |
   | `handler` | The handler refused with `throw` (LANG-40) | The handler's text | Refused |
   | `policy` | A commit check refused a write or a flow | The record of LABEL-88 | Refused |
-  | `guard` | A guard on a row version failed (STORE-22) | The row | Refused |
+  | `guard` | A guard on a row version failed (STORE-22), or a home already records the delegation (IDENT-19) | The row, where a guard on it failed | Refused, and `rejected` for a delegation |
   | `evidence` | A trusted action's evidence is absent or does not verify (CLIENT-66), or the event names a predicted row that the server's run did not create in the predicted place (CLIENT-46) | Which covered field, for a trusted action | Refused |
   | `stale-render` | A reviewed action's `render_seq` delivery age exceeds `render_validity_ms` (`commit_time_ms - rendered_at_ms > render_validity_ms`, with no separate `history_floor` check on the base batch), so the render is outside the validity window and the shell must refresh and ask for a fresh gesture (CLIENT-68). An act on a space is created more than `render_validity_ms` ago (SPACE-25) | None | Refused |
   | `budget` | The handler used its fuel, the event passed the hop bound (SERVER-27), a run or its commit reached another bound of the server, or the message (or `sealed_burst` pair) is larger than one event or one batch may be | The bound and its value (CALL-29) | Refused, and `rejected` for a message or pair rejected before admission |
-  | `unavailable` | The commit relied on state of another space or server that could not be confirmed in time (XSPACE-34), the server cannot run the plan of the target, of the instance to create or of the instance that made a call (LIFE-98), or the event creates an instance of a pattern whose tables the space holds in an earlier layout | None | Refused, and `rejected` for an event to an instance whose plan cannot run |
+  | `unavailable` | The commit relied on state of another space or server that could not be confirmed in time (XSPACE-34), the server cannot run the plan of the target, of the instance to create or of the instance that made a call (LIFE-98), the event creates an instance of a pattern whose tables the space holds in an earlier layout, or a row that the event writes does not fit its table (STORE-23) | None | Refused, and `rejected` for an event to an instance whose plan cannot run |
 
   A detail is an observation and is delivered as CALL-15 says. A client
   shows a class it does not know as a refusal with no detail.
@@ -580,6 +582,10 @@ identifier and the step, and it keeps no journal.
   the event, it runs under the new plan and commits. Where it does not,
   the outcome is `plan-changed`, it is recorded, and a redelivery returns
   it.
+  An upgrade adds an optional argument whose name sorts before the others. An
+  event from the older page commits, and each value is in the field of its
+  name. An upgrade that renames two arguments of one type gives such an event
+  `plan-changed`, also where the order of the names is another one.
   A press of a button commits, its response is lost, and an upgrade makes
   the verb of the button's handler an export of another handler. The same
   event sent again gets its recorded outcome, and a new press from the older

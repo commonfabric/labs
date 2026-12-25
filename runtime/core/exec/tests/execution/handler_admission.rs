@@ -149,6 +149,7 @@ const run = handler<void, State>((_, s) => { BODY });"#;
                 }
                 ("reply", _) => (Value::Text("old".into()), public.clone()),
                 ("visible" | "target", _) => (Value::Number(Number::new(0.)), public.clone()),
+                ("list", _) => (Value::Array(Default::default()), public.clone()),
                 _ => panic!("unexpected field {name} in {input:?}"),
             };
             fields.insert(field, Datum::new(value, label));
@@ -259,6 +260,262 @@ fn a_mixed_notice_preserves_live_admission_on_all_three_paths() {
         WriteRefused,
         WriteRefused,
     );
+}
+
+/// The number of the elements may be stored where the element may not
+/// (LABEL-117). The array as a whole has the label of every element.
+#[test]
+fn a_handler_stores_the_length_of_an_array_with_a_private_element() {
+    let declaration = r#"
+type State = { visible: number; list: number[] };
+const run = handler<{ n: number }, State>(({ n }, s) => { const own: number[] = []; BODY });"#;
+    for (body, stored) in [
+        ("own.push(n); s.visible = own.length;", true),
+        ("own.push(1, n); s.visible = own[0] ?? 0;", true),
+        ("own.push(1); s.list = own;", true),
+        ("if (n === 0) own.push(1); s.visible = own.length;", false),
+        ("own.push(1, n); s.visible = own[1] ?? 0;", false),
+        ("own.push(n); s.visible = Math.max(...own);", false),
+        ("own.push(n); s.list = own;", false),
+        (
+            "const held = { own }; own.push(n); s.list = held.own;",
+            false,
+        ),
+    ] {
+        eprintln!("{body}");
+        let handler = Handler::new(&declaration.replace("BODY", body));
+        handler.check(Observation::Event, false, PublicWrites(1));
+        let private = if stored {
+            PublicWrites(1)
+        } else {
+            WriteRefused
+        };
+        handler.check(Observation::Event, true, private);
+    }
+}
+
+/// Runs the only handler of a module in both interpreters, with the fields
+/// `event`. The handler makes an instance of the module's other pattern.
+fn creates(
+    source: &str,
+    event: Value,
+    labels: &mut LabelDictionary,
+) -> (commonfabric_core_exec::runtime::Run, oracle::Run) {
+    let compiled = compile_pattern(source);
+    let [child] = compiled.links.as_slice() else {
+        panic!("expected one other pattern")
+    };
+    let child = InstalledPlan::install(&child.plan_bytes, PlanHash(child.plan_hash)).unwrap();
+    let hash = PlanHash(compiled.plan_hash);
+    let installed =
+        InstalledPlan::install_with_imports(&compiled.plan_bytes, hash, &[&child]).unwrap();
+    let verified = installed.verified();
+    let plan = verified.executable();
+    let (&handler, definition) = plan.handlers.iter().next().unwrap();
+    let mut world = World::default();
+    commonfabric_core_exec::cfc::resolve(
+        plan,
+        &Default::default(),
+        &Default::default(),
+        labels,
+        &mut world,
+    )
+    .unwrap();
+    // The host sets this ceiling.
+    let &site = plan.sub_plans.keys().next().unwrap();
+    let (ceiling, integrity) = (labels.public(), None);
+    let policy = WritePolicy {
+        ceiling: ceiling.clone(),
+        integrity: None,
+    };
+    world
+        .destinations
+        .insert(Destination::Instance(site), policy);
+    let mut reference = oracle_world(&world);
+    reference.destinations.insert(
+        oracle::Destination::Instance(site),
+        oracle::WritePolicy { ceiling, integrity },
+    );
+    let viewer = session(labels, "alice", 0);
+    let identity = SpaceIdentity::new(&[2; 32]);
+    let (bindings, authority) = Default::default();
+    let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &authority);
+    let mut args = vec![Datum::new(event, labels.public())];
+    for id in definition.state.values() {
+        args.push(evaluator.input(*id, labels).unwrap());
+    }
+
+    let environment = Environment {
+        delegate: None,
+        origin: Default::default(),
+        world: &reference,
+        clearance: viewer.clearance(),
+        reader: None,
+        library: &BTreeMap::new(),
+        identity: &identity,
+        ingress: 1,
+    };
+    let inputs = args.iter().map(oracle_value).collect();
+    let expected =
+        oracle::interpret_handler(plan, handler, inputs, &environment, labels, 65_536).unwrap();
+    let run = evaluator
+        .trace_handler(handler, args, 1, labels, 65_536)
+        .unwrap();
+    assert_eq!(run.fuel_used, expected.fuel_used);
+    (run, expected)
+}
+
+fn private_label(labels: &mut LabelDictionary) -> commonfabric_core_kernel::TimedLabel {
+    labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("alice".into())]],
+            ..Default::default()
+        })
+        .unwrap()
+}
+
+/// An array can change after it went into the record that is the argument. The
+/// new instance gets what it holds then, and with it the label (LABEL-117).
+#[test]
+fn a_new_instance_has_the_labels_of_what_its_arguments_hold_by_then() {
+    for (body, public) in [
+        ("const info = { grid }; grid.push([text]);", false),
+        ("const info = { grid }; grid.unshift([text]);", false),
+        ("const info = { grid }; grid.splice(0, 1, [text]);", false),
+        ("const info = { grid }; grid.fill([text]);", false),
+        ("const info = { grid }; grid[0] = [text];", false),
+        ("const info = { grid }; info.grid.push([text]);", false),
+        ("const info = { grid }; row.push(text);", false),
+        (
+            "const info = { grid }; const all = { row }; all.row.push(text);",
+            false,
+        ),
+        (
+            r#"const all = new Map<string, string[][]>([["a", grid]]);
+               const kept = all.get("a"); const info = { grid };
+               if (kept) kept.push([text]);"#,
+            false,
+        ),
+        (
+            "const info = Object.assign({ grid }, { grid: [[text]] });",
+            false,
+        ),
+        ("grid.push([text]); const info = { grid };", false),
+        (
+            "const info = { grid: grid.slice() }; grid.push([text]);",
+            true,
+        ),
+        (
+            "grid.push([text]); const info = { grid }; grid.pop();",
+            true,
+        ),
+    ] {
+        let source = r#"
+import { type Default, handler, type InstanceRef, pattern, type PatternState, UI }
+  from "@commonfabric/pattern-language";
+type Info = { grid: string[][] };
+export const Card = pattern((s: PatternState<{ info: Info }>) => ({
+  count: s.info.grid.length,
+  [UI]: <p>{s.info.grid.length}</p>,
+}));
+type CardRef = InstanceRef<{ count: number }>;
+type State = { made: Default<number, 0> };
+const add = handler<{ text: string }, State>(({ text }, _s) => {
+  const row: string[] = [];
+  const grid: string[][] = [row];
+  BODY
+  const card: CardRef = Card({ info });
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s), made: s.made }));
+"#;
+        let mut labels = LabelDictionary::new();
+        let text = Datum::new(Value::Text("secret".into()), private_label(&mut labels));
+        let event = Value::Record([(0, text)].into());
+        let (run, expected) = creates(&source.replace("BODY", body), event, &mut labels);
+
+        if !public {
+            let fault = run.result.unwrap_err().fault;
+            assert!(matches!(fault, RunFault::WriteRefused(_)), "{body}");
+            let fault = expected.result.unwrap_err().fault;
+            let refused = matches!(fault, oracle::RunFault::WriteRefused(_));
+            assert!(refused, "{body}");
+            continue;
+        }
+        run.result.expect(body);
+        expected.result.expect(body);
+
+        // The host takes a creation only if these labels are public.
+        let [staged] = run.changes.as_slice() else {
+            panic!("expected one change: {body}")
+        };
+        let commonfabric_core_exec::runtime::Change::CreateInstance { target, instance } =
+            &staged.change
+        else {
+            panic!("expected a creation: {body}")
+        };
+        let whole = target.joined_label(&mut labels).unwrap();
+        for label in [&staged.label, &whole, &instance.label] {
+            assert!(labels.is_public(label), "{body}");
+        }
+        let [staged] = expected.changes.as_slice() else {
+            panic!("expected one change: {body}")
+        };
+        let oracle::Change::CreateInstance { target, instance } = &staged.change else {
+            panic!("expected a creation: {body}")
+        };
+        for label in [&staged.label, &target.label, &instance.label] {
+            assert!(labels.is_public(label), "{body}");
+        }
+    }
+}
+
+/// The argument fits by itself, and the instance that holds it has one level
+/// more.
+#[test]
+fn a_new_instance_counts_toward_the_depth_of_its_arguments() {
+    // `a31` has 32 levels, and one more if `list` has a text.
+    let nested = (1..32).fold("const a0 = list;".to_string(), |all, i| {
+        format!("{all} const a{i} = [a{}];", i - 1)
+    });
+    let source = format!(
+        r#"
+import {{ type Default, handler, type InstanceRef, pattern, type PatternState, UI }}
+  from "@commonfabric/pattern-language";
+export const Card = pattern((s: PatternState<{{ info: string{} }}>) => ({{
+  count: s.info.length,
+  [UI]: <p>{{s.info.length}}</p>,
+}}));
+type CardRef = InstanceRef<{{ count: number }}>;
+type State = {{ made: Default<number, 0> }};
+const add = handler<{{ list: string[] }}, State>(({{ list }}, _s) => {{
+  {nested}
+  const card: CardRef = Card({{ info: a31 }});
+}});
+export default pattern((s: PatternState<State>) => ({{ add: add(s), made: s.made }}));
+"#,
+        "[]".repeat(32)
+    );
+    for fits in [true, false] {
+        let mut labels = LabelDictionary::new();
+        let text = Datum::new(Value::Text("t".into()), labels.public());
+        let secret = private_label(&mut labels);
+        let texts = if fits { vec![] } else { vec![text] };
+        let list = Datum::new(Value::Array(texts), secret.clone());
+        let event = Value::Record([(0, list)].into());
+        let (run, expected) = creates(&source, event, &mut labels);
+        let (found, expected) = (run.result.unwrap_err(), expected.result.unwrap_err());
+        if fits {
+            // The list is private, and that alone keeps it out.
+            assert!(matches!(found.fault, RunFault::WriteRefused(_)));
+            let refused = matches!(expected.fault, oracle::RunFault::WriteRefused(_));
+            assert!(refused);
+        } else {
+            assert_eq!(found.fault, RunFault::ResourceLimit);
+            assert_eq!(expected.fault, oracle::RunFault::ResourceLimit);
+            assert_eq!(found.label, secret);
+            assert_eq!(expected.label, secret);
+        }
+    }
 }
 
 #[test]

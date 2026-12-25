@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use UpgradeRejection::*;
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_verify::{
-    BOOTSTRAP_EXECUTION_PROFILE, InstalledPlan, upgrade::*, verify_plan,
+    BOOTSTRAP_EXECUTION_PROFILE, InstalledPlan, PlanRejection, upgrade::*, verify_plan,
 };
 
 const LINEAGE: LineageId = LineageId([1; 32]);
@@ -815,6 +815,122 @@ fn provider(args: &[(FieldId, FieldType)], result: TypeId) -> ExecutablePlan {
     p
 }
 
+fn texts(names: &[&str]) -> Vec<Text> {
+    names.iter().map(|&name| name.into()).collect()
+}
+
+/// A plan whose verb has these arguments. Only `amount` is optional.
+fn naming(names: &[&str]) -> ExecutablePlan {
+    let row = (0..).zip(names).map(|(id, &name)| {
+        let ty = FieldType {
+            optional: name == "amount",
+            ..field(INT)
+        };
+        (FieldId(id), ty)
+    });
+    let mut plan = provider(&row.collect::<Vec<_>>(), INT);
+    plan.interface.verb_arguments = [(VERB, texts(names))].into_iter().collect();
+    plan
+}
+
+/// The same rules hold for a verb that the plan exports and for one that it
+/// calls.
+#[test]
+fn a_plan_states_one_name_for_each_argument_of_a_verb() {
+    let interface = InterfaceId(14);
+    let calling = || {
+        let mut plan = naming(&["from", "to"]);
+        let verb = ContractVerb {
+            name: name("set"),
+            argument_row_type: TypeId(3),
+            result: INT,
+            caller_requirements: None,
+        };
+        let contract = MinimumInterface {
+            inputs: Default::default(),
+            outputs: Default::default(),
+            queries: Default::default(),
+            verbs: [(VERB, verb)].into(),
+            allow_skip: false,
+        };
+        plan.interface.requires = [(interface, contract)].into();
+        plan
+    };
+    let checked = |plan: ExecutablePlan| verify_plan(&plan).map(drop);
+    let exported = |verb: VerbId, names: &[&str]| {
+        let mut plan = naming(&["from", "to"]);
+        plan.interface.verb_arguments = [(verb, texts(names))].into_iter().collect();
+        checked(plan)
+    };
+    let called = |verb: VerbId, names: &[&str]| {
+        let mut plan = calling();
+        let verbs = [(verb, texts(names))].into_iter().collect();
+        plan.interface.member_arguments = [(interface, verbs)].into_iter().collect();
+        checked(plan)
+    };
+    type Check<'a> = &'a dyn Fn(VerbId, &[&str]) -> Result<(), PlanRejection>;
+    let checks: [Check<'_>; 2] = [&exported, &called];
+    for check in checks {
+        assert_eq!(check(VERB, &["from", "to"]), Ok(()));
+        let wrong: [&[&str]; 4] = [&[], &["from"], &["from", "from"], &["from", "to", "by"]];
+        for names in wrong {
+            let refused = Err(PlanRejection::InvalidBinding);
+            assert_eq!(check(VERB, names), refused, "{names:?}");
+        }
+        let unknown = VerbId(99);
+        assert_eq!(
+            check(unknown, &["from", "to"]),
+            Err(PlanRejection::UnknownVerb(unknown))
+        );
+    }
+    let mut empty = calling();
+    empty.interface.member_arguments = [(interface, Default::default())].into_iter().collect();
+    assert_eq!(checked(empty), Err(PlanRejection::InvalidBinding));
+    // The names stand for the numbers from zero.
+    let mut other = provider(&[(F, field(INT))], INT);
+    other.interface.verb_arguments = [(VERB, texts(&["from"]))].into_iter().collect();
+    assert_eq!(checked(other), Err(PlanRejection::InvalidBinding));
+}
+
+/// XSPACE-37, XSPACE-38. A connection that fits only by the numbers and types
+/// stays, and its calls do not go through.
+#[test]
+fn a_call_finds_the_arguments_of_its_verb_by_name() {
+    let caller = naming(&["from", "to"]);
+    let old = verify_plan(&caller).unwrap();
+    let sent = Arguments::exported(&caller, VERB).unwrap();
+    for (names, slots) in [
+        (vec!["from", "to"], [Some(0), Some(1)]),
+        (vec!["amount", "from", "to"], [Some(1), Some(2)]),
+        (vec!["receiver", "sender"], [None, None]),
+        (vec!["from", "receiver"], [Some(0), None]),
+    ] {
+        let fits = !slots.contains(&None);
+        let called = naming(&names);
+        let next = verify_plan(&called).unwrap();
+        let received = Arguments::received(&called, HANDLER).unwrap();
+        let found = [0, 1].map(|id| Some(sent.slot(FieldId(id), &received)?.0));
+        assert_eq!(found, slots, "{names:?}");
+        assert_eq!(
+            accepts_arguments(&old, sent, &next, received),
+            fits,
+            "{names:?}"
+        );
+        assert!(keeps_arguments(&old, sent, &next, received), "{names:?}");
+    }
+
+    // A plan of an earlier compiler states no names, so the numbers decide.
+    let mut unnamed = naming(&["receiver", "sender"]);
+    unnamed.interface.verb_arguments = Default::default();
+    let next = verify_plan(&unnamed).unwrap();
+    let received = Arguments::received(&unnamed, HANDLER).unwrap();
+    assert_eq!(sent.slot(FieldId(1), &received), Some(FieldId(1)));
+    assert!(accepts_arguments(&old, sent, &next, received));
+    assert!(Arguments::received(&unnamed, HandlerId(99)).is_none());
+    let number = Arguments::unnamed(INT);
+    assert!(!accepts_arguments(&old, sent, &next, number));
+}
+
 #[test]
 fn installed_verbs_preserve_sender_admission_and_reject_unknown_handlers() {
     let mut plan = provider(&[(F, field(INT))], INT);
@@ -1050,4 +1166,180 @@ fn a_field_type_integrity_requirement_needs_verification_without_a_type_conversi
         }]
     );
     assert_eq!(compare(&b, &a, &lock, &lock), Err(LoosenedIntegrity(FIELD)));
+}
+
+/// Judges a save where `recompiled` is what this compiler makes of the source
+/// of `installed`.
+fn judge(
+    installed: &ExecutablePlan,
+    recompiled: &ExecutablePlan,
+    candidate: &ExecutablePlan,
+) -> Result<UpgradePlan, UpgradeRejection> {
+    let lock = lock(&[
+        (4, LockScope::Policy, Some("floor")),
+        (5, LockScope::Policy, Some("ceiling")),
+    ]);
+    let current = verify_plan(installed).unwrap();
+    let recompiled = verify_plan(recompiled).unwrap();
+    let candidate = verify_plan(candidate).unwrap();
+    let mut input = UpgradeCheckInput::new(
+        &current,
+        &candidate,
+        LockUpgradeInput {
+            current: &lock,
+            candidate: &lock,
+        },
+    );
+    input.labels = LabelBasis::Recompiled(&recompiled);
+    verify_upgrade(&input)
+}
+
+const TARGETS: [Target; 3] = [FIELD, Target::Relation(R), Target::Existence(R)];
+
+fn both(users: &[&str]) -> IntegrityExpr {
+    IntegrityExpr::All {
+        terms: users.iter().map(|user| evidence(user)).collect(),
+    }
+}
+
+#[test]
+fn a_label_that_only_the_compiler_loosens_is_accepted_and_named_in_the_report() {
+    for target in TARGETS {
+        let strict = labeled(target, policy(&["a"], both(&["a", "b"])));
+        for (loose, change) in [
+            (
+                labeled(target, policy(&["a", "b"], both(&["a", "b"]))),
+                Change::LoosenedConfidentiality,
+            ),
+            (
+                labeled(target, policy(&["a"], evidence("a"))),
+                Change::LoosenedIntegrity,
+            ),
+        ] {
+            assert!(judge(&strict, &strict, &loose).is_err());
+            let report = judge(&strict, &loose, &loose).unwrap();
+            let expected = [SchemaChange { target, change }];
+            assert_eq!(report.changes, expected);
+            assert_eq!(report.by_runtime, expected);
+            assert_eq!(expected[0].row_work(), RowWork::NoRowRewrite);
+            assert_eq!(label_difference(&strict, &loose), LabelDifference::Looser);
+            assert_eq!(label_difference(&loose, &strict), LabelDifference::Stricter);
+        }
+        assert_eq!(label_difference(&strict, &strict), LabelDifference::None);
+    }
+}
+
+#[test]
+fn a_label_that_the_source_loosens_is_refused_whatever_the_compiler_did() {
+    for target in TARGETS {
+        let readers = |users: &[&str]| labeled(target, policy(users, evidence("a")));
+        let refused = Err(LoosenedConfidentiality(target));
+        // The compiler left the label alone, loosened it, and tightened it.
+        for (installed, recompiled) in [
+            (&["a"][..], &["a"][..]),
+            (&["a"], &["a", "b"]),
+            (&["a", "b"], &["a"]),
+        ] {
+            assert_eq!(
+                judge(
+                    &readers(installed),
+                    &readers(recompiled),
+                    &readers(&["a", "b", "c"])
+                ),
+                refused
+            );
+        }
+    }
+}
+
+#[test]
+fn undoing_what_the_compiler_tightened_is_no_loosening() {
+    for target in TARGETS {
+        let wide = labeled(target, policy(&["a", "b"], evidence("a")));
+        let narrow = labeled(target, policy(&["a"], evidence("a")));
+        assert!(judge(&wide, &narrow, &wide).unwrap().changes.is_empty());
+
+        // Existing rows need the tighter label even if no source changed.
+        let report = judge(&wide, &narrow, &narrow).unwrap();
+        assert_eq!(report.by_runtime, report.changes);
+        assert_eq!(report.changes[0].row_work(), RowWork::RewriteRowHeaders);
+    }
+}
+
+#[test]
+fn the_report_keeps_the_changes_of_the_source_apart_from_those_of_the_compiler() {
+    let installed = labeled(FIELD, policy(&["a"], evidence("a")));
+    let recompiled = labeled(FIELD, policy(&["a", "b"], evidence("a")));
+    let candidate = labeled(FIELD, policy(&["a", "b"], both(&["a", "b"])));
+    let report = judge(&installed, &recompiled, &candidate).unwrap();
+    let change = |change| SchemaChange {
+        target: FIELD,
+        change,
+    };
+    assert_eq!(
+        report.changes,
+        [
+            change(Change::LoosenedConfidentiality),
+            change(Change::RaisedIntegrityFloor)
+        ]
+    );
+    assert_eq!(report.by_runtime, [change(Change::LoosenedConfidentiality)]);
+}
+
+#[test]
+fn a_relation_and_its_fields_are_judged_against_one_plan() {
+    let relation = Target::Relation(R);
+    let author = policy(&["a"], IntegrityExpr::None);
+    let on_field = labeled(FIELD, author.clone());
+    let on_relation = labeled(relation, author);
+
+    // The compiler moved the label from the field to its relation.
+    judge(&on_field, &on_relation, &on_relation).unwrap();
+    // The source then removed it. The field alone passes against the
+    // recompiled plan, and the relation alone against the installed one.
+    assert_eq!(
+        judge(&on_field, &on_relation, &plan()),
+        Err(LoosenedConfidentiality(relation))
+    );
+}
+
+#[test]
+fn readers_and_writers_are_judged_against_one_plan() {
+    let slot = |private: bool, limited: bool| {
+        let mut plan = plan();
+        if private {
+            plan.policies.insert(P, policy(&["a"], IntegrityExpr::None));
+        }
+        let ceiling = PolicyId(5);
+        if limited {
+            plan.policies.insert(ceiling, policy(&[], evidence("a")));
+        }
+        let relation = plan.relations.get_mut(&R).unwrap();
+        let slot = relation.fields.get_mut(&F).unwrap();
+        slot.floor = private.then_some(P);
+        slot.write_ceiling = limited.then_some(ceiling);
+        plan
+    };
+    // The compiler replaced one restriction by the other, and the source then
+    // removed the new one. Each plan alone lacks one of them.
+    let (private, limited, open) = (slot(true, false), slot(false, true), slot(false, false));
+    for (installed, recompiled, refusal) in [
+        (&private, &limited, LoosenedIntegrity(FIELD)),
+        (&limited, &private, LoosenedConfidentiality(FIELD)),
+    ] {
+        judge(installed, recompiled, recompiled).unwrap();
+        assert_eq!(judge(installed, recompiled, &open), Err(refusal));
+    }
+}
+
+#[test]
+fn a_field_that_the_recompiled_plan_lacks_is_judged_against_the_installed_plan() {
+    let strict = labeled(FIELD, policy(&["a"], evidence("a")));
+    let loose = labeled(FIELD, policy(&["a", "b"], evidence("a")));
+    let mut without = plan();
+    stored(&mut without, &[]);
+    assert_eq!(
+        judge(&strict, &without, &loose),
+        Err(LoosenedConfidentiality(FIELD))
+    );
 }

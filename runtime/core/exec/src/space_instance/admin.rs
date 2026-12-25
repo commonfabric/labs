@@ -35,10 +35,10 @@ use commonfabric_core_store::{
     space::Provenance,
 };
 use commonfabric_core_verify::{
-    PlanRejection, PlanSchema,
+    PlanRejection, PlanSchema, VerifiedPlan,
     upgrade::{
-        Change as SchemaEdit, ConsumerContract, LockSnapshot, LockUpgradeInput, RowWork,
-        SchemaChange, UpgradeCheckInput, UpgradeRejection, verify_upgrade,
+        Change as SchemaEdit, ConsumerContract, LabelBasis, LockSnapshot, LockUpgradeInput,
+        RowWork, SchemaChange, UpgradeCheckInput, UpgradeRejection, verify_upgrade,
     },
     verify_plan,
 };
@@ -120,6 +120,11 @@ pub struct CompiledSave<'a> {
     pub compiler_version: &'a str,
     pub lock: &'a LockSnapshot<'a>,
     pub previous_lock: Option<(Option<Hash>, &'a LockSnapshot<'a>)>,
+
+    /// The hash of the installed version's bundle, and the plan that this
+    /// compiler makes of that bundle (LIFE-96).
+    pub recompiled: Option<(Hash, &'a VerifiedPlan<'a>)>,
+
     /// Additional contracts supplied by the host. The writer derives local
     /// contracts directly from the durable bindings in its snapshot.
     pub consumers: &'a [ConsumerContract<'a>],
@@ -155,6 +160,10 @@ impl SaveRefusal {
 pub struct SaveCheck {
     pub diagnostics: Vec<String>,
     pub changes: Vec<SchemaChange>,
+
+    /// The label changes among `changes` that the compiler made.
+    pub by_runtime: Vec<SchemaChange>,
+
     pub refusal: Option<SaveRefusal>,
 }
 
@@ -175,7 +184,8 @@ pub struct Saved {
 pub enum SaveResult {
     Saved(Saved),
     Checked(SaveCheck),
-    Rehearsed(Saved, Vec<SchemaChange>),
+    /// The changes, and those among them that the compiler made.
+    Rehearsed(Saved, Vec<SchemaChange>, Vec<SchemaChange>),
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -1216,7 +1226,7 @@ impl SpaceInstance {
         self.plan(hash).map_err(undecodable)
     }
 
-    pub(super) fn plan(&self, hash: PlanHash) -> binding::Result<ExecutablePlan> {
+    pub fn plan(&self, hash: PlanHash) -> binding::Result<ExecutablePlan> {
         let bytes = self.executable_bytes(hash)?.ok_or(INVALID)?;
         if content_hash(&bytes) != hash.0 {
             return Err(INVALID);
@@ -1244,6 +1254,43 @@ impl SpaceInstance {
             .copied()
             .transpose()
             .map_err(AdminError::Save)
+    }
+
+    /// The plan's hash and the source of the version of `lineage` that was
+    /// current at batch `base`, where the plan is known to come from the source.
+    pub fn compiled_version(
+        &self,
+        lineage: LineageId,
+        base: u64,
+    ) -> binding::Result<Option<(PlanHash, StoredSourceBundle)>> {
+        let Some(saved) = self.admin.version_at(lineage, base) else {
+            return Ok(None);
+        };
+        let Some(bundle) = saved.bundle_id else {
+            return Ok(None);
+        };
+        if !self.compiled_from_bundle(saved)? {
+            return Ok(None);
+        }
+        let source = self.saved_source(saved.plan_hash, bundle)?;
+        Ok(source.map(|source| (saved.plan_hash, source)))
+    }
+
+    /// Returns true if a server compiled this version's plan from its bundle.
+    /// A save did, and leaves a receipt that names both. A release brings the
+    /// two separately, so a server has to compile its bundle first (LIFE-97).
+    fn compiled_from_bundle(&self, saved: Saved) -> binding::Result<bool> {
+        if self.compared_release(&saved)? {
+            return Ok(true);
+        }
+        let id = content_hash(&saved.position.to_le_bytes());
+        let Some(row) = projection::get(&self.store, projection::SAVES, id)? else {
+            return Ok(false);
+        };
+        let receipt = SaveIdentity::read(&row)?;
+        Ok(receipt.lineage == saved.lineage
+            && receipt.hash == saved.plan_hash
+            && Some(receipt.bundle) == saved.bundle_id)
     }
 
     /// Restores the exact lock and linked hashes from a private installation.
@@ -1356,6 +1403,7 @@ impl SpaceInstance {
                 return Ok(SaveResult::Checked(SaveCheck {
                     diagnostics,
                     changes: vec![],
+                    by_runtime: vec![],
                     refusal: Some(SaveRefusal::Compile),
                 }));
             }
@@ -1496,6 +1544,30 @@ impl SpaceInstance {
                 .filter(|(bundle, _)| *bundle == saved.bundle_id)
                 .map(|(_, lock)| lock),
         };
+        let broken_binding = |plan: &VerifiedPlan<'_>| {
+            if branch.is_none() {
+                return crate::upgrade::broken_binding(&self.store, verified, plan);
+            }
+            crate::upgrade::broken_branch_binding(self, base, &removed, verified, plan, |peer| {
+                peers
+                    .get(&peer)
+                    .map(|(saved, bytes)| (saved.plan_hash, Some(*bytes)))
+                    .or_else(|| Some((self.admin.version_at(peer, base)?.plan_hash, None)))
+            })
+        };
+        // A label that only the compiler loosened is no refusal, where the
+        // recompiled plan could itself be installed (LIFE-96, §8.15.12.1).
+        let labels = match (compiled.recompiled, previous) {
+            (Some((bundle, plan)), Some(saved))
+                if saved.bundle_id == Some(bundle)
+                    && !peers.contains_key(&lineage)
+                    && self.compiled_from_bundle(saved)?
+                    && broken_binding(plan)?.is_none() =>
+            {
+                LabelBasis::Recompiled(plan)
+            }
+            _ => LabelBasis::Installed,
+        };
         let comparison = prior_lock
             .ok_or(UpgradeRejection::InvalidLock)
             .and_then(|lock| {
@@ -1508,30 +1580,17 @@ impl SpaceInstance {
                     },
                 );
                 input.consumers = compiled.consumers;
+                input.labels = labels;
                 verify_upgrade(&input)
             });
         let broken = if comparison.is_err() || prior.is_none() {
             None
-        } else if branch.is_some() {
-            crate::upgrade::broken_branch_binding(
-                self,
-                base,
-                &removed,
-                verified,
-                &candidate,
-                |peer| {
-                    peers
-                        .get(&peer)
-                        .map(|(saved, bytes)| (saved.plan_hash, Some(*bytes)))
-                        .or_else(|| Some((self.admin.version_at(peer, base)?.plan_hash, None)))
-                },
-            )?
         } else {
-            crate::upgrade::broken_binding(&self.store, verified, &candidate)?
+            broken_binding(&candidate)?
         };
         let comparison = broken.map_or(comparison, Err);
-        let (changes, mut refusal) = match comparison {
-            Ok(report) => (report.changes, None),
+        let (changes, by_runtime, mut refusal) = match comparison {
+            Ok(report) => (report.changes, report.by_runtime, None),
             Err(reason) => {
                 // The comparator stops before emitting a missing-default
                 // field. Include that declaration in the refused preview.
@@ -1549,7 +1608,7 @@ impl SpaceInstance {
                         },
                     });
                 }
-                (changes, Some(SaveRefusal::Upgrade(reason)))
+                (changes, vec![], Some(SaveRefusal::Upgrade(reason)))
             }
         };
         // A source installation can only apply changes that need no
@@ -1565,6 +1624,16 @@ impl SpaceInstance {
                 && self.store.read(|s| s.needs_column_migration(root.plan))?)
         {
             refusal = Some(SaveRefusal::MigrationRequired);
+        }
+        // The comparison of the plans can accept what the tables cannot hold.
+        if refusal.is_none() && previous.is_some() {
+            use commonfabric_core_verify::upgrade::Target;
+            let earlier = branch.is_some().then(|| verified.executable());
+            let field = (self.store).read(|s| binding::changed_type(s, earlier, root.plan))?;
+            refusal = field.map(|(relation, field)| {
+                let target = Target::Field(relation, field);
+                SaveRefusal::Upgrade(UpgradeRejection::IncompatibleTypeWithoutMigration(target))
+            });
         }
         let present_revision = previous.map(|s| s.revision);
         let matches = match request.condition {
@@ -1583,6 +1652,7 @@ impl SpaceInstance {
             return Ok(SaveResult::Checked(SaveCheck {
                 diagnostics: compiled.diagnostics,
                 changes,
+                by_runtime,
                 refusal: claim.or(refusal),
             }));
         }
@@ -1678,7 +1748,7 @@ impl SpaceInstance {
                 signer.map(|s| *s),
                 provenance,
             )?;
-            return Ok(SaveResult::Rehearsed(saved, changes));
+            return Ok(SaveResult::Rehearsed(saved, changes, by_runtime));
         }
         let pending = Pending {
             actor,
@@ -2475,6 +2545,20 @@ impl SpaceInstance {
                     .map(|instance| instance.created_at_position)
             })
             .or_else(|| self.admin.removed.get(&id).map(|life| life.start))
+    }
+
+    /// The last batch that bound an input of this instance again after the
+    /// instance was created.
+    pub fn last_rebinding(&self, id: Id) -> Option<u64> {
+        let inputs = (id, InputId(0))..=(id, InputId(u32::MAX));
+        let versions = self
+            .admin
+            .binders
+            .range(inputs)
+            .map(|(_, versions)| versions);
+        // An input keeps every binding it ever had, the latest last.
+        let latest = versions.filter_map(|versions| versions.last());
+        latest.map(|&(batch, _)| batch).max()
     }
 
     /// Restores the scalar and instance bindings visible at a retained branch base.

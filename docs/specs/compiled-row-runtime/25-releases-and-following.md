@@ -451,7 +451,8 @@ rows is computed, recorded, and shown, and none of it is held back.
   difference in reach between the release before and the plan offered. An
   incompatible type and a broken consumer are refused for every upgrade
   (LIFE-12), an owner's included, and so is a loosened label where the
-  upgrade brings new source. None of them is reach.
+  upgrade brings new source. For an owner's save, a label counts as
+  loosened only where the source did it (LIFE-96). None of them is reach.
 
 ### What carries to a successor
 

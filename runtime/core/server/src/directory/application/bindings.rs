@@ -412,7 +412,7 @@ impl Live {
         } else {
             (self, id)
         };
-        let role = peer.access(live).filter(|r| r.can_read())?;
+        let role = peer.direct_read(live).filter(|r| r.can_read())?;
         let address = Address::new(
             peer.authority.clone(),
             Some(did(&live.core.space_id())),
@@ -479,7 +479,7 @@ pub(super) fn collection<'a>(
             return None;
         }
         let actor = peer
-            .access(live)
+            .direct_read(live)
             .filter(|r| r.can_read())
             .map(|_| peer.session.principal);
         let reader = peer.reader(live);
@@ -1050,7 +1050,7 @@ impl Destinations {
         let authority = Authority {
             peer: peer.id,
             generation: position.generation,
-            role: peer.access(live)?,
+            role: peer.direct_read(live)?,
             position: policy.position,
             time: policy.time,
         };
@@ -1419,24 +1419,22 @@ impl Subscription {
                     *failure = Some((error, error.visible(world, &display, labels)))
                 })
                 .ok()?;
-            windows.origins = projection.origins;
+            windows.add_origins(policy.instance, projection.origins);
             windows.position = positions.space;
             if browser && project {
                 // All mounted readers share one snapshot for this delivery. Only
                 // their checked windows travel in the parent browser policy.
-                let roster = std::cell::OnceCell::new();
+                let complete = std::cell::OnceCell::new();
                 let with_members = |labels: &LabelDictionary| {
-                    if !policy.space_members.is_empty() {
-                        return Some(&caller);
-                    }
-                    roster
-                        .get_or_init(|| {
+                    let complete = complete.get_or_init(|| {
+                        let mut policy = policy.clone();
+                        if policy.space_members.is_empty() {
                             let entries = projection.mount_members.as_ref()?.snapshot()?;
-                            let mut mounted = policy.clone();
-                            mounted.space_members = entries.into_iter().map(Into::into).collect();
-                            Some(mounted.session(session, 0, labels).ok()?.0)
-                        })
-                        .as_ref()
+                            policy.space_members = entries.into_iter().map(Into::into).collect();
+                        }
+                        Some(policy)
+                    });
+                    Some(complete.as_ref()?.session(session, 0, labels).ok()?.0)
                 };
                 let collected = windows.collect(
                     live,
@@ -1446,7 +1444,7 @@ impl Subscription {
                     &display,
                     &image,
                     labels,
-                    &with_members,
+                    &crate::exec_core::mounts::Roster::new(&with_members),
                 );
                 dependencies.append(&mut windows.dependencies);
                 if delta && !dependencies.is_disjoint(&live.application.busy_sources.borrow()) {
@@ -1468,6 +1466,11 @@ impl Subscription {
             }
             image
         };
+        if browser && !peer.verified.list_reason && views::has_reason(&image) {
+            let cause = commonfabric_core_exec::Refusal::Refused;
+            *failure = Some((ReadFailure { cause, bound: None }, false));
+            return None;
+        }
         // Preserve the field identity across link release. A withheld
         // destination cannot authorize a raw reference for prediction.
         let mut links = BTreeMap::new();
@@ -2368,7 +2371,7 @@ export const Note=pattern((_s:PatternState<{}>)=>{
             let packed = views::pack(&eval, &display, view, &output, &mut labels).unwrap();
             let delivered =
                 views::restore(&plan, &[((view, 0), packed)].into(), &mut labels).unwrap();
-            let row = &delivered[&(query, 0)].rows[0];
+            let row = &delivered[&(query, 0)].as_ref().unwrap().rows[0];
             let field = row.fields().unwrap().values().next().unwrap();
             let Data::Some(inner) = &*field.value else {
                 panic!("missing {name}")

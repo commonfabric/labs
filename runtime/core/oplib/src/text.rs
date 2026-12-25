@@ -88,85 +88,57 @@ mod tests {
     }
 }
 
+/// The bytes between two counted positions of a text that is not ASCII.
+const BLOCK: usize = 128;
+
+/// The fuel for finding a position in a text that is not ASCII.
+const WIDE_POSITION: u64 = 4;
+
+/// The bytes that a search reads for one unit of fuel.
+const SEARCHED: usize = 8;
+
+/// The bytes that a copy moves for one unit of fuel.
+const COPIED: usize = 64;
+
+/// Encodes a surrogate that has no partner.
+fn surrogate(unit: u16) -> [u8; 3] {
+    [
+        0xe0 | (unit >> 12) as u8,
+        0x80 | ((unit >> 6) as u8 & 0x3f),
+        0x80 | (unit as u8 & 0x3f),
+    ]
+}
+
+/// Returns the first or the second code unit of a code point.
+fn unit_of(point: u32, second: bool) -> u16 {
+    if point <= 0xffff {
+        point as u16
+    } else if second {
+        0xdc00 | (point as u16 & 0x3ff)
+    } else {
+        0xd800 | ((point - 0x1_0000) >> 10) as u16
+    }
+}
+
 /// A JavaScript string, including unpaired UTF-16 surrogates.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Text {
     bytes: Vec<u8>,
-    ascii: bool,
+    /// The length in UTF-16 code units. It equals the number of bytes exactly
+    /// for ASCII, where a position is also a byte offset.
+    units: usize,
+    /// The code units before each block after the first, for other texts of
+    /// more than one block. They let a read by position start near its place.
+    before: Option<Box<[u32]>>,
 }
 
 impl From<&str> for Text {
     fn from(text: &str) -> Self {
-        Self {
-            bytes: text.as_bytes().to_vec(),
-            ascii: text.is_ascii(),
-        }
+        Self::new(text.as_bytes().to_vec())
     }
 }
 
-/// A comparison of two well-formed UTF-8 strings.
-#[derive(Clone, Copy)]
-pub enum Utf8Match {
-    Find,
-    Last,
-    Includes,
-    Prefix,
-    Suffix,
-}
-
-/// A UTF-8 slice or an individual surrogate produced by code-unit splitting.
-pub enum SplitPart<'a> {
-    Utf8(&'a str),
-    Surrogate(u16),
-}
-
-/// Splits well-formed source text without copying slices or discarding code units.
-pub fn utf8_split<E>(
-    value: &str,
-    separator: Option<&str>,
-    limit: usize,
-    mut append: impl FnMut(SplitPart<'_>) -> Result<(), E>,
-) -> Result<(), E> {
-    match separator {
-        None if limit != 0 => append(SplitPart::Utf8(value))?,
-        None => {}
-        Some("") => {
-            let mut remaining = limit;
-            for (offset, scalar) in value.char_indices() {
-                if remaining == 0 {
-                    break;
-                }
-                let end = offset + scalar.len_utf8();
-                if scalar.len_utf16() == 1 {
-                    append(SplitPart::Utf8(&value[offset..end]))?;
-                    remaining -= 1;
-                } else {
-                    for &unit in scalar.encode_utf16(&mut [0; 2]).iter().take(remaining) {
-                        append(SplitPart::Surrogate(unit))?;
-                        remaining -= 1;
-                    }
-                }
-            }
-        }
-        Some(separator) => {
-            let mut start = 0;
-            for _ in 0..limit {
-                let found = find(value.as_bytes(), separator.as_bytes(), start, false);
-                append(SplitPart::Utf8(&value[start..found.unwrap_or(value.len())]))?;
-                let Some(end) = found else { break };
-                start = end + separator.len();
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Counts JavaScript code units without allocating a UTF-16 copy.
-pub fn utf8_length(value: &str) -> usize {
-    code_units(value.as_bytes())
-}
-
-// Count lead bytes directly so search can keep byte offsets throughout.
+/// Counts the code units of the code points that start in these bytes.
 #[cfg_attr(target_arch = "wasm32", inline(never))]
 fn code_units(bytes: &[u8]) -> usize {
     let mut units = 0;
@@ -176,119 +148,49 @@ fn code_units(bytes: &[u8]) -> usize {
     units
 }
 
-// Walk to the first code point boundary at or after the UTF-16 position.
-#[inline(never)]
-fn utf8_boundary(value: &str, position: usize) -> (usize, usize) {
-    code_boundary(value.as_bytes(), position)
-}
-
-#[inline(never)]
-fn code_boundary(bytes: &[u8], position: usize) -> (usize, usize) {
-    let mut units = 0;
-    let mut boundary = 0;
-    while units < position && boundary < bytes.len() {
-        // A leading byte has zero, two, three, or four leading one bits.
-        let leading_ones = bytes[boundary].leading_ones();
-        boundary += leading_ones.max(1) as usize;
-        units += 1 + usize::from(leading_ones == 4);
-    }
-    (boundary, units)
-}
-
-/// Returns a JavaScript substring of well-formed text, or no slice if it
-/// would contain an unpaired surrogate.
-pub fn utf8_range(value: &str, start: f64, end: Option<f64>, slice: bool) -> Option<&str> {
-    let len = utf8_length(value);
-    let offset = if slice { relative_index } else { clamped };
-    let start = offset(start, len);
-    let end = end.map_or(len, |end| offset(end, len));
-    let (start, end) = if slice {
-        (start, end.max(start))
-    } else {
-        (start.min(end), start.max(end))
-    };
-    if start == end {
-        return Some("");
-    }
-    let (left, from) = utf8_boundary(value, start);
-    let (right, to) = utf8_boundary(&value[left..], end - start);
-    (from == start && to == end - start).then(|| &value[left..left + right])
-}
-
-/// Matches well-formed UTF-8, interpreting positions and results as UTF-16.
-#[inline(never)]
-pub fn utf8_match(value: &str, needle: &str, position: usize, kind: Utf8Match) -> isize {
-    let (boundary, units) = if position >= value.len() {
-        if matches!(kind, Utf8Match::Find | Utf8Match::Last) && needle.is_empty() {
-            return utf8_length(value) as isize;
-        }
-        (value.len(), 0)
-    } else {
-        utf8_boundary(value, position)
-    };
-    let inside_pair = units > position;
-    if needle.is_empty() {
-        return (units - usize::from(inside_pair)) as isize;
-    }
-    let value = value.as_bytes();
-    let needle = needle.as_bytes();
-    match kind {
-        Utf8Match::Find | Utf8Match::Last | Utf8Match::Includes => {
-            let backward = matches!(kind, Utf8Match::Last);
-            let start = if backward && inside_pair {
-                boundary - 4
-            } else {
-                boundary
-            };
-            match find(value, needle, start, backward) {
-                Some(index) if backward => code_units(&value[..index]) as isize,
-                Some(index) if matches!(kind, Utf8Match::Find) => {
-                    (units + code_units(&value[boundary..index])) as isize
-                }
-                Some(_) => 0,
-                None => -1,
-            }
-        }
-        Utf8Match::Prefix => {
-            if !inside_pair && value[boundary..].starts_with(needle) {
-                0
-            } else {
-                -1
-            }
-        }
-        Utf8Match::Suffix => {
-            if !inside_pair && value[..boundary].ends_with(needle) {
-                0
-            } else {
-                -1
-            }
-        }
-    }
-}
-
 impl Text {
+    /// Takes the canonical bytes and counts their code units.
+    fn new(bytes: Vec<u8>) -> Self {
+        if bytes.is_ascii() {
+            return Self {
+                units: bytes.len(),
+                bytes,
+                before: None,
+            };
+        }
+        let mut units = 0;
+        let mut before = Vec::with_capacity(bytes.len() / BLOCK);
+        for block in bytes.chunks(BLOCK) {
+            if units != 0 {
+                before.push(units as u32);
+            }
+            units += code_units(block);
+        }
+        Self {
+            bytes,
+            units,
+            before: (!before.is_empty()).then(|| before.into()),
+        }
+    }
+
+    fn is_ascii(&self) -> bool {
+        self.units == self.bytes.len()
+    }
+
     /// Encodes UTF-16, preserving each unpaired surrogate.
     pub fn from_utf16(units: &[u16]) -> Self {
         let mut bytes = Vec::with_capacity(units.len());
-        let mut ascii = true;
         for decoded in char::decode_utf16(units.iter().copied()) {
             match decoded {
                 Ok(character) => {
-                    ascii &= character.is_ascii();
                     bytes.extend_from_slice(character.encode_utf8(&mut [0; 4]).as_bytes());
                 }
                 Err(unpaired) => {
-                    let unit = unpaired.unpaired_surrogate();
-                    ascii = false;
-                    bytes.extend_from_slice(&[
-                        0xe0 | (unit >> 12) as u8,
-                        0x80 | ((unit >> 6) as u8 & 0x3f),
-                        0x80 | (unit as u8 & 0x3f),
-                    ]);
+                    bytes.extend_from_slice(&surrogate(unpaired.unpaired_surrogate()));
                 }
             }
         }
-        Self { bytes, ascii }
+        Self::new(bytes)
     }
 
     /// Decodes the canonical stored representation, preserving unpaired surrogates.
@@ -334,7 +236,7 @@ impl Text {
 
     /// Decodes the JavaScript code units, including unpaired surrogates.
     pub fn to_utf16(&self) -> Vec<u16> {
-        if self.ascii {
+        if self.is_ascii() {
             return self.bytes.iter().map(|&byte| u16::from(byte)).collect();
         }
         self.utf16_units().collect()
@@ -343,37 +245,26 @@ impl Text {
     fn utf16_units(&self) -> impl Iterator<Item = u16> + '_ {
         self.points()
             .flat_map(|(point, _)| {
-                if point <= 0xffff {
-                    [Some(point as u16), None]
-                } else {
-                    let scalar = point - 0x1_0000;
-                    [
-                        Some(0xd800 | (scalar >> 10) as u16),
-                        Some(0xdc00 | (scalar as u16 & 0x3ff)),
-                    ]
-                }
+                let second = (point > 0xffff).then(|| unit_of(point, true));
+                [Some(unit_of(point, false)), second]
             })
             .flatten()
     }
 
     /// Tests the value bound without allocating a UTF-16 copy.
     pub fn fits_value_limit(&self) -> bool {
-        self.bytes.len() <= MAX_STRING_UNITS
-            || (!self.ascii && code_units(&self.bytes) <= MAX_STRING_UNITS)
+        self.units <= MAX_STRING_UNITS
     }
 
     /// Returns the number of UTF-16 code units.
+    pub fn units(&self) -> usize {
+        self.units
+    }
+
+    /// Returns the number of UTF-16 code units for one unit of fuel.
     pub fn length(&self, fuel: &mut Fuel) -> Result<usize, Fault> {
-        self.charge(fuel)?;
-        Ok(if self.ascii {
-            self.bytes.len()
-        } else if let Ok(value) = std::str::from_utf8(&self.bytes) {
-            utf8_length(value)
-        } else {
-            self.points()
-                .map(|(point, _)| usize::from(point > 0xffff) + 1)
-                .sum()
-        })
+        fuel.charge(1)?;
+        Ok(self.units)
     }
 
     /// Orders strings by code point and charges both input byte lengths.
@@ -385,7 +276,7 @@ impl Text {
 
     /// Returns the code unit at an exact integral index.
     pub fn index(&self, index: f64, fuel: &mut Fuel) -> Result<Option<Self>, Fault> {
-        self.charge(fuel)?;
+        self.charge_position(fuel)?;
         Ok((index >= 0.0 && index.fract() == 0.0)
             .then(|| self.unit_at(index as usize))
             .flatten()
@@ -394,15 +285,14 @@ impl Text {
 
     /// Returns the code unit at a relative index, counting negative indices from the end.
     pub fn at(&self, index: f64, fuel: &mut Fuel) -> Result<Option<Self>, Fault> {
-        let len = self.length(fuel)?;
+        self.charge_position(fuel)?;
         let index = integer(index);
         let index = if index < 0.0 {
-            len as f64 + index
+            self.units as f64 + index
         } else {
             index
         };
-        Ok((0.0..len as f64)
-            .contains(&index)
+        Ok((index >= 0.0)
             .then(|| self.unit_at(index as usize))
             .flatten()
             .map(|unit| Self::from_utf16(&[unit])))
@@ -417,48 +307,39 @@ impl Text {
 
     /// Returns the numeric code unit, with absence representing JavaScript NaN.
     pub fn char_code_at(&self, index: f64, fuel: &mut Fuel) -> Result<Option<u16>, Fault> {
-        self.charge(fuel)?;
-        if self.ascii {
-            let index = integer(index);
-            return Ok((index >= 0.0)
-                .then(|| self.bytes.get(index as usize))
-                .flatten()
-                .copied()
-                .map(u16::from));
-        }
-        Ok(code_at(&self.bytes, index, false).map(|point| point as u16))
+        self.charge_position(fuel)?;
+        let index = integer(index);
+        Ok((index >= 0.0)
+            .then(|| self.unit_at(index as usize))
+            .flatten())
     }
 
     /// Returns the Unicode scalar or surrogate at a UTF-16 position.
     pub fn code_point_at(&self, index: f64, fuel: &mut Fuel) -> Result<Option<u32>, Fault> {
-        self.charge(fuel)?;
-        if self.ascii {
-            let index = integer(index);
-            return Ok((index >= 0.0)
-                .then(|| self.bytes.get(index as usize))
-                .flatten()
-                .copied()
-                .map(u32::from));
-        }
-        Ok(code_at(&self.bytes, index, true))
+        self.charge_position(fuel)?;
+        let index = integer(index);
+        let found = (index >= 0.0).then(|| self.point_at(index as usize));
+        Ok(found.flatten().map(|(point, second)| {
+            if second {
+                u32::from(unit_of(point, true))
+            } else {
+                point
+            }
+        }))
     }
 
     /// Returns a UTF-16 range, letting negative positions count from the end.
     pub fn slice(&self, start: f64, end: Option<f64>, fuel: &mut Fuel) -> Result<Self, Fault> {
-        let len = self.length(fuel)?;
-        let start = relative_index(start, len);
-        let end = end
-            .map_or(len, |value| relative_index(value, len))
-            .max(start);
-        Ok(self.units_between(start, end))
+        let start = relative_index(start, self.units);
+        let end = end.map_or(self.units, |value| relative_index(value, self.units));
+        self.part(start, end.max(start), fuel)
     }
 
     /// Returns a UTF-16 range, clamping and swapping the bounds as JavaScript does.
     pub fn substring(&self, start: f64, end: Option<f64>, fuel: &mut Fuel) -> Result<Self, Fault> {
-        let len = self.length(fuel)?;
-        let start = clamped(start, len);
-        let end = end.map_or(len, |value| clamped(value, len));
-        Ok(self.units_between(start.min(end), start.max(end)))
+        let start = clamped(start, self.units);
+        let end = end.map_or(self.units, |value| clamped(value, self.units));
+        self.part(start.min(end), start.max(end), fuel)
     }
 
     /// Finds the first matching UTF-16 range at or after the position.
@@ -468,14 +349,7 @@ impl Text {
         from: f64,
         fuel: &mut Fuel,
     ) -> Result<Option<usize>, Fault> {
-        self.find(needle, from, false, fuel)
-    }
-
-    fn utf8_pair<'a>(&'a self, needle: &'a Self) -> Option<(&'a str, &'a str)> {
-        Some((
-            std::str::from_utf8(&self.bytes).ok()?,
-            std::str::from_utf8(&needle.bytes).ok()?,
-        ))
+        self.find(needle, clamped(from, self.units), false, fuel)
     }
 
     /// Finds the last matching UTF-16 range at or before the position.
@@ -488,23 +362,13 @@ impl Text {
     ) -> Result<Option<usize>, Fault> {
         let from = from
             .filter(|position| !position.is_nan())
-            .unwrap_or(f64::INFINITY);
+            .map_or(self.units, |position| clamped(position, self.units));
         self.find(needle, from, true, fuel)
     }
 
     /// Tests whether the needle starts at the given code-unit position.
     pub fn starts_with(&self, needle: &Self, from: f64, fuel: &mut Fuel) -> Result<bool, Fault> {
-        self.charge(fuel)?;
-        needle.charge(fuel)?;
-        if let Some((value, text)) = self.utf8_pair(needle) {
-            return Ok(utf8_match(value, text, from as usize, Utf8Match::Prefix) >= 0);
-        }
-        Ok(if self.ascii && needle.ascii {
-            self.bytes[clamped(from, self.bytes.len())..].starts_with(&needle.bytes)
-        } else {
-            let units = self.to_utf16();
-            units[clamped(from, units.len())..].starts_with(&needle.to_utf16())
-        })
+        self.has_part(needle, clamped(from, self.units), fuel)
     }
 
     /// Tests whether the needle ends at the given or final code-unit position.
@@ -514,55 +378,69 @@ impl Text {
         end: Option<f64>,
         fuel: &mut Fuel,
     ) -> Result<bool, Fault> {
-        self.charge(fuel)?;
-        needle.charge(fuel)?;
-        if let Some((value, text)) = self.utf8_pair(needle) {
-            return Ok(utf8_match(
-                value,
-                text,
-                end.map_or(usize::MAX, |end| end as usize),
-                Utf8Match::Suffix,
-            ) >= 0);
+        let end = end.map_or(self.units, |position| clamped(position, self.units));
+        match end.checked_sub(needle.units) {
+            Some(start) => self.has_part(needle, start, fuel),
+            None => self.charge_position(fuel).map(|()| false),
         }
-        let end = |length| end.map_or(length, |position| clamped(position, length));
-        Ok(if self.ascii && needle.ascii {
-            self.bytes[..end(self.bytes.len())].ends_with(&needle.bytes)
-        } else {
-            let units = self.to_utf16();
-            units[..end(units.len())].ends_with(&needle.to_utf16())
-        })
     }
 
+    fn has_part(&self, needle: &Self, start: usize, fuel: &mut Fuel) -> Result<bool, Fault> {
+        let end = start.saturating_add(needle.units);
+        if end > self.units {
+            return self.charge_position(fuel).map(|()| false);
+        }
+        Ok(self.part(start, end, fuel)? == *needle)
+    }
+
+    /// Searches from a position in one direction, and charges for the bytes
+    /// between that position and the match, or the end of the text.
     fn find(
         &self,
         needle: &Self,
-        from: f64,
+        start: usize,
         backward: bool,
         fuel: &mut Fuel,
     ) -> Result<Option<usize>, Fault> {
-        self.charge(fuel)?;
-        needle.charge(fuel)?;
-        if let Some((value, text)) = self.utf8_pair(needle) {
-            let kind = if backward {
-                Utf8Match::Last
-            } else {
-                Utf8Match::Find
-            };
-            return Ok(usize::try_from(utf8_match(value, text, from as usize, kind)).ok());
+        self.charge_position(fuel)?;
+        fuel.charge((needle.bytes.len() / SEARCHED) as u64)?;
+        if needle.units == 0 {
+            return Ok(Some(start));
         }
-        Ok(if self.ascii && needle.ascii {
-            find(
-                &self.bytes,
-                &needle.bytes,
-                clamped(from, self.bytes.len()),
-                backward,
-            )
+        if std::str::from_utf8(&needle.bytes).is_err() {
+            // An unpaired surrogate also matches one half of a pair, which the
+            // bytes do not show.
+            self.charge(fuel)?;
+            return Ok(find(&self.to_utf16(), &needle.to_utf16(), start, backward));
+        }
+        let (mut offset, before) = self.boundary(start);
+        if !backward && before < start {
+            offset += 4;
+        }
+        let all = if backward {
+            &self.bytes[..self.bytes.len().min(offset + needle.bytes.len())]
         } else {
-            let units = self.to_utf16();
-            let needle = needle.to_utf16();
-            let start = clamped(from, units.len());
-            find(&units, &needle, start, backward)
-        })
+            &self.bytes[offset..]
+        };
+        // Reads no more than the fuel pays for.
+        let paid = usize::try_from(fuel.remaining())
+            .unwrap_or(usize::MAX)
+            .saturating_mul(SEARCHED)
+            .saturating_add(SEARCHED - 1)
+            .min(all.len());
+        let (from, found) = if backward {
+            let from = all.len() - paid;
+            (from, find(&all[from..], &needle.bytes, paid, true))
+        } else {
+            (offset, find(&all[..paid], &needle.bytes, 0, false))
+        };
+        let read = match found {
+            None => all.len(),
+            Some(at) if backward => paid - at,
+            Some(at) => at + needle.bytes.len(),
+        };
+        fuel.charge((read / SEARCHED) as u64)?;
+        Ok(found.map(|at| self.units_before(from + at)))
     }
 
     /// Returns one string per code point, retaining unmatched surrogates.
@@ -572,24 +450,48 @@ impl Text {
             .points()
             .map(|(point, bytes)| Self {
                 bytes: bytes.to_vec(),
-                ascii: point < 0x80,
+                units: 1 + usize::from(point > 0xffff),
+                before: None,
             })
             .collect())
     }
 
     /// Joins two strings, pairing surrogates that meet at the boundary.
     pub fn concat(&self, suffix: &Self, fuel: &mut Fuel) -> Result<Self, Fault> {
-        self.charge(fuel)?;
-        suffix.charge(fuel)?;
-        if self.ascii && suffix.ascii {
-            return Ok(Self {
-                bytes: [&self.bytes[..], &suffix.bytes[..]].concat(),
-                ascii: true,
-            });
+        Self::join(&[self, suffix], fuel)
+    }
+
+    /// Joins strings in order, pairing surrogates that meet at a boundary. A
+    /// result that is too long for a value is refused before anything is copied.
+    pub fn join(parts: &[&Self], fuel: &mut Fuel) -> Result<Self, Fault> {
+        // A sum in `usize` could wrap in the browser.
+        let sum =
+            |size: fn(&Self) -> usize| -> u64 { parts.iter().map(|part| size(part) as u64).sum() };
+        let len = sum(|part| part.bytes.len());
+        fuel.charge(1 + len / COPIED as u64)?;
+        if sum(|part| part.units) > MAX_STRING_UNITS as u64 {
+            return Err(Fault::Range);
         }
-        let mut units = self.to_utf16();
-        units.extend(suffix.to_utf16());
-        Ok(Self::from_utf16(&units))
+        let mut bytes = Vec::with_capacity(len as usize);
+        for part in parts {
+            let mut rest = part.bytes.as_slice();
+            if let (
+                [.., 0xed, high_middle @ 0xa0..=0xaf, high_end],
+                [0xed, low_middle @ 0xb0..=0xbf, low_end, tail @ ..],
+            ) = (bytes.as_slice(), rest)
+            {
+                let half =
+                    |middle: &u8, end: &u8| (u32::from(middle & 0x0f) << 6) | u32::from(end & 0x3f);
+                let point =
+                    0x1_0000 + (half(high_middle, high_end) << 10) + half(low_middle, low_end);
+                rest = tail;
+                bytes.truncate(bytes.len() - 3);
+                let point = char::from_u32(point).expect("a pair of surrogates");
+                bytes.extend_from_slice(point.encode_utf8(&mut [0; 4]).as_bytes());
+            }
+            bytes.extend_from_slice(rest);
+        }
+        Ok(Self::new(bytes))
     }
 
     /// Repeats the string, charging input and output against a 32 MiB output bound.
@@ -607,11 +509,8 @@ impl Text {
         }
         let count = count as usize;
         fuel.charge((self.bytes.len() * count) as u64)?;
-        if self.ascii {
-            Ok(Self {
-                bytes: self.bytes.repeat(count),
-                ascii: true,
-            })
+        if self.is_ascii() {
+            Ok(Self::new(self.bytes.repeat(count)))
         } else {
             Ok(Self::from_utf16(&self.to_utf16().repeat(count)))
         }
@@ -636,7 +535,7 @@ impl Text {
             return Ok(self.clone());
         }
         // Extended UTF-8 uses at most three bytes per code unit.
-        let width = if self.ascii && filler.is_none_or(|text| text.ascii) {
+        let width = if self.is_ascii() && filler.is_none_or(Self::is_ascii) {
             1
         } else {
             3
@@ -732,7 +631,7 @@ impl Text {
         replacement.charge(fuel)?;
         let needle = needle.to_utf16();
         let substitution = replacement.to_utf16();
-        let width = if self.ascii && replacement.ascii {
+        let width = if self.is_ascii() && replacement.is_ascii() {
             1
         } else {
             3
@@ -841,15 +740,12 @@ impl Text {
     /// Applies default Unicode casing, preserving unpaired surrogates.
     pub fn case(&self, upper: bool, fuel: &mut Fuel) -> Result<Self, Fault> {
         self.charge(fuel)?;
-        if self.ascii {
-            return Ok(Self {
-                bytes: if upper {
-                    self.bytes.to_ascii_uppercase()
-                } else {
-                    self.bytes.to_ascii_lowercase()
-                },
-                ascii: true,
-            });
+        if self.is_ascii() {
+            return Ok(Self::new(if upper {
+                self.bytes.to_ascii_uppercase()
+            } else {
+                self.bytes.to_ascii_lowercase()
+            }));
         }
         // The pinned casing tables expand one scalar to at most three, as the
         // build checks.
@@ -880,10 +776,7 @@ impl Text {
             bytes.extend_from_slice(&suffix[..3]);
             remaining = &suffix[3..];
         }
-        Ok(Self {
-            ascii: bytes.is_ascii(),
-            bytes,
-        })
+        Ok(Self::new(bytes))
     }
 
     /// Strips ECMAScript white space from the chosen ends.
@@ -909,67 +802,101 @@ impl Text {
         } else {
             self.bytes.len()
         };
-        let bytes = self.bytes[from..to].to_vec();
-        let ascii = bytes.is_ascii();
-        Ok(Self { bytes, ascii })
+        Ok(Self::new(self.bytes[from..to].to_vec()))
     }
 
-    fn charge(&self, fuel: &mut Fuel) -> Result<(), Fault> {
+    /// Charges for an operation that reads the whole text.
+    pub fn charge(&self, fuel: &mut Fuel) -> Result<(), Fault> {
         fuel.charge((self.bytes.len() as u64).max(1))
     }
 
-    fn unit_at(&self, position: usize) -> Option<u16> {
-        if self.ascii {
-            self.bytes.get(position).map(|&byte| u16::from(byte))
-        } else {
-            self.to_utf16().get(position).copied()
+    /// Charges for finding one position. In a text that is not ASCII this
+    /// reads up to one block.
+    fn charge_position(&self, fuel: &mut Fuel) -> Result<(), Fault> {
+        fuel.charge(if self.is_ascii() { 1 } else { WIDE_POSITION })
+    }
+
+    /// Finds the code point that a position is in. Returns the byte offset of
+    /// the code point and the code units before it.
+    fn boundary(&self, position: usize) -> (usize, usize) {
+        if position >= self.units {
+            return (self.bytes.len(), self.units);
+        }
+        if self.is_ascii() {
+            return (position, position);
+        }
+        let before = self.before.as_deref().unwrap_or_default();
+        let block = before.partition_point(|&units| units as usize <= position);
+        let mut offset = block * BLOCK;
+        let mut units = block.checked_sub(1).map_or(0, |at| before[at] as usize);
+        // The block before counts a code point that reaches into this one.
+        while self.bytes[offset] & 0xc0 == 0x80 {
+            offset += 1;
+        }
+        loop {
+            let (len, count) = match self.bytes[offset] {
+                0x00..=0x7f => (1, 1),
+                0x80..=0xdf => (2, 1),
+                0xe0..=0xef => (3, 1),
+                0xf0..=0xff => (4, 2),
+            };
+            if units + count > position {
+                return (offset, units);
+            }
+            offset += len;
+            units += count;
         }
     }
 
-    fn units_between(&self, from: usize, to: usize) -> Self {
-        if self.ascii {
-            Self {
-                bytes: self.bytes[from..to].to_vec(),
-                ascii: true,
-            }
-        } else {
-            Self::from_utf16(&self.to_utf16()[from..to])
+    /// Counts the code units before a byte offset.
+    fn units_before(&self, offset: usize) -> usize {
+        if self.is_ascii() {
+            return offset;
         }
+        let block = offset / BLOCK;
+        let before = self.before.as_deref().unwrap_or_default();
+        block.checked_sub(1).map_or(0, |at| before[at] as usize)
+            + code_units(&self.bytes[block * BLOCK..offset])
+    }
+
+    /// Returns the code point at a position, and whether the position is that
+    /// of its second code unit.
+    fn point_at(&self, position: usize) -> Option<(u32, bool)> {
+        let (offset, units) = self.boundary(position);
+        let (point, _) = points(&self.bytes[offset..]).next()?;
+        Some((point, units < position))
+    }
+
+    fn unit_at(&self, position: usize) -> Option<u16> {
+        self.point_at(position)
+            .map(|(point, second)| unit_of(point, second))
+    }
+
+    /// Copies the code units between two positions.
+    fn part(&self, from: usize, to: usize, fuel: &mut Fuel) -> Result<Self, Fault> {
+        self.charge_position(fuel)?;
+        if from == to {
+            return Ok(Self::from(""));
+        }
+        let (mut left, start) = self.boundary(from);
+        let (right, end) = self.boundary(to);
+        fuel.charge(((right - left) / COPIED) as u64)?;
+        let mut bytes = Vec::with_capacity(right - left + 3);
+        // A position inside a pair leaves half of the pair.
+        if start < from {
+            bytes.extend(self.unit_at(from).into_iter().flat_map(surrogate));
+            left += 4;
+        }
+        bytes.extend_from_slice(&self.bytes[left..right]);
+        if end < to {
+            bytes.extend(self.unit_at(to - 1).into_iter().flat_map(surrogate));
+        }
+        Ok(Self::new(bytes))
     }
 
     fn points(&self) -> impl Iterator<Item = (u32, &[u8])> {
         points(&self.bytes)
     }
-}
-
-/// Returns the UTF-16 code unit or Unicode code point at a numeric position.
-pub fn utf8_code_at(value: &str, index: f64, scalar: bool) -> Option<u32> {
-    code_at(value.as_bytes(), index, scalar)
-}
-
-fn code_at(bytes: &[u8], index: f64, scalar: bool) -> Option<u32> {
-    let index = integer(index);
-    if index < 0.0 {
-        return None;
-    }
-    let position = index as usize;
-    if position >= bytes.len() {
-        return None;
-    }
-    let (offset, units) = code_boundary(bytes, position);
-    if units > position {
-        return Some(
-            0xdc00
-                | (u32::from(bytes[offset - 2] & 0x0f) << 6)
-                | u32::from(bytes[offset - 1] & 0x3f),
-        );
-    }
-    let (point, _) = points(&bytes[offset..]).next()?;
-    Some(if scalar || point <= 0xffff {
-        point
-    } else {
-        0xd800 | ((point - 0x1_0000) >> 10)
-    })
 }
 
 fn points(mut rest: &[u8]) -> impl Iterator<Item = (u32, &[u8])> {
@@ -992,35 +919,31 @@ fn points(mut rest: &[u8]) -> impl Iterator<Item = (u32, &[u8])> {
     })
 }
 
-fn find<T: Eq>(haystack: &[T], needle: &[T], start: usize, backward: bool) -> Option<usize> {
+/// Finds the first match at or after a position, or the last match at or
+/// before it, and reads no further than that match.
+fn find<T: Copy + Eq>(haystack: &[T], needle: &[T], start: usize, backward: bool) -> Option<usize> {
     if needle.is_empty() {
         return Some(start);
     }
-    let (first, end) = if backward {
-        (0, start.saturating_add(needle.len()).min(haystack.len()))
-    } else {
-        (start, haystack.len())
-    };
-    if needle.len() > end - first {
-        return None;
+    if !backward {
+        return search(haystack[start..].iter(), needle).map(|at| start + at);
     }
+    let end = start.saturating_add(needle.len()).min(haystack.len());
+    let reversed: Vec<T> = needle.iter().rev().copied().collect();
+    search(haystack[..end].iter().rev(), &reversed).map(|at| end - at - needle.len())
+}
 
+fn search<'a, T: Eq + 'a>(haystack: impl Iterator<Item = &'a T>, needle: &[T]) -> Option<usize> {
     // A prefix table keeps a failed comparison from rescanning matched input.
     let prefix = match_prefix(needle);
     let mut matched = 0;
-    let mut last = None;
-    for (offset, unit) in haystack[first..end].iter().enumerate() {
+    for (offset, unit) in haystack.enumerate() {
         matched = extend_match(needle, &prefix, matched, unit);
         if matched == needle.len() {
-            let index = Some(first + offset + 1 - needle.len());
-            if !backward {
-                return index;
-            }
-            last = index;
-            matched = prefix[matched - 1];
+            return Some(offset + 1 - needle.len());
         }
     }
-    last
+    None
 }
 
 fn nonoverlapping_matches<T: Eq>(
@@ -1085,29 +1008,6 @@ fn clamped(value: f64, length: usize) -> usize {
 
 fn integer(value: f64) -> f64 {
     if value.is_nan() { 0.0 } else { value.trunc() }
-}
-
-/// The ends from which to remove ECMAScript white space.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum TrimEnds {
-    Both,
-    Start,
-    End,
-}
-
-/// Trims ECMAScript white space from well-formed text.
-pub fn utf8_trim(value: &str, ends: TrimEnds) -> &str {
-    let whitespace = |point: char| is_whitespace(u32::from(point));
-    let value = if ends == TrimEnds::End {
-        value
-    } else {
-        value.trim_start_matches(whitespace)
-    };
-    if ends == TrimEnds::Start {
-        value
-    } else {
-        value.trim_end_matches(whitespace)
-    }
 }
 
 /// Reports whether a code point belongs to ECMAScript white space or line terminators.

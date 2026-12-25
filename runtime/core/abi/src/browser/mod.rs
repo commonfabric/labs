@@ -47,12 +47,16 @@ impl Core {
         self.page_reply(result)
     }
 
-    /// Names the bound that refused a call of the page, as "fuel 1048576".
+    /// Names the bound that refused a call of the page, as "fuel 1048576". A plan
+    /// that this core does not admit has a code of its own, because the page can
+    /// then load a newer build (CONN-21).
     fn page_reply(&mut self, result: Result<Writer>) -> Vec<u8> {
+        let unreadable = self.browser.take_unreadable_plan();
         match (result, self.browser.take_limit()) {
             (Err(Error::Limit), Some((name, value))) => {
                 Writer::error("limit_exceeded", &format!("{name} {value}"))
             }
+            (Err(_), _) if unreadable => reply(Err(Error::Plan)),
             (result, _) => reply(result),
         }
     }
@@ -1232,6 +1236,11 @@ fn reason(write: &mut Writer, reason: UnavailableReason) -> Result<()> {
     })
 }
 
+fn optional_reason(write: &mut Writer, value: Option<UnavailableReason>) -> Result<()> {
+    write.byte(u8::from(value.is_some()))?;
+    value.map_or(Ok(()), |value| reason(write, value))
+}
+
 /// Reads a subscription parameter vector using the same literals as a first image.
 pub fn view_parameters(bytes: &[u8]) -> Option<Vec<Literal>> {
     if bytes.is_empty() {
@@ -1295,14 +1304,21 @@ impl NewRows {
 
 type SessionValues = BTreeMap<(commonfabric_core_exec::RowKey, FieldId), Datum>;
 
-struct Inputs<'a>(&'a NewRows, bool);
+/// Without `NewRows`, a row that a waiting event creates has a zero identifier.
+struct Inputs<'a>(Option<&'a NewRows>, bool);
 
 impl Inputs<'_> {
     fn row(&self, read: &mut Reader, tag: u8) -> Result<commonfabric_core_exec::RowKey> {
         let relation = RelationId(read.u32()?);
         let id = match tag {
             10 => read.fixed()?,
-            20 => self.0.get(&read_cause(read)?).ok_or(Error::Arguments)?,
+            20 => {
+                let cause = read_cause(read)?;
+                match self.0 {
+                    Some(created) => created.get(&cause).ok_or(Error::Arguments)?,
+                    None => [0; 32],
+                }
+            }
             _ => return Err(Error::Encoding),
         };
         Ok(commonfabric_core_exec::RowKey {
@@ -1427,11 +1443,43 @@ impl Core {
         uploads: bool,
     ) -> Option<Datum> {
         let mut read = Reader::payload(bytes);
-        let value = Inputs(created, uploads)
+        let value = Inputs(Some(created), uploads)
             .fields_value(&mut read, 0, label)
             .ok()?;
         read.finish().ok()?;
         Some(Datum::new(value, label.clone()))
+    }
+
+    /// Gives each argument of an event the number that `slot` returns for its
+    /// number in the event. The bytes of the values stay the same.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn renumbered_arguments(
+        bytes: &[u8],
+        label: &commonfabric_core_kernel::TimedLabel,
+        slot: impl Fn(u32) -> Option<u32>,
+    ) -> Option<Vec<u8>> {
+        // A row that a waiting event creates has no identifier yet.
+        let inputs = Inputs(None, true);
+        let mut read = Reader::payload(bytes);
+        let mut fields = BTreeMap::new();
+        for _ in 0..read.count(MAX_ITEMS, 5).ok()? {
+            let id = read.u32().ok()?;
+            let start = read.remaining();
+            let tag = read.byte().ok()?;
+            inputs.input_value(&mut read, 0, tag, label).ok()?;
+            let value = &start[..start.len() - read.remaining().len()];
+            if fields.insert(slot(id)?, value).is_some() {
+                return None;
+            }
+        }
+        read.finish().ok()?;
+        let mut write = Writer::payload();
+        count(&mut write, fields.len()).ok()?;
+        for (id, value) in fields {
+            write.u32(id).ok()?;
+            write.bytes(value).ok()?;
+        }
+        Some(write.finish())
     }
 
     /// Decodes exactly one value per session field with the host-supplied label.
@@ -1445,7 +1493,7 @@ impl Core {
             return Some(fields);
         }
         let mut read = Reader::payload(bytes);
-        let inputs = Inputs(created, false);
+        let inputs = Inputs(Some(created), false);
         for _ in 0..read.count(MAX_ITEMS, 42).ok()? {
             let tag = read.byte().ok()?;
             let row = inputs.row(&mut read, tag).ok()?;
@@ -1554,12 +1602,8 @@ mod tests {
         assert!(table.into_iter().eq([(1, 2), (3, 1)]));
     }
 
-    /// Returns a page that has just refused more plans than it can hold.
-    fn overfull() -> Core {
-        let plan = |i: u8| PlanBytes {
-            hash: PlanHash([i; 32]),
-            bytes: vec![],
-        };
+    /// Opens a view of the plan `main` in a new page, with `plans` from the server.
+    fn opened(main: PlanHash, plans: Vec<PlanBytes>) -> (Core, Option<Refusal>) {
         let mut core = Core::default();
         let refused = core.browser.first(First {
             policy: Default::default(),
@@ -1573,7 +1617,7 @@ mod tests {
                 id: 1,
                 space: vec![1],
                 instance: vec![2],
-                plan: PlanHash([0; 32]),
+                plan: main,
                 view: ViewId(0),
                 params: vec![],
                 window: Default::default(),
@@ -1581,10 +1625,46 @@ mod tests {
             space_position: 1,
             user_position: None,
             rows: vec![],
-            plans: (0..33).map(plan).collect(),
+            plans,
         });
-        assert_eq!(refused, Err(Refusal::Limit));
+        (core, refused.err())
+    }
+
+    /// Returns a page that has just refused more plans than it can hold.
+    fn overfull() -> Core {
+        let plan = |i: u8| PlanBytes {
+            hash: PlanHash([i; 32]),
+            bytes: vec![],
+        };
+        let (core, refused) = opened(PlanHash([0; 32]), (0..33).map(plan).collect());
+        assert_eq!(refused, Some(Refusal::Limit));
         core
+    }
+
+    #[test]
+    fn a_page_says_that_it_cannot_read_a_plan_of_a_newer_server() {
+        let plan = crate::tests::plan(1, commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE);
+        let hash = executable_hash(&plan).unwrap();
+        let bytes = encode_executable(&plan).unwrap();
+        let mut newer = bytes.clone();
+        newer.push(1); // A section that this core does not know.
+
+        let (mut core, refused) = opened(hash, vec![PlanBytes { hash, bytes: newer }]);
+        assert_eq!(refused, Some(Refusal::InvalidInput));
+        assert_eq!(core.page_reply(Err(Error::Arguments)), Error::Plan.reply());
+        // Only the call that brought the plan says so.
+        assert_eq!(
+            core.page_reply(Err(Error::Arguments)),
+            Error::Arguments.reply()
+        );
+
+        // The view is missing here, which a newer core would not repair.
+        let (mut core, refused) = opened(hash, vec![PlanBytes { hash, bytes }]);
+        assert!(refused.is_some());
+        assert_eq!(
+            core.page_reply(Err(Error::Arguments)),
+            Error::Arguments.reply()
+        );
     }
 
     #[test]
@@ -1692,6 +1772,48 @@ mod tests {
             assert_eq!(rows.get(&cause(4, ordinal, place)), None);
             assert!(rows.missed(), "{ordinal}");
         }
+    }
+
+    /// CALL-8. The bytes of a value stay, also of one that names a row by the
+    /// waiting event that creates it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_event_gets_the_numbers_of_another_plan_for_its_arguments() {
+        use commonfabric_core_exec::client::Creation;
+        let label = commonfabric_core_kernel::LabelDictionary::new().public();
+        let waiting = AllocationCause {
+            event: vec![4],
+            creation: Creation {
+                site: SiteId([7; 32]),
+                ordinal: 1,
+                place: None,
+            },
+        };
+        let arguments = |numbers: [u32; 2]| {
+            let mut write = Writer::payload();
+            write.u32(2).unwrap();
+            write.u32(numbers[0]).unwrap();
+            write.byte(20).unwrap();
+            write.u32(9).unwrap();
+            cause(&mut write, &waiting).unwrap();
+            write.u32(numbers[1]).unwrap();
+            write.bytes(&[1, 1]).unwrap();
+            write.finish()
+        };
+        let sent = arguments([0, 1]);
+        let moved = |bytes: &[u8], slot: fn(u32) -> Option<u32>| {
+            Core::renumbered_arguments(bytes, &label, slot)
+        };
+        assert_eq!(moved(&sent, |n| Some(n + 1)), Some(arguments([1, 2])));
+        // One argument has no number in the other plan, or two have the same.
+        assert_eq!(moved(&sent, |n| (n == 0).then_some(0)), None);
+        assert_eq!(moved(&sent, |_| Some(0)), None);
+        // A message that ends too early or too late is no list of arguments.
+        assert_eq!(moved(&sent[..sent.len() - 1], Some), None);
+        assert_eq!(moved(&[&sent[..], &[0]].concat(), Some), None);
+        // The handler gets the row only once the other event has run.
+        let resolved = Core::resolved_arguments(&sent, &label, &NewRows::default());
+        assert!(resolved.is_none());
     }
 
     #[test]

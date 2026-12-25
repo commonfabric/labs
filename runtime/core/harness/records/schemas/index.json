@@ -164,11 +164,11 @@
   "records": [
     {
       "name": "Message",
-      "revision": 8
+      "revision": 9
     },
     {
       "name": "Request",
-      "revision": 8
+      "revision": 9
     },
     {
       "name": "Response",
@@ -192,7 +192,7 @@
     },
     {
       "name": "DescribeParams",
-      "revision": 7
+      "revision": 8
     },
     {
       "name": "CapabilityDescription",
@@ -200,7 +200,7 @@
     },
     {
       "name": "SessionOpenParams",
-      "revision": 7
+      "revision": 8
     },
     {
       "name": "SessionParams",
@@ -264,7 +264,7 @@
     },
     {
       "name": "Event",
-      "revision": 6
+      "revision": 7
     },
     {
       "name": "SentEvent",
@@ -276,11 +276,11 @@
     },
     {
       "name": "Snapshot",
-      "revision": 7
+      "revision": 8
     },
     {
       "name": "TerminalReport",
-      "revision": 2
+      "revision": 3
     },
     {
       "name": "Failure",
@@ -308,11 +308,11 @@
     },
     {
       "name": "Profile",
-      "revision": 6
+      "revision": 7
     },
     {
       "name": "ProfileSet",
-      "revision": 6
+      "revision": 7
     },
     {
       "name": "ToolDescriptor",
@@ -324,7 +324,7 @@
     },
     {
       "name": "ToolOutcome",
-      "revision": 5
+      "revision": 6
     },
     {
       "name": "Health",

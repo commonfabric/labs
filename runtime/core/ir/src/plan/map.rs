@@ -133,7 +133,8 @@ impl<'a, K: Ord, V> PlanEntry<'a, K, V> {
         self.or_insert_with(|| value)
     }
 
-    fn or_insert_with(self, create: impl FnOnce() -> V) -> &'a mut V {
+    /// Inserts the value that `create` returns if the key is absent.
+    pub fn or_insert_with(self, create: impl FnOnce() -> V) -> &'a mut V {
         let Self(map, key) = self;
         let index = map.position(&key).unwrap_or_else(|index| {
             map.0.insert(index, (key, create()));

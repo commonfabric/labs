@@ -37,6 +37,9 @@ env:
   INSTALL_TIMEOUT_MINUTES: &install-timeout 10
   WORK_TIMEOUT_MINUTES: &work-timeout 30
   JOB_TIMEOUT_MINUTES: &job-timeout 40
+  # The browser tests take about as long, so the check of an earlier deployment
+  # does not hold back the end of the run, which Watershed waits for.
+  CHECK_TIMEOUT_MINUTES: &check-timeout 15
   # The time the runner's package mirrors have to deliver WebKit's packages.
   MIRROR_TIMEOUT_MINUTES: 4
 
@@ -211,6 +214,42 @@ jobs:
             runtime/shell/test/row-host-browser.test.ts \
             runtime/shell/test/row-assets.test.ts \
             runtime/shell/test/row-entry.test.ts
+
+  # Watershed starts the new cf on data that the published one wrote. This job
+  # reports whether the new cf can go on with such data. It does not stop a
+  # publication: `publish` does not need it, and `continue-on-error` keeps the
+  # run successful, which notify-watershed.yml asks for. After ten publications
+  # without a wrong alarm, `publish` needs this job. The change is in
+  # docs/development/open-previous-deployment.md, "Making the check binding".
+  # The token reads the artifact of the last successful publication.
+  open-previous-deployment:
+    needs: build
+    if: *release
+    runs-on: ubuntu-24.04
+    timeout-minutes: *job-timeout
+    continue-on-error: true
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - *checkout
+      - *deno
+      - *download
+
+      - name: 🧪 Go on with a deployment of the last published cf
+        timeout-minutes: *check-timeout
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(cat publication/SOURCE_COMMIT)" = "$GITHUB_SHA"
+          chmod +x publication/cf
+          deno task open-previous-deployment --next publication/cf
+
+      - name: 📝 Report a failure
+        if: ${{ failure() }}
+        timeout-minutes: *work-timeout
+        run: |
+          echo "::error::This cf may not go on with a deployment of the last published one, see the summary of this run and the log of this job."
 
   # Only this job can mint a token: the jobs that compile and run the source
   # have none.

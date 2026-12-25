@@ -330,11 +330,7 @@ impl Shared {
         })();
         live.core.set_call(None);
         let receipt = result?;
-        live.position = live
-            .core
-            .store()
-            .reader()?
-            .read(|s| Ok(s.image_positions()?.space_position + 1))?;
+        live.read_position()?;
         Ok(Outcome::Receipt(Box::new(receipt)))
     }
 }

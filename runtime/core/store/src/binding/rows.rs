@@ -644,7 +644,7 @@ impl Seek {
 pub(super) fn projection_indexes(relation: RelationKey, schema: &Schema) -> Vec<String> {
     let mut indexes = Vec::new();
     let table = schema.table(relation);
-    for (column, condition) in schema.projection_labels() {
+    for (column, condition) in schema.projection_labels(|_| true) {
         indexes.push(format!(
             "CREATE INDEX IF NOT EXISTS {table}_admit_{column} ON {table} (owner, {column}) WHERE {condition}"
         ));
@@ -1336,28 +1336,10 @@ fn write_values(
     row: &Row,
     insert: Option<&mut String>,
 ) -> Result<()> {
-    if row
-        .fields
-        .keys()
-        .chain(row.field_labels.keys())
-        .any(|id| !schema.fields.contains_key(id))
-        || row.reference_labels.keys().any(|id| {
-            !schema.fields.get(id).is_some_and(|field| field.reference)
-                || !row.fields.contains_key(id)
-        })
-    {
-        return Err(Error::Format(
-            "Row contains a value or label outside its relation schema",
-        ));
-    }
-    if row.visibility.len() != schema.indexes.len() {
-        return Err(Error::Format(
-            "A row must carry exactly one visibility class per index",
-        ));
-    }
+    schema.accepts_columns(row).map_err(Error::Format)?;
     let mut fields = Cow::Borrowed(&row.fields);
     schema
-        .normalize_values(&mut fields)
+        .normalize_values(&mut fields, &row.field_labels)
         .map_err(Error::Format)?;
     let packed = fields
         .iter()
@@ -1759,17 +1741,19 @@ impl Snapshot<'_> {
     }
 
     /// Checks the labels that projection admission would see on every
-    /// owned row, including non-key fields. Reads no field values.
+    /// owned row, including those of each field that the projection's plan
+    /// `reads`. An earlier plan does not have every field of the table.
     pub fn projection_admitted(
         &self,
         relation: RelationKey,
         owner: &[u8; 32],
+        reads: impl Fn(u32) -> bool,
         admits: impl Fn(u32) -> bool,
     ) -> Result<bool> {
         let schema = self.catalog.schema(relation)?;
         let table = schema.table(relation);
         let mut checked = BTreeSet::new();
-        for (column, condition) in schema.projection_labels() {
+        for (column, condition) in schema.projection_labels(reads) {
             let sql = format!(
                 "SELECT {column} FROM {table} WHERE owner=? AND {condition}
                  AND {column}>? ORDER BY {column} LIMIT 1"

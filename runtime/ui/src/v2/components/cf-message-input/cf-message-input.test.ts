@@ -94,6 +94,20 @@ describe("cf-message-input", () => {
       expect(button.textContent?.trim()).toBe("Send");
     });
 
+    it("names the input after its own label, or else the placeholder", async () => {
+      const { element, input } = await messageInputWith();
+      expect(input.hasAttribute("aria-label")).toBe(false);
+
+      element.setAttribute("aria-label", "Message to the team");
+      element.placeholder = "Say something";
+      await element.updateComplete;
+      expect(input.getAttribute("aria-label")).toBe("Message to the team");
+
+      element.removeAttribute("aria-label");
+      await element.updateComplete;
+      expect(input.getAttribute("aria-label")).toBe("Say something");
+    });
+
     it("disables the input and the button only when disabled", async () => {
       const enabled = await messageInputWith();
       expect(enabled.input.hasAttribute("disabled")).toBe(false);

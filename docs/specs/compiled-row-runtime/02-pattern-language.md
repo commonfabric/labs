@@ -539,7 +539,15 @@ ends.
   `break` in a `switch` leaves the `switch`. The parts `init` and `update`
   of a `for` can hold several steps with a comma between them. An
   assignment, `i++` included, is a statement and not a value, so
-  `a.at(i++)` is refused. A `switch` compares its value with `===` with
+  `a.at(i++)` is refused. It can be the whole body of an arrow function, as
+  in `(_, s) => s.open = true`. A function without a declared result that
+  ends with an assignment, with a call that changes stored data, with `set`
+  of a `Map`, or with `add` of a `Set` gives no value, and a caller that uses
+  its result is refused. This covers `return s.items.push(row)` in a handler,
+  which does not answer with the length. `delete` of a `Map` or a `Set`, and
+  a method of a local array such as `push`, give the value that JavaScript
+  gives. A callback whose result is used, as in `map`, returns
+  what JavaScript returns. A `switch` compares its value with `===` with
   each case in the order they are written, and `default` runs where none is
   equal. Cases without statements share those of the next case, and every
   other case but the last ends with `break`, `continue`, `return`, or
@@ -549,7 +557,10 @@ ends.
   after a `break`, a `continue`, a `return`, the test of a loop, or a
   `switch` depends on the values that decided it (LANG-80). This covers the
   rest of the pass, the passes after it, and the statements after the loop.
-  A handler returns a value only in its last statement.
+  A handler that gives a value returns only in its last statement. It can
+  return the call of a function, which can return in several places. A handler
+  without a value can stop early with `return;`, or with a call that gives no
+  value, as in `if (s.open) return close(s);`.
 - **LANG-36.** A handler that holds a row writes a field by assignment
   through the row: `mine.mark = mark`, or `state.count += 1` for a pattern's
   own count. Assigning to a binding that was destructured from a row would
@@ -712,12 +723,14 @@ ends.
   `map` over the collection of groups, as
   `messages.filter((m) => m.conversation === conversation).toSorted(newest)[0]`,
   and is absent for a group with no row (LANG-153 has the case of a group of
-  `NaN`). The engine reads it from an index and sorts nothing. Where the groups
-  are the distinct values of that field (LANG-127), a `toSorted` of the result
-  by the same comparator followed by a `slice` is a window whose work is its
-  count ([VIEW-89](07-queries-views-and-rules.md#aggregates)): the newest
-  message of each of the 50 most recent conversations reads about 50
-  messages, whatever the collection holds.
+  `NaN`). In a view, over a stored list grouped by a required field that cannot
+  be null, this is a _group query_: the engine reads the row from an index and
+  sorts nothing. Where the groups are the distinct values of that field
+  (LANG-127), a `toSorted` of the result by the same comparator followed by a
+  `slice` is a window whose work is its count
+  ([VIEW-89](07-queries-views-and-rules.md#aggregates)): the newest message of
+  each of the 50 most recent conversations reads about 50 messages, whatever
+  the collection holds.
 
   ```ts
   // Shown for illustration only.
@@ -768,12 +781,24 @@ ends.
   the existing `cf-*` components and their two-way bindings, such as `$value`. A JSX expression is a _view
   value_, typed `JSX.Element`. A view value is held in a `const`,
   returned by a helper, chosen by a conditional expression, and placed as
-  a child of an element. A conditional child may pair an inline JSX
-  view with the literal `null` in either arm. Selecting `null` renders no
-  children and binds no event handlers for that arm. A child whose value is
-  `null` or absent shows no text. No field, input,
-  event, or output has a view type, and `[UI]` is a key of an object
-  literal and of no written type.
+  a child of an element. The two sides of a conditional child, and of `??`,
+  `||` and `&&` in a child, can be of different kinds, such as an element and
+  a text. The child shows the side that is chosen. The left side of `??` and
+  `||` cannot be a list of elements or instances, because it is there without
+  rows too, and `??` cannot have a left side that can be `null` before a side of
+  another kind, because `null` stays (LANG-96). If the sides of `&&` are of
+  different kinds, the child shows the right side or nothing, so it shows
+  nothing for a count of 0 before a text. Sides of one kind give one value, as
+  in JavaScript, so `count && total` can show 0. What the callback of a `map`
+  in a child returns for a row follows these rules too. For `null` a child
+  shows nothing and binds no event handlers. A child whose value is `null` or
+  absent shows no text, and a boolean shows as `true` or `false`. A list of
+  texts, numbers, or booleans shows them one after the other, and an element
+  that is absent or `null` adds nothing. Any other value that is no view and no
+  text, such as a row, a record, a `Map`, or bytes, is refused as a child,
+  because a page would show nothing for it. No field, input, event, or output
+  has a view type, and `[UI]` is a key of an object literal and of no written
+  type.
 - **LANG-53.** A list is `collection.map((row) => ...)`. Its elements are
   keyed by row identity. An author writes no key.
 - **LANG-54.** An element named by an imported pattern is a sub-pattern. Its
@@ -790,7 +815,13 @@ ends.
   reference takes, or as an arrow function whose body is one call of a
   verb reference, as `() => cast({ option, color })`. The call's arguments
   are expressions over the row, the view's values, and the arrow's
-  parameter, which is the component's event. The attribute's value may
+  parameter, which is the component's event, as
+  `(e) => rename({ row, name: e.value })`. The parameter has the type of
+  what this event of this element sends, and an event that sends nothing
+  takes an arrow without a parameter. An argument holds a value of the
+  event unchanged, and the host supplies it as it does for a handler bound
+  directly (CLIENT-30). An argument that computes with one is a compile
+  error, because the handler can compute the same. The attribute's value may
   also be a conditional expression each of whose branches is one of
   these forms or `undefined`, as `canMove ? move : undefined`. Where the
   value is `undefined`, as it also is for an optional input typed
@@ -942,9 +973,12 @@ ends.
   (CLIENT-41). A member that cannot be drawn leaves the rest of the page as
   it is, and a short text stands in its place. The form holds inside an item
   of the reader's own sub-pattern, beside the reader's own elements, as in a
-  chat message that frames a body of a kind the chat does not name. The
-  spelling is a placeholder that [the language survey](#the-language-survey)
-  settles.
+  chat message that frames a body of a kind the chat does not name. A
+  reference that is absent or `null` has nothing in its place. In a
+  conditional, one arm can be a reference and the other an element or a
+  reference with another interface, and an element can follow a reference after
+  `??` (LANG-96) or `||`. The spelling is a placeholder that
+  [the language survey](#the-language-survey) settles.
 - **LANG-85.** An interface can export a field typed `Writable<T>` and a
   verb. A reader writes such a field with `set`, and sends such a verb an
   event, through any member. The reader's plan declares the write and the
@@ -1020,7 +1054,7 @@ interface Chooser { label: string }
 
 interface Input {
   taster?: Wish<Mine, "home", "taster">;
-  chooser: Wish<Chooser, "home", "tasterChooser">;
+  chooser: Wish<InstanceRef<Chooser>, "home", "tasterChooser">;
 }
 
 export default pattern((state: PatternState<Input>) => ({
@@ -1076,9 +1110,13 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   (DATA-73). Binding makes no instance and runs nothing.
 - **LANG-88.** A handler makes an instance by calling a pattern reference
   with its remaining inputs, as it calls a pattern it names (LANG-41,
-  LANG-58). Each call makes a new instance. The result is a reference to
-  the instance, typed by `Output`, and it is a member like any other of a
-  collection typed by that interface (LANG-62).
+  LANG-58). Each call makes a new instance. One event can make several,
+  also in a loop, and all of them are saved with it or none is. The bounds
+  of [CALL-29](20-invocation-and-outcomes.md) limit how many, as they limit
+  the rows that an event writes, and the refusal states the bound. The
+  result of a call is a reference to the instance, typed by `Output`, and
+  it is a member like any other of a collection typed by that interface
+  (LANG-62).
 - **LANG-89.** In a view, a pattern reference is applied as an element.
   The element is named by the path that reads the reference, as
   `<state.editor text={draft} />` for an input and
@@ -1124,7 +1162,9 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   (LABEL-92): a handler is not run, a derived value is unavailable, and a
   row falls under the read's row mode, so a list typed
   `RequiresIntegrity<Kind, Reviewed>[]` under `skip` holds the reviewed
-  kinds only. `hasIntegrity<R>(value)` is the guard for a reader that
+  kinds only. A pattern that a view applies shows nothing at its position
+  where the view gives its input a value without `R`, and the rest of the
+  view is shown. `hasIntegrity<R>(value)` is the guard for a reader that
   wants both cases: it is true when the value carries `R`, and where it is
   true the value's type is `Integrity<T, R>`. Its spelling is a
   placeholder. This requirement is proposed with LABEL-92.
@@ -1816,9 +1856,14 @@ declarations. Compiling a pattern requires no TypeScript type check.
     `new RegExp("a", "g")` with constant texts. In JavaScript such an
     expression with the flag `g` keeps a position from one call of `test` or
     `exec` to the next, so these calls are compile errors.
-  - A regular expression reads a text of at most 4,096 UTF-16 code units. A
-    longer one ends the event with a `Range` fault. `matchAll` puts a copy of
-    the text into each match as `m.input`, and is charged for it.
+  - A regular expression reads a text of any length that a text can have
+    (CORE-112). Its cost grows with the length of the text and not faster
+    (CORE-71). The fuel of a handler is enough to search about 100,000
+    characters once, and a few thousand with a class of whole texts such as
+    `\p{RGI_Emoji}`. The text `m.input` is the text that was searched, and costs
+    nothing. A result has at most 4,096 matches, as an array has at most 4,096
+    elements. A search for more ends the event with a `Range` fault, so a
+    handler first takes a part of the text.
 - **LANG-153.** `list[i]` has the type `T | undefined`, as `list.at(i)` has. A
   position without an element gives `undefined`, which includes a negative or
   fractional one.
@@ -1883,6 +1928,20 @@ declarations. Compiling a pattern requires no TypeScript type check.
     `Object.assign(row, { a: row.b, b: row.a })` exchanges two fields. LANG-19
     says what an absent entry does. With a record literal as its target it gives
     a new record.
+- **LANG-156.** A function on a text costs what it reads.
+  - `length`, a read by index, `at`, `charAt`, `charCodeAt` and `codePointAt`
+    cost the same at every position of a text of any length. In a text with
+    characters outside ASCII they cost a little more.
+  - `slice`, `substring`, `startsWith` and `endsWith` cost in proportion to the
+    length of the part that they copy or compare. `indexOf`, `lastIndexOf` and
+    `includes` cost in proportion to the distance from the position where they
+    start to the match, or to the end of the text. A loop that finds each line
+    of a text with `text.indexOf("\n", start)` therefore reads the text once. A
+    search for half of a surrogate pair reads the whole text.
+  - `+`, `concat` and a template literal copy all their parts. A loop that
+    appends to a text copies the text in each pass. An array with one `join`
+    after the loop copies it once.
+  - Every other function reads the whole text.
 - **LANG-141.** `JSON.parse(text)` takes its type from the declaration that
   receives the result, as in `const page: Page = JSON.parse(text)`, or from
   `as`. The type is built from booleans, numbers, strings, `null`, literals of

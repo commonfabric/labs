@@ -28,6 +28,11 @@ long as the deployment accepts, which is 30 days unless `acts_for_ms` in
 Fabric provider to `~/.cf/agent-provider.json` and prints that path. Copy the
 JSON object into the `providers` list of a
 [harness profile](../../runtime/core/harness/cf-harness/README.md#a-fabric-provider).
+The home is private to you, so the provider opens there only when the profile's
+`ceiling` names you, and the gateway's `service` label has to admit that ceiling.
+`cf-harness config person` sets both, and `cf-harness config init --fabric FILE`
+does so in new files. What the agent reads of your data then goes to the
+gateway's model provider, unless its label excludes the provider.
 The object names the agent's key and link by path. Keep the personal key out
 of the agent's environment. Run the command again to renew the link; the
 provider entry stays valid while the port and the deployment are the same.
@@ -290,6 +295,17 @@ cf read "$app/count"
   that stays beside it. The record describes one working copy:
   keep it out of version control, and keep it with the source and lock when you
   move them. A lock whose lineage the space does not hold makes a first save.
+- When a save with a recorded or given revision ends without an answer, for
+  example because the client stopped waiting, repeat the command. Within the
+  retry window it finds the same save in the journal, asks the server for its
+  result, or sends it again if the server never got it. So a save that the
+  server did finish is not refused for the revision that it raised itself, and
+  the lock is written. This also works after `cf outcome` or `cf replay`, which
+  leave the lock as it was. A first save, one with other source or options and
+  one with `--event-id` are new ones. If the server can no longer say what
+  became of the earlier try, the command is a new save too. If that is refused
+  for its revision, the reply names the earlier one as `unanswered`, and the
+  message says that the installed source can be that of the earlier try.
 - When the space holds the lineage and there is no record, for example because
   the lock came from version control, `save` and `check` are refused with class
   `guard` and no `revision`. After either `guard` refusal over a revision, find
@@ -386,7 +402,11 @@ cf read "$app/count"
   server offering `lock-edits`. Apply the decisions once before starting
   `--watch`. The server still checks upgrade compatibility.
   A decision about a request in `relations` also applies to its site,
-  handlers, view, export and policy.
+  handlers, view, export and policy. A decision about an `interface:` name in
+  `exports`, which stands for the type of an `InstanceRef` or another contract,
+  also applies to the contract's verbs and policies. An update that changes only
+  one of these names needs no decision about it. They count apart from the other
+  names in `exports`, because neither can continue the other.
 
   For example, if `principal` replaces `profile` with a different meaning,
   preview and commit the retirement with the same flags. Substitute the
@@ -627,7 +647,9 @@ can be sent back unchanged. The Rust client returns such text as
   position, released row and reference addresses in `rows`, and hex ABI
   bytes in `projection`, `identifiers` and `labels`. `more` says whether the
   view has rows after the window, which `--after` with the last row's ID
-  reads. The `edits` array gives
+  reads. If the view no longer has that row for you, the read is refused. Then
+  use an earlier row of those that you have, or leave `--after` out, and skip
+  the rows that come again. The `edits` array gives
   each row's canonical `address`, `view`, `slot`, and operation (`op`).
   A `place` sets the row's index in `at`, and a `remove` drops the row.
   An `update` carries decoded `fields` keyed by numeric field ID and a
@@ -799,7 +821,9 @@ and retry once within the server's retry window.
   `outcome_target`. An admitted event can still settle. `not-recorded` may
   mean the server trimmed the record.
 - `replay ID` resends the journaled request to the same deployment within
-  its retry window. Use this for a lost `save` or `create` reply too.
+  its retry window. Use this for a lost reply to `create` or to a `save` with
+  `--first` too. For any other lost `save` reply repeat the `save` without
+  `--event-id`, which also writes the lock.
   A committed call can still return its receipt after you lose access to
   an instance passed as an argument. A new event ID would request a separate
   action.

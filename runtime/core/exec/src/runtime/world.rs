@@ -15,7 +15,7 @@ pub(crate) type SnapshotTable<V> = RowTable<V>;
 pub use tracked::{SnapshotTable, Versioned};
 
 #[cfg(target_arch = "wasm32")]
-type Versioned<T> = T;
+pub(crate) type Versioned<T> = T;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod tracked {

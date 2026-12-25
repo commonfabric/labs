@@ -1,7 +1,7 @@
 //! A part of a page that looks up the viewer's name or profile by itself.
 
 use super::{
-    instance_bindings::{instance, open_view, pattern},
+    instance_bindings::{address, instance, open_view, pattern},
     *,
 };
 use commonfabric_core_compiler::PlanLock;
@@ -146,7 +146,7 @@ const SHOWN: [&str; 12] = [
     "counted",
 ];
 
-/// Sends an event with named arguments to an exported verb.
+/// Sends an event with named arguments to an exported verb, which accepts it.
 pub(super) async fn call(
     caller: &mut Socket,
     target: Space,
@@ -154,6 +154,18 @@ pub(super) async fn call(
     n: u8,
     arguments: Vec<(&str, Argument)>,
 ) {
+    assert_eq!(send(caller, target, verb, n, arguments).await, None);
+}
+
+/// Sends an event with named arguments to an exported verb. Returns the class of
+/// the refusal, if there is one.
+pub(super) async fn send(
+    caller: &mut Socket,
+    target: Space,
+    verb: &str,
+    n: u8,
+    arguments: Vec<(&str, Argument)>,
+) -> Option<ReasonClass> {
     let describe = Describe {
         request_id: 1,
         space: target.0,
@@ -174,11 +186,13 @@ pub(super) async fn call(
     message.plan = Some(described.plan_hash.0);
     loop {
         let reply = invoke(caller, message.clone()).await;
-        match reply.outcomes[0].kind {
+        match &reply.outcomes[0].kind {
             Outcome::Busy { retry_after_ms } => {
-                tokio::time::sleep(std::time::Duration::from_millis(retry_after_ms.into())).await;
+                let time = std::time::Duration::from_millis((*retry_after_ms).into());
+                tokio::time::sleep(time).await;
             }
-            Outcome::Committed { .. } => return,
+            Outcome::Committed { .. } => return None,
+            Outcome::Refused { reason } => return Some(reason.class()),
             _ => panic!("{reply:?}"),
         }
     }
@@ -371,6 +385,8 @@ impl Page {
 pub(super) struct Tab {
     socket: Socket,
     browser: commonfabric_core_abi::Core,
+    /// The message that opened the page.
+    pub(super) first: Vec<u8>,
 }
 
 impl Tab {
@@ -396,6 +412,7 @@ impl Tab {
         let mut tab = Self {
             socket,
             browser: Default::default(),
+            first: vec![],
         };
         let view = lock.views.active["entry#Page.[UI]"];
         let reply = open_view(&mut tab.socket, subscription(app.0, app.1, view)).await;
@@ -403,7 +420,8 @@ impl Tab {
             matches!(reply, ServerMessage::First(_)),
             "{page}: {reply:?}"
         );
-        let render = tab.paint(&reply.encode().unwrap());
+        tab.first = reply.encode().unwrap();
+        let render = tab.paint(&tab.first.clone());
         (tab, render)
     }
 
@@ -417,7 +435,7 @@ impl Tab {
     }
 
     /// Waits until the open page has painted each text.
-    async fn follow(&mut self, page: &str, mut texts: Vec<&str>) {
+    pub(super) async fn follow(&mut self, page: &str, mut texts: Vec<&str>) {
         while !texts.is_empty() {
             let update = self.socket.next();
             let Ok(message) = timeout(std::time::Duration::from_secs(20), update).await else {
@@ -434,7 +452,7 @@ impl Tab {
     }
 }
 
-fn paints(render: &[u8], text: &str) -> bool {
+pub(super) fn paints(render: &[u8], text: &str) -> bool {
     times(render, text) > 0
 }
 
@@ -629,4 +647,73 @@ async fn a_part_finds_what_the_root_of_the_space_offers() {
     for (content, mut tab) in tabs {
         tab.follow(content, vec!["Carpe diem"]).await;
     }
+}
+
+/// The server composes the pages with an editor, and gives each instance that
+/// they show labels of its own.
+#[tokio::test]
+async fn every_instance_that_a_page_shows_reads_the_members_of_the_space() {
+    const TYPES: &str = r#"
+import {pattern,members,UI,type JSX,type PatternState,type InstanceRef,type Default,type Text} from "@commonfabric/pattern-language";
+type Shown = InstanceRef<{[UI]:JSX.Element}>;
+type Named = {name:Default<string,"">};
+const Count = pattern((s:PatternState<{name:string}>)=>({[UI]:<p>{`${s.name} ${members().length}`}</p>}));
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let mut shown = vec![];
+    for (n, content) in [
+        (1, "<p>{`${s.name} ${members().length}`}</p>"),
+        (4, "<Count name={s.name}/>"),
+    ] {
+        let source = format!(
+            "{TYPES}const Page = pattern((s:PatternState<Named>)=>({{[UI]:{content}}}));
+export default Page;"
+        );
+        let lock = pattern(&mut owner, space, &source, n).await;
+        for n in [n + 1, n + 2] {
+            let name = Value::text(&format!("shown {n}").as_str().into());
+            shown.push(instance(&mut owner, space, &lock, n, &[("name", name)]).await);
+        }
+    }
+
+    let editor = "<cf-code-editor $value={s.note}/>";
+    let all = "<i>{`all ${members().length}`}</i>";
+    let part = "<Count name=\"part\"/>";
+    let mut failed = vec![];
+    for (n, content) in [
+        String::new(),
+        all.into(),
+        part.into(),
+        editor.into(),
+        [editor, all].concat(),
+        [editor, part].concat(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let source = format!(
+            "{TYPES}type State = {{note:Default<Text,\"abc\">;a:Shown;b:Shown;c:Shown;d:Shown}};
+const Page = pattern((s:PatternState<State>)=>({{[UI]:<main>{content}{{s.a}}{{s.b}}{{s.c}}{{s.d}}</main>}}));
+export default Page;"
+        );
+        let n = 10 * (n as u8 + 1);
+        let lock = pattern(&mut owner, space, &source, n).await;
+        let bound: Vec<_> = ["a", "b", "c", "d"]
+            .into_iter()
+            .zip(&shown)
+            .map(|(name, &instance)| (name, address(&server, instance)))
+            .collect();
+        let app = instance(&mut owner, space, &lock, n + 1, &bound).await;
+        let (_, painted) = Tab::open(&server, "Page", app, &lock).await;
+        let texts = ["shown 2 1", "shown 3 1", "shown 5 1", "shown 6 1"];
+        let shows = texts.map(|text| paints(&painted, text));
+        let own = [(all, "all 1"), (part, "part 1")];
+        let own = own.map(|(source, text)| paints(&painted, text) == content.contains(source));
+        if shows != [true; 4] || own != [true; 2] {
+            failed.push((content, shows, own));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
 }
