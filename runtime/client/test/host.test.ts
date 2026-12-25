@@ -3033,6 +3033,26 @@ describe("host", () => {
       }
     });
 
+    it("tells the host why the core refused a delivery", async () => {
+      // An error reply of the core, with its code and no detail.
+      const refusal = [67, 82, 65, 66, 1, 1, 12, 0, 0, 0].concat(
+        [...new TextEncoder().encode("invalid_plan")],
+        [0, 0, 0, 0],
+      );
+      const workerUrl = new URL(
+        "data:text/javascript," + encodeURIComponent(
+          `self.onmessage=({data})=>data.id&&self.postMessage({id:data.id,bytes:Uint8Array.of(${refusal})})`,
+        ),
+      );
+      const worker = openWorkerCore(workerUrl, workerUrl);
+      try {
+        await expect(worker.core.deliverAndTick!(new Uint8Array(1), 1)).rejects
+          .toMatchObject({ cause: "invalid_plan" });
+      } finally {
+        worker.close();
+      }
+    });
+
     it("terminates the worker and aborts a stalled delivery on close", async () => {
       using terminate = spy(Worker.prototype, "terminate");
       const workerUrl = new URL("data:text/javascript,self.onmessage=()=>{}");

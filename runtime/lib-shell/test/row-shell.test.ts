@@ -23,7 +23,12 @@ import {
   jws,
   readCoseSign1,
 } from "@commonfabric/client/protocol";
-import { describe, it } from "@commonfabric/test-support/test";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 
 import {
   assetPath,
@@ -308,6 +313,7 @@ function run(
   const submit = () =>
     events.forEach((event, i) => original.submit(event, "Action " + i));
   return {
+    manifest: server.manifest,
     open,
     peer,
     original,
@@ -1371,6 +1377,43 @@ describe("Compiled-row shell", () => {
     );
     expect(test.original.pending).toHaveLength(3);
     expect(test.snapshots).toEqual([]);
+  });
+
+  describe("a browser core that cannot read a plan", () => {
+    const old = "/assets/old/commonfabric_core_wasm.wasm";
+    beforeEach(() => sessionStorage.clear());
+    afterEach(() => sessionStorage.clear());
+
+    it("loads a newer build once and keeps the unsettled actions", async () => {
+      const storage = disk();
+      const test = run(storage);
+      await test.original.boot();
+      test.submit();
+      const asked = await Promise.all([
+        test.original.replaceCore(old),
+        test.original.replaceCore(old),
+      ]);
+      expect(asked).toEqual([true, true]);
+      expect(test.snapshots).toHaveLength(1);
+      expect(test.snapshots[0][0].map((r) => r.bytes)).toEqual(
+        test.events.map(encodeMessage),
+      );
+      // The build did not help, so the tab does not load it again.
+      expect(await test.open().replaceCore(old)).toBe(false);
+      expect(test.snapshots).toHaveLength(1);
+    });
+
+    it("stays when the newest build has the same core", async () => {
+      const test = run(disk());
+      const { path } = test.manifest.files.find((f) =>
+        f.name === "commonfabric_core_wasm.wasm"
+      )!;
+      await test.original.boot();
+      expect(await test.original.replaceCore(path)).toBe(false);
+      expect(test.snapshots).toEqual([]);
+      test.submit();
+      expect(test.sent).toHaveLength(3);
+    });
   });
 
   it("retains new actions in memory when private storage throws on read", async () => {

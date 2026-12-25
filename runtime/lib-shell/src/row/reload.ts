@@ -35,6 +35,22 @@ import {
 
 export { RowDisconnected, sessionSocket };
 
+/** The browser core's name in a build's manifest. */
+const CORE = "commonfabric_core_wasm.wasm";
+
+/** The build that this tab last loaded because its core could not read a plan. */
+const REPLACED = "commonfabric-core-replacement";
+
+/**
+ * Notes that this tab loads a build to read a plan. Returns false the second
+ * time, so that a plan that no build can read does not reload the page forever.
+ */
+function firstReplacement(identifier: string) {
+  if (sessionStorage.getItem(REPLACED) === identifier) return false;
+  sessionStorage.setItem(REPLACED, identifier);
+  return true;
+}
+
 /** Verified assets, including the worker and core. */
 export type VerifiedBuild = Awaited<ReturnType<typeof newestBuild>>;
 
@@ -428,6 +444,28 @@ export class RowSession {
     return true;
   }
 
+  /**
+   * Loads the newest build after the browser core at `core` could not read a
+   * plan (CONN-21). Returns false if the newest build has the same core, or if
+   * this tab has already loaded that build for this reason.
+   */
+  async replaceCore(core: string) {
+    if (this.#paused) return true;
+    const build = await verifiedBuild(this.#deployment, this.#peer.buildScope);
+    // Another view of the page can have asked at the same time.
+    if (this.#paused) return true;
+    const { files, identifier } = build.manifest;
+    const { pathname } = new URL(core, this.#deployment.base);
+    if (
+      files.some((f) => f.name === CORE && f.path === pathname) ||
+      !firstReplacement(identifier)
+    ) return false;
+    return await this.#replace(
+      { kind: "closing", reason: "features" },
+      () => Promise.resolve(build),
+    );
+  }
+
   /** Freezes submissions until replacement or a failed verification. */
   async end(message: EndSession) {
     if (
@@ -436,14 +474,18 @@ export class RowSession {
         ? message.reason !== "features"
         : message.reason !== "update-required")
     ) return false;
+    return await this.#replace(
+      message,
+      () => verifiedBuild(this.#deployment, this.#peer.buildScope),
+    );
+  }
+
+  async #replace(message: EndSession, newest: () => Promise<VerifiedBuild>) {
     this.#paused = true;
     this.#store.stopRecovery();
     clearTimeout(this.#retry);
     try {
-      const build = await verifiedBuild(
-        this.#deployment,
-        this.#peer.buildScope,
-      );
+      const build = await newest();
       return await reloadForUpdate(
         message,
         this.#store,

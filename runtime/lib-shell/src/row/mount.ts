@@ -75,6 +75,11 @@ export function refusalMessage(reason: Reason): string {
   return "The action could not be completed (" + reason.class + ").";
 }
 
+/** Shown if no newer build can read the plan of a page. */
+const UNREADABLE =
+  "This page needs a newer version of Common Fabric, and the " +
+  "server does not offer one yet. Try again later.";
+
 /** Requests for the embedding application. Only it may navigate or open a tab. */
 type MountCallbacks =
   & Pick<
@@ -341,7 +346,15 @@ export async function mountPattern(
           callbacks.onCommit?.();
         }
       },
-      onError: report,
+      onError(error) {
+        if (!(error instanceof Error && error.cause === "invalid_plan")) {
+          return report(error);
+        }
+        // A server can send a plan that only a newer core can read.
+        session.replaceCore(assets.wasm).then((replacing) => {
+          if (!replacing && !closed) report(new Error(UNREADABLE));
+        }, report);
+      },
       onRenderIssues: (issues) =>
         console.warn("Pattern rendering issues", issues),
       onSubscriptionRefused(_, request, bound) {
