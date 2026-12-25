@@ -314,6 +314,9 @@ impl mounts::Source for DirectoryWindows<'_> {
     fn places(&mut self) -> &mut mounts::Places {
         &mut self.windows.places
     }
+    fn list_reasons(&self) -> bool {
+        self.peer.verified.list_reason
+    }
 }
 
 /// Rebuilds only bindings of a currently mounted control under the viewer's display ceiling.
