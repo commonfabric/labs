@@ -6306,13 +6306,14 @@ export const Page=pattern((s:PatternState<{entries:AllowListingSkip<Entry[]>}>)=
 
 // An open page follows each instance that passes its values on, also one in the
 // middle of a chain. One page stores the reference to the chain, and the other
-// finds it in the root of the space. Both have a reference in a list, because the
-// engine follows a page that has references only in its inputs by itself.
+// looks it up in the root of the person's home. Both have a reference in a list,
+// because the engine follows a page that has references only in its inputs by
+// itself. Everything is in the home, so no other space has to follow.
 #[tokio::test]
 async fn a_page_follows_every_instance_that_passes_its_values_on() {
     const ROOT: &str = r#"
 import {pattern,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
-export const Page=pattern(({page}:PatternState<{page:InstanceRef<{title:string}>}>)=>({page}));
+export const Page=pattern((s:PatternState<{page:InstanceRef<{title:string}>}>)=>({page:s.page}));
 "#;
     const LIST: &str = r#"
 import {pattern,UI,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
@@ -6324,7 +6325,7 @@ export const Page=pattern((s:PatternState<{entries:{page:Titled}[]}>)=>({
     const FINDER: &str = r#"
 import {pattern,UI,type InstanceRef,type PatternState,type Wish} from "@commonfabric/pattern-language";
 type Titled=InstanceRef<{title:string}>;
-export const Page=pattern((s:PatternState<{entries:{page:Titled}[];page?:Wish<Titled,"space","page">}>)=>({
+export const Page=pattern((s:PatternState<{entries:{page:Titled}[];page?:Wish<Titled,"home","page">}>)=>({
     [UI]:<div><p>{s.page===undefined ? "nothing" : s.page.title}</p>{s.entries.map(e=><p>{e.page.title}</p>)}</div>
 }));
 "#;
@@ -6337,7 +6338,10 @@ export const Page=pattern((s:PatternState<{entries:{page:Titled}[];page?:Wish<Ti
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let mut owner = server.connect(1).await;
-    let space = space_for_root(&mut owner).await;
+    let mut home = genesis(1, 1, 7);
+    home.genesis.root = Some(commonfabric_core_ir::plan::LineageId([42; 32]));
+    home.genesis.sign(&key(1)).unwrap();
+    let space = (id(1), create(&mut owner, &home).await);
     let card = save_as(&mut owner, space, CARD, 1, false).await;
     let wrapper = pattern(&mut owner, space, WRAPPER, 2).await;
     let list = pattern(&mut owner, space, LIST, 3).await;
