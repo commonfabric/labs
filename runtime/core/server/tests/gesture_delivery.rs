@@ -2313,6 +2313,50 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
     app.shutdown().await;
 }
 
+/// A search without an index is refused when more rows pass its filter than an
+/// array holds. This one scans, and has no such limit.
+#[tokio::test]
+async fn a_search_for_rows_with_a_reference_reads_a_long_list() {
+    let source = r#"import { type Default, handler, pattern, type PatternState, searchText, UI } from "@commonfabric/pattern-language";
+interface Stop { name: string }
+interface Link { stop?: Stop; note: string }
+type State = {
+  stops: Default<Stop[], []>;
+  links: Default<Link[], []>;
+  chosen?: Stop;
+};
+const add = handler<void, State>((_, s) => {
+  s.stops.push({ name: "Harbor" });
+  s.chosen = s.stops.at(0);
+});
+const link = handler<void, State>((_, s) => {
+  for (let n = 0; n < 1000; n += 1) s.links.push({ stop: s.stops.at(0), note: "boat" });
+});
+const remove = handler<void, State>((_, s) => {
+  const stop = s.stops.at(0);
+  if (stop !== undefined) s.stops.remove(stop);
+});
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <button onClick={add(s)}>Add</button>
+  <button onClick={link(s)}>Link</button>
+  <button onClick={remove(s)}>Remove</button>
+  <ul>{searchText(s.links.filter((l) => FILTER), "boat", { fields: (l) => [l.note] }).slice(0, 2).map((hit) => <li>{hit.row.note}</li>)}</ul>
+</main> }));"#;
+    let source = source.replace("FILTER", "l.stop !== undefined");
+    let mut app = Harness::install(compile(&source), &[1]).await;
+    app.fire(0, click("Add")).await;
+    for _ in 0..5 {
+        let done = app.fire(0, click("Link")).await;
+        assert!(matches!(done.outcome, Some(Outcome::Committed { .. })));
+    }
+    assert!(!app.view(0).refused);
+    assert_eq!(app.view(0).all("li").count(), 2);
+    app.fire(0, click("Remove")).await;
+    assert!(!app.view(0).refused);
+    assert_eq!(app.view(0).all("li").count(), 0);
+    app.shutdown().await;
+}
+
 /// A required reference has no absent value, so a filter that reads through it
 /// fails like any other filter that fails (VIEW-79). Only its own list ends.
 #[tokio::test]
