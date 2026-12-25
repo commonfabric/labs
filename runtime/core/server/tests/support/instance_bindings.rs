@@ -646,7 +646,7 @@ export const Page = pattern((s:PatternState<State>)=>({set:set(s), clear:clear(s
 }
 
 /// LABEL-92: a page shows the default of a field that nobody has written, although
-/// the field requires evidence. A value that somebody gave the new instance is not
+/// the field requires evidence. A value that somebody gave the instance is not
 /// the pattern's, so it stays withheld, also with the same text. A handler that
 /// writes another field changes neither.
 #[tokio::test]
@@ -656,25 +656,38 @@ import {pattern,handler,type PatternState,type Default,type SCOPE,type AuthoredB
   type CurrentPrincipal,type RequiresIntegrity,type WriteAuthorizedBy,UI} from "@commonfabric/pattern-language";
 type Author = readonly [{kind:"authored-by"; subject:CurrentPrincipal}];
 type Own = RequiresIntegrity<AuthoredByCurrentUser<WriteAuthorizedBy<Default<string,"loose">,typeof set>>,Author>;
-type State = {text:SCOPE<Own>; count:SCOPE<Default<number,0>>};
-const set = handler<void,State>((_,s)=>{s.text="loose";});
+type State = {title:SCOPE<Own>; count:SCOPE<Default<number,0>>};
+const set = handler<void,State>((_,s)=>{s.title="loose";});
 const bump = handler<void,State>((_,s)=>{s.count+=1;});
 export const Page = pattern((s:PatternState<State>)=>({set:set(s), bump:bump(s), [UI]: <div>
-    <p>{s.text}</p><p>{`count ${s.count}`}</p>
+    <p>{s.title}</p><p>{`count ${s.count}`}</p>
 </div>}));
 "#;
-    for (scope, given) in [("PerSpace", false), ("PerUser", false), ("PerSpace", true)] {
+    for (scope, given) in [
+        ("PerSpace", None),
+        ("PerUser", None),
+        ("PerSpace", Some("create")),
+        ("PerSpace", Some("bind")),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), 99).await;
         let (mut owner, target) = setup(&server).await;
         let page = pattern(&mut owner, target, &SOURCE.replace("SCOPE", scope), 1).await;
-        let values = [("text", text("loose"))];
-        let bound = if given { &values[..] } else { &[] };
+        let values = [("title", text("loose"))];
+        let bound = if given == Some("create") {
+            &values[..]
+        } else {
+            &[]
+        };
         let app = instance(&mut owner, target, &page, 2, bound).await;
+        if given == Some("bind") {
+            shows(open(&server, 1, app, &page).await, "loose");
+            bind_title(&mut owner, target, app.1, &page, 7, text("loose")).await;
+        }
         for (n, verb, count, shown) in [
-            (3, None, "count 0", !given),
-            (4, Some("bump"), "count 1", !given),
-            (5, Some("bump"), "count 2", !given),
+            (3, None, "count 0", given.is_none()),
+            (4, Some("bump"), "count 1", given.is_none()),
+            (5, Some("bump"), "count 2", given.is_none()),
             (6, Some("set"), "count 2", true),
         ] {
             if let Some(verb) = verb {
@@ -682,7 +695,7 @@ export const Page = pattern((s:PatternState<State>)=>({set:set(s), bump:bump(s),
             }
             let first = shows(open(&server, 1, app, &page).await, count);
             let found = contains_value(&first.rows, text("loose"));
-            assert_eq!(found, shown, "{scope} {given} {verb:?}");
+            assert_eq!(found, shown, "{scope} {given:?} {verb:?}");
         }
         server.stop().await;
     }
