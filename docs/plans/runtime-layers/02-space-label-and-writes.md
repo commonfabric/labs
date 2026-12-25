@@ -296,12 +296,13 @@ constant or a stored value. Otherwise an amount can depend on the condition.
 
 ## Stored data and running clients
 
-Class 0 means the label of the place, so stored rows need nothing. A copy of a store under another
-space identifier (clone, branch, restore) changes who may read: whoever copies
-accepts that, or writes `Space(S)` into every such row. The update gate treats a
-pattern update that removes the space from a field's declared label as a release
-of all its values. Copies that list people keep it. Open pages need a reload
-after changes 2 and 4, and two servers that exchange data both need 3b.
+Class 0 means the label of the place, so stored rows need nothing. A copy of a
+store under another space identifier (clone, branch, restore) changes who may
+read: whoever copies accepts that, or writes `Space(S)` into every such row. The
+update gate treats a pattern update that removes the space from a field's
+declared label as a release of all its values. Copies that list people keep it.
+Open pages need a reload after changes 2 and 4, and two servers that exchange
+data both need 3b.
 
 ## Risks
 
@@ -325,7 +326,8 @@ after changes 2 and 4, and two servers that exchange data both need 3b.
 
 In XSPACE-65, an answer holds for the stated time, and only an act needs a fresh
 one. XSPACE-68 names the clause and not a list. PLAN-76, PLAN-80 and PLAN-87
-change with change 5, and CORE-73 (fuel) with its constant charge. D12, LABEL-31 and PLAN-40 stay.
+change with change 5, and CORE-73 (fuel) with its constant charge. D12, LABEL-31
+and PLAN-40 stay.
 
 CFC §8.12.5 gets the two labels of a write from
 [specs#173](https://github.com/commonfabric/specs/pull/173), which is open.
