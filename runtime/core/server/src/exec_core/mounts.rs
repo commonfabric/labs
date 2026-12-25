@@ -343,9 +343,6 @@ fn walk(
             if drawn.is_some() {
                 continue;
             }
-            let TemplateNode::MemberView { .. } = node else {
-                return None;
-            };
             let places = source.places();
             places.mounts.truncate(mounts);
             places.undrawn.truncate(undrawn);
