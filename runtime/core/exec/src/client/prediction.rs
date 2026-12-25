@@ -165,10 +165,10 @@ pub(super) fn arguments(
             }
         };
         // The verifier admits an optional expression for a sparse field.
-        // CLIENT-67 gives reviewed captures to the server to reconstruct.
         if matches!(
             binding.target,
             EventBindingTarget::Handler { .. }
+                | EventBindingTarget::Reviewed { .. }
                 | EventBindingTarget::VerbRef {
                     reference: Binding::Verb { .. }
                 }
