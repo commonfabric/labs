@@ -333,6 +333,47 @@ async fn a_tab_holds_no_new_row_after_two_different_runs() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A list of the tab can hold a new row too. The server returns no values of a
+/// press that adds to such a list, so the tab has what its own run added. That
+/// must not become an entry for another row.
+#[tokio::test]
+async fn an_entry_of_a_tabs_list_names_no_row_that_the_tab_did_not_choose() {
+    let add = r#"for (const text of ["other", "mine"]) if (s.open || text !== "other") s.lines.push({ text });
+  const line = s.lines.at(0);
+  if (line !== undefined) s.marks.push({ line });"#;
+    let mut source = CHOICES.replace("ADD", add);
+    for (part, with_list) in [
+        (
+            "interface State {",
+            "interface Mark { line: Line }\ninterface State {\n  marks: PerSession<Default<Mark[], []>>;",
+        ),
+        (
+            "  const { chosen, picked } = s;",
+            r#"  const mark = s.marks.at(0);
+  if (mark !== undefined) mark.line.text = mark.line.text + " marked";
+  const { chosen, picked } = s;"#,
+        ),
+    ] {
+        assert_eq!(source.matches(part).count(), 1);
+        source = source.replace(part, with_list);
+    }
+    for (list, lines) in [
+        (List::Kept, ["other marked", "mine"].as_slice()),
+        (List::Closed, &["mine"]),
+    ] {
+        let mut app = Harness::install(compile(&source), &[1, 2]).await;
+        let added = app.submit(1, click("Add"));
+        if list == List::Closed {
+            app.fire(0, click("Close")).await;
+        }
+        let answer = app.settle(added).await;
+        assert!(matches!(answer.outcome, Some(Outcome::Committed { .. })));
+        app.fire(1, click("Strike")).await;
+        assert_eq!(texts(app.view(0), "p"), lines, "{list:?}");
+        app.shutdown().await;
+    }
+}
+
 /// An ordinary press, from the page itself and from a pattern within it.
 #[tokio::test]
 async fn a_tab_keeps_the_new_row_that_an_ordinary_press_chose() {
