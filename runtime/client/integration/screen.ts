@@ -81,7 +81,10 @@ export async function checkBundle(survey: "home" | "fabrichat") {
   }
 }
 
-/** Builds in a fresh directory with a new space, browser process and profile. */
+/**
+ * Builds in a fresh directory with a new space, browser process and profile. With
+ * `opened`, another browser has opened the page before.
+ */
 export async function openScreen(
   workload: keyof typeof workloads,
   visit: (
@@ -89,7 +92,7 @@ export async function openScreen(
     origin: string,
     committed: Promise<void>,
   ) => Promise<void>,
-  redaction = false,
+  { redaction = false, opened = false } = {},
 ) {
   const dir = await Deno.makeTempDir();
   const [path, bootstrap, text] = workloads[workload];
@@ -121,6 +124,12 @@ export async function openScreen(
     );
     try {
       const origin = await ready.promise;
+      if (opened) {
+        await chrome(async (page) => {
+          await page.goto(origin + "/?viewer=0");
+          await page.locator("body[data-ready]").waitFor({ state: "attached" });
+        });
+      }
       const secret = crypto.randomUUID();
       for (const viewer of redaction ? [0, 1] : [0]) {
         await chrome(async (page) => {
@@ -267,7 +276,11 @@ export async function openScreen(
   }
 }
 
-/** Checks the actual single-response launch through worker takeover. */
+/**
+ * Checks the actual single-response launch through worker takeover. The first page
+ * that Chrome opens on a machine starts several times slower than the next ones,
+ * which says nothing about the page, so that one is not measured.
+ */
 export async function measure(
   workload: "Lunch Poll" | "Topics",
   strictWasm: boolean,
@@ -295,7 +308,7 @@ export async function measure(
       ? "ci"
       : "local";
     checkBudget(sample, strictWasm, environment);
-  });
+  }, { opened: true });
 }
 
 if (import.meta.main) {
