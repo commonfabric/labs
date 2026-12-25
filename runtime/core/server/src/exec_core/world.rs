@@ -610,7 +610,7 @@ pub(super) fn rows(
     for relation in relations {
         let source = root
             .relation(key(plan, relation))
-            .ok_or("Unloaded relation")?;
+            .ok_or_else(|| format!("Unloaded relation at {}:{}: {}", file!(), line!(), std::backtrace::Backtrace::force_capture()))?;
         for slot in source.slots() {
             if let Some(row) = source.unindexed_row(slot)
                 && reader.visible(plan, relation, &row)

@@ -235,7 +235,7 @@ impl Read<'_> {
         let mut expired = Vec::new();
         for &relation in relations {
             let source = self.root.relation(key(plan, relation));
-            let source = source.ok_or("Unloaded relation")?;
+            let source = source.ok_or_else(|| format!("Unloaded relation at {}:{}: {}", file!(), line!(), std::backtrace::Backtrace::force_capture()))?;
             for row in source.slots().filter_map(|slot| source.row_header(slot)) {
                 if let Some(end) = row.expiry.and_then(|end| u64::try_from(end).ok())
                     && end < self.policy.time

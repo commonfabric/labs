@@ -1598,7 +1598,7 @@ impl BrowserBindings {
                 directory.bind(plan, &policy, &mut seeds)?;
             } else {
                 let held = |key, id: &[u8; 32]| {
-                    let source = image.relation(key).ok_or("Unloaded relation")?;
+                    let source = image.relation(key).ok_or_else(|| format!("Unloaded relation at {}:{}: {}", file!(), line!(), std::backtrace::Backtrace::force_capture()))?;
                     Ok(source.slot(id).is_some())
                 };
                 let bound = bound_columns(&policy.inputs, &bindings);
