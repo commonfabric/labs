@@ -662,12 +662,7 @@ fn pack_output(
                     // and without a stored text.
                     let mut label = labels.public();
                     if edited.contains(&FieldId(id)) {
-                        label = datum.label.clone();
-                        let mut inner = datum;
-                        while let Value::Some(child) = &*inner.value {
-                            label = crate::cfc::join(labels, &label, &child.label)?;
-                            inner = child;
-                        }
+                        label = render::content(datum, labels)?.1;
                     }
                     blank = Datum::new(value, label);
                     &blank

@@ -1,7 +1,7 @@
 //! Display destinations shared by row projection and template rendering.
 
 use super::*;
-use commonfabric_core_kernel::LabelDictionary;
+use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 
 pub(crate) fn bound_text(
     editor: commonfabric_core_verify::TextEditor,
@@ -26,9 +26,16 @@ pub(crate) fn bound_text(
     let Some(column) = relation.fields.get(field) else {
         return false;
     };
-    let mut value = datum;
-    while let Value::Some(child) = &*value.value {
-        value = child;
+    let slot = (key.relation, *field);
+    let Some(declared) = world.field_labels.get(&slot) else {
+        return false;
+    };
+    // The presence of an optional text can carry its label alone.
+    let Ok((value, label)) = content(datum, labels) else {
+        return false;
+    };
+    if value.label != *declared && label != *declared {
+        return false;
     }
     let Some(stored) = world.rows.get(key).and_then(|row| row.fields.get(field)) else {
         return false;
@@ -38,22 +45,38 @@ pub(crate) fn bound_text(
         let Some(policy) = world.destinations.get(&destination) else {
             return false;
         };
-        if labels.can_write_ids(&value.label, &policy.ceiling) != Ok(true)
+        if labels.can_write_ids(declared, &policy.ceiling) != Ok(true)
             || policy
                 .integrity
                 .as_ref()
-                .is_some_and(|floor| labels.satisfies_integrity_id(floor, &value.label) != Ok(true))
+                .is_some_and(|floor| labels.satisfies_integrity_id(floor, declared) != Ok(true))
         {
             return false;
         }
     }
     // A stored default can be public even when its read carries the private
     // field floor. Compare the value as observed through that same floor.
-    let slot = (key.relation, *field);
+    let Ok(projected) = crate::cfc::project_field(world, slot, &column.ty, Some(stored), labels)
+    else {
+        return false;
+    };
     matches!(*value.value, Value::Text(_))
-        && world.field_labels.get(&slot) == Some(&value.label)
-        && crate::cfc::project_field(world, slot, &column.ty, Some(stored), labels)
-            .is_ok_and(|projected| projected == *value || projected == *datum)
+        && content(&projected, labels)
+            .is_ok_and(|(stored, label)| stored.value == value.value && label == *declared)
+}
+
+/// The value inside the wrappers of an optional one, and the label of both.
+pub(crate) fn content<'a>(
+    datum: &'a Datum,
+    labels: &mut LabelDictionary,
+) -> Result<(&'a Datum, TimedLabel), Refusal> {
+    let mut value = datum;
+    let mut label = datum.label.clone();
+    while let Value::Some(child) = &*value.value {
+        label = crate::cfc::join(labels, &label, &child.label)?;
+        value = child;
+    }
+    Ok((value, label))
 }
 
 /// The intersection of the destinations declared for a hole.

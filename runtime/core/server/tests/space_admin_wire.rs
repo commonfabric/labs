@@ -1979,7 +1979,13 @@ export const Profile = pattern((s: PatternState<State>) => ({
             let before = read_bytes(&mut limited, app, view, vec![], None).await;
             // Each session has a `PerSession` text of its own.
             invoke_unit(&mut full, app, "write", 5).await;
-            invoke_unit(&mut limited, app, "write", 6).await;
+            let verb = unit_event(&mut limited, app, "write", 6).await;
+            let written = invoke(&mut limited, verb).await;
+            assert!(matches!(
+                &written.replies[0].kind,
+                Outcome::Receipt(outcome)
+                    if matches!(outcome.disposition, Disposition::Committed { .. })
+            ));
             let after = read_bytes(&mut limited, app, view, vec![], None).await;
             assert_eq!(before, after, "{scope} {value}");
             assert!(!contains_value(&after, Value::text(&"unpublished".into())));
