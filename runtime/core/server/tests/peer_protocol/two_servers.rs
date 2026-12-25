@@ -106,6 +106,22 @@ export const Profile = pattern((s: PatternState<{name: Default<string,"Ada">}>)=
 }));
 "#;
 
+/// A page that shows each name twice, with a test for its reason and without.
+const TWICE: &str = r#"
+import {pattern, handler, isSyncing, isUnavailable, UI, type PatternState, type InstanceRef,
+    type Default} from "@commonfabric/pattern-language";
+type Entry = {profile: InstanceRef<{name: string}>};
+type State = {profiles: Default<Entry[], []>; note: Default<string, "none">};
+const add = handler<Entry,State>(({profile},s)=>{s.profiles.push({profile});});
+export const Home = pattern((s: PatternState<State>)=>({
+    add: add(s), note: s.note,
+    [UI]: <main><p>{s.note}</p>{s.profiles.map(row=><section>
+        <i>{isSyncing(row.profile.name) ? "syncing" : isUnavailable(row.profile.name) ? "gone" : "here"}</i>
+        <b>{isSyncing(row.profile.name) ? "syncing" : row.profile.name}</b>
+    </section>)}</main>
+}));
+"#;
+
 /// A profile that a home on the consumer can refer to.
 struct Pair {
     cluster: Arc<Cluster>,
@@ -763,6 +779,47 @@ async fn a_board_shows_the_source_of_its_card_once_it_reopens() {
     pair.rename(30).await;
     page.wait(&mut session, "Grace").await;
     drop(owner);
+    pair.stop().await;
+}
+
+/// VIEW-80, XSPACE-37. A profile on another server that no longer has a name
+/// leaves the page that shows the name, and the name returns with the profile's
+/// next version.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_stays_when_a_profile_of_another_server_loses_its_name() {
+    let mut pair = Pair::start_with("source", TWICE, PROFILE).await;
+    let base = pair.profile.base.clone();
+    let saved = pair.source.save(&mut pair.owner, &base, 44, DRAWN).await;
+    let args = json!({"lineage": saved["lineage"], "bindings": {}, "root": false});
+    let reply = call(&mut pair.owner, &format!("{base}/instantiate"), args, 45).await;
+    pair.profile.instance = parse_lenient(reply["instance"].as_str().unwrap(), None).unwrap();
+
+    let mut session = pair.session(OWNER).await;
+    pair.add(&mut session, 1).await;
+    let mut session = pair.open_page().await;
+    let mut page = Page::default();
+    page.wait(&mut session, "Ada").await;
+    let without = DRAWN.replace("name: s.name, ", "");
+    assert_ne!(without, DRAWN);
+    let mut lock = saved["lock"].clone();
+    for (revision, source, shown) in [(1, without.as_str(), "gone"), (2, DRAWN, "Ada")] {
+        let save = Save {
+            bundle: SourceBundle {
+                entry: "main.tsx".into(),
+                modules: [("main.tsx".into(), source.into())].into(),
+                lock: Some(lock.as_str().unwrap().into()),
+            },
+            condition: Condition::Revision(revision),
+            check: false,
+            update_lock: true,
+            edits: vec![],
+            event_id: [50 + revision as u8; 32],
+        };
+        let saved = pair.owner.send_save(&base, save).await.unwrap();
+        assert_eq!(saved["status"], "committed", "{saved}");
+        lock = saved["lock"].clone();
+        page.wait(&mut session, shown).await;
+    }
     pair.stop().await;
 }
 
