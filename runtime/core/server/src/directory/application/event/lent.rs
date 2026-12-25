@@ -106,7 +106,10 @@ impl Execution<'_> {
             .read(|s| s.instance(id))
             .map_err(|_| ReasonClass::Unavailable)?
             .ok_or(ReasonClass::NotFound)?;
-        let Ok(Delayed::Ready(installed)) = installed_plan(&mut reader, store, plans, id, row.plan)
+        let Ok(Delayed::Ready(installed)) =
+            installed_plan(&mut reader, store, plans, id, row.plan, || {
+                following::plan_lock(store, row.plan)
+            })
         else {
             return Err(ReasonClass::Unavailable);
         };

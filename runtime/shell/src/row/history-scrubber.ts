@@ -282,7 +282,8 @@ export class HistoryScrubberController extends EventTarget {
     if (this.#busy) await this.#busy;
     const active = this.#active;
     this.#active = undefined;
-    // Send the discard during pagehide, before the directory socket closes.
+    // Start the discard during pagehide, before the directory socket is told
+    // to close. The socket then waits for the discard's signature.
     await Promise.all([
       this.#closeView(),
       active?.preview && this.#client.discard(active.id),
