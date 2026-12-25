@@ -1617,6 +1617,7 @@ fn find_child_world(
                 bind_child_handler_world(
                     &mut world,
                     eval.plan(),
+                    eval.session,
                     &own,
                     child.executable(),
                     root_policy,
@@ -1680,6 +1681,7 @@ fn find_child_world(
 fn bind_child_handler_world(
     world: &mut World,
     parent_plan: &ExecutablePlan,
+    session: &commonfabric_core_exec::cfc::Session,
     own: &PartPolicies,
     child: &ExecutablePlan,
     root_policy: &BrowserPolicy,
@@ -1698,9 +1700,7 @@ fn bind_child_handler_world(
     evidence
         .bindings
         .retain(|id, _| parent_plan.policies.get(id) == child.policies.get(id));
-    evidence
-        .floors
-        .retain(|id, _| parent_plan.policies.get(id) == child.policies.get(id));
+    evidence.floors = session.floors(child).ok()?;
     commonfabric_core_exec::cfc::resolve(
         child,
         &evidence,

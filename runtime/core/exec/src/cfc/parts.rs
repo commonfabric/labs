@@ -112,7 +112,7 @@ impl Session {
     }
 
     /// The integrity that each policy of `plan` requires of a value.
-    pub(crate) fn floors(&self, plan: &ir::ExecutablePlan) -> Result<Floors, Refusal> {
+    pub fn floors(&self, plan: &ir::ExecutablePlan) -> Result<Floors, Refusal> {
         let name = self.name();
         let mut floors = Floors::new();
         for (&id, def) in &plan.policies {

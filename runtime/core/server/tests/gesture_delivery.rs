@@ -6829,6 +6829,112 @@ export default pattern((s: PatternState<Root>) => ({
     app.shutdown().await;
 }
 
+#[tokio::test]
+async fn projected_only_root_runs_server_child_handler_with_child_only_integrity_requirement() {
+    let source = r#"
+import {
+  handler,
+  pattern,
+  TITLE,
+  UI,
+  type AuthoredByCurrentUser,
+  type CurrentPrincipal,
+  type Default,
+  type PatternState,
+  type PerSession,
+  type PerSpace,
+  type PerUser,
+  type RequiresIntegrity,
+  type Verb,
+  type WriteAuthorizedBy,
+} from "@commonfabric/pattern-language";
+
+type Author = readonly [{ kind: "authored-by"; subject: CurrentPrincipal }];
+
+interface Row {
+  text: string;
+}
+
+interface ChildInput {
+  add: Verb<{ text: string }>;
+  items: Row[];
+  text: RequiresIntegrity<string, Author>;
+  open: PerSession<Default<boolean, false>>;
+}
+const toggle = handler<void, Pick<ChildInput, "open" | "items">>((_, s) => {
+  s.open = s.items.length > 0;
+});
+const Controls = pattern((s: PatternState<ChildInput>) => ({
+  [UI]: (
+    <div>
+      <b>{s.text}</b>
+      <span>{s.open ? (s.items.length === 0 ? "empty" : "populated") : "closed"}</span>
+      <button type="button" onClick={toggle(s)}>Toggle</button>
+      <button type="button" onClick={() => s.add({ text: "hello" })}>Add</button>
+    </div>
+  ),
+}));
+
+interface Root {
+  title: PerSpace<Default<string, "Board">>;
+  note: PerUser<Default<string, "private">>;
+  items: PerSpace<Default<Row[], []>>;
+  text: AuthoredByCurrentUser<WriteAuthorizedBy<Default<string, "empty">, typeof write>>;
+}
+const seed = handler<{ text: string }, Pick<Root, "items">>(({ text }, s) => {
+  s.items.push({ text });
+});
+const write = handler<void, Pick<Root, "text">>((_, s) => {
+  s.text = "written";
+});
+
+export default pattern((s: PatternState<Root>) => ({
+  [TITLE]: s.title,
+  note: s.note,
+  [UI]: (
+    <main>
+      <button type="button" onClick={write(s)}>Write</button>
+      <Controls add={seed(s)} items={s.items} text={s.text} />
+    </main>
+  ),
+}));
+"#;
+
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    // Before Write, `s.text` is the unauthored default, so the child's
+    // `RequiresIntegrity<string, Author>` requirement is unmet for both viewers.
+    assert!(texts(app.view(0), "b").is_empty());
+    assert!(texts(app.view(1), "b").is_empty());
+
+    // Viewer 0 writes `text`, satisfying the child's authorship requirement for viewer 0 only.
+    let written = app.fire(0, click("Write")).await;
+    assert!(matches!(written.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(0).one("b").text, "written");
+    assert_eq!(app.view(0).one("span").text, "closed");
+    assert!(texts(app.view(1), "b").is_empty());
+
+    // Child's parent-bound Add commits a row.
+    let added = app.fire(0, click("Add")).await;
+    assert!(matches!(added.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(0).one("span").text, "closed");
+
+    // Child's own server-handled Toggle must bind with child-derived integrity floors
+    // instead of returning NotFound, and open the panel for viewer 0.
+    let toggled = app.fire(0, click("Toggle")).await;
+    assert!(
+        matches!(toggled.outcome, Some(Outcome::Committed { .. })),
+        "expected Toggle to commit, got {:?}",
+        toggled.outcome
+    );
+    assert_eq!(app.view(0).one("span").text, "populated");
+    assert!(texts(app.view(1), "b").is_empty());
+
+    app.reload(0).await;
+    assert_eq!(app.view(0).one("b").text, "written");
+    assert_eq!(app.view(0).one("span").text, "closed");
+    app.shutdown().await;
+}
+
 /// A press can add rows to one list in several places. The answer brings all of
 /// them to each page at once.
 #[tokio::test]
