@@ -531,11 +531,11 @@ to enter on a device, and IDENT-10 alone would let them link none.
   holds receives `closing`
   ([CONN-17](17-connection-and-compatibility.md#ending-a-session)) with
   the reason `authority`, and its events in the queue are refused with
-  class `policy`. This ends what the session sends, and not what the server
-  has accepted from it. Work that a committed event of a person's own device
-  left waiting, such as a run of an agent, belongs to the person. It starts
-  later with the access that the person has then, also if the device was
-  removed in between.
+  class `session` and the case `ended`. This ends what the session sends, and
+  not what the server has accepted from it. Work that a committed event of a
+  person's own device left waiting, such as a run of an agent, belongs to the
+  person. It starts later with the access that the person has then, also if the
+  device was removed in between.
 - **IDENT-21.** A server that does not hold the issuer's home space reads
   its revocations through a mirror under a lease
   ([XSPACE-17](12-across-spaces-and-servers.md)). A revocation takes
