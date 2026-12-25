@@ -9471,7 +9471,7 @@ async fn a_handler_reads_a_card_beyond_the_bound_of_its_session() {
         let url = format!("ws://{}/ws", server.addr);
         tabs.push(socket::open_with_scope(url, 2, None, scope).await);
     }
-    let lock = pattern(&mut owner, middle, PASSED, 3).await;
+    let called = pattern(&mut owner, middle, PASSED, 3).await;
     let mut n = 4;
     let mut seen = vec![];
     for (name, space) in [("near", near), ("other space", middle)] {
@@ -9504,7 +9504,7 @@ async fn a_handler_reads_a_card_beyond_the_bound_of_its_session() {
                 let mut stored = vec![];
                 for tab in &mut tabs {
                     let far = [("title", text("far"))];
-                    let far = instance(&mut owner, middle, &lock, n, &far).await;
+                    let far = instance(&mut owner, middle, &called, n, &far).await;
                     let inputs = [("card", card.clone()), ("far", address(&server, far))];
                     let app = instance(&mut owner, near, &page, n + 1, &inputs).await;
                     let event = unit_event(&mut owner, app, "copy", n + 2).await;
