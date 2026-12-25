@@ -2682,29 +2682,61 @@ fn migrate(
     crate::labels::retire_bindings(db, key, previous, schema)
 }
 
-/// A stored field keeps its type and path until a migration function maps it.
+/// A stored field keeps its type and path until a migration function maps it. It
+/// can become optional without one.
 fn check_retained_fields(previous: &Schema, schema: &Schema, retirement: bool) -> Result<()> {
     if previous.fields.iter().any(|(id, field)| {
         schema
             .fields
             .get(id)
-            .map_or(!retirement, |next| !next.same_type(field))
+            .map_or(!retirement, |next| !next.keeps_values(field))
     }) {
         return Err(Error::Format(
             "Removing fields or changing their semantic type requires a lifecycle migration",
         ));
     }
-    if previous.fields.iter().any(|(id, field)| {
-        schema
-            .fields
-            .get(id)
-            .is_some_and(|next| next.path != field.path)
-    }) {
+    if changed_field(previous, schema).is_some() {
         return Err(Error::Format(
             "Changing an existing field path requires a lifecycle migration",
         ));
     }
     Ok(())
+}
+
+/// The first field of both layouts whose stored values the next one cannot hold.
+fn changed_field(previous: &Schema, schema: &Schema) -> Option<FieldId> {
+    let mut fields = previous.fields.iter();
+    fields
+        .find(|(id, field)| {
+            let next = schema.fields.get(id);
+            next.is_some_and(|next| !next.keeps_values(field) || next.path != field.path)
+        })
+        .map(|(&id, _)| FieldId(id))
+}
+
+/// Finds a field whose stored values `plan` cannot hold without a migration.
+/// `prior` is the plan of a branch. Without it, the tables of the space count.
+pub fn changed_type(
+    snapshot: &Snapshot<'_>,
+    prior: Option<&ExecutablePlan>,
+    plan: &ExecutablePlan,
+) -> Result<Option<(RelationId, FieldId)>> {
+    let prior = prior.map(Schema::derive).transpose();
+    let prior = prior.map_err(Error::Format)?;
+    for (relation, schema) in Schema::derive(plan).map_err(Error::Format)? {
+        let previous = match &prior {
+            Some(prior) => prior.get(&relation),
+            None => snapshot.catalog.schemas.get(&RelationKey {
+                lineage: plan.header.lineage,
+                relation,
+            }),
+        };
+        let field = previous.and_then(|previous| changed_field(previous, &schema));
+        if let Some(field) = field {
+            return Ok(Some((relation, field)));
+        }
+    }
+    Ok(None)
 }
 
 /// Fits a stored row to the next layout. Each value keeps its label, and only

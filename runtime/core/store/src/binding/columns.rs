@@ -1,7 +1,9 @@
 //! Adds stored columns without rewriting the rows that predate them.
 
 use super::{Database, Error, Result, Row, Snapshot, from_bytes, rows, to_bytes};
-use crate::schema::{Column, Index, RelationKey, Schema, Value, index_id, index_name, table};
+use crate::schema::{
+    Column, Field, Index, RelationKey, Schema, Value, index_id, index_name, table,
+};
 use commonfabric_core_ir::plan::{ExecutablePlan, RelationId};
 use rusqlite::params;
 use std::collections::BTreeMap;
@@ -10,10 +12,17 @@ use std::collections::BTreeMap;
 // leaves old rows in place and supplies that value on every read until a
 // write replaces it. The declaration survives later plan default changes.
 fn additive(previous: &Schema, schema: &Schema) -> bool {
-    previous
-        .fields
-        .iter()
-        .all(|(field, def)| schema.fields.get(field) == Some(def))
+    let retained = |(id, field): (&u32, &Field)| {
+        // A field that becomes optional keeps its column.
+        let next = schema.fields.get(id);
+        next.is_some_and(|next| {
+            next.keeps_values(field)
+                && (next.kind, next.column, next.reference)
+                    == (field.kind, field.column, field.reference)
+                && next.path == field.path
+        })
+    };
+    previous.fields.iter().all(retained)
         && previous.indexes == schema.indexes
         && schema
             .fields
