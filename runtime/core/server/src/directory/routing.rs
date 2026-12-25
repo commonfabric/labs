@@ -36,7 +36,7 @@ use crate::{
     interconnect::{GateRefusal, WritePermit},
     protocol::{
         ClientMessage, Dictionaries, EventMessage, EventOutcome, FirstMessage, FrameMessage,
-        Refusal, ServerMessage, SubscriptionDelta, with_generation,
+        ReasonClass, Refusal, ServerMessage, SubscriptionDelta, Unsupported, with_generation,
     },
     queue::{FrameDelivery, Limits},
 };
@@ -400,6 +400,24 @@ impl Peer {
         )
     }
 
+    /// Why this session may not do an act that needs the role `required`. A
+    /// session that is sent nothing of the space learns nothing (DATA-61).
+    pub(super) fn missing_role(&self, live: &Live, required: Role) -> ReasonClass {
+        if self.registry.principal(&self.token).is_none() {
+            return ReasonClass::ENDED;
+        }
+        match live.core.role(self.session.principal) {
+            Some(role) if self.direct_read(live).is_some_and(Role::can_read) => {
+                if role < required {
+                    ReasonClass::Role(required)
+                } else {
+                    ReasonClass::SCOPE
+                }
+            }
+            _ => ReasonClass::NotFound,
+        }
+    }
+
     pub(super) fn permits_save(&self) -> bool {
         !self.verified.bounded() && self.verified.permits(views::LINEAGE.0, "save")
     }
@@ -523,7 +541,7 @@ impl Peer {
     /// Logs that `space` refused an event, giving the reason class alone:
     /// neither the event, its target nor its sender. The client controls how
     /// often this happens, so each session logs a bounded number.
-    fn log_refusal(&self, space: &SpaceId, reason: crate::protocol::ReasonClass) {
+    fn log_refusal(&self, space: &SpaceId, reason: ReasonClass) {
         const MAX_LOGGED: usize = 32;
         let logged = self
             .refusals_logged
@@ -762,7 +780,7 @@ impl Peer {
             if let Request::View(ClientMessage::Event(m), _) = request
                 && let Ok(space) = m.space.as_slice().try_into()
             {
-                self.log_refusal(&space, crate::protocol::ReasonClass::NotFound);
+                self.log_refusal(&space, ReasonClass::NotFound);
             }
             self.send(bytes);
         }
@@ -1599,7 +1617,7 @@ impl Waiting {
         let mut batch = frame();
         batch.outcomes.push(EventOutcome {
             client_event_id: m.client_event_id.clone(),
-            kind: crate::queue::rejected(crate::protocol::ReasonClass::Unavailable),
+            kind: crate::queue::rejected(ReasonClass::Unavailable),
         });
         let sent = ServerMessage::Frame(batch).encode();
         let _ = self.done.send(match sent {
@@ -4456,14 +4474,20 @@ impl Shared {
             // Control refreshes and branch-targeted application events have no
             // labeled argument channel here. Reserved ~space verbs check
             // write_bound after reviewed-verb evidence admission below.
-            if peer.verified.live(now as u64).is_err()
-                || (peer.verified.write_bound().is_some()
-                    && (crate::exec_core::is_refresh(m) || branch.is_some()))
-            {
+            let refused = if peer.verified.live(now as u64).is_err() {
+                Some(ReasonClass::ENDED)
+            } else if peer.verified.write_bound().is_none() {
+                None
+            } else if branch.is_some() {
+                Some(ReasonClass::Unsupported(Unsupported::Branch))
+            } else {
+                crate::exec_core::is_refresh(m).then_some(ReasonClass::SCOPE)
+            };
+            if let Some(class) = refused {
                 let mut batch = frame();
                 batch.outcomes.push(EventOutcome {
                     client_event_id: m.client_event_id.clone(),
-                    kind: crate::queue::rejected(crate::protocol::ReasonClass::Policy),
+                    kind: crate::queue::rejected(class),
                 });
                 peer.send(batch.encode_batch(live.generation, &[])?);
                 return Ok(());
@@ -4482,7 +4506,7 @@ impl Shared {
                 let mut f = frame();
                 f.outcomes.push(EventOutcome {
                     client_event_id: m.client_event_id.clone(),
-                    kind: crate::queue::rejected(crate::protocol::ReasonClass::Expired),
+                    kind: crate::queue::rejected(ReasonClass::Expired),
                 });
                 peer.send(ServerMessage::Frame(f).encode()?);
                 return Ok(());
@@ -5222,7 +5246,7 @@ impl Shared {
                             peer,
                             Some(EventOutcome {
                                 client_event_id: m.client_event_id.clone(),
-                                kind: crate::queue::rejected(crate::protocol::ReasonClass::Policy),
+                                kind: crate::queue::rejected(ReasonClass::Policy),
                             }),
                             false,
                             branch,
@@ -5279,12 +5303,14 @@ impl Shared {
                     peer.refuse(&request);
                     return Ok(());
                 };
-                if matches!(
+                let elsewhere = matches!(
                     verb,
                     SpaceVerbId::RecordDelegation | SpaceVerbId::RevokeDelegation
-                ) && (actor.0 != id || branch.is_some())
+                ) && (actor.0 != id || branch.is_some());
+                let required = views::required_role(verb);
+                if elsewhere
                     || !peer.permits(verb)
-                    || access < views::required_role(verb)
+                    || access < required
                     || (peer.session.acts_for && m.evidence.is_some())
                 {
                     if invitation {
@@ -5293,9 +5319,11 @@ impl Shared {
                         let reason = if peer.session.acts_for
                             && (m.evidence.is_some() || reviewed_verb(m.handler).is_some())
                         {
-                            crate::protocol::ReasonClass::Evidence
+                            ReasonClass::Evidence
+                        } else if elsewhere {
+                            ReasonClass::NotFound
                         } else {
-                            crate::protocol::ReasonClass::NotFound
+                            peer.missing_role(live, required)
                         };
                         live.publish(
                             peer,
@@ -5340,7 +5368,7 @@ impl Shared {
                         peer,
                         Some(EventOutcome {
                             client_event_id: m.client_event_id.clone(),
-                            kind: crate::queue::rejected(crate::protocol::ReasonClass::Policy),
+                            kind: crate::queue::rejected(ReasonClass::Policy),
                         }),
                         false,
                         branch,
@@ -15684,22 +15712,27 @@ export const Board=pattern((s:PatternState<State>)=>({count:s.lines.length,add:a
         let covered = vec![(sender, "addTwo"), (sender, "pass"), (receiver, "add")].leak();
         let (own, all) = (&covered[..2], &covered[..]);
         let (mut lines, mut n) = (0, 1);
-        for (limits, verb, argument, admitted) in [
-            (AuthorityCase::Direct, "pass", by(), true),
-            (AuthorityCase::Within(relay.id), "pass", by(), true),
-            (AuthorityCase::DelegateWriter, "addTwo", None, true),
-            (AuthorityCase::DelegateVerbs(all), "addTwo", None, true),
-            (AuthorityCase::DelegateVerbs(all), "pass", by(), false),
-            (AuthorityCase::DelegateVerbs(own), "addTwo", None, false),
-            (AuthorityCase::Verb(sender, "addTwo"), "addTwo", None, false),
+        let scope = Some(ReasonClass::SCOPE);
+        for (limits, verb, argument, expected) in [
+            (AuthorityCase::Direct, "pass", by(), None),
+            (AuthorityCase::Within(relay.id), "pass", by(), None),
+            (AuthorityCase::DelegateWriter, "addTwo", None, None),
+            (AuthorityCase::DelegateVerbs(all), "addTwo", None, None),
+            (
+                AuthorityCase::DelegateVerbs(all),
+                "pass",
+                by(),
+                Some(ReasonClass::Policy),
+            ),
+            (AuthorityCase::DelegateVerbs(own), "addTwo", None, scope),
+            (AuthorityCase::Verb(sender, "addTwo"), "addTwo", None, scope),
         ] {
             n += 1;
             let (_lease, session, _output) = connect_writer(&host, limits);
             let event = (n, &session);
             let reason = relay.refusal(shared, &mut turn, event, verb, argument)?;
-            let expected = (!admitted).then_some(ReasonClass::Policy);
             assert_eq!(reason, expected, "event {n}");
-            lines += usize::from(admitted);
+            lines += usize::from(expected.is_none());
             let store = turn.slot.live.as_ref().unwrap().core.store();
             let rows = store.read(|s| s.scan_relation(board.relation("by")))?;
             assert_eq!(rows.len(), lines, "event {n}");

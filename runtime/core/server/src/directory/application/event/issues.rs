@@ -1549,7 +1549,7 @@ impl Live {
                         } else if runner.stopped {
                             // Everyone who reads the space may read its member
                             // list, so the error needs no label for that.
-                            Err(ReasonClass::Policy)
+                            Err(ReasonClass::Role(Role::Writer))
                         } else if reviewed {
                             Err(ReasonClass::Evidence)
                         } else if depth > HOP_LIMIT {
