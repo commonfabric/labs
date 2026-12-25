@@ -1,0 +1,36 @@
+# Checks the coverage report of the Rust tests. Nothing is deployed. The branch is deleted afterwards.
+name: Check of the coverage driver (tests only, not a release)
+on:
+  push:
+    branches: [claude/check-coverage-driver]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        driver: [new]
+        seed: ["1", "2"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/deno-setup
+      - uses: ./.github/actions/deno-install
+      - name: Test
+        env:
+          DRIVER: ${{ matrix.driver }}
+          CF_TEST_SHUFFLE_SEED: ${{ matrix.seed }}
+          CF_TEST_ROOT: ${{ github.workspace }}
+        run: |
+          set +e
+          (cd runtime/core && rustup component add llvm-tools && rustup target add wasm32-unknown-unknown)
+          [ "$DRIVER" = old ] && cp base/ci/src/cargo/run.old.ts base/ci/src/cargo/run.ts
+          export CF_TEST_RECORDS_DIR="$RUNNER_TEMP/records"; mkdir -p "$CF_TEST_RECORDS_DIR"
+          deno run -A covcheck.ts "$RUNNER_TEMP/out"
+          deno run -A base/ci/src/cargo/run.ts "$RUNNER_TEMP/out/plan.json" > log.txt 2>&1; echo "exit $?"
+          grep -E "^test |FAILED|panicked|error" log.txt | tail -90
+          python3 covcount.py "$RUNNER_TEMP/out"
