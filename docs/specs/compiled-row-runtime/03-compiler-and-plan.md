@@ -212,9 +212,11 @@ with it.
   need a function each, declared in the handler.
 
   All calls of `push` that add to one list in a handler are one site, named by
-  the handler and the list. The site numbers the rows that an event adds
-  (DATA-17), so a list can have a `push` in both branches of an `if`. Another
-  `push` changes neither the entry in the lock nor a row that exists.
+  the handler and the list. The list can also have a name that the handler takes
+  from its state, as in `({ title }, { items })`. The site numbers the rows that
+  an event adds (DATA-17), so a list can have a `push` in both branches of an
+  `if`. Another `push` changes neither the entry in the lock nor a row that
+  exists.
 
   A lock can also number these sites by their order. Such a lock says
   which entry a site continues only together with the source that it was made
