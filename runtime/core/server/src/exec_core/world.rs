@@ -2489,12 +2489,14 @@ mod tests {
         Ok(())
     }
 
-    /// The rows that a filter over the collection keeps, and how many rows its
-    /// index read, for each of a series of images.
+    /// The rows that a filter over the collection keeps, how many rows its index
+    /// read, and how many rows the filter tested, for each of a series of
+    /// images. A page that a press opens again reads them as the server does.
     fn filtered(
         cache: &mut Worlds,
+        viewer: u8,
         images: &[(&[image::Row], Option<usize>)],
-    ) -> HostResult<Vec<(usize, u64)>> {
+    ) -> HostResult<Vec<(usize, u64, u64)>> {
         use commonfabric_core_exec::eval::EvalCounters;
         use fixture::REL;
         let source = fixture::filter_plan("k7");
@@ -2504,9 +2506,9 @@ mod tests {
             position: labels.position(),
             ..Default::default()
         };
-        let viewer = PrincipalId([1; 32]);
+        let viewer = PrincipalId([viewer; 32]);
         cache.set_subscription(
-            (SessionId(1), 1),
+            (SessionId(viewer.0[0].into()), 1),
             Some((source.header.lineage, policy.instance, viewer.0)),
         );
         let columns = client::storage_columns(&source, REL).unwrap();
@@ -2543,7 +2545,7 @@ mod tests {
                 &mut counts,
             )
             .unwrap();
-            seen.push((output.rows.len(), counts.index_rows));
+            seen.push((output.rows.len(), counts.index_rows, counts.rows_scanned));
         }
         Ok(seen)
     }
@@ -2574,8 +2576,12 @@ mod tests {
             (&edited, Some(3)),
             (&moved, Some(3)),
         ];
-        let seen = filtered(&mut Worlds::default(), &images)?;
-        assert_eq!(seen, [(10, 100), (10, 0), (11, 1), (11, 100)]);
+        let seen = filtered(&mut Worlds::default(), 1, &images)?;
+        // The second image is that of a press that has nothing to do with the list.
+        assert_eq!(
+            seen,
+            [(10, 100, 10), (10, 0, 10), (11, 1, 11), (11, 100, 11)]
+        );
         Ok(())
     }
 
@@ -2586,10 +2592,43 @@ mod tests {
             .collect();
         rows[0] = placed(0, "k7", 0);
         let mut cache = Worlds::default();
-        let seen = filtered(&mut cache, &[(&rows, None), (&rows, None)])?;
+        let seen = filtered(&mut cache, 1, &[(&rows, None), (&rows, None)])?;
         let entry = cache.entries.values().next().unwrap();
         assert!(entry.retained_bytes > MAX_CACHED_PROJECTION_BYTES);
-        assert_eq!(seen, [(1, 1_600), (1, 0)]);
+        assert_eq!(seen, [(1, 1_600, 1), (1, 0, 1)]);
+        Ok(())
+    }
+
+    #[test]
+    fn two_images_that_fit_without_their_filter_indexes_are_both_kept() -> HostResult<()> {
+        const ROWS: u64 = 2_000;
+        let rows = |text: usize| -> Vec<_> {
+            (0..ROWS)
+                .map(|n| placed(n, &format!("{n}{}", "a".repeat(text)), n))
+                .collect()
+        };
+        let retained = |cache: &Worlds| -> Vec<usize> {
+            cache.entries.values().map(|e| e.retained_bytes).collect()
+        };
+        let alone = |text: usize| -> HostResult<usize> {
+            let mut cache = Worlds::default();
+            filtered(&mut cache, 1, &[(&rows(text), None)])?;
+            Ok(retained(&cache)[0])
+        };
+        // Choose texts with which the two images are too large by less than
+        // their indexes.
+        let first = alone(3_000)?;
+        let each = (alone(3_400)? - first).div_ceil(400);
+        let text = 3_000 + (MAX_CACHED_PROJECTION_BYTES + 40_000 - 2 * first) / each;
+        let second = alone(text)?;
+        let mut cache = Worlds::default();
+        let rows = [rows(3_000), rows(text)];
+        filtered(&mut cache, 1, &[(&rows[0], None)])?;
+        filtered(&mut cache, 2, &[(&rows[1], None)])?;
+        let kept = retained(&cache);
+        assert_eq!(kept.len(), 2, "{first} + {second} bytes");
+        assert!(first + second > MAX_CACHED_PROJECTION_BYTES);
+        assert!(kept.iter().sum::<usize>() <= MAX_CACHED_PROJECTION_BYTES);
         Ok(())
     }
 
