@@ -3,12 +3,12 @@
         "pulls": [
             "11204"
         ],
-        "commit": "ba2acf5f67ca509d8503cc205b01d330889eb467",
+        "previous": [
+            "42d6fba577"
+        ],
         "kinds": [
             "rust 1/2"
         ],
-        "previous": [
-            "42d6fba577"
-        ]
+        "commit": "ba2acf5f67ca509d8503cc205b01d330889eb467"
     }
 ]
