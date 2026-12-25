@@ -6268,6 +6268,9 @@ export const Page = pattern((s:PatternState<State>)=>{
 // page stays.
 #[tokio::test]
 async fn a_page_stays_when_it_shows_a_list_that_its_provider_drops() {
+    use super::part_lookups::call;
+    use commonfabric_core_protocol::argument::Argument;
+
     let (_dir, server, mut owner, [near, _, far]) = three_spaces().await;
     let topic = r#"
 import {pattern,type PatternState} from "@commonfabric/pattern-language";
@@ -6280,23 +6283,27 @@ export const Page = pattern((s:PatternState<State>)=>({
     let inputs = [("title", text("Tea")), ("items", items(&topics, "cup"))];
     let app = instance(&mut owner, near, &topics, 2, &inputs).await;
     let source = r#"
-import {isUnavailable,pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+import {handler,isUnavailable,pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
 type Topic = {heading:string;items:{title:string}[]};
-export const Page = pattern((s:PatternState<{topic:InstanceRef<Topic>}>)=>({
-    [UI]: <div><i>{s.topic.heading}</i><b>{isUnavailable(s.topic.items) ? "gone" : "list"}</b>
-        <ul>{s.topic.items.map(item=><li>{item.title}</li>)}</ul></div>
+type State = {topic?:InstanceRef<Topic>};
+const keep = handler<{topic:InstanceRef<Topic>},State>(({topic},s)=>{s.topic=topic;});
+export const Page = pattern((s:PatternState<State>)=>({
+    keep:keep(s), [UI]: <div>
+        <i>{s.topic===undefined ? "none" : s.topic.heading}</i>
+        <b>{s.topic===undefined ? "none" : isUnavailable(s.topic.items) ? "gone" : "list"}</b>
+        <ul>{s.topic!==undefined && s.topic.items.map(item=><li>{item.title}</li>)}</ul>
+    </div>
 }));
 "#;
-    let address = format!(
-        "cf://{}/{}/cfrow1:{}",
-        server.addr,
-        did(&near.0),
-        hex::encode(app.1)
-    );
+    let external = Argument::ExternalInstance {
+        space: near.0,
+        instance: app.1,
+    };
     let mut pages = vec![];
-    for (n, space, topic) in [(3, near, Value::Ref(app.1)), (5, far, text(&address))] {
+    for (n, space, topic) in [(3, near, Argument::Handle(app.1)), (6, far, external)] {
         let lock = pattern(&mut owner, space, source, n).await;
-        let page = instance(&mut owner, space, &lock, n + 1, &[("topic", topic)]).await;
+        let page = instance(&mut owner, space, &lock, n + 1, &[]).await;
+        call(&mut owner, page, "keep", n + 2, vec![("topic", topic)]).await;
         let live = watch(&server, 1, page, &lock, "cup").await;
         pages.push((live, page, lock));
     }
