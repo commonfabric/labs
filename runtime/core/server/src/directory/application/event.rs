@@ -2589,10 +2589,13 @@ impl Execution<'_> {
         }
         .ok_or(ReasonClass::NotFound)?;
         if let Some(rows) = prefix {
-            if !projection.seeks.is_empty()
-                || !projection.borrowed.is_empty()
-                || !projection.external_fields.is_empty()
-            {
+            // An index does not have the rows that the edit writes.
+            if !full && !projection.seeks.is_empty() {
+                return self.prepare(
+                    input, installed, instance, handler, event, registry, true, prefix,
+                );
+            }
+            if !projection.borrowed.is_empty() || !projection.external_fields.is_empty() {
                 return Err(ReasonClass::Invalid);
             }
             let mut written: Vec<_> = rows
@@ -3413,6 +3416,19 @@ impl Execution<'_> {
         // Dense renumbering needs the omitted prefix. Retry before preparing
         // any effects, with fresh allocation counters and the same ingress.
         if !full && !world.append_fits(&run.changes) {
+            return self.prepare(
+                input, installed, instance, handler, event, registry, true, prefix,
+            );
+        }
+        // The labels of a call into another space can depend on every row.
+        let leaves = |change: &Change| {
+            let Change::SendMember(target, ..) = change else {
+                return false;
+            };
+            let known = |id| self.foreign_instance(&external, id);
+            target.instance().and_then(known).is_some()
+        };
+        if !full && run.changes.iter().any(|entry| leaves(&entry.change)) {
             return self.prepare(
                 input, installed, instance, handler, event, registry, true, prefix,
             );

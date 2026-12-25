@@ -1607,6 +1607,67 @@ async fn a_call_keeps_a_label_of_the_view_that_equals_the_boards() {
     spaces.stop().await;
 }
 
+/// A row that the handler does not read can hold a label that equals the
+/// board's. The call then keeps that label, also if the handler changes
+/// something of the session as well.
+#[tokio::test]
+async fn a_call_keeps_the_boards_label_if_a_row_of_the_view_has_it() {
+    let view = VIEW
+        .replace(
+            "type Default,",
+            "type Default,type PerSession,type Confidential,type CurrentPrincipal,",
+        )
+        .replace(
+            "saved:Default<number,5>};",
+            r#"saved:Default<number,5>;note:PerSession<Confidential<Default<string,"">,Mine>>;
+                log:Confidential<Default<{n:number}[],[]>,Mine>};
+                type Mine = readonly [
+                    {type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}
+                ];"#,
+        )
+        .replace(
+            "const reset =",
+            r#"const addSum = handler<void,State>((_,s)=>{
+                if (s.board===undefined) throw new Error("Not connected.");
+                s.board.add({by:s.board.n+s.saved});
+            });
+            const addSumAndNote = handler<void,State>((_,s)=>{
+                const {board}=s;
+                if (board===undefined) throw new Error("Not connected.");
+                s.note="Sent";
+                board.add({by:board.n+s.saved});
+            });
+            const logShown = handler<void,State>((_,s)=>{
+                if (s.board===undefined) throw new Error("Not connected.");
+                s.log.push({n:s.board.n});
+            });
+            const reset ="#,
+        )
+        .replace(
+            "reset:reset(s),",
+            "reset:reset(s),addSum:addSum(s),addSumAndNote:addSumAndNote(s),logShown:logShown(s),",
+        );
+    let mut spaces = Spaces::new(&view).await;
+    spaces.restart(Spaces::open_view).await;
+    for (name, n) in [("addSum", 5.0), ("addSumAndNote", 15.0)] {
+        let called = spaces.verb(name, []).await;
+        assert_eq!(refused(&called), None, "{name}: {called:?}");
+        spaces.count(n).await;
+    }
+    let logged = spaces.verb("logShown", []).await;
+    assert_eq!(refused(&logged), None, "{logged:?}");
+    for name in ["addSum", "addSumAndNote"] {
+        let called = spaces.verb(name, []).await;
+        assert_eq!(
+            refused(&called),
+            Some(ReasonClass::Policy),
+            "{name}: {called:?}"
+        );
+    }
+    spaces.count(15.0).await;
+    spaces.stop().await;
+}
+
 /// The event of a button has the value alone. The view's own source shows that
 /// the value comes from stored data.
 #[tokio::test]
