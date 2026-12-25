@@ -28,10 +28,11 @@ use commonfabric_core_exec::space_instance::{
 use commonfabric_core_ir::{
     bundle::content_hash,
     identity::Id,
-    plan::{LineageId, PlanHash, decode_plan, executable_hash},
+    plan::{ExecutablePlan, LineageId, PlanHash, decode_plan, executable_hash},
 };
 use commonfabric_core_store::{
     binding::{self, SourceFiles, SourcePlan},
+    events::PrincipalId,
     history,
 };
 use commonfabric_core_verify::{
@@ -40,7 +41,7 @@ use commonfabric_core_verify::{
         LabelDifference, Target, UpgradePlan, UpgradeRejection, compare::Difference,
         label_difference,
     },
-    with_plan_imports,
+    verify_plan, with_plan_imports,
 };
 
 // PLAN-104 reports the verified bindings, including those of linked plans.
@@ -977,6 +978,68 @@ fn diagnostics(entry: &str, items: Vec<Diagnostic>) -> Vec<wire::Diagnostic> {
 }
 
 impl Live {
+    /// Names each connected pattern whose calls end as `plan-changed` after
+    /// this save, because the two patterns name the arguments of the verb
+    /// differently. The save goes through (XSPACE-37).
+    fn unmatched_calls(
+        &self,
+        actor: PrincipalId,
+        installed: PlanHash,
+        candidate: &ExecutablePlan,
+        entry: &str,
+    ) -> HostResult<Vec<wire::Diagnostic>> {
+        let Some(program) = self.program(installed)? else {
+            return Ok(Vec::new());
+        };
+        let current = program.declaration();
+        let [old, new] = [&current.plan.interface, &candidate.interface];
+        if old.verb_arguments == new.verb_arguments && old.member_arguments == new.member_arguments
+        {
+            return Ok(Vec::new());
+        }
+        // The save itself reports a plan that does not verify.
+        let Ok(candidate) = verify_plan(candidate) else {
+            return Ok(Vec::new());
+        };
+        let store = self.core.store();
+        let calls =
+            commonfabric_core_exec::upgrade::unmatched_calls(store, &current.plan, &candidate)?;
+        if calls.is_empty() {
+            return Ok(Vec::new());
+        }
+        let patterns = self.core.lineages(actor).map_err(|_| "Missing owner")?;
+        let name = |lineage: LineageId| -> HostResult<String> {
+            let pattern = patterns.iter().find(|pattern| pattern.lineage == lineage);
+            let program = pattern.map(|pattern| self.program(pattern.plan_hash));
+            Ok(match program.transpose()?.flatten() {
+                Some(program) => {
+                    let name = &program.declaration().name;
+                    format!("'{}'", name.rsplit('#').next().unwrap_or(name))
+                }
+                None => "a connected pattern".into(),
+            })
+        };
+        calls
+            .into_iter()
+            .map(|call| {
+                let verb = String::from_utf16_lossy(&call.verb.to_utf16());
+                Ok(wire::Diagnostic {
+                    file: entry.into(),
+                    line: 1,
+                    column: 1,
+                    rule: "XSPACE-38".into(),
+                    severity: wire::Severity::Notice,
+                    message: format!(
+                        "The arguments of '{verb}' in {} have other names in {}. Calls between \
+                         these patterns end as plan-changed until both use the same names.",
+                        name(call.provider)?,
+                        name(call.caller)?,
+                    ),
+                })
+            })
+            .collect()
+    }
+
     pub(super) fn source_request(
         &mut self,
         peer: &Peer,
@@ -1288,6 +1351,15 @@ impl Live {
                 reply.failure(ReasonClass::NotFound, SaveResult::Refused),
                 false,
             ));
+        }
+        if o.branch.is_none()
+            && let Some((_, hash, _)) = current
+        {
+            let root = plans.last().ok_or("No compiled root")?.plan;
+            let found = with_plan_imports(&mut installed, || {
+                self.unmatched_calls(actor, PlanHash(hash), root, &files.entry)
+            });
+            notices.extend(found?);
         }
         let result = with_plan_imports(&mut installed, || {
             self.core.save_authenticated(

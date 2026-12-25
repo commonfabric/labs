@@ -446,7 +446,8 @@ that space's queue.
   names the plan hash its events ran under, so a replay of the log runs each
   event under the plan it had.
 - **LIFE-14.** A client's pending event that arrives after the cutover is
-  matched to its handler by identifier. It runs under the new plan if the
+  matched to its handler by identifier, and its arguments are matched by name
+  ([CALL-8](20-invocation-and-outcomes.md)). It runs under the new plan if the
   handler is still exported or bound and its argument contract still accepts
   the event. Otherwise the refusal tells the client to load the new plan.
 - **LIFE-15.** All instances of a pattern in a space run one version of its
