@@ -59,8 +59,8 @@ use std::{
 };
 
 use commonfabric_core_ir::plan::{
-    CodecError, ExecutablePlan, LineageId, PlanHash, PolicyDef, PolicyId, RelationDef, RelationId,
-    decode_hashed_executable, encode_executable, executable_hash, executable_lineage,
+    CodecError, ExecutablePlan, FieldId, LineageId, PlanHash, PolicyDef, PolicyId, RelationDef,
+    RelationId, decode_hashed_executable, encode_executable, executable_hash, executable_lineage,
 };
 use rusqlite::{OpenFlags, Transaction, TransactionBehavior, params};
 
