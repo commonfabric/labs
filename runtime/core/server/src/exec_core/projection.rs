@@ -581,6 +581,10 @@ impl Read<'_> {
         if demand.remote.is_empty() {
             return Ok(Default::default());
         }
+        use commonfabric_core_store::measure;
+        measure::add(&measure::PAGES, 1);
+        let _page = measure::time(&measure::US_PAGE);
+        let load = measure::time(&measure::US_LOAD);
         let mut projection = worlds.project(
             verified,
             self.host.viewer(
@@ -593,6 +597,7 @@ impl Read<'_> {
             self.root,
             None,
         )?;
+        drop(load);
         demand.begin(self.policy.time);
         if self.host.has_instances(self.policy.instance) {
             demand.cache.park();
@@ -666,6 +671,9 @@ impl Read<'_> {
     ) -> HostResult<world::Output> {
         let historical = mode == ProjectionMode::Historical;
         demand.read = None;
+        let _project = commonfabric_core_store::measure::time(
+            &commonfabric_core_store::measure::US_PROJECT,
+        );
         if demand.position != self.policy.position {
             {
                 demand.cache.park();
@@ -826,6 +834,9 @@ impl Read<'_> {
             let selection = &self.host.installations[&self.policy.instance].selection;
             let restrict_index = !plan.interface.field_scopes.is_empty() || selection.scoped();
             let mut counters = EvalCounters::default();
+            let views = commonfabric_core_store::measure::time(
+                &commonfabric_core_store::measure::US_VIEWS,
+            );
             let walk = self.store.read_accounted(|snapshot| {
                 // Input singletons can have synthetic defaults or reference
                 // values that supersede the stored columns in this projection.
@@ -1154,6 +1165,7 @@ impl Read<'_> {
                 }
                 Ok(walk)
             })?;
+            drop(views);
             if matches!(walk, Err(Refusal::Refused))
                 && demand.projected_only
                 && counters.clearance_denied
