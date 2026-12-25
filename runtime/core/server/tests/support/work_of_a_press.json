@@ -10,7 +10,7 @@
     }
   },
   "`add` on a page that lists cards, for each card": {
-    "reason": "The press reads every card, also with labs#11294, because its handler makes one.",
+    "reason": "The press reads every card, because its handler makes one.",
     "growth": {
       "projections": 1.0,
       "rows_read": 24.0,
@@ -20,7 +20,7 @@
     }
   },
   "`add` on a page that shows a number of each card, for each card": {
-    "reason": "The press reads every card, also with labs#11294, because its handler makes one. Showing the page again reads each card that it shows, which no change repairs yet (SIDE-426).",
+    "reason": "The press reads every card, because its handler makes one. Showing the page again reads each card that it shows, which no change repairs yet (SIDE-426).",
     "growth": {
       "projections": 2.0,
       "rows_read": 48.0,
@@ -39,23 +39,22 @@
     }
   },
   "`hit` on a page that lists cards, for each card": {
-    "reason": "The press reads every card, which labs#11294 repairs.",
+    "growth": {
+      "projections": 0.0,
+      "rows_read": 0.0,
+      "syncs": 0.0,
+      "transactions": 0.0,
+      "writer_rows_read": 0.0
+    }
+  },
+  "`hit` on a page that shows a number of each card, for each card": {
+    "reason": "Showing the page again reads each card that it shows, which no change repairs yet (SIDE-426).",
     "growth": {
       "projections": 1.0,
       "rows_read": 24.0,
       "syncs": 0.0,
       "transactions": 0.0,
       "writer_rows_read": 6.0
-    }
-  },
-  "`hit` on a page that shows a number of each card, for each card": {
-    "reason": "The press reads every card, which labs#11294 repairs. Showing the page again reads each card that it shows, which no change repairs yet (SIDE-426).",
-    "growth": {
-      "projections": 2.0,
-      "rows_read": 48.0,
-      "syncs": 0.0,
-      "transactions": 0.0,
-      "writer_rows_read": 12.0
     }
   },
   "`hit` on an open page, for each other person": {
@@ -79,23 +78,22 @@
     }
   },
   "`note` on a page that lists cards, for each card": {
-    "reason": "The press reads every card, which labs#11294 repairs.",
+    "growth": {
+      "projections": 0.0,
+      "rows_read": 0.0,
+      "syncs": 0.0,
+      "transactions": 0.0,
+      "writer_rows_read": 0.0
+    }
+  },
+  "`note` on a page that shows a number of each card, for each card": {
+    "reason": "Showing the page again reads each card that it shows, which no change repairs yet (SIDE-426).",
     "growth": {
       "projections": 1.0,
       "rows_read": 24.0,
       "syncs": 0.0,
       "transactions": 0.0,
       "writer_rows_read": 6.0
-    }
-  },
-  "`note` on a page that shows a number of each card, for each card": {
-    "reason": "The press reads every card, which labs#11294 repairs. Showing the page again reads each card that it shows, which no change repairs yet (SIDE-426).",
-    "growth": {
-      "projections": 2.0,
-      "rows_read": 48.0,
-      "syncs": 0.0,
-      "transactions": 0.0,
-      "writer_rows_read": 12.0
     }
   }
 }
