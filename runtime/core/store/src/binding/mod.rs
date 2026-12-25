@@ -1909,10 +1909,13 @@ impl Store {
                     WAL_BATCH_FRAMES
                 };
                 let bytes = self.page_size * frames as u64 * 3 / 4;
+                // Each size has its own row, because replacing the pages of a
+                // large one costs more frames than a small transaction has.
+                let key = format!("test/wal/{frames}");
                 self.transact_bounded(frames, |db, _| {
                     db.execute(
-                        "INSERT OR REPLACE INTO meta VALUES ('test/wal', randomblob(?))",
-                        [bytes],
+                        "INSERT OR REPLACE INTO meta VALUES (?, randomblob(?))",
+                        params![key, bytes],
                     )
                 })?;
             }
