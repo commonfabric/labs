@@ -129,6 +129,101 @@ describe("CFCollapsible", () => {
     });
   });
 
+  describe("keyboard", () => {
+    /** Mounts a collapsible with a text as its trigger. */
+    async function mountText(init: { disabled?: boolean } = {}) {
+      const element = Object.assign(new CFCollapsible(), init);
+      const trigger = document.createElement("span");
+      trigger.slot = "trigger";
+      trigger.textContent = "More";
+      element.append(trigger);
+      await mount(element);
+      const press = (init: KeyboardEventInit, target: Element = trigger) => {
+        const event = new KeyboardEvent("keydown", {
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+          ...init,
+        });
+        target.dispatchEvent(event);
+        return event.defaultPrevented;
+      };
+      return { element, trigger, press };
+    }
+
+    /** Lets the observer of the collapsible report. */
+    const settle = () => new Promise((resolve) => setTimeout(resolve));
+
+    it("opens and closes with Enter and Space on a text", async () => {
+      const { element, trigger, press } = await mountText();
+      expect(trigger.tabIndex).toBe(0);
+      expect(press({ key: "Enter" })).toBe(true);
+      expect(element.open).toBe(true);
+      expect(press({ key: "Enter", repeat: true })).toBe(true);
+      expect(element.open).toBe(true);
+      expect(press({ key: " " })).toBe(true);
+      expect(element.open).toBe(false);
+      expect(press({ key: "a" })).toBe(false);
+    });
+
+    it("takes a disabled text out of the Tab order", async () => {
+      const { element, trigger, press } = await mountText({ disabled: true });
+      expect(trigger.tabIndex).toBe(-1);
+      expect(press({ key: "Enter" })).toBe(false);
+      element.disabled = false;
+      await element.updateComplete;
+      expect(trigger.tabIndex).toBe(0);
+    });
+
+    it("adds no Tab stop to a control", async () => {
+      const { trigger } = await mountCollapsible();
+      expect(trigger.hasAttribute("tabindex")).toBe(false);
+    });
+
+    for (const nested of [false, true]) {
+      it(`gives its Tab stop up to a control that appears in ${nested ? "a component of " : ""}the trigger`, async () => {
+        const { element, trigger, press } = await mountText();
+        const inside = document.createElement("div");
+        const root = nested ? inside.attachShadow({ mode: "open" }) : inside;
+        trigger.append(inside);
+        await settle();
+        expect(trigger.hasAttribute("tabindex")).toBe(true);
+
+        const control = document.createElement("button");
+        root.append(control);
+        await settle();
+        expect(trigger.hasAttribute("tabindex")).toBe(false);
+        expect(press({ key: "Enter" }, control)).toBe(false);
+        expect(element.open).toBe(false);
+
+        control.remove();
+        await settle();
+        expect(trigger.tabIndex).toBe(0);
+      });
+    }
+
+    it("takes back what it gave a text that leaves the slot", async () => {
+      const { element, trigger } = await mountText();
+      trigger.removeAttribute("slot");
+      part(element, 'slot[name="trigger"]').dispatchEvent(
+        new Event("slotchange"),
+      );
+      for (const name of ["tabindex", "role", "aria-expanded"]) {
+        expect(trigger.hasAttribute(name)).toBe(false);
+      }
+    });
+
+    it("follows the trigger again after it returns to the page", async () => {
+      const { element, trigger } = await mountText();
+      element.remove();
+      trigger.append(document.createElement("button"));
+      await settle();
+      expect(trigger.hasAttribute("tabindex")).toBe(true);
+      document.body.append(element);
+      expect(trigger.hasAttribute("tabindex")).toBe(false);
+    });
+  });
+
   describe("clicks", () => {
     it("toggles on a click on the slotted trigger", async () => {
       const { element, trigger, toggles } = await mountCollapsible();
