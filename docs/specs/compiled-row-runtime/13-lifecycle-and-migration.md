@@ -114,7 +114,9 @@ source with the plan.
   A save rewrites no row, so it also refuses a change that has to, such as a
   raised integrity floor or a field's new type. Such a change needs a migration
   (LIFE-8). A tightened confidentiality label needs none and applies to stored
-  rows from the save on. The exception is a rule that names the current
+  rows from the save on. It also applies in an instance that keeps an earlier
+  plan and was given one of the lists, because each read of such a list adds what
+  the plan of its owner declares. The exception is a rule that names the current
   principal. In a declaration that is whoever reads, so such a rule closes no
   stored row, and the answer to the save and to its check says which fields and
   lists it leaves as they were.

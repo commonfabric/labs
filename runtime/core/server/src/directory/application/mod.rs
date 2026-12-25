@@ -1056,8 +1056,17 @@ impl Execution<'_> {
                 });
             }
         };
+        // The plan that another instance runs, for the rules that it declares.
+        let declared = |snapshot: &commonfabric_core_store::binding::Snapshot<'_>, hash| {
+            let bytes = snapshot.plan_bytes(hash)?;
+            let plans = &self.application.plans;
+            commonfabric_core_store::binding::Result::Ok(
+                bytes.and_then(|b| plans.declared_in_snapshot(hash, &b)),
+            )
+        };
         let mut dependencies = std::collections::BTreeSet::new();
         let mut borrowed = std::collections::BTreeSet::new();
+        let mut lent = BTreeMap::new();
         let mut member_branch = None;
         let mut branch_keys = None;
         let mut contextual = context::Rows::new();
@@ -1231,6 +1240,25 @@ impl Execution<'_> {
                         if let Some(id) = collection {
                             dependencies.insert(id);
                             borrowed.insert(relation);
+                            if let Some(owner) = snapshot.instance(Id::from_bytes(id))?
+                                && owner.plan != installed.hash
+                            {
+                                let readers = declared(snapshot, owner.plan)?
+                                    .map(|plan| {
+                                        let reader = did(&actor.0);
+                                        inputs::LentReaders::resolve(
+                                            snapshot, &owner, relation, &reader, &store, &plan,
+                                        )
+                                    })
+                                    .transpose()?
+                                    .flatten()
+                                    .ok_or(commonfabric_core_store::binding::Error::Format(
+                                        "Unavailable collection",
+                                    ))?;
+                                if !readers.is_empty() {
+                                    lent.insert(relation, readers);
+                                }
+                            }
                         }
                         // The bundled queue verbs select exactly one request by ID.
                         if let Some(request) = &self.request {
@@ -1431,11 +1459,7 @@ impl Execution<'_> {
                 }
                 let reference = reader
                     .read(|snapshot| {
-                        let plan = |hash| {
-                            let bytes = snapshot.plan_bytes(hash)?;
-                            let plans = &self.application.plans;
-                            Ok(bytes.and_then(|b| plans.declared_in_snapshot(hash, &b)))
-                        };
+                        let plan = |hash| declared(snapshot, hash);
                         inputs::reference(snapshot, &mut store, binding, plan, |id| {
                             live.core.live_instance(id)
                         })
@@ -1861,6 +1885,7 @@ impl Execution<'_> {
         let mut preview_rows = None;
         if let Some(capture) = &self.capture
             && references.is_empty()
+            && lent.is_empty()
             && patterns.is_empty()
             && grouped_labels.is_empty()
             && withheld_membership.is_empty()
@@ -1896,6 +1921,7 @@ impl Execution<'_> {
             && self.application.directory.strong_count() > 0
             && delegated.is_none()
             && references.is_empty()
+            && lent.is_empty()
             && patterns.is_empty()
             && grouped_labels.is_empty()
             && withheld_membership.is_empty()
@@ -1928,6 +1954,9 @@ impl Execution<'_> {
         } else {
             let mut world = client::materialize(&policy, plan, rows, labels, &classes).ok()?;
             inputs::apply_references(plan, &references, &did(&actor.0), &mut world, labels)?;
+            for (&relation, readers) in &lent {
+                readers.restrict(relation, &mut world, labels)?;
+            }
             world.issue_instance = Some(Id::from_bytes(instance));
             for (relation, id) in grouped_labels {
                 let value = labels
@@ -2108,6 +2137,9 @@ impl Execution<'_> {
                 }
                 for reference in references.values() {
                     admitted(&reference.label(&did(&actor.0))?)?;
+                }
+                for label in lent.values().flat_map(inputs::LentReaders::labels) {
+                    admitted(&label.clone().try_into().ok()?)?;
                 }
                 let fact = commonfabric_core_kernel::Atom::User(did(&person.0));
                 policy.access.facts.push(fact.clone());

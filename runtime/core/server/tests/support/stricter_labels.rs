@@ -437,7 +437,7 @@ async fn a_stricter_label_withdraws_the_value_from_open_pages() {
 
 /// An instance keeps the version that it was created with. The rows that it was
 /// given belong to the page, so it reads them with the label that the page's
-/// version declares now.
+/// version declares now, although its own version declares none.
 #[tokio::test]
 async fn a_stricter_label_closes_the_rows_that_a_page_gave_to_an_instance() {
     let mut shelf = Shelf::open(LENDER.into(), false).await;
@@ -514,7 +514,10 @@ async fn a_save_tells_that_a_rule_for_the_current_person_leaves_stored_rows_open
             r#"PerUser<Confidential<Default<string, "">, Owner>>"#,
         ),
     ];
-    let mut shelf = Shelf::start(&PLACES.map(|(_, _, page, _)| page).concat()).await;
+    // One page can hold only one search without a name.
+    let places = &PLACES[..6];
+    let page: String = places.iter().map(|(_, _, page, _)| *page).collect();
+    let mut shelf = Shelf::start(&page).await;
     let notices = shelf.restrict(&["Title", "Words"], &current).await;
     let named = ["title`", "text`"].map(|name| {
         let about = |notice: &&String| {
@@ -523,7 +526,7 @@ async fn a_save_tells_that_a_rule_for_the_current_person_leaves_stored_rows_open
         notices.iter().filter(about).count()
     });
     assert_eq!((notices.len(), named), (2, [1, 1]), "{notices:?}");
-    for (_, view, _, text) in PLACES {
+    for (_, view, _, text) in places {
         let open = shelf.shows(OTHER, None, view, text).await;
         assert!(open, "{text}");
     }
