@@ -2600,22 +2600,27 @@ fn a_call_reads_what_a_handler_returned_from_a_branch() {
 
 /// The type that a call names can list the same cases in another order.
 #[test]
-fn a_call_reads_a_text_or_a_record_that_a_handler_returned() {
-    for named in ["string | { size: number }", "{ size: number } | string"] {
-        let body = r#"const copyItem = copy(s);
-  return { addItem, copyItem, sent: s.items.map(item => once<NAMED>(copyItem, { name: item.name })) };"#
-            .replace("NAMED", named);
+fn a_call_reads_which_record_a_handler_returned() {
+    let (size, name) = (
+        r#"{ kind: "size"; size: number }"#,
+        r#"{ kind: "name"; name: string }"#,
+    );
+    for [first, second] in [[size, name], [name, size]] {
+        let body = format!(
+            "const copyItem = copy(s);
+  return {{ addItem, copyItem, sent: s.items.map(item => once<{first} | {second}>(copyItem, {{ name: item.name }})) }};"
+        );
         let report = rule_test(
             r#"const copy = handler<{ name: string }, State>(({ name }, s) => {
-  if (name === "fig") return { size: 3 };
-  return "no " + name;
+  if (name === "fig") return { kind: "size", size: 3 } as const;
+  return { kind: "name", name } as const;
 });"#,
             &body,
             r#"ada.sends(app.addItem, { name: "fig" }),
     ada.sends(app.addItem, { name: "plum" }),
-    ada.sees(app.sent, [{ pending: false, result: { size: 3 } }, { pending: false, result: "no plum" }])"#,
+    ada.sees(app.sent, [{ pending: false, result: { kind: "size", size: 3 } }, { pending: false, result: { kind: "name", name: "plum" } }])"#,
         );
-        assert_eq!(report.kind, ResultKind::Passed, "{named}: {report}");
+        assert_eq!(report.kind, ResultKind::Passed, "{first}: {report}");
     }
 }
 
