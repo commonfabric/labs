@@ -423,7 +423,14 @@ impl Machine<'_, '_, '_> {
                 .fields
                 .insert((key.clone(), field), value.clone());
         }
-        self.check_field_integrity(&definition.ty, &value.label)?;
+        if !self.has_integrity(definition.ty.requires_integrity, &value.label)? {
+            // A view goes on without a value that lacks its evidence (LABEL-92).
+            return if self.isolated {
+                self.withheld()
+            } else {
+                Err(Failure::read_refused())
+            };
+        }
         self.remember_representation(&value)?;
         let observed = self.operation_label()?;
         value.label = self.overwrite_label(&observed, &value.label)?;
@@ -609,14 +616,22 @@ impl Machine<'_, '_, '_> {
         requirement: Option<PolicyId>,
         label: &TimedLabel,
     ) -> Step<()> {
-        if let Some(requirement) = requirement {
-            self.operand(label)?;
-            self.branch_on()?;
-            if !self.meets_requirement(requirement, label)? {
-                return Err(Failure::read_refused());
-            }
+        if self.has_integrity(requirement, label)? {
+            Ok(())
+        } else {
+            Err(Failure::read_refused())
         }
-        Ok(())
+    }
+
+    /// Whether a value with this label has the integrity that a read requires.
+    /// The run then depends on the label, whatever the answer is.
+    fn has_integrity(&mut self, requirement: Option<PolicyId>, label: &TimedLabel) -> Step<bool> {
+        let Some(requirement) = requirement else {
+            return Ok(true);
+        };
+        self.operand(label)?;
+        self.branch_on()?;
+        self.meets_requirement(requirement, label)
     }
 
     fn principal(&mut self) -> Step<Text> {

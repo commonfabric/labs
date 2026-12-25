@@ -552,7 +552,9 @@ A field that a viewer may not read withholds only itself. The row and its other
 fields stay. In text the page says "Not shown to you". An attribute or a
 property of a component keeps its default, and a value computed from the field
 is withheld too. A child that receives the field as a prop is shown without it,
-in the same way. To show other words, ask for the field first:
+in the same way. A field whose type requires evidence with `RequiresIntegrity`
+is withheld in the same way from a viewer for whom its value does not carry it.
+To show other words, ask for the field first:
 `isRefused(item.price) ? "Ask Ana for the price" : item.price`. If the `filter`
 of a list needs the field, the whole view is unavailable. A list that the
 pattern passes to `listWithSkip` leaves out that row instead.

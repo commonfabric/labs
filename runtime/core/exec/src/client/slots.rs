@@ -495,6 +495,10 @@ impl<'a> Library<'a> {
             let mut fields = PlanTable::new();
             for (&field, value) in &row.fields {
                 let ty = &parent.relations[&key.relation].fields[&field].ty;
+                // A view withholds this value, so no member shows it.
+                if !crate::cfc::has_evidence(evaluator.world, ty, &value.label, labels)? {
+                    continue;
+                }
                 fields.insert(
                     field,
                     crate::cfc::project_field(

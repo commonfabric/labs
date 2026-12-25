@@ -518,8 +518,8 @@ export default pattern((s: PatternState<State>) => ({
 }
 
 /// Only the owner of a price and of the note may read them. The page, the row, its
-/// heading and the children stay for everyone else. The browser draws the first child, and the server the
-/// second one, because it takes a handler.
+/// heading and the children stay for everyone else. The browser draws the first
+/// child, and the server the second one, because it takes a handler.
 #[tokio::test]
 async fn a_withheld_field_leaves_the_rest_of_its_row_and_of_its_child() {
     let owner = socket::key(1).did().to_string();
@@ -684,6 +684,67 @@ export default pattern((s: PatternState<State>) => ({
         assert!(!app.receives(2, "ninety").await);
         app.shutdown().await;
     }
+}
+
+/// Two people write a row each, and a row's text requires its viewer as author. The
+/// other person's text is withheld alone (LABEL-92), as a list item and in a child.
+/// So is a stored field that nobody vouches for.
+#[tokio::test]
+async fn a_text_without_its_evidence_leaves_the_rest_of_its_row() {
+    let source = r#"
+import {
+  type AuthoredByCurrentUser, type CurrentPrincipal, type Default, handler, isRefused,
+  pattern, type PatternState, type PerSpace, type RequiresIntegrity, UI,
+  type WriteAuthorizedBy,
+} from "@commonfabric/pattern-language";
+type Author = readonly [{ kind: "authored-by"; subject: CurrentPrincipal }];
+type Own = RequiresIntegrity<AuthoredByCurrentUser<WriteAuthorizedBy<string, typeof add>>, Author>;
+interface Item { name: string; text: Own }
+interface State {
+  items: PerSpace<Default<Item[], []>>;
+  note: PerSpace<RequiresIntegrity<Default<string, "loose">, Author>>;
+}
+const add = handler<{ name: string }, Pick<State, "items">>(({ name }, s) => {
+  s.items.push({ name, text: `my ${name}` });
+});
+const Card = pattern((s: PatternState<{ item: Item }>) => ({
+  [UI]: <b>{s.item.name}: {s.item.text}</b>,
+}));
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <button onClick={() => add(s)({ name: "Pear" })}>Pear</button>
+    <button onClick={() => add(s)({ name: "Plum" })}>Plum</button>
+    <h2>{s.items.length} fruits</h2>
+    <h4>Note: {s.note}</h4>
+    <ul>{s.items.map((item) => <li>
+      <span>{item.name}</span><i title={item.text}>{item.text}</i>
+      {isRefused(item.text) && <strong>By somebody else</strong>}
+      <Card item={item} />
+    </li>)}</ul>
+  </main>,
+}));"#;
+    let mut app = Harness::everyone_writes(compile(source), &[1, 2]).await;
+    for (writer, name) in [(0, "Pear"), (1, "Plum")] {
+        let result = app.fire(writer, click(name)).await;
+        assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+    }
+    for viewer in [0, 1] {
+        app.reload(viewer).await;
+        let withheld = "Not shown to you";
+        let shown = |n: usize, own: &'static str| if n == viewer { own } else { withheld };
+        let (pear, plum) = (shown(0, "my Pear"), shown(1, "my Plum"));
+        let view = app.view(viewer);
+        assert_eq!(view.one("h2").text, "2 fruits");
+        assert_eq!(view.one("h4").text, format!("Note: {withheld}"));
+        assert_eq!(texts(view, "span"), ["Pear", "Plum"]);
+        assert_eq!(texts(view, "i"), [pear, plum]);
+        let cards = [format!("Pear: {pear}"), format!("Plum: {plum}")];
+        assert_eq!(texts(view, "b"), cards);
+        let titled = view.all("i").map(|i| i.attributes.contains_key("title"));
+        assert_eq!(titled.collect::<Vec<_>>(), [viewer == 0, viewer == 1]);
+        assert_eq!(view.all("strong").count(), 1);
+    }
+    app.shutdown().await;
 }
 
 /// A person edits a row that holds a price that only its owner may read. The
