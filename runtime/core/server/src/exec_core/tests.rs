@@ -1380,7 +1380,6 @@ fn a_withheld_outcome_does_not_say_that_a_value_is_not_kept() -> HostResult<()> 
         let mut row = empty(row, actor.principal.0, 0, &indexes);
         row.version = 1;
         row.fields.insert(0, Stored::Int(42));
-        row.fields.insert(1, Stored::Text(vec![b'a']));
         w.upsert(relation, &row)?;
         Ok(())
     })?;
