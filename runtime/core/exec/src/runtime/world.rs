@@ -513,14 +513,10 @@ pub struct World {
     /// reason `Syncing` marks one whose source is still loading or cannot be
     /// reached.
     pub member_unavailable: PlanTable<(Id, InterfaceId, Option<ExportFieldId>), Datum>,
-    /// Reader-scoped targets for parameterized queries, or why this reader gets
-    /// no answer, as in `member_unavailable`. The client receives
+    /// Reader-scoped targets for parameterized queries. The client receives
     /// the projected result, never a provider's private execution frame.
     #[cfg(not(target_arch = "wasm32"))]
-    pub member_queries: PlanTable<
-        (Id, InterfaceId),
-        PlanTable<crate::eval::member::Member, Result<Rc<crate::eval::member::QuerySource>, Datum>>,
-    >,
+    pub member_queries: PlanTable<(Id, InterfaceId), crate::eval::member::QuerySources>,
     /// Bind a list input to the same projected value as a direct field read.
     #[cfg(not(target_arch = "wasm32"))]
     pub member_arrays: PlanTable<InputId, ArraySource>,

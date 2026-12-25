@@ -865,7 +865,7 @@ async fn a_query_and_a_list_are_missing_alone_where_the_trail_ends() {
         <li>{ABSENT ? "nothing" : "asked "+CARD.title+", "+(isUnavailable(CARD.hit({of:"hit "})) ? "." : CARD.hit({of:"hit "}))}</li>
         <li>{ABSENT ? "nothing" : "answer "+CARD.hit({of:"hit "})}</li>
         <li>{ABSENT ? "nothing" : isUnavailable(CARD.names) ? "no list" : "a list"}</li>
-        <ul>{ABSENT ? null : CARD.names.map(row=><li>{"entry "+row.name}</li>)}</ul>"#
+        {ABSENT ? <li>nothing</li> : <ul>{CARD.names.map(row=><li>{"entry "+row.name}</li>)}</ul>}"#
             .replace("ABSENT", "CARD===undefined")
             .replace("CARD", card)
     };
@@ -919,7 +919,8 @@ export const Page = pattern((s:PatternState<State>)=>({
 }
 
 /// The same for cards that are bound when they are made. The last but one of the levels
-/// asks a wrapper on the last one, whose query comes from the level below.
+/// asks a wrapper on the last one, whose query comes from the level below. It keeps its
+/// title. What it exports of the answer is unavailable as a whole.
 #[tokio::test]
 async fn a_query_below_the_last_level_leaves_the_page_that_asks_for_it() {
     let source = r#"
@@ -941,7 +942,7 @@ export const Page = pattern((s:PatternState<{title:string}>)=>({
     let owner = &mut cards.owner;
     let step = source.replace("CARD", CARD).replace(
         "READ",
-        r#"(isUnavailable(s.card.finds) ? "." : s.card.finds)"#,
+        r#"s.card.title+(isUnavailable(s.card.finds) ? "." : s.card.finds)"#,
     );
     let step = pattern(owner, space, &step, 20).await;
     let ends = pattern(owner, space, ends, 21).await;
@@ -957,7 +958,7 @@ export const Page = pattern((s:PatternState<{title:string}>)=>({
     let guarded =
         r#"s.card.title+(isUnavailable(s.card.hit({of:"hit"})) ? "," : s.card.hit({of:"hit"}))"#;
     let open = r#"s.card.title+s.card.hit({of:"hit"})"#;
-    for (n, read, end) in [(30, guarded, "qw,"), (60, open, ".")] {
+    for (n, read) in [(30, guarded), (60, open)] {
         let asks = source.replace("CARD", answers).replace("READ", read);
         let asks = pattern(owner, space, &asks, n).await;
         let bindings = [("card", Value::Ref(wrapper.1)), title("q")];
@@ -971,7 +972,9 @@ export const Page = pattern((s:PatternState<{title:string}>)=>({
             app = instance(owner, space, &step, n + 2 + level as u8, &bindings).await;
         }
         let (_, page) = Tab::open(&cards.server, "levels", app, &step).await;
-        assert_eq!(times(&page, &format!("{}{end}", "a".repeat(MOST - 2))), 1);
+        // Each step shows its title, and the next one's before what that finds.
+        let shown = format!("{}q.", "aa".repeat(MOST - 2).split_off(1));
+        assert_eq!(times(&page, &shown), 1, "{read}");
         assert_eq!(times(&page, "end"), 1);
     }
 }
