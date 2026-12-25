@@ -31,7 +31,7 @@ use super::{
 use crate::{
     HostResult,
     exec_core::Retry,
-    http::socket::Request,
+    http::socket::{Request, event_reply},
     interconnect::WritePermit,
     protocol::{
         ClientMessage, Dictionaries, EventMessage, EventOutcome, FirstMessage, FrameMessage,
@@ -700,6 +700,16 @@ impl Peer {
                 .encode()
                 .expect("bounded unavailable outcome"),
         );
+    }
+
+    /// Refuses `event`, which did not run because its session has ended
+    /// (IDENT-20). The session sends this only if it lost its authority.
+    fn refuse_ended(&self, space: &SpaceId, event: &EventMessage) {
+        use crate::protocol::{Outcome, Reason, ReasonClass};
+        self.log_refusal(space, ReasonClass::Policy);
+        let reason = Reason::new(ReasonClass::Policy);
+        let reply = event_reply(&event.client_event_id, Outcome::Refused { reason });
+        self.send(reply.encode().expect("bounded policy outcome"));
     }
 
     /// Refuses a read, naming the bound it reached where one is given.
@@ -2004,7 +2014,10 @@ impl Shared {
                     Default::default(),
                 )
             } else {
-                Err("Session ended".into())
+                if let Request::View(ClientMessage::Event(event), _) = &request {
+                    peer.refuse_ended(&id, event);
+                }
+                Ok(())
             };
             let held = aside.lock().unwrap().take();
             match held {
