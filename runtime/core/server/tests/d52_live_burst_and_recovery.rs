@@ -2178,7 +2178,7 @@ async fn t_client_24_an_old_delivery_is_not_rebuilt_for_the_record_of_a_refusal(
 /// The state that the record of the press holds.
 fn recorded_state(dir: &Path) -> Vec<u8> {
     use commonfabric_core_store::{binding::Store, log::read_batch};
-    let data = dir.join("directory/data");
+    let data = dir.join("spaces/data");
     let file =
         commonfabric_core_server::directory::sharded_path(&data, id(10)).join("space.sqlite");
     let batch: u64 = rusqlite::Connection::open(&file)
