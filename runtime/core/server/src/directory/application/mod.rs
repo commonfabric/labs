@@ -597,6 +597,9 @@ impl Worker {
             rule_sources: None,
             #[cfg(test)]
             issue_time: self.issue_time,
+            trim_after: i64::MAX,
+            #[cfg(test)]
+            trim_time: None,
             #[cfg(test)]
             after_rule_read: None,
             #[cfg(test)]
