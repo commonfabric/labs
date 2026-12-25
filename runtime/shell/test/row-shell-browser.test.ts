@@ -355,14 +355,14 @@ type Cut =
 /**
  * Ends the page's connections one after the other as `cuts` says, and passes
  * the later ones to the server. The lists that this returns get the time at
- * which each connection opened, its socket, and the target instance of each
- * action that the page sent on any of them.
+ * which each connection opened, its socket, and the identifier and the target
+ * instance of each action that the page sent on any of them.
  */
 async function cutConnections(page: Page, cuts: Iterable<Cut> = []) {
   const next = cuts[Symbol.iterator]();
   const opened: number[] = [];
   const sockets: WebSocketRoute[] = [];
-  const actions: string[] = [];
+  const actions: { id: string; instance: string }[] = [];
   await page.routeWebSocket(/\/ws$/, (socket) => {
     opened.push(performance.now());
     sockets.push(socket);
@@ -373,7 +373,12 @@ async function cutConnections(page: Page, cuts: Iterable<Cut> = []) {
       if (ended) return;
       if (typeof bytes !== "string" && bytes[5] === 41) {
         const event = decodeSigned(new Uint8Array(bytes));
-        if (event.kind === "event") actions.push(event.target.instance.toHex());
+        if (event.kind === "event") {
+          actions.push({
+            id: event.clientEventId.toHex(),
+            instance: event.target.instance.toHex(),
+          });
+        }
       }
       server.send(bytes);
     });
@@ -667,9 +672,16 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         await item.waitFor();
         expect(await item.count()).toBe(1);
         expect(later.opened).toHaveLength(3);
+        // The letters go out again too if their answers had not arrived. Only
+        // the press is new, and nothing goes out twice.
         const instance = new URL(page.url()).pathname.split("cfrow1:")[1];
-        expect(later.actions.filter((target) => target === instance))
-          .toHaveLength(1);
+        const sent = (actions: typeof later.actions) =>
+          actions.filter((action) => action.instance === instance)
+            .map((action) => action.id);
+        const ids = sent(later.actions);
+        expect(new Set(ids).size).toBe(ids.length);
+        expect(new Set(ids).difference(new Set(sent(earlier.actions))).size)
+          .toBe(1);
       },
     );
   });

@@ -509,7 +509,8 @@ A template holds:
   its template.
 - **CLIENT-30.** An event binding's arguments are computed by the core from
   rows. The host supplies only what a person entered through a component's
-  handle. No closure from the pattern runs on the main thread.
+  handle. One event can carry arguments of both kinds. No closure from the
+  pattern runs on the main thread.
 - **CLIENT-134.** A template sets only the attributes listed for its
   element. Every element and component takes `class`, `id`, `role`, `slot`,
   `style`, `title`, `data-*` and `aria-*`, except `aria-activedescendant`,
