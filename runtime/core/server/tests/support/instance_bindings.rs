@@ -938,14 +938,16 @@ async fn a_call_fails_until_both_patterns_use_the_same_argument_names() {
     let hidden = connected.press(13).await;
     assert_eq!(refused(&hidden), Some(ReasonClass::NotFound), "{hidden:?}");
 
-    // The lock numbers the verbs of another pattern under a hash of what the
+    // The lock numbers another pattern and its verbs under a hash of what the
     // caller expects of it. The author confirms that the earlier numbers end.
     let page = connected.page.clone();
-    let expected = page.handlers.active.keys();
-    let retired = expected
-        .filter(|name| name.contains("interface:"))
-        .map(|name| LockEdit {
-            section: "handlers".into(),
+    let sections = [("handlers", &page.handlers), ("exports", &page.exports)];
+    let retired = sections
+        .iter()
+        .flat_map(|(section, names)| names.active.keys().map(move |name| (section, name)))
+        .filter(|(_, name)| name.contains("interface:"))
+        .map(|(section, name)| LockEdit {
+            section: section.to_string(),
             name: name.clone(),
             rename_to: None,
         })
@@ -985,7 +987,10 @@ async fn a_call_without_a_new_required_argument_fails() {
             "{author:string;from:string;to?:string}",
         )
         .replace("({from,to},s)", "({author,from,to},s)")
-        .replace("${from} to ${to}", "${author}: ${from} to ${to ?? 0}");
+        .replace(
+            "${from} to ${to}",
+            "${author}: ${from} to ${to ?? \"nobody\"}",
+        );
     let board = connected.board.clone();
     let notices = connected.save(&board, &signed, 5).await;
     assert!(
