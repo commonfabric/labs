@@ -505,11 +505,11 @@ export class DeviceIdentity {
       ...(core
         ? { clientKind: "engine" as const, core }
         : { clientKind: "row" as const }),
-      ...interactionFeatures([
-        ...understands,
-        "release-session",
-        ...(core ? ["called-values" as const] : []),
-      ]),
+      ...interactionFeatures(
+        [...understands, "release-session"],
+        undefined,
+        core,
+      ),
       clientNonce: clientNonce.slice(),
       signingKey: this.#key.publicKey,
       signature: proof,
