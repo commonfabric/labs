@@ -18,6 +18,8 @@ pub(crate) mod exports;
 mod member;
 pub(super) use member::Members;
 mod root;
+mod selected;
+use selected::{Selected, Wanted};
 mod subscription;
 use crate::exec_core::cursor;
 pub(crate) use cursor::prediction_windows;
@@ -569,12 +571,6 @@ pub(crate) fn owner(instance: [u8; 32], principal: [u8; 32], scope: Scope) -> [u
     }
 }
 
-/// Reads a single field of a stored row.
-type FieldOf<'a> = dyn Fn(u32) -> Option<commonfabric_core_store::schema::Value> + 'a;
-
-/// Selects a stored row by its header and single fields.
-type Wanted<'a> = dyn Fn(&commonfabric_core_store::image::Row, &FieldOf<'_>) -> bool + 'a;
-
 #[cfg(test)]
 thread_local! {
     /// The rows that this thread decoded from the image of a space.
@@ -954,37 +950,16 @@ impl Execution<'_> {
             })
             .transpose()
             .ok()?;
-        // Whether this read gets a row, by its header and single fields.
+        let selected = Selected {
+            plan,
+            instance,
+            principal,
+            partition,
+        };
         let belongs = |key: RelationKey,
                        row: &commonfabric_core_store::image::Row,
-                       field: &FieldOf<'_>|
-         -> bool {
-            use commonfabric_core_store::schema::Value;
-            let scope = plan.relations[&key.relation].scope;
-            let rule = plan.rules.get(&RuleId(key.relation.0));
-            // A private demand row has the instance owner and the full
-            // issuer identity in addition to its short partition number.
-            if row.partition != 0
-                && commonfabric_core_verify::upgrade::fixed_response(plan, key.relation)
-                && rule.is_some_and(|r| matches!(r.trigger, RuleTrigger::Demand { .. }))
-            {
-                return row.owner == instance
-                    && row.partition == partition
-                    && row.issuer == Some(principal);
-            }
-            let expected = match scope {
-                Scope::PerSpace => 0,
-                _ => partition,
-            };
-            if row.partition != expected {
-                return false;
-            }
-            // The state of a call can belong to the row that the call is for.
-            if rule.is_some_and(|r| matches!(r.principal, RulePrincipal::Writer { .. })) {
-                let is = |id, value: &[u8; 32]| field(id) == Some(Value::Bytes(value.to_vec()));
-                return is(0, &instance) && (scope == Scope::PerSpace || is(7, &principal));
-            }
-            owns(key.relation, row.owner)
+                       field: &selected::Field<'_>| {
+            selected.has(key.relation, &owns, row, field)
         };
         // The rows of a relation that `wanted` selects. The relation also has the
         // rows of every other instance of the pattern in this space, which are
