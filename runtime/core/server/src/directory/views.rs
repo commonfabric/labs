@@ -772,9 +772,10 @@ impl Live {
                 // The labels of the version on the main line apply here too
                 // (LIFE-100), so the page is unavailable without them.
                 if hash != row.plan {
-                    let bytes = self.core.executable_bytes(row.plan).ok().flatten()?;
+                    let bytes = self.core.executable_bytes(row.plan).ok().flatten();
                     let plans = &self.application.plans;
-                    if plans.declared_in_snapshot(row.plan, &bytes).is_none() {
+                    let declared = bytes.and_then(|b| plans.declared_in_snapshot(row.plan, &b));
+                    if declared.is_none() {
                         return Some(Err(row));
                     }
                 }

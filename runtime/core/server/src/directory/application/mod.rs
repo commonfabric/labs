@@ -16,6 +16,7 @@ mod event;
 pub(super) use event::calls::{Answer, Delivered, Delivery};
 pub(crate) mod exports;
 mod member;
+pub(crate) mod owner_readers;
 pub(super) use member::Members;
 mod root;
 mod subscription;
@@ -120,7 +121,7 @@ pub(super) struct Worker {
     pub watching: std::collections::BTreeSet<super::SpaceId>,
     pub remote_dependencies: RefCell<std::collections::BTreeSet<super::SpaceId>>,
     pub busy_sources: RefCell<std::collections::BTreeSet<super::SpaceId>>,
-    /// The providers that a space behind them blocked in the current turn.
+    /// The providers that a space behind them blocked for the current reads.
     pub blocked: RefCell<BTreeMap<super::SpaceId, Blocked>>,
     /// The spaces whose turns the callers of the current read hold,
     /// outermost first. Empty while this space reads for itself.
@@ -1063,27 +1064,24 @@ impl Execution<'_> {
                 bytes.and_then(|b| plans.declared_in_snapshot(hash, &b)),
             )
         };
-        // The readers that the plan of a relation's owner declares and the plan
-        // that this projection evaluates does not.
+        // The readers that the owner of a relation declares and the plan that this
+        // projection evaluates does not.
         let owner_readers = |snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
+                             store: &mut LabelStore,
                              owner: &commonfabric_core_store::instances::Instance,
                              relation| {
-            if owner.plan == installed.hash {
-                return commonfabric_core_store::binding::Result::Ok(None);
-            }
-            let readers = declared(snapshot, owner.plan)?
-                .map(|current| {
-                    let reader = did(&actor.0);
-                    inputs::OwnerReaders::resolve(
-                        snapshot, owner, relation, &reader, &store, &current, plan,
-                    )
-                })
-                .transpose()?
-                .flatten()
-                .ok_or(commonfabric_core_store::binding::Error::Format(
-                    "Unavailable declarations",
-                ))?;
-            Ok(Some(readers).filter(|readers| !readers.is_empty()))
+            let readers = owner_readers::OwnerReaders::resolve(
+                snapshot,
+                &self.application.plans,
+                owner,
+                relation,
+                (installed.hash, plan),
+                (&did(&actor.0), time),
+                store,
+            )?;
+            commonfabric_core_store::binding::Result::Ok(
+                Some(readers).filter(|readers| !readers.is_empty()),
+            )
         };
         let mut dependencies = std::collections::BTreeSet::new();
         let mut borrowed = std::collections::BTreeSet::new();
@@ -1108,7 +1106,8 @@ impl Execution<'_> {
                     if let Some(owner) = snapshot.instance(Id::from_bytes(instance))? {
                         for (&relation, def) in &plan.relations {
                             if def.scope != Scope::PerSession
-                                && let Some(readers) = owner_readers(snapshot, &owner, relation)?
+                                && let Some(readers) =
+                                    owner_readers(snapshot, &mut store, &owner, relation)?
                             {
                                 restricted.insert(relation, readers);
                             }
@@ -1281,7 +1280,8 @@ impl Execution<'_> {
                             dependencies.insert(id);
                             borrowed.insert(relation);
                             if let Some(owner) = snapshot.instance(Id::from_bytes(id))?
-                                && let Some(readers) = owner_readers(snapshot, &owner, relation)?
+                                && let Some(readers) =
+                                    owner_readers(snapshot, &mut store, &owner, relation)?
                             {
                                 restricted.insert(relation, readers);
                             }
@@ -1406,6 +1406,9 @@ impl Execution<'_> {
                 },
             )
         };
+        for readers in restricted.values() {
+            dependencies.extend(&readers.providers);
+        }
         let mut viewer_role = self.core.and_then(|c| c.role(actor));
         // A reference shows the role its session may use in the other space.
         if let (Some(Capture::Provider), Some(peer)) = (&self.capture, peer) {
@@ -1767,6 +1770,9 @@ impl Execution<'_> {
         } else {
             ProviderExpiry::plan(plan, policy.time)
         };
+        for readers in restricted.values() {
+            provider_expiry.include(ProviderExpiry::row(readers.expiry, policy.time));
+        }
         for row in &rows {
             provider_expiry.include(ProviderExpiry::row(row.row.expiry, policy.time));
             // Class validation already visits the loaded rows. Record only
@@ -2147,7 +2153,7 @@ impl Execution<'_> {
                 for reference in references.values() {
                     admitted(&reference.label(&did(&actor.0))?)?;
                 }
-                for label in restricted.values().flat_map(inputs::OwnerReaders::labels) {
+                for label in restricted.values().flat_map(|readers| readers.labels()) {
                     admitted(&label.clone().try_into().ok()?)?;
                 }
                 let fact = commonfabric_core_kernel::Atom::User(did(&person.0));

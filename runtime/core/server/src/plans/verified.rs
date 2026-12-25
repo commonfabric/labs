@@ -7,6 +7,7 @@
 
 use crate::{
     HostResult,
+    directory::application::owner_readers,
     exec_core::{cursor, lookups::Parts},
     http::PlanAssets,
 };
@@ -234,6 +235,8 @@ pub(crate) struct SpacePlans {
     /// because it covers the hashes of the imports.
     refused: RefCell<BTreeMap<PlanHash, PlanRejection>>,
     roots: RefCell<Roots>,
+    /// Rules that were looked up in earlier versions of a list's owner.
+    owners: RefCell<BTreeMap<owner_readers::Key, Arc<owner_readers::Rules>>>,
 }
 
 impl SpacePlans {
@@ -272,6 +275,20 @@ impl SpacePlans {
         used.retain(|_, plan| plan.strong_count() > 0);
         used.insert(hash, Arc::downgrade(&plan));
         plan
+    }
+
+    /// Returns the rules for `key`, and finds them the first time.
+    pub(crate) fn owner_rules<E>(
+        &self,
+        key: owner_readers::Key,
+        find: impl FnOnce() -> Result<owner_readers::Rules, E>,
+    ) -> Result<Arc<owner_readers::Rules>, E> {
+        if let Some(rules) = self.owners.borrow().get(&key) {
+            return Ok(rules.clone());
+        }
+        let rules = Arc::new(find()?);
+        self.owners.borrow_mut().insert(key, rules.clone());
+        Ok(rules)
     }
 
     /// Returns why this build cannot run a plan that the space has tried.
