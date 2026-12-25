@@ -3,9 +3,7 @@
 
 use super::{
     cross_space_verbs::holds,
-    instance_bindings::{
-        FieldSource, bind_input, instance, link, link_with, only_row, pattern, text,
-    },
+    instance_bindings::{FieldSource, bind_input, instance, link_with, only_row, pattern, text},
     observations::created,
     *,
 };
@@ -46,7 +44,7 @@ type State = {
     title: Principal[];
     note: Confidential<Default<string, "nothing">, readonly [UserRole<"title">]>;
     open: Default<string, "open text">;
-    items: Default<{name: Confidential<string, readonly [UserRole<"title">]>}[], []>;
+    items: {name: Confidential<string, readonly [UserRole<"title">]>}[];
 };
 const write = handler<void, State>((_, s) => { s.note = "the note"; });
 export const Page = pattern((s: PatternState<State>) => ({
@@ -231,16 +229,16 @@ async fn a_linked_role_without_readable_people_opens_nothing() {
     let list = People::new(&server, &mut ana, space, &[ANA], 30).await;
     let notes = pattern(&mut ana, space, NOTES, 40).await;
     let role = notes.exports.active["input:entry#Page.title"];
-    let made = link(&mut ana, space, &notes, list.field("hidden"), 41).await;
+    let items = || {
+        let input = notes.exports.active["input:entry#Page.items"];
+        [(input, given_row(&notes))]
+    };
+    let made = link_with(&mut ana, space, &notes, list.field("hidden"), 41, items()).await;
     let Outcome::Rejected { reason } = &made.replies[0].kind else {
         panic!("{made:?}")
     };
     assert_eq!(reason.detail(), Some(&Detail::Position(role)));
-    let items = [(
-        notes.exports.active["input:entry#Page.items"],
-        given_row(&notes),
-    )];
-    let made = link_with(&mut ana, space, &notes, list.field("title"), 42, items).await;
+    let made = link_with(&mut ana, space, &notes, list.field("title"), 42, items()).await;
     let app = (space.0, created(&made));
     invoke_unit(&mut ana, app, "write", 43).await;
     assert_eq!(readers(&server, app, &notes).await, [ANA]);
@@ -257,15 +255,15 @@ async fn a_linked_role_without_readable_people_opens_nothing() {
 /// Two lists of people, a value that each protects, and rows that the instance
 /// gets when it is made.
 const JOINED: &str = r#"
-import {pattern, UI, type Confidential, type Default, type PatternState, type Principal,
-    type UserRole} from "@commonfabric/pattern-language";
+import {pattern, UI, type Confidential, type PatternState, type Principal, type UserRole}
+    from "@commonfabric/pattern-language";
 type Item = {name: Confidential<string, readonly [UserRole<"title">]>};
 type State = {
     title: Principal[];
     editors: Principal[];
     note: Confidential<string, readonly [UserRole<"title">]>;
     plan: Confidential<string, readonly [UserRole<"editors">]>;
-    items: Default<Item[], []>;
+    items: Item[];
 };
 export const Page = pattern((s: PatternState<State>) => ({
     note: s.note, both: s.note + s.plan, items: s.items, [UI]: <p>{s.items.length}</p>
