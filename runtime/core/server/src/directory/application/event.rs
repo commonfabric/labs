@@ -3624,11 +3624,11 @@ impl Execution<'_> {
             })?;
         }
         let staged_labels = std::cell::RefCell::new(Vec::new());
-        // Numbers a label that the space has not stored before, for example
-        // because the value comes from another space. It is installed with the row
-        // and the consumed gesture. A client states no label: this one comes from
-        // stored labels, the event's evidence and the settings of a service. The
-        // executor has checked what a written field requires.
+        // Numbers a label, also one that the space has not stored before, for
+        // example because the value comes from another space. A client states no
+        // label: this one comes from stored labels, the event's evidence and the
+        // settings of a service. The executor has checked what a written field
+        // requires.
         let stage = |shape: &commonfabric_core_kernel::FactoredLabel| {
             if let Some(id) = classes.find_class(shape) {
                 return Ok(id);
