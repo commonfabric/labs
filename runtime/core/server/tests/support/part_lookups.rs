@@ -770,6 +770,7 @@ async fn a_part_shows_what_an_instance_without_a_page_computes() {
             "Hello nobody",
         ),
     ];
+    let mut failed = vec![];
     for (n, (content, before, after, others)) in pages.into_iter().enumerate() {
         let n = 10 * n as u8 + 20;
         let created = ["shared", "private_"].into_iter().zip(["name", "mine"]);
@@ -782,26 +783,38 @@ async fn a_part_shows_what_an_instance_without_a_page_computes() {
              return {{rename:rename(s),own:own(s),hire:hire(s),[UI]:<main>{content}</main>}};}});\
              export default Page;"
         );
-        let lock = pattern(&mut owner, space, &source, n).await;
-        let app = instance(&mut owner, space, &lock, n + 1, &[]).await;
-        let (mut tab, first) = Tab::open(&server, content, app, &lock).await;
-        assert_eq!(times(&first, before), 1, "{content}");
-        let verb = if content.contains("people") {
-            "hire"
-        } else if content.contains("private_") {
-            "own"
-        } else {
-            "rename"
-        };
-        let name = Argument::Text("Eve".into());
-        call(&mut owner, app, verb, n + 2, vec![("name", name)]).await;
-        tab.follow(content, vec![after]).await;
+        println!("Page {content}");
+        let page = async {
+            let lock = pattern(&mut owner, space, &source, n).await;
+            let app = instance(&mut owner, space, &lock, n + 1, &[]).await;
+            let (mut tab, first) = Tab::open(&server, content, app, &lock).await;
+            assert_eq!(times(&first, before), 1, "{content}");
+            let verb = if content.contains("people") {
+                "hire"
+            } else if content.contains("private_") {
+                "own"
+            } else {
+                "rename"
+            };
+            let name = Argument::Text("Eve".into());
+            call(&mut owner, app, verb, n + 2, vec![("name", name)]).await;
+            tab.follow(content, vec![after]).await;
 
-        let url = format!("ws://{}/ws", server.addr);
-        let socket = socket::authenticate_url(url, 2).await;
-        let (_, first) = Tab::show(socket, content, app, &lock).await;
-        assert_eq!(times(&first, others), 1, "{content}");
+            let url = format!("ws://{}/ws", server.addr);
+            let socket = socket::authenticate_url(url, 2).await;
+            let (_, first) = Tab::show(socket, content, app, &lock).await;
+            assert_eq!(times(&first, others), 1, "{content}");
+        };
+        if attempt(page).await.is_err() {
+            failed.push(content);
+        }
     }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// Reports a panic, so that a test can go on with its next page.
+async fn attempt<T>(page: impl Future<Output = T>) -> std::thread::Result<T> {
+    futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(page)).await
 }
 
 /// A link that a person may not follow does not take the rest of such a page away.
@@ -815,24 +828,45 @@ async fn a_private_link_beside_an_instance_without_a_page_withholds_only_itself(
     let link = r#"link:Confidential<Default<string,"mailto:hidden@example.org">,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}]>"#
         .replace("OWNER", &did(&id(1)));
     let greeting = GREETING.replace("type Default,", "type Confidential,type Default,");
-    let source = format!(
-        "{greeting}export const Page = pattern((s:PatternState<{{name:Default<string,\"Ada\">;{link}}}>)=>{{\
-         const greeting = Greeting({{name:s.name}});\
-         return {{[UI]:<main><Shown greeting={{greeting}}/><a href={{s.link}}>Link</a></main>}};}});\
-         export default Page;"
-    );
-    let lock = pattern(&mut owner, space, &source, 20).await;
-    let app = instance(&mut owner, space, &lock, 21, &[]).await;
     let address = "hidden@example.org";
-    for (person, followed) in [(1, true), (2, false)] {
-        let url = format!("ws://{}/ws", server.addr);
-        let socket = socket::authenticate_url(url, person).await;
-        let (_, first) = Tab::show(socket, "a private link", app, &lock).await;
-        assert_eq!(times(&first, "Hello Ada"), 1, "{person}");
-        let mut parts = first.windows(address.len());
-        let found = paints(&first, address) || parts.any(|part| part == address.as_bytes());
-        assert_eq!(found, followed, "{person}");
+    let mut failed = vec![];
+    for (n, content) in [
+        "<a href={s.link}>Link</a><p>Hello {s.name}</p>",
+        "<Shown greeting={greeting}/>",
+        "<Shown greeting={greeting}/><a href={s.link}>Link</a>",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let n = 10 * n as u8 + 20;
+        let created = match content.contains("{greeting}") {
+            true => "const greeting = Greeting({name:s.name});",
+            false => "",
+        };
+        let source = format!(
+            "{greeting}export const Page = pattern((s:PatternState<{{name:Default<string,\"Ada\">;{link}}}>)=>{{\
+             {created}return {{[UI]:<main>{content}</main>}};}});\
+             export default Page;"
+        );
+        let lock = pattern(&mut owner, space, &source, n).await;
+        let app = instance(&mut owner, space, &lock, n + 1, &[]).await;
+        for person in [1, 2] {
+            println!("Page {content} for {person}");
+            let page = async {
+                let url = format!("ws://{}/ws", server.addr);
+                let socket = socket::authenticate_url(url, person).await;
+                let (_, first) = Tab::show(socket, "a private link", app, &lock).await;
+                assert_eq!(times(&first, "Ada"), 1);
+                let mut parts = first.windows(address.len());
+                let found = paints(&first, address) || parts.any(|part| part == address.as_bytes());
+                assert_eq!(found, person == 1 && content.contains("link"));
+            };
+            if attempt(page).await.is_err() {
+                failed.push((content, person));
+            }
+        }
     }
+    assert!(failed.is_empty(), "{failed:#?}");
 }
 
 /// The server reads the instances of a space for such a page. The identity of the
