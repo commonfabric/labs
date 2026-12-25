@@ -2315,6 +2315,28 @@ export default pattern((s:PatternState<{}>)=>{
 }
 
 #[test]
+fn an_instance_that_only_gives_values_goes_to_one_part() {
+    let source = request(
+        r#"
+import {pattern,UI,type InstanceRef,type JSX,type PatternState} from '@commonfabric/pattern-language';
+type Given={scale:InstanceRef<{result:number;[UI]?:JSX.Element}>};
+const Scale=pattern((s:PatternState<{by:number}>)=>({result:s.by*2}));
+const Shown=pattern((s:PatternState<Given>)=>({[UI]:<p>{s.scale.result}</p>}));
+const Other=pattern((s:PatternState<Given>)=>({[UI]:<b>{s.scale.result}</b>}));
+export default pattern((s:PatternState<{}>)=>{
+    const scale=Scale({by:3});
+    return {[UI]:<div><Shown scale={scale}/><Other scale={scale}/></div>};
+});
+"#,
+    );
+    refused_with(
+        &source,
+        "Create another instance for another part",
+        "two parts",
+    );
+}
+
+#[test]
 fn a_value_library_is_refused_in_an_outside_function_and_in_another_library() {
     let function = "function other(by:number):number{ return Scale({by}).result; }";
     let library =
