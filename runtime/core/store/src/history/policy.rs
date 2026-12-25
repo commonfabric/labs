@@ -593,9 +593,13 @@ impl Policy {
             let shape = if let Action::Restore(_, later) = action {
                 row.key_label(later.index_keys(index), resolve)
             } else {
-                let declaring = self.declarations.having(store, plan, relation, |def| {
-                    !matches!(index, Index::Declared(id) if !def.indexes.contains_key(&SearchIndexId(id)))
-                })?;
+                let declaring = match index {
+                    Index::Declared(id) => {
+                        let index = SearchIndexId(id);
+                        self.declarations.ordering(store, plan, relation, index)?
+                    }
+                    _ => plan,
+                };
                 let def = &self.declarations.plan(declaring).relations[&relation.relation];
                 row.index_label(def, index, resolve)
             };
