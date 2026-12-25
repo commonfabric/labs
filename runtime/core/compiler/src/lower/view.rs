@@ -163,7 +163,7 @@ impl<'a> Lower<'a, '_> {
         if let Some(c) = call {
             for (field, value) in self.event_expressions(f, interface, verb, c)? {
                 let want = self.read_type(&fields[&field]);
-                let argument = match self.sent(f, value) {
+                let argument = match self.sent(f, value, &fields[&field])? {
                     Some(sent) => sent,
                     None => EventArgument::Column {
                         field: p.column(self.expected(f, value, want)?),
@@ -396,13 +396,27 @@ impl<'a> Lower<'a, '_> {
     }
 
     /// The argument that holds a value which the event arrow takes from its event.
-    fn sent(&self, f: &Frame, value: &Expression) -> Option<EventArgument> {
+    fn sent(
+        &self,
+        f: &Frame,
+        value: &Expression,
+        field: &FieldType,
+    ) -> Result<Option<EventArgument>> {
         let span = value.span();
         let place = (f.file.clone(), span.start, span.end);
-        let name = self.graph.facts.event_values.get(&place)?;
-        Some(EventArgument::Payload {
+        let Some(name) = self.graph.facts.event_values.get(&place) else {
+            return Ok(None);
+        };
+        let ty = &self.plan.types[field.ty.0 as usize];
+        if field.optional && matches!(ty, TypeDef::Array { .. } | TypeDef::Principal) {
+            return Err(f.fail(
+                "the handler's field for a file or a person has a value in every event, so write \
+                 it without `?`",
+            ));
+        }
+        Ok(Some(EventArgument::Payload {
             name: name.as_str().into(),
-        })
+        }))
     }
 
     /// A direct event binding uses the same local write path as a handler.
@@ -591,7 +605,7 @@ impl<'a> Lower<'a, '_> {
                             as u32,
                     );
                     let want = self.read_type(&fields[&id]);
-                    let argument = match self.sent(f, &prop.value) {
+                    let argument = match self.sent(f, &prop.value, &fields[&id])? {
                         Some(sent) => sent,
                         None => EventArgument::Column {
                             field: p.column(self.expected(f, &prop.value, want)?),
@@ -681,17 +695,7 @@ impl<'a> Lower<'a, '_> {
                     else {
                         return Err(f.fail("invalid event row"));
                     };
-                    if let Some(sent) = self.sent(f, &prop.value) {
-                        let field = &fields[&id];
-                        let ty = &self.plan.types[field.ty.0 as usize];
-                        if field.optional
-                            && matches!(ty, TypeDef::Array { .. } | TypeDef::Principal)
-                        {
-                            return Err(f.fail(
-                                "the handler's field for a file or a person has a value in every \
-                                 event, so write it without `?`",
-                            ));
-                        }
+                    if let Some(sent) = self.sent(f, &prop.value, &fields[&id])? {
                         if arguments.insert(id, sent).is_some() {
                             return Err(f.fail("duplicate event field"));
                         }
