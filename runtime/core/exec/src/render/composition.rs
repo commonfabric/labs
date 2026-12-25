@@ -468,19 +468,21 @@ impl Frame<'_> {
         };
         let verified = child.installed.verified();
         let plan = verified.executable();
-        if matches!(slot, Slot::Application(..)) {
-            for id in crate::eval::optional_inputs(plan) {
-                if !inputs.contains_key(&id) && !child.world.inputs.contains_key(&id) {
-                    let absent = Datum::new(Value::Undefined, self.labels.public());
-                    inputs.insert(id, absent);
-                }
-            }
-        }
         // A value below what the child requires is a failed input (LABEL-92). That
-        // holds for `undefined` too, whether the page gives it or not.
+        // holds for `undefined` too, but not for an input that the page leaves out.
         if !cfc::meets_requirements(plan, &child.world.integrity, &inputs, self.labels) {
             self.clear(&address, old);
             return Ok(());
+        }
+        let mut left_out = PlanKeys::new();
+        if matches!(slot, Slot::Application(..)) {
+            left_out.extend(
+                crate::eval::optional_inputs(plan)
+                    .filter(|id| !inputs.contains_key(id) && !child.world.inputs.contains_key(id)),
+            );
+            for &id in &left_out {
+                inputs.insert(id, Datum::new(Value::Undefined, self.labels.public()));
+            }
         }
         let mut scalar = None;
         let view = match slot {
@@ -599,6 +601,9 @@ impl Frame<'_> {
                 display: request.display.clone(),
             };
             let mut world = std::borrow::Cow::Borrowed(child.world);
+            if world.left_out != left_out {
+                world.to_mut().left_out = left_out;
+            }
             for (id, datum) in inputs.iter_mut() {
                 let input = plan.inputs.get(id).ok_or(Refusal::InvalidInput)?;
                 *datum = crate::eval::with_presence(plan, input.ty, datum.clone());

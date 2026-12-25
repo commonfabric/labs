@@ -71,7 +71,7 @@ fn an_optional_input_of_a_reference_takes_a_literal() {
 
 #[test]
 fn an_optional_input_of_a_named_pattern_takes_a_literal() {
-    accepted(&request(
+    linked(&request(
         r#"import { pattern, type PatternState, UI } from "@commonfabric/pattern-language";
 const Part = pattern((s: PatternState<{ tone?: "calm" | "loud" }>) => ({ [UI]: <p>{s.tone ?? "none"}</p> }));
 export default pattern((_: PatternState<{}>) => ({ [UI]: <main><Part tone="loud" /></main> }));"#,

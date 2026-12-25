@@ -28,10 +28,13 @@ const Mine = pattern((s:PatternState<{{text:RequiresIntegrity<string,Author>}}>)
 const Subjects = pattern((s:PatternState<{{text:RequiresIntegrity<string,Subject>}}>)=>({{[UI]:<p>{{`subject ${{s.text}}`}}</p>}}));
 const Supplied = pattern((s:PatternState<{{text?:RequiresIntegrity<string,Author>}}>)=>({{[UI]:<p>{{`given ${{s.text ?? "none"}}`}}</p>}}));
 const Omitted = pattern((s:PatternState<{{text?:RequiresIntegrity<string,Author>}}>)=>({{[UI]:<p>{{`omitted ${{s.text ?? "none"}}`}}</p>}}));
+const Listed = pattern((s:PatternState<{{words?:RequiresIntegrity<string[],Author>}}>)=>({{[UI]:<ul><li>listed</li>{{s.words!==undefined && s.words.map(word=><li>{{word}}</li>)}}</ul>}}));
+const Outer = pattern((s:PatternState<{{text?:RequiresIntegrity<string,Author>}}>)=>({{[UI]:<section><p>{{`outer ${{s.text ?? "none"}}`}}</p><Supplied text={{s.text}}/></section>}}));
 type State = {{
     text:AuthoredByCurrentUser<WriteAuthorizedBy<Default<string,"empty">,typeof write>>;
     secret:Private;
     note:RequiresIntegrity<Default<string,"">,Author>;
+    blank?:string;
     kinds:Default<{{kind:Kind}}[],[]>;
 }};
 const write = handler<{{text:string}},Pick<State,"text">>(({{text}},s)=>{{s.text=text;}});
@@ -150,8 +153,8 @@ type State = {{item:InstanceRef<{{[UI]:JSX.Element}}>}};
 export const Page = pattern((s:PatternState<State>)=>({{[UI]:<main><i>Around</i>{{s.item}}</main>}}));"#
     );
     for (n, added) in [(1, ""), (11, ADDED)] {
-        let parts =
-            "<Mine text={s.text}/><Subjects text={s.text}/><Supplied text={s.text}/><Omitted/>";
+        let parts = "<Mine text={s.text}/><Subjects text={s.text}/><Supplied text={s.text}/>\
+            <Omitted/><Listed/><Outer/>";
         let source = page(parts, added);
         let lock = save_with(&mut owner, space, &source, n, lineage(n)).await;
         let app = instance(&mut owner, space, &lock, n + 1, &[]).await;
@@ -168,11 +171,46 @@ export const Page = pattern((s:PatternState<State>)=>({{[UI]:<main><i>Around</i>
                 "subject written",
                 "given written",
                 "omitted none",
+                "listed",
+                "outer none",
+                // `Outer` passes its input on, so that part requires something.
+                "given none",
             ];
             assert_eq!(
                 texts.map(|text| paints(&shown, text)),
-                [outside, true, true, false, true, false],
+                [outside, true, true, false, true, true, true, true, false],
                 "{added}"
+            );
+        }
+    }
+}
+
+/// A page gives its part a value also where that value is `undefined`. Only an
+/// input that the source of the page leaves out needs no integrity.
+#[tokio::test]
+async fn a_given_undefined_does_not_meet_a_requirement() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let given = [
+        "s.blank",
+        "undefined",
+        r#"s.text==="other" ? s.text : undefined"#,
+    ];
+    for (n, value) in given.into_iter().enumerate() {
+        // The browser composes the first page, and the server the second one.
+        for (m, added) in ["", ADDED].into_iter().enumerate() {
+            let n = 10 * (2 * n + m) as u8 + 1;
+            let parts = format!("<Omitted/><Supplied text={{{value}}}/>");
+            let source = page(&parts, added);
+            let lock = save_with(&mut owner, space, &source, n, lineage(n)).await;
+            let app = instance(&mut owner, space, &lock, n + 1, &[]).await;
+            let (_, shown) = Tab::open(&server, "Page", app, &lock).await;
+            let texts = ["page empty", "omitted none", "given"];
+            assert_eq!(
+                texts.map(|text| paints(&shown, text)),
+                [true, true, false],
+                "{value}, {added}"
             );
         }
     }

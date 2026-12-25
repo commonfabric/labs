@@ -784,9 +784,7 @@ ends.
   through a reorder
   ([Data model](05-data-model.md#state-owned-by-a-row)). An input whose type
   includes `undefined` can be left out. The pattern then reads it as
-  `undefined`, unless it looks the input up or keeps it for its viewer. An
-  input that requires integrity (LANG-91) lacks it also when it is left out,
-  so nothing is shown at the position.
+  `undefined`, unless it looks the input up or keeps it for its viewer.
 - **LANG-55.** An element name that resolves to none of a known component,
   a pattern, a pattern reference (LANG-89), and a member of a collection
   of instances (LANG-84) is a compile error.
@@ -1134,7 +1132,9 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   `RequiresIntegrity<Kind, Reviewed>[]` under `skip` holds the reviewed
   kinds only. A pattern that a view applies shows nothing at its position
   where the view gives its input a value without `R`, and the rest of the
-  view is shown. `hasIntegrity<R>(value)` is the guard for a reader that
+  view is shown. `undefined` is such a value where the view gives it. An
+  input that the view leaves out (LANG-54) has no value, so the pattern is
+  shown and reads `undefined`, which carries no integrity. `hasIntegrity<R>(value)` is the guard for a reader that
   wants both cases: it is true when the value carries `R`, and where it is
   true the value's type is `Integrity<T, R>`. Its spelling is a
   placeholder. This requirement is proposed with LABEL-92.

@@ -501,15 +501,9 @@ fn mount(
                 }
                 return None;
             };
-            for id in optional_inputs(&child) {
-                if !captures.contains_key(&id) {
-                    let absent = || Datum::new(Value::Undefined, labels.public());
-                    values.entry(id).or_insert_with(absent);
-                }
-            }
             // A position whose child has a failed input shows nothing (LANG-92).
             // A value below what the child requires is one (LABEL-92). That holds
-            // for `undefined` too, whether the page gives it or not.
+            // for `undefined` too, but not for an input that the page leaves out.
             let own = match parts.policies.entry(hash) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
@@ -521,6 +515,12 @@ fn mount(
                 || !meets_requirements(&child, own.floors(), &values, labels)
             {
                 return Some(());
+            }
+            let left_out = optional_inputs(&child)
+                .filter(|id| !captures.contains_key(id) && !values.contains_key(id))
+                .collect::<PlanKeys<_>>();
+            for &id in &left_out {
+                values.insert(id, Datum::new(Value::Undefined, labels.public()));
             }
             let open = lookups::open(&child, |id| {
                 captures.contains_key(id) || values.contains_key(id)
@@ -571,12 +571,13 @@ fn mount(
             looks_up = !matches!(part.found, Found::Nothing);
             let captured = (values, relations);
             let world = application(eval, (&part.found, own), &child, row.id, captured, labels);
-            let Some(world) = world else {
+            let Some(mut world) = world else {
                 if matches!(site.target, SubPlanTarget::Reference { .. }) {
                     return Some(());
                 }
                 return None;
             };
+            world.left_out = left_out;
             // A lookup that fails empties only its own part (LANG-92).
             if matches!(part.found, Found::Failed) {
                 return Some(());
@@ -1006,6 +1007,7 @@ pub(crate) fn captured_world(
         text: parent.text.clone(),
         wishes: parent.wishes.clone(),
         inputs: Default::default(),
+        left_out: Default::default(),
         embeddings: parent.embeddings.clone(),
         partitions: parent.partitions.clone(),
         policies: Default::default(),
