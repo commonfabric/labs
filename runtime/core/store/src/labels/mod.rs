@@ -18,8 +18,8 @@ use commonfabric_core_ir::plan::{
     AtomParameter, CodecError, IntegrityExpr, LineageId, PolicyDef, PolicyId, atom_kind,
 };
 use commonfabric_core_kernel::{
-    Atom, FactoredLabel, KernelFault, Label, LabelDictionary, LabelId, MemoPosition, TimedLabel,
-    decisions::can_update_store_label,
+    Atom, Clearance, FactoredLabel, KernelFault, Label, LabelDictionary, LabelId, MemoPosition,
+    Recipient, TimedLabel, decisions::can_update_store_label,
 };
 use rusqlite::{params, types::ValueRef};
 
@@ -615,6 +615,16 @@ impl LabelStore {
     /// Checks writer-fit with the store's kernel dictionary and memo position.
     pub fn can_write(&mut self, source: &TimedLabel, destination: &TimedLabel) -> Result<bool> {
         Ok(self.dictionary.can_write_ids(source, destination)?)
+    }
+
+    /// Checks whether a request of this person may carry the value to a service.
+    pub fn may_send(
+        &mut self,
+        asking: &Clearance,
+        value: &TimedLabel,
+        to: Recipient,
+    ) -> commonfabric_core_kernel::Checked {
+        self.dictionary.may_send(asking, value, to)
     }
 
     /// Returns the currently declared policies.

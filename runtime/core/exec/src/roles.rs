@@ -29,6 +29,21 @@ impl SpaceRoles {
     pub fn new(members: &Members) -> Self {
         Self(members.clone())
     }
+
+    /// For whom the requests of this person count in the space `space`. A new key
+    /// costs nothing, so everybody without an entry of their own counts as one
+    /// person, who has the identifier of the space.
+    pub fn payer(&self, space: [u8; 32], person: PrincipalId) -> PrincipalId {
+        let listed = self.0.get(Subject::Principal(person)).is_some();
+        if listed { person } else { PrincipalId(space) }
+    }
+
+    /// Whether everybody may read the space.
+    pub fn everyone_reads(&self) -> bool {
+        self.0
+            .get(Subject::Everyone)
+            .is_some_and(|member| member.role.can_read())
+    }
 }
 
 /// Resolves both entries under the same read lock. An empty or fenced

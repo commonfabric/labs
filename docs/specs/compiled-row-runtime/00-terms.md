@@ -336,8 +336,8 @@ defined once, here or in the module that owns it, and the module is named.
 
 ## The outside
 
-- **Sink.** A named destination outside the engine, with a ceiling on what
-  may be sent to it.
+- **Sink.** A named destination outside the engine, with a recipient, which
+  decides what a person may send to it.
 - **Connector.** Code outside patterns that holds a credential or waits on a
   network, reached through a sink.
 - **Effect request.** A row that asks a sink to do something. Its response

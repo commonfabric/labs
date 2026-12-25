@@ -12,7 +12,7 @@ use commonfabric_core_exec::{
     outbox::{Failure, OutboxResponse, derived::*},
 };
 use commonfabric_core_ir::plan::{ExecutablePlan, decode_executable};
-use commonfabric_core_kernel::make_principal;
+use commonfabric_core_kernel::{Clearance, Recipient, make_principal};
 use commonfabric_core_server::{
     auth::hex,
     connectors::model::{ModelConnector, ModelRequest},
@@ -49,6 +49,15 @@ fn reader(session: u64) -> Demand {
     }
 }
 
+fn clearance(now: u64, facts: &[commonfabric_core_kernel::Atom]) -> Clearance {
+    Clearance::new(&make_principal(now / 1000, facts), &[], Default::default())
+}
+
+const ASKING: Asking = Asking {
+    person: USER,
+    payer: USER,
+};
+
 struct Title {
     site: Site,
     hash: Id,
@@ -69,7 +78,7 @@ impl Title {
                 out,
                 reader(session),
                 class,
-                &make_principal(now / 1000, &[team(), private()]),
+                &clearance(now, &[team(), private()]),
                 now,
             )
             .unwrap()
@@ -91,8 +100,6 @@ pub async fn run(root: &Path, connector: &mut ModelConnector, approved: &mut Vec
         sink_id: SINK,
         parameters: b"small".to_vec(),
         allow_demand: true,
-        payer: Some(PayerConfig::Viewer),
-        grant: GRANT,
         expires_at_ms: 1_000_000,
         debounce_ms: 0,
         max_requests: 8,
@@ -117,7 +124,7 @@ pub async fn run(root: &Path, connector: &mut ModelConnector, approved: &mut Vec
     );
     title
         .rule
-        .demand(reader(3), USER, PRIVATE, payload.clone(), 1);
+        .demand(reader(3), ASKING, PRIVATE, payload.clone(), 1);
     assert!(title.fire(&mut out, 1).outbox.is_empty());
     assert!(matches!(
         title.read(&out, 3, PRIVATE, 1),
@@ -133,7 +140,7 @@ pub async fn run(root: &Path, connector: &mut ModelConnector, approved: &mut Vec
         for session in [1, 2] {
             title
                 .rule
-                .demand(reader(session), USER, class, payload.clone(), now);
+                .demand(reader(session), ASKING, class, payload.clone(), now);
         }
         assert!(title.read(&out, 1, class, now).is_none());
         let report = title.fire(&mut out, now as i64);
@@ -182,10 +189,11 @@ pub async fn run(root: &Path, connector: &mut ModelConnector, approved: &mut Vec
             serde_json::from_slice::<Value>(&payload_bytes).unwrap(),
             json!({"title":"Monday Plumbing"})
         );
-        assert_eq!(response_label.integrity, model().integrity);
-        assert_eq!(response_label, stored.binding.response_label);
+        assert_eq!(response_label.integrity(), model().integrity);
+        let asked = &stored.binding.response_label.confidentiality;
+        assert_eq!(response_label.confidentiality(), asked);
         assert!(title.read(&out, 1, PRIVATE, now).is_none());
-        let public = make_principal(now / 1000, &[]);
+        let public = clearance(now, &[]);
         let visible = title
             .rule
             .read(&out, reader(2), class, &public, now)
@@ -197,11 +205,12 @@ pub async fn run(root: &Path, connector: &mut ModelConnector, approved: &mut Vec
     }
     let id = title.fire(&mut out, 120_000).outbox[0].idempotency_key;
     let mut d = dispatcher(out);
-    d.sinks_mut().get_mut(&SINK).unwrap().ceiling.clear();
+    // The operator says now that others can read what the service gets.
+    d.sinks_mut().get_mut(&SINK).unwrap().recipient = Recipient::Everyone;
     d.dispatch(connector, 120_000).unwrap();
     assert_eq!(
         d.outbox().response(id).unwrap().unwrap().response,
-        OutboxResponse::Error(Failure::Denied)
+        OutboxResponse::Error(Failure::Canceled)
     );
     assert_eq!(d.outbox().request(id).unwrap().unwrap().attempt, 0);
     json!({

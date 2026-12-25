@@ -1,6 +1,8 @@
 //! Executes one authenticated step against the preceding committed snapshot.
 
 use super::*;
+#[cfg(test)]
+use commonfabric_core_exec::runtime::{Destination, WritePolicy};
 use commonfabric_core_exec::{
     Refusal,
     cfc::{self, Session, resolve_readers},
@@ -9,7 +11,7 @@ use commonfabric_core_exec::{
     eval::{self, EventOrigin, OutputRow, QueryBindings},
     firing::Outcome,
     runtime::{
-        Change, Destination, WritePolicy, apply_rows,
+        Change, apply_rows,
         collaborative::{Address, TextWrite, durable},
     },
 };
@@ -662,7 +664,12 @@ impl Runner<'_> {
                         } else {
                             row.owner == owner(instance.id, who, def.scope)
                         };
-                        if belongs && row.partition == partition(def.scope, partition_id) {
+                        // An answer that one person may read is in the
+                        // partition of that person, whatever its scope.
+                        let answers = plan.reply(RuleId(relation.0)).is_some();
+                        let of_reader = answers && row.partition == partition_id;
+                        let loaded = row.partition == partition(def.scope, partition_id);
+                        if belongs && (loaded || of_reader) {
                             rows.push(client::ConfirmedRow {
                                 relation,
                                 row: row.into(),
@@ -1589,13 +1596,9 @@ impl Runner<'_> {
         let plan = instance.plan.verified();
         Frame::prepare_creations(&plan, &mut snap.world, &mut self.labels).map_err(debug)?;
         for id in plan.effects.keys() {
-            snap.world.destinations.insert(
-                Destination::Effect(*id),
-                WritePolicy {
-                    ceiling: self.labels.public(),
-                    integrity: None,
-                },
-            );
+            snap.world
+                .services
+                .insert(*id, commonfabric_core_kernel::Recipient::Service);
         }
         let principal = self.actors[self.session_principals[actor]]
             .session
@@ -1941,7 +1944,8 @@ impl Runner<'_> {
                             return Ok(refused(reason));
                         }
                     };
-                    sends.push((*id, bytes, label, staged.label.clone()));
+                    let label = self.labels.join_ids(&label, &staged.label).map_err(debug)?;
+                    sends.push((*id, bytes, label));
                     continue;
                 }
                 Change::Enqueue(id, payload) => {
@@ -1950,7 +1954,11 @@ impl Runner<'_> {
                         &mut self.labels,
                     )
                     .ok_or("invalid fetch payload")?;
-                    sends.push((*id, req.bytes, req.label, staged.label.clone()));
+                    let label = self
+                        .labels
+                        .join_ids(&req.label, &staged.label)
+                        .map_err(debug)?;
+                    sends.push((*id, req.bytes, label));
                     continue;
                 }
                 _ => return Err("unsupported non-row handler effect".into()),
@@ -1985,17 +1993,16 @@ impl Runner<'_> {
                 .map_err(debug)
         };
         let mut requests = vec![];
-        for (id, bytes, label, branch) in sends {
+        for (id, bytes, label) in sends {
             let effect = &plan.effects[&id];
             let sink_id = content_hash(text(&effect.sink).as_bytes());
             requests.push(commonfabric_core_exec::outbox::OutboxRequest {
                 sink_id,
+                person: principal,
                 site: commonfabric_core_ir::identity::SiteId(content_hash(&id.0.to_le_bytes())),
                 ordinal: requests.len() as u64,
                 payload_bytes: bytes,
                 request_label: class(&label)?,
-                branch_label: class(&branch)?,
-                grant: effects::grant(sink_id, principal),
                 expires_at_ms: i64::MAX,
                 response_target: EventTarget {
                     instance: instance.id,
@@ -2181,7 +2188,6 @@ impl Runner<'_> {
         let mut pending = Some(overlay);
         let report = commonfabric_core_exec::outbox::OutboxCheck {
             sinks: &self.effects.sinks,
-            subject: effects::did,
         }
         .submit(
             &mut sequencer,

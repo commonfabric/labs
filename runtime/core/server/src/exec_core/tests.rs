@@ -735,6 +735,9 @@ fn a_page_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
         /// A commit that names no rows, after which the image is loaded again.
         Unnamed(RelationId, u8),
         Role(Role),
+        /// Another person got or lost a role. A page can show that nobody may
+        /// make its request.
+        Members,
     }
     let dir = tempfile::tempdir()?;
     let mut plan = fixture();
@@ -804,6 +807,8 @@ fn a_page_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
         (Change::Row(hidden, 9), 104, [0, 0, 2]),
         (Change::Role(Role::Writer), 104, [1, 1, 2]),
         (Change::Row(hidden, 14), 104, [0, 0, 2]),
+        (Change::Members, 104, [1, 0, 2]),
+        (Change::None, 104, [0, 0, 2]),
         (Change::Unnamed(REL, 10), 105, [1, 1, 3]),
         (Change::Row(hidden, 11), 106, [0, 0, 3]),
         // The class of a label does not hold its deadline, so nobody may read
@@ -822,6 +827,7 @@ fn a_page_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
                 core.bindings.roots.roles =
                     commonfabric_core_exec::roles::SpaceRoles::new(store.members());
             }
+            Change::Members => core.bindings.publication.role_revision += 1,
             Change::Unnamed(relation, id) => {
                 write(&mut store, relation, id, None, 0)?;
                 revision += 1;

@@ -5,7 +5,8 @@ use commonfabric_core_ir::{
     plan::*,
 };
 use commonfabric_core_kernel::{
-    FactoredLabel, IntegrityAtom, IntegrityPattern, Label, TimedLabel, integrity_satisfies_floor,
+    Access, FactoredLabel, IntegrityAtom, IntegrityPattern, Label, TimedLabel,
+    integrity_satisfies_floor,
 };
 
 use super::{Datum, Frame, Machine, RunFault, Staged, Step, Value};
@@ -644,6 +645,16 @@ impl Machine<'_, '_, '_> {
         default: bool,
         site: &InstructionSite,
     ) -> Step<bool> {
+        if let Destination::Effect(effect) = destination {
+            let environment = self.environment;
+            let recipient = environment.world.services.get(effect);
+            let recipient = *recipient.ok_or(RunFault::PolicyUnavailable)?;
+            let asking = environment.clearance;
+            return match self.labels.may_send(asking, label, recipient)? {
+                Access::Allowed => Ok(false),
+                Access::Refused(_) => Err(RunFault::WriteRefused(site.clone()).into()),
+            };
+        }
         let policy = self
             .environment
             .world

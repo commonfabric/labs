@@ -13,6 +13,8 @@ mod installed;
 #[path = "support/socket.rs"]
 mod socket;
 
+#[path = "gesture_delivery/asking.rs"]
+mod asking;
 #[path = "support/bundle.rs"]
 mod bundle;
 #[path = "support/gesture.rs"]
@@ -2970,7 +2972,7 @@ export default pattern((s: PatternState<Chat>) => {
 "#;
     let mut app = Harness::install(compile(source), &[1]).await;
     assert_eq!(app.view(0).one("p").text, "idle");
-    for (question, status) in [("Hello", "MissingPayer"), ("", "idle")] {
+    for (question, status) in [("Hello", "MissingService"), ("", "idle")] {
         let delivery = app.fire(0, publish(question)).await;
         assert!(matches!(delivery.outcome, Some(Outcome::Committed { .. })));
         assert_eq!(app.view(0).one("p").text, status);
@@ -3065,9 +3067,9 @@ export default pattern((s: PatternState<Chat>) => {
     for question in ["Hello", "Again"] {
         let delivery = app.fire(0, publish(question)).await;
         assert!(matches!(delivery.outcome, Some(Outcome::Committed { .. })));
-        assert_eq!(app.view(0).one("p").text, "MissingPayer");
+        assert_eq!(app.view(0).one("p").text, "MissingService");
     }
-    assert_eq!(app.view(1).one("p").text, "MissingPayer");
+    assert_eq!(app.view(1).one("p").text, "MissingService");
     assert_eq!(app.view(1).all("span").count(), 0);
     let view = app.view(0);
     let history: Vec<_> = view.all("span").map(|item| item.text.as_str()).collect();
@@ -3088,10 +3090,9 @@ async fn serve_demand(
     source: &str,
     compiled: &CompiledPlan,
     name: &str,
-    connector: serde_json::Value,
 ) -> DemandServer {
     install_source(root, source, compiled);
-    serve_requests(root, compiled, name, connector).await
+    serve_requests(root, compiled, name).await
 }
 
 /// Installs a pattern together with the source that it was compiled from.
@@ -3126,37 +3127,16 @@ async fn serve_requests(
     root: &std::path::Path,
     compiled: &CompiledPlan,
     name: &str,
-    connector: serde_json::Value,
-) -> DemandServer {
-    serve_ceiling(root, compiled, name, connector, vec![]).await
-}
-
-/// Like `serve_requests`, for a listener that may receive what the readers in
-/// `ceiling` may read.
-async fn serve_ceiling(
-    root: &std::path::Path,
-    compiled: &CompiledPlan,
-    name: &str,
-    connector: serde_json::Value,
-    ceiling: commonfabric_core_kernel::Confidentiality,
 ) -> DemandServer {
     use commonfabric_core_exec::outbox::derived::Site;
     use commonfabric_core_ir::plan::PlanHash;
-    use commonfabric_core_kernel::Atom;
     use commonfabric_core_server::launch;
-    use commonfabric_core_store::{
-        binding::Store,
-        labels::{Grant, LabelStore},
-    };
+    use commonfabric_core_store::binding::Store;
     use commonfabric_core_verify::InstalledPlan;
-    use socket::{hex, key};
     use tokio::net::TcpListener;
 
-    let sink = [7; 32];
-    // A test can serve several versions of a pattern after each other.
-    let grant = compiled.plan_hash;
     std::fs::create_dir_all(root.join("public")).unwrap();
-    let mut store = Store::open(installed::path(root, 7)).unwrap();
+    let store = Store::open(installed::path(root, 7)).unwrap();
     let lineage = decode_executable(&compiled.plan_bytes)
         .unwrap()
         .header
@@ -3171,7 +3151,7 @@ async fn serve_ceiling(
         let plan = InstalledPlan::install_with_imports(bytes, PlanHash(hash), &imports);
         plans.push(plan.unwrap());
     }
-    let (mut sites, mut bindings) = (vec![], vec![]);
+    let mut sites = vec![];
     for plan in &plans {
         let verified = plan.verified();
         let mut rules = verified.executable().rules.iter();
@@ -3180,46 +3160,22 @@ async fn serve_ceiling(
         else {
             continue;
         };
-        let site = Site::from_plan(&verified, instance, rule, name).unwrap();
-        bindings.push(json!({
-            "plan_hash":hex(&verified.hash().0), "effect":rule.0, "name":name,
-            "site":hex(&site.call_site.0), "grant":hex(&grant), "lifetime_ms":60000,
-            "demand_installer":key(1).did().to_string()
-        }));
-        sites.push(site);
+        sites.push(Site::from_plan(&verified, instance, rule, name).unwrap());
     }
-    LabelStore::open(&store)
-        .unwrap()
-        .write(&mut store, |tx| {
-            tx.intern_class(Default::default())?;
-            tx.intern_class(commonfabric_core_kernel::Label {
-                confidentiality: ceiling.clone(),
-                ..Default::default()
-            })?;
-            tx.record_grant(Grant {
-                id: grant,
-                resource: sink,
-                kind: "send".into(),
-                grantee: Atom::User(key(1).did().to_string()),
-                deadline: None,
-            })?;
-            Ok(())
-        })
-        .unwrap();
     store.park().unwrap();
     let service = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let config = json!([{
-        "space":key(7).did().as_str(), "credential_file":"http.json",
-        "url":format!("http://{}/",service.local_addr().unwrap()), "sink_id":hex(&sink),
-        "connector":connector, "timeout_ms":60000, "max_response_bytes":4096,
-        "idempotent":true, "repeatable":true, "bindings":bindings, "ceiling":ceiling
-    }]);
-    connectors::credential(
-        root,
-        "http.json",
-        &format!("http://{}", service.local_addr().unwrap()),
-        "test-token",
-    );
+    let origin = format!("http://{}", service.local_addr().unwrap());
+    let mut config = match name {
+        "model" => json!({"kind":"model", "models":["small"]}),
+        _ => json!({
+            "kind":"http", "recipient":"deployment", "response_headers":["Link","Retry-After"]
+        }),
+    };
+    config["address"] = json!(format!("{origin}/"));
+    config["credential_file"] = json!("http.json");
+    config["limits"] = json!({"max_response_bytes":4096});
+    connectors::credential(root, "http.json", &origin, "test-token");
+    let config = json!({(name):config});
     let options = connectors::deployment(root, config);
     let (ready, started) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(launch::serve(
@@ -3346,8 +3302,7 @@ async fn a_plan_that_reads_a_response_through_an_input_shows_its_page() {
     let page = compiled.updated_lock.views.active["entry#default.[UI]"];
 
     let dir = tempfile::tempdir().unwrap();
-    let connector = json!({"http":{"methods":["GET"]}});
-    let served = serve_demand(dir.path(), source, &compiled, "http", connector).await;
+    let served = serve_demand(dir.path(), source, &compiled, "http").await;
     let (_browser, first) =
         socket::connect_view(served.ready.address, 7, hash, 1, false, page).await;
     for text in ["/api/example", "waiting", "no error"] {
@@ -3376,14 +3331,7 @@ async fn exercise_generation(source: &str) {
         service,
         site,
         ..
-    } = serve_demand(
-        dir.path(),
-        source,
-        &compiled,
-        "model",
-        json!({"model":{"default":"small","allowed":["small"]}}),
-    )
-    .await;
+    } = serve_demand(dir.path(), source, &compiled, "model").await;
     let launch::Ready {
         address: addr,
         stop,
@@ -3463,19 +3411,13 @@ async fn exercise_generation(source: &str) {
 
         let (mut stream, _) = service.accept().await.unwrap();
         let mut request = vec![];
-        while !request.ends_with(b"}") {
+        let question = connectors::question("hello");
+        while !request.ends_with(&question) {
             assert!(request.len() < 4096);
             assert!(stream.read_buf(&mut request).await.unwrap() > 0);
         }
         assert!(request.starts_with(b"POST / HTTP/1.1"));
-        assert!(request.ends_with(br#"{"model":"small","prompt":"hello"}"#));
-        stream
-            .write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\
-              Connection: close\r\n\r\n{\"text\":\"done\"}",
-            )
-            .await
-            .unwrap();
+        stream.write_all(&connectors::answer("done")).await.unwrap();
         drop(stream);
         loop {
             let ServerMessage::Frame(frame) = socket::receive(&mut browser).await else {
@@ -3537,29 +3479,26 @@ async fn answer_prompts(
         let release = release.clone();
         calls.spawn(async move {
             let mut request = vec![];
-            while !request.ends_with(b"}") {
+            let question = loop {
                 assert!(request.len() < 4096);
                 assert!(stream.read_buf(&mut request).await.unwrap() > 0);
-            }
-            let start = request.iter().position(|&b| b == b'{').unwrap();
-            let body: serde_json::Value = serde_json::from_slice(&request[start..]).unwrap();
-            let prompt = body["prompt"].as_str().unwrap().to_owned();
+                let body = request.iter().position(|&b| b == b'{');
+                let body = body.map(|start| serde_json::from_slice(&request[start..]));
+                if let Some(Ok::<serde_json::Value, _>(body)) = body {
+                    break body;
+                }
+            };
+            let prompt = question["messages"][0]["content"].as_str().unwrap();
+            let prompt = prompt.to_owned();
             prompts.lock().unwrap().push(prompt.clone());
             if prompt == "slow" {
                 release.notified().await;
             }
-            let status = if prompt == "fails" {
-                "500 Error"
-            } else {
-                "200 OK"
+            let answer = match prompt.as_str() {
+                "fails" => b"HTTP/1.1 500 Error\r\nContent-Length: 0\r\n\r\n".to_vec(),
+                _ => connectors::answer(&format!("<{prompt}>")),
             };
-            let answer = json!({"text": format!("<{prompt}>")}).to_string();
-            let length = answer.len();
-            let reply = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
-                 Content-Length: {length}\r\nConnection: close\r\n\r\n{answer}"
-            );
-            stream.write_all(reply.as_bytes()).await.unwrap();
+            stream.write_all(&answer).await.unwrap();
         });
     }
 }
@@ -3588,8 +3527,23 @@ export default pattern((s: PatternState<State>) => {{ {body} }});
     )
 }
 
-fn model() -> serde_json::Value {
-    json!({"model":{"default":"small","allowed":["small"]}})
+/// How long a page can go without an update while it waits for answers. Many
+/// tests run at the same time, so this is much longer than an update takes.
+const LONGEST_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Counts the requests by their state, and the answers that no commit has taken
+/// yet. The server can have the store open.
+fn stored_requests(root: &std::path::Path) -> Vec<(String, i64)> {
+    use rusqlite::{Connection, OpenFlags};
+
+    let store = installed::path(root, 7);
+    let store = Connection::open_with_flags(store, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let count = "SELECT 'requests in state ' || state, count(*) FROM outbox GROUP BY state
+        UNION ALL SELECT 'waiting answers', count(*) FROM outbox_responses
+            JOIN events USING (ingress) WHERE outcome IS NULL";
+    let mut query = store.prepare(count).unwrap();
+    let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)));
+    rows.unwrap().collect::<Result<_, _>>().unwrap()
 }
 
 /// Returns the size of each commit that sent requests, in commit order.
@@ -3629,13 +3583,17 @@ async fn rows_over_the_rate_are_asked_for_when_the_next_interval_starts() {
 }
 
 /// Both pages are computed before either request is sent. The request that is
-/// sent second counts the first one.
+/// sent second counts the first one, because visitors count as one person.
 #[tokio::test]
-async fn the_requests_of_all_viewers_count_toward_the_rate() {
+async fn the_requests_of_all_visitors_count_toward_one_rate() {
     use commonfabric_core_abi::Core;
     use commonfabric_core_ir::plan::{HandlerId, PlanHash};
     use commonfabric_core_server::protocol::ServerMessage;
-    use commonfabric_core_store::{binding::Store, schema::Value};
+    use commonfabric_core_store::{
+        binding::Store,
+        members::{Role, Subject},
+        schema::Value,
+    };
     use futures_util::SinkExt;
     use std::collections::BTreeSet;
     use tokio_tungstenite::tungstenite::Message;
@@ -3665,16 +3623,18 @@ export default pattern((s: PatternState<State>) => {
     let compiled = compile(source);
     let dir = tempfile::tempdir().unwrap();
     install_source(dir.path(), source, &compiled);
-    installed::writer(dir.path(), 7, 2);
-    let models = json!({"model":{"default":"small","allowed":["small"]}});
-    let server = serve_requests(dir.path(), &compiled, "model", models).await;
+    Store::open(installed::path(dir.path(), 7))
+        .unwrap()
+        .set_member(Subject::Everyone, Some(Role::Writer))
+        .unwrap();
+    let server = serve_requests(dir.path(), &compiled, "model").await;
     let prompts = Default::default();
     let service = tokio::spawn(answer_prompts(server.service, prompts, Default::default()));
     let hash = PlanHash(compiled.plan_hash);
     let lock = &compiled.updated_lock;
     let ui = lock.views.active[&format!("{}.[UI]", compiled.root)];
     let mut browsers = vec![];
-    for signer in [1, 2] {
+    for signer in [2, 3] {
         let address = server.ready.address;
         let (browser, _) = socket::connect_view(address, 7, hash, signer, false, ui).await;
         browsers.push(browser);
@@ -3756,14 +3716,7 @@ async fn answers_for_a_viewer(count: usize) -> Vec<usize> {
         service,
         site,
         ..
-    } = serve_demand(
-        dir.path(),
-        &source,
-        &compiled,
-        "model",
-        json!({"model":{"default":"small","allowed":["small"]}}),
-    )
-    .await;
+    } = serve_demand(dir.path(), &source, &compiled, "model").await;
     let launch::Ready {
         address: addr,
         stop,
@@ -3786,7 +3739,17 @@ async fn answers_for_a_viewer(count: usize) -> Vec<usize> {
                 .unwrap();
             let mut shown = BTreeSet::new();
             while shown.len() < if click == 1 { count } else { 1 } {
-                let ServerMessage::Frame(frame) = socket::receive(&mut browser).await else {
+                let update = tokio::time::timeout(LONGEST_WAIT, socket::receive(&mut browser));
+                let Ok(update) = update.await else {
+                    panic!(
+                        "No update for {LONGEST_WAIT:?} after click {click}. The page shows {} \
+                         answers, the service got {} prompts, and the store has {:?}",
+                        shown.len(),
+                        prompts.lock().unwrap().len(),
+                        stored_requests(dir.path())
+                    )
+                };
+                let ServerMessage::Frame(frame) = update else {
                     panic!("Expected an update")
                 };
                 let prompts = prompts.lock().unwrap();
@@ -3812,6 +3775,108 @@ async fn answers_for_a_viewer(count: usize) -> Vec<usize> {
     assert_eq!(prompts.last().unwrap(), "one more");
     assert_eq!(prompts.iter().collect::<BTreeSet<_>>().len(), count + 1);
     request_commits(dir.path(), &site)
+}
+
+/// Each control character of the long text takes six bytes in the request. The
+/// request has 1,020,000 bytes, which a page can compute and its rule cannot store.
+const LONG_REQUEST: &str = r#"import { type Default, generateText, handler, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+type State = { asks: Default<{ text: string }[], []> };
+const fill = handler<void, State>((_, s) => {
+  for (const text of ["one", "\u0001".repeat(170000), "two"]) s.asks.push({ text });
+});
+const shorten = handler<void, State>((_, s) => {
+  const long = s.asks.find(ask => ask.text.length > 10);
+  if (long !== undefined) long.text = "short";
+});
+export default pattern((s: PatternState<State>) => ({
+  fill: fill(s),
+  shorten: shorten(s),
+  [UI]: <div>
+    <button onClick={fill(s)}>Fill</button>
+    <button onClick={shorten(s)}>Shorten</button>
+    {s.asks.map(ask => {
+      const answer = generateText({ prompt: ask.text });
+      return <p>{answer.pending ? "waiting" : answer.error ?? answer.result}</p>;
+    })}
+  </div>,
+}));"#;
+
+/// The page reads an error, and not "pending" for good. It asks again when the
+/// text changes. The other rows get their answers.
+#[tokio::test]
+async fn a_request_that_its_rule_cannot_store_reads_as_an_error() {
+    exercise_long_request(LONG_REQUEST).await;
+}
+
+/// The queue sends the updates of a page with an editor.
+#[tokio::test]
+async fn a_page_with_an_editor_reads_the_error_of_an_unsent_request() {
+    let mut source = LONG_REQUEST.to_owned();
+    for (from, to) in [
+        ("import { ", "import { type Text, "),
+        (
+            "type State = { ",
+            r#"type State = { body: Default<Text, "abc">; "#,
+        ),
+        ("<div>", "<div><cf-code-editor $value={s.body}/>"),
+    ] {
+        assert_eq!(source.matches(from).count(), 1, "{from}");
+        source = source.replace(from, to);
+    }
+    exercise_long_request(&source).await;
+}
+
+async fn exercise_long_request(source: &str) {
+    use commonfabric_core_abi::Core;
+    use commonfabric_core_ir::plan::{HandlerId, PlanHash};
+    use commonfabric_core_server::{launch, protocol::ServerMessage};
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let compiled = compile(source);
+    let dir = tempfile::tempdir().unwrap();
+    let DemandServer {
+        ready,
+        task,
+        service,
+        ..
+    } = serve_demand(dir.path(), source, &compiled, "model").await;
+    let launch::Ready {
+        address: addr,
+        stop,
+        ..
+    } = ready;
+    let prompts = std::sync::Arc::<std::sync::Mutex<Vec<String>>>::default();
+    let service = tokio::spawn(answer_prompts(service, prompts.clone(), Default::default()));
+    let hash = PlanHash(compiled.plan_hash);
+    let lock = &compiled.updated_lock;
+    let ui = lock.views.active[&format!("{}.[UI]", compiled.root)];
+    let (mut browser, _) = socket::connect_view(addr, 7, hash, 1, false, ui).await;
+    for (click, name, mut texts) in [
+        (1, "fill", vec!["<one>", "Unsent", "<two>"]),
+        (2, "shorten", vec!["<short>"]),
+    ] {
+        let mut event = socket::browser_event(&browser, 7, hash, &[click; 32]);
+        event.handler = HandlerId(lock.handlers.active[&format!("entry#{name}")]);
+        event.arguments.clear();
+        let event = Message::Binary(Core::encode_event(&event).unwrap().into());
+        browser.send(event).await.unwrap();
+        while !texts.is_empty() {
+            let update = tokio::time::timeout(LONGEST_WAIT, socket::receive(&mut browser));
+            let update = update.await;
+            let update = update.unwrap_or_else(|_| panic!("The page never shows {texts:?}"));
+            let ServerMessage::Frame(frame) = update else {
+                panic!("Expected an update")
+            };
+            texts.retain(|text| !frame.deltas.iter().any(|d| has_text(&d.delta, text)));
+        }
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    service.abort();
+    let mut prompts = prompts.lock().unwrap().clone();
+    prompts.sort();
+    assert_eq!(prompts, ["one", "short", "two"]);
 }
 
 /// Runs a verb from a connection that has ended its only subscription.
@@ -3921,7 +3986,7 @@ async fn a_rule_stores_an_answer_for_each_row_with_no_viewer() {
         service,
         site,
         ..
-    } = serve_demand(dir.path(), &source, &compiled, "model", model()).await;
+    } = serve_demand(dir.path(), &source, &compiled, "model").await;
     let launch::Ready {
         address: addr,
         stop,
@@ -3963,7 +4028,7 @@ async fn a_rule_stores_a_failure_and_drops_the_answer_of_an_edited_row() {
         task,
         service,
         ..
-    } = serve_demand(dir.path(), &source, &compiled, "model", model()).await;
+    } = serve_demand(dir.path(), &source, &compiled, "model").await;
     let launch::Ready {
         address: addr,
         stop,
@@ -4038,7 +4103,7 @@ export default pattern((s: PatternState<State>) => ({{
         task,
         service,
         ..
-    } = serve_requests(dir.path(), &compiled, "model", model()).await;
+    } = serve_requests(dir.path(), &compiled, "model").await;
     let prompts = std::sync::Arc::<std::sync::Mutex<Vec<String>>>::default();
     let service = tokio::spawn(answer_prompts(service, prompts.clone(), Default::default()));
     let server = (ready.address, ready.stop, task);
@@ -4081,7 +4146,6 @@ export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
     subscribed_answer(
         dir.path(),
         source,
-        json!({"http":{"methods":["GET"]}}),
         b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
         "hello",
     )
@@ -4103,7 +4167,6 @@ export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
     subscribed_answer(
         dir.path(),
         source,
-        json!({"http":{"methods":["GET"],"response_headers":["Link","Retry-After"]}}),
         b"HTTP/1.1 404 Not Found\r\nLink: </next>\r\nRetry-After: unasked\r\nX-Other: unlisted\r\nSet-Cookie: private\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
         "404 hello </next>",
     )
@@ -4147,7 +4210,6 @@ async fn a_private_answer_stays_private_in_the_table_of_an_earlier_public_reques
     use commonfabric_core_compiler::{
         CompileRequest, CompileResponse, LockMode, PlanLock, compile_in_process,
     };
-    use commonfabric_core_kernel::Atom;
 
     let source = |request: &str| {
         format!(
@@ -4195,11 +4257,10 @@ export default pattern((s:PatternState<State>)=>{{
     let dir = tempfile::tempdir().unwrap();
     install_source(dir.path(), &public, &first);
     installed::writer(dir.path(), 7, 2);
-    let owner = vec![vec![Atom::User(socket::key(1).did().to_string())]];
     let view = first.updated_lock.views.active[&format!("{}.answer", first.root)];
 
-    let server = serve_ceiling(dir.path(), &first, "model", model(), owner.clone()).await;
-    answer_prompt(&server, view, "public", "an open answer").await;
+    let server = serve_requests(dir.path(), &first, "model").await;
+    answer_prompt(&server, view, 1, "public", "an open answer").await;
     let (_reader, before) = read_answer(&server, view, 2).await;
     assert!(shows(&before, "an open answer"), "{before:?}");
     let address = server.ready.address;
@@ -4207,11 +4268,14 @@ export default pattern((s:PatternState<State>)=>{{
     server.ready.stop.send(()).unwrap();
     server.task.await.unwrap().unwrap();
 
-    let server = serve_ceiling(dir.path(), &second, "model", model(), owner).await;
+    let server = serve_requests(dir.path(), &second, "model").await;
     run_verb(server.ready.address, &second, "hide", 9).await;
-    answer_prompt(&server, view, "private", "a hidden answer").await;
+    answer_prompt(&server, view, 1, "private", "a hidden answer").await;
+    // The constant that the handler stored has no readers of its own. The page of
+    // the other person asks with that person's access and gets its own answer.
+    answer_prompt(&server, view, 2, "private", "another answer").await;
     let (_reader, after) = read_answer(&server, view, 2).await;
-    assert!(shows(&after, "Denied"), "{after:?}");
+    assert!(shows(&after, "another answer"), "{after:?}");
     assert!(!shows(&after, "a hidden answer"), "{after:?}");
     server.ready.stop.send(()).unwrap();
     server.task.await.unwrap().unwrap();
@@ -4266,12 +4330,12 @@ fn shows(message: &commonfabric_core_server::protocol::ServerMessage, text: &str
 }
 
 /// Answers the next model request, which must have `prompt`, and waits until the
-/// owner sees the answer in `view`.
-async fn answer_prompt(server: &DemandServer, view: u32, prompt: &str, text: &str) {
+/// person who asks sees the answer in `view`.
+async fn answer_prompt(server: &DemandServer, view: u32, signer: u8, prompt: &str, text: &str) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
-    let (mut ws, mut message) = read_answer(server, view, 1).await;
+    let (mut ws, message) = read_answer(server, view, signer).await;
     let accepted = tokio::time::timeout(LIMIT, server.service.accept()).await;
     let Ok(Ok((mut stream, _))) = accepted else {
         let state = tokio::time::timeout(LIMIT, socket::receive(&mut ws)).await;
@@ -4283,16 +4347,20 @@ async fn answer_prompt(server: &DemandServer, view: u32, prompt: &str, text: &st
     }
     let start = request.iter().position(|&b| b == b'{').unwrap();
     let body: serde_json::Value = serde_json::from_slice(&request[start..]).unwrap();
-    assert_eq!(body["prompt"], prompt);
-    let reply = json!({ "text": text }).to_string();
-    let length = reply.len();
-    let reply = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
-         Content-Length: {length}\r\nConnection: close\r\n\r\n{reply}"
-    );
-    stream.write_all(reply.as_bytes()).await.unwrap();
+    assert_eq!(body["messages"][0]["content"], prompt);
+    stream.write_all(&connectors::answer(text)).await.unwrap();
+    wait_for_answer(&mut ws, message, text).await;
+}
+
+/// Waits until a person sees `text`. `message` is the first one that they got.
+async fn wait_for_answer(
+    ws: &mut socket::Socket,
+    mut message: commonfabric_core_server::protocol::ServerMessage,
+    text: &str,
+) {
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
     while !shows(&message, text) {
-        let next = tokio::time::timeout(LIMIT, socket::receive(&mut ws)).await;
+        let next = tokio::time::timeout(LIMIT, socket::receive(ws)).await;
         message = next.unwrap_or_else(|_| panic!("the last message was {message:?}"));
     }
 }
@@ -4300,7 +4368,6 @@ async fn answer_prompt(server: &DemandServer, view: u32, prompt: &str, text: &st
 async fn subscribed_answer(
     root: &std::path::Path,
     source: &str,
-    connector: serde_json::Value,
     peer_response: &[u8],
     expected: &str,
 ) {
@@ -4317,7 +4384,7 @@ async fn subscribed_answer(
         service,
         instance,
         ..
-    } = serve_demand(root, source, &compiled, "http", connector).await;
+    } = serve_demand(root, source, &compiled, "http").await;
     let launch::Ready {
         address: addr,
         stop,
@@ -4441,15 +4508,13 @@ async fn lost_answer(label: &str, refused: bool) {
     async fn asked(service: &TcpListener) -> TcpStream {
         let (mut stream, _) = timeout(LIMIT, service.accept()).await.unwrap().unwrap();
         let mut request = vec![];
-        while !request.ends_with(b"}") {
+        while !request.ends_with(br#""model":"small"}"#) {
             assert!(stream.read_buf(&mut request).await.unwrap() > 0);
         }
         stream
     }
     async fn answer(mut stream: TcpStream) {
-        let reply = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\
-              Connection: close\r\n\r\n{\"text\":\"done\"}";
-        stream.write_all(reply).await.unwrap();
+        stream.write_all(&connectors::answer("done")).await.unwrap();
     }
     async fn shows(browser: &mut socket::Socket, text: &str) {
         let update = async {
@@ -4485,14 +4550,7 @@ async fn lost_answer(label: &str, refused: bool) {
         task,
         service,
         ..
-    } = serve_demand(
-        dir.path(),
-        &source,
-        &compiled,
-        "model",
-        json!({"model":{"default":"small","allowed":["small"]}}),
-    )
-    .await;
+    } = serve_demand(dir.path(), &source, &compiled, "model").await;
     let hash = PlanHash(compiled.plan_hash);
     let lock = &compiled.updated_lock;
     let ui = lock.views.active[&format!("{}.[UI]", compiled.root)];

@@ -19,7 +19,7 @@ use commonfabric_core_store::{
     LabelClassId,
     binding::{Error, Result, Row, RowLabels, Store},
     events::{EventTarget, PrincipalId, pending_internal},
-    labels::{GrantId, LabelStore},
+    labels::LabelStore,
     log::{EventOutcome, LoggedArgument},
     outbox::Outbox,
     schema::{Index, RelationKey, Value},
@@ -28,7 +28,7 @@ use commonfabric_core_store::{
 
 use super::{
     OutboxCheck, OutboxRequest, OutboxResponse, RequestId, Role, SinkId, SpaceRoles,
-    current_labels, idempotency_key, role, source_label,
+    current_labels, idempotency_key, role,
 };
 
 type Id = [u8; 32];
@@ -226,7 +226,6 @@ pub struct Budget {
 #[derive(Clone, Copy)]
 pub struct Destination {
     pub sink: SinkId,
-    pub grant: GrantId,
     pub site: SiteId,
     pub receiver: u32,
     pub expires_at_ms: i64,
@@ -289,6 +288,8 @@ pub struct Dialog<'a> {
     pub rule: u32,
     pub stop: u32,
     pub approve: u32,
+    /// Names a principal as the labels do.
+    pub subject: fn(&[u8; 32]) -> String,
     pub verify_gesture: Gesture,
 }
 
@@ -432,22 +433,31 @@ struct Reply {
     calls: Vec<(Call, String)>,
 }
 
+fn object(text: &str) -> Option<Vec<(Vec<u16>, Data)>> {
+    let units = text.encode_utf16().collect::<Vec<_>>();
+    match parse_json(&units, &mut Fuel::new(128 << 20), |_, _| Ok(true)).ok()? {
+        Data::Record(fields) => Some(fields),
+        _ => None,
+    }
+}
+
 fn decode(
     bytes: &[u8],
     pending: &Message,
     ingress: u64,
     tools: &BTreeMap<String, Tool<'_>>,
 ) -> Option<Reply> {
-    let units = std::str::from_utf8(bytes)
-        .ok()?
-        .encode_utf16()
-        .collect::<Vec<_>>();
-    let Data::Record(fields) =
-        parse_json(&units, &mut Fuel::new(128 << 20), |_, _| Ok(true)).ok()?
-    else {
-        return None;
-    };
-    let text = string(field(&fields, "text")?)?;
+    let mut fields = object(std::str::from_utf8(bytes).ok()?)?;
+    let mut text = string(field(&fields, "text")?)?;
+    // A service passes on everything that the model wrote as one text. The
+    // prompt asks the model to write such an object.
+    if fields.len() == 1
+        && let Some(written) = object(&text)
+        && let Some(inner) = field(&written, "text")
+    {
+        text = string(inner)?;
+        fields = written;
+    }
     let calls = match field(&fields, "calls") {
         None if fields.len() == 1 => vec![],
         Some(Data::Array(items)) if fields.len() == 2 => {
@@ -511,6 +521,19 @@ fn decode(
         _ => return None,
     };
     Some(Reply { text, calls })
+}
+
+/// A dialog compares plain labels. It refuses unbound deadlines and exchange
+/// clauses instead of dropping a condition from the comparison.
+fn source_label(labels: &LabelStore, class: LabelClassId) -> Option<Label> {
+    let label = labels.dictionary().resolve(labels.label(class)?).ok()?;
+    if !label.exchange_units().is_empty() {
+        return None;
+    }
+    Some(Label {
+        confidentiality: label.confidentiality().to_vec(),
+        integrity: label.integrity().to_vec(),
+    })
 }
 
 /// The exclusive writer is held from snapshot through submission. Only label
@@ -756,34 +779,27 @@ impl Turn<'_, '_> {
     }
 
     fn allowed(&self, dest: Destination, class: LabelClassId, external: bool) -> Result<bool> {
-        let label = self.label(class)?;
-        let Some(sink) = self.check.sinks.get(&dest.sink) else {
+        let mut senders = super::Senders::new(self.check.sinks, self.outbox.store())?;
+        let value = senders.labels.label(class).ok_or_else(invalid)?.clone();
+        let Some(sink) = senders.sink(&dest.sink) else {
             return Ok(false);
         };
-        Ok(dest.expires_at_ms > self.event.admitted_at_ms
-            && sink.sink_id == dest.sink
+        let now = self.event.admitted_at_ms;
+        Ok(dest.expires_at_ms > now
             && (!external || !sink.repeatable)
             && !sink.integrity.iter().any(IntegrityAtom::is_of_one_value)
-            && sink.fits(&label)
-            && self.check.authorized(
-                &self.labels,
-                &SpaceRoles::new(self.outbox.store().members()),
-                self.dialog.principal,
-                dest.sink,
-                dest.grant,
-                self.event.admitted_at_ms,
-            ))
+            && senders.admits(self.dialog.principal, false)
+            && senders.may_send(sink, self.dialog.principal, &value, now))
     }
 
     fn enqueue(&mut self, dest: Destination, row: Id, payload: Vec<u8>, class: LabelClassId) {
         self.requests.push(OutboxRequest {
             sink_id: dest.sink,
+            person: self.dialog.principal,
             site: dest.site,
             ordinal: 0,
             payload_bytes: payload,
             request_label: class,
-            branch_label: class,
-            grant: dest.grant,
             expires_at_ms: dest.expires_at_ms,
             response_target: EventTarget {
                 instance: self.dialog.instance,
@@ -991,7 +1007,7 @@ impl Turn<'_, '_> {
                 .confidentiality
                 .extend(self.label(previous.label)?.confidentiality);
         }
-        let user = (self.check.subject)(&d.principal.0);
+        let user = (d.subject)(&d.principal.0);
         if approve {
             if !d.facts.contains(&Atom::User(user.clone())) {
                 return Err(invalid());
