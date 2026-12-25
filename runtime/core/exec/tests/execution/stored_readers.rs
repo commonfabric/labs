@@ -62,6 +62,11 @@ fn store(body: &str, earlier: Label) -> Stored {
 
 /// Runs `body` as Alice in both machines. Returns nothing if both refuse it.
 fn run(body: &str, earlier: Label) -> Option<Stored> {
+    run_with_rows(body, earlier, None)
+}
+
+/// Runs `body` where `list` and `shared` each hold a row with the label `row`.
+fn run_with_rows(body: &str, earlier: Label, row: Option<Label>) -> Option<Stored> {
     let compiled = compile_pattern(&SOURCE.replace("BODY", body));
     let plan = decode_executable(&compiled.plan_bytes).unwrap();
     let verified = verify_plan(&plan).unwrap();
@@ -69,6 +74,8 @@ fn run(body: &str, earlier: Label) -> Option<Stored> {
     let mut labels = LabelDictionary::new();
     let public = labels.public();
     let previous = labels.intern(earlier).unwrap();
+
+    let listed = row.map(|label| labels.intern(label).unwrap());
 
     // The host binds each policy that names the acting person.
     let classes = [(1, labels.intern(user(ACTOR)).unwrap())].into();
@@ -126,6 +133,19 @@ fn run(body: &str, earlier: Label) -> Option<Stored> {
                     .inputs
                     .insert(InputId(*id), (row.clone(), FieldId(field)));
             }
+        }
+        if let Some(existence) = &listed
+            && let Some(&size) = names.active.get("size")
+        {
+            let value = |value| Datum::new(value, public.clone());
+            let fields = [
+                (FieldId(size), value(Value::Number(Number::new(1.)))),
+                (FieldId(names.active["done"]), value(Value::Bool(false))),
+            ];
+            let (existence, fields) = (existence.clone(), fields.into());
+            world.row_order.insert(row.clone(), (0, public.clone()));
+            world.rows.insert(row, Row { existence, fields });
+            continue;
         }
         if plan.relations[&relation].scope != Scope::PerSpace {
             // The row of the person whom `session` below names.
@@ -247,6 +267,39 @@ fn a_value_keeps_the_acting_person_as_the_reader_of_its_place() {
     assert_eq!(*existence, everyone());
     assert_eq!(fields["size"], everyone());
     assert_eq!(fields["hint"], only(ACTOR));
+}
+
+/// A row belongs to whoever created it, with what others write into it later. A
+/// field with readers of its own belongs to whoever wrote it last.
+#[test]
+fn a_later_write_into_a_row_keeps_the_readers_of_the_row() {
+    let both = Label {
+        confidentiality: vec![vec![Atom::User(ACTOR.into()), Atom::User("bob".into())]],
+        ..Default::default()
+    };
+    let write = |body: &str, row: &Label| {
+        let stored = run_with_rows(body, Label::default(), Some(row.clone()));
+        stored.map(|stored| stored.fields)
+    };
+    let body = "for (const item of s.list) { item.size = value; item.hint = value; }";
+    let fields = write(body, &both).unwrap();
+    assert_eq!(fields["size"], both.confidentiality);
+    let mut hint = fields["hint"].clone();
+    hint.sort();
+    let mut expected = [both.confidentiality.clone(), only(ACTOR)].concat();
+    expected.sort();
+    assert_eq!(hint, expected);
+
+    // A row that was stored before rows kept readers names nobody.
+    let fields = write(body, &Label::default()).unwrap();
+    assert_eq!(fields["size"], only(ACTOR));
+    // Whoever may not know the row cannot write into it.
+    assert_eq!(write(body, &user("bob")), None);
+
+    let body = "for (const item of s.shared) { item.hint = value; item.size = value; }";
+    let fields = write(body, &Label::default()).unwrap();
+    assert_eq!(fields["hint"], only(ACTOR));
+    assert_eq!(fields["size"], everyone());
 }
 
 /// A copy belongs to whoever writes it, and keeps the readers of the original

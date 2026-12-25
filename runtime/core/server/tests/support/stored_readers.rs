@@ -61,6 +61,22 @@ async fn session(server: &Server, who: u8) -> Socket {
 }
 
 async fn send(server: &Server, app: Space, who: u8, verb: &str, words: &str, nonce: u8) {
+    let outcome = answer(server, app, who, verb, words, nonce).await;
+    assert!(
+        matches!(outcome, Outcome::Committed { .. }),
+        "{who} {verb} {words}: {outcome:?}"
+    );
+}
+
+/// The outcome of an event with `words` as its text.
+async fn answer(
+    server: &Server,
+    app: Space,
+    who: u8,
+    verb: &str,
+    words: &str,
+    nonce: u8,
+) -> Outcome {
     use commonfabric_core_protocol::describe::Type;
     let mut socket = session(server, who).await;
     let mut message = unit_event(&mut socket, app, verb, nonce).await;
@@ -76,11 +92,7 @@ async fn send(server: &Server, app: Space, who: u8, verb: &str, words: &str, non
         panic!("{export:?}")
     };
     message.arguments = arguments(&[(fields[0].id, text(words))].into()).unwrap();
-    let frame = invoke(&mut socket, message).await;
-    assert!(
-        matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
-        "{who} {verb} {words}: {frame:?}"
-    );
+    invoke(&mut socket, message).await.outcomes.remove(0).kind
 }
 
 /// Which of `words` this reader gets with an export. A reader who may not have
@@ -156,6 +168,52 @@ async fn a_value_in_a_private_place_belongs_to_the_person_who_stored_it() {
 }
 
 /// The person who installs a pattern stores the values that they give it.
+/// A row belongs to whoever added it. Another reader of the row can write into
+/// it, and what they write is for the same people.
+#[tokio::test]
+async fn what_another_reader_writes_into_a_row_belongs_to_whoever_added_it() {
+    let source = r#"
+import {handler, listWithSkip, pattern, UI, type AllowListingSkip, type AnyOf, type Confidential,
+    type CurrentPrincipal, type Default, type PatternState} from "@commonfabric/pattern-language";
+type Person = {type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal};
+type Baker = {type: "https://commonfabric.org/cfc/atom/User"; subject: "BAKER"};
+type Readers = readonly [AnyOf<readonly [Person, Baker]>];
+interface Review { text: string; reply: Default<string, ""> }
+interface State { reviews: AllowListingSkip<Confidential<Default<Review[], []>, Readers>> }
+const add = handler<{text: string}, State>(({text}, s) => { s.reviews.push({text}); });
+const reply = handler<{text: string}, State>(({text}, s) => {
+    for (const review of s.reviews) review.reply = text;
+});
+export const Page = pattern((s: PatternState<State>) => ({
+    add: add(s), reply: reply(s),
+    [UI]: <ul>{listWithSkip(s.reviews).map(review => <li>{review.text}<p>{review.reply}</p></li>)}</ul>
+}));
+"#
+    .replace("BAKER", &did(&id(BAKER)));
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut baker, space) = setup(&server).await;
+    for member in [ADA, BEN] {
+        let grant = SpaceVerb::Grant(person(member), Role::Writer);
+        commit(&mut baker, space, 10 + member, grant).await;
+    }
+    let lock = pattern(&mut baker, space, &source, 20).await;
+    let app = instance(&mut baker, space, &lock, 21, &[]).await;
+    send(&server, app, ADA, "add", "Too salty", 30).await;
+    send(&server, app, BEN, "add", "Too sweet", 31).await;
+    send(&server, app, BAKER, "reply", "Thank you", 32).await;
+    // The handler goes over every row, and Ben may not know the one of Ada.
+    let refused = answer(&server, app, BEN, "reply", "Not at all", 33).await;
+    assert!(!matches!(refused, Outcome::Committed { .. }), "{refused:?}");
+
+    let words = ["Too salty", "Too sweet", "Thank you", "Not at all"];
+    for (who, ada, ben) in [(BAKER, true, true), (ADA, true, false), (BEN, false, true)] {
+        let shown = found(&server, (app, &lock), who, "[UI]/list/0", words).await;
+        assert_eq!(shown, [ada, ben, true, false], "{who}");
+    }
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn a_value_given_at_the_installation_belongs_to_the_installer() {
     let dir = tempfile::tempdir().unwrap();
@@ -182,6 +240,53 @@ async fn a_value_given_at_the_installation_belongs_to_the_installer() {
         send(&server, app, BEN, "add", review, 30 + n as u8).await;
         let reviews = found(&server, page, BEN, "[UI]/list/0", [review]).await;
         assert_eq!(reviews, [true], "{review}");
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn an_instance_given_at_the_installation_belongs_to_the_installer() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut baker, space) = setup(&server).await;
+    let grant = SpaceVerb::Grant(person(BEN), Role::Writer);
+    commit(&mut baker, space, 10, grant).await;
+    let card = r#"
+import {pattern, UI, type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s: PatternState<{title: string}>) => ({
+    title: s.title, [UI]: <p>{s.title}</p>
+}));
+"#;
+    let board = r#"
+import {pattern, UI, type Confidential, type CurrentPrincipal, type InstanceRef, type PatternState} from "@commonfabric/pattern-language";
+type Person = {type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal};
+interface State { kept: Confidential<InstanceRef<{title: string}>, readonly [Person]> }
+export const Page = pattern((s: PatternState<State>) => ({
+    title: s.kept.title, [UI]: <p>Board</p>
+}));
+"#;
+    let titles = ["Rye bread", "Oat bread"];
+    let cards = pattern(&mut baker, space, card, 20).await;
+    let mut kept = vec![];
+    for (n, title) in titles.into_iter().enumerate() {
+        let given = [("title", text(title))];
+        kept.push(instance(&mut baker, space, &cards, 21 + n as u8, &given).await);
+    }
+    let lock = pattern(&mut baker, space, board, 24).await;
+    let given = [("kept", Value::Ref(kept[0].1))];
+    let app = instance(&mut baker, space, &lock, 25, &given).await;
+    let input = lock.exports.active["input:entry#Page.kept"];
+    for (n, title) in titles.into_iter().enumerate() {
+        if n == 1 {
+            bind_input(&mut baker, space, app.1, input, 26, Value::Ref(kept[1].1)).await;
+        }
+        // Everybody may read each card, and only the baker which one is kept.
+        let card = found(&server, (kept[n], &cards), BEN, "title", [title]).await;
+        assert_eq!(card, [true]);
+        for (who, expected) in [(BAKER, true), (BEN, false)] {
+            let shown = found(&server, (app, &lock), who, "title", [title]).await;
+            assert_eq!(shown, [expected], "{who} {title}");
+        }
     }
     server.stop().await;
 }

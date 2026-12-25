@@ -759,13 +759,14 @@ impl Machine<'_, '_, '_> {
                 if !self.labels.can_write_ids(&entry.label, &readable_at)? {
                     return Err(RunFault::WriteRefused(entry.site.clone()).into());
                 }
-                value.label = self.keep_readers(key.relation, Some(*field), label)?;
+                let row = world.rows.get(key).map(|row| &row.existence);
+                value.label = self.keep_readers(key.relation, Some(*field), row, label)?;
             } else {
                 self.admit(&entry.destination, &entry.label, &entry.site)?;
             }
             if let Change::Create(key, row) = &mut entry.change {
                 let existence = self.joined(admission.as_ref(), &row.existence)?;
-                row.existence = self.keep_readers(key.relation, None, existence)?;
+                row.existence = self.keep_readers(key.relation, None, None, existence)?;
                 for (field, value) in &mut row.fields {
                     let label = self.joined(admission.as_ref(), &value.label)?;
                     value.label = self.attest(key, *field, value, label, true)?;
@@ -776,7 +777,7 @@ impl Machine<'_, '_, '_> {
                         &entry.site,
                     )?;
                     let label = value.label.clone();
-                    value.label = self.keep_readers(key.relation, Some(*field), label)?;
+                    value.label = self.keep_readers(key.relation, Some(*field), None, label)?;
                 }
             }
         }
@@ -817,21 +818,33 @@ impl Machine<'_, '_, '_> {
 
     /// Adds the readers that the place declares through the acting person
     /// (LABEL-130). Admission comes first, so they do not limit the event's
-    /// other writes.
+    /// other writes. A `row` that is there already belongs to whoever created
+    /// it, unless it is from before its place kept readers.
     fn keep_readers(
         &mut self,
         relation: RelationId,
         field: Option<FieldId>,
-        label: TimedLabel,
+        row: Option<&TimedLabel>,
+        mut label: TimedLabel,
     ) -> Step<TimedLabel> {
         if !self.plan.keeps_readers(relation, field) {
             return Ok(label);
+        }
+        let mut owned = None;
+        if let Some(row) = row.filter(|_| self.plan.keeps_readers(relation, None))
+            && !self.labels.resolve(row)?.confidentiality().is_empty()
+        {
+            label = self.labels.declare(&label, row)?;
+            owned = field;
         }
         let writer = self.person()?;
         let Value::Principal(writer) = &*writer.value else {
             return Err(RunFault::InvalidValue.into());
         };
-        let readers = self.plan.stored_readers(relation, field, writer);
+        let readers = match owned {
+            Some(field) => self.plan.field_readers(relation, field, writer),
+            None => self.plan.stored_readers(relation, field, writer),
+        };
         let mut confidentiality = vec![];
         for clause in &readers.clauses {
             let atoms = clause.alternatives.iter().map(|atom| {

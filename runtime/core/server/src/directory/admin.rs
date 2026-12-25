@@ -12,7 +12,7 @@ use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::space_instance::{AdminError, MergeVerdict, PrincipalId, Replay};
 use commonfabric_core_ir::{
     identity::Id,
-    plan::{ExecutablePlan, InputId, LineageId},
+    plan::{ExecutablePlan, InputId, LineageId, RefKind, TypeDef},
 };
 use commonfabric_core_store::{
     binding::Error,
@@ -95,10 +95,20 @@ impl Live {
         input: InputId,
         actor: PrincipalId,
     ) -> Result<()> {
-        let value = matches!(
-            bindings.get(&input).map(|binding| &binding.source),
-            Some(Source::Value(_) | Source::Reference(_))
+        // Whoever may use a list that is passed along is checked in the instance
+        // that has the list, and the passing itself has no label.
+        let slot = plan.inputs.get(&input).ok_or_else(invalid)?;
+        let passes_list = matches!(
+            plan.types[slot.ty.0 as usize],
+            TypeDef::Reference {
+                kind: RefKind::Collection { .. }
+            }
         );
+        let value = !passes_list
+            && matches!(
+                bindings.get(&input).map(|binding| &binding.source),
+                Some(Source::Value(_) | Source::Reference(_) | Source::Instance(_))
+            );
         let mut policies = plan.policies.values();
         if !value || !policies.any(|policy| policy.confidentiality.names_actor()) {
             return Ok(());
@@ -475,25 +485,21 @@ impl Live {
                     .instance_plan(peer, instance, None)
                     .ok_or(ReasonClass::NotFound)?;
                 let mut resolved = arguments::Inputs::default();
-                let mut binding = if resolved.instance(
-                    self,
-                    peer,
-                    &installed.plan,
-                    installed.hash,
-                    input,
-                    arg(3)?,
-                )? {
+                let plan = &installed.plan;
+                let given = arg(3)?;
+                let is_instance =
+                    resolved.instance(self, peer, plan, installed.hash, input, given)?;
+                let binding = if is_instance {
                     resolved.bindings.remove(&input).ok_or_else(invalid)?
                 } else {
-                    let binding = self.binding(peer, arg(3)?)?;
-                    // The other inputs name the people of each role.
-                    let owner = Id::from_bytes(instance);
-                    let mut bindings = self.core.store().read(|s| s.bindings(owner))?;
-                    bindings.insert(input, binding);
-                    let lock = installed.lock.as_deref();
-                    self.keep_readers(&installed.plan, lock, &mut bindings, input, actor)?;
-                    bindings.remove(&input).ok_or_else(invalid)?
+                    self.binding(peer, given)?
                 };
+                // The other inputs name the people of each role.
+                let owner = Id::from_bytes(instance);
+                let mut bindings = self.core.store().read(|s| s.bindings(owner))?;
+                bindings.insert(input, binding);
+                self.keep_readers(plan, installed.lock.as_deref(), &mut bindings, input, actor)?;
+                let mut binding = bindings.remove(&input).ok_or_else(invalid)?;
                 if let Some(floor) = &floor {
                     self.stamp_binding(&mut binding, floor)?;
                 }

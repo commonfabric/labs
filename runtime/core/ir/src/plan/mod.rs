@@ -969,15 +969,37 @@ impl ExecutablePlan {
                 })
     }
 
-    /// The readers that a value keeps when `writer` stores it in a field, or a
-    /// row when `writer` creates it if `field` is absent (LABEL-130). They come
-    /// from the declarations that name the acting person, and only the write
-    /// tells who that is. A place that each person has for themselves keeps none.
+    /// The readers that a row keeps when `writer` creates it, or one of its
+    /// fields with it if `field` is present (LABEL-130). They come from the
+    /// declarations that name the acting person, and only the write tells who
+    /// that is. A place that each person has for themselves keeps none.
     pub fn stored_readers(
         &self,
         relation: RelationId,
         field: Option<FieldId>,
         writer: &Text,
+    ) -> Confidentiality {
+        self.readers_bound_to(writer, relation, field, true)
+    }
+
+    /// The readers that a value keeps when `writer` stores it in a row that is
+    /// there already. The declaration of the collection is about the whole row,
+    /// which belongs to whoever created it.
+    pub fn field_readers(
+        &self,
+        relation: RelationId,
+        field: FieldId,
+        writer: &Text,
+    ) -> Confidentiality {
+        self.readers_bound_to(writer, relation, Some(field), false)
+    }
+
+    fn readers_bound_to(
+        &self,
+        writer: &Text,
+        relation: RelationId,
+        field: Option<FieldId>,
+        creates: bool,
     ) -> Confidentiality {
         let shared = |field| {
             let column = FieldUse { relation, field };
@@ -990,7 +1012,7 @@ impl ExecutablePlan {
             .filter(|definition| definition.scope == Scope::PerSpace && field.is_none_or(shared))
             .map(|definition| match field {
                 Some(field) => [
-                    definition.policies.declared_floor,
+                    definition.policies.declared_floor.filter(|_| creates),
                     definition.fields.get(&field).and_then(|field| field.floor),
                 ],
                 None => [definition.policies.existence, None],

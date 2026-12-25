@@ -1226,13 +1226,16 @@ impl Machine<'_, '_, '_> {
                 if !self.labels.can_write_ids(&entry.label, &readable_at)? {
                     return Err(Failure::write_refused(&entry.site));
                 }
-                self.keep_readers(key.relation, Some(*field), &mut value.label)?;
+                let row = self.snapshot.rows.get(key);
+                let row = row.or_else(|| self.overlay.fetched.get(key));
+                let row = row.map(|row| row.existence.clone());
+                self.keep_readers(key.relation, Some(*field), row.as_ref(), &mut value.label)?;
             } else {
                 self.admit(&entry.destination, &entry.label, &entry.site)?;
             }
             if let Change::Create(key, row) = &mut entry.change {
                 Self::join_into(self.labels, admission.as_ref(), &mut row.existence)?;
-                self.keep_readers(key.relation, None, &mut row.existence)?;
+                self.keep_readers(key.relation, None, None, &mut row.existence)?;
                 for (field, value) in row.fields.iter_mut() {
                     self.join_write(self.branch.clone().as_ref(), value)?;
                     self.stamp_field(&entry.site, value)?;
@@ -1243,7 +1246,7 @@ impl Machine<'_, '_, '_> {
                         &value.label,
                         &entry.site,
                     )?;
-                    self.keep_readers(key.relation, Some(*field), &mut value.label)?;
+                    self.keep_readers(key.relation, Some(*field), None, &mut value.label)?;
                 }
             }
         }
@@ -1263,23 +1266,38 @@ impl Machine<'_, '_, '_> {
 
     /// Adds the readers that the place declares through the acting person
     /// (LABEL-130). Admission comes first, so they do not limit the event's
-    /// other writes.
+    /// other writes. A value in a row that is there already gets the readers of
+    /// the `row`, which belongs to whoever created it. A row from before its
+    /// place kept readers names nobody, so the value gets those of its writer.
     // RULING-PENDING(LABEL-130)
     // SPEC-PENDING https://github.com/commonfabric/specs/pull/173
     fn keep_readers(
         &mut self,
         relation: RelationId,
         field: Option<FieldId>,
+        row: Option<&TimedLabel>,
         label: &mut TimedLabel,
     ) -> Step<()> {
         if !self.plan.keeps_readers(relation, field) {
             return Ok(());
         }
+        let mut owned = None;
+        if let Some(row) = row.filter(|_| self.plan.keeps_readers(relation, None))
+            && !Self::resolve(self.labels, row)?
+                .confidentiality()
+                .is_empty()
+        {
+            *label = self.labels.declare(label, row)?;
+            owned = field;
+        }
         let writer = self.person()?;
         let Value::Principal(writer) = &*writer.value else {
             return Err(Failure::invalid_value());
         };
-        let readers = self.plan.stored_readers(relation, field, writer);
+        let readers = match owned {
+            Some(field) => self.plan.field_readers(relation, field, writer),
+            None => self.plan.stored_readers(relation, field, writer),
+        };
         let confidentiality = crate::cfc::resolve_readers(&readers, "", &PlanTable::new())
             .map_err(|_| Failure::policy_unavailable())?;
         let readers = self.labels.intern(Label {

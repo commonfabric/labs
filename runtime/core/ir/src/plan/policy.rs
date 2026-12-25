@@ -260,7 +260,10 @@ impl Confidentiality {
 
     /// The clauses that a write binds to `writer`: those that name the acting
     /// person and no role. Who has a role is looked up at each read.
-    fn bound_to<'a>(&'a self, writer: &'a Text) -> impl Iterator<Item = PolicyClause> + 'a {
+    pub(super) fn bound_to<'a>(
+        &'a self,
+        writer: &'a Text,
+    ) -> impl Iterator<Item = PolicyClause> + 'a {
         self.clauses.iter().filter_map(move |clause| {
             let mut found = false;
             let mut alternatives = PlanKeys::new();

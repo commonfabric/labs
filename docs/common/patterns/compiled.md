@@ -1626,7 +1626,8 @@ customers and of the baker.
   label on the event's field is what keeps a review private. Give a draft of the
   text the same label, and check the page of a second member in the test. A
   declaration that names only `CurrentPrincipal` is stored with the row, and
-  needs no label on the event.
+  needs no label on the event. The row belongs to whoever added it, with
+  everything that somebody writes into it later.
 - **Each row keeps its label.** The list as a whole has the labels of the rows
   it shows, and of no others. A reader is not told that rows are missing, so
   choose a heading such as "Your reviews" over "All reviews".
