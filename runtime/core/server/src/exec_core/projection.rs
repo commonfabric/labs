@@ -494,7 +494,10 @@ impl Read<'_> {
         let mut saved = BTreeMap::new();
         let dictionary = &mut projection.dictionary;
         let world = &mut projection.world;
-        world.unindexed.queries = ExecSpaceCore::unindexed(snapshot, plan, request.plan)?;
+        let hash = demand.subscription.plan;
+        world.unindexed.queries = self
+            .store
+            .read_accounted(|snapshot| ExecSpaceCore::unindexed(snapshot, plan, hash))?;
         let homes = self.roots.attach(self.actor, plan, world);
         homes.track(self.roots, self.actor, plan, self.policy, demand, false);
         if !plan.interface.text_contracts.is_empty() {

@@ -698,8 +698,8 @@ impl Sweeper {
                                 None
                             }
                         };
-                        let ready = |live: &Live| live.application.index_ready;
-                        let refresh = turn.slot.live.as_ref().is_some_and(ready);
+                        let live = turn.slot.live.as_ref();
+                        let refresh = live.is_some_and(|live| live.application.index_ready);
                         if refresh {
                             shared.refresh_searches(&mut turn);
                         }
