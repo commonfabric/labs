@@ -1384,21 +1384,63 @@ describe("Compiled-row shell", () => {
     beforeEach(() => sessionStorage.clear());
     afterEach(() => sessionStorage.clear());
 
-    it("offers a newer build once to each journal", async () => {
+    const unreadable = new Error("Refused", { cause: "invalid_plan" });
+    const message = "This page needs another version of Common Fabric";
+    /** Hands `error` to a page with the core at `core`, and tells what it does. */
+    async function handled(
+      session: RowSession,
+      core = old,
+      error: unknown = unreadable,
+      open = true,
+    ) {
+      const done: string[] = [];
+      await session.errors(core, () => open, () => {
+        done.push("update");
+        return Promise.resolve();
+      }, (error) => done.push(String(error)))(error);
+      return done;
+    }
+
+    it("loads a newer build once for each journal", async () => {
       const { original, peer, server } = run(disk());
-      expect(await original.hasNewerCore(old)).toBe(true);
-      // The build did not help, so the tab does not load it again.
-      expect(await original.hasNewerCore(old)).toBe(false);
+      expect(await handled(original)).toEqual(["update"]);
+      // The build did not help, so the page does not load it again.
+      expect(await handled(original)).toEqual([
+        expect.stringContaining(message),
+      ]);
       const other = new RowSession(server, "actor", "other", peer, disk());
-      expect(await other.hasNewerCore(old)).toBe(true);
+      expect(await handled(other)).toEqual(["update"]);
     });
 
-    it("offers no build with the same core", async () => {
+    it("shows a message if the newest build has the same core", async () => {
       const { original, server } = run(disk());
       const { path } = server.manifest.files.find((f) =>
         f.name === "commonfabric_core_wasm.wasm"
       )!;
-      expect(await original.hasNewerCore(path)).toBe(false);
+      expect(await handled(original, path)).toEqual([
+        expect.stringContaining(message),
+      ]);
+    });
+
+    it("shows a message if the newest build cannot be verified", async () => {
+      const { original } = run(disk(), true);
+      expect(await handled(original)).toEqual([
+        expect.stringContaining(message),
+      ]);
+    });
+
+    it("does nothing for a page that has closed", async () => {
+      expect(await handled(run(disk()).original, old, unreadable, false))
+        .toEqual([]);
+      expect(await handled(run(disk(), true).original, old, unreadable, false))
+        .toEqual([]);
+    });
+
+    it("reports every other error as it is", async () => {
+      const { original } = run(disk());
+      expect(await handled(original, old, new Error("Other"))).toEqual([
+        "Error: Other",
+      ]);
     });
 
     it("ends its session as a server does that needs a newer build", async () => {

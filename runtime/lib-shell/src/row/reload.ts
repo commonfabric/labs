@@ -37,6 +37,9 @@ export { RowDisconnected, sessionSocket };
 
 /** The browser core's name in a build's manifest. */
 const CORE = "commonfabric_core_wasm.wasm";
+/** Shown if a page has a plan that its build cannot read, and stays open. */
+const UNREADABLE = "This page needs another version of Common Fabric, " +
+  "which could not be loaded. Reload the page to try again.";
 
 /** Verified assets, including the worker and core. */
 export type VerifiedBuild = Awaited<ReturnType<typeof newestBuild>>;
@@ -435,12 +438,39 @@ export class RowSession {
   }
 
   /**
-   * Whether the newest build can replace the browser core at `core`, which
-   * could not read a plan (CONN-21). It cannot if it has the same core. The
-   * answer is yes once for each build, so that a plan that no build can read
-   * does not reload the page forever.
+   * Handles the errors of a page that runs the browser core at `core`. A server
+   * can send a plan that only a newer core can read. The page then loads the
+   * newest build with `update` (CONN-21). `report` gets every other error, and
+   * a message if no build can help. A page that is no longer `open` gets neither
+   * the build nor the message.
    */
-  async hasNewerCore(core: string) {
+  errors(
+    core: string,
+    open: () => boolean,
+    update: () => Promise<void>,
+    report: (error: unknown) => void,
+  ) {
+    return async (error: unknown) => {
+      if (!(error instanceof Error && error.cause === "invalid_plan")) {
+        return report(error);
+      }
+      try {
+        const newer = await this.#hasNewerCore(core);
+        if (!open()) return;
+        if (newer) await update();
+        else report(new Error(UNREADABLE));
+      } catch (cause) {
+        if (open()) report(new Error(UNREADABLE, { cause }));
+      }
+    };
+  }
+
+  /**
+   * Whether the newest build has another browser core than the one at `core`.
+   * The answer is yes once for each build, so that a plan that no build can
+   * read does not reload the page forever.
+   */
+  async #hasNewerCore(core: string) {
     const { manifest } = await verifiedBuild(
       this.#deployment,
       this.#peer.buildScope,
