@@ -6748,6 +6748,68 @@ export default pattern((s:PatternState<State>)=>{
 }
 
 #[test]
+fn a_child_takes_an_object_that_its_page_writes() {
+    let source = |both: &str, state: &str, event: &str, call: &str, value: &str| {
+        request(
+            &r#"
+import {UI,pattern,handler,type Default,type PatternState,type PerSession} from '@commonfabric/pattern-language';
+BOTH
+interface State {title:Default<string,"Pear">}
+interface Part {both:Both; presses:PerSession<Default<number,0>>}
+const press=handler<EVENT,STATE>((event,s)=>{s.presses+=1;});
+const Pair=pattern((s:PatternState<Part>)=>({
+    [UI]:<button onClick={CALL}>{s.both.title} {s.both.price} {s.presses}</button>
+}));
+export const App=pattern((s:PatternState<State>)=>({
+    [UI]:<main><Pair both={VALUE}/></main>
+}));
+"#
+            .replace("BOTH", both)
+            .replace("STATE", state)
+            .replace("EVENT", event)
+            .replace("CALL", call)
+            .replace("VALUE", value),
+        )
+    };
+    let replaced = |page: &CompileRequest, old: &str, new: &str| {
+        let text = &page.modules["main.tsx"];
+        assert!(text.contains(old), "{old}");
+        request(&text.replace(old, new))
+    };
+    let object = "{title:s.title,price:\"x\"}";
+    let alias = "type Both={title:string;price:string};";
+    let interface = "interface Both {title:string;price:string}";
+    let own = r#"Pick<Part,"presses">"#;
+    let sent = "()=>press(s)({both:s.both})";
+    linked(&source(alias, own, "{both:Both}", sent, object));
+    linked(&source(alias, own, "void", "press(s)", object));
+    let state = source(alias, "Part", "void", "press(s)", object);
+    let message = "The state of a handler in `Pair` has `both`, so pass a stored field of this page. \
+        To pass another value, leave `both` out of the state and send it with the event";
+    refused_with(&state, message, "state");
+    let row = source(interface, own, "void", "press(s)", object);
+    let message = "`Pair` takes a stored row as `both`, because its type is the interface `Both`. \
+        To pass an object, declare the type as `type Both = {";
+    refused_with(&row, message, "interface");
+    // It is no stored row either where the page stores others of the type.
+    let state = "interface State {";
+    let stored = "interface State {rows:Default<Both[],[]>; ";
+    let other = source(interface, own, "void", "press(s)", object);
+    refused_with(&replaced(&other, state, stored), message, "rows");
+    let without = |value, input| {
+        let page = source(interface, own, "void", "press(s)", value);
+        let page = replaced(&page, "both:Both;", input);
+        replaced(&page, "s.both.", "s.both?.")
+    };
+    // An input that allows `null` holds the record itself, so it takes both.
+    linked(&without("null", "both:Both|null;"));
+    linked(&without(object, "both:Both|null;"));
+    let page = without("undefined", "both?:Both;");
+    linked(&replaced(&page, state, stored));
+    refused_with(&page, message, "no value");
+}
+
+#[test]
 fn an_event_arrow_says_what_it_cannot_do() {
     const UNCHANGED: &str = "passes a value of the event unchanged";
     for (view, message) in [
@@ -12354,7 +12416,7 @@ export default pattern((s: PatternState<{{ rows: {{ n: number }}[] }}>) => {{
     let d = refused(&request(&stored), "PLAN-61");
     assert!(
         d.message
-            .contains("changes an array that this function made"),
+            .contains("can change only an array that this function made"),
         "{d:?}"
     );
     let keep = "function keep(m: Map<string, number>): number { m.set('a', 1); return 1; }";
@@ -12409,7 +12471,7 @@ export default pattern((s: PatternState<State>) => {{
     let d = refused(&request(&source(stored, "f(s.tags)")), "PLAN-61");
     assert!(
         d.message
-            .contains("changes an array that this function made"),
+            .contains("can change only an array that this function made"),
         "{d:?}"
     );
 }
@@ -13663,6 +13725,200 @@ fn collection_flow_helper_writes_reach_caller_aliases() {
     }
 }
 
+/// Every way that the messages name has to compile.
+#[test]
+fn the_message_about_a_list_of_an_instance_names_what_compiles() {
+    let source = |items: &str, shown: &str| {
+        request(&format!(
+            r#"import {{type Default, type InstanceRef, pattern, type PatternState, UI}} from '@commonfabric/pattern-language';
+type Topic = InstanceRef<{{ count: number; items: {{ title: string }}[]; tags: string[]; pair?: {{ title: string }}[] }}>;
+type State = {{ mine?: Topic; must: Topic; reqs: Default<{{ topic: Topic }}[], []>; own: Default<{{ title: string }}[], []> }};
+{items}
+export default pattern((s: PatternState<State>) => {{ const near = s.mine; return {{ [UI]: <div>{{{shown}}}</div> }}; }});"#
+        ))
+    };
+    // The instance, its list, and what shows an item.
+    let title = "(x) => <li>{x.title}</li>";
+    for (shown, instance, list, item) in [
+        (
+            "s.mine !== undefined && <ul>{s.mine.items.map((x) => <li>{x.title}</li>)}</ul>",
+            "s.mine",
+            "items",
+            title,
+        ),
+        (
+            "s.mine && s.mine.items.map((x) => <li>{x.title}</li>)",
+            "s.mine",
+            "items",
+            title,
+        ),
+        (
+            "(s.mine?.items ?? []).map((x) => <li>{x.title}</li>)",
+            "s.mine",
+            "items",
+            title,
+        ),
+        (
+            "(s.mine ? s.mine.items : []).map((x) => <li>{x.title}</li>)",
+            "s.mine",
+            "items",
+            title,
+        ),
+        (
+            "(s.mine === undefined ? [] : s.mine.items).filter((x) => x.title !== \"\").map((x) => <li>{x.title}</li>)",
+            "s.mine",
+            "items",
+            title,
+        ),
+        (
+            "(near?.items ?? []).map((x) => <li>{x.title}</li>)",
+            "near",
+            "items",
+            title,
+        ),
+        (
+            "(s.must.items ?? []).map((x) => <li>{x.title}</li>)",
+            "s.must",
+            "items",
+            title,
+        ),
+        (
+            "(s.must.pair ?? []).map((x) => <li>{x.title}</li>)",
+            "s.must",
+            "pair",
+            title,
+        ),
+        (
+            "(s.mine?.tags ?? []).map((x) => <li>{x}</li>)",
+            "s.mine",
+            "tags",
+            "(x) => <li>{x}</li>",
+        ),
+        (
+            "s.reqs.map((row) => <div>{row.topic.items.map((x) => <li>{x.title}</li>)}</div>)",
+            "row.topic",
+            "items",
+            title,
+        ),
+    ] {
+        let message = refused(&source("", shown), "PLAN-61").message;
+        let named = format!("list `{list}` of the instance `{instance}` in this place");
+        assert!(message.contains(&named), "{shown}: {message}");
+        // What the message says to write compiles.
+        let mut advice = message.split('`').skip(5).step_by(2);
+        let (Some(part), Some(items), Some(guard)) = (advice.next(), advice.next(), advice.next())
+        else {
+            panic!("{shown}: {message}")
+        };
+        let written = if instance.starts_with("row.") {
+            format!("s.reqs.map((row) => <div>{part}</div>)")
+        } else {
+            format!("{guard}{part}")
+        };
+        let written = source(&items.replace('…', item), &written);
+        let compiled = parity(&written);
+        assert!(
+            !matches!(compiled, CompileResponse::Rejected(_)),
+            "{message}: {compiled:?}"
+        );
+    }
+    // Here the message would lose what the author wrote.
+    for shown in [
+        "(s.mine?.items ?? s.own).map((x) => <li>{x.title}</li>)",
+        "(s.must.items && s.own).map((x) => <li>{x.title}</li>)",
+        "(s.must.count > 1 ? s.must.items : []).filter((x) => x.title !== \"\").map((x) => <li>{x.title}</li>)",
+    ] {
+        let message = refused(&source("", shown), "PLAN-61").message;
+        assert!(!message.contains("<Items"), "{shown}: {message}");
+    }
+}
+
+#[test]
+fn the_message_about_a_list_of_the_state_names_what_compiles() {
+    let source = |helper: &str, body: &str| {
+        request(&format!(
+            r#"import {{handler, pattern, type Default, type PatternState}} from '@commonfabric/pattern-language';
+type Row = {{ title: string }};
+type State = {{ rows: Default<Row[], []>; tags: Default<string[], []> }};
+{helper}
+const add = handler<{{ title: string }}, State>(({{ title }}, s) => {{ {body} }});
+export default pattern((s: PatternState<State>) => ({{ add: add(s) }}));"#
+        ))
+    };
+    let refusal = |helper: &str, body: &str| refused(&source(helper, body), "PLAN-61").message;
+    let grow = "const grow = (tags: string[], tag: string) => { tags.push(tag); };";
+    let message = refusal(grow, "grow(s.tags, title);");
+    for part in [
+        "`s.rows.push(row)` in the handler or in a function declared in the handler",
+        "`s.tags = [...s.tags, tag]`",
+        "`const copy = xs.slice()`",
+    ] {
+        assert!(message.contains(part), "{message}");
+    }
+    let add = "const put = (s: PatternState<State>, title: string) => { s.rows.push({ title }); };";
+    let message = refusal(add, "put(s, title);");
+    assert!(
+        message.contains("Declare the function in the handler"),
+        "{message}"
+    );
+
+    let replace =
+        "const put = (s: PatternState<State>, tag: string) => { s.tags = [...s.tags, tag]; };";
+    let copy = "const longest = (xs: string[]) => { const copy = xs.slice(); copy.push('a'); return copy.length; };";
+    let row = "const row = (title: string): Row => ({ title: title.trim() });";
+    for (helper, body) in [
+        ("", "s.rows.push({ title });"),
+        (
+            "",
+            "const put = (title: string) => { s.rows.push({ title }); }; put(title);",
+        ),
+        (row, "s.rows.push(row(title));"),
+        (replace, "put(s, title);"),
+        (copy, "if (longest(s.tags) > 3) throw new Error('full');"),
+    ] {
+        accepted(&source(helper, body));
+    }
+}
+
+/// A row type that two lists share names neither of them, so a field of the type
+/// holds a copy.
+#[test]
+fn a_comparison_with_a_copy_of_a_row_says_how_to_hold_the_row() {
+    let source = |other: &str, link: &str, body: &str| {
+        request(&format!(
+            r#"import {{handler, isUnavailable, pattern, type Default, type PatternState}} from '@commonfabric/pattern-language';
+interface Task {{ title: string }}
+interface Chore {{ title: string; hours: number }}
+interface Link {{ task: {link} }}
+type State = {{ tasks: Default<Task[], []>; others: Default<{other}[], []>; links: Default<Link[], []>; found: Default<number, 0> }};
+const find = handler<void, State>((_, s) => {{ for (const link of s.links) {{ {body} }} }});
+export default pattern((s: PatternState<State>) => ({{ find: find(s) }}));"#
+        ))
+    };
+    let compare = "if (s.tasks.find((t) => t === link.task)) s.found += 1;";
+    accepted(&source("Chore", "Task", compare));
+    let d = refused(&source("Task", "Task", compare), "PLAN-61");
+    assert!(d.message.contains("only one list uses"), "{d:?}");
+    let missing = "if (isUnavailable(link.task.title)) s.found += 1;";
+    accepted(&source("Chore", "Task", missing));
+    let d = refused(&source("Task", "Task", missing), "PLAN-14");
+    assert!(d.message.contains("only one list uses"), "{d:?}");
+    // A row that the handler copied is another case, and so are two records.
+    for (body, advice) in [
+        (
+            "const copy = { ...link }; if (copy === link) s.found += 1;",
+            "a.name === b.name",
+        ),
+        (
+            "const a = { x: 1 }; const b = { x: 1, y: s.found }; if (a === b) s.found += 1;",
+            "different types",
+        ),
+    ] {
+        let d = refused(&source("Chore", "Task", body), "PLAN-61");
+        assert!(d.message.contains(advice), "{d:?}");
+    }
+}
+
 #[test]
 fn helper_early_return_of_state_array_rejects_push() {
     let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
@@ -13680,7 +13936,7 @@ export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
     assert!(
         error
             .message
-            .contains("changes an array that this function made"),
+            .contains("can change only an array that this function made"),
         "{error:?}"
     );
 }
@@ -14098,7 +14354,7 @@ export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
         assert!(
             error
                 .message
-                .contains("changes an array that this function made"),
+                .contains("can change only an array that this function made"),
             "{error:?}"
         );
     }

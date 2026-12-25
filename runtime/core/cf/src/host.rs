@@ -220,6 +220,7 @@ fn stale(root: &Path, assets: &Path) -> Result<bool> {
         "rust-toolchain.toml",
         "wasm/build-browser.sh",
         "wasm/layout.py",
+        "wasm/panics.py",
         "abi/browser-codec.ts",
         "browser-support.json",
     ] {

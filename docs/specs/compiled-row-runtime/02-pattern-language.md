@@ -445,6 +445,12 @@ states that the verb admits a principal whose role is `sender`, and
   through the written type of its `const` (LANG-102). A write by any
   other handler is a compile error at the write (LANG-80), and the commit
   check refuses it in a plan the compiler did not emit (LABEL-103).
+  When a handler creates a row and leaves out such a field, the row starts
+  with the field's declared default. Nobody writes that value (§8.15.4), so
+  it needs neither the named writer, nor the gesture of LANG-121, nor the
+  principal that the field's `ownerPrincipal` names. It carries no evidence
+  of them unless the event has all that the field declares. A value that the
+  handler gives, equal to the default or not, needs all of them.
 - **LANG-121.** `TrustedActionWrite<T, typeof h, "AddNote", "TastingRoom">`
   requires `h` and a verified gesture for the action `AddNote` on the
   surface `TastingRoom` (§8.15.9, CLIENT-65). The names are nonempty
@@ -1112,9 +1118,13 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   (DATA-73). Binding makes no instance and runs nothing.
 - **LANG-88.** A handler makes an instance by calling a pattern reference
   with its remaining inputs, as it calls a pattern it names (LANG-41,
-  LANG-58). Each call makes a new instance. The result is a reference to
-  the instance, typed by `Output`, and it is a member like any other of a
-  collection typed by that interface (LANG-62).
+  LANG-58). Each call makes a new instance. One event can make several,
+  also in a loop, and all of them are saved with it or none is. The bounds
+  of [CALL-29](20-invocation-and-outcomes.md) limit how many, as they limit
+  the rows that an event writes, and the refusal states the bound. The
+  result of a call is a reference to the instance, typed by `Output`, and
+  it is a member like any other of a collection typed by that interface
+  (LANG-62).
 - **LANG-89.** In a view, a pattern reference is applied as an element.
   The element is named by the path that reads the reference, as
   `<state.editor text={draft} />` for an input and

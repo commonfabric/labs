@@ -30,6 +30,7 @@ import {
   commandSuite,
   fileSuite,
   type MeasuredSet,
+  type ReachedBy,
   type Suite,
 } from "@commonfabric/ci/suite";
 import { existsSync } from "@std/fs/exists";
@@ -82,6 +83,37 @@ const CLOCK = core("harness/cf-harness/tests/clock.rs");
 
 /** The exec test that reads the Topics scale fixtures. */
 const TOPICS_SCALE = core("exec/tests/topics_scale.rs");
+
+/**
+ * The crates whose integration tests a change to the crate does not make
+ * mandatory, because running them all takes a lane more than a minute. The
+ * score chooses among them, and `deno task test-gap` lists those it leaves
+ * out. The integration tests of any other crate take at most half a minute.
+ */
+const SLOW_CRATES: readonly string[] = [
+  "cf",
+  "compiler",
+  "exec",
+  "harness/cf-harness",
+  "server",
+  "store",
+  "workloads",
+].map(core);
+
+/**
+ * What makes the integration tests of a crate mandatory beside the crate's
+ * own files, by the crate. The plan generator's tests are the tests of other
+ * crates: they hold the verifier to rejecting each kind of invalid plan, and
+ * compare the reference interpreter with the executor. The generator also
+ * reads the operations it has to generate from the source declaring them.
+ */
+const TESTED_FROM: ReadonlyMap<string, ReachedBy> = new Map([
+  [core("testgen"), [
+    core("verify/"),
+    core("reference/"),
+    core("ir/src/plan/function.rs"),
+  ]],
+]);
 
 /** What every suite of the runtime's tests shares. */
 const RUNTIME = {
@@ -144,6 +176,41 @@ export async function crateMembers(root: string): Promise<CoverageMember[]> {
         ).sort(),
     };
   }));
+}
+
+/**
+ * What makes every test of each integration test of `crates` mandatory, by
+ * the target's unit, but for the crates that {@link SLOW_CRATES} names: a file
+ * of the crate, a file of the target that is outside the crate, and what
+ * {@link TESTED_FROM} adds. A Markdown file reaches none of them, and neither
+ * does an example, a benchmark or the root file of another integration test,
+ * since no other target is built from those.
+ *
+ * @throws where a constant here names a directory that holds no crate.
+ */
+function integrationReach(
+  crates: ReadonlyMap<string, readonly CargoTarget[]>,
+): Map<string, ReachedBy> {
+  for (const crate of [...SLOW_CRATES, ...TESTED_FROM.keys()]) {
+    if (!crates.has(crate)) throw new Error(`${crate} holds no crate`);
+  }
+  return new Map(
+    [...crates].filter(([crate]) => !SLOW_CRATES.includes(crate))
+      .flatMap(([crate, targets]) =>
+        targets.filter(({ kind }) => kind === "test").map((target) => [
+          target.unit,
+          [
+            `${crate}/`,
+            ...target.sources.filter((file) => !file.startsWith(`${crate}/`)),
+            ...TESTED_FROM.get(crate) ?? [],
+            "!**/*.md",
+            `!${crate}/tests/*.rs`,
+            `!${crate}/examples/`,
+            `!${crate}/benches/`,
+          ],
+        ])
+      ),
+  );
 }
 
 /** A check of the runtime's, run in its workspace. */
@@ -453,6 +520,7 @@ const PYTHON_CHECKS: readonly Check[] = [
       "test_results.py",
       "floors/test_check_test_catalog.py",
       "wasm/test_layout.py",
+      "wasm/test_panics.py",
     ],
     [`${CORE}/*.py`, `${CORE}/floors/`, `${CORE}/wasm/*.py`],
   ),
@@ -534,6 +602,9 @@ export async function loadCargoSuites(root: string): Promise<Suite[]> {
       id: "cargo",
       ...runtime,
       targets: built,
+      reachedBy: integrationReach(
+        Map.groupBy(built, ({ unit }) => crateOf(root, unit)),
+      ),
       measured,
       builds: [
         // The server's paired worker fixtures start the harness built
