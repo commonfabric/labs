@@ -499,7 +499,7 @@ fn a_session_without_a_valid_archive_stays_and_the_others_are_removed() {
         let problem = String::from_utf8_lossy(&served.stderr);
         assert!(served.status.success(), "{problem}");
         assert!(problem.contains(damaged.as_str()), "{problem}");
-        assert_eq!(sessions(&world), [damaged.clone()]);
+        assert_eq!(sessions(&world), std::slice::from_ref(damaged));
         // The failed archive is gone, and the other one is there.
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
     }
