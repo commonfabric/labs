@@ -1064,10 +1064,13 @@ impl BrowserCore {
                         .then(|| {
                             let decoded = next.map_or(&snapshot.decoded, |next| &next.decoded);
                             let edits_of = next.map_or(&[][..], |next| &next.delta.edits);
+                            let verified = self.plans[&event.plan].verified();
+                            let plan = verified.executable();
                             matching::same_rows(
-                                self.plans[&event.plan].verified().executable(),
+                                plan,
                                 edits,
                                 allocations,
+                                |key| !matching::in_session(plan, key),
                                 &mapped,
                                 &rekeys,
                                 |key| {

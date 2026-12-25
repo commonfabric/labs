@@ -5,15 +5,15 @@ use super::*;
 use crate::{Reference, RowKey};
 use commonfabric_core_ir::identity::Id;
 
-/// What a run created outside its session, with the values it left there.
-/// A row that the run removed again has none.
+/// What a run created, with the values it left there. A row that the run
+/// removed again has none.
 type Created<'a> = PlanTable<&'a RowKey, Option<PlanTable<FieldId, &'a Datum>>>;
 
-fn created<'a>(plan: &ExecutablePlan, edits: &'a [Staged]) -> Created<'a> {
+fn created(edits: &[Staged], counts: impl Fn(&RowKey) -> bool) -> Created<'_> {
     let mut rows = Created::new();
-    for edit in edits.iter().filter(|edit| !edit.is_session(plan)) {
+    for edit in edits {
         match &edit.change {
-            RowChange::Create(key, row) => {
+            RowChange::Create(key, row) if counts(key) => {
                 let fields = crate::map_vec(row.fields.iter(), |(&id, value)| (id, value));
                 rows.insert(key, Some(crate::table(fields)));
             }
@@ -33,22 +33,30 @@ fn created<'a>(plan: &ExecutablePlan, edits: &'a [Staged]) -> Created<'a> {
     rows
 }
 
+/// Whether the row belongs to the tab alone.
+pub fn in_session(plan: &ExecutablePlan, key: &RowKey) -> bool {
+    plan.relations[&key.relation].scope == Scope::PerSession
+}
+
 /// Gives the server's identifier of each row that the run created, if the
 /// server created rows at the same places and the page shows them with the
 /// same content. Whatever the page cannot compare counts as different.
 ///
-/// `minted` lists what the server created by site and ordinal, `known` the
-/// identifiers of rows from earlier events, and `confirmed` finds a row that
-/// the page holds with all its fields.
+/// `counts` tells which of the created rows are compared, and `minted` lists
+/// what the server created in their place, by site and ordinal. `known` holds
+/// the identifiers of rows from earlier events, and of rows of this event that
+/// were paired in another way. `confirmed` finds a row that the page holds with
+/// all its fields.
 pub fn same_rows<'a>(
     plan: &ExecutablePlan,
     edits: &[Staged],
     made: &PlanTable<Id, Creation>,
+    counts: impl Fn(&RowKey) -> bool,
     minted: &PlanMap<(SiteId, u64), Id>,
     known: &PlanMap<Id, Id>,
     confirmed: impl Fn(&RowKey) -> Option<&'a Row>,
 ) -> Option<PlanMap<Id, Id>> {
-    let created = created(plan, edits);
+    let created = created(edits, counts);
     if created.len() != minted.len() {
         return None;
     }
@@ -141,7 +149,10 @@ fn same(ours: &Datum, theirs: &Datum, names: &PlanMap<Id, Id>) -> bool {
 /// absent or gets its default, and any other field keeps the value from
 /// before the event. The remaining writes stay.
 pub(super) fn forget_rows(plan: &ExecutablePlan, edits: &mut Vec<Staged>, public: &TimedLabel) {
-    let mut lost: PlanSet<Id> = created(plan, edits).keys().map(|key| key.id).collect();
+    let mut lost: PlanSet<Id> = created(edits, |key| !in_session(plan, key))
+        .keys()
+        .map(|key| key.id)
+        .collect();
     if lost.is_empty() {
         return;
     }
