@@ -121,7 +121,10 @@ dedicated worker.
   unanswered, what the core received before a gesture is painted before that
   gesture is submitted, because the reply contains both. When a view waits
   for a new baseline, that paint is not possible, and the text field values in
-  the reply wait too. A composition counts as an edit when it starts and when
+  the reply wait too. The same holds for a native `input`, `select` or
+  `textarea`. One that reports only `change` tells the core of its text when
+  the person leaves it, and a value that arrives before that replaces the text.
+  A composition counts as an edit when it starts and when
   it ends. A value that waited for it is applied after the field has reported
   the composed text, so the value cannot replace that text first.
   The binding of a text field is required to do three things,
@@ -1113,6 +1116,31 @@ collaboration were compared against the real-time targets:
   returns. Unrelated deliveries leave the press valid. On reconnect,
   the browser refuses direct activations until the subscription has
   a confirmed view on the new connection.
+  A disclosed text field, text area or native `select` shows what the person
+  entered, so that is part of the slice, also while the server has yet to
+  confirm it. The text of the activated control itself is an input of the
+  action, and not part of the slice unless an unreviewed handler also receives
+  its edits.
+  An activation discloses the slice that the page showed at that moment,
+  whatever the person types next. If the newest delivery holds other values,
+  the activation waits in the browser while an event of the page is unanswered,
+  unless a disclosed field shows a text that no answer can confirm any longer.
+  An activation also waits for the answer to an unanswered one of the same
+  control that the person made directly before it, with the same slice and the
+  same input. Later gestures of the page wait behind it, except the edits of a
+  shared text. The page shows no result of an activation that waits, because
+  closing the page would lose it. As soon as a delivery holds the disclosed
+  values, the shell signs the evidence from that delivery. If the wait ends
+  without such a delivery, or if the connection breaks first, the activation is
+  refused: nothing is sent, and no confirmation surface opens. A disclosed
+  field then shows what the core made of the person's entry, so that another
+  activation can succeed. It keeps a text that the server refused. If an event
+  committed at positions that the view has not reached, its rows can still
+  come, and the field keeps the text at the first refusal, unless the core gave
+  the field an older text before. The message of a refusal stays until something
+  that the person did after it commits. A repeated activation ends without a
+  message if that answer commits or refuses the first one, and the control is
+  then gone or discloses something else. After any other answer it is refused.
   The evidence is signed
   in zero extra round trips with the session's signing key
   (`"cf-gesture-v2\0"`). The signature covers every field of CLIENT-112
@@ -1135,13 +1163,14 @@ collaboration were compared against the real-time targets:
   a list that show the same values share a plan, a template, and an action
   node, and evidence of a gesture on one does not authorize the action on
   the other.
-- **CLIENT-90.** The shell signs the gesture evidence of CLIENT-65 at the
-  moment the person activates the element that the host drew from the
-  template (CLIENT-31), or confirms on the shell's confirmation surface
-  (CLIENT-73), on a browser event marked trusted (`event.isTrusted`), and
-  sends one `event` message. A session with an `acts-for` link (IDENT-15),
-  code of a pattern, and a guest frame never produce gesture evidence, and
-  gesture evidence presented on an `acts-for` session is refused.
+- **CLIENT-90.** The shell signs the gesture evidence of CLIENT-65 when the
+  person activates the element that the host drew from the template
+  (CLIENT-31), or confirms on the shell's confirmation surface (CLIENT-73), on
+  a browser event marked trusted (`event.isTrusted`), and sends one `event`
+  message. CLIENT-65 says when the signature waits for a delivery. A session
+  with an `acts-for` link (IDENT-15), code of a pattern, and a guest frame
+  never produce gesture evidence, and gesture evidence presented on an
+  `acts-for` session is refused.
 - **CLIENT-66.** The server verifies the signature and each covered field
   against the session's authenticated key and `session_anchor`. It does not
   construct evidence, and no field has a default. A reviewed action with no
@@ -1175,9 +1204,11 @@ collaboration were compared against the real-time targets:
   new `render_seq` and asks for a fresh gesture. Both times are the
   server's. The `created_at_ms` that the evidence signs is the device's. It
   is within the bounds of [CALL-6](20-invocation-and-outcomes.md), as for
-  every event, and is compared with neither of them. The shell that signs the
-  evidence names only a delivery that it has received, so the gesture came
-  after that delivery.
+  every event, and is compared with neither of them. It can be earlier than the
+  delivery, because a press right after typing waits for the delivery that
+  holds the typed text (CLIENT-65). The shell names only a delivery that it
+  has received, and for a direct activation only one that holds what the
+  control showed at the press.
 - **CLIENT-69.** The digest of the signed gesture evidence is consumed in
   the transaction that commits the handler, in the monotone plane of
   LABEL-51 (LABEL-77). A redelivery of the same `(principal, target,
@@ -2028,8 +2059,16 @@ run in a native application in place of a browser.
   zero pre-flight messages. A scripted activation supplies no proof.
   Changing the disclosed title while the pointer or Space key is down
   cancels the press without signing or clearing the draft. A new press
-  succeeds. When the disclosed title changes after signing and before
-  the gesture commits, the action is
+  succeeds. A press right after typing, before the server has answered,
+  commits the text that stood on the page at the press, and a letter typed
+  after it stays in its field. Until then the page shows nothing of what the
+  press does. This holds for a field whose edits the page predicts and for
+  one whose edits it does not. A second press before the first one's answer is
+  sent only if that answer leaves the same text. When a disclosed value
+  changes elsewhere in that time, or because the press makes a field report
+  its text, the press is refused. The message stays when the answer to a
+  letter arrives and goes with the next press. When the disclosed title
+  changes after signing and before the gesture commits, the action is
   refused and the client is given the new title; when the title is changed
   and changed back to the disclosed value, or when a non-disclosed field
   on the same row changes, the action commits. An event whose payload
