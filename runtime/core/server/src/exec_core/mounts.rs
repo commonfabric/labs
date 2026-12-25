@@ -966,20 +966,7 @@ fn application(
             world
         }
     };
-    // A part has no stored row of its own. An instance that it creates belongs to
-    // the row that shows the part.
-    if !child.sub_plans.is_empty() {
-        for relation in created_for(child) {
-            let public = labels.public();
-            let key = commonfabric_core_exec::RowKey { relation, id: row };
-            let own = commonfabric_core_exec::Row {
-                existence: public.clone(),
-                fields: Default::default(),
-            };
-            world.rows.insert(key, own);
-            world.existence.insert(relation, public);
-        }
-    }
+    world.own_created_instances(child, row, &labels.public());
     world.query_parameters.extend(parameters);
     world.member_arrays.extend(arrays);
     world.member_values.extend(passed);
@@ -1014,21 +1001,6 @@ fn received_member(
         let contract = plan.interface.requires.get(&given)?;
         let same = contract.outputs.get(&member.export)?.name.current == *name;
         same.then(|| projected_member(eval.world, instance, given, member.export))?
-    })
-}
-
-/// The relations whose rows own the instances that a query of `plan` creates.
-fn created_for(plan: &ExecutablePlan) -> impl Iterator<Item = RelationId> {
-    plan.queries.values().flat_map(|query| {
-        query.nodes.iter().filter_map(|node| {
-            let Operator::PerRow { from, .. } = &node.operator else {
-                return None;
-            };
-            match query.nodes.get(from.node.0 as usize)?.operator {
-                Operator::Scan { relation } => Some(relation),
-                _ => None,
-            }
-        })
     })
 }
 

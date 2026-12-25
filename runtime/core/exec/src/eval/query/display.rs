@@ -223,6 +223,7 @@ fn masked_fields(body: &Block, mut hidden: Vec<bool>) -> Result<Vec<u32>, Refusa
         let affected = match &instr.operation {
             Constant { .. } | OptionalNone | Null => false,
             Library { arguments, .. } => arguments.iter().any(denied),
+            RecordNew { fields } => fields.iter().any(|entry| denied(&entry.value)),
             If { condition, yes, no } => {
                 denied(condition) || yes.arguments.iter().chain(&no.arguments).any(denied)
             }
@@ -238,6 +239,7 @@ fn masked_fields(body: &Block, mut hidden: Vec<bool>) -> Result<Vec<u32>, Refusa
             | OptionalIsSome { value }
             | Convert { value, .. }
             | ArrayLen { array: value }
+            | RecordGet { record: value, .. }
             | Not { value } => denied(value),
             _ => return Err(Refusal::Refused),
         };
