@@ -115,3 +115,8 @@ T-STORE-33
 # store/tests/store.rs, server/src/directory/create.rs and
 # server/src/directory/remote/tests.rs.
 T-STORE-34
+
+# Tool providers: the sources that a run read (TOOL-6). Run by
+# harness/loop/tests/turn.rs, harness/records/tests/schemas.rs,
+# harness/skills/src/lib.rs and harness/cf-harness/tests/fabric.rs.
+T-TOOL-18
