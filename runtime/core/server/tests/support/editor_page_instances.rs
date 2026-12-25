@@ -186,26 +186,41 @@ async fn a_text_editor_does_not_change_which_instances_a_page_draws() {
         pages.push((lock, apps));
     }
     drop(owner);
+    let sends_ann = |tab: &Tab| tab.first.windows(32).any(|part| part == ann.1);
+    let mut known = false;
+    for (lock, apps) in &pages {
+        let url = format!("ws://{}/ws", server.addr);
+        let socket = socket::authenticate_url(url, 2).await;
+        let (tab, first) = Tab::show(socket, "known", apps[0], lock).await;
+        assert_eq!(card(&first), ["Ann"]);
+        known |= sends_ann(&tab);
+    }
+    assert!(known, "a page that draws the card sends its identifier");
     server.stop().await;
     protect(dir.path(), ann);
 
     let server = Server::start(dir.path(), 99).await;
     for viewer in [1, 2] {
-        let mut shown = vec![];
+        let (mut shown, mut sent) = (vec![], vec![]);
         for (lock, apps) in &pages {
             let mut cards = vec![];
             for app in apps {
                 let url = format!("ws://{}/ws", server.addr);
                 let socket = socket::authenticate_url(url, viewer).await;
-                let (_, first) = Tab::show(socket, "set", *app, lock).await;
+                let (tab, first) = Tab::show(socket, "set", *app, lock).await;
                 assert!(paints(&first, "set"), "viewer {viewer}");
                 cards.push(card(&first));
+                sent.push(sends_ann(&tab));
             }
             shown.push(cards);
         }
         assert_eq!(shown[0], shown[1], "viewer {viewer}");
         assert_eq!(shown[0][1], [UNDRAWN], "viewer {viewer}");
-        assert!(viewer == 1 || shown[0][0] == [UNDRAWN], "{shown:?}");
+        if viewer == 2 {
+            assert_eq!(shown[0][0], [UNDRAWN]);
+            // First the pages with a text editor and then those without one.
+            assert_eq!(sent, [false; 4], "the identifier of the card");
+        }
     }
     server.stop().await;
 }
