@@ -198,6 +198,19 @@ agent, and with a Family that everyone may read until that role is removed
 (`Request::public`). _Person:_ the first sentence of this plan. +250 −350.
 Depends on 3a.
 
+**5a. The store takes a copy of any size.** The store undoes a commit of more
+than 48 MiB of changed pages (`COMMIT_PAGES`, `store/src/binding/mod.rs`), and
+the event is refused. A value over 512 bytes lies once in `blobs` under its
+hash, so a copy adds 512 bytes and the hash. The entries of the text index still
+grow with the text: 100 texts of 1 MiB in a person's language need about 40 MiB.
+If the rows fit and the entries do not fit beside them, commit the rows without
+the entries, and build the index in turns between other work, as after an
+upgrade (SEARCH-17). Entries of the rows that a commit only adds can be added to
+the index that is there. _Tests:_ `store/tests/sequencer/bulk.rs`: such an event
+is stored, and the search finds the rows after a crash too. A commit leaves
+entries out while the same index is being built. +150 −10. Depends on the index
+in turns (branch `claude/text-index-turns`).
+
 **5b. A replaced value does not limit the other writes.** A handler that sets
 the title and the private price of an existing item is refused with `policy`,
 even with two constants. Adding a new item with both works. `commit` in both
@@ -282,7 +295,7 @@ besides the owner can, a press that changes a row from before change 1 of plan
 way to give those rows the name of whoever they belong to.
 
 _Person:_ the private price. +500 −250. Depends on 2,
-3a, 5b, change 5 of plan 1 and change 1 of plan 4. Merge on the same day as
+3a, 5a, 5b, change 5 of plan 1 and change 1 of plan 4. Merge on the same day as
 plan 3, change 5: until then a button stores a private value that it passes on
 without its limits. Change 3 of plan 4 follows.
 
@@ -326,8 +339,8 @@ data both need 3b.
 
 In XSPACE-65, an answer holds for the stated time, and only an act needs a fresh
 one. XSPACE-68 names the clause and not a list. PLAN-76, PLAN-80 and PLAN-87
-change with change 5, and CORE-73 (fuel) with its constant charge. D12, LABEL-31
-and PLAN-40 stay.
+change with change 5, and CORE-73 (fuel) with its constant charge. SEARCH-16 and
+STORE-83 change with 5a. D12, LABEL-31 and PLAN-40 stay.
 
 CFC §8.12.5 gets the two labels of a write from
 [specs#173](https://github.com/commonfabric/specs/pull/173), which is open.
