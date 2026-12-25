@@ -189,12 +189,13 @@ impl Composition {
         Ok(output)
     }
 
-    /// Returns the current child event binding and its captured row.
+    /// Returns the current child event binding, its captured row and the
+    /// template of the control.
     pub fn event<'a>(
         &self,
         plan: &'a crate::VerifiedPlan,
         gesture: &crate::client::Gesture,
-    ) -> Result<(&ChildKey, &'a EventBinding, Option<&OutputRow>), Refusal> {
+    ) -> Result<(&ChildKey, &'a EventBinding, Option<&OutputRow>, TemplateId), Refusal> {
         let (key, mount) = 'find: {
             for child in self.children.values() {
                 if let Some(root) = &child.root
@@ -214,7 +215,7 @@ impl Composition {
         if *name != gesture.event_type {
             return Err(Refusal::Refused);
         }
-        Ok((key, binding, mount.row.as_ref()))
+        Ok((key, binding, mount.row.as_ref(), mount.template))
     }
 }
 

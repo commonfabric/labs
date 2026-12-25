@@ -72,6 +72,7 @@ pub(super) struct EventSource {
     pub world: World,
     pub row: Option<OutputRow>,
     pub binding: EventBinding,
+    pub template: TemplateId,
     pub projected: Option<PlanHash>,
 }
 
@@ -162,7 +163,7 @@ impl Trees {
         }
         for hash in tree.active.iter().map(|c| c.hash).collect::<PlanSet<_>>() {
             let plan = plans[&hash].verified();
-            if let Ok((key, binding, row)) = tree.composition.event(&plan, gesture) {
+            if let Ok((key, binding, row, template)) = tree.composition.event(&plan, gesture) {
                 let context = tree
                     .active
                     .iter()
@@ -174,6 +175,7 @@ impl Trees {
                     world: context.world.clone(),
                     row: row.cloned(),
                     binding: binding.clone(),
+                    template,
                     projected: None,
                 });
             }

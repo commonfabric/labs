@@ -37,6 +37,10 @@ T-CLIENT-39
 # runtime/core/verify and runtime/core/compiler.
 T-CLIENT-41
 
+# Client and rendering: a press before the answer to the last one. Its tests are
+# in runtime/core/server/tests/gesture_delivery and runtime/core/exec.
+T-CLIENT-42
+
 # Labels and policy: what a delegate writes for a principal (LABEL-112).
 T-LABEL-45
 

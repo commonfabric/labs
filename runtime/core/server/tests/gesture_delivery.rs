@@ -23,6 +23,8 @@ mod new_rows;
 mod shown_tab_lists;
 #[path = "gesture_delivery/tab_lists.rs"]
 mod tab_lists;
+#[path = "gesture_delivery/waiting_press.rs"]
+mod waiting_press;
 
 use commonfabric_core_abi::event_arguments;
 use commonfabric_core_compiler::CompiledPlan;

@@ -100,6 +100,7 @@ async function settled() {
 function show(id?: bigint) {
   listener.connected(false);
   host.unmount(subscription);
+  dropWaiting();
   branch = id;
   baseline = Promise.withResolvers<void>();
   loaded = false;
@@ -128,13 +129,26 @@ class BrowserHost extends RowClientHost {
   }
 }
 
+/** The labels of presses that wait for the answer to an earlier one. */
+const waiting = new Map<number, string>();
+
 /** The host processes submissions in order, even across asynchronous worker calls. */
 function finishGesture() {
   actions.shift();
-  if (!actions.length) {
+  checkSubmitted();
+}
+
+function checkSubmitted() {
+  if (!actions.length && !waiting.size) {
     submission?.resolve();
     submission = undefined;
   }
+}
+
+/** Forgets the presses that ended with their view. */
+function dropWaiting() {
+  waiting.clear();
+  checkSubmitted();
 }
 
 let retry: ReturnType<typeof setTimeout> | undefined;
@@ -180,9 +194,14 @@ export const host = createHost({
   recoverSaves: () => socket?.readyState === WebSocket.OPEN,
   codec: {
     ...codec,
-    encodeGesture(gesture, behind) {
+    encodeGesture(gesture, behind, waited) {
+      const label = waited === undefined ? undefined : waiting.get(waited);
+      if (waited !== undefined && label !== undefined) {
+        waiting.delete(waited);
+        actions.unshift(label);
+      }
       try {
-        return codec.encodeGesture(gesture, behind);
+        return codec.encodeGesture(gesture, behind, waited);
       } catch (error) {
         finishGesture();
         throw error;
@@ -198,7 +217,7 @@ export const host = createHost({
           throw new Error("Retired event binding");
         }
         events.track(result.event, actions[0]);
-      }
+      } else if (result.wait) waiting.set(result.wait.number, actions[0]);
       finishGesture();
       return result;
     },
@@ -244,6 +263,7 @@ export const host = createHost({
     if (id === subscription) loaded = !loading;
   },
   onSubscriptionRefused() {
+    dropWaiting();
     baseline?.reject(new Error("View unavailable at this position"));
   },
   onTick(changes) {
