@@ -250,7 +250,9 @@ plan 5 lands first, `exec_core.rs` drops out.
    label per value in `pending_arguments` and `session_inputs`. Their callers
    are in `event.rs`, `event/calls.rs`, `exec_core.rs`, `resolve/session.rs`,
    `application/bindings.rs` (`checked_controls`) and
-   `workloads/src/pattern_test/execution.rs`. `resume_fields`
+   `workloads/src/pattern_test/execution.rs`. `relabel` in
+   `workloads/src/pattern_test/value.rs` does the same for an event in
+   `cf test`. Remove it in the same change. `resume_fields`
    (`exec/src/client/mod.rs`) sends values with limits too, in place of
    forgetting them. Set `trigger`. Return every tab value with its limits. A
    private argument must not decide by its size whether the event runs. So the
