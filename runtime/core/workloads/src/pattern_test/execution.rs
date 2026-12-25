@@ -3461,7 +3461,7 @@ export const keep = test("a removed task", t => {
         })
         .unwrap();
     let key = RelationKey {
-        lineage: runner.instances[0].plan.executable().header.lineage,
+        lineage: runner.instances[0].plan.verified().header.lineage,
         relation,
     };
     let also = columns["also"];
