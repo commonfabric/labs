@@ -280,9 +280,9 @@ if it has Ana's. With `PerUser` it is stored in each case. An event whose text
 only Ana may read replaces Ben's value there: stored, and until this change
 refused. In `live_multi_space.rs`, the rule that follows the orders, before and
 after Carl joins the list. _Person:_ the private price. +500 −250. Depends on 2,
-3a, 5a, 5b, change 5 of plan 1 and change 1 of plan 4. Merge on the same day as
-plan 3, change 5: until then a button stores a private value that it passes on
-without its limits. Change 3 of plan 4 follows.
+3a, 5a, 5b and change 5 of plan 1. Merge on the same day as plan 3, change 5:
+until then a button stores a private value that it passes on without its limits.
+Change 3 of plan 4 follows.
 
 ## Later
 

@@ -545,11 +545,7 @@ pub(crate) fn execute(
             .result_bound(function, vm.labels)
             .map(|bound| (function, bound))
             .or(vm.shared)
-            .filter(|(_, bound)| *bound == value.label)
-            .filter(|(_, bound)| {
-                let observed = vm.labels.observed(bound);
-                observed.is_ok_and(|observed| vm.labels.computed(&observed) == fuel_label)
-            })
+            .filter(|(_, bound)| *bound == value.label && *bound == fuel_label)
             .map(|(source, _)| source)
     });
     #[cfg(not(target_arch = "wasm32"))]
@@ -666,12 +662,6 @@ impl<'p> Machine<'p, '_, '_> {
         let led_by = LedBy::Data(&self.branch);
         value.label = self.labels.passed_on(&[&value.label], led_by)?;
         Ok(value)
-    }
-
-    /// Whether everything that the run read has exactly this label, which is
-    /// also the label of its result.
-    fn observed_only(&mut self, bound: &TimedLabel) -> Step<bool> {
-        Ok(self.labels.observed(bound)? == self.fuel_label)
     }
 
     fn datum(&mut self, slot: &Slot) -> Step<Datum> {
@@ -1097,7 +1087,8 @@ impl<'p> Machine<'p, '_, '_> {
         }
         if let Some(bound) = self.environment.result_bound(function, self.labels)
             && result.label == bound
-            && self.observed_only(&bound)?
+            && !self.fuel_label.is_empty()
+            && self.labels.computed(&self.fuel_label) == bound
         {
             self.shared = Some((function, bound));
         }
