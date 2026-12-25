@@ -422,7 +422,8 @@ async fn model_reuses_the_key_on_retry_and_commits_a_canonical_object() {
     let peer = Peer::bind().await;
     let mut connector = peer.model();
     let closed = json!({
-        "type": "object", "required": ["a"], "properties": { "a": { "type": "boolean" } },
+        "additionalProperties": false, "properties": { "a": { "type": "boolean" } },
+        "required": ["a"], "type": "object",
     });
     let payload =
         json!({ "maxTokens": 9, "prompt": "test", "schema": closed, "system": "Be short" });
@@ -496,6 +497,41 @@ async fn model_streams_labeled_deltas_before_the_next_event_and_settles_once() {
     );
 }
 
+/// The page reads an error that a second try would not change, and not the part
+/// of the text that the filter let through.
+#[tokio::test]
+async fn an_answer_that_a_filter_stopped_is_not_an_answer() {
+    let peer = Peer::bind().await;
+    let mut connector = peer.model();
+    let whole = completion("Once upon").replace("stop", "content_filter");
+    let empty = json!({
+        "choices": [{ "finish_reason": "content_filter", "message": { "content": null } }],
+    });
+    let end = json!({ "choices": [{ "delta": {}, "finish_reason": "content_filter" }] });
+    for (kind, answer) in [
+        ("application/json", whole),
+        ("application/json", empty.to_string()),
+        (
+            "text/event-stream",
+            format!("{}data: {end}\n\ndata: [DONE]\n\n", part("Once upon")),
+        ),
+        ("text/event-stream", format!("data: {end}\n\n")),
+    ] {
+        let mut effect = Effect::commit(generate());
+        effect.dispatch(&mut connector);
+        let (mut socket, _) = peer.receive(effect.id, "/generate", MODEL_BODY).await;
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\r\n",
+            answer.len()
+        );
+        socket.write_all(head.as_bytes()).await.unwrap();
+        socket.write_all(answer.as_bytes()).await.unwrap();
+        while effect.next(&connector).await != Progress::End {}
+        let expected = OutboxResponse::Error(Failure::Destination);
+        assert_eq!(effect.outcome(), expected, "{answer}");
+    }
+}
+
 /// The request that states its own limit asked for a text of that length.
 #[tokio::test]
 async fn a_text_that_ends_at_the_default_limit_is_not_an_answer() {
@@ -537,34 +573,45 @@ async fn a_text_that_ends_at_the_default_limit_is_not_an_answer() {
 
 /// A gateway can choose the provider by a header.
 #[tokio::test]
-async fn a_header_repeats_the_model_and_an_optional_property_is_not_strict() {
+async fn a_header_repeats_the_model_and_an_open_schema_is_not_strict() {
     let peer = Peer::bind().await;
     let header = Some("x-model".parse().unwrap());
     let models = vec!["small".into()];
     let mut connector = ModelConnector::new(peer.config("/generate"), models, header).unwrap();
-    let schema = json!({ "type": "object", "properties": { "a": { "type": "string" } } });
-    let payload = json!({ "prompt": "test", "schema": schema }).to_string();
-    let mut effect = Effect::commit(payload.into_bytes());
-    effect.dispatch(&mut connector);
-    let (socket, _) = peer.0.accept().await.unwrap();
-    let mut lines = BufReader::new(socket).lines();
-    let mut head = vec![];
-    while let Some(line) = lines
-        .next_line()
-        .await
-        .unwrap()
-        .filter(|line| !line.is_empty())
-    {
-        head.push(line);
+    let optional = json!({
+        "additionalProperties": false, "properties": { "a": { "type": "string" } },
+        "type": "object",
+    });
+    let others = json!({
+        "properties": { "a": { "type": "string" } }, "required": ["a"], "type": "object",
+    });
+    for schema in [optional, others] {
+        let payload = json!({ "prompt": "test", "schema": schema }).to_string();
+        let mut effect = Effect::commit(payload.into_bytes());
+        effect.dispatch(&mut connector);
+        let (socket, _) = peer.0.accept().await.unwrap();
+        let mut lines = BufReader::new(socket).lines();
+        let mut head = vec![];
+        while let Some(line) = lines
+            .next_line()
+            .await
+            .unwrap()
+            .filter(|line| !line.is_empty())
+        {
+            head.push(line);
+        }
+        assert!(head.contains(&"x-model: small".into()), "{head:?}");
+        let length = head
+            .iter()
+            .find_map(|line| line.strip_prefix("Content-Length: "));
+        let mut body = vec![0; length.unwrap().parse().unwrap()];
+        lines.get_mut().read_exact(&mut body).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body["response_format"]["json_schema"]["strict"], false,
+            "{schema}"
+        );
     }
-    assert!(head.contains(&"x-model: small".into()), "{head:?}");
-    let length = head
-        .iter()
-        .find_map(|line| line.strip_prefix("Content-Length: "));
-    let mut body = vec![0; length.unwrap().parse().unwrap()];
-    lines.get_mut().read_exact(&mut body).await.unwrap();
-    let body: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(body["response_format"]["json_schema"]["strict"], false);
 }
 
 /// A model can refuse what it cannot do, such as an answer to a schema. Then the
@@ -800,6 +847,17 @@ async fn malformed_and_oversized_http_responses_and_split_credential_echoes_fail
     config.max_response_bytes = 80;
     let mut connector = listing(HttpConnector::new(config, vec![Method::POST]));
     assert!(!connector.decodes(b"garbage"));
+    // JSON has several spellings of the same text.
+    for (body, passes) in [
+        (r#"{"a":"\u0068ost-only"}"#, true),
+        (r#"{"a":"\u0068ost-only-token"}"#, false),
+        (r#"{"a":"{\"b\":\"host\\u002Donly-token\"}"}"#, false),
+        ("host-only-toke\\n", true),
+        ("host\\-only-token\\", false),
+    ] {
+        let response = format!("{{\"headers\":{{}},\"status\":200}}\n{body}");
+        assert_eq!(connector.decodes(response.as_bytes()), passes, "{body}");
+    }
     assert!(!connector.decodes(b"{\"headers\":{\"set-cookie\":\"a=b\"},\"status\":200}\n"));
     for reply in [
         "Content-Length: 81\r\n\r\n",

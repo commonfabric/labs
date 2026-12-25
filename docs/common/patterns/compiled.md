@@ -980,7 +980,7 @@ none. State `model` only if the pattern needs that model.
 | `error` | What happened |
 | --- | --- |
 | `MissingService` | The server has no service with this name. If the operator adds it, the request is sent |
-| `Destination` | The service cannot do what the call asks for. It does not offer the model, the method or the response header, or the model does not accept the `schema` of a `generateObject`. The server's log names the reason |
+| `Destination` | The service cannot do what the call asks for. It does not offer the model, the method or the response header, the model does not accept the `schema` of a `generateObject`, or a filter for content stopped the answer. The server's log names the reason. Also a second attempt at a request that `Unsupported` would now refuse |
 | `Denied` | A value in the request has declared readers |
 | `Unsupported` | Everybody can read what this service receives, and not everybody may read the space. Or the request uses a `PerSession` value |
 | `Canceled` | The server asks for the person who made the instance, or for an owner of the space. This person may not write in the space any more |

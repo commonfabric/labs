@@ -79,8 +79,8 @@ pub struct Replacement {
 pub struct ReplacementMap {
     pub publisher: MlDsa65Did,
     pub number: u64,
-    /// Checked and signed. No server uses these pairs, because a service is
-    /// found by its name.
+    /// A publication may name only effects that the two plans have. The pairs do
+    /// not decide where a request goes, because a service is found by its name.
     pub sinks: Vec<(u32, u32)>,
     pub verbs: Vec<(u32, u32)>,
 }

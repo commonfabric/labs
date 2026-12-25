@@ -86,11 +86,11 @@ struct Completion<'a> {
 }
 
 /// Whether a provider can hold the answer to the schema. Providers refuse that
-/// for an object with an optional property.
+/// for an object with an optional property, or with others than it names.
 fn requires_every_property(schema: &Value) -> bool {
     let required = schema["required"].as_array().map_or(0, Vec::len);
     let here = match schema["properties"].as_object() {
-        Some(properties) => properties.len() == required,
+        Some(properties) => properties.len() == required && schema["additionalProperties"] == false,
         None => true,
     };
     here && match schema {
@@ -220,29 +220,49 @@ fn settled(content: &str, structured: bool) -> Result<Vec<u8>, ExchangeFailure> 
 /// What a model wrote.
 struct Written {
     text: String,
+    end: End,
+}
 
-    /// Whether the model reached the limit of the request before the end.
-    cut: bool,
+/// Why a model wrote no further.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum End {
+    #[default]
+    Finished,
+
+    /// It reached the limit of the request.
+    Limit,
+
+    /// A filter of the service stopped it.
+    Filter,
 }
 
 /// The text of a chat completion.
 fn completion(bytes: &[u8]) -> Result<Written, ExchangeFailure> {
     let mut value: Value =
         serde_json::from_slice(bytes).map_err(|_| ExchangeFailure::DecodeError)?;
-    let cut = is_cut(&value["choices"][0]);
+    let end = end(&value["choices"][0]).unwrap_or_default();
     let content = value
         .pointer_mut("/choices/0/message/content")
         .map(Value::take);
     match content {
         Some(Value::String(text)) if value.get("error").is_none_or(Value::is_null) => {
-            Ok(Written { text, cut })
+            Ok(Written { text, end })
         }
+        _ if end == End::Filter => Ok(Written {
+            text: String::new(),
+            end,
+        }),
         _ => Err(ExchangeFailure::DecodeError),
     }
 }
 
-fn is_cut(choice: &Value) -> bool {
-    choice["finish_reason"] == "length"
+/// Gateways have several names for an answer that is finished.
+fn end(choice: &Value) -> Option<End> {
+    Some(match choice["finish_reason"].as_str()? {
+        "length" => End::Limit,
+        "content_filter" => End::Filter,
+        _ => End::Finished,
+    })
 }
 
 /// What the answer to one request has to be, and the names for the log.
@@ -278,7 +298,15 @@ impl Asked {
         }
         let written = generate(response).await;
         let (fault, failure) = match written {
-            Ok(Written { cut: true, .. }) if !self.limited => (
+            Ok(Written {
+                end: End::Filter, ..
+            }) => (
+                "stopped its answer at a filter for content".into(),
+                ExchangeFailure::Refused,
+            ),
+            Ok(Written {
+                end: End::Limit, ..
+            }) if !self.limited => (
                 format!("wrote more than {MAX_TOKENS} tokens"),
                 ExchangeFailure::DecodeError,
             ),
@@ -334,7 +362,7 @@ struct Stream {
     text: Vec<u8>,
     done: bool,
     received: bool,
-    cut: bool,
+    end: End,
 }
 
 impl Stream {
@@ -373,7 +401,9 @@ impl Stream {
         if !event["error"].is_null() || !event["choices"].is_array() {
             return Err(ExchangeFailure::DecodeError);
         }
-        self.cut |= is_cut(&event["choices"][0]);
+        if let Some(end) = end(&event["choices"][0]) {
+            self.end = end;
+        }
         if let Some(part) = event["choices"][0]["delta"]["content"].as_str() {
             self.received = true;
             response.publish(&mut self.text, part.as_bytes()).await?;
@@ -398,13 +428,13 @@ async fn stream(mut response: Response) -> Result<Written, ExchangeFailure> {
     }
     stream.line(&mut response, &pending).await?;
     stream.line(&mut response, b"").await?;
-    if !stream.received {
+    if !stream.received && stream.end != End::Filter {
         return Err(ExchangeFailure::DecodeError);
     }
     response.flush(&stream.text).await?;
     let text = String::from_utf8(stream.text).map_err(|_| ExchangeFailure::DecodeError)?;
     Ok(Written {
         text,
-        cut: stream.cut,
+        end: stream.end,
     })
 }

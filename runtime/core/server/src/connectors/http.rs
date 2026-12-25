@@ -3,6 +3,7 @@
 //! Fetch payloads are compact JSON metadata, LF, then the raw body bytes.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     io,
     sync::Arc,
@@ -399,8 +400,8 @@ impl Endpoint {
                 _ if value.is_sensitive() => raw,
                 _ => continue,
             };
-            // `valid` looks for the credential in encoded responses, where JSON
-            // writes these characters in another way.
+            // `valid` removes the escapes of JSON before it looks for the
+            // credential, so it would not find these characters.
             if secret.is_empty() || secret.contains(['"', '\\']) {
                 return Err(Failure::Destination);
             }
@@ -416,11 +417,24 @@ impl Endpoint {
     }
 
     pub fn valid(&self, bytes: &[u8]) -> bool {
-        bytes.len() <= self.config.max_response_bytes
-            && self
-                .secrets
-                .iter()
-                .all(|secret| !bytes.windows(secret.len()).any(|part| part == secret))
+        bytes.len() <= self.config.max_response_bytes && !self.repeats_credential(bytes)
+    }
+
+    /// Whether a response holds the credential of this endpoint, also with the
+    /// escapes of JSON. A body has them more than once where one of its strings
+    /// is JSON again.
+    fn repeats_credential(&self, bytes: &[u8]) -> bool {
+        let mut text = Cow::Borrowed(bytes);
+        loop {
+            let holds = |secret: &Vec<u8>| text.windows(secret.len()).any(|part| part == secret);
+            if self.secrets.iter().any(holds) {
+                return true;
+            }
+            if self.secrets.is_empty() || !text.contains(&b'\\') {
+                return false;
+            }
+            text = Cow::Owned(without_escapes(&text));
+        }
     }
 
     /// One deadline includes DNS, writes, response decoding, and backpressure.
@@ -556,6 +570,34 @@ impl Endpoint {
             held: 0,
         })
     }
+}
+
+/// The bytes with each escape of a JSON string replaced by what it stands for.
+fn without_escapes(text: &[u8]) -> Vec<u8> {
+    let mut plain = Vec::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.iter().position(|b| *b == b'\\') {
+        plain.extend_from_slice(&rest[..at]);
+        rest = &rest[at + 1..];
+        let code = rest
+            .strip_prefix(b"u")
+            .and_then(|digits| std::str::from_utf8(digits.get(..4)?).ok())
+            .and_then(|digits| u32::from_str_radix(digits, 16).ok());
+        if let Some(code) = code {
+            let c = char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER);
+            plain.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+            rest = &rest[5..];
+        } else if let Some((escaped, tail)) = rest.split_first() {
+            plain.push(match escaped {
+                b'b' | b'f' | b'n' | b'r' => b'\n',
+                b't' => b'\t',
+                other => *other,
+            });
+            rest = tail;
+        }
+    }
+    plain.extend_from_slice(rest);
+    plain
 }
 
 fn provider() -> Arc<tokio_rustls::rustls::crypto::CryptoProvider> {

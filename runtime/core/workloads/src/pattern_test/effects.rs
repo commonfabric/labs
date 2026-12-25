@@ -1,4 +1,4 @@
-//! Offline connector driver. Admission, budget, grant checks and response
+//! Offline connector driver. Admission, budget, role checks and response
 //! commits run normally. Only the exchange with the remote endpoint is mocked.
 use super::{execution::Snapshot, rules::row_order, *};
 use commonfabric_core_exec::{

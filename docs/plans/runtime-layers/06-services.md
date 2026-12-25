@@ -52,10 +52,10 @@ the request. Only tests call `register_harness`. Nothing in `server/src` fills
 
 A pattern never chooses an address: `fetch` takes a path. So only a person who
 follows a link and the browser of an agent reach an address that the operator
-did not list, and there it counts as everyone. `limits` gets 64 requests for
-each person (2a). The kind `embed` (2a) is repeatable and idempotent, like
-`model` and, for GET, `http`, so a page may cause its requests and they survive
-a restart.
+did not list, and there it counts as everyone. `limits` gets `max_requests`,
+which is 64 a second for each person (2a). The kind `embed` (2a) is repeatable
+and idempotent, like `model` and, for GET, `http`, so a page may cause its
+requests and they survive a restart.
 
 `recipient` is required for `http` and `post`. `deployment` means that only the
 service receives the data and that an answer depends on nothing that another
