@@ -4,7 +4,7 @@ import { changedReview } from "@commonfabric/client";
 import { holderLocation, refusalMessage } from "../src/row/mount.ts";
 import { binaryRecords } from "@commonfabric/client/host";
 import { expect } from "@std/expect";
-import { stub } from "@std/testing/mock";
+import { spy, stub } from "@std/testing/mock";
 import { FakeTime } from "@std/testing/time";
 
 import { sha256 } from "@commonfabric/content-hash";
@@ -42,6 +42,7 @@ import {
   decodeRevocation,
   descriptionStatement,
   detachDelegation,
+  DeviceKey,
   encodeDelegation,
   fullScope,
   issueDelegation,
@@ -61,6 +62,7 @@ import {
   DeviceHandshakeInterrupted,
   DeviceIdentity,
   DirectoryBusy,
+  drawingFor,
   exchangeGenesis,
   guestChannel,
   hostChannel,
@@ -152,6 +154,8 @@ async function handshake(root = new SigningKey(), lifetimeMs = 30_000n) {
   const listening = Promise.withResolvers<void>();
   const genesis = Promise.withResolvers<Bytes | undefined>();
   const closed = Promise.withResolvers<void>();
+  const renewed = Promise.withResolvers<string | undefined>();
+  let signingKey: Bytes | undefined;
   class Handshake extends EventTarget {
     override addEventListener(
       ...args: Parameters<EventTarget["addEventListener"]>
@@ -171,9 +175,19 @@ async function handshake(root = new SigningKey(), lifetimeMs = 30_000n) {
     },
     send(bytes: Bytes) {
       const open = decodeControl(bytes);
+      if (open.kind === "renew" && signingKey) {
+        const statement = encoder.encode("cf-row/renew-v2\0");
+        renewed.resolve(verifyCose(
+          signingKey,
+          Uint8Array.of(...statement, ...nonce),
+          open.signature,
+        ));
+        return;
+      }
       if (open.kind !== "open" || open.clientKind !== "engine") {
         throw new Error("Expected engine proof");
       }
+      signingKey = open.signingKey;
       genesis.resolve(open.home);
       deliver(boundWelcome(
         {
@@ -205,6 +219,8 @@ async function handshake(root = new SigningKey(), lifetimeMs = 30_000n) {
     listening: listening.promise,
     genesis: genesis.promise,
     closed: closed.promise,
+    /** The key that signed the renewal, as an identifier. */
+    renewed: renewed.promise,
     device,
     deliver,
     welcome: () =>
@@ -352,13 +368,41 @@ describe("Compiled-row shell", () => {
       "The page changed before this action arrived. Check the page and try again.",
     );
     expect(refusalMessage({ class: "guard", detail: "private" })).toBe(
-      "The action could not be completed (guard).",
+      "Something changed at the same time. Look again and try once more.",
     );
     expect(refusalMessage({ class: "handler", detail: "Choose a room" })).toBe(
       "Choose a room",
     );
+    expect(refusalMessage({ class: "evidence" })).toBe(
+      "The page changed before this action arrived. Check the page and try again.",
+    );
     expect(refusalMessage({ class: "policy" })).toBe(
       "This action is not allowed by the space’s policy.",
+    );
+  });
+
+  it("says who may act, and tells a missing sign-in from a missing right", () => {
+    expect(refusalMessage({ class: "role", case: "owner" })).toBe(
+      "Only an owner of this space can do this.",
+    );
+    expect(refusalMessage({ class: "role", case: "writer" })).toBe(
+      "Only people who can edit this space can do this.",
+    );
+    expect(refusalMessage({ class: "session", case: "ended" })).toBe(
+      "You were signed out. Sign in to continue.",
+    );
+    expect(refusalMessage({ class: "session", case: "scope" })).toBe(
+      "The access that this session was given does not cover this action.",
+    );
+    expect(refusalMessage({ class: "unsupported", case: "branch" })).toBe(
+      "This action is not supported yet.",
+    );
+    // A later server can state something that this page does not know.
+    expect(refusalMessage({ class: "role" })).toBe(
+      "Your role in this space does not allow this.",
+    );
+    expect(refusalMessage({ class: "session" })).toBe(
+      "This session cannot do this.",
     );
   });
 
@@ -401,6 +445,14 @@ describe("Compiled-row shell", () => {
       ],
     };
     expect(interfaceView(page, api)?.view).toBe(5);
+    // The page draws the server's changes before its worker is ready.
+    const drawn = interfaceView(page, api)!;
+    expect(drawn.includeChanges).toBe(true);
+    expect(drawingFor(drawn, ["first-view", "first-drawing"])).toEqual(drawn);
+    const plain = { ...drawn, includeChanges: false };
+    expect(drawingFor(drawn, ["first-view"])).toEqual(plain);
+    expect(drawingFor(drawn)).toEqual(plain);
+    expect(drawingFor(plain, ["first-drawing"])).toEqual(plain);
     const wrapped: Described = {
       ...api,
       delegated: true,
@@ -650,6 +702,45 @@ describe("Compiled-row shell", () => {
     await expect(pending).rejects.toThrow(DeviceHandshakeInterrupted);
   });
 
+  it("sends no proof on a socket that closed while the device signed it", async () => {
+    const { server, device, socket, listening, welcome } = await handshake();
+    using opened = spy(device, "open");
+    using sent = spy(socket, "send");
+    const pending = connectDevice(
+      server,
+      device,
+      device.principal,
+      () => Promise.resolve(),
+    );
+    await listening;
+    welcome();
+    socket.close();
+
+    await expect(pending).rejects.toThrow(DeviceHandshakeInterrupted);
+    await opened.calls[0].returned;
+    expect(sent.calls).toHaveLength(0);
+  });
+
+  it("renews a device session with the device's key halfway to its end", async () => {
+    const { server, device, socket, listening, renewed, welcome } =
+      await handshake();
+    using time = new FakeTime();
+    const opening = connectDevice(
+      server,
+      device,
+      device.principal,
+      () => Promise.resolve(),
+    );
+    await listening;
+    welcome();
+    await opening;
+
+    time.tick(15_000);
+
+    expect(await renewed).toBe(device.did);
+    socket.close();
+  });
+
   it("rejects a mount that cannot open, and does not call that a lost connection", async () => {
     const { server, device, socket, listening } = await handshake();
     const connections: boolean[] = [];
@@ -765,6 +856,55 @@ describe("Compiled-row shell", () => {
       ]
     ) expect(await port.receive(message)).toEqual({ kind: "refused" });
     expect(went).toEqual([]);
+  });
+
+  it("asks the device for one delegation and hides why it fails", async () => {
+    const statement = { payload: Uint8Array.of(7) };
+    const asked: unknown[] = [];
+    let fails = false;
+    const bindings = {
+      navigate() {},
+      device: {
+        delegate(...input: unknown[]) {
+          asked.push(input);
+          return fails
+            ? Promise.reject(new Error("sensitive diagnostics"))
+            : Promise.resolve(statement);
+        },
+      } as unknown as DeviceIdentity,
+      prompt: () => Promise.reject(new Error("Unexpected prompt")),
+      record: () => Promise.reject(new Error("Unexpected record")),
+      lifetimeMs: 1000n,
+    };
+    const request = {
+      kind: "delegate",
+      space: "did:key:z6MkSpace",
+      key: Uint8Array.of(1),
+      signature: Uint8Array.of(2),
+    };
+    const { kind: _, ...input } = request;
+    const port = hostChannel("https://host.invalid", bindings);
+    expect(await port.receive(request)).toEqual({
+      kind: "delegation",
+      statement,
+    });
+    expect(asked).toEqual([[
+      {
+        ...input,
+        origin: "https://host.invalid",
+        challenge: port.challenge,
+        lifetimeMs: 1000n,
+      },
+      bindings.prompt,
+      bindings.record,
+    ]]);
+    expect(await port.receive(request)).toEqual({ kind: "refused" });
+    expect(asked).toHaveLength(1);
+
+    fails = true;
+    const other = hostChannel("https://host.invalid", bindings);
+    expect(await other.receive(request)).toEqual({ kind: "refused" });
+    expect(asked).toHaveLength(2);
   });
 
   it("locates a guest holder on the page's origin only where one is named", () => {
@@ -1123,8 +1263,7 @@ describe("Compiled-row shell", () => {
     const data = await savedDevice(storage);
     expect(data.chain).toEqual(records);
     expect(data.principal).toBe(root.did);
-    expect(data.deviceSeed).not.toEqual(seed);
-    const device = new SigningKey(data.deviceSeed);
+    const device = DeviceKey.restore(data.deviceKey);
     const link = decodeDelegation(records[0]);
     expect(link.kind).toBe("represents");
     expect(
@@ -1138,7 +1277,7 @@ describe("Compiled-row shell", () => {
     ).toBe(root.did);
     const restored = (await DeviceIdentity.restore(storage))!;
     const nonce = new Uint8Array(16);
-    const handshake = restored.open(origin, server.did, {
+    const handshake = await restored.open(origin, server.did, {
       kind: "challenge",
       identity: server.did,
       nonce,
@@ -1181,7 +1320,7 @@ describe("Compiled-row shell", () => {
       verifyCose(
         device.publicKey,
         Uint8Array.of(...encoder.encode("cf-row/renew-v2\0"), ...nonce),
-        restored.renew(nonce).signature,
+        (await restored.renew(nonce)).signature,
       ),
     ).toBe(device.did);
     expect(prompts).toBe(1);
@@ -1200,18 +1339,32 @@ describe("Compiled-row shell", () => {
     expect(prompts).toBe(2);
     const key = "cf.row.device.v1";
     await DeviceIdentity.unlink(storage);
+    const oldSeed = crypto.getRandomValues(new Uint8Array(32));
+    const old = new SigningKey(oldSeed);
+    const statement = encodeDelegation(issueDelegation(new SigningKey(seed), {
+      ...link,
+      delegate: old.did,
+    }));
     storage.setItem(
       key,
       JSON.stringify({
-        ...data,
-        deviceSeed: data.deviceSeed.toHex(),
-        chain: [records[0].toBase64()],
+        principal: root.did,
+        deviceSeed: oldSeed.toHex(),
+        chain: [statement.toBase64()],
       }),
     );
-    expect((await DeviceIdentity.restore(storage))?.principal).toBe(root.did);
+    expect((await DeviceIdentity.restore(storage))?.did).toBe(old.did);
     expect(storage.getItem(key)).toBeNull();
-    expect(await savedDevice(storage)).toEqual(data);
-    await binaryRecords(storage).write(key, { ...data, deviceSeed: seed });
+    const moved = await savedDevice(storage);
+    expect(moved.principal).toBe(root.did);
+    expect(moved.chain).toEqual([statement]);
+    expect(DeviceKey.restore(moved.deviceKey).did).toBe(old.did);
+    // A record whose link names another key opens nothing.
+    await binaryRecords(storage).write(key, {
+      principal: root.did,
+      deviceSeed: seed,
+      chain: moved.chain,
+    });
     await expect(DeviceIdentity.restore(storage)).rejects.toThrow();
     storage.setItem(key, "unreadable");
     await DeviceIdentity.unlink(storage);
