@@ -2599,7 +2599,7 @@ fn t_ident_15_delegated_owner_may_follow_apply_and_unfollow() {
             ],
             4,
         );
-        assert_eq!(refusal["class"], "policy");
+        assert_eq!(refusal["class"], "session");
     }
     s.run(
         2,
@@ -5473,21 +5473,21 @@ fn an_earlier_release_of_the_proposals_keeps_their_rules() {
                 "summary":"Order", "delegate":did(delegate)
             })
         };
-        assert_eq!(agent("propose", offer(3), 4)["class"], "policy");
+        assert_eq!(agent("propose", offer(3), 4)["class"], "unsupported");
         if n == 0 {
             assert_eq!(agent("propose", offer(2), 0)["status"], "committed");
         } else {
-            assert_eq!(agent("propose", offer(2), 4)["class"], "policy", "{n}");
+            assert_eq!(agent("propose", offer(2), 4)["class"], "unsupported", "{n}");
         }
         let decision = json!({"proposalId":"order-1","settlement":"receipt"});
-        assert_eq!(agent("approve", decision.clone(), 4)["class"], "policy");
-        // The owner's own call has no gesture.
-        let approve = [&format!("{inbox}/approve"), &decision.to_string()];
         let (class, code) = if n == 0 {
             ("evidence", 27)
         } else {
-            ("policy", 4)
+            ("unsupported", 4)
         };
+        assert_eq!(agent("approve", decision.clone(), 4)["class"], class, "{n}");
+        // The owner's own call has no gesture.
+        let approve = [&format!("{inbox}/approve"), &decision.to_string()];
         let refused = s.run(1, &["call", approve[0], approve[1]], code);
         assert_eq!(refused["class"], class, "{n}");
         drop(s._process);

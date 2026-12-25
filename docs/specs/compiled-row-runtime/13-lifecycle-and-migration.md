@@ -450,7 +450,7 @@ that space's queue.
   it changes keeps the value and the label of such a field. A row that it adds
   has the default, with the confidentiality that the installed plan declares
   for the field. An event that would add a row without a value for a required
-  field is refused with `unavailable`. A field that the save removed has the
+  field is refused with `unsupported`. A field that the save removed has the
   default of the earlier plan in every row, unless the label of that default
   depends on the reader. What the instance writes there is dropped, and the
   server's log names the field. A removed field without such a default is
