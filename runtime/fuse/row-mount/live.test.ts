@@ -134,8 +134,10 @@ describe("row mount connections", () => {
             );
             if (!bounded) throw new Error("Expected a bounded mount");
             try {
-              expect(await bounded.readdir("/" + did + "/~space")).not
-                .toContain("members");
+              // Not everyone can read this space, so a public bound shows
+              // nothing of it (IDENT-17).
+              await expect(bounded.readdir("/" + did + "/~space")).rejects
+                .toThrow("ENOENT");
             } finally {
               bounded.close();
             }

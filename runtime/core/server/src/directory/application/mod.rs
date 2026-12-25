@@ -101,6 +101,9 @@ pub(super) struct Worker {
     /// The fields for which the operator was told that an instance on an
     /// earlier plan cannot write a row, or that its value was dropped.
     unmatched: RefCell<std::collections::BTreeSet<(RelationKey, FieldId)>>,
+    /// The instances for which the operator was told that others cannot read
+    /// them, with their plans.
+    unreadable: RefCell<std::collections::BTreeSet<(Id, PlanHash)>>,
     /// The rules that have no event left to send, and what can change that.
     pub(super) settled_rules: BTreeMap<event::RuleKey, event::Settled>,
     /// Who caused the changes of a commit that no connected session makes, for
@@ -399,6 +402,7 @@ impl Worker {
             creators: Default::default(),
             failed_triggers: Default::default(),
             unmatched: Default::default(),
+            unreadable: Default::default(),
             settled_rules: Default::default(),
             #[cfg(test)]
             issue_time: None,
@@ -547,7 +551,7 @@ struct Projection {
     search: Option<TextRead>,
     seeks: BTreeMap<(RelationId, SearchIndexId), Vec<u32>>,
     configured: bool,
-    origins: BTreeMap<SubPlanUseId, pattern::Origin>,
+    origins: pattern::Origins,
     borrowed: std::collections::BTreeSet<RelationId>,
     external_fields: std::collections::BTreeSet<FieldUse>,
     member_branch: Option<commonfabric_core_store::history::Branch>,
@@ -865,7 +869,12 @@ impl Execution<'_> {
         let delegated = peer.filter(|_| installed.branch.is_none()).and_then(|p| {
             let core = self.core?;
             let person = p.verified.reader(&core.space_id())?;
-            core.role(person)?.can_read().then_some(person)
+            (core.role(person)?.can_read()
+                && p.verified
+                    .admits_read_space(&commonfabric_core_exec::roles::SpaceRoles::new(
+                        core.store().members(),
+                    )))
+            .then_some(person)
         });
         let principal = actor.0;
         let partition = u32::from_le_bytes(principal[..4].try_into().ok()?).max(1);
@@ -1813,7 +1822,7 @@ impl Execution<'_> {
         let patterns = if let Some(live) = self.live
             && installed.branch.is_none()
         {
-            pattern::extract(live.core.store(), &live.application.plans, plan, &mut rows)?
+            pattern::extract(live.core.store(), plan, &mut rows)?
         } else {
             vec![]
         };
@@ -1944,7 +1953,7 @@ impl Execution<'_> {
                     classes: std::mem::take(&mut classes),
                 }),
                 World::default(),
-                BTreeMap::new(),
+                Default::default(),
                 BTreeMap::new(),
             )
         } else {
@@ -1968,9 +1977,9 @@ impl Execution<'_> {
             }
             *world.omitted = withheld.into_iter().collect();
             world.append_positions = append_positions.into_iter().collect();
-            let mut origins = BTreeMap::new();
+            let mut origins = pattern::Origins::default();
             for item in patterns {
-                item.restore(self.live?, &mut world, &mut origins, &store, labels)?;
+                item.restore(plan, &mut world, &mut origins, &store, labels)?;
             }
             inputs::attach(plan, &policy, &mut world)?;
             if installed.branch.is_none() {
@@ -2114,6 +2123,9 @@ impl Execution<'_> {
                 let auth = &peer?.verified;
                 let direct = self.core.is_some_and(|core| {
                     core.role(actor).is_some_and(|r| r.can_read())
+                        && auth.admits_space(&commonfabric_core_exec::roles::SpaceRoles::new(
+                            core.store().members(),
+                        ))
                         && auth.covers(&core.space_id())
                         && auth.cap().can_read()
                 });
@@ -2277,6 +2289,53 @@ pub(crate) fn input_columns(
     Some(columns)
 }
 
+/// Labels each required field without a value that has its value `elsewhere`,
+/// and removes the label of the others. The store takes a row without a
+/// required value only if it has a label for it (STORE-23).
+pub(crate) fn label_absent(
+    def: &RelationDef,
+    row: &mut commonfabric_core_store::binding::Row,
+    elsewhere: impl Fn(FieldId) -> bool,
+) {
+    for (field, column) in &def.fields {
+        if column.ty.optional || row.fields.contains_key(&field.0) {
+            continue;
+        }
+        if elsewhere(*field) {
+            // That the row has no value tells no more than the row.
+            row.field_labels.insert(field.0, row.labels.existence);
+        } else {
+            row.field_labels.remove(&field.0);
+        }
+    }
+}
+
+/// The columns of the inputs that a wish supplies. [`input_columns`] leaves
+/// them out.
+pub(crate) fn wish_columns(
+    plan: &ExecutablePlan,
+    lock: Option<&[u8]>,
+) -> std::collections::BTreeSet<FieldUse> {
+    let wishes = |id: &InputId| plan.inputs.get(id).is_some_and(|i| i.wish.is_some());
+    let mut columns = std::collections::BTreeSet::new();
+    let lock = lock
+        .filter(|_| plan.inputs.keys().any(wishes))
+        .and_then(|lock| PlanLock::parse(std::str::from_utf8(lock).ok()?).ok());
+    let Some(lock) = lock else {
+        return columns;
+    };
+    for (root, number, relation, def) in cursor::singletons(plan, &lock) {
+        for (name, &field) in lock.fields.get(&number).iter().flat_map(|f| &f.active) {
+            let field = FieldId(field);
+            let input = cursor::singleton_inputs(plan, &lock, root, name, def, field);
+            if input.is_some_and(|(input, _)| wishes(&input)) {
+                columns.insert(FieldUse { relation, field });
+            }
+        }
+    }
+    columns
+}
+
 fn bind_columns(
     plan: &ExecutablePlan,
     lock: &PlanLock,
@@ -2322,18 +2381,22 @@ fn bind_columns(
             }
         }
         if let Some(existing) = rows.iter_mut().find(|r| r.relation == relation) {
-            // A labeled absence is a committed write too. Only a missing
-            // column takes its initial value and provenance from the seed.
+            // The labeled absence of an optional value is a committed write
+            // too. A required field has one if a wish or a link supplied its
+            // value when the row was written. That field and a missing column
+            // take their initial value and provenance from the seed.
             for (id, value) in seed.fields {
-                if !existing.row.field_labels.contains_key(&id)
-                    && let std::collections::btree_map::Entry::Vacant(slot) =
-                        existing.row.fields.entry(id)
+                let row = &mut existing.row;
+                if row.fields.contains_key(&id)
+                    || row.field_labels.contains_key(&id) && def.fields[&FieldId(id)].ty.optional
                 {
-                    slot.insert(value);
-                    if let Some(label) = seed.field_labels.get(&id) {
-                        existing.row.field_labels.insert(id, *label);
-                    }
+                    continue;
                 }
+                row.fields.insert(id, value);
+                match seed.field_labels.get(&id) {
+                    Some(label) => row.field_labels.insert(id, *label),
+                    None => row.field_labels.remove(&id),
+                };
             }
         } else {
             seed.partition = if def.scope == Scope::PerSpace {
