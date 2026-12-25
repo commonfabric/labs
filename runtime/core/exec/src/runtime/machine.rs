@@ -758,8 +758,22 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(slot)
     }
 
-    fn branch_arguments(&mut self, frame: &Frame<'_>, ids: &[ValueId]) -> Step<Vec<Slot>> {
-        try_map(ids, |&id| self.transfer(frame.slot(id)?.clone()))
+    /// Reads the values that a block or a function starts with. `body` is what
+    /// runs with them, so that its results fit behind them without a move.
+    fn branch_arguments(
+        &mut self,
+        frame: &Frame<'_>,
+        ids: &[ValueId],
+        body: Option<&Block>,
+    ) -> Step<Vec<Slot>> {
+        // A long body can end early, and many of them can be open at once.
+        const ROOM: usize = 64;
+        let room = body.map_or(0, |body| body.instructions.len().min(ROOM));
+        let mut slots = Vec::with_capacity(ids.len() + room);
+        for &id in ids {
+            slots.push(self.transfer(frame.slot(id)?.clone())?);
+        }
+        Ok(slots)
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -791,8 +805,10 @@ impl<'p> Machine<'p, '_, '_> {
 
     /// Bounds value walks and charges for a deep observation before inspecting children.
     fn inspect(&mut self, value: &Datum, storing: bool) -> Step<()> {
-        let mut stack = vec![(value, 0)];
-        while let Some((value, depth)) = stack.pop() {
+        // Most values have no parts, and need no stack.
+        let mut root = Some((value, 0));
+        let mut stack = Vec::new();
+        while let Some((value, depth)) = root.take().or_else(|| stack.pop()) {
             self.operand(&value.label)?;
             self.branch_on()?;
             if self.isolated && value.failed() {
@@ -1166,14 +1182,14 @@ impl<'p> Machine<'p, '_, '_> {
                 if let Some((arm, body, inputs)) = nested {
                     let args = match resumed {
                         Some(args) => args,
-                        None => self.branch_arguments(top, inputs)?,
+                        None => self.branch_arguments(top, inputs, Some(body))?,
                     };
                     if matches!(instruction.operation, Operation::Loop { .. }) {
                         self.charge(1)?;
                     }
-                    let mut path = top.path.clone();
-                    path.push(pc);
-                    path.push(arm);
+                    let mut path = Vec::with_capacity(top.path.len() + 2);
+                    path.extend_from_slice(&top.path);
+                    path.extend([pc, arm]);
                     let child = Frame::new(function, body, top.locals.clone(), path, args)?;
                     if stack.len() + calls >= MAX_FRAMES {
                         return Err(Failure(Box::new(FailureKind::Bound(
@@ -1215,7 +1231,9 @@ impl<'p> Machine<'p, '_, '_> {
                     arguments,
                 } = &instruction.operation
                 {
-                    let inputs = self.branch_arguments(top, arguments)?;
+                    let body = self.plan.functions.get(callee.0 as usize);
+                    let inputs =
+                        self.branch_arguments(top, arguments, body.map(|callee| &callee.body))?;
                     for (index, input) in inputs.iter().enumerate() {
                         if let Err(failure) = self.available(input.datum.clone())
                             && !self.guards(*callee, index)?
@@ -1259,7 +1277,7 @@ impl<'p> Machine<'p, '_, '_> {
                 _ => None,
             };
             let (leave, output) = if let Some(target) = target {
-                let args = self.branch_arguments(top, &target.arguments)?;
+                let args = self.branch_arguments(top, &target.arguments, None)?;
                 let at = stack
                     .len()
                     .checked_sub(target.depth as usize + 1)
@@ -1268,7 +1286,9 @@ impl<'p> Machine<'p, '_, '_> {
                     self.charge(2)?;
                     stack.truncate(at + 1);
                     stack[at].next = 0;
-                    stack[at].slots = args;
+                    // The next pass uses the memory of this one.
+                    stack[at].slots.clear();
+                    stack[at].slots.extend(args);
                     continue;
                 }
                 (at, args.into_iter().next())
@@ -1284,7 +1304,7 @@ impl<'p> Machine<'p, '_, '_> {
                         return Err(RunFault::FailedAssertion(message.clone()).into());
                     }
                     Exit::Return { value } | Exit::Yield { value } => {
-                        let mut args = self.branch_arguments(top, value.as_slice())?;
+                        let mut args = self.branch_arguments(top, value.as_slice(), None)?;
                         (
                             if matches!(exit, Exit::Return { .. }) {
                                 0
