@@ -535,7 +535,9 @@ to enter on a device, and IDENT-10 alone would let them link none.
   has accepted from it. Work that a committed event of a person's own device
   left waiting, such as a run of an agent, belongs to the person. It starts
   later with the access that the person has then, also if the device was
-  removed in between.
+  removed in between. Work that a delegate's event left waiting is the person's
+  too. It starts later with the access that the person has then, within the
+  limits that the chain had when the event was accepted (VIEW-90).
 - **IDENT-21.** A server that does not hold the issuer's home space reads
   its revocations through a mirror under a lease
   ([XSPACE-17](12-across-spaces-and-servers.md)). A revocation takes

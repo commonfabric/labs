@@ -807,7 +807,11 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   that caused it, the next evaluation of the instance sends it. Where the
   causing event of a person's firing came from a session with an `acts-for`
   link, the firing is bound by that chain as the event was (IDENT-14) and
-  records the same delegate (IDENT-16).
+  records the same delegate (IDENT-16). The same holds for what the answer to a
+  request makes due, where such a session made the request. The server stores
+  the limits of the session, and neither its keys nor its chain. They hold for
+  a retry, after the session has ended, and after a restart. The person's own
+  access is checked when the firing runs.
 - **VIEW-75.** A rule's handler is a handler. It reads through indexes and
   the memory image as any handler does, and every row it writes or removes
   passes the commit check, the write admission, and the fuel bound that an
