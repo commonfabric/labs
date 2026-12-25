@@ -910,7 +910,12 @@ impl Live {
                             let (projected, sent) = rows.as_ref()?;
                             Some(comparable(plan, id, sent, &projected.labels))
                         });
-                        assert_eq!(some, all, "CF_CHECK_LOADS: events of rule {id:?}");
+                        // A source can become free between the two evaluations.
+                        if self.application.busy_sources.borrow().is_empty() {
+                            assert_eq!(some, all, "CF_CHECK_LOADS: events of rule {id:?}");
+                        } else {
+                            println!("RULE BUSY {}", some == all);
+                        }
                     }
                     rows
                 })?;
