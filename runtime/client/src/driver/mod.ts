@@ -86,8 +86,11 @@ type CallOptions = Pick<EventMessage, "branch" | "planHash" | "evidence"> & {
 
 /** A directory lookup or view unavailable to this session. */
 export class RowUnavailable extends Error {
-  /** `code` is set for an instance whose plan the server cannot run. */
-  constructor(message: string, readonly code?: "unavailable") {
+  /**
+   * `code` is set for an instance whose plan the server cannot run, and for a
+   * view that passes a limit.
+   */
+  constructor(message: string, readonly code?: "unavailable" | "budget") {
     super(message);
   }
 }
@@ -111,12 +114,72 @@ function refusedView(refusal: RefusalMessage) {
 }
 
 function unavailable(message: string, refusal: RefusalMessage) {
-  return new RowUnavailable(
-    message,
-    refusal.reason === "refused" && refusal.code === "unavailable"
-      ? refusal.code
-      : undefined,
-  );
+  const code = refusal.reason === "refused" ? refusal.code : undefined;
+  return new RowUnavailable(message, code === "not-found" ? undefined : code);
+}
+
+/** Rows that arrived, or the update of one of them. */
+type Rows = Pick<ReturnType<typeof decodeRows>, "edits" | "hasMore">;
+type RowUpdate = Extract<Rows["edits"][number], { kind: "update" }>;
+
+/** How often a listing goes back without finding a new row before it fails. */
+const MAX_STEPS_BACK = 64;
+
+/**
+ * Yields each row of a view of the space instance once, in the view's order.
+ * `read` reads the page after the row whose ID it gets, or the first page. The
+ * server refuses a page after a row that was removed since, so the reader then
+ * goes back to an earlier row. The rows of the view have to keep their places
+ * (READ-21).
+ */
+export async function* pagedRows(
+  read: (cursor: Bytes) => Promise<Rows>,
+): AsyncGenerator<RowUpdate> {
+  const yielded = new Set<string>();
+  const path: string[] = [];
+  // How many rows the next pages can repeat because the reader went back.
+  let repeats = 0;
+  let step = 1;
+  let stepsBack = 0;
+  while (true) {
+    const last = path.at(-1);
+    let rows: Rows;
+    try {
+      rows = await read(last ? Uint8Array.fromHex(last) : new Uint8Array());
+    } catch (error) {
+      if (
+        !last || !(error instanceof RowUnavailable) || error.code ||
+        ++stepsBack > MAX_STEPS_BACK
+      ) throw error;
+      repeats += path.splice(-step).length;
+      step *= 2;
+      continue;
+    }
+    step = 1;
+    const updates = new Map(
+      rows.edits.filter((e) => e.kind === "update").map((e) => [e.id, e]),
+    );
+    const placed = rows.edits.filter((e) => e.kind === "place").sort((a, b) =>
+      a.at - b.at
+    );
+    const known = yielded.size;
+    for (const { id } of placed) {
+      const update = updates.get(id);
+      if (!update) throw new TypeError("Missing row fields");
+      path.push(id);
+      if (!yielded.has(id)) {
+        yielded.add(id);
+        stepsBack = 0;
+        yield update;
+      }
+    }
+    if (!rows.hasMore) return;
+    if (yielded.size > known) continue;
+    repeats -= placed.length;
+    if (!placed.length || repeats < 0) {
+      throw new Error("Incomplete space listing");
+    }
+  }
 }
 
 /** One retained main batch. */
@@ -996,32 +1059,15 @@ export class RowDriver {
     const instance = await this.spaceInstance();
     const description = await this.describe(instance);
     const result: T[] = [];
-    let cursor = new Uint8Array();
-    while (true) {
-      const rows = await this.read(view, {
-        instance,
-        window: { count: 1024, cursor },
-      }, description);
-      const updates = new Map(
-        rows.edits.filter((e) => e.kind === "update").map(
-          (e) => [e.id, e.fields],
-        ),
-      );
-      const placed = rows.edits.filter((e) => e.kind === "place").sort((a, b) =>
-        a.at - b.at
-      );
-      for (const { id } of placed) {
-        const fields = updates.get(id);
-        if (!fields) throw new TypeError("Missing row fields");
-        result.push(project(fields));
-      }
-      if (!rows.hasMore) return result;
-      const last = placed.at(-1);
-      if (!last || cursor.toHex() === last.id) {
-        throw new Error("Incomplete space listing");
-      }
-      cursor = Uint8Array.fromHex(last.id);
-    }
+    const pages = pagedRows((cursor) =>
+      this.read(
+        view,
+        { instance, window: { count: 1024, cursor } },
+        description,
+      )
+    );
+    for await (const { fields } of pages) result.push(project(fields));
+    return result;
   }
 
   /**
