@@ -209,12 +209,27 @@ impl Machine<'_, '_, '_> {
     /// every requirement here, while a view refuses one whose label lacks the
     /// integrity.
     pub(super) fn check_use(&mut self, requirement: Option<PolicyId>, value: &Datum) -> Step<()> {
+        if self.meets_use(requirement, value)? {
+            Ok(())
+        } else {
+            Err(RunFault::ReadRefused.into())
+        }
+    }
+
+    /// Whether an instruction can use a state input. The run then depends on
+    /// the label of the input, whatever the answer is.
+    pub(super) fn meets_use(&mut self, requirement: Option<PolicyId>, value: &Datum) -> Step<bool> {
+        let Some(requirement) = requirement else {
+            return Ok(true);
+        };
         // RULING-PENDING(LABEL-93) Absence is an observation too.
         self.branch_on()?;
         if matches!(*value.value, Value::Undefined) {
-            return Ok(());
+            return Ok(true);
         }
-        self.check_integrity(requirement, &value.label)
+        self.operand(&value.label)?;
+        self.branch_on()?;
+        self.meets_requirement(requirement, &value.label)
     }
 
     fn check_event_field(&mut self, field: &FieldType, value: Option<&Datum>) -> Step<()> {

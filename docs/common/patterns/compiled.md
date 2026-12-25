@@ -492,12 +492,13 @@ verb of the board, as
 
 A handler can ask `isUnavailable` about a member first. In
 `state.total = isUnavailable(state.board.count) ? 0 : state.board.count`, a
-person without access stores `0`. So does everybody if the member's type
+person without access stores `0`. Everybody stores `0` if the member's type
 requires evidence with `RequiresIntegrity` and its value does not carry it. The
-question answers the same on a page, and for a field of the pattern's own state.
-It does not say which evidence is missing. If only some people may know the answer, for
-example because the reference to the board is private, the handler can store what
-depends on it only in a field for these people.
+question answers the same on a page. It does not say which evidence is missing.
+A question about a field of the pattern's own state reads the field first, so it
+is refused if the evidence is missing there. If only some people may know the
+answer, for example because the reference to the board is private, the handler
+can store what depends on it only in a field for these people.
 
 A handler that `once` calls runs as the creator of its instance and can read
 members at any time. Any other handler cannot read members yet when it runs

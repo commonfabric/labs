@@ -7128,7 +7128,17 @@ fn a_public_handle_preserves_evidence_only_on_the_certified_member() {
     );
     let bindings = BTreeMap::new();
     let writers = BTreeMap::new();
-    for (label, expected) in [(certified, true), (labels.public(), false)] {
+    let private = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("reader".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    for (label, expected) in [
+        (certified, true),
+        (labels.public(), false),
+        (private, false),
+    ] {
         for field in [export, checked] {
             let slot = (handle, interface, Some(field));
             let present = Datum::new(Value::Bool(false), label.clone());
@@ -7140,7 +7150,12 @@ fn a_public_handle_preserves_evidence_only_on_the_certified_member() {
         let arg = Datum::new(Value::Reference(Reference::Handle(handle)), labels.public());
         let mut answer = |function| {
             let run = evaluator.function(function, vec![arg.clone()], &mut labels, 1_000_000);
-            (*run.unwrap().result.unwrap().value).clone()
+            let answer = run.unwrap().result.unwrap();
+            // The answer tells something about the value, so it has its readers.
+            let [readers, own] = [&answer.label, &label]
+                .map(|label| labels.resolve(label).unwrap().confidentiality().to_vec());
+            assert_eq!(readers, own);
+            (*answer.value).clone()
         };
         assert_eq!(answer(function), Value::Bool(expected));
         // A value without the integrity that its contract requires is not available.

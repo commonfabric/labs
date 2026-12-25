@@ -693,14 +693,22 @@ impl Machine<'_, '_, '_> {
                 return self.search_ranks(&keys, &target, spec).map(Some);
             }
             ReasonIs { value, reason } => {
-                let value = self.arg(frame, *value)?;
-                let value = if let Value::Some(child) = &*value.value {
-                    self.operand(&child.label)?;
-                    &child.value
+                let slot = frame.slot(*value)?;
+                let value = self.datum(&slot)?;
+                if !matches!(*value.value, Value::Reason(_))
+                    && !self.meets_use(slot.requires, &value)?
+                {
+                    // What lacks its evidence is not available to this handler.
+                    Value::Bool(*reason == UnavailableReason::Refused)
                 } else {
-                    &value.value
-                };
-                Value::Bool(**value == Value::Reason(*reason))
+                    let value = if let Value::Some(child) = &*value.value {
+                        self.operand(&child.label)?;
+                        &child.value
+                    } else {
+                        &value.value
+                    };
+                    Value::Bool(**value == Value::Reason(*reason))
+                }
             }
             Send { handler, event } => {
                 let event = self.frozen_arg(frame, *event)?;

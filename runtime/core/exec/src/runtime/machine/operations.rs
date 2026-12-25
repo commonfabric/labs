@@ -312,10 +312,20 @@ impl Machine<'_, '_, '_> {
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn unary(&mut self, frame: &Frame<'_>, op: &Operation, id: ValueId) -> Step<Option<Slot>> {
         use Operation::*;
-        let value = self.datum(frame.slot(id)?)?;
-        let value = if matches!(op, ReasonIs { .. }) {
+        let slot = frame.slot(id)?;
+        let value = if let ReasonIs { reason, .. } = op {
+            let value = self.peek(slot)?;
+            // A wish resolves to this reason if its offer lacks the evidence.
+            // An input that the instance binds gives the same answer.
+            if !matches!(*value.value, Value::Reason(_))
+                && !self.meets_use(slot.requires, &value)?
+            {
+                let refused = *reason == UnavailableReason::Refused;
+                return self.immutable_result(Value::Bool(refused));
+            }
             value
         } else {
+            let value = self.datum(slot)?;
             self.available(value)?
         };
         if matches!(
@@ -596,16 +606,13 @@ impl Machine<'_, '_, '_> {
             } => {
                 if *op == LibraryOpId::UNAVAILABLE
                     && let [value] = arguments.as_slice()
+                    && let slot = frame.slot(*value)?
+                    && matches!(*self.peek(slot)?.value, Value::Reason(_))
                 {
-                    let slot = frame.slot(*value)?;
-                    let datum = self.peek(slot)?;
-                    // A handler cannot use an input that lacks its evidence.
-                    let usable = self.meets_use(slot.requires, &datum)?;
-                    if !usable || matches!(*datum.value, Value::Reason(_)) {
-                        self.branch_on()?;
-                        self.charge(1)?;
-                        return self.immutable_result(Value::Bool(true));
-                    }
+                    self.datum(slot)?;
+                    self.branch_on()?;
+                    self.charge(1)?;
+                    return self.immutable_result(Value::Bool(true));
                 }
                 if let Some(from) = BootstrapLibraryOp::elements_from(op.0) {
                     return self.choose_elements(frame, *op, from, arguments);

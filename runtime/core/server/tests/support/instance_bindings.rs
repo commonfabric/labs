@@ -7568,7 +7568,7 @@ async fn a_question_answers_that_a_value_without_its_integrity_is_unavailable() 
     let board = r#"
 import {pattern,handler,type AddIntegrity,type Default,type PatternState,type WriteAuthorizedBy} from "@commonfabric/pattern-language";
 type State={score:WriteAuthorizedBy<AddIntegrity<Default<number,3>,"review">,typeof review>};
-const review=handler<{},State>((_,s)=>{s.score=5;});
+const review=handler<{},State>((_,s)=>{s.score=3;});
 export const Page=pattern((s:PatternState<State>)=>({review:review(s), score:s.score}));
 "#;
     let reader = r#"
@@ -7594,7 +7594,7 @@ export const Page=pattern((s:PatternState<State>)=>({
     }
     invoke_unit(&mut owner, board, "review", 6).await;
     invoke_unit(&mut owner, app, "ask", 7).await;
-    for text in ["count 5", "score 5"] {
+    for text in ["count 3", "score 3"] {
         shows(open(&server, 1, app, &page).await, text);
     }
     server.stop().await;
