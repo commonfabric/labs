@@ -50,15 +50,15 @@ export const Page = pattern((s:PatternState<State>)=>({
 
 /// An instance with its plan and the identifiers of its views.
 pub(super) struct App {
-    pub address: Space,
-    pub lock: PlanLock,
-    pub plan: PlanHash,
-    pub count: u32,
-    pub page: u32,
+    pub(super) address: Space,
+    pub(super) lock: PlanLock,
+    pub(super) plan: PlanHash,
+    pub(super) count: u32,
+    pub(super) page: u32,
 }
 
 impl App {
-    async fn new(socket: &mut Socket, address: Space, lock: PlanLock) -> Self {
+    pub(super) async fn new(socket: &mut Socket, address: Space, lock: PlanLock) -> Self {
         let verb = unit_event(socket, address, "add", 0).await;
         Self {
             address,
@@ -72,16 +72,16 @@ impl App {
 
 /// An owner at work in one space, across restarts of its server.
 pub(super) struct Desk {
-    pub dir: tempfile::TempDir,
-    pub server: Server,
-    pub owner: Socket,
-    pub space: Space,
-    pub events: u8,
+    pub(super) dir: tempfile::TempDir,
+    pub(super) server: Server,
+    pub(super) owner: Socket,
+    pub(super) space: Space,
+    pub(super) events: u8,
 }
 
 impl Desk {
     /// Opens a space whose root runs `source`.
-    pub async fn rooted(source: &str) -> (Self, App) {
+    pub(super) async fn rooted(source: &str) -> (Self, App) {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), 99).await;
         let modules = [("main.tsx", source)];
@@ -110,12 +110,12 @@ impl Desk {
         (desk, root)
     }
 
-    pub fn next(&mut self) -> u8 {
+    pub(super) fn next(&mut self) -> u8 {
         self.events += 1;
         self.events
     }
 
-    pub async fn install(&mut self, source: &str) -> App {
+    pub(super) async fn install(&mut self, source: &str) -> App {
         let n = self.next();
         let lock = pattern(&mut self.owner, self.space, source, n).await;
         let n = self.next();
@@ -127,16 +127,16 @@ impl Desk {
         sharded_path(&self.dir.path().join("directory/data"), self.space.0).join("space.sqlite")
     }
 
-    fn database(&self) -> rusqlite::Connection {
+    pub(super) fn database(&self) -> rusqlite::Connection {
         rusqlite::Connection::open(self.file()).unwrap()
     }
 
-    pub async fn restart(self) -> Self {
+    pub(super) async fn restart(self) -> Self {
         self.restart_after(|_| ()).await
     }
 
     /// Restarts the server after `change` of its files.
-    pub async fn restart_after(self, change: impl FnOnce(&Path)) -> Self {
+    pub(super) async fn restart_after(self, change: impl FnOnce(&Path)) -> Self {
         drop(self.owner);
         self.server.stop().await;
         change(self.dir.path());
@@ -150,23 +150,23 @@ impl Desk {
     }
 
     /// Restarts the server with a build that refuses `plan`.
-    pub async fn stricter(self, plan: PlanHash) -> Self {
+    pub(super) async fn stricter(self, plan: PlanHash) -> Self {
         REFUSED.lock().unwrap().insert(plan);
         self.restart().await
     }
 
     /// Restarts the server with a build that accepts `plan` again.
-    pub async fn repaired(self, plan: PlanHash) -> Self {
+    pub(super) async fn repaired(self, plan: PlanHash) -> Self {
         REFUSED.lock().unwrap().remove(&plan);
         self.restart().await
     }
 
-    pub async fn add(&mut self, app: &App) {
+    pub(super) async fn add(&mut self, app: &App) {
         let n = self.next();
         invoke_unit(&mut self.owner, app.address, "add", n).await;
     }
 
-    pub async fn outcome(&mut self, event: &EventMessage) -> Outcome {
+    pub(super) async fn outcome(&mut self, event: &EventMessage) -> Outcome {
         let mut reply = invoke(&mut self.owner, event.clone()).await;
         reply.outcomes.remove(0).kind
     }
@@ -184,12 +184,12 @@ impl Desk {
         .to_string()
     }
 
-    pub async fn tab(&self, person: u8) -> Socket {
+    pub(super) async fn tab(&self, person: u8) -> Socket {
         socket::authenticate_url(format!("ws://{}/ws", self.server.addr), person).await
     }
 
     /// Opens the page of an instance in a new browser.
-    pub async fn page(&self, app: &App) -> (Socket, ServerMessage) {
+    pub(super) async fn page(&self, app: &App) -> (Socket, ServerMessage) {
         let mut tab = self.tab(1).await;
         let (space, instance) = app.address;
         let reply = exchange(&mut tab, subscription(space, instance, app.page)).await;
@@ -198,7 +198,7 @@ impl Desk {
 
     /// Checks the number that a new page shows and a call reads, and that the
     /// page follows a write.
-    pub async fn works(&mut self, app: &App, number: u32) {
+    pub(super) async fn works(&mut self, app: &App, number: u32) {
         let shown = |n: u32| Value::Number(f64::from(n).to_bits());
         let (mut tab, reply) = self.page(app).await;
         assert!(matches!(reply, ServerMessage::First(_)), "{reply:?}");
@@ -217,7 +217,7 @@ impl Desk {
     /// Checks that the members of the space learn that an instance is
     /// unavailable, and that a stranger gets the answers for an instance that
     /// does not exist.
-    pub async fn withheld(&mut self, app: &App) {
+    pub(super) async fn withheld(&mut self, app: &App) {
         let (space, instance) = app.address;
         let describe = |instance| {
             let request_id = 5;
@@ -253,7 +253,7 @@ impl Desk {
     }
 
     /// Makes a branch that starts at the last batch.
-    pub async fn branch(&mut self) -> u64 {
+    pub(super) async fn branch(&mut self) -> u64 {
         let read = commonfabric_core_store::binding::ParkedRead::open(self.file()).unwrap();
         let at = one(read.head().batch.to_le_bytes());
         let n = self.next();
@@ -266,12 +266,12 @@ impl Desk {
     }
 
     /// Opens the page of an instance on a branch.
-    pub async fn on_branch(&mut self, app: &App, branch: u64) -> ServerMessage {
+    pub(super) async fn on_branch(&mut self, app: &App, branch: u64) -> ServerMessage {
         read(&mut self.owner, app.address, app.page, vec![], Some(branch)).await
     }
 
     /// Undoes event `n` of the owner.
-    pub async fn undo(&mut self, n: u8) -> Outcome {
+    pub(super) async fn undo(&mut self, n: u8) -> Outcome {
         let undo = event(
             self.space,
             self.next(),

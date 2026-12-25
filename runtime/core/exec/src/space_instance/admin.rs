@@ -2661,8 +2661,8 @@ impl SpaceInstance {
         if !self.admin.branches.contains_key(&id) {
             return Err(ReasonClass::NotFound.into());
         }
-        // Opening reconstructs the private store image. Branch::get checks
-        // the actual reader's live role and clearance for every row.
+        // Opening reconstructs the private store image. BranchReader checks
+        // the actual reader's live role.
         let owner = self.owners().next().ok_or(ReasonClass::Unavailable)?;
         Ok(Branch::open(&self.store, owner, id)?)
     }
@@ -2751,7 +2751,8 @@ impl SpaceInstance {
     }
 
     /// Resolves candidate keys against one private overlay and its immutable
-    /// base. Every returned row passes live membership and policy checks.
+    /// base, for a person who is still a member. A row can hold values that
+    /// this person may not see. Only a projection withholds those.
     pub fn branch_rows(
         &self,
         actor: PrincipalId,
@@ -2760,9 +2761,10 @@ impl SpaceInstance {
         keys: impl IntoIterator<Item = (RelationKey, RowId)>,
     ) -> Result<Vec<(RelationKey, Row)>> {
         let branch = self.open_branch(actor, id)?;
+        let mut reader = branch.reader(&self.store, actor, clearance)?;
         let mut rows = Vec::new();
         for (relation, key) in keys {
-            if let Some(row) = branch.get(&self.store, actor, clearance, relation, &key)? {
+            if let Some(row) = reader.get(relation, &key)? {
                 rows.push((relation, row.clone()));
             }
         }
