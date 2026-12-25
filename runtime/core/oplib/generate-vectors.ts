@@ -1319,7 +1319,7 @@ for (const kinds of [7, 12, pieces.length, pieces.length]) {
       ["endsWith", part, end, value.endsWith(part, end)],
     );
   }
-  add("position", "reads", value, () => reads);
+  add("position", "reads", [value], () => reads);
 }
 
 /** Preserve JS values JSON cannot represent on its own. */

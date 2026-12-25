@@ -528,7 +528,7 @@ fn reads_by_position_match_javascript() {
     let fuel = &mut Fuel::new(u64::MAX);
     let mut count = 0;
     for case in &texts {
-        let value = text(&case["inputs"]);
+        let value = text(&case["inputs"][0]);
         for read in case["output"].as_array().unwrap() {
             let read = read.as_array().unwrap();
             let part = || text(&read[1]);
