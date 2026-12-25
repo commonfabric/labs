@@ -1236,6 +1236,11 @@ fn reason(write: &mut Writer, reason: UnavailableReason) -> Result<()> {
     })
 }
 
+fn optional_reason(write: &mut Writer, value: Option<UnavailableReason>) -> Result<()> {
+    write.byte(u8::from(value.is_some()))?;
+    value.map_or(Ok(()), |value| reason(write, value))
+}
+
 /// Reads a subscription parameter vector using the same literals as a first image.
 pub fn view_parameters(bytes: &[u8]) -> Option<Vec<Literal>> {
     if bytes.is_empty() {

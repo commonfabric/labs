@@ -334,6 +334,22 @@ describe("row deliveries from the signed socket", () => {
       .toEqual([]);
   });
 
+  it("reads why a list of a page has no rows, which a row client never gets", () => {
+    const edits = (state: readonly number[]) => {
+      const w = new FrameWriter("payload");
+      // One confirmed projection of one window, with one edit.
+      w.u32(1);
+      w.u8(3);
+      for (const word of [1, 7, 2, 1]) w.u32(word);
+      w.u8(5);
+      w.bytes(Uint8Array.from(state));
+      return projectionEdits(w.finish(), true)[0].edits;
+    };
+    expect(edits([1, 3])).toEqual([{ kind: "reason", reason: "error" }]);
+    expect(edits([0])).toEqual([{ kind: "reason" }]);
+    expect(() => edits([1, 5])).toThrow("Invalid reason");
+  });
+
   it("reads the reason of a column that has no value", () => {
     const column = (state: readonly number[], labels: number) => {
       const w = new FrameWriter("payload");
