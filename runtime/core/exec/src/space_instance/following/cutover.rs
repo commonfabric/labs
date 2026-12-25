@@ -8,8 +8,12 @@ use commonfabric_core_ir::{
     identity::Id,
     plan::{ExecutablePlan, PlanHash, decode_executable, encode_executable},
 };
-use commonfabric_core_store::binding::{Snapshot, SourceFiles, Store, StoredSourceBundle};
+use commonfabric_core_store::{
+    binding::{Snapshot, SourceFiles, Store, StoredSourceBundle},
+    instances::Instance,
+};
 use commonfabric_core_verify::VerifiedPlan;
+use std::collections::{BTreeMap, BTreeSet};
 
 const GENERATIONS: u32 = 7;
 const MAPS: u32 = 9;
@@ -96,6 +100,57 @@ pub fn release_lock(store: &Store, hash: PlanHash) -> binding::Result<Option<Vec
         Some(Value::Bytes(lock)) => Ok(Some(lock)),
         _ => Err(INVALID),
     }
+}
+
+/// The lock of a plan that the space holds, or `None` if neither a save nor a
+/// release installed it. An open space answers faster
+/// ([`SpaceInstance::plan_lock`]).
+pub fn plan_lock(store: &Store, plan: PlanHash) -> binding::Result<Option<Vec<u8>>> {
+    stored_lock(store, plan, || {
+        let own = generation(store, plan)?.filter(|row| row.position != 0);
+        match own {
+            Some(_) => Ok(Some(plan)),
+            None => Ok(releases(store)?.get(&plan).copied()),
+        }
+    })
+}
+
+/// Reads the lock that came with the last save of `plan`, or else with its last
+/// release.
+fn stored_lock(
+    store: &Store,
+    plan: PlanHash,
+    last_release: impl FnOnce() -> binding::Result<Option<PlanHash>>,
+) -> binding::Result<Option<Vec<u8>>> {
+    if let Some(lock) = store.source_lock(plan)? {
+        return Ok(Some(lock));
+    }
+    match last_release()? {
+        Some(release) => release_lock(store, release),
+        None => Ok(None),
+    }
+}
+
+/// Finds, for each plan that a release brought, the plan of the last release that
+/// did. The rows hold whole programs, so a space reads all of them only once.
+fn releases(store: &Store) -> binding::Result<BTreeMap<PlanHash, PlanHash>> {
+    let mut rows: Vec<_> = projection::load(store, GENERATIONS)?
+        .into_values()
+        .filter(|row| row.position != 0)
+        .collect();
+    rows.sort_by_key(|row| row.position);
+    let mut last = BTreeMap::new();
+    for row in rows {
+        let release = PlanHash(*row.id.as_bytes());
+        let Some(Value::Bytes(imports)) = row.fields.get(&3) else {
+            return Err(INVALID);
+        };
+        last.insert(release, release);
+        for import in imports.as_chunks::<32>().0 {
+            last.insert(PlanHash(*import), release);
+        }
+    }
+    Ok(last)
 }
 
 /// Returns the version of a compiler that gave `plan` from `bundle` (LIFE-97).
@@ -295,25 +350,44 @@ impl SpaceInstance {
     }
 
     /// The lock that names the parts of an instance's version. An instance that
-    /// stays on an earlier version of its pattern (LIFE-15) has names that the
-    /// lineage's lock retired, and lacks those that a later save added.
+    /// stays on an earlier version of its pattern lacks the names that a later
+    /// save added, and has some that it retired.
     pub fn instance_lock(
         &self,
         lineage: LineageId,
         plan: PlanHash,
     ) -> binding::Result<Option<Vec<u8>>> {
-        if self.running(lineage).is_some_and(|s| s.plan_hash != plan) {
-            // A follower that declined the source of a release has only the
-            // lock that came with it.
-            let lock = match self.store.source_lock(plan)? {
-                Some(lock) => Some(lock),
-                None => release_lock(&self.store, plan)?,
-            };
-            if lock.is_some() {
-                return Ok(lock);
-            }
+        let running = self.running(lineage);
+        if running.is_some_and(|saved| saved.plan_hash == plan) {
+            return self.lineage_lock(lineage);
         }
-        self.lineage_lock(lineage)
+        // A pattern that the running release brought has the lock of that release.
+        if let Some(saved) = running
+            && let Some((lock, imports)) = self.release_files(saved)?
+            && imports.contains(&plan.0)
+        {
+            return Ok(Some(lock));
+        }
+        match self.plan_lock(plan)? {
+            Some(lock) => Ok(Some(lock)),
+            None => self.lineage_lock(lineage),
+        }
+    }
+
+    /// The lock of a plan that the space holds, or `None` if neither a save nor
+    /// a release installed it.
+    pub fn plan_lock(&self, plan: PlanHash) -> binding::Result<Option<Vec<u8>>> {
+        stored_lock(&self.store, plan, || self.last_release(plan))
+    }
+
+    /// Returns the plan of the last release that installed `plan`, as its own
+    /// or as one of the patterns that it brought.
+    fn last_release(&self, plan: PlanHash) -> binding::Result<Option<PlanHash>> {
+        if let Some(releases) = self.releases.get() {
+            return Ok(releases.get(&plan).copied());
+        }
+        let releases = releases(&self.store)?;
+        Ok(self.releases.get_or_init(|| releases).get(&plan).copied())
     }
 
     /// The source record of an installed plan. The record of a release names a
@@ -389,6 +463,19 @@ impl SpaceInstance {
             .write(|writer| projection::publish(writer, COMPILERS, rows))
     }
 
+    /// Returns an instance that a release of its lineage moves to the new plan.
+    /// An instance that a handler created keeps the plan it has.
+    fn anchor(&self, lineage: LineageId) -> binding::Result<Option<Id>> {
+        let moving = self
+            .store
+            .read(|s| s.moving_instances(lineage, &BTreeSet::new()))?;
+        let mut views = self.admin.instances.values();
+        let anchor = views.find(|i| {
+            i.lineage == lineage && i.owning_row.is_none() && moving.contains_key(&i.instance_id)
+        });
+        Ok(anchor.map(|view| view.instance_id))
+    }
+
     /// The owner uses a distinct ingress and receipt even if the automatic
     /// installation of this release already settled as refused.
     pub fn cutover_release(
@@ -456,6 +543,7 @@ impl SpaceInstance {
         } else {
             None
         };
+        let anchor = self.anchor(lineage)?;
         let mut maps = if offer.replacement.is_some() {
             Some(projection::load(&self.store, MAPS)?)
         } else {
@@ -505,7 +593,6 @@ impl SpaceInstance {
             {
                 return Err(Failure::Store(INVALID));
             }
-            // It also moves the instances that no pattern created (LIFE-15).
             tx.install_release(
                 offer.plan,
                 commonfabric_core_store::space::follow::ReleaseInstall {
@@ -545,6 +632,14 @@ impl SpaceInstance {
             row.position = tx.positions.batch;
             rows.insert(hash.0, row);
             projection::publish(tx.writer, GENERATIONS, rows)?;
+            if let Some(id) = anchor {
+                tx.writer.install_root_candidate(Instance {
+                    id,
+                    lineage,
+                    plan: hash,
+                    owner: None,
+                })?;
+            }
             // The event retains the rehearsal signer and retry identity.
             // The installation names the owner who authorized the merge.
             tx.writer.record_admin(
@@ -567,6 +662,7 @@ impl SpaceInstance {
         if let Some(batch) = batch
             && matches!(result.disposition, Disposition::Committed { .. })
         {
+            self.releases.take();
             self.admin
                 .applied_release(actor, lineage, hash, bundle, batch)?;
         }
@@ -588,6 +684,77 @@ mod tests {
             created_at_ms: 1,
         };
         SpaceInstance::create(Store::open_in_memory().unwrap(), genesis, false).unwrap()
+    }
+
+    #[test]
+    fn a_plan_has_the_lock_of_the_last_release_that_brought_it() {
+        let mut space = space();
+        let lineage = LineageId([3; 32]);
+        let [card, first, second, third] = [4, 5, 6, 7].map(|n| PlanHash([n; 32]));
+        let mut release = |batch: u64, plan: PlanHash, imports: &[PlanHash]| {
+            let mut rows = projection::load(&space.store, GENERATIONS).unwrap();
+            let mut row = projection::row(plan.0, batch, Value::Bytes(vec![]));
+            row.fields.insert(2, Value::Bytes(vec![batch as u8]));
+            let bytes = imports.iter().flat_map(|hash| hash.0).collect();
+            row.fields.insert(3, Value::Bytes(bytes));
+            rows.insert(plan.0, row);
+            for hash in imports {
+                rows.entry(hash.0)
+                    .or_insert_with(|| projection::row(hash.0, 0, Value::Bytes(vec![])));
+            }
+            let publish = |w: &binding::Writer<'_>| projection::publish(w, GENERATIONS, rows);
+            space.store.write(publish).unwrap();
+            space.releases.take();
+            space
+                .admin
+                .applied_release(OWNER, lineage, plan, None, batch)
+                .unwrap();
+            [card, first, second, third].map(|plan| space.instance_lock(lineage, plan).unwrap())
+        };
+        // An unknown plan has the lock of the release that runs.
+        let lock = |batch: u8| Some(vec![batch]);
+        let after = release(1, first, &[card]);
+        assert_eq!(after, [1, 1, 1, 1].map(lock));
+        let after = release(2, second, &[card]);
+        assert_eq!(after, [2, 1, 2, 2].map(lock));
+        // The third release no longer has the card.
+        let after = release(3, third, &[]);
+        assert_eq!(after, [2, 1, 2, 3].map(lock));
+    }
+
+    #[test]
+    fn a_release_moves_no_instance_that_a_handler_created() {
+        let mut space = space();
+        let lineage = LineageId([3; 32]);
+        let [card, app] = [4, 5].map(|n| Id::from_bytes([n; 32]));
+        for instance_id in [card, app] {
+            assert_eq!(space.anchor(lineage).unwrap(), None);
+            let instance = Instance {
+                id: instance_id,
+                plan: PlanHash([6; 32]),
+                owner: None,
+                lineage,
+            };
+            let create = |w: &binding::Writer<'_>| {
+                if instance_id == card {
+                    w.create_linked(instance, &BTreeMap::new())
+                } else {
+                    w.create_instance(instance, &BTreeMap::new())
+                }
+            };
+            space.store.write(create).unwrap();
+            let view = crate::space_instance::InstanceView {
+                instance_id,
+                lineage,
+                owning_row: None,
+                created_by: OWNER,
+                delegate: None,
+                created_at_position: 1,
+                is_root: false,
+            };
+            space.admin.instances.insert(instance_id, view);
+        }
+        assert_eq!(space.anchor(lineage).unwrap(), Some(app));
     }
 
     #[test]

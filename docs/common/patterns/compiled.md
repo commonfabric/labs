@@ -86,6 +86,53 @@ Binding `add(state)` supplies the state. Returning that binding as `add` also
 exposes a verb to clients. Omit the named export for a control that should
 be reachable only through the UI.
 
+**Send an entered value together with a value of the view.** Let the arrow of
+the event take one parameter, and pass a field of it to the handler.
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+  UI,
+} from "@commonfabric/pattern-language";
+
+interface State {
+  round: Default<number, 1>;
+  notes: Default<{ round: number; text: string }[], []>;
+}
+
+const add = handler<{ round: number; text: string }, State>((e, s) => {
+  s.notes.push({ round: e.round, text: e.text.trim() });
+});
+
+export default pattern((s: PatternState<State>) => {
+  const pin = add(s);
+  return {
+    [UI]: (
+      <cf-message-input
+        buttonText="Pin"
+        oncf-send={(e) => pin({ round: s.round, text: e.message })}
+      />
+    ),
+  };
+});
+```
+
+- The parameter has the fields that a handler bound directly to this event can
+  read, and needs no type. An `input`, a `textarea` and a `select` send
+  `e.value` with `onInput` and `onChange`, and a checkbox sends `e.checked`. The
+  text components send `e.value` when their text changes or is submitted.
+  `cf-message-input` sends `e.message` with `oncf-send`, and `cf-file` sends
+  `e.files` with `oncf-files`. The compiler lists the fields if you name another
+  one.
+- Pass each value unchanged. The compiler refuses `e.message.trim()` in the
+  arrow, so compute with the value in the handler.
+- An event that sends nothing, such as a click, takes an arrow without a
+  parameter.
+
 A handler refuses an action with a `throw` inside an `if`, as in
 `if (loaves > s.left) throw new Error("Not enough loaves are left.")`. Nothing
 that it wrote is kept. The page shows the message to the person who acted, if
@@ -180,7 +227,12 @@ A `for` loop can update two variables:
 `for (let i = 0, j = items.length - 1; i < j; i++, j--)`.
 
 An assignment is a statement and not a value. Write `i++` on a line of its own
-instead of inside `items.at(i++)`.
+instead of inside `items.at(i++)`. An arrow function can consist of one
+assignment: `const open = handler<void, State>((_, s) => s.open = true)`. A
+function that ends with an assignment, with a call that changes stored data, with
+`set` of a `Map` or with `add` of a `Set` gives no value. To use the new value,
+return it in a statement after the change. `delete` of a `Map` or a `Set` gives
+its `boolean`, and `push` on a local array gives the new length.
 
 A loop can go through a text by position, as above. `text.length`, `text[i]` and
 `text.charCodeAt(i)` cost the same in a long text as in a short one, and
@@ -235,11 +287,11 @@ Several patterns can have lists whose rows are of one `interface`. If you retire
 the names of one of these patterns, existing instances of the others can keep
 their last version too, with their rows. The answer to the save then says so.
 
-An instance that keeps an earlier version goes on working. If you passed it a
-list and later add a field there, a row that the instance adds has the default of
-that field. It cannot add a row if the field has no default, or one whose readers
-depend on the person. A save that takes away or changes a field which the
-instance needs in that list is refused.
+An instance that keeps an earlier version goes on working, and the pages that
+refer to it still show it. If you passed it a list and later add a field there, a
+row that the instance adds has the default of that field. It cannot add a row if
+the field has no default, or one whose readers depend on the person. A save that
+takes away or changes a field which the instance needs in that list is refused.
 
 A created pattern without instances can change in any way.
 
@@ -349,6 +401,17 @@ A new instance starts with public data only:
 - A `PatternRef` takes no rows, because its caller does not know the columns of
   the pattern behind it.
 
+An instance can store a `PatternRef` that another instance gave it. Two such
+references are equal if they name the same pattern in the same version of the
+same source, bind the same instances, and the same person bound them. A stored
+reference does not need the instance that supplied it. After an update of the
+source that has the pattern, it gives the version that the space runs. If the
+updated source no longer has the pattern, if a bound instance is removed, or if
+a bound instance no longer gives what the pattern needs, a view paints nothing
+for the reference, and the server refuses an event that creates an instance from
+it with `policy`. The same refusal applies if the pattern now requires an input
+that nothing binds. The rest of the view and the other rows stay as they are.
+
 `cf test` shows the values of an instance that a handler created. It does not run
 the events of that instance, so a test cannot call its verbs, and its `once` and
 `agent` calls send nothing. Test the pattern on its own for those.
@@ -420,7 +483,9 @@ rest of the page. Without the test, the whole page is unavailable to a reader
 who has no access. If the provider failed, only what shows the title is empty.
 The same holds for the result of a query, and
 `isUnavailable(state.board.detail(page))` tells when the provider failed to
-supply it. A rule does not run on a value that is missing.
+supply it. A rule does not run on a value that is missing. The
+[counter list example](../../../patterns/examples/counter/list.tsx) stores
+references to counters in other spaces and shows which of them it cannot read.
 
 The provider can be in a space on another server, whose value takes a moment to
 arrive. `isSyncing(state.board.title)` is true while the value is loading and
@@ -1361,6 +1426,9 @@ not bind it. Unless something else on the page needs the server to compose it,
 the browser does. The browser cannot resolve a wish, so each wish that a part of
 this page declares is unavailable: `isUnavailable` returns `true` for it, and
 any other expression that uses it shows nothing. The rest of the page is shown.
+If the browser composes a page that also has a text editor, the place of an
+optional instance from a stored reference stays empty. Where the server composes
+the page, a text editor makes no difference.
 
 Declare the wish on the page and pass its value to the part to avoid this
 limitation.
@@ -2307,6 +2375,12 @@ export default pattern((s: PatternState<State>) => ({
 - A coordinate or a size is a number, as in `cx={6}`, or a text, as in
   `width="50%"`. `opacity`, `fill-opacity` and `stroke-opacity` are from 0 to 1.
 - `fill` and `stroke` take a color name or a color such as `#27476b`.
+- `transform` takes up to eight of `translate(x y)`, `scale(x y)` and
+  `rotate(degrees x y)`, with numbers that have no unit, as in
+  `` <g transform={`translate(${x} ${y}) rotate(-45)`}> ``. The second number of
+  `translate` and `scale` and the center of `rotate` can be left out. To animate
+  a turn, put the drawing in an element with a
+  [`transform` style](style.md#turn-move-and-scale).
 - The compiler refuses a literal that the attribute does not accept. If a
   computed value is not accepted, the browser leaves out that one attribute and
   names it in the console.

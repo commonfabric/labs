@@ -14,10 +14,14 @@ use commonfabric_core_server::{
         system::{REQUESTS, REQUESTS_SOURCE},
     },
     http::serve,
+    lifecycle::SessionConfig,
 };
 use commonfabric_core_store::binding::{SourceFiles, SourcePlan};
 use serde_json::Value as Json;
-use std::sync::Arc;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 fn origin(readers: &[u8]) -> ExecutablePlan {
     use fixture::*;
@@ -178,7 +182,20 @@ fn address(addr: SocketAddr, instance: [u8; 32], name: &str) -> Address {
     .unwrap()
 }
 
+/// Connects a client whose writes carry the floor `readers`. Not everyone can
+/// read the queue's space, so a delegate with a public floor reads it as the
+/// issuer, on a session of its own.
 async fn connect(dir: &Path, addr: SocketAddr, signer: u8, issuer: u8, readers: &[u8]) -> Client {
+    if signer == issuer || !readers.is_empty() {
+        return session(dir, addr, signer, issuer, readers).await;
+    }
+    let mut client = session(dir, addr, signer, issuer, &[issuer]).await;
+    let writer = session(dir, addr, signer, issuer, readers).await;
+    client.submit_through(Some(writer)).unwrap();
+    client
+}
+
+async fn session(dir: &Path, addr: SocketAddr, signer: u8, issuer: u8, readers: &[u8]) -> Client {
     let start = commonfabric_core_client::now() - 1000;
     let (chain, scope) = if issuer == signer {
         (vec![], None)
@@ -273,6 +290,96 @@ async fn t_effect_19_private_response_accepts_the_matching_write_floor() {
     delivery(&[1], &[1, 4]).await;
 }
 
+/// Forwards the connections `listener` accepts to `addr`. Each has a flag, in
+/// the order in which they were accepted. Once it is set, the connection ends
+/// at the next answer, which is lost.
+fn forward(listener: TcpListener, addr: SocketAddr) -> Arc<Mutex<Vec<Arc<AtomicBool>>>> {
+    let flags = Arc::new(Mutex::new(Vec::new()));
+    let links = flags.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut near, _) = listener.accept().await.unwrap();
+            let lose = Arc::new(AtomicBool::new(false));
+            links.lock().unwrap().push(lose.clone());
+            tokio::spawn(async move {
+                let mut far = TcpStream::connect(addr).await.unwrap();
+                let (mut asks, mut hears) = near.split();
+                let (mut answers, mut asked) = far.split();
+                let back = async {
+                    let mut bytes = [0; 8192];
+                    while let Ok(n @ 1..) = answers.read(&mut bytes).await {
+                        if lose.load(Ordering::SeqCst)
+                            || hears.write_all(&bytes[..n]).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                };
+                tokio::select! {
+                    _ = tokio::io::copy(&mut asks, &mut asked) => {}
+                    () = back => {}
+                }
+            });
+        }
+    });
+    flags
+}
+
+/// A client whose writing session ends opens both sessions again and finds the
+/// receipt of the event that was not answered.
+#[tokio::test]
+async fn a_call_through_a_writing_session_survives_a_lost_connection() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let front = listener.local_addr().unwrap();
+    let Listening {
+        root,
+        instance,
+        addr,
+        stop,
+        task,
+        ..
+    } = listen_as(dir, &[], Some(front.to_string())).await;
+    let links = forward(listener, addr);
+    let mut owner = connect(dir, front, 1, 1, &[]).await;
+    let added = call(
+        &mut owner,
+        address(front, root, "add"),
+        json!({"0":"rye"}),
+        50,
+    )
+    .await;
+    assert_eq!(added["status"], "committed", "{added}");
+    let requests = address(front, instance, "requests");
+    let pending = owner.read(&requests, Read::default()).await.unwrap();
+    let id = fields(&pending)
+        .values()
+        .filter_map(Json::as_str)
+        .find(|v| v.len() == 64)
+        .unwrap();
+
+    let mut worker = connect(dir, front, 2, 1, &[]).await;
+    let claim = address(front, instance, "claim");
+    let claimed = call(&mut worker, claim, json!({"requestId":id}), 51).await;
+    assert_eq!(claimed["status"], "committed", "{claimed}");
+    // The writing session was opened last.
+    links
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .store(true, Ordering::SeqCst);
+    let record = address(front, instance, "recordResult");
+    let args = json!({"requestId":id,"result":"done"});
+    let recorded = call(&mut worker, record, args, 52).await;
+    assert_eq!(recorded["status"], "committed", "{recorded}");
+
+    drop((owner, worker));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
 /// A deployment that serves the origin pattern and its request queue.
 struct Listening {
     plan: ExecutablePlan,
@@ -286,6 +393,11 @@ struct Listening {
 }
 
 async fn listen(dir: &Path, readers: &[u8]) -> Listening {
+    listen_as(dir, readers, None).await
+}
+
+/// Starts the deployment under `authority`, or under its own address.
+async fn listen_as(dir: &Path, readers: &[u8], authority: Option<String>) -> Listening {
     fs::create_dir(dir.join("public")).unwrap();
     let plan = origin(readers);
     // Both issuers need a local home so the directory can check revocations.
@@ -332,11 +444,15 @@ async fn listen(dir: &Path, readers: &[u8]) -> Listening {
             .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let config = SessionConfig {
+        authority,
+        ..Default::default()
+    };
     let (stop, done) = oneshot::channel::<()>();
     let task = tokio::spawn(serve(
         listener,
         dir.join("public"),
-        Auth::new(key(99), Default::default()).unwrap(),
+        Auth::new(key(99), config).unwrap(),
         directory,
         Default::default(),
         async {
