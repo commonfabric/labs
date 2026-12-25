@@ -15,8 +15,10 @@ for line in open(sys.argv[1]):
     elif demo and item["request"] in ("event", "subscribe"):
         presses[demo, item["request"]].append(item)
 
+# US_VIEWS has the views of the review as well as those of the pages.
 names = ["US_PAGE", "US_LOAD", "US_PROJECT", "US_VIEWS", "US_RELEASE"]
-names += ["PAGES", "VIEWS", "SCANNED"]
+names += ["US_HANDLER_LOAD", "US_REVIEW", "US_REVIEW_LOAD", "US_REVIEW_VIEWS"]
+names += ["PAGES", "REVIEWS", "VIEWS", "SCANNED"]
 print("demo", "request", "n", "micros", "p99", "rows", *names, sep="\t")
 for (demo, request), items in sorted(presses.items()):
     micros = sorted(i["micros"] for i in items)

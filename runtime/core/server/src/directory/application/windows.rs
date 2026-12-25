@@ -546,6 +546,9 @@ impl Live {
         let (projection, dictionary) = match source {
             Review::Fresh(dictionary) => {
                 let trail = Trail::new(instance);
+                let _load = commonfabric_core_store::measure::time(
+                    &commonfabric_core_store::measure::US_REVIEW_LOAD,
+                );
                 fresh = self
                     .execution()
                     .composed(peer, &installed, true, dictionary, &trail)?;
@@ -626,6 +629,9 @@ impl Live {
         if let Some(members) = &members {
             eval.query_bindings = Some(members.bindings());
         }
+        let views = commonfabric_core_store::measure::time(
+            &commonfabric_core_store::measure::US_REVIEW_VIEWS,
+        );
         let image = projection
             .mounted
             .image(
@@ -638,6 +644,7 @@ impl Live {
                 Some(&selected),
             )?
             .ok()?;
+        drop(views);
         let owners = projected::owners(&eval, &request, display, &image, labels).ok()?;
         let mut selected = owners.iter().filter(|(tid, row)| {
             *tid == id

@@ -26,7 +26,10 @@ macro_rules! counts {
 counts!(SQL VIEWS SCANNED PARKS TEXTS EDITS TRIGGER MARKERS COLLECTED EDITORS
     // Microseconds: pages after a commit, and in them the load of rows, the views
     // with their checks, the views alone, and the release to the reader.
-    US_PAGE PAGES US_LOAD US_PROJECT US_VIEWS US_RELEASE);
+    US_PAGE PAGES US_LOAD US_PROJECT US_VIEWS US_RELEASE
+    // And before the commit: the load of rows for the handler, the review of the
+    // pressed control, and in it the load of the page and its views.
+    US_HANDLER_LOAD US_REVIEW US_REVIEW_LOAD US_REVIEW_VIEWS REVIEWS);
 
 pub fn add(count: &AtomicU64, n: u64) {
     count.fetch_add(n, Relaxed);

@@ -2575,6 +2575,9 @@ impl Execution<'_> {
                 super::cursor::handler(plan, handler, targets)
             })
         };
+        let handler_load = commonfabric_core_store::measure::time(
+            &commonfabric_core_store::measure::US_HANDLER_LOAD,
+        );
         let mut projection = match direct {
             Some((live, peer)) => {
                 let windows = named
@@ -2589,6 +2592,7 @@ impl Execution<'_> {
             }
         }
         .ok_or(ReasonClass::NotFound)?;
+        drop(handler_load);
         if let Some(rows) = prefix {
             if !projection.seeks.is_empty()
                 || !projection.borrowed.is_empty()
@@ -2637,6 +2641,10 @@ impl Execution<'_> {
         }
         let mut template = None;
         if mounted_review && let Input::Verb(peer, message, ..) = input {
+            commonfabric_core_store::measure::add(&commonfabric_core_store::measure::REVIEWS, 1);
+            let _review = commonfabric_core_store::measure::time(
+                &commonfabric_core_store::measure::US_REVIEW,
+            );
             let (action, view) = crate::directory::gesture::challenge(peer, message)
                 .ok_or_else(|| review_failure(peer, message))?;
             let live = self.live.ok_or(ReasonClass::Evidence)?;
