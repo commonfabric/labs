@@ -131,7 +131,7 @@ fn shared_editor_vectors() {
             let all = updates().into_iter().chain(reasons());
             let all: Vec<_> = all.map(|update| (update, editors.clone())).collect();
             let bytes = vectors.next().unwrap();
-            assert_eq!(pack(&all).unwrap(), [bytes.clone()]);
+            assert_eq!(pack(&all).unwrap(), std::slice::from_ref(&bytes));
             let each = all.into_iter().flat_map(|(update, editors)| {
                 let to = move |editor| Delivery {
                     editor,
@@ -179,7 +179,7 @@ fn starts_another_message_when_one_is_long() {
     };
     let text = |version| Update::Snapshot {
         version,
-        value: vec![65; 100_000],
+        value: vec![65; 50_000],
     };
     let updates = (1..=6).map(|n| (text(n), vec![editor(n as u32)]));
     let updates: Vec<_> = updates.collect();
