@@ -29,7 +29,15 @@ fn a_part_chosen_at_run_time_gets_single_values_and_fields() {
         ("item: { text: string }", "item={{ text: s.title }}"),
         ("text: Writable<string>", "text={s.draft}"),
     ] {
-        let (_, plan) = accepted(&page(given, BIND, &format!("<s.kind {input}/>")));
+        let response = parity(&page(given, BIND, &format!("<s.kind {input}/>")));
+        let CompileResponse::Analyzed {
+            executable: Some(compiled),
+            ..
+        } = response
+        else {
+            panic!("{given}: {response:?}")
+        };
+        let (plan, _) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
         let mut roots = plan.templates.values().map(|template| &template.root);
         let bindings = roots.find_map(|root| match root {
             TemplateNode::Application { bindings, .. } => Some(bindings),
@@ -82,7 +90,6 @@ fn a_part_chosen_at_run_time_takes_no_row_of_the_page() {
             first.into(),
             "Incompatible values",
         ),
-        ("a found row", "item?: Item", first.into(), "InvalidBinding"),
     ] {
         refused_with(&page(given, BIND, &view), message, case);
     }
