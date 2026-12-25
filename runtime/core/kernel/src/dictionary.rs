@@ -220,7 +220,8 @@ impl LabelDictionary {
                 // The evidence of a label can release a clause, and is not kept.
                 let label = self.resolve(label)?;
                 let released = label.exchange(&self.policies, &[]);
-                met = met.join(&released.map_err(KernelFault::Exchange)?);
+                let released = released.map_err(KernelFault::Exchange)?;
+                met = met.join(&released);
             }
         }
         self.intern(met)
