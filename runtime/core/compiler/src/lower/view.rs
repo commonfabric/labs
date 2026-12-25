@@ -1207,25 +1207,25 @@ impl<'a> Lower<'a, '_> {
             _ => return Err(f.fail("expected a conditional JSX child")),
         };
         let start = p.values.len();
-        let region = self.branch_template(f, p, (test, absence), ids, |this, inner, arm, i| {
-            let Some(child) = branches[i] else {
-                return this.template_root(inner, arm, None);
-            };
-            let place = child.get_inner_expression().span();
-            let ty = this.graph.checked(&inner.file, place)?.clone();
-            if matches!(ty, Ty::Null | Ty::Undefined) || crate::types::jsx::empty_list(child) {
-                this.template_root(inner, arm, None)
-            } else if std::ptr::eq(child, test) {
-                // It starts where the whole expression starts, which names the
-                // region. It is no element, so a drawing cannot hold it.
-                if this.drawing {
-                    return Err(this.only_shapes(inner, place));
+        let region =
+            self.branch_template(f, p, (test, absence), ids, |this, inner, arm, i, value| {
+                let Some(child) = branches[i] else {
+                    return this.template_root(inner, arm, None);
+                };
+                let place = child.get_inner_expression().span();
+                let ty = this.graph.checked(&inner.file, place)?.clone();
+                if matches!(ty, Ty::Null | Ty::Undefined) || crate::types::jsx::empty_list(child) {
+                    this.template_root(inner, arm, None)
+                } else if std::ptr::eq(child, test) {
+                    // It is no element, so a drawing cannot hold it.
+                    if this.drawing {
+                        return Err(this.only_shapes(inner, place));
+                    }
+                    this.shown_value(inner, arm, value.clone(), &ty)
+                } else {
+                    this.shown(inner, arm, child)
                 }
-                this.shown_value(inner, arm, child, &ty)
-            } else {
-                this.shown(inner, arm, child)
-            }
-        })?;
+            })?;
         if branches[0].is_none()
             && p.values.len() == start + 1
             && let TemplateNode::Region { selector, arms, .. } = &region
@@ -1326,16 +1326,24 @@ impl<'a> Lower<'a, '_> {
     }
 
     /// Builds one template for each side of `test`, or of whether its value is
-    /// there at all if `absence` is set.
+    /// there at all if `absence` is set. `build` gets the value of `test`, which
+    /// runs once.
     fn branch_template(
         &mut self,
         f: &mut Frame,
         p: &mut Projection,
         (test, absence): (&'a Expression<'a>, bool),
         mut ids: [TemplateId; 2],
-        mut build: impl FnMut(&mut Self, &mut Frame, &mut Projection, usize) -> Result<TemplateNode>,
+        mut build: impl FnMut(
+            &mut Self,
+            &mut Frame,
+            &mut Projection,
+            usize,
+            &Value,
+        ) -> Result<TemplateNode>,
     ) -> Result<TemplateNode> {
-        let condition = self.expr(f, test)?;
+        let value = self.expr(f, test)?;
+        let condition = value.clone();
         let condition = match self.plan.types[condition.ty.0 as usize] {
             TypeDef::Optional { .. } if absence => f.push(
                 self.ty(TypeDef::Bool),
@@ -1358,7 +1366,7 @@ impl<'a> Lower<'a, '_> {
             let mut inner = self.branch_frame(f, (1 - index) as u32)?;
             inner.branch.extend(condition.trace.iter().cloned());
             self.narrow_wish(&mut inner, test, index == 1)?;
-            let root = build(self, &mut inner, &mut arm, index)?;
+            let root = build(self, &mut inner, &mut arm, index, &value)?;
             f.merge_bindings(&inner, self.graph.budget)?;
             self.install_template(Some(&inner), *id, root, &mut arm)?;
             // The renderer refreshes the active arm through its selector,
@@ -1505,7 +1513,8 @@ impl<'a> Lower<'a, '_> {
         if ty.placed() || self.regions.contains_key(&site) || list {
             return self.template_root(f, p, Some(inner));
         }
-        self.shown_value(f, p, e, &ty)
+        let v = self.expr(f, e)?;
+        self.shown_value(f, p, v, &ty)
     }
 
     /// Shows an instance or a text. Nothing stands in the place of a value that
@@ -1514,10 +1523,9 @@ impl<'a> Lower<'a, '_> {
         &mut self,
         f: &mut Frame,
         p: &mut Projection,
-        e: &'a Expression<'a>,
+        mut v: Value,
         ty: &Ty,
     ) -> Result<TemplateNode> {
-        let mut v = self.expr(f, e)?;
         if ty.shows_instance() {
             return self.mount(f, p, v);
         }
@@ -1744,7 +1752,7 @@ impl<'a> Lower<'a, '_> {
             let pair = ids.next().ok_or_else(|| f.fail("missing event region"))?;
             let original = choices.pending[index].1;
             let region =
-                self.branch_template(f, p, (&c.test, false), pair, |this, inner, arm, i| {
+                self.branch_template(f, p, (&c.test, false), pair, |this, inner, arm, i, _| {
                     choices.pending[index].1 =
                         [&c.alternate, &c.consequent][i].get_inner_expression();
                     this.event_tree(inner, arm, ids, shared, node, choices)

@@ -3258,9 +3258,9 @@ type Notes = InstanceRef<{{ count: number }}>;
 type Tasks = InstanceRef<{{ open: number }}>;
 type One = InstanceRef<{{ kind: "one"; count: number }}>;
 type Two = InstanceRef<{{ kind: "two"; count: number }}>;
-type Row = {{ name: string; nick?: string; notes?: Notes; sure: Notes; words: Default<string[], []> }};
+type Row = {{ name: string; nick?: string; both?: string | null; notes?: Notes; sure: Notes; words: Default<string[], []> }};
 type State = {{
-  notes: Notes; tasks: Tasks; maybe?: Notes; empty: Notes | null; one: One; two: Two;
+  notes: Notes; tasks: Tasks; maybe?: Notes; other?: Tasks; empty: Notes | null; one: One; two: Two;
   rows: Default<Row[], []>; show: Default<boolean, false>; tags: Default<string[], []>;
   marks?: (string | number)[]; bytes: Uint8Array; title: Default<string, "">;
 }};
@@ -3307,6 +3307,10 @@ export default pattern((s: PatternState<State>) => ({{ [UI]: <main>{{{shown}}}</
         ("s.title || s.tags.length", 0, 1),
         ("s.rows.at(0)?.nick ?? s.tags.length", 0, 1),
         ("s.show && s.title && <b>open</b>", 0, 1),
+        ("s.title && s.tags.length && s.show", 0, 1),
+        ("s.title && s.tags.length && s.show && s.show", 0, 1),
+        ("s.maybe ?? (s.other ?? <b>none</b>)", 2, 2),
+        ("s.rows.at(0) && (s.show ? <b>open</b> : null)", 0, 2),
         ("(s.show && s.tags) && s.notes && <b>open</b>", 0, 1),
         ("(s.title || s.tags.length) && <b>open</b>", 0, 1),
         ("s.show ? (s.title ? s.title : <b>none</b>) : null", 0, 2),
@@ -3376,7 +3380,28 @@ export default pattern((s: PatternState<State>) => ({{ [UI]: <main>{{{shown}}}</
             "s.rows.map((row) => row.notes).slice(1)",
             "Write where each instance goes",
         ),
-        ("new Set(s.tags)", "a `Map` or a `Set`"),
+        ("new Set<string>()", "[...tags].map((tag)"),
+        (
+            "new Map<string, number>()",
+            "[...counts].map(([name, count])",
+        ),
+        (
+            "s.rows.map((row) => row.both)",
+            "x === null || x === undefined",
+        ),
+        (
+            "s.maybe ?? s.other ?? <b>none</b>",
+            "Put what stands after the first `??` or `||` in parentheses",
+        ),
+        ("s.empty ?? <b>none</b>", "Write `||` to replace both"),
+        (
+            "s.rows.map((row) => <li>{row.name}</li>) || <b>none</b>",
+            "Ask for the length",
+        ),
+        (
+            "s.rows.map((row) => row.sure) ?? <b>none</b>",
+            "Ask for the length",
+        ),
         (
             "s.show && s.rows",
             "items.map((item) => <li>{item.title}</li>)",
@@ -3396,7 +3421,7 @@ export default pattern((s: PatternState<State>) => ({{ [UI]: <main>{{{shown}}}</
         ),
         (
             "s.title || s.tags.length || <b>none</b>",
-            "Put the whole condition before `?`",
+            "Put what stands after the first `??` or `||` in parentheses",
         ),
         (
             "<svg>{s.title || <circle r=\"1\" />}</svg>",
@@ -4603,7 +4628,7 @@ fn a_literal_null_view_arm_reuses_the_empty_fragment_plan_and_lock() {
 }
 
 #[test]
-fn a_text_child_can_be_null_and_a_conditional_view_needs_a_literal_null() {
+fn a_side_of_a_conditional_view_can_be_null_or_undefined() {
     let source = r#"
         import { pattern, type PatternState, UI } from "@commonfabric/pattern-language";
         export const App = pattern((s: PatternState<{ ready: boolean }>) => ({
@@ -4617,7 +4642,8 @@ fn a_text_child_can_be_null_and_a_conditional_view_needs_a_literal_null() {
         accepted(&request(&source));
     }
     let view = source.replace("\"Ready\"", "<span>Ready</span>");
-    refused(&request(&view.replace("null", "undefined")), "PLAN-14");
+    accepted(&request(&view));
+    accepted(&request(&view.replace("null", "undefined")));
     refused(&request(&view.replace("null", "(null as null)")), "PLAN-14");
 }
 

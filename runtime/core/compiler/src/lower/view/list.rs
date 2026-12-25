@@ -2525,7 +2525,7 @@ impl<'a> Lower<'a, '_> {
                 p,
                 (&branch.test, false),
                 ids,
-                |this, inner, arm, i| {
+                |this, inner, arm, i, _| {
                     this.list_arm(
                         inner,
                         arm,

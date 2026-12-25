@@ -770,7 +770,10 @@ ends.
   returned by a helper, chosen by a conditional expression, and placed as
   a child of an element. The two sides of a conditional child, and of `??`,
   `||` and `&&` in a child, can be of different kinds, such as an element and
-  a text. The child shows the side that is chosen. If the sides of `&&` are of
+  a text. The child shows the side that is chosen. The left side of `??` and
+  `||` cannot be a list of elements or instances, because it is there without
+  rows too, and `??` cannot have a left side that can be `null` before a side of
+  another kind, because `null` stays (LANG-96). If the sides of `&&` are of
   different kinds, the child shows the right side or nothing, so it shows
   nothing for a count of 0 before a text. Sides of one kind give one value, as
   in JavaScript, so `count && total` can show 0. What the callback of a `map`

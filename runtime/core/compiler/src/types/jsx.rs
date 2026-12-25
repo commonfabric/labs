@@ -35,9 +35,12 @@ impl<'a> Checker<'a, '_> {
         let value = value.present();
         let mut inner = &value;
         let mut gap = None;
-        while let T::Array(item, _) | T::Optional(item) | T::Nullable(item) = inner {
+        while let T::Array(item, _) | T::Optional(item) | T::Nullable(item) | T::Available(item) =
+            inner
+        {
             if let T::Array(..) = inner {
                 gap = gap.or(match &**item {
+                    T::Optional(item) if item.admits_null() => Some("null` or `undefined"),
                     item if item.admits_null() => Some("null"),
                     T::Optional(_) => Some("undefined"),
                     _ => None,
@@ -67,7 +70,7 @@ impl<'a> Checker<'a, '_> {
         if let Some(message) = unshown(&value, inner) {
             return Err(self.error(x.span(), message));
         }
-        if matches!(inner, T::Principal) {
+        if matches!(inner, T::Principal | T::CurrentPrincipal) {
             return Err(self.error(x.span(), "use cf-principal to display a principal"));
         }
         if let Some(gap) = gap
@@ -75,7 +78,8 @@ impl<'a> Checker<'a, '_> {
         {
             let shown = match gap {
                 "null" => "x === null ? \"\" : x",
-                _ => "x ?? \"\"",
+                "undefined" => "x ?? \"\"",
+                _ => "x === null || x === undefined ? \"\" : x",
             };
             let message = format!(
                 "A view cannot show a list that holds `{gap}`. Write what to show for \
@@ -808,8 +812,12 @@ fn unshown(value: &Ty, item: &Ty) -> Option<&'static str> {
         Ty::Instance(_) if listed => {
             Some("Write where each instance goes, as in `boards.map((board) => <li>{board}</li>)`")
         }
-        Ty::Map(..) | Ty::Set(_) => Some(
-            "A page cannot show a `Map` or a `Set`. Make a list of its entries, as in \
+        Ty::Map(..) => Some(
+            "A page cannot show a `Map`. Make a list of its entries, as in \
+             `[...counts].map(([name, count]) => <li>{name}: {count}</li>)`",
+        ),
+        Ty::Set(_) => Some(
+            "A page cannot show a `Set`. Make a list of its entries, as in \
              `[...tags].map((tag) => <li>{tag}</li>)`",
         ),
         Ty::Blob

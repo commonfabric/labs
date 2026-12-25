@@ -5,6 +5,19 @@ use super::*;
 const WHOLE_CONDITION: &str = "Put the whole condition before `?`, as in \
                                `{open && card ? card : <p>No card</p>}`";
 
+/// `(a ?? b) ?? c` gives what `a ?? (b ?? c)` gives.
+const REST: &str = "Put what stands after the first `??` or `||` in parentheses, as in \
+                    `{card ?? (other ?? <p>No card</p>)}`";
+
+const LIST_FIRST: &str = "A list is there also when it has no rows, so a page never shows what \
+                          stands after `||` or `??`. Ask for the length, as in \
+                          `{rows.length > 0 ? rows.map((row) => <li>{row.name}</li>) : \
+                          <p>None</p>}`";
+
+const KEEPS_NULL: &str = "`??` replaces a value that is absent and keeps `null`, for which a page \
+                          shows nothing. Write `||` to replace both, or ask for `null`, as in \
+                          `{card === null ? <p>No card</p> : card}`";
+
 /// What a test found at the end of an optional chain.
 enum Found {
     /// Exactly `null`.
@@ -1597,14 +1610,21 @@ impl<'a> Checker<'a, '_> {
                 let b = c.expr(&l.right, expected)?;
                 c.session_guard = guard;
                 meet(&mut c.flow.facts, &saved);
+                // Only the truth of the left side is known, not its value.
+                let left = l.left.get_inner_expression().span();
+                let reduced = op == "&&"
+                    && c.facts
+                        .conditions
+                        .contains(&(c.file.clone(), left.start, left.end));
                 if let Some(operator) = left_of
                     && (operator != "&&" || op != "??")
                     && !(op == "&&" && a.present().always_true())
                     && !matches!(b, T::Null | T::Undefined)
-                    && c.differ(&a, &b)?
+                    && (reduced || c.differ(&a, &b)?)
                 {
                     if operator != "&&" {
-                        return Err(c.error(s, WHOLE_CONDITION));
+                        let same = op == operator || (op, operator) == ("||", "??");
+                        return Err(c.error(s, if same { REST } else { WHOLE_CONDITION }));
                     }
                     // Only the truth of this side of a `&&` counts, so its own
                     // sides need no common type.
@@ -1613,6 +1633,17 @@ impl<'a> Checker<'a, '_> {
                         .conditions
                         .insert((c.file.clone(), l.span.start, l.span.end));
                     return Ok(T::Bool);
+                }
+                if child && op != "&&" && a.placed_list() {
+                    return Err(c.error(s, LIST_FIRST));
+                }
+                if child
+                    && op == "??"
+                    && a.admits_null()
+                    && !matches!(b, T::Null | T::Undefined)
+                    && c.differ(&a, &b)?
+                {
+                    return Err(c.error(s, KEEPS_NULL));
                 }
                 if op == "??" {
                     match a {
@@ -1627,7 +1658,7 @@ impl<'a> Checker<'a, '_> {
                 } else if op == "&&" && (b == T::View || matches!(&b,T::Array(t,_) if **t==T::View))
                 {
                     T::View
-                } else if op == "&&" && child && b.placed_list() {
+                } else if op == "&&" && child && (b.placed_list() || b.nullable_view()) {
                     c.showable(&l.right, &b)?;
                     T::View
                 } else if op == "&&" && a.present().always_true() {
@@ -1651,7 +1682,7 @@ impl<'a> Checker<'a, '_> {
                     }
                 } else {
                     let joined = c.join(a.wide(), b.wide(), s);
-                    if child && (joined.is_err() || c.differ(&a, &b)?) {
+                    if child && (joined.is_err() || reduced || c.differ(&a, &b)?) {
                         // A page shows nothing for a condition that is not met.
                         c.showable(&l.right, &b)?;
                         T::View

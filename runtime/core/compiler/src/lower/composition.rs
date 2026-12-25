@@ -362,7 +362,7 @@ pub(super) fn declarations<'a>(
                     let place = (module.clone(), *start, *end);
                     if matches!(method,Ty::Method(_,name) if name=="map")
                         && let Some(Ty::Array(item, _)) = graph.facts.expressions.get(&place)
-                        && (matches!(&**item, Ty::View | Ty::Instance(_))
+                        && (matches!(&**item, Ty::View)
                             || item.nullable_view()
                             || graph.facts.shown.contains(&place))
                     {

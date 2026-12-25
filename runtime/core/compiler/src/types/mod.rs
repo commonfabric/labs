@@ -809,8 +809,7 @@ pub(crate) struct Facts<'a> {
     pub dates: Map<(String, u32, u32), DateUse<'a>>,
     pub public_boundary: bool,
     pub regions: Map<(String, u32), usize>,
-    /// Calls of `map` that a page shows and that give instances which can be
-    /// absent.
+    /// Calls of `map` that a page shows and that give instances.
     pub shown: Set<(String, u32, u32)>,
     pub applications: Map<(String, u32), Key>,
     pub slots: Map<(String, u32), (Key, Option<String>)>,
@@ -868,7 +867,8 @@ impl<'a> Facts<'a> {
                 .extract_if(names.clone(), |_, _| true)
                 .collect(),
             calls: self.calls.extract_if(sites.clone(), |_, _| true).collect(),
-            dates: self.dates.extract_if(sites, |_, _| true).collect(),
+            dates: self.dates.extract_if(sites.clone(), |_, _| true).collect(),
+            shown: self.shown.extract_if(sites, |_| true).collect(),
             issue_attributes: self
                 .issue_attributes
                 .extract_if(names.clone(), |_, _| true)
@@ -885,12 +885,14 @@ impl<'a> Facts<'a> {
                 + body.bindings.len()
                 + body.calls.len()
                 + body.dates.len()
+                + body.shown.len()
                 + body.issue_attributes.len()
                 + body.writes.len());
         self.expressions.extend(body.expressions);
         self.bindings.extend(body.bindings);
         self.calls.extend(body.calls);
         self.dates.extend(body.dates);
+        self.shown.extend(body.shown);
         self.issue_attributes.extend(body.issue_attributes);
         self.writes.extend(body.writes);
         work
