@@ -740,6 +740,10 @@ impl Peer {
                 && let Ok(space) = m.space.as_slice().try_into()
             {
                 self.log_refusal(&space, crate::protocol::ReasonClass::NotFound);
+                let origin = std::backtrace::Backtrace::force_capture().to_string();
+                for line in origin.lines().filter(|l| l.contains("commonfabric")).take(12) {
+                    eprintln!("REFUSED {line}");
+                }
             }
             self.send(bytes);
         }

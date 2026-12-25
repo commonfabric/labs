@@ -5,6 +5,7 @@ use super::*;
 use commonfabric_core_compiler::{
     CompileRequest, CompileResponse, CompiledPlan, LockMode, PlanLock, compile_in_process,
 };
+use commonfabric_core_ir::plan::HandlerId;
 use commonfabric_core_server::directory::system::{HOME_ROOT, PROFILE_SOURCE};
 use std::time::Instant;
 
