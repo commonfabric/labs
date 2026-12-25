@@ -766,7 +766,7 @@ async fn a_part_shows_what_an_instance_without_a_page_computes() {
             .collect();
         let source = format!(
             "{GREETING}export const Page = pattern((s:PatternState<State>)=>{{{created}\
-             return {{rename:rename(s),own:own(s),[UI]:<main>{content}</main>}};}});"
+             return {{rename:rename(s),own:own(s),[UI]:<main>{content}</main>}};}});export default Page;"
         );
         let lock = pattern(&mut owner, space, &source, n).await;
         let app = instance(&mut owner, space, &lock, n + 1, &[]).await;
