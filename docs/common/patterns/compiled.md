@@ -218,6 +218,8 @@ refused when its view starts to need another index, for example for the first
 five rows of a list in another order. The server's log names the pattern or the
 list whose fields or indexes changed. Creation works again when you save the
 earlier version. A new list is no problem, because it gets a table of its own.
+Another index for a list that the installed pattern shares with it is no problem
+either, because saving the installed pattern adds the index.
 
 ```tsx
 // Shown as a compiled pattern.
