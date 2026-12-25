@@ -120,7 +120,7 @@ export const shellStyles = `
   & p[role=alert][popover] {
     position:fixed; inset:66px 0 auto; box-sizing:border-box;
     width:fit-content; max-width:min(44rem, calc(100vw - 24px)); margin:0 auto; padding:10px 14px;
-    color:var(--font-color); background:var(--shell-surface);
+    max-height:calc(100dvh - 82px); overflow:auto; color:var(--font-color); background:var(--shell-surface);
     border:1px solid var(--shell-danger); border-radius:8px; font:14px/1.5 system-ui;
     box-shadow:0 8px 36px #0f172a28,0 2px 6px #0f172a12
   }

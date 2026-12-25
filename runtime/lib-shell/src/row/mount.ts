@@ -92,6 +92,7 @@ type MountCallbacks =
      * them. Without one, every face draws as not in the viewer's people.
      */
     people?: PeopleProvider;
+
     /**
      * Whether to draw the message of a refused action over the view, where no
      * element of the pattern can cover it. The host styles its place.
