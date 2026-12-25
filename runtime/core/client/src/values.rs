@@ -716,6 +716,34 @@ pub fn preview(id: [u8; 16], secret: Option<Vec<u8>>) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
 
+    /// The program shows no page of the instance, so it never says which field.
+    #[test]
+    fn a_committed_call_says_that_a_value_is_not_kept() -> Result<()> {
+        let base = crate::parse_lenient("cf://example.com", None)?;
+        let reply = |not_kept| {
+            let result = outcome::Outcome {
+                event: None,
+                request: None,
+                generation: 1,
+                not_kept,
+                observation: None,
+                disposition: Disposition::Committed {
+                    positions: Default::default(),
+                    result: Shown::Value(Value::Unit),
+                    minted: vec![],
+                },
+            };
+            receipt(&result, &base)
+        };
+        let kept = reply(vec![])?;
+        assert_eq!(kept.get("not_kept"), None);
+        let mut lost = reply(vec![outcome::NotKept::Unnamed])?;
+        let notice = lost.as_object_mut().unwrap().remove("not_kept");
+        assert!(notice.unwrap().as_str().unwrap().contains("not kept"));
+        assert_eq!(lost, kept);
+        Ok(())
+    }
+
     #[test]
     fn unpaired_surrogates_round_trip_through_nested_json_bindings() -> Result<()> {
         let base = crate::parse_lenient("cf://example.com", None)?;
