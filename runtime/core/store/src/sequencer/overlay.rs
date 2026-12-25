@@ -260,7 +260,7 @@ impl BatchRows {
             };
             let mut fields = Cow::Owned(std::mem::take(&mut row.fields));
             schema
-                .normalize_values(&mut fields)
+                .normalize_values(&mut fields, &row.field_labels)
                 .map_err(Error::Format)?;
             row.fields = fields.into_owned();
             row.version = next_version(base, row.partition)?;

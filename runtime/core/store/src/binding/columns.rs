@@ -225,7 +225,7 @@ impl Snapshot<'_> {
             if through >= batch
                 && let Some(field) = schema.fields.get(&id)
             {
-                if !field.accepts(&value) || !field.requires_top_level_value() {
+                if !field.accepts(&value) || field.path.is_some() {
                     return Err(Error::Format("Invalid column introduction"));
                 }
                 added.insert(id, value);

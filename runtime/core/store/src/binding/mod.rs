@@ -2686,7 +2686,7 @@ fn convert_row(
         .retain(|field, _| schema.fields.get(field).is_some_and(|def| def.reference));
     let mut fields = Cow::Owned(std::mem::take(&mut row.fields));
     schema
-        .normalize_values(&mut fields)
+        .normalize_values(&mut fields, &row.field_labels)
         .map_err(Error::Format)?;
     row.fields = fields.into_owned();
     for (name, index) in &schema.indexes {
