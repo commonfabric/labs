@@ -284,6 +284,15 @@ export function updates(reply: Reply): Reply[] {
   );
 }
 
+/** Sends `signal` to a program, unless it has ended already. */
+export function end(program: Deno.ChildProcess, signal: Deno.Signal): void {
+  try {
+    program.kill(signal);
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+  }
+}
+
 /** A line of a server's log and the time at which the check read it. */
 export interface Line {
   /** Milliseconds since the epoch. */
@@ -329,12 +338,7 @@ export class Server implements AsyncDisposable {
   }
 
   async [Symbol.asyncDispose]() {
-    try {
-      this.#child.kill("SIGTERM");
-    } catch (error) {
-      // The server has ended already.
-      if (!(error instanceof TypeError)) throw error;
-    }
+    end(this.#child, "SIGTERM");
     await this.#child.status;
     await this.#ended;
   }
@@ -379,7 +383,7 @@ export class Server implements AsyncDisposable {
       listening.reject(
         new CfError("cf serve", `did not listen within ${seconds} s`),
       );
-      child.kill("SIGKILL");
+      end(child, "SIGKILL");
     }, patience);
     try {
       return new Server(binary, await listening.promise, child, log, ended);

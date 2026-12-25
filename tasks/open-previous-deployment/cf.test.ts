@@ -11,6 +11,7 @@ import {
   type Access,
   type Binary,
   command,
+  end,
   output,
   Server,
   Session,
@@ -59,6 +60,16 @@ describe("cf", () => {
       await expect(command(cf, ["call"], access)).rejects.toThrow(
         /^cf call: exit code 4\n{"status":"refused","class":"policy"}/,
       );
+    });
+  });
+
+  describe("end()", () => {
+    it("accepts a program that has ended already", async () => {
+      const { path } = await program("exit 0");
+      const child = new Deno.Command(path).spawn();
+      await child.status;
+      expect(() => child.kill("SIGKILL")).toThrow(TypeError);
+      end(child, "SIGKILL");
     });
   });
 
