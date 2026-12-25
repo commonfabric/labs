@@ -283,6 +283,9 @@ mod vectors {
     fn reason(r: &Reason) -> Value {
         use call::Detail::*;
         let mut value = json!({"class": r.class().name()});
+        if let Some(case) = r.class().case() {
+            value["case"] = json!(case);
+        }
         if let Some(detail) = r.detail() {
             value["detail"] = match detail {
                 Position(n) | Field(n) => json!(n),
@@ -557,23 +560,24 @@ mod vectors {
     impl Vector {
         // A skipped kind has a valid envelope but no known encoding. Only
         // decoder failures count as refusals.
-        fn decode(&self) -> Option<(Value, Option<Vec<u8>>)> {
+        fn decode(&self) -> Result<(Value, Option<Vec<u8>>), String> {
             let mut bytes = hex::decode(&self.hex).unwrap();
             bytes.resize(bytes.len() + self.zero_bytes, 0);
             let decoded = match (self.direction.as_str(), bytes.get(5)) {
                 (direction, Some(13..=19)) => {
                     use commonfabric_core_abi::session::Control;
-                    let message = Control::decode(&bytes)?;
+                    let message = Control::decode(&bytes).ok_or("not a control message")?;
                     if matches!(message, Control::Open(_) | Control::Renew { .. })
                         != (direction == "client")
                     {
-                        return None;
+                        return Err("wrong direction".into());
                     }
-                    return Some((control(&message), Some(message.encode()?)));
+                    let encoded = message.encode().ok_or("not encoded")?;
+                    return Ok((control(&message), Some(encoded)));
                 }
                 ("client", Some(8 | 9)) | ("server", Some(10 | 11)) => {
-                    let m = SourceMessage::decode(&bytes)?;
-                    return Some((source(&m), Some(m.encode().unwrap())));
+                    let m = SourceMessage::decode(&bytes).ok_or("not a source message")?;
+                    return Ok((source(&m), Some(m.encode().unwrap())));
                 }
                 ("client", _) => {
                     ClientMessage::decode(&bytes).map(|m| (client(&m), m.encode().unwrap()))
@@ -584,16 +588,18 @@ mod vectors {
                 _ => panic!("Unknown direction"),
             };
             match decoded {
-                Ok((value, bytes)) => Some((value, Some(bytes))),
+                Ok((value, bytes)) => Ok((value, Some(bytes))),
                 Err(DecodeError::Unknown { kind }) => {
-                    Some((json!({"kind": "unknown", "tag": kind}), None))
+                    Ok((json!({"kind": "unknown", "tag": kind}), None))
                 }
-                Err(DecodeError::Invalid(_)) => None,
+                Err(DecodeError::Invalid(error)) => Err(error.to_string()),
             }
         }
 
         fn check(&self) {
-            let (value, encoded) = self.decode().expect("Unexpected refusal");
+            let (value, encoded) = self
+                .decode()
+                .unwrap_or_else(|error| panic!("{error}: {} {}", self.direction, self.hex));
             assert_eq!(value, self.value);
             if let Some(bytes) = encoded {
                 assert_eq!(
@@ -622,7 +628,7 @@ mod vectors {
                 .check();
         }
         for vector in &vectors.refused {
-            assert!(vector.decode().is_none(), "Accepted {:?}", vector.name);
+            assert!(vector.decode().is_err(), "Accepted {:?}", vector.name);
         }
     }
 }
