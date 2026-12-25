@@ -3403,7 +3403,7 @@ impl Evaluator<'_> {
             }
             ParameterSource::Input { input } if self.world.left_out.contains_key(&input) => {
                 let value = self.input(input, labels)?;
-                Some(with_presence(self.plan, parameter.ty, value))
+                Some(super::with_presence(self.plan, parameter.ty, value))
             }
             ParameterSource::Input { input } if self.world.inputs.contains_key(&input) => {
                 Some(self.input(input, labels)?)

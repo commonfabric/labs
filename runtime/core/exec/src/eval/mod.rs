@@ -951,16 +951,14 @@ pub fn left_out(
     part: &ExecutablePlan,
     passed: impl Fn(&InputId) -> bool,
 ) -> impl Iterator<Item = InputId> {
-    part.inputs
-        .iter()
-        .filter(move |(id, input)| {
-            input.default.is_some()
-                && input.wish.is_none()
-                && input.scope != Some(Scope::PerSession)
-                && !part.interface.member_inputs.contains_key(id)
-                && !passed(id)
-        })
-        .map(|(&id, _)| id)
+    part.inputs.iter().filter_map(move |(id, input)| {
+        let reads_default = input.default.is_some()
+            && input.wish.is_none()
+            && input.scope != Some(Scope::PerSession)
+            && !part.interface.member_inputs.contains_key(id)
+            && !passed(id);
+        reads_default.then_some(*id)
+    })
 }
 
 /// Converts a portable literal into a labeled value.
