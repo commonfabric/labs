@@ -213,6 +213,9 @@ struct Session {
     options: SessionOptions,
     journal: Journal,
     lease: AsyncMutex<Option<Lease>>,
+    /// The connection that `lease` holds, readable while a task waits for or
+    /// holds that lock.
+    current: RefCell<Option<Lease>>,
     /// The number of the newest connection.
     newest: watch::Sender<u64>,
     /// Advances whenever a request of the host finds the deployment reachable.
@@ -233,6 +236,7 @@ impl Session {
     /// Opens a connection with the key and delegations now in their files.
     async fn open(&self, slot: &mut Option<Lease>) -> Result<Lease> {
         *slot = None;
+        self.current.take();
         let newest = *self.newest.borrow();
         self.unreplaced.set(Some(newest));
         let endpoint = self
@@ -248,6 +252,7 @@ impl Session {
         client.manual_recovery();
         let lease = Lease::new(newest + 1, client);
         *slot = Some(lease.clone());
+        self.current.replace(Some(lease.clone()));
         self.newest.send_replace(lease.number);
         Ok(lease)
     }
@@ -280,6 +285,7 @@ impl Session {
         let mut slot = self.lease.lock().await;
         if slot.as_ref().is_some_and(|lease| lease.number == number) {
             *slot = None;
+            self.current.take();
         }
     }
 
@@ -594,9 +600,10 @@ impl Session {
         let lost = ClientError::is_lost_connection(error.as_ref());
         let connected = !lost
             && self
-                .lease
-                .try_lock()
-                .is_ok_and(|slot| slot.as_ref().is_some_and(Lease::is_connected));
+                .current
+                .borrow()
+                .as_ref()
+                .is_some_and(Lease::is_connected);
         let mut reply = failure(error);
         reply["connected"] = json!(connected);
         reply
@@ -837,6 +844,7 @@ pub(super) async fn run(cli: Cli, options: SessionOptions, journal: Journal) -> 
         options,
         journal,
         lease: AsyncMutex::new(None),
+        current: RefCell::default(),
         newest: watch::Sender::new(0),
         reached: watch::Sender::new(0),
         unreplaced: Cell::new(None),

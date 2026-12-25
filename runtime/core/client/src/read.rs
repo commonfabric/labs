@@ -720,7 +720,7 @@ impl FollowHandle {
             self.packet_export(&packet)
                 .map_err(|_| Failure(json!({"status":"plan-changed"})))?
         };
-        Ok(delivery(&self.address, self.id, &packet, export)?.json)
+        Ok(delivery(&self.address, self.id, self.plan, &packet, export)?.json)
     }
 
     fn packet_export(&self, packet: &Packet) -> ClientResult<Option<&Export>> {
@@ -752,7 +752,7 @@ impl FollowHandle {
 
     async fn labeled(&mut self) -> Result<Delivery> {
         let packet = self.packet().await?;
-        delivery(&self.address, self.id, &packet, None)
+        delivery(&self.address, self.id, self.plan, &packet, None)
     }
 
     /// The next delivery. When the deployment ends the subscription as
@@ -971,6 +971,7 @@ fn edits(
 fn delivery(
     address: &Address,
     sub_id: u32,
+    resolved: Option<PlanHash>,
     packet: &Packet,
     export: Option<&Export>,
 ) -> Result<Delivery> {
@@ -1000,8 +1001,11 @@ fn delivery(
     // whole view.
     if let Some(binding) = &packet.binding {
         json["more"] = binding.has_more.into();
-        // Field numbers are those of this plan alone.
-        json["plan_hash"] = hex::encode(binding.plan_hash.0).into();
+    }
+    // Field numbers are those of this plan alone. A window without a binding
+    // is of the plan that the address was resolved with.
+    if let Some(plan) = packet.binding.map(|binding| binding.plan_hash).or(resolved) {
+        json["plan_hash"] = hex::encode(plan.0).into();
     }
     Ok(Delivery { json, changes })
 }
@@ -1137,6 +1141,23 @@ mod tests {
     }
 
     // VIEW-79. A list without a reason would look as if it had no rows.
+    #[test]
+    fn a_window_without_a_binding_names_the_plan_its_address_was_resolved_with() -> Result<()> {
+        let space = MlDsa65Did::from_digest([1; 32]);
+        let base = crate::parse_lenient(&format!("cf://example.com/{}", space.as_str()), None)?;
+        let packet = Packet {
+            binding: None,
+            rows: [0u32; 2].map(u32::to_le_bytes).concat(),
+            delta: false,
+            positions: Default::default(),
+            generation: None,
+            dictionaries: Default::default(),
+        };
+        let window = delivery(&base, 1, Some(PlanHash([7; 32])), &packet, None)?;
+        assert_eq!(window.json["plan_hash"], "07".repeat(32));
+        Ok(())
+    }
+
     #[test]
     fn a_list_that_failed_is_an_error_and_not_an_empty_list() {
         let reason = Edit::Reason(Some(UnavailableReason::Error));

@@ -753,7 +753,8 @@ can be sent back unchanged. The Rust client returns such text as
     `interrupted` line has `connected`, as a failed line does.
     When a pattern is updated, a follow of its view continues with a new first
     window, whose `plan_hash` is the new plan's. A line with `"failed":true` ends
-    the follow. It means that the server refuses the view or no longer has it.
+    the follow. Its `error` says why, for example that the server refuses the view
+    or no longer has it.
   - `cf session --relay-review` adds `call_reviewed`, for an action that needs a
     person's decision, such as granting access to a space. It takes the fields of
     `call` and a `surface`, `native` or `terminal`. The session writes a

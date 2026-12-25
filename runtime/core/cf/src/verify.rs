@@ -107,12 +107,17 @@ fn described(statement: &PublicationStatement) -> Value {
     let mut value = match &statement.action {
         Action::Release {
             plan,
+            subplans,
+            lock,
+            bundle,
             revision,
+            base,
             issued_at_ms,
-            ..
         } => json!({
-            "action":"release","plan_hash":hex::encode(plan),"revision":revision,
-            "issued_at_ms":issued_at_ms
+            "action":"release","plan_hash":hex::encode(plan),
+            "subplans":subplans.iter().map(hex::encode).collect::<Vec<_>>(),
+            "lock":hex::encode(lock),"bundle":bundle.map(hex::encode),
+            "revision":revision,"base":base,"issued_at_ms":issued_at_ms
         }),
         Action::Retract {
             target,
@@ -121,7 +126,17 @@ fn described(statement: &PublicationStatement) -> Value {
         } => json!({
             "action":"retract","target":target,"reason":reason,"issued_at_ms":issued_at_ms
         }),
-        Action::Deprecate { note, .. } => json!({"action":"deprecate","note":note}),
+        Action::Deprecate { note, replacement } => json!({
+            "action":"deprecate","note":note,
+            "replacement":replacement.as_ref().map(|replacement| json!({
+                "space":replacement.source_space.as_str(),
+                "lineage":hex::encode(replacement.lineage),
+                "map":replacement.map.as_ref().map(|map| json!({
+                    "publisher":map.publisher.as_str(),"number":map.number,
+                    "sinks":map.sinks,"verbs":map.verbs
+                }))
+            }))
+        }),
         Action::HandOver { successor } => {
             json!({"action":"hand-over","successor":successor.as_str()})
         }
@@ -183,7 +198,10 @@ fn scope(scope: &Scope) -> Value {
 mod tests {
     use super::*;
     use commonfabric_core_client::ClientError;
-    use commonfabric_core_identity::SigningKey;
+    use commonfabric_core_identity::{
+        SigningKey,
+        releases::{Replacement, ReplacementMap},
+    };
 
     const HOST: &str = "row.example:8443";
 
@@ -314,6 +332,64 @@ mod tests {
         }
         // A statement needs the one before it.
         assert!(refused(verify(&listing(&owner, &[&second]), 150)));
+    }
+
+    #[test]
+    fn a_statement_is_described_with_every_field_that_was_signed() {
+        let (owner, successor) = (key(1), key(4));
+        let first = signed(
+            &owner,
+            &owner,
+            vec![],
+            None,
+            Action::Release {
+                plan: [0xcc; 32],
+                subplans: vec![[0xdd; 32]],
+                lock: [0xee; 32],
+                bundle: Some([0xff; 32]),
+                revision: 1,
+                base: 0,
+                issued_at_ms: 100,
+            },
+        );
+        let replacement = Replacement {
+            source_space: key(5).did().clone(),
+            lineage: [0xaa; 32],
+            map: Some(ReplacementMap {
+                publisher: successor.did().clone(),
+                number: 3,
+                sinks: vec![(1, 2)],
+                verbs: vec![(4, 5)],
+            }),
+        };
+        let second = signed(
+            &owner,
+            &owner,
+            vec![],
+            Some(&first),
+            Action::Deprecate {
+                note: "moved".into(),
+                replacement: Some(replacement),
+            },
+        );
+        let verified = verify(&listing(&owner, &[&first, &second]), 150).unwrap();
+        assert_eq!(
+            verified["listings"][0]["statements"],
+            json!([{
+                "action":"release","plan_hash":"cc".repeat(32),"subplans":["dd".repeat(32)],
+                "lock":"ee".repeat(32),"bundle":"ff".repeat(32),"revision":1,"base":0,
+                "issued_at_ms":100,"number":1,"publisher":owner.did().as_str(),"delegations":[]
+            },{
+                "action":"deprecate","note":"moved","replacement":{
+                    "space":key(5).did().as_str(),"lineage":"aa".repeat(32),
+                    "map":{
+                        "publisher":successor.did().as_str(),"number":3,
+                        "sinks":[[1,2]],"verbs":[[4,5]]
+                    }
+                },
+                "number":1,"publisher":owner.did().as_str(),"delegations":[]
+            }])
+        );
     }
 
     #[test]
