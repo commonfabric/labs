@@ -579,6 +579,8 @@ pub(crate) fn owner(instance: [u8; 32], principal: [u8; 32], scope: Scope) -> [u
 #[cfg(test)]
 thread_local! {
     /// The rows that this thread decoded from the image of a space.
+    /// TEMPORARY: decode every state of a call first, as main does.
+    pub(crate) static OLD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static DECODED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -1045,6 +1047,15 @@ impl Execution<'_> {
                 || commonfabric_core_store::binding::Error::Format("Unreadable directory row");
             let mut rows = Vec::new();
             for slot in source.slots() {
+                #[cfg(test)]
+                if OLD.get() && plan.rules.contains_key(&RuleId(key.relation.0)) {
+                    DECODED.set(DECODED.get() + 1);
+                    let row = source.unindexed_row(slot).ok_or_else(unreadable)?;
+                    if wanted(&row, &|id| row.fields.get(&id).cloned()) {
+                        rows.push(row);
+                    }
+                    continue;
+                }
                 let header = source.row_header(slot).ok_or_else(unreadable)?;
                 if wanted(&header, &|id| source.field(slot, id)) {
                     #[cfg(test)]
