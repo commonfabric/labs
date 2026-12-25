@@ -21,9 +21,12 @@ export class Backoff {
     this.#now = now;
   }
 
-  /** Makes the next wait at least `delay` milliseconds long. */
+  /**
+   * Makes the next wait at least `delay` milliseconds long. Of several calls
+   * before that wait, the longest delay counts.
+   */
   postpone(delay = 0) {
-    this.#least = delay;
+    this.#least = Math.max(this.#least, delay);
   }
 
   /**

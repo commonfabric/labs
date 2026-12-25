@@ -35,6 +35,14 @@ describe("Backoff", () => {
     expect(delays).toEqual([0, 250, 500, 0, 250]);
   });
 
+  it("waits for the longest time that the ending sessions name", () => {
+    const backoff = new Backoff(() => 0);
+    backoff.postpone(3000);
+    backoff.postpone(700);
+    backoff.postpone();
+    expect(backoff.next()).toBe(3000);
+  });
+
   it("waits once for at least as long as the server asks", () => {
     let now = 0;
     const backoff = new Backoff(() => now);
