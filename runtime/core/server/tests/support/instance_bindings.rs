@@ -10168,6 +10168,8 @@ export const Page=pattern((s:PatternState<State>)=>({{add:add(s),[UI]:<p>{{s.kep
     let mut locks = vec![];
     for (name, source) in [
         ("list for me", mine),
+        ("list for me or the team, page open", shared.clone()),
+        ("list for me or the team, sent by the team, page open", shared.clone()),
         ("list for me or the team", shared),
         ("field for me in a shared list", column),
         ("single field for me", single),
@@ -10178,7 +10180,16 @@ export const Page=pattern((s:PatternState<State>)=>({{add:add(s),[UI]:<p>{{s.kep
         let bound = [("team", team)];
         let bound = &bound[..usize::from(name.contains("team"))];
         let app = instance(&mut owner, near, &lock, n + 1, bound).await;
-        let mut socket = server.connect(2).await;
+        let sender = if name.contains("by the team") { 1 } else { 2 };
+        let mut opened = vec![];
+        if name.contains("page open") {
+            let url = format!("ws://{}/ws", server.addr);
+            let mut page = socket::authenticate_url(url, sender).await;
+            let view = lock.views.active["entry#Page.[UI]"];
+            open_view(&mut page, subscription(app.0, app.1, view)).await;
+            opened.push(page);
+        }
+        let mut socket = server.connect(sender).await;
         let mut request = unit_event(&mut socket, app, "add", n + 2).await;
         let describe = Describe {
             space: app.0,
