@@ -1280,6 +1280,9 @@ pub(super) struct Waves {
     owned: BTreeSet<i64>,
     /// The rules that a fenced space or a refused plan kept from running.
     stalled: BTreeMap<i64, Stalled>,
+    /// The rules that a wave has tried to run.
+    #[cfg(test)]
+    pub tried: BTreeSet<i64>,
 }
 
 struct Stalled {
@@ -3446,6 +3449,8 @@ impl Shared {
                 // deferred one keeps those that no fence and no refused plan
                 // blocks.
                 let deferred = deferred.lock().unwrap();
+                #[cfg(test)]
+                waves.tried.extend(&owned);
                 for id in owned.into_iter().filter(|_| !failed) {
                     let pinned = match deferred.get(&id) {
                         Some(&RuleRetry::Reopened { pinned }) => Some(pinned),
