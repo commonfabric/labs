@@ -55,13 +55,14 @@ describe("sourceReads()", () => {
         "recipes/sweet/bun.txt": "",
         "recipes/sour/loaf.txt": "",
       });
-      const reads = sourceReads({
+      const options = {
         root,
         workspace: "core",
         crates: await cargoCrates(root, "core"),
         targets: await cargoTargets(root, "core"),
-      });
-      expect(Object.fromEntries(reads)).toEqual({
+      };
+      const reads = Object.fromEntries(sourceReads(options));
+      expect(reads).toEqual({
         "core/shop/src/lib.rs": { paths: ["core/prices.json"], packages: [] },
         "core/shop/tests/opens.rs": {
           paths: ["recipes/rye.txt", "recipes/sweet/", "recipes/sour/"],
@@ -72,6 +73,22 @@ describe("sourceReads()", () => {
           packages: [],
         },
       });
+
+      const deleted = new Set([
+        "core/prices.json",
+        "recipes/rye.txt",
+        "recipes/sweet/bun.txt",
+        "recipes/sour/loaf.txt",
+      ]);
+      for (const file of ["core/prices.json", "recipes"]) {
+        await Deno.remove(path.join(root, file), { recursive: true });
+      }
+      expect(Object.fromEntries(sourceReads(options))).toEqual({
+        "core/shop/tests/opens.rs": { paths: [], packages: ["bakery-oven"] },
+      });
+      expect(
+        Object.fromEntries(sourceReads({ ...options, changed: deleted })),
+      ).toEqual(reads);
     } finally {
       await removeDirectory(root);
     }

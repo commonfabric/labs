@@ -492,8 +492,8 @@ export async function loadCargoSuites(root: string): Promise<Suite[]> {
       workspace: CORE,
       crates: graph,
       targets,
-      reads: () =>
-        sourceReads({ root, workspace: CORE, crates: graph, targets }),
+      reads: (changed) =>
+        sourceReads({ root, workspace: CORE, crates: graph, targets, changed }),
     }),
   };
   const named = (units: readonly string[]): CargoTarget[] =>

@@ -38,9 +38,9 @@ export interface CrateReachOptions {
 
   /**
    * What each source file names outside its crate, as `sourceReads()` reads
-   * it. It is asked for once, by the first change.
+   * it for a change. It is asked for once while the same set is given.
    */
-  reads?: () => ReadonlyMap<string, SourceReads>;
+  reads?: (changed: ReadonlySet<string>) => ReadonlyMap<string, SourceReads>;
 }
 
 /** The files of a workspace that decide how each of its crates is built. */
@@ -81,12 +81,6 @@ export function crateReach(options: CrateReachOptions): CrateReach {
   const deepestFirst = crates.toSorted((a, b) =>
     b.directory.length - a.directory.length
   );
-  const users = new Map<string, CargoCrate[]>();
-  for (const crate of crates) {
-    for (const directory of crate.dependsOn) {
-      users.set(directory, [...users.get(directory) ?? [], crate]);
-    }
-  }
   const crateHolding = (file: string) =>
     deepestFirst.find(({ directory }) => file.startsWith(`${directory}/`));
   const directoryOf = new Map(
@@ -102,10 +96,18 @@ export function crateReach(options: CrateReachOptions): CrateReach {
     paths: readonly string[];
     packages: readonly string[];
   }
-  let readers: Reader[] | undefined;
-  const readReaders = (): Reader[] => {
-    const found: Reader[] = [];
-    for (const [file, { paths, packages }] of options.reads?.() ?? []) {
+
+  /** The readers, and the crates that use the one in each directory. */
+  const readersFor = (changed: ReadonlySet<string>) => {
+    const users = new Map<string, CargoCrate[]>();
+    const use = (directory: string, crate: CargoCrate) => {
+      users.set(directory, [...users.get(directory) ?? [], crate]);
+    };
+    for (const crate of crates) {
+      for (const directory of crate.dependsOn) use(directory, crate);
+    }
+    const readers: Reader[] = [];
+    for (const [file, { paths, packages }] of options.reads?.(changed) ?? []) {
       const crate = crateHolding(file);
       if (crate === undefined) continue;
       const holding = targets.filter(({ sources }) => sources.includes(file));
@@ -120,12 +122,9 @@ export function crateReach(options: CrateReachOptions): CrateReach {
         ? []
         : holding.map(({ unit }) => unit);
       if (units.length === 0) {
-        for (const name of packages) {
-          const directory = directoryOf.get(name)!;
-          users.set(directory, [...users.get(directory) ?? [], crate]);
-        }
+        for (const name of packages) use(directoryOf.get(name)!, crate);
       }
-      found.push({
+      readers.push({
         crate,
         units,
         // A module of the same targets is one of their sources, whose change
@@ -137,11 +136,13 @@ export function crateReach(options: CrateReachOptions): CrateReach {
         packages,
       });
     }
-    return found;
+    return { changed, users, readers };
   };
+  let last: ReturnType<typeof readersFor> | undefined;
 
   return (changed) => {
-    readers ??= readReaders();
+    if (last?.changed !== changed) last = readersFor(changed);
+    const { users, readers } = last;
     if (reachedByChange(workspaceFiles, changed)) {
       return {
         crates: new Map(crates.map((crate) => [crate.package, 1])),

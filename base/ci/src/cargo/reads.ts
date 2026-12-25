@@ -26,6 +26,9 @@ export interface SourceReadsOptions {
 
   crates: readonly CargoCrate[];
   targets: readonly CargoTarget[];
+
+  /** The files of a change, repository-relative, with those it deletes. */
+  changed?: ReadonlySet<string>;
 }
 
 /** A literal that can be a path: words, dots and slashes. */
@@ -35,16 +38,16 @@ const PATH = /^[\w@.+\/-]*[\w@.+-]\.\w+$|^[\w@.+\/-]*\/[\w@.+\/-]*$/;
  * What each Rust file of the workspace's crates names outside its crate, by
  * the file's repository-relative path. A file that names nothing is absent.
  *
- * A literal names a path if something is there from the file's directory, the
- * crate's, the workspace's or the repository's root, since a program can join
- * it to any of them, or from a directory outside the crate that another
- * literal of the file names. A placeholder and a slash that a literal begins
- * with are dropped, and a literal of `format!` ends at its next brace. A
- * directory at the repository's root is only such a start, being too wide to
- * say what is read, and one holding the crate itself says nothing. A literal
- * names a package if it is the package's name, or the name of one of its
- * binaries after `"--bin"`. A path or name that a program puts together in any
- * other way is not found.
+ * A literal names a path if something is there, or was there before `changed`
+ * deleted it, from the file's directory, the crate's, the workspace's or the
+ * repository's root, since a program can join it to any of them, or from a
+ * directory outside the crate that another literal of the file names. A
+ * placeholder and a slash that a literal begins with are dropped, and a literal
+ * of `format!` ends at its next brace. A directory at the repository's root is
+ * only such a start, being too wide to say what is read, and one holding the
+ * crate itself says nothing. A literal names a package if it is the package's
+ * name, or the name of one of its binaries after `"--bin"`. A path or name that
+ * a program puts together in any other way is not found.
  *
  * @throws where a file cannot be read, or holds a literal or comment that is
  * not closed.
@@ -53,6 +56,13 @@ export function sourceReads(
   options: SourceReadsOptions,
 ): Map<string, SourceReads> {
   const { root, workspace, crates, targets } = options;
+  const deleted = new Map<string, "file" | "directory">();
+  for (const file of options.changed ?? []) {
+    deleted.set(file, "file");
+    for (let at = path.dirname(file); at !== "."; at = path.dirname(at)) {
+      deleted.set(at, "directory");
+    }
+  }
   const kinds = new Map<string, "file" | "directory" | undefined>();
   const kindOf = (file: string) => {
     if (!kinds.has(file)) {
@@ -61,7 +71,8 @@ export function sourceReads(
         const { isDirectory } = Deno.statSync(path.join(root, file));
         kind = isDirectory ? "directory" : "file";
       } catch {
-        // Nothing is there, so the literal is no path from this place.
+        // Without a deleted file there, the literal is no path from here.
+        kind = deleted.get(file);
       }
       kinds.set(file, kind);
     }
