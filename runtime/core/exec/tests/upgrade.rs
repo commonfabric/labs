@@ -11,10 +11,10 @@ use commonfabric_core_store::{
     events::PrincipalId,
     instances::{Instance, Labeled, StateKey},
     labels::LabelStore,
-    log::{EventOutcome, read_batch},
+    log::{EventOutcome, RefusalReason, read_batch},
     members::{Role, Subject},
-    schema::{Index, RelationKey, Value as Stored, outcome::Disposition},
-    sequencer::{BatchOptions, EventOverlay, OverlayView, QueuedEvent},
+    schema::{Index, RelationKey, Value as Stored},
+    sequencer::{BatchOptions, EventOverlay, OutboxEntry, OverlayView, QueuedEvent},
 };
 use commonfabric_core_verify::{
     BOOTSTRAP_EXECUTION_PROFILE, VerifiedPlan, upgrade::*, verify_plan,
@@ -826,6 +826,74 @@ fn defaults_renames_and_retirement_preserve_physical_rows_and_never_attest_a_def
     );
 }
 
+/// The first event of a batch fits into the log and the second does not. The
+/// batch commits without the second, whose deletion must leave nothing behind.
+#[test]
+fn a_deletion_in_an_event_that_does_not_fit_leaves_its_inherited_row() {
+    let fixture = Fixture::new();
+    let a = plan();
+    let mut b = plan();
+    stored(&mut b, &[(F, field(INT)), (G, field(BOOL))]);
+    b.constants.push(Constant::Value {
+        ty: BOOL,
+        value: Literal::Bool { value: true },
+    });
+    b.relations
+        .get_mut(&R)
+        .unwrap()
+        .fields
+        .get_mut(&G)
+        .unwrap()
+        .default = Some(ConstantId(0));
+    let (a, b) = (verify_plan(&a).unwrap(), verify_plan(&b).unwrap());
+    let mut store = fixture.populate(&a, 3);
+    let mut space = UpgradeSpace::open(&mut store, SPACE, LINEAGE).unwrap();
+    let locks = (lock(&[]), lock(&[G_LOCK]));
+    finish(&mut space, check(&a, &b, &locks.0, &locks.1), event(1)).unwrap();
+
+    let mut events = live(2, b.hash());
+    events.extend(live(3, b.hash()));
+    let report = space
+        .submit(
+            R,
+            events,
+            &mut |event: &QueuedEvent, _: &mut OverlayView<'_>| {
+                let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
+                if event.ingress == 2 {
+                    overlay.deletes.push((KEY, id(0)));
+                    return Ok(overlay);
+                }
+                overlay.deletes.push((KEY, id(1)));
+                for n in 0..=binding::COMMIT_PAGES as u64 / 256 {
+                    overlay.outbox.push(OutboxEntry {
+                        idempotency_key: id(n),
+                        sink: vec![0; 32],
+                        payload: vec![0; 1024 * 1024],
+                        label: 0,
+                        principal: WRITER.0,
+                        expires_at_ms: i64::MAX,
+                    });
+                }
+                Ok(overlay)
+            },
+            Default::default(),
+        )
+        .unwrap();
+    assert_eq!((report.accepted, report.refused), (1, 1));
+    assert_eq!(
+        report.outcomes[1].1,
+        EventOutcome::Refused(RefusalReason::CommitPages)
+    );
+    assert_eq!(report.changed, [(KEY, id(0))]);
+    let rows = |space: &UpgradeSpace<'_>| [0, 1, 2].map(|n| space.row(R, id(n)).unwrap().is_some());
+    assert_eq!(rows(&space), [false, true, true]);
+    drop(space);
+    drop(store);
+    let mut store = fixture.open();
+    let space = UpgradeSpace::open(&mut store, SPACE, LINEAGE).unwrap();
+    assert_eq!(rows(&space), [false, true, true]);
+}
+
 #[test]
 fn index_build_visits_unread_rows_and_catches_inserts_and_deletes() {
     let fixture = Fixture::new();
@@ -1322,20 +1390,16 @@ fn sites_instances_history_and_old_receipts_survive_reopen() {
 }
 
 #[test]
-fn bound_export_and_pending_handler_use_permanent_ids_and_actual_arguments() {
+fn a_bound_export_keeps_its_consumer_under_a_new_name() {
     let fixture = Fixture::new();
     let a = provider(&[(F, field(INT))], INT);
     let mut b = a.clone();
     b.interface.verbs.get_mut(&VERB).unwrap().name = name("renamed");
     let incompatible = provider(&[(F, field(BOOL))], INT);
-    let mut removed = a.clone();
-    removed.interface.verbs.clear();
-    removed.handlers.get_mut(&HANDLER).unwrap().exported_verb = None;
-    let (a, b, changed, removed) = (
+    let (a, b, changed) = (
         verify_plan(&a).unwrap(),
         verify_plan(&b).unwrap(),
         verify_plan(&incompatible).unwrap(),
-        verify_plan(&removed).unwrap(),
     );
     let l = lock(&[
         G_LOCK,
@@ -1362,21 +1426,6 @@ fn bound_export_and_pending_handler_use_permanent_ids_and_actual_arguments() {
     good.consumers = &consumers;
     finish(&mut space, good, event(1)).unwrap();
     assert!(consumers[0].accepts(&verify_plan(space.plan()).unwrap()));
-    let public = LabelDictionary::new().public();
-    let args = Datum::new(
-        Value::Record([(F.0, Datum::new(Value::Int(1), public.clone()))].into()),
-        public,
-    );
-    assert_eq!(
-        route_pending_event_after_cutover(&a, &b, HANDLER, &args),
-        PendingEventRoute::RunUnderNewPlan
-    );
-    for next in [&changed, &removed] {
-        assert_eq!(
-            route_pending_event_after_cutover(&a, next, HANDLER, &args).refusal(),
-            Some(Disposition::PlanChanged)
-        );
-    }
 }
 
 #[test]

@@ -105,7 +105,8 @@ pub struct ExportImage {
     /// The viewer's role in the space. A consumer grants at most
     /// [`Role::Reader`] through an image.
     pub role: Role,
-    /// The label of everyone who can read the space.
+    /// The label of everyone who can read the space, joined with that of the
+    /// inputs through which the instance passes on the exports.
     pub audience: Label,
     /// The label on the instance's existence.
     pub existence: Label,
@@ -169,7 +170,7 @@ impl ExportImage {
         session: &Session,
         (handle, interface, known): (Id, InterfaceId, &mut TimedLabel),
         labels: &mut LabelDictionary,
-    ) -> Option<()> {
+    ) -> Option<crate::HostResult<()>> {
         if !peer.active() || peer.verified.live(crate::lifecycle::now()).is_err() {
             return None;
         }
@@ -184,13 +185,14 @@ impl ExportImage {
         let audience = labels.intern(self.audience.clone()).ok()?;
         *known = audience.clone();
         let plan = self.plan.verified();
-        Frame::project_exports(
+        let projected = Frame::project_exports(
             reader,
             ReferenceSite {
                 selected: None,
                 handle,
                 interface,
                 audience: audience.clone(),
+                path: Label::default(),
                 role: Role::Reader,
             },
             &plan,
@@ -210,15 +212,20 @@ impl ExportImage {
                 });
                 Ok(export.ok_or(Unreadable::Refused(labels.public())))
             },
-        )
-        .ok()?;
+        );
+        if let Err(error) = projected {
+            // Only a provider that does not fit has a reason of its own. A plan
+            // that delegates stands for an owner that the viewer may not see.
+            let unfit = error.is::<crate::exec_core::composition::Unfit>();
+            return (unfit && plan.interface.delegate.is_none()).then_some(Err(error));
+        }
         if reader.reads_space_members() {
             let members = MemberSnapshot::new(self.members.as_deref()?, audience);
             world
                 .instance_members
                 .insert(handle, (viewer.as_str().into(), members));
         }
-        Some(())
+        Some(Ok(()))
     }
 }
 
@@ -396,6 +403,10 @@ pub(super) struct Pass {
     /// decide a commit. A commit does not check that the remote cut is still
     /// current, so the remote values are withheld from that evaluation.
     pub display: bool,
+    /// Whether the result is a request to a service. The values of a space that
+    /// is in use are withheld from it, so that it does not depend on their
+    /// absence.
+    pub request: bool,
     /// Whose evaluation this is. One turn can evaluate for several viewers,
     /// whose images arrive separately and can show different cuts.
     viewer: Option<Viewer>,

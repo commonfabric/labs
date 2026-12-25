@@ -594,6 +594,10 @@ impl Read<'_> {
                     !projection.expired.contains(&relation)
                         && !self.policy.inputs.values().any(|f| f.relation == relation)
                 };
+                // An older instance can declare an index that the table lacks.
+                let has_indexes = |relation| {
+                    snapshot.has_indexes(key(plan, relation), &plan.relations[&relation])
+                };
                 // SQLite indexes describe the head. Rewound projections read
                 // their materialized relations in the private image.
                 let lineage = plan.header.lineage;
@@ -717,7 +721,9 @@ impl Read<'_> {
                             && plan.relations[&relation].scope == Scope::PerSpace
                             && !self.host.has_instances(self.policy.instance)
                         {
-                            scoped = if plan.interface.index_reads.contains_key(&view.query) {
+                            scoped = if plan.interface.index_reads.contains_key(&view.query)
+                                && has_indexes(relation)
+                            {
                                 evaluator.with_instance_prefix(
                                     view.query,
                                     snapshot,
@@ -736,7 +742,8 @@ impl Read<'_> {
                                         ((projection.loaded.contains(&r)
                                             || projection.activated.contains(&r)
                                             || missing_inputs.contains(&r))
-                                            && stored_collection(r))
+                                            && stored_collection(r)
+                                            && has_indexes(r))
                                         .then(|| directory.collection_instance(r))
                                     },
                                 )
@@ -779,7 +786,7 @@ impl Read<'_> {
                             reader = &bounded;
                         }
                         let source = source
-                            .filter(|_| !restrict_index)
+                            .filter(|&relation| !restrict_index && has_indexes(relation))
                             .map(|relation| indexed::Source::Sqlite(snapshot, key(plan, relation)));
                         let access = source.map(|s| indexed::Access {
                             source: s,
@@ -917,12 +924,15 @@ impl Read<'_> {
             if matches!(
                 walk,
                 Err(Refusal::Refused | Refusal::InvalidInput | Refusal::Missing)
-            ) && self.host.has_instances(self.policy.instance)
+            ) && (self.host.has_instances(self.policy.instance)
                 && world
                     .member_unavailable
                     .values()
                     .any(|v| !matches!(*v.value, commonfabric_core_exec::Value::Bool(false)))
+                || provider::hides_instance_input(plan, world, session.clearance(), dictionary)?)
             {
+                // A page with an instance input that this reader may not read
+                // fails in the same way whether or not the input is set.
                 // Withdraw the view even if the failure has another cause. A
                 // failed update keeps the rows it sent before, and they can
                 // hold the member's old value. A withheld member refuses the
@@ -951,21 +961,19 @@ impl Read<'_> {
             let mounts = if demand.project_children {
                 // A mounted reader shares one authorized snapshot per projection.
                 // The parent browser policy receives only its own inputs.
-                let roster = std::cell::OnceCell::new();
+                let complete = std::cell::OnceCell::new();
                 let with_members = |labels: &LabelDictionary| {
-                    roster
-                        .get_or_init(|| {
-                            let auth = self.roots.sessions.get(&self.actor.id)?;
-                            if !auth.cap().can_read() || auth.live(crate::lifecycle::now()).is_err()
-                            {
-                                return None;
-                            }
-                            let mut mounted = self.policy.clone();
-                            mounted.space_members =
-                                self.roots.roles.participants(self.actor.principal)?;
-                            Some(mounted.session(self.session, 0, labels).ok()?.0)
-                        })
-                        .as_ref()
+                    let complete = complete.get_or_init(|| {
+                        let auth = self.roots.sessions.get(&self.actor.id)?;
+                        if !auth.cap().can_read() || auth.live(crate::lifecycle::now()).is_err() {
+                            return None;
+                        }
+                        let mut policy = self.policy.clone();
+                        policy.space_members =
+                            self.roots.roles.participants(self.actor.principal)?;
+                        Some(policy)
+                    });
+                    Some(complete.as_ref()?.session(self.session, 0, labels).ok()?.0)
                 };
                 let owners = views::checked_owners(
                     &evaluator,
@@ -996,7 +1004,7 @@ impl Read<'_> {
                     &display,
                     &result,
                     dictionary,
-                    &with_members,
+                    &mounts::Roster::new(&with_members),
                 )
                 .ok_or("Child projection unavailable")?;
                 Some(children.places)
@@ -1114,9 +1122,17 @@ pub(super) fn indexed(
     })?)
 }
 
-/// The relations that the views of the page can read.
-fn retained_relations(plan: &ExecutablePlan, demand: &Demand) -> BTreeSet<RelationId> {
+/// The relations that the views of the page can read. A projection gives a field
+/// of the page its default if the image does not have the relation of that field,
+/// so the result includes these relations even if no view scans them.
+fn retained_relations(
+    plan: &ExecutablePlan,
+    policy: &BrowserPolicy,
+    demand: &Demand,
+) -> BTreeSet<RelationId> {
     let mut relations = demand.relations.clone();
+    let fields = policy.inputs.values().map(|field| field.relation);
+    relations.extend(fields.filter(|r| plan.relations[r].scope != Scope::PerSession));
     demand.include_responses(plan, &mut relations);
     if demand.project_children {
         relations.extend(&demand.captures);
@@ -1288,19 +1304,19 @@ impl ExecSpaceCore {
             actor,
             policy_time(read.sequencer)?,
         )?;
+        let installation = &host.installations[&policy.instance];
         let mut demand = Demand::new(
             &host.assets,
             plan,
             subscription.clone(),
             &policy,
-            host.installations[&policy.instance]
-                .selection
-                .directory
-                .is_some(),
+            installation.selection.directory.is_some(),
         )?;
-        // These inputs have no historical representation in the row log.
+        // These inputs have no historical representation in the row log. Whether
+        // an instance input is set does not decide this, because a reconnecting
+        // reader sees the difference and may have no access to the input.
         if collaborative::enabled(plan)
-            || host.has_instances(policy.instance)
+            || provider::declares_instances(plan)
             || plan.reads_membership()
             || demand.project_children
             || demand.join_responses
@@ -1311,8 +1327,12 @@ impl ExecSpaceCore {
         {
             return Err("Subscription requires a fresh baseline".into());
         }
-        let relations = retained_relations(plan, &demand);
+        let relations = retained_relations(plan, &policy, &demand);
         let old = retained_image(&read, requested, policy.partition, plan, &relations)?;
+        // The projection reads the values that are bound to the inputs now.
+        if installation.rebound > Some(old.sequenced().positions().batch) {
+            return Err("An input was bound again since the retained position".into());
+        }
         // The old image is evaluated at the current time, which hides the end
         // of a period since the page received its last update.
         let now = i64::try_from(policy.time)?;

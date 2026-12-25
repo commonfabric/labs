@@ -4,12 +4,13 @@
 mod compose;
 pub use compose::Child;
 pub(in crate::directory) use compose::{Attempt, Blocked};
-pub(crate) use compose::{Program, Trail, unavailable_instance};
+pub(crate) use compose::{Program, Trail, passed_on, unavailable_instance};
 pub use inputs::attach;
 mod context;
 mod demand;
 pub(crate) use demand::{Missing, Requests};
 pub(crate) mod inputs;
+mod layout;
 mod pattern;
 pub(super) use context::Edit;
 mod event;
@@ -97,6 +98,9 @@ pub(super) struct Worker {
     pub(super) creators: BTreeMap<commonfabric_core_store::events::PrincipalId, Arc<Peer>>,
     /// The plan and the cause that the operator was told of each failed rule.
     pub(super) failed_triggers: BTreeMap<RuleRun, (PlanHash, String)>,
+    /// The fields for which the operator was told that an instance on an
+    /// earlier plan cannot write a row, or that its value was dropped.
+    unmatched: RefCell<std::collections::BTreeSet<(RelationKey, FieldId)>>,
     /// The rules that have no event left to send, and what can change that.
     pub(super) settled_rules: BTreeMap<event::RuleKey, event::Settled>,
     /// Who caused the changes of a commit that no connected session makes, for
@@ -120,7 +124,7 @@ pub(super) struct Worker {
     pub watching: std::collections::BTreeSet<super::SpaceId>,
     pub remote_dependencies: RefCell<std::collections::BTreeSet<super::SpaceId>>,
     pub busy_sources: RefCell<std::collections::BTreeSet<super::SpaceId>>,
-    /// The providers that a space behind them blocked in the current turn.
+    /// The providers that a space behind them blocked for the current reads.
     pub blocked: RefCell<BTreeMap<super::SpaceId, Blocked>>,
     /// The spaces whose turns the callers of the current read hold,
     /// outermost first. Empty while this space reads for itself.
@@ -394,6 +398,7 @@ impl Worker {
             issue_deadlines: Default::default(),
             creators: Default::default(),
             failed_triggers: Default::default(),
+            unmatched: Default::default(),
             settled_rules: Default::default(),
             #[cfg(test)]
             issue_time: None,
@@ -943,9 +948,11 @@ impl Execution<'_> {
             .transpose()
             .ok()?;
         // Only the independent load oracle and historical replay read a full
-        // relation from the snapshot. Live reads share the sequenced root.
+        // relation from the snapshot. Live reads share the sequenced root. With
+        // an `owner`, only that instance's rows are decoded.
         let relation_rows = |snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
-                             key: RelationKey|
+                             key: RelationKey,
+                             owner: Option<[u8; 32]>|
          -> commonfabric_core_store::binding::Result<
             Vec<commonfabric_core_store::image::Row>,
         > {
@@ -956,22 +963,34 @@ impl Execution<'_> {
                     .get(&key)
                     .into_iter()
                     .flat_map(|r| r.values().cloned())
+                    .filter(|row| owner.is_none_or(|id| row.owner == id))
                     .map(Into::into)
                     .collect());
             }
-            let scan = || {
+            let scan = || -> commonfabric_core_store::binding::Result<
+                Vec<commonfabric_core_store::image::Row>,
+            > {
                 Ok(snapshot
                     .scan_relation(key)?
                     .into_iter()
                     .map(Into::into)
-                    .collect::<Vec<commonfabric_core_store::image::Row>>())
+                    .collect())
             };
             let Some(live) = self.live else {
-                return scan();
+                let mut rows = scan()?;
+                rows.retain(|row| owner.is_none_or(|id| row.owner == id));
+                return Ok(rows);
+            };
+            // All instances share this image, so it has the table's fields.
+            let def = &plan.relations[&key.relation];
+            let table = layout::installed_plan(&self.application.plans, snapshot, key, def)?;
+            let table: &ExecutablePlan = match &table {
+                Some((_, installed)) => installed,
+                None => plan,
             };
             let (root, work) = live
                 .with_space_engine(|engine| {
-                    engine.directory_root(live.core.store(), plan, key.relation, &head)
+                    engine.directory_root(live.core.store(), table, key.relation, &head)
                 })
                 .map_err(|_| {
                     commonfabric_core_store::binding::Error::Format("Cannot load directory image")
@@ -998,8 +1017,13 @@ impl Execution<'_> {
                     );
                 }
             }
+            let owned = |slot: &_| {
+                let row = owner.zip(source.row_header(*slot));
+                row.is_none_or(|(id, row)| row.owner == id)
+            };
             source
                 .slots()
+                .filter(owned)
                 .map(|slot| {
                     source.unindexed_row(slot).ok_or(
                         commonfabric_core_store::binding::Error::Format("Unreadable directory row"),
@@ -1144,6 +1168,17 @@ impl Execution<'_> {
                 if peer.is_none() {
                     named = named.scanning();
                 }
+                named = reader
+                    .read(|snapshot| {
+                        Ok(named.over_stored_indexes(|relation| {
+                            let key = RelationKey {
+                                lineage: plan.header.lineage,
+                                relation,
+                            };
+                            snapshot.has_indexes(key, &plan.relations[&relation])
+                        }))
+                    })
+                    .ok()?;
                 // A lineage-wide index cannot page past a sibling's rows.
                 if !other_owners.is_empty() {
                     return None;
@@ -1260,7 +1295,7 @@ impl Execution<'_> {
                                     .is_none_or(|end| end >= time as i64)
                                 {
                                     if site.scan_only {
-                                        for row in relation_rows(snapshot, key)? {
+                                        for row in relation_rows(snapshot, key, None)? {
                                             collect(key, row);
                                         }
                                     }
@@ -1268,7 +1303,7 @@ impl Execution<'_> {
                                 } else {
                                     // An unpublished site or uncollected expiry cannot
                                     // supply the live statistics for this snapshot.
-                                    for row in relation_rows(snapshot, key)? {
+                                    for row in relation_rows(snapshot, key, None)? {
                                         collect(key, row);
                                     }
                                 }
@@ -1321,7 +1356,7 @@ impl Execution<'_> {
                                     append_positions.insert(relation, position);
                                     continue;
                                 }
-                                for row in relation_rows(snapshot, key)? {
+                                for row in relation_rows(snapshot, key, None)? {
                                     collect(key, row);
                                 }
                                 continue;
@@ -1331,7 +1366,12 @@ impl Execution<'_> {
                             pending_windows.push((key, window.clone()));
                             continue;
                         }
-                        for mut row in relation_rows(snapshot, key)? {
+                        // A rule's rows can belong to an instance by a field.
+                        let only = collection.or_else(|| {
+                            let rule = plan.rules.contains_key(&RuleId(relation.0));
+                            (!configured && !rule).then(|| owner(instance, principal, def.scope))
+                        });
+                        for mut row in relation_rows(snapshot, key, only)? {
                             if let Some(source) = collection {
                                 if row.owner != source {
                                     continue;
@@ -1441,7 +1481,15 @@ impl Execution<'_> {
                         })
                     })
                     .ok()??;
-                if !reference.readable(&clearance, policy.time) {
+                // The session reads with its own access or with that of the
+                // person it reads for (IDENT-24), as it reads a row.
+                let readable = |clearance: &commonfabric_core_kernel::Clearance| {
+                    reference.readable(&did(&actor.0), clearance, policy.time)
+                };
+                if !readable(&clearance)
+                    && !delegated
+                        .is_some_and(|p| readable(&crate::describe::clearance_at(p, &store, time)))
+                {
                     return None;
                 }
                 dependencies.insert(edge.instance);
@@ -1554,7 +1602,9 @@ impl Execution<'_> {
                     relation,
                 };
                 if !reader
-                    .read(|s| viewer.projection_admitted(s, key, &instance))
+                    .read(|s| {
+                        viewer.projection_admitted(s, key, &instance, &plan.relations[&relation])
+                    })
                     .ok()?
                 {
                     return None;
@@ -1589,13 +1639,18 @@ impl Execution<'_> {
                         {
                             return Ok(Some(found.into_iter().map(Into::into).collect()));
                         }
-                        return relation_rows(snapshot, key).map(Some);
+                        return relation_rows(snapshot, key, None).map(Some);
                     }
-                    if !viewer.projection_admitted(snapshot, key, &instance)? {
+                    if !viewer.projection_admitted(
+                        snapshot,
+                        key,
+                        &instance,
+                        &plan.relations[&relation],
+                    )? {
                         // A grant outside this space requires actor clearance only
                         // if Home supplies a fallback. Let the full load decide.
                         if viewer.has_read_grant && viewer.grant.is_none() {
-                            return relation_rows(snapshot, key).map(Some);
+                            return relation_rows(snapshot, key, Some(instance)).map(Some);
                         }
                         return Ok(None);
                     }
@@ -1632,7 +1687,7 @@ impl Execution<'_> {
                         withheld_membership.push((relation, class));
                         return Ok(Some(vec![]));
                     }
-                    relation_rows(snapshot, key).map(Some)
+                    relation_rows(snapshot, key, Some(instance)).map(Some)
                 })
                 .ok()??;
             rows.extend(
@@ -1642,6 +1697,9 @@ impl Execution<'_> {
                     .map(|row| ConfirmedRow { relation, row }),
             );
         }
+        reader
+            .read(|s| layout::fit_earlier_plan(plan, s, &store, &mut rows))
+            .ok()?;
         if configured || installed.branch.is_some() {
             crate::exec_core::columns::defaults(plan, &mut rows).ok()?;
         } else if !plan.interface.field_scopes.is_empty() {
@@ -1899,7 +1957,7 @@ impl Execution<'_> {
             )
         } else {
             let mut world = client::materialize(&policy, plan, rows, labels, &classes).ok()?;
-            inputs::apply_references(plan, &references, &mut world, labels)?;
+            inputs::apply_references(plan, &references, &did(&actor.0), &mut world, labels)?;
             world.issue_instance = Some(Id::from_bytes(instance));
             for (relation, id) in grouped_labels {
                 let value = labels
@@ -2067,16 +2125,19 @@ impl Execution<'_> {
                         && auth.covers(&core.space_id())
                         && auth.cap().can_read()
                 });
-                for value in classes.values() {
-                    let shape = labels.resolve(value).ok()?;
+                let admitted = |shape: &commonfabric_core_kernel::FactoredLabel| {
                     let label = bindings::portable(shape)?;
                     let own = direct && clearance.allows(shape) && auth.admits_label(&label);
                     let via_person = delegated == Some(person)
                         && permitted.allows(shape)
                         && auth.admits_read_label(&label);
-                    if !own && !via_person {
-                        return None;
-                    }
+                    (own || via_person).then_some(())
+                };
+                for value in classes.values() {
+                    admitted(labels.resolve(value).ok()?)?;
+                }
+                for reference in references.values() {
+                    admitted(&reference.label(&did(&actor.0))?)?;
                 }
                 let fact = commonfabric_core_kernel::Atom::User(did(&person.0));
                 policy.access.facts.push(fact.clone());
