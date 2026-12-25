@@ -347,6 +347,11 @@ struct Machine<'p, 'e, 'k> {
     operands: Option<TimedLabel>,
     overlay: super::Overlay,
     represented_rows: super::RowTable<String>,
+
+    /// Fields of new rows that name who may write them and hold the default
+    /// that the plan declares, because the handler gave no value.
+    defaults: std::collections::BTreeSet<(crate::RowKey, FieldId)>,
+
     handler: Option<HandlerId>,
     handler_inputs: Option<Vec<TimedLabel>>,
     ingress: u64,
@@ -462,6 +467,7 @@ pub(crate) fn execute(
         handler,
         handler_inputs: None,
         represented_rows: Default::default(),
+        defaults: Default::default(),
         ingress,
         ordinals: PlanTable::new(),
         occurrence_ordinal: 0,

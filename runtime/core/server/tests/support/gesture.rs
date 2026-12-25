@@ -750,6 +750,17 @@ impl Harness {
         self.viewers.len() - 1
     }
 
+    /// Opens the page once more and returns the encoded message with the
+    /// server's drawing, as the first delivery of a new core.
+    #[allow(dead_code)]
+    pub(super) async fn drawn(&self, signer: u8) -> Vec<u8> {
+        let (_socket, mut first) =
+            connect_view(self.addr, SPACE, self.hash, signer, true, self.root).await;
+        assert!(first.changes.is_some());
+        first.seq = 1;
+        ServerMessage::First(first).encode().unwrap()
+    }
+
     /// Delivers frames to a viewer until its view passes `done`.
     #[allow(dead_code)]
     pub(super) async fn wait(&mut self, index: usize, done: impl Fn(&View) -> bool) {

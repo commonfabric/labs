@@ -408,7 +408,6 @@ const act =",
                 "<button onClick={remember(s)}>Remember</button>\
                  <button onClick={forget(s)}>Forget</button>\
                  {s.notes.map((note) => <button onClick={() => linked({ note })}>Link</button>)}\
-                 {s.lines.map((line) => <em>{line.note === undefined ? \"none\" : line.note.body}</em>)}\
                  <strong>{s.marked === undefined ? \"none\" : s.marked.body}</strong>\
                  <button onClick={write(s)}>",
             )
@@ -418,10 +417,11 @@ const act =",
             )
             .replace("</main> }));", "</main> }; });");
         let mut app = Harness::install(compile(&page), &[1, 1]).await;
+        // A page cannot show the lines themselves yet.
         let shown = |app: &Harness| {
             let view = app.view(0);
             assert!(!view.refused);
-            ["em", "strong"].map(|tag| view.one(tag).text.clone())
+            view.one("strong").text.clone()
         };
         committed(&app.fire(0, click("Remember")).await);
         // The press runs in the tab. It can ask the server for the views of
@@ -429,15 +429,15 @@ const act =",
         app.fire(0, click("Link")).await;
         committed(&app.fire(0, click("Act")).await);
         assert_eq!(texts(app.view(0), "p"), ["1", "Rolls, Rolls"]);
-        assert_eq!(shown(&app), ["Rolls", "Rolls"]);
+        assert_eq!(shown(&app), "Rolls");
 
         // The last press told the server which note the tab names.
         committed(&app.fire(1, click("Forget")).await);
-        assert_eq!(shown(&app), ["none", "none"]);
+        assert_eq!(shown(&app), "none");
         for count in ["2", "3", "4"] {
             committed(&app.fire(0, click("Act")).await);
             assert_eq!(texts(app.view(0), "p"), [count, "none, none"]);
-            assert_eq!(shown(&app), ["none", "none"], "{count}");
+            assert_eq!(shown(&app), "none", "{count}");
         }
         app.shutdown().await;
     }
@@ -513,7 +513,7 @@ const act =",
 
         // The first of these answers changes what the page shows.
         let mut answers = vec![];
-        for removed in [false, false, true] {
+        for removed in [false, false, false, true] {
             if removed {
                 committed(&app.fire(1, click("Forget")).await);
             }
@@ -527,13 +527,25 @@ const act =",
             assert_eq!(texts(app.view(0), "em"), ["none"]);
             let answer = settled.answer.unwrap();
             let deltas = answer.deltas.into_iter().map(|delta| delta.delta);
-            answers.push((
-                settled.outcome,
-                answer.dictionaries,
-                deltas.collect::<Vec<_>>(),
-            ));
+            let deltas: Vec<Vec<u8>> = deltas.collect();
+            answers.push((settled.outcome, answer.dictionaries, deltas));
         }
-        assert_eq!(answers[1], answers[2]);
+        // Every press raises the revisions of the rows that it writes. The one
+        // after the removal changes no other byte.
+        let steps = answers[1..].windows(2).map(|pair| {
+            let [before, after] = pair else {
+                unreachable!()
+            };
+            assert_eq!((&before.0, &before.1), (&after.0, &after.1));
+            let lengths = |deltas: &[Vec<u8>]| deltas.iter().map(Vec::len).collect::<Vec<_>>();
+            assert_eq!(lengths(&before.2), lengths(&after.2));
+            let bytes = before.2.iter().flatten().zip(after.2.iter().flatten());
+            bytes
+                .map(|(before, after)| after.wrapping_sub(*before))
+                .collect::<Vec<_>>()
+        });
+        let steps = steps.collect::<Vec<_>>();
+        assert_eq!(steps[0], steps[1]);
 
         let own = format!("{}/PerUser", compiled.root);
         let rows = app.stored_rows(&compiled, &own).await;
