@@ -227,6 +227,79 @@ fn mutation(
     assert_rejection(verify_plan(&changed).unwrap_err(), expected);
 }
 
+/// The runtime fills in the declared default of a field that a new row's
+/// record leaves out. Nothing else can use such a record.
+#[test]
+fn a_new_row_can_leave_out_a_field_with_a_default() {
+    let mut plan = fixture();
+    let creation = |record| {
+        instruction(
+            Some(ROW_REF),
+            Operation::RowCreate {
+                relation: RELATION,
+                site: SITE,
+                record,
+            },
+        )
+    };
+    plan.functions[0].effects.creates.insert(RELATION);
+    plan.handlers.get_mut(&HANDLE).unwrap().effects = plan.functions[0].effects.clone();
+    plan.functions[0].body.instructions = vec![
+        instruction(Some(ROW), Operation::RecordNew { fields: vec![] }),
+        creation(ValueId(3)),
+    ];
+    mutation(&plan, OperandType, |plan| {
+        let relation = plan.relations.get_mut(&RELATION).unwrap();
+        relation.fields.get_mut(&FIELD).unwrap().default = None;
+    });
+    mutation(&plan, OperandType, |plan| {
+        let instructions = &mut plan.functions[0].body.instructions;
+        instructions[1] = instruction(Some(ROW), Operation::Copy { value: ValueId(3) });
+        instructions.push(creation(ValueId(4)));
+    });
+
+    // A nested block receives the record too, and can only create the row.
+    let next = |arguments| Exit::Branch {
+        target: Branch {
+            depth: 0,
+            kind: BranchKind::Continue,
+            arguments,
+        },
+    };
+    plan.functions[0].body.instructions[1] = instruction(
+        None,
+        Operation::Loop {
+            initial: vec![ValueId(3), ValueId(0)],
+            body: Box::new(Block {
+                parameters: vec![ROW, ROW],
+                result: None,
+                instructions: vec![creation(ValueId(0))],
+                exit: next(vec![ValueId(0), ValueId(1)]),
+            }),
+        },
+    );
+    let refused = |reason, change: &dyn Fn(&mut Block)| {
+        mutation(&plan, reason, |plan| {
+            let Operation::Loop { body, .. } =
+                &mut plan.functions[0].body.instructions[1].operation
+            else {
+                unreachable!()
+            };
+            change(body);
+        });
+    };
+    refused(OperandType, &|body| {
+        body.instructions = vec![instruction(
+            Some(ROW),
+            Operation::Copy { value: ValueId(0) },
+        )];
+    });
+    // The second parameter was a complete record in the first iteration.
+    refused(LoopSignature, &|body| {
+        body.exit = next(vec![ValueId(0), ValueId(0)]);
+    });
+}
+
 #[test]
 fn t_share_13_rejects_ambiguous_or_missing_role_targets() {
     let mut plan = fixture();
@@ -6819,6 +6892,19 @@ fn exchange_verifies_the_policy_reference_and_bound_code_after_round_trip() {
     mutation(&plan, InvalidPolicy, |p| {
         p.interface.transformations.get_mut(&id).unwrap().symbol = "relay".into()
     });
+
+    // The host's own measurement endorses the operation. A plan cannot.
+    let hash = executable_hash(&plan).unwrap();
+    let mut installed = InstalledPlan::from_executable(plan, hash).unwrap();
+    assert!(!installed.endorses_operations());
+    installed.endorse_operations(hash, &[[0; 32]]).unwrap();
+    assert!(!installed.endorses_operations());
+    installed.endorse_operations(hash, &[binding]).unwrap();
+    assert!(installed.endorses_operations());
+    assert!(installed.verified().endorsed_operation(id).is_some());
+    let other = installed.endorse_operations(PlanHash([0; 32]), &[binding]);
+    assert!(matches!(other, Err(PlanRejection::HashMismatch)));
+    assert!(!installed.endorses_operations());
 }
 
 #[test]

@@ -1525,11 +1525,17 @@ impl Read<'_, '_> {
                     let named;
                     let (handle, array, member) = match source {
                         ArraySource::Member(handle, interface, field, mark) => {
-                            let array = self
-                                .evaluator
-                                .world
+                            let world = self.evaluator.world;
+                            let slot = (*handle, *interface, Some(*field));
+                            let failed = || {
+                                // A list that failed is the reason that its rows have.
+                                let status = world.member_unavailable.get(&slot);
+                                status.filter(|status| status.failed())
+                            };
+                            let array = world
                                 .member_values
-                                .get(&(*handle, *interface, Some(*field)))
+                                .get(&slot)
+                                .or_else(failed)
                                 .ok_or(Refusal::Refused)?;
                             let mut value = array.clone();
                             value.label = self

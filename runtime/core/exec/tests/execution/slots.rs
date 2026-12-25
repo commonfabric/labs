@@ -1465,6 +1465,42 @@ fn a_member_without_a_window_shows_a_text_until_it_has_one() {
     assert_eq!(parent, slot);
 }
 
+/// The text in the slot of a reference goes with the reference, also where the
+/// reference is one to a pattern.
+#[test]
+fn a_reference_that_expires_takes_the_text_of_its_slot_along() {
+    for selection in [Selection::Member, Selection::Dynamic] {
+        let mut first = nested_delivery(selection);
+        let window = first.policy.mounts.as_mut().unwrap().remove(1);
+        first.policy.undrawn.push(views::Undrawn {
+            parent: window.parent,
+            template: window.template,
+            row: window.row,
+            slot: window.slot,
+        });
+        let mut core = BrowserCore::default();
+        core.first(first).unwrap();
+        let shown = core.tick_composed(2000.).unwrap().children;
+        let text = Value::Text("This item is not available.".into());
+        let slot = shown.iter().find_map(|command| match command {
+            Command::Minimum {
+                parent,
+                text: Some(shown),
+            } if *shown.value == text => Some(parent),
+            _ => None,
+        });
+        let slot = slot.expect("the text of the slot");
+        let after = core.tick_composed(3000.).unwrap().children;
+        assert!(
+            after.iter().any(|command| matches!(
+                command,
+                Command::Minimum { parent, text: None } if parent == slot
+            )),
+            "{after:?}"
+        );
+    }
+}
+
 #[test]
 fn removing_a_provider_also_disposes_its_scalar_slots() {
     let mut first = nested_delivery(Selection::Dynamic);
