@@ -1027,6 +1027,7 @@ tagged! {
         84 => ArraySplice { [array: ValueId, start: ValueId, delete: ValueId] insert: Vec<ValueId> },
         85 => ArrayReverse { [array: ValueId] },
         86 => ArrayFill { [array: ValueId, value: ValueId, start: ValueId] end: Option<ValueId> },
+        // `compare` takes two elements, and then the captures.
         87 => ArraySort { [array: ValueId, compare: FunctionId] captures: Vec<ValueId> },
         88 => MapClear { [map: ValueId] },
         89 => SetClear { [set: ValueId] },
