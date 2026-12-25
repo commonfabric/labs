@@ -1,7 +1,7 @@
 //! Adds stored columns without rewriting the rows that predate them.
 
 use super::{Database, Error, Result, Row, Snapshot, from_bytes, rows, to_bytes};
-use crate::schema::{RelationKey, Schema, Value, table};
+use crate::schema::{Column, Index, RelationKey, Schema, Value, index_id, index_name, table};
 use commonfabric_core_ir::plan::{ExecutablePlan, IntegrityExpr, PolicyDef, RelationId};
 use rusqlite::params;
 use std::collections::BTreeMap;
@@ -271,5 +271,28 @@ impl LaterColumns<'_> {
             row.fields.insert(id, value.clone());
             row.field_labels.insert(id, 0);
         }
+        // The log keeps a label for each column that the row had. A column
+        // without a value needs none once the table has lost it. A value
+        // stays, so that the history refuses the row.
+        let fields = &row.fields;
+        let kept = |id: &u32| self.is_stored(*id) || fields.contains_key(id);
+        row.field_labels.retain(|id, _| kept(id));
+        row.reference_labels.retain(|id, _| kept(id));
+    }
+
+    /// The indexes for which a stored row has an entry.
+    pub(crate) fn indexes(&self) -> impl Iterator<Item = Index> {
+        self.schema.indexes.keys().map(|name| index_id(name))
+    }
+
+    /// The columns by which the table orders one of its indexes. The version
+    /// that wrote a row can order an index with the same ID by others.
+    pub(crate) fn index_keys(&self, index: Index) -> impl Iterator<Item = u32> {
+        let access = self.schema.indexes.get(&index_name(index));
+        let keys = access.into_iter().flat_map(|access| &access.keys);
+        keys.filter_map(|(column, _)| match *column {
+            Column::Field(id) => Some(id),
+            _ => None,
+        })
     }
 }
