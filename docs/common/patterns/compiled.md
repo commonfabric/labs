@@ -1048,8 +1048,10 @@ therefore finds the list of the tab empty. Write two expressions, as in
 into the row when a handler adds it. The list is empty too in a row that a view
 draws for a stored one, and in the view of an embedded pattern. In a view that
 also reads stored rows, a list with one row that cannot be computed shows no
-rows, and `isUnavailable` does not report it. The compiler does not report these
-cases. For them, keep the list in a `PerUser` field.
+rows, and `isUnavailable` does not report it. The compiler has a notice
+(CLIENT-142) for a list drawn from both kinds of rows and for a list that an
+embedded pattern gets as an input, and not for the other cases. For all of them,
+keep the list in a `PerUser` field.
 
 A field of a list row can have its own scope, as in
 `items: Default<{ name: string; mine: PerUser<Default<string, "">> }[], []>`. A

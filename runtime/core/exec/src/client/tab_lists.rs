@@ -140,16 +140,17 @@ fn relations(value: &Datum, named: &mut Vec<RelationId>) {
 }
 
 /// Collects the lists that a handler can read, and the lists of the rows that
-/// the tab's fields in `observed` name. The fields of their rows leave
-/// `declared`, and the reads of them join `observed`.
+/// its `arguments` or the tab's fields in `observed` name. The fields of their
+/// rows leave `declared`, and the reads of them join `observed`.
 ///
 /// The message has no labels. A list with a value that is not public therefore
 /// stays in the browser, and the server refuses a handler that reads it.
 #[cfg_attr(target_arch = "wasm32", inline(never))]
-pub(super) fn collect(
+pub(super) fn collect<'a>(
     evaluator: &Evaluator,
     policy: &BrowserPolicy,
     handler: Option<HandlerId>,
+    arguments: impl Iterator<Item = &'a Datum>,
     declared: &mut PlanKeys<FieldUse>,
     observed: &mut Observations,
     labels: &mut LabelDictionary,
@@ -167,7 +168,7 @@ pub(super) fn collect(
     if let Some(def) = handler.and_then(|id| plan.handlers.get(&id)) {
         pending.extend(&def.effects.reads.relations);
     }
-    for value in observed.fields.values() {
+    for value in observed.fields.values().chain(arguments) {
         relations(value, &mut pending);
     }
     let mut lists = TabLists::new();

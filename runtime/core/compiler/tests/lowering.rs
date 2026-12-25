@@ -15021,3 +15021,6 @@ mod loops;
 
 #[path = "lowering/statements.rs"]
 mod statements;
+
+#[path = "lowering/tab_lists.rs"]
+mod tab_lists;

@@ -16,10 +16,11 @@ const add = handler<{ name: string }, State>(({ name }, s) => { s.guests.push({ 
 const invite = handler<{ guest: Guest }, State>(({ guest }) => { guest.invited = !guest.invited; });
 const drop = handler<{ guest: Guest }, State>(({ guest }, s) => { s.guests.remove(guest); });
 const save = handler<{ guest: Guest }, State>(({ guest }, s) => { s.topics.push({ title: guest.name }); });
+const take = handler<{ guest: Guest }, State>(({ guest }, s) => { s.count = 3; s.guests.remove(guest); });
 const file = handler<void, State>((_, s) => { s.topics.push({ title: "Lunch" }); });
 const raise = handler<void, State>((_, s) => { s.count = s.count + 5; });
 export default pattern((s: PatternState<State>) => {
-  const added = add(s), invited = invite(s), dropped = drop(s), saved = save(s);
+  const added = add(s), invited = invite(s), dropped = drop(s), saved = save(s), taken = take(s);
   const longest = Math.max(...s.topics.map((topic) => topic.title.length));
   const names = s.guests.map((guest) => guest.name).join("");
   return { [UI]: <main>
@@ -47,7 +48,8 @@ const ROWS: &str = r#"{s.guests.map((guest) => <p>
   <button onClick={() => invited({ guest })}>Invite {guest.name}</button>
   <button onClick={() => dropped({ guest })}>Drop {guest.name}</button>
   <button onClick={() => saved({ guest })}>Save {guest.name}</button>
-</p>)}{s.topics.map((topic) => <i>{topic.title}</i>)}"#;
+  <button onClick={() => taken({ guest })}>Take {guest.name}</button>
+</p>)}<em>{s.count}</em>{s.topics.map((topic) => <i>{topic.title}</i>)}"#;
 
 fn buttons(view: &View, name: &str) -> usize {
     view.all("button")
@@ -77,6 +79,9 @@ async fn a_page_draws_the_rows_of_a_list_of_the_tab() {
         assert_eq!(buttons(app.view(0), "Invite Ana"), 0);
         let shown = texts(app.view(0), "p").concat();
         assert!(shown.contains("Ben is invited"), "{shown}");
+        app.fire(0, click("Take Ben")).await;
+        assert_eq!(app.view(0).one("em").text, "3");
+        assert_eq!(app.view(0).all("p").count(), 0);
         app.shutdown().await;
     }
 }

@@ -1757,6 +1757,7 @@ impl BrowserCore {
                 &evaluator,
                 &policy,
                 handler,
+                fields.values(),
                 &mut session_fields,
                 &mut observed,
                 &mut self.labels,
@@ -1923,7 +1924,13 @@ impl BrowserCore {
                 // owning_row. An item review signs its rendered row even
                 // when the projection omits the row from local storage.
                 // The server checks the write destination separately.
+                // The server does not have a row of a tab's list. The handler
+                // finds it in the lists that the event states.
                 owning_row: row
+                    .filter(|r| {
+                        let key = world.rows.keys().find(|key| key.id == r.id);
+                        key.is_none_or(|key| !tab_lists::is_list(&verified, &policy, key.relation))
+                    })
                     .filter(|r| {
                         if root_event
                             && matches!(binding.target, EventBindingTarget::Reviewed { .. })
