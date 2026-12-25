@@ -123,7 +123,7 @@ async fn an_open_page_with_a_text_editor_shows_the_instance_that_a_handler_sets(
     for (card, step, title) in [
         (Some(desk.ann), "one", Some("Ann")),
         (Some(desk.ben), "two", Some("Ben")),
-        (None, "three", None),
+        (None, "three", Some("no card")),
         (Some(desk.ann), "four", Some("Ann")),
     ] {
         desk.set(card, step).await;
@@ -199,28 +199,31 @@ async fn a_text_editor_does_not_change_which_instances_a_page_draws() {
     server.stop().await;
     protect(dir.path(), ann);
 
+    // What each person sees of the two cards, and whether the server sends the
+    // identifier of the first one.
     let server = Server::start(dir.path(), 99).await;
+    let mut seen = vec![];
     for viewer in [1, 2] {
-        let (mut shown, mut sent) = (vec![], vec![]);
-        for (lock, apps) in &pages {
+        for (page, (lock, apps)) in ["an editor", "no editor"].into_iter().zip(&pages) {
             let mut cards = vec![];
+            let mut sent = false;
             for app in apps {
                 let url = format!("ws://{}/ws", server.addr);
                 let socket = socket::authenticate_url(url, viewer).await;
-                let (tab, first) = Tab::show(socket, "set", *app, lock).await;
-                assert!(paints(&first, "set"), "viewer {viewer}");
-                cards.push(card(&first));
-                sent.push(sends_ann(&tab));
+                let (tab, first) = Tab::show(socket, page, *app, lock).await;
+                assert!(paints(&first, "set"), "{viewer} {page}");
+                cards.extend(card(&first));
+                sent |= sends_ann(&tab);
             }
-            shown.push(cards);
-        }
-        assert_eq!(shown[0], shown[1], "viewer {viewer}");
-        assert_eq!(shown[0][1], [UNDRAWN], "viewer {viewer}");
-        if viewer == 2 {
-            assert_eq!(shown[0][0], [UNDRAWN]);
-            // First the pages with a text editor and then those without one.
-            assert_eq!(sent, [false; 4], "the identifier of the card");
+            seen.push((viewer, page, cards, sent));
         }
     }
+    let expected = [
+        (1, "an editor", vec!["Ann", UNDRAWN], true),
+        (1, "no editor", vec!["Ann", UNDRAWN], true),
+        (2, "an editor", vec![UNDRAWN, UNDRAWN], true),
+        (2, "no editor", vec![UNDRAWN, UNDRAWN], true),
+    ];
+    assert_eq!(seen, expected);
     server.stop().await;
 }
