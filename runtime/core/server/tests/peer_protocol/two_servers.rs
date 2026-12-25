@@ -648,7 +648,7 @@ async fn a_view_follows_an_instance_of_its_viewers_home_to_another_server() {
     pair.stop().await;
 }
 
-/// A card wishes for the home, which is idle when it moves. The view that lists
+/// A card wishes for the home. The view that lists
 /// the card keeps the name. A view that lists an instance of the home follows it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_view_keeps_what_a_card_of_its_own_space_wished() {
@@ -671,7 +671,6 @@ async fn a_view_keeps_what_a_card_of_its_own_space_wished() {
     drop(owner);
 
     pair.cluster.route(own.space(), Route::Parked);
-    pair.consumer.spaces.park_idle(Duration::ZERO).unwrap();
     carry(&own, &pair.consumer, &pair.source).await;
     assert_eq!(follows.shows("syncing").await, NOTHING);
     open_on(&mut own, &pair.consumer, &pair.source, 2).await;

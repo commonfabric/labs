@@ -6914,6 +6914,39 @@ pub(super) mod tests {
         Ok(())
     }
 
+    /// A home without subscribers leaves the registry of open spaces. When the
+    /// server closes it after that, a view that reads it still has to learn that
+    /// the home is on its way to another server.
+    #[tokio::test]
+    async fn a_home_that_closes_while_it_is_idle_is_away() -> HostResult<()> {
+        use crate::interconnect::GateTable;
+
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _out) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(4),
+            ..Default::default()
+        };
+        let gate = Arc::new(GateTable::default());
+        let directory = super::super::Directory::gated(dir.path(), policy, Some(gate.clone()))?;
+        let shared = &directory.shared;
+        for (seed, away) in [(2, true), (15, false)] {
+            let space = SigningKey::from_seed(&[seed; 32]).did().digest();
+            let name = crate::auth::did(&space);
+            gate.open(&name, 1);
+            create_seeded(&directory, &peer, seed)?;
+            assert_eq!(shared.hosts_home(space), away, "{seed}");
+            assert_eq!(directory.park_idle(std::time::Duration::ZERO)?, 1, "{seed}");
+            assert!(!shared.homes.is_away(space), "{seed}");
+            gate.seal(&name);
+            shared.evict(space).await?;
+            assert_eq!(shared.homes.is_away(space), away, "{seed}");
+        }
+        directory.shutdown().await;
+        Ok(())
+    }
+
     /// On restart in the mounted layout, `recover_rules` must wait for the
     /// gate before calling `current_cut` instead of opening unmounted space
     /// files and poisoning `failed_effects`; and evicting or reopening a space
