@@ -1,0 +1,28 @@
+# Tests of a branch. Nothing is deployed. The branch is deleted afterwards.
+name: Check of the text index (tests only, not a release)
+
+on:
+  push:
+    branches: [claude/check-search-hits]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-search-hits
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test
+        working-directory: runtime/core
+        run: |
+          set +e; failed=0
+          bash ../../hits-check2.sh || failed=1
+          exit $failed
