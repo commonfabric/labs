@@ -138,7 +138,12 @@ fn an_event_has_the_labels_of_the_values_in_its_key() {
 /// the key before and after the event, also if the stored answer is public.
 #[test]
 fn the_answer_of_once_has_the_labels_of_the_values_in_its_key() {
-    for key in ["t.text", "{ rank: t.rank, text: t.text }"] {
+    for key in [
+        "t.text",
+        "{ rank: t.rank, text: t.text }",
+        "t.rank > 9 ? undefined : t.text",
+        "{ rank: t.rank, text: t.rank > 9 ? undefined : t.text }",
+    ] {
         let list = format!(
             r#"{{ send, list: s.tasks.map((t) => ({{ v: once(send, {{ note: "x" }}, {key}).pending }})) }}"#
         );
@@ -153,14 +158,18 @@ fn the_answer_of_once_has_the_labels_of_the_values_in_its_key() {
                 .map(|row| {
                     let label = row.record.joined_label(&mut tasks.labels).unwrap();
                     let answer = row.fields().unwrap().values().next().unwrap();
-                    (label != public, format!("{:?}", answer.value))
+                    // The list holds a record with the answer in it.
+                    let Value::Record(answer) = &*answer.value else {
+                        panic!("{key}: {answer:?}")
+                    };
+                    let answer = answer.values().next().unwrap();
+                    (label != public, (*answer.value).clone())
                 })
                 .collect();
             let hidden: Vec<_> = seen.iter().map(|(hidden, _)| *hidden).collect();
             assert_eq!(hidden, [false, true, false, false], "{key}: {seen:?}");
-            let answers = seen
-                .iter()
-                .filter(|(_, v)| *v == format!("Bool({pending})"));
+            let answers = seen.iter().map(|(_, answer)| answer);
+            let answers = answers.filter(|a| matches!(a, Value::Bool(b) if *b == pending));
             assert_eq!(answers.count(), 4, "{key} {pending}: {seen:?}");
             let mut rules = tasks.plan.rules.iter();
             let sends = |rule: &RuleDef| !matches!(rule.trigger, RuleTrigger::Demand { .. });
