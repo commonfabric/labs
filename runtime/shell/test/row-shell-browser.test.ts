@@ -679,6 +679,78 @@ describe("directory instances", { ignore: unavailable }, () => {
       },
     );
   });
+  it("shows no error of a recovery that a newer one replaced (T-CONN-10)", async () => {
+    await exerciseInstance(
+      new URL("./session-list.fixture.tsx", import.meta.url),
+      async (page) => {
+        const input = page.locator("cf-input input");
+        await input.waitFor();
+        const instance = page.url().split("cfrow1:")[1];
+        const socket = new URL("/ws", page.url());
+        socket.protocol = "ws:";
+        let state: "open" | "losing" | "lost" | "refused" = "open";
+        let lost = 0;
+        await page.routeWebSocket(socket.href, (route) => {
+          const server = route.connectToServer();
+          const drawing = state === "refused";
+          let open = true;
+          const lose = () => {
+            open = false;
+            lost++;
+            route.close();
+            server.close();
+          };
+          route.onMessage((message) => {
+            if (!open) return;
+            if (
+              state === "losing" && sentEvent(message)?.instance === instance
+            ) {
+              state = "lost";
+              return lose();
+            }
+            // The page draws itself again when the server refuses the view
+            // that it moves to the new connection.
+            const request = state === "lost" && viewRequest(message);
+            if (request && request.instance === instance) {
+              state = "refused";
+              route.send(Buffer.from(encodeMessage({
+                kind: "refusal",
+                seq: 1n,
+                subId: request.subId,
+                requestId: request.requestId,
+                reason: "refused",
+              })));
+              return;
+            }
+            // The connection that draws it is lost at its first message
+            // after the handshake.
+            const kind = Number(message[5]);
+            if (drawing && state === "refused" && (kind < 13 || kind > 19)) {
+              state = "open";
+              return lose();
+            }
+            server.send(message);
+          });
+          server.onMessage((message) => {
+            if (open) route.send(message);
+          });
+        });
+        await page.reload();
+        await input.pressSequentially("Milk");
+        await page.locator('span:text-is("Milk")').waitFor();
+        await settled(page);
+        state = "losing";
+        await page.getByRole("button", { name: "Add item" }).click();
+        const milk = page.locator('p:text-is("Milk")');
+        await milk.waitFor();
+        await settled(page);
+        expect(lost).toBe(2);
+        expect(await milk.count()).toBe(1);
+        // Everything that the page shows is in the frame that it drew last.
+        expect(await page.locator("body > p").allTextContents()).toEqual([]);
+      },
+    );
+  });
   for (const stored of [true, false]) {
     it(`stays ended when its connection closes after the page could not be drawn again, and ${stored ? "keeps" : "names"} the unanswered action (T-CONN-10)`, async () => {
       await exerciseInstance(

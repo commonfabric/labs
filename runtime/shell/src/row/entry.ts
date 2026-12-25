@@ -515,11 +515,13 @@ async function browserRuntime(
       }
       const recovery = ++recoveries;
       reconnect().catch(async (error) => {
-        // A newer connection decides what the page shows, unless this
-        // recovery opened it and could not draw the page.
+        // A newer recovery decides what the page shows.
+        if (recovery !== recoveries) return;
+        // So does a newer connection, unless this recovery opened it and
+        // could not draw the page.
         const { readyState } = primary.socket;
         if (
-          recovery !== recoveries || stopped || ending ||
+          stopped || ending ||
           primary.socket !== socket &&
             (panels || readyState >= WebSocket.CLOSING)
         ) return report(error);
