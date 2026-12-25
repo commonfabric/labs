@@ -1311,6 +1311,11 @@ impl Subscription {
         } else {
             plan.views[&request.view].template.is_some()
         };
+        eprintln!(
+            "TEMPORARY directory read: browser {browser} project {project} view {:?} page {}",
+            request.view,
+            projection.page.is_some()
+        );
         let mut image = if let Some(inputs) = projection.page.take() {
             let installed = installed.checked()?;
             let identity = live.application.identity.clone();
@@ -1416,6 +1421,7 @@ impl Subscription {
                 .mounted
                 .image(live, request, &eval, &display, labels, project, None)?
                 .inspect_err(|&error| {
+                    eprintln!("TEMPORARY image failed {error:?}");
                     *failure = Some((error, error.visible(world, &display, labels)))
                 })
                 .ok()?;
@@ -1450,6 +1456,7 @@ impl Subscription {
                 if delta && !dependencies.is_disjoint(&live.application.busy_sources.borrow()) {
                     return None;
                 }
+                eprintln!("TEMPORARY collected {}", collected.is_some());
                 collected?;
             }
             if browser {
@@ -1458,8 +1465,10 @@ impl Subscription {
                 } else {
                     views::check
                 };
+                eprintln!("TEMPORARY image {image:?}");
                 check(eval, request, display, &image, labels)
                     .inspect_err(|&cause| {
+                        eprintln!("TEMPORARY check failed {cause:?}");
                         *failure = Some((ReadFailure { cause, bound: None }, false))
                     })
                     .ok()?;

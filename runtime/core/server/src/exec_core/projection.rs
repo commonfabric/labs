@@ -833,6 +833,11 @@ impl Read<'_> {
                         // Where the server draws the parts, it finds the plan
                         // of each instance and marks one that it cannot draw.
                         // Otherwise the browser does, unless its build is older.
+                        eprintln!(
+                            "TEMPORARY queue engine: view {id:?} project {} marks {}",
+                            demand.project_children,
+                            self.marks_undrawn()
+                        );
                         if !demand.member_interfaces.is_empty()
                             && !demand.project_children
                             && !self.marks_undrawn()

@@ -726,6 +726,10 @@ impl Peer {
         request: &Request,
         bound: Option<(crate::protocol::call::Limit, u64)>,
     ) {
+        eprintln!(
+            "TEMPORARY refused {bound:?} at {}",
+            std::backtrace::Backtrace::force_capture()
+        );
         self.refuse_with(
             request,
             match bound {
