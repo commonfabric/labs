@@ -1249,10 +1249,12 @@ collaboration were compared against the real-time targets:
     §6.4.4 says that a click is for an immediate action, and that an intent
     which lasts longer is shown and can be cancelled. A click that a broken
     connection held back for ten minutes is not something the person still
-    expects. The section names 5 seconds for a short intent. That is
-    the life of the intent itself, which the server makes and consumes within
-    one transaction. The way of the press to the server comes before it and
-    takes longer on a slow network, so it has the limit of the other way.
+    expects. The time counts from the press, also if the press had to wait in
+    the page for the answer to the typing before it (CLIENT-65). The section
+    names 5 seconds for a short intent. This rule reads them as the life of the
+    intent itself, which the server makes and consumes within one transaction.
+    The way of the press to the server comes before it and takes longer on a
+    slow network, so it has the limit of the other way.
 
   The device states when the person pressed (`created_at_ms`), and its clock
   can be wrong by minutes. Each `subscribe`, and an `open` that asks for a
@@ -1260,10 +1262,10 @@ collaboration were compared against the real-time targets:
   it is sent. The server notes how far its own clock is ahead of it, and reads
   the time of the press by that. An error of the clock is in both times and has
   no effect. The clock is the wall clock, which goes on while the device
-  sleeps. If it is set back by more than the limit, one press is refused, the
-  page subscribes again, and the next one is accepted. If it is set forward, or
-  if the `subscribe` was slow, the limit is longer by as much. A page that was
-  loaded before `subscribe` had this field states no time. Its press counts as
+  sleeps. If it is set back while a page is open, the limit is shorter by as
+  much. A press that is refused for that makes the page subscribe again, and the
+  next one is accepted. If it is set forward, or if the `subscribe` was slow,
+  the limit is longer by as much. A page that was loaded before `subscribe` had this field states no time. Its press counts as
   made when the delivery was sent, which was the rule before. That can go when
   no such page can connect any longer.
 

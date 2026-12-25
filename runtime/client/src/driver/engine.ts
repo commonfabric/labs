@@ -285,7 +285,7 @@ export class EngineView {
   #initial?: number;
   #early?: Bytes[];
 
-  /** The opening subscription, encoded so that it can be sent again. */
+  /** The opening subscription, kept so that it can be sent again. */
   #subscribe?: SubscribeMessage;
 
   /** The server's delay is over, and the subscription is not sent again yet. */

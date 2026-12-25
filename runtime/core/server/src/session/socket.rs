@@ -209,13 +209,7 @@ fn authenticate(
                     .iter()
                     .any(|name| name == session::FIRST_VIEW) =>
         {
-            Some(first_view::First {
-                request: Resolve::first_view(address).ok_or_else(invalid)?.into(),
-                sent_at_ms: fields[16]
-                    .map(crate::protocol::request_time)
-                    .transpose()
-                    .map_err(|_| invalid())?,
-            })
+            Some(first_view::First::new(address, fields[16]).ok_or_else(invalid)?)
         }
         Some(_) => return Err(invalid()),
         None => None,
@@ -1726,8 +1720,8 @@ async fn run(
                                 waiting = Some(event.client_event_id.clone());
                             }
                             lease.live()?;
-                            if let Request::View(m,_) = &request {
-                                routing.peer.verified.renders.lock().map_err(|_|Closing::Restart)?.request(m, extensions.branch.is_none(), extensions.sent_at_ms, crate::lifecycle::now());
+                            if let Request::View(m,options) = &request {
+                                routing.peer.verified.renders.lock().map_err(|_|Closing::Restart)?.request(m, extensions.branch.is_none(), options.sent_at_ms, crate::lifecycle::now());
                             }
                             match &request{
                                 Request::Resolve(m,Some(address)) if lease.signed && address.tokens().is_empty() && Resolve::requests_coordinates(&bytes) => {

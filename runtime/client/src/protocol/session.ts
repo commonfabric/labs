@@ -66,7 +66,7 @@ export type Open =
 
     client?: { name: string; build: string };
   }
-  & ({ clientKind: "row"; firstView?: never } | {
+  & ({ clientKind: "row"; firstView?: never; sentAtMs?: never } | {
     clientKind: "engine";
     core: CoreSupport;
     /** Canonical UI address requested with an engine proof. */

@@ -2064,6 +2064,7 @@ describe("row-assets", () => {
       let homeDid = "";
       const lookups = new Map<string, number>();
       const requested: (string | undefined)[] = [];
+      const times: string[] = [];
       const beforeFirst: number[][] = [];
       page.on("websocket", (socket) => {
         let pending = true;
@@ -2082,6 +2083,7 @@ describe("row-assets", () => {
             if (proof.kind === "open") {
               clients.push(proof.clientKind);
               requested.push(proof.firstView);
+              times.push(typeof proof.sentAtMs);
               // The delegation travels without its issuer's key, which the
               // `open` holds in `keys`.
               homeDid = decodeDetachedDelegation(
@@ -2138,6 +2140,7 @@ describe("row-assets", () => {
       await listing.waitFor();
       expect(clients).toEqual(["engine"]);
       expect(requested).toEqual([room, room]);
+      expect(times).toEqual(["number", "number"]);
       // Both enrollment and reload receive the pattern before any Home request.
       expect(beforeFirst).toEqual([[14], [14]]);
       expect(homeDid).not.toBe(did);
