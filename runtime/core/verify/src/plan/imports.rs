@@ -1,6 +1,7 @@
 //! Checks the types of bindings across separately interned plan schemas.
 
 use super::{reasons::*, schema::scan_work, *};
+use crate::upgrade::{Arguments, accepts_arguments};
 
 impl<'a> Schema<'a> {
     pub fn imported(&self, hash: PlanHash) -> Check<&'a ExecutablePlan> {
@@ -759,12 +760,12 @@ impl PlanSchema<'_> {
                     .filter(|v| v.name.accepts(&expected.name)),
             )?
             .ok_or(UnknownVerb(verb))?;
-            let export = named(
+            let (&exported, export) = named(
                 provider
                     .interface
                     .verbs
-                    .values()
-                    .filter(|v| v.name.accepts(&declared.name)),
+                    .iter()
+                    .filter(|(_, v)| v.name.accepts(&declared.name)),
             )?
             .ok_or(UnknownVerb(verb))?;
             require(
@@ -783,13 +784,11 @@ impl PlanSchema<'_> {
                     InvalidPolicy,
                 )?;
             }
+            let sent = Arguments::required(self, interface, verb).ok_or(UnknownVerb(verb))?;
+            let received = Arguments::exported(provider, exported).ok_or(UnknownVerb(exported))?;
             require(
-                crate::upgrade::accepts_arguments(
-                    self,
-                    expected.argument_row_type,
-                    provider,
-                    export.argument_row_type,
-                ) && compatible(&budget, self.plan, expected.result, provider, export.result)?,
+                accepts_arguments(self, sent, provider, received)
+                    && compatible(&budget, self.plan, expected.result, provider, export.result)?,
                 InvalidBinding,
             )?;
             Ok(export.handler)
