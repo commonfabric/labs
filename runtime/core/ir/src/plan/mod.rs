@@ -938,10 +938,11 @@ impl ExecutablePlan {
     /// Whether a write to the field depends on the value that it replaces.
     ///
     /// An edit of a collaborative text tells something of the text before it.
-    /// If the declared readers of a shared field name the acting person, the
-    /// value can belong to somebody else, and the declaration does not tell the
-    /// writer who finds it gone. Every other write names its readers by itself:
-    /// whoever may read the replaced value may read what the field declares.
+    /// If the declared readers of a shared field or of its rows name the acting
+    /// person, also as a limit for a list, the value can belong to somebody else,
+    /// and the declaration does not tell the writer who finds it gone. Every other
+    /// write names its readers by itself: whoever may read the replaced value may
+    /// read what the field declares.
     pub fn observes_replaced(&self, relation: RelationId, field: FieldId) -> bool {
         let definition = self.relations.get(&relation);
         let written = definition.and_then(|d| Some((d, d.fields.get(&field)?)));
@@ -957,6 +958,7 @@ impl ExecutablePlan {
         let declared = [
             definition.policies.existence,
             definition.policies.declared_floor,
+            definition.policies.write_ceiling,
             column.floor,
         ];
         column.storage == StorageClass::CollaborativeText

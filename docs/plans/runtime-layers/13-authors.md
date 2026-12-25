@@ -96,7 +96,10 @@ An ordinary pattern needs only these declarations:
    and the field into each field; `write_field` does the latter. They take it
    from `world.policies`, not from `world.existence`, where the server also
    joins labels of rows that this person may not know
-   (`application/mod.rs:1913`). The same goes into
+   (`application/mod.rs:1913`). A stored value then names its own readers, so
+   `observes_replaced` (`ir/src/plan/mod.rs`) no longer looks at the declared
+   readers. It keeps `Text`, and a list whose `write_ceiling` names the acting
+   person. The same goes into
    `reference/src/plan_exec/machine/state.rs` and the initial rows
    (`server/src/exec_core/seed.rs`, `workloads/src/pattern_test/setup.rs`).
    - _The person_ is `Machine::principal()`, whose session it is: Ada for their

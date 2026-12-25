@@ -2127,6 +2127,7 @@ fn a_write_observes_a_replaced_text_and_another_persons_value() {
     relation.scope = Scope::PerSpace;
     relation.policies.existence = None;
     relation.policies.declared_floor = None;
+    relation.policies.write_ceiling = None;
     let mut observes = |floor, storage, scope: Option<Scope>| {
         let relation = plan.relations.get_mut(&RELATION).unwrap();
         let field = relation.fields.get_mut(&FIELD).unwrap();
@@ -2150,6 +2151,18 @@ fn a_write_observes_a_replaced_text_and_another_persons_value() {
     let own = Some(Scope::PerUser);
     assert!(!observes(Some(personal), StorageClass::Column, own));
     assert!(plan.observes_replaced(RelationId(99), FIELD));
+
+    // The readers of the rows count as those of the field do.
+    plan.interface.field_scopes.clear();
+    for part in 0..4 {
+        let relation = plan.relations.get_mut(&RELATION).unwrap();
+        relation.fields.get_mut(&FIELD).unwrap().floor = None;
+        let policies = &mut relation.policies;
+        policies.existence = (part == 1).then_some(personal);
+        policies.declared_floor = (part == 2).then_some(personal);
+        policies.write_ceiling = (part == 3).then_some(personal);
+        assert_eq!(plan.observes_replaced(RELATION, FIELD), part > 0, "{part}");
+    }
 }
 
 /// A plan whose last constant is the shape of

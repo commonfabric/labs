@@ -2001,6 +2001,89 @@ export const Page = pattern((s:PatternState<State>)=>({
     server.stop().await;
 }
 
+/// A write still depends on the value that it replaces if that value can belong to
+/// another person, and if it is a collaborative text.
+#[tokio::test]
+async fn a_replaced_text_or_value_of_another_person_limits_a_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut ana, space) = setup(&server).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Writer);
+    commit(&mut ana, space, 10, grant).await;
+    let source = r#"
+import {handler, pattern, UI, type Confidential, type CurrentPrincipal, type Default,
+    type MaxConfidentiality, type PatternState, type PerUser, type Text}
+    from "@commonfabric/pattern-language";
+type Person<P> = {type: "https://commonfabric.org/cfc/atom/User"; subject: P};
+type Mine = readonly [Person<CurrentPrincipal>];
+type Notes = Default<{note: string}[], []>;
+type State = {
+    mine: PerUser<Confidential<Default<string, "my own">, Mine>>;
+    declared: Default<{note: Confidential<string, Mine>}[], []>;
+    limited: MaxConfidentiality<Notes, Mine>;
+    body: Confidential<Default<Text, "">, readonly [Person<"ANA">]>;
+    title: Default<string, "first title">;
+};
+const fill = handler<void, State>((_, s) => {
+    s.declared.push({note: "new"});
+    s.limited.push({note: "new"});
+});
+const keepDeclared = handler<void, State>((_, s) => { for (const i of s.declared) i.note = s.mine; });
+const keepLimited = handler<void, State>((_, s) => { for (const i of s.limited) i.note = s.mine; });
+const keepText = handler<void, State>((_, s) => { s.body = s.mine; });
+const wipeDeclared = handler<void, State>((_, s) => { for (const i of s.declared) i.note = ""; });
+const wipeLimited = handler<void, State>((_, s) => { for (const i of s.limited) i.note = ""; });
+const rewrite = handler<void, State>((_, s) => { s.body = "new"; s.title = "with the text"; });
+const rename = handler<void, State>((_, s) => { s.title = "second title"; });
+export const Page = pattern((s: PatternState<State>) => ({
+    fill: fill(s), keepDeclared: keepDeclared(s), keepLimited: keepLimited(s), keepText: keepText(s),
+    wipeDeclared: wipeDeclared(s), wipeLimited: wipeLimited(s),
+    rewrite: rewrite(s), rename: rename(s), title: s.title,
+    inDeclared: s.declared.map(i => ({note: i.note})),
+    inLimited: s.limited.map(i => ({note: i.note})), [UI]: <p>{s.title}</p>
+}));
+"#
+    .replace("ANA", &did(&id(1)));
+    let page = pattern(&mut ana, space, &source, 1).await;
+    let app = instance(&mut ana, space, &page, 2, &[]).await;
+    for (verb, nonce) in [
+        ("fill", 3),
+        ("keepDeclared", 4),
+        ("keepLimited", 5),
+        ("keepText", 6),
+        ("rename", 7),
+    ] {
+        invoke_unit(&mut ana, app, verb, nonce).await;
+    }
+    let mut ben = server.connect(2).await;
+    for (verb, nonce, list) in [
+        ("wipeDeclared", 11, "inDeclared"),
+        ("wipeLimited", 12, "inLimited"),
+    ] {
+        let event = unit_event(&mut ben, app, verb, nonce).await;
+        let reply = invoke(&mut ben, event).await;
+        let written = match &reply.replies[0].kind {
+            Outcome::Committed { .. } => true,
+            Outcome::Receipt(r) => matches!(r.disposition, Disposition::Committed { .. }),
+            _ => false,
+        };
+        assert!(!written, "{verb}: {reply:?}");
+        let list = page.views.active[&format!("entry#Page.{list}")];
+        let kept = rows(&mut ana, app, list, None).await;
+        assert!(holds(&kept, "my own"), "{verb}");
+    }
+    let event = unit_event(&mut ana, app, "rewrite", 13).await;
+    let reply = invoke(&mut ana, event).await;
+    let class = refused(&reply.replies[0].kind);
+    assert_eq!(class, Some(ReasonClass::Policy), "{reply:?}");
+    let title = page.views.active["entry#Page.title"];
+    assert!(holds(
+        &rows(&mut ben, app, title, None).await,
+        "second title"
+    ));
+    server.stop().await;
+}
+
 /// A rule runs for a person who has no session, and an event on a branch stores
 /// no value for a person or a session. A new row can have only the default
 /// there.

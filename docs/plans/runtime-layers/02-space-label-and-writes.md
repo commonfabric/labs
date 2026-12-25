@@ -207,27 +207,6 @@ upgrade (SEARCH-17). _Tests:_ `store/tests/sequencer.rs`: an event that copies
 100 texts of 1 MiB, all of them stored before, into a searched field is stored,
 and the search finds them. +250 −50. Depends on nothing.
 
-**5b. A replaced value does not limit the other writes.** A handler that sets
-the title and the private price of an existing item is refused with `policy`,
-even with two constants. Adding a new item with both works. `commit` in both
-copies of the machine joins the label of the old price (`previous_field_label`)
-into every write of the event. That is not needed. `commit` also refuses each
-write whose label does not fit the declared label of its field and row
-(`readable_at`), so whoever sees that the price changed may know what decided
-it. Change 1 of plan 13 stops the join for fields whose readers name the acting
-person. Do the same for every other field, comparing with `readable_at`. A
-collaborative `Text` keeps the join, because an edit tells how long the text
-before it was. So a handler that writes a private `Text` again and a field that
-others read stays refused. `live_admission` in `compiler/src/flow.rs` and
-`verify/src/plan/derivations.rs` describe the same dependency, and keep it for
-`Text` only. _Tests:_
-`admission_observes_the_previous_label_of_another_overwritten_field` in
-`exec/tests/execution/handler_admission.rs` expects the refusal today. It then
-expects both writes, with constants and with typed values, in both orders, and
-still a refusal if a private condition decides them. A form in the browser
-changes the title and the price of an existing item. _Person:_ one "Save" for
-both fields. +60 −30. Depends on change 1 of plan 13.
-
 **5. A write keeps the label of its value.** In both copies of the machine:
 
 - `use_label` and `inspect` add to the branch label only where a value decides:
