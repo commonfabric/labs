@@ -277,7 +277,7 @@ export default pattern((s:PatternState<State>)=>({{out:s.open.map(task=>{{
             "s.open.find(other=>other.done)??undefined",
         ] {
             let request = source(state, &title(chosen));
-            let CompileResponse::Accepted { .. } = parity(&request) else {
+            let CompileResponse::Analyzed { .. } = parity(&request) else {
                 panic!("{name}: {chosen}: {:?}", parity(&request))
             };
         }

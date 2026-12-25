@@ -30,21 +30,24 @@ const rename = handler<{ title: string }, State>(({ title }, s) => {
 
 export default pattern((s: PatternState<State>) => ({
   rename: rename(s),
-  after: s.open.map((task) => task.done ? undefined : task).map((task) => ({
-    text: task ? task.title : "done",
-  })),
-  before: s.open.map((task) => task.done ? task : undefined).map((task) => ({
-    text: task ? task.title : "open",
-  })),
-  nullable: s.open.map((task) => task.done ? null : task).map((task) => ({
-    text: task ? task.title : "done",
-  })),
-  notes: s.notes.map((note) => note.hidden ? undefined : note).map((note) => ({
-    text: note ? note.text : "hidden",
-  })),
-  second: s.closed.map((task) => task.done ? task : undefined).map((
-    task,
-  ) => ({
-    text: task?.title ?? "open",
-  })),
+  after: s.open.map((task) => {
+    const chosen = task.done ? undefined : task;
+    return { text: chosen ? chosen.title : "done" };
+  }),
+  before: s.open.map((task) => {
+    const chosen = task.done ? task : undefined;
+    return { text: chosen ? chosen.title : "open" };
+  }),
+  nullable: s.open.map((task) => {
+    const chosen = task.done ? null : task;
+    return { text: chosen ? chosen.title : "done" };
+  }),
+  notes: s.notes.map((note) => {
+    const chosen = note.hidden ? undefined : note;
+    return { text: chosen ? chosen.text : "hidden" };
+  }),
+  second: s.closed.map((task) => {
+    const chosen = task.done ? task : undefined;
+    return { text: chosen?.title ?? "open" };
+  }),
 }));
