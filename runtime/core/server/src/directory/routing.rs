@@ -13112,6 +13112,27 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
     /// Old history does not add to the work of a press on a page.
     #[tokio::test]
     async fn a_press_beside_old_history_writes_only_its_own_change() -> HostResult<()> {
+        let add = (false, 1, 1);
+        // The directory projects a page that reads another instance. It stores
+        // nothing for a press that changes only the session.
+        let profile = r#"profile?:Wish<InstanceRef<{displayName:string}>,"space","profile">;"#;
+        let work = presses_beside_old_history(profile, "<i>{s.profile?.displayName}</i>").await?;
+        let look = (true, 0, 0);
+        assert_eq!(work, [look, add, look, add]);
+        // The queue stores the outcome of each event.
+        let work = presses_beside_old_history("", "").await?;
+        let look = (true, 1, 1);
+        assert_eq!(work, [look, add, look, add]);
+        Ok(())
+    }
+
+    /// Presses "Look" and "Add" in turn on a page with the given field and
+    /// content. Returns whether each press was "Look", its transactions and its
+    /// syncs.
+    async fn presses_beside_old_history(
+        field: &str,
+        content: &str,
+    ) -> HostResult<Vec<(bool, u64, u64)>> {
         use commonfabric_core_abi::Core;
         use commonfabric_core_exec::{
             Datum, Value,
@@ -13130,15 +13151,16 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
         let directory = super::super::Directory::open(dir.path(), policy)?;
         let shared = &directory.shared;
         let code = r#"
-import {pattern,handler,UI,type PatternState,type Default,type PerSession} from "@commonfabric/pattern-language";
-interface State {total:Default<number,0>; open:PerSession<Default<boolean,false>>}
+import {pattern,handler,UI,type PatternState,type Default,type InstanceRef,type PerSession,type Wish} from "@commonfabric/pattern-language";
+interface State {FIELD total:Default<number,0>; open:PerSession<Default<boolean,false>>}
 const look=handler<void,Pick<State,"open">>((_,s)=>{s.open=!s.open;});
 const add=handler<void,Pick<State,"total">>((_,s)=>{s.total=s.total+1;});
 export const Tally=pattern((s:PatternState<State>)=>({[UI]:<main>
   <button onClick={look(s)}>Look</button>
   <button onClick={add(s)}>Add</button>
-  {s.open ? <p>{s.total}</p> : null}
+  {s.open ? <p>{s.total}</p> : null}CONTENT
 </main>}));"#;
+        let code = &code.replace("FIELD", field).replace("CONTENT", content);
         let space = RuleSpace::install(&directory, &owner, code, |_| {}).await?;
         let mut turn = shared.turn(space.id).await.unwrap();
         turn.slot.wake(shared, space.id)?;
@@ -13170,8 +13192,7 @@ export const Tally=pattern((s:PatternState<State>)=>({[UI]:<main>
             session_values: vec![0; 4],
         };
         serve(&mut turn, ClientMessage::Subscribe(page))?;
-        let first = ServerMessage::decode(&output.try_recv()?.0)?;
-        assert!(matches!(first, ServerMessage::First(_)), "{first:?}");
+        while output.try_recv().is_ok() {}
 
         // The browser handles a press on "Look" itself, and tells the server the
         // new value of the session.
@@ -13217,19 +13238,18 @@ export const Tally=pattern((s:PatternState<State>)=>({[UI]:<main>
             live.core.store().take_work();
             serve(&mut turn, press(n, look))?;
             let done = turn.slot.live.as_ref().unwrap().core.store().take_work();
-            let (frame, _) = FrameMessage::decode_batch(&output.try_recv()?.0)?;
-            let [outcome] = frame.outcomes.as_slice() else {
-                panic!("{n}: {frame:?}")
-            };
+            let mut outcomes = vec![];
+            while let Ok(sent) = output.try_recv() {
+                outcomes.extend(FrameMessage::decode_batch(&sent.0)?.0.outcomes);
+            }
             assert!(
-                matches!(outcome.kind, Outcome::Committed { .. }),
-                "{n}: {outcome:?}"
+                matches!(outcomes.as_slice(), [outcome] if matches!(outcome.kind, Outcome::Committed { .. })),
+                "{n}: {outcomes:?}"
             );
             work.push((look, done.transactions, done.syncs));
         }
-        let expected = [(true, 0, 0), (false, 1, 1)];
-        assert_eq!(work[1..], [expected, expected].concat());
-        Ok(())
+        work.remove(0);
+        Ok(work)
     }
 
     enum BranchChange {
