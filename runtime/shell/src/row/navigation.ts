@@ -94,6 +94,7 @@ export const shellStyles = `
 .row-shell {
   display:flex; flex-direction:column;
   font:16px/1.6 system-ui; overflow-wrap:anywhere;
+  &:has(~ .row-interruption) { display:none }
   > main, > header, > section {
     width:100%; max-width:64rem; margin-inline:auto; padding-inline:clamp(12px, 3vw, 32px)
   }

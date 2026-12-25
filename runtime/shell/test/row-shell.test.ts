@@ -697,6 +697,37 @@ describe("startSession()", () => {
     });
   }
 
+  it("keeps a page whose runtime recovers from the failed start", async () => {
+    const { device } = await linked();
+    using page = browser(link);
+    let stops = 0;
+    const errors: unknown[] = [];
+    const lost = new Error("Connection lost");
+    const session = await startSession({
+      device,
+      deployment: { base: page.location, identity: space },
+      listen: () => () => {
+        stops++;
+      },
+      recovers(error) {
+        errors.push(error);
+        return true;
+      },
+      peer: {
+        connect: () => Promise.reject(lost),
+        subscribeFresh: () => Promise.resolve(),
+        discard() {},
+        replace() {},
+        send: () => false,
+      },
+      display() {},
+    });
+    expect(errors).toEqual([lost]);
+    expect([stops, session.paused]).toEqual([0, false]);
+    globalThis.dispatchEvent(new Event("pagehide"));
+    expect([stops, session.paused]).toEqual([1, true]);
+  });
+
   it("writes the tab's ID and the short address once the page is drawn", async () => {
     const { device } = await linked();
     const address = `cf://server.invalid/${space}/~space`;
