@@ -671,7 +671,7 @@ describe("a page without its first content", { ignore: unavailable }, () => {
       const source = new URL("./newest-first.fixture.tsx", import.meta.url);
       await exerciseInstance(source, async (page) => {
         const add = page.getByRole("button", { name: "Add" });
-        const tasks = page.locator("p");
+        const tasks = page.locator("p", { hasText: "Task" });
         const press = page.getByRole("button", { name: "Press 2" });
         await add.click();
         await page.getByText("Task 1: 0").waitFor();
