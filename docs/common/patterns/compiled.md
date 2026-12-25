@@ -270,12 +270,12 @@ together. If the event is refused, none of them exist.
 
 An event can create one instance, and it must be an event that someone sends:
 from a control on the page, or by calling the verb. When `once` or the response
-to a web request runs the handler, the event is refused with `policy`, and none
-of its changes are saved.
+to a web request runs the handler, the event is refused with `unsupported`, and
+none of its changes are saved.
 
 The first instance of a pattern gives the space the tables for all its later
 instances. If you then add, change or remove a field in the created pattern, an
-event that creates an instance is refused with `unavailable`. The instances that
+event that creates an instance is refused with `unsupported`. The instances that
 exist keep their version of the pattern and go on working. A row that one of
 them adds has the default of each field that its version lacks. What a person
 enters there for a field that you removed is not kept. Two things can fail in
@@ -356,7 +356,7 @@ To share a collection instead, pass it by name, as in
 `Bakery({ name, reviews: state.reviews })`. Both instances then read the same
 rows, also the ones that you add later. Only the instance that owns the
 collection can change them. The server refuses a change from the new instance
-with `policy`. Neither pattern may give that collection a default, and both
+with `unsupported`. Neither pattern may give that collection a default, and both
 declare it as a list of the same `interface`. The creating pattern can have only
 one list of that `interface`.
 
@@ -1174,6 +1174,19 @@ reading it stores nothing. So people can open a page that they have not used
 before, also after others have stored values. An optional wish for something in
 the home of a person without a home reads as `undefined`.
 
+A handler can read a `PerSession` list and store what it finds there, as in
+`s.count = s.lines.filter((line) => line.done).length`. The press takes the rows
+of the list to the server, with the fields that the handler reads. A long list
+or long texts can therefore make a press too large. It then changes nothing, and
+the person sees `budget`. A press is also refused if the handler reads a list
+with a value that not everybody may read, or stores a reference to a row of the
+list. Store the texts and numbers of the row instead. If a handler reads a
+stored value as well, as in `s.count = s.count + 1`, the page can lose what the
+handler changes in the list. Change the list in a handler that reads no stored
+value. A page cannot show a `PerSession` list of objects yet: in a view it has
+no rows, and its length is 0. Keep a list that people need to see in a `PerUser`
+field.
+
 A field of a list row can have its own scope, as in
 `items: Default<{ name: string; mine: PerUser<Default<string, "">> }[], []>`. A
 handler can give it a value in `push` or assign it later. The value then belongs
@@ -1834,7 +1847,7 @@ call gets the `error` `creator-lost-access`. It keeps the error, because an
 event that was refused is not tried again. Other events are sent once the
 creator has access. A creator who can no longer write to the space also stops
 the `agent` calls of the instance and the calls in the scope of a person, with
-the error `policy`. To go on without the creator, another person makes a new
+the error `role`. To go on without the creator, another person makes a new
 instance.
 
 An order can be private to some members, so that the creator may not read it.
@@ -2497,7 +2510,7 @@ export const shares = test("shares a count", (t) => {
     owner.sees(app.count, 0),
     writer.presses(button("Add batch")),
     reader.sees(app.count, 1),
-    reader.sends(app.add, undefined).refused("policy"),
+    reader.sends(app.add, undefined).refused("role"),
     reader.sees(app.count, 1),
   ];
 });
