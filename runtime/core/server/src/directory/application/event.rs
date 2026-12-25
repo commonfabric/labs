@@ -1533,9 +1533,6 @@ impl Live {
                             None
                         };
                         let ingress = queued.ingress;
-                        if !overlay.1.is_empty() {
-                            RuleWriter::new(actor, Some(peer)).asks(&store, &queued)?;
-                        }
                         let mut report = match commit_batch(
                             engine.as_deref_mut(),
                             paired.clone(),
@@ -5031,24 +5028,7 @@ impl Live {
             reply.queued.admitted_at_ms = (now() / 1000 * 1000) as i64;
             // The answer starts what is due as a change of one person does: the
             // first who may write of those who waited for it.
-            let mut people = vec![];
-            for &began in &reply.causes {
-                people.extend(self.continues(began)?);
-            }
-            let writes = |(person, peer): &(PrincipalId, Option<Arc<Peer>>)| {
-                let role = match peer {
-                    Some(peer) => peer.access(&self),
-                    None => self.core.role(*person),
-                };
-                role.is_some_and(Role::can_write)
-            };
-            let first = people.iter().find(|p| writes(p)).or(people.first());
-            // The same person can also wait for it in a session with all access.
-            let own = first.and_then(|(person, _)| {
-                let mut own = people.iter().filter(|p| p.0 == *person && writes(p));
-                own.find(|(_, peer)| peer.as_ref().is_none_or(|p| !p.verified.has_limits()))
-            });
-            let person = own.or(first).cloned();
+            let person = self.answered(&reply.causes)?;
             let nobody = person.is_none() && !reply.causes.is_empty();
             let (person, peer) = person.unwrap_or((reply.request.principal, None));
             let person = (person, peer.as_deref());
@@ -5179,6 +5159,11 @@ impl Live {
                 )?;
             }
             let mut store = self.core.into_store()?;
+            if !prepared.1.is_empty()
+                && let Some(writer) = &self.application.response_writer
+            {
+                writer.awaits(&store, &reply.queued)?;
+            }
             let report = commit(
                 &mut store,
                 &mut self.application.sequencing,
@@ -5201,6 +5186,34 @@ impl Live {
             }
         }
         Ok(self)
+    }
+}
+
+impl Live {
+    /// For whom an answer starts what is due (VIEW-90): the first of `causes` who
+    /// may write, or else the first whose limits are known.
+    pub(in crate::directory) fn answered(
+        &self,
+        causes: &[PrincipalId],
+    ) -> HostResult<Option<(PrincipalId, Option<Arc<Peer>>)>> {
+        let mut people = vec![];
+        for &began in causes {
+            people.extend(self.continues(began)?);
+        }
+        let writes = |(person, peer): &&(PrincipalId, Option<Arc<Peer>>)| {
+            let role = match peer {
+                Some(peer) => peer.access(self),
+                None => self.core.role(*person),
+            };
+            role.is_some_and(Role::can_write)
+        };
+        let first = people.iter().find(writes).or(people.first());
+        // The same person can also wait for it in a session without limits.
+        let own = first.and_then(|(person, _)| {
+            let mut own = people.iter().filter(writes);
+            own.find(|(other, peer)| other == person && peer.is_none())
+        });
+        Ok(own.or(first).cloned())
     }
 }
 
@@ -5262,6 +5275,27 @@ struct Caller<'a> {
     generation: u64,
     signed: Option<&'a SignedBy>,
     replay: Option<&'a BranchEvent>,
+}
+
+impl Caller<'_> {
+    /// Whose act waits for the answer to a request of this event. A merge makes
+    /// the requests of a branch's events within the limits of the session that
+    /// merges. It cannot use the authority of a delegate who wrote an event, and
+    /// lends its own to nobody else.
+    fn writer(&self) -> RuleWriter {
+        let person = self.peer.session.principal;
+        let own = RuleWriter::new(person, Some(self.peer));
+        let Some(event) = self.replay else {
+            return own;
+        };
+        let author = PrincipalId(event.principal);
+        match author == person {
+            _ if event.provenance.is_some() => RuleWriter::ended(author),
+            true => own,
+            false if own.limits.is_some() => RuleWriter::ended(author),
+            false => RuleWriter::new(author, None),
+        }
+    }
 }
 
 #[test]
@@ -5388,6 +5422,12 @@ fn commit_batch(
     (overlay, requests, effects): Prepared,
     caller: Option<Caller<'_>>,
 ) -> binding::Result<BatchReport> {
+    if let Some(caller) = &caller
+        && !requests.is_empty()
+    {
+        let recorded = caller.writer().awaits(store, &queued);
+        recorded.map_err(|_| binding::Error::Format("Cannot record who waits for an answer"))?;
+    }
     let limits = BatchLimits::default();
     let time = queued.admitted_at_ms;
     let mut overlay = overlay;

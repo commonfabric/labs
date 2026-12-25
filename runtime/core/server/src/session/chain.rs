@@ -238,7 +238,7 @@ impl SessionLimits {
 /// RULING-PENDING(IDENT-12) No serialization or diagnostic dump of the chain.
 #[derive(Clone)]
 pub struct Verified {
-    /// Computed once. None where the session has all access of its person.
+    /// Computed once. None where the session may do all that its person may.
     limits: Arc<std::sync::OnceLock<Option<Arc<SessionLimits>>>>,
     pub(crate) invocation: Arc<std::sync::Mutex<Option<super::interaction::Evidence>>>,
     pub(crate) renders: Arc<std::sync::Mutex<super::interaction::Renders>>,
@@ -791,17 +791,12 @@ impl Verified {
         &self.links
     }
 
-    /// Whether the session can do less than its person, or also reads for another.
-    /// A person's own linked device has no such limits.
-    pub(crate) fn has_limits(&self) -> bool {
-        !self.unrestricted() || self.has_read_grant()
-    }
-
-    /// The limits of this session, or None if it has all access
-    /// of its person and nothing that could end.
+    /// The limits of this session, or None if it may do all that its person may.
+    /// The device of a person may do as much as they do (IDENT-10), and a session
+    /// that may also read as another person may do more (IDENT-24).
     pub(crate) fn limits(&self) -> Option<&Arc<SessionLimits>> {
         let limits = || {
-            if self.unrestricted() && self.links.is_empty() && self.read.is_none() {
+            if self.unrestricted() {
                 return None;
             }
             let digest = |id: &MlDsa65Did| PrincipalId(id.digest());
