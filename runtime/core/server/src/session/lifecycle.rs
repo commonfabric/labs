@@ -8,6 +8,8 @@ pub mod chain;
 pub(crate) mod interaction;
 #[path = "../exec_core/live_root.rs"]
 pub mod live_root;
+#[path = "origins.rs"]
+pub(crate) mod origins;
 #[cfg(test)]
 #[path = "lifecycle_tests.rs"]
 mod tests;

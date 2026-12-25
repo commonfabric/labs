@@ -21,6 +21,7 @@ use tokio::sync::{Semaphore, mpsc};
 
 use crate::{
     HostResult,
+    lifecycle::origins::Origins,
     protocol::{
         ClientMessage, EventMessage, Identifier, MAX_FRAME_BYTES, MAX_IDENTIFIER_BYTES, Outcome,
         Reason, ReasonClass, Refusal, RefusalMessage, ServerMessage,
@@ -509,17 +510,28 @@ impl Queue {
                 Ok(Some(rejected(ReasonClass::Expired)))
             }
             Some(Admission::New(entry)) => {
-                let input = match (admission.prepare)(session.acting, &event) {
-                    Ok(input) => input,
-                    Err(class) => {
+                let authority = session.delivery.get().map(|(verified, _)| verified);
+                let origins = authority.map_or(Ok(None), |verified| {
+                    Origins::read(verified, session.acting.principal, &event.statement)
+                });
+                let input = (admission.prepare)(session.acting, &event).map_err(Reason::new);
+                let (input, origins) = match input.and_then(|input| Ok((input, origins?))) {
+                    Ok(inputs) => inputs,
+                    Err(reason) => {
                         admission.events.release(&entry);
-                        return Ok(Some(rejected(class)));
+                        return Ok(Some(Outcome::Rejected { reason }));
                     }
                 };
                 let mut request =
                     AdmittedRequest::new(session.acting, event, entry, admitted_at_ms, input)?;
-                if let Some((authority, _)) = session.delivery.get()
-                    && let Some(proof) = authority.invocation_proof(&request.message)
+                let mut limits_len = 0;
+                if let Some(origins) = &origins {
+                    limits_len = origins.limits_len;
+                    request.byte_len = request.byte_len.saturating_add(origins.logged_len());
+                }
+                request.origins = origins;
+                if let Some(proof) =
+                    authority.and_then(|verified| verified.invocation_proof(&request.message))
                 {
                     request.byte_len = request.byte_len.saturating_add(
                         commonfabric_core_store::log::LoggedSignature::CARRIED_BYTES,
@@ -527,7 +539,9 @@ impl Queue {
                     request.signer = Some(Box::new(proof.key));
                     request.signature = Some(proof.signature);
                 }
-                let size = wire_size.saturating_add(request.byte_len());
+                let size = wire_size
+                    .saturating_add(request.byte_len())
+                    .saturating_add(limits_len);
                 if let Some(outcome) = self.admission_refusal(state, session, &request, size) {
                     state
                         .admission

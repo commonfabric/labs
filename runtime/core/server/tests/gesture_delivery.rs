@@ -19,6 +19,8 @@ mod bundle;
 mod gesture;
 #[path = "gesture_delivery/new_rows.rs"]
 mod new_rows;
+#[path = "support/statements.rs"]
+mod statements;
 
 use commonfabric_core_abi::event_arguments;
 use commonfabric_core_compiler::CompiledPlan;
@@ -1032,7 +1034,6 @@ export const Editor = pattern((s: PatternState<State>) => ({
 #[tokio::test]
 async fn the_log_has_the_limits_that_a_page_states_with_an_event() {
     use commonfabric_core_kernel::{Atom, IntegrityAtom};
-    use commonfabric_core_store::{binding::Store, labels::LabelStore, log::read_batch};
     let source = r#"
 import {
   type Confidential, type CurrentPrincipal, type Default, handler, pattern,
@@ -1065,23 +1066,8 @@ export default pattern((s: PatternState<State>) => ({
     }
     assert_eq!(app.view(0).one("p").text, "1");
     let dir = app.stop().await;
-    let store = Store::open(installed::path(dir.path(), 7)).unwrap();
-    let labels = LabelStore::open(&store).unwrap();
-    let stated = store.read(|snapshot| {
-        let head = snapshot.image_positions()?;
-        let mut stated = Vec::new();
-        for number in 1..=head.batch {
-            let batch = read_batch(snapshot, head.generation, number)?.unwrap();
-            stated.extend(
-                batch
-                    .events
-                    .into_iter()
-                    .filter_map(|event| event.provenance),
-            );
-        }
-        Ok(stated)
-    });
-    let [written, pressed] = &stated.unwrap()[..] else {
+    let (store, labels, stated) = statements::logged(&installed::path(dir.path(), 7));
+    let [written, pressed] = &stated[..] else {
         panic!("the page states the origin of both events")
     };
     let class = |id| labels.class_shape(id).unwrap();

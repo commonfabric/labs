@@ -1,27 +1,36 @@
 //! Gives the log a class for each label that a session stated with an event.
 //! The event does not run with these labels.
 
-use commonfabric_core_kernel::{
-    Atom, Confidentiality, FactoredLabel, Label, LabelDictionary, Stated,
-};
+use commonfabric_core_exec::client::supplied_label;
+use commonfabric_core_kernel::{Atom, Confidentiality, FactoredLabel, Label, Stated};
 use commonfabric_core_protocol::{
     Error,
     statement::{MAX_LIMITS, Statement},
 };
-use commonfabric_core_store::log::{LoggedOrigin, LoggedProvenance};
+use commonfabric_core_store::{
+    events::PrincipalId,
+    labels::{self, LabelStore, LabelWriteTx},
+    log::{LoggedOrigin, LoggedProvenance},
+};
 
-use super::*;
+use super::chain::Verified;
+use crate::{
+    auth::did,
+    protocol::{ReasonClass, call},
+};
 
 /// The most classes that one event adds to its space, which keeps every class
 /// in memory. The log has no labels for an event that needs more.
 const MAX_NEW_CLASSES: usize = 256;
 
 /// What a session stated with an event, as the log identifies it.
-pub(super) struct Origins {
+pub(crate) struct Origins {
     plan: Option<[u8; 32]>,
     trigger: Origin,
     arguments: Vec<(u32, Origin)>,
     fields: Vec<Origin>,
+    /// The bytes of the limits, each counted once for every value that has it.
+    pub(crate) limits_len: usize,
 }
 
 struct Origin {
@@ -31,28 +40,35 @@ struct Origin {
 }
 
 impl Origins {
-    /// Reads the statement of an event. The error is the reason to refuse a
-    /// message that the server cannot read.
-    pub fn read(peer: &Peer, message: &EventMessage) -> Result<Option<Self>, call::Reason> {
-        if message.statement.is_empty() {
+    /// Reads what the session of `actor` stated with an event. The error is the
+    /// reason to refuse a message that the server cannot read.
+    pub(crate) fn read(
+        session: &Verified,
+        actor: PrincipalId,
+        statement: &[u8],
+    ) -> Result<Option<Self>, call::Reason> {
+        if statement.is_empty() {
             return Ok(None);
         }
-        let statement = Statement::decode(&message.statement).map_err(|error| match error {
+        let measured = Statement::decode_measured(statement).map_err(|error| match error {
             Error::Limit => call::Reason::detailed(call::Detail::Limit {
                 limit: call::Limit::EventBytes,
                 value: MAX_LIMITS as u64,
             }),
             _ => call::Reason::new(ReasonClass::Invalid),
         })?;
-        Self::restored(peer, statement).map(Some)
+        Self::restored(session, actor, measured).map(Some)
     }
 
-    fn restored(peer: &Peer, statement: Statement) -> Result<Self, call::Reason> {
-        let actor = peer.session.principal;
+    fn restored(
+        session: &Verified,
+        actor: PrincipalId,
+        (statement, limits_len): (Statement, usize),
+    ) -> Result<Self, call::Reason> {
         // A model chose the values of a session that acts for somebody.
-        let typing = !peer.session.acts_for;
+        let typing = !session.acts_for();
         let limited = |mut limits: Confidentiality, typed| -> Result<Origin, call::Reason> {
-            peer.verified.restore(&mut limits);
+            session.restore(&mut limits);
             let expires = limits.iter().flatten().filter_map(|atom| match atom {
                 Atom::Expires(time) => Some(*time),
                 _ => None,
@@ -61,7 +77,7 @@ impl Origins {
             let label = Label {
                 confidentiality: limits,
                 ..if typed && typing {
-                    authored(actor)
+                    supplied_label(did(&actor.0))
                 } else {
                     Label::default()
                 }
@@ -98,6 +114,7 @@ impl Origins {
                 .into_iter()
                 .map(origin)
                 .collect::<Result<_, _>>()?,
+            limits_len,
         })
     }
 
@@ -109,7 +126,7 @@ impl Origins {
 
     /// The classes that the space does not have yet, or none if they are too
     /// many to add.
-    pub fn unknown(&self, labels: &LabelStore) -> Vec<FactoredLabel> {
+    pub(crate) fn unknown(&self, labels: &LabelStore) -> Vec<FactoredLabel> {
         let mut unknown = Vec::new();
         for Origin { class, .. } in self.origins() {
             if labels.find_class(class).is_none() && !unknown.contains(class) {
@@ -123,7 +140,7 @@ impl Origins {
     }
 
     /// The record for the log, if the space has every class.
-    pub fn logged(&self, labels: &LabelStore) -> Option<Box<LoggedProvenance>> {
+    pub(crate) fn logged(&self, labels: &LabelStore) -> Option<Box<LoggedProvenance>> {
         let logged = |origin: &Origin| {
             Some(LoggedOrigin {
                 label: labels.find_class(&origin.class)?,
@@ -141,57 +158,26 @@ impl Origins {
             fields: self.fields.iter().map(logged).collect::<Option<_>>()?,
         }))
     }
+
+    /// The bytes that the record adds to its entry in the log.
+    pub(crate) fn logged_len(&self) -> usize {
+        LoggedProvenance::byte_len_of(self.arguments.len(), self.fields.len())
+    }
 }
 
-/// Checks in a debug build that the page of a reviewed press stated the limits
-/// of the columns that the server now reads for it. The caller has checked that
-/// the space did not change since the delivery that the signed review names. A
-/// page that shows another delivery can state other limits.
-pub(super) fn check_captures(
-    peer: &Peer,
-    message: &EventMessage,
-    captures: &BTreeMap<u32, Datum>,
-    labels: &LabelDictionary,
-) {
-    fn limits(value: &Datum, labels: &LabelDictionary, stated: &mut Stated) {
-        let label = labels.resolve(&value.label).expect("a label of the event");
-        stated.limit(label.confidentiality());
-        for child in value.children() {
-            limits(child, labels, stated);
-        }
-    }
-    let comparable = |limits| {
-        FactoredLabel::try_from(Label {
-            confidentiality: limits,
-            ..Default::default()
-        })
-        .expect("limits of a value")
-    };
-    let Ok(statement) = Statement::decode(&message.statement) else {
-        return;
-    };
-    let reviewed = crate::directory::gesture::reviewed_delivery(message);
-    if reviewed.is_none() || statement.delivery != reviewed {
-        return;
-    }
-    for (id, value) in captures {
-        let mut read = Stated::default();
-        limits(value, labels, &mut read);
-        let mut arguments = statement.provenance.arguments.iter();
-        let argument = arguments.find(|(argument, _)| argument == id);
-        let mut stated = argument.map_or_else(Vec::new, |(_, stated)| stated.limits.clone());
-        peer.verified.restore(&mut stated);
-        debug_assert!(
-            comparable(stated).confidentiality_equivalent(&comparable(read.limits)),
-            "the page stated other limits for argument {id} of a reviewed press"
-        );
-    }
+/// Adds the classes that [`Origins::unknown`] found to the space.
+pub(crate) fn add_classes(
+    unknown: &[FactoredLabel],
+    labels: &mut LabelWriteTx<'_, '_>,
+) -> labels::Result<()> {
+    let mut classes = unknown.iter();
+    classes.try_for_each(|class| labels.intern_class_shape(class).map(drop))
 }
 
 #[cfg(test)]
 #[test]
-fn an_event_adds_a_bounded_number_of_classes() -> HostResult<()> {
-    let mut store = Store::open_in_memory()?;
+fn an_event_adds_a_bounded_number_of_classes() -> crate::HostResult<()> {
+    let mut store = commonfabric_core_store::binding::Store::open_in_memory()?;
     store.install_plan(&crate::exec_core::fixture::fixture())?;
     let mut labels = LabelStore::open(&store)?;
     let origin = |reader: usize| Origin {
@@ -209,6 +195,7 @@ fn an_event_adds_a_bounded_number_of_classes() -> HostResult<()> {
         trigger: origin(0),
         arguments: vec![(0, origin(0))],
         fields: (1..count).map(origin).collect(),
+        limits_len: 0,
     };
     let most = origins(MAX_NEW_CLASSES);
     let unknown = most.unknown(&labels);
@@ -217,15 +204,11 @@ fn an_event_adds_a_bounded_number_of_classes() -> HostResult<()> {
     let too_many = origins(MAX_NEW_CLASSES + 1);
     assert!(too_many.unknown(&labels).is_empty());
 
-    labels.write(&mut store, |tx| {
-        let mut classes = unknown.iter();
-        classes.try_for_each(|class| tx.intern_class_shape(class).map(drop))
-    })?;
+    labels.write(&mut store, |tx| add_classes(&unknown, tx))?;
     assert!(most.unknown(&labels).is_empty());
-    assert_eq!(
-        most.logged(&labels).unwrap().fields.len(),
-        MAX_NEW_CLASSES - 1
-    );
+    let logged = most.logged(&labels).unwrap();
+    assert_eq!(logged.fields.len(), MAX_NEW_CLASSES - 1);
+    assert_eq!(logged.byte_len(), most.logged_len());
     // One more class is not too many when the space has the others.
     assert_eq!(too_many.unknown(&labels).len(), 1);
     Ok(())

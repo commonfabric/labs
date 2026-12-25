@@ -276,7 +276,7 @@ impl Page {
         let [(_, stated)] = &event.provenance.arguments[..] else {
             panic!("the note has one text")
         };
-        assert_eq!(stated.limits, []);
+        assert!(stated.limits.is_empty());
         Some(stated.clone())
     }
 

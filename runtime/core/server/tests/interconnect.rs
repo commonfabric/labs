@@ -2127,6 +2127,7 @@ async fn add_row(route: &mut impl Session, (space, instance): Target, n: u8) {
         session_values: Default::default(),
         created_at: now() as f64,
         owning_row: None,
+        provenance: Default::default(),
         arguments: [(
             0,
             Datum::new(ExecValue::Int(7), LabelDictionary::new().public()),

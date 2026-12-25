@@ -16,7 +16,10 @@ use crate::{
         views::InstancePlan,
     },
     exec_core::{ExecSpaceCore, Retry},
-    lifecycle::now,
+    lifecycle::{
+        now,
+        origins::{self, Origins},
+    },
     plans::verified::{SpacePlans, declared},
     protocol::{Disposition, EventMessage, Outcome, ReasonClass, SettledState, call},
     queue::rejected,
@@ -47,11 +50,9 @@ use commonfabric_core_store::{
 use std::collections::BTreeMap;
 
 use super::compose::{Effects, Trail};
-use provenance::Origins;
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
 pub(super) mod calls;
 mod issues;
-mod provenance;
 pub(in crate::directory) use issues::RuleRetry;
 pub(super) use issues::{RuleKey, Settled};
 
@@ -812,7 +813,7 @@ impl Live {
         {
             return Ok((self, Some(rejected(ReasonClass::Invalid)), None));
         }
-        let origins = match Origins::read(peer, message) {
+        let origins = match Origins::read(&peer.verified, actor, &message.statement) {
             Ok(origins) => origins,
             Err(reason) => return Ok((self, Some(Outcome::Rejected { reason }), None)),
         };
@@ -956,10 +957,7 @@ impl Live {
                 argument_class = ids.pop().ok_or("Missing argument label")?;
             }
             if let Some(origins) = origins.as_ref().filter(|_| !unknown.is_empty()) {
-                labels.write(&mut store, |tx| {
-                    let mut classes = unknown.iter();
-                    classes.try_for_each(|class| tx.intern_class_shape(class).map(drop))
-                })?;
+                labels.write(&mut store, |tx| origins::add_classes(&unknown, tx))?;
                 provenance = origins.logged(&labels);
             }
             self.core = resume(store)?;
@@ -3177,7 +3175,8 @@ impl Execution<'_> {
                         && let Input::Verb(peer, message, ..) = input
                         && review.positions == template.positions
                     {
-                        provenance::check_captures(peer, message, &template.captures, &labels);
+                        let captures = &template.captures;
+                        crate::directory::gesture::check_captures(peer, message, captures, &labels);
                     }
                     let Value::Record(fields) = std::rc::Rc::make_mut(&mut argument.value) else {
                         return Err(ReasonClass::Invalid);

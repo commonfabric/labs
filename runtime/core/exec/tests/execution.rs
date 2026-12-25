@@ -6583,6 +6583,7 @@ mod lookups;
 #[path = "execution/new_baseline.rs"]
 mod new_baseline;
 
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/provenance.rs"]
 mod provenance;
 

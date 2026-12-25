@@ -291,7 +291,7 @@ pub(super) fn open_card() -> ExecutablePlan {
 }
 
 /// The part of a card that a paint opened.
-pub(super) fn opened(paint: &RenderBatch) -> InstanceRef {
+pub(super) fn opened(paint: &commonfabric_core_exec::render::RenderBatch) -> InstanceRef {
     let mut regions = paint.changes.iter().filter_map(|change| match change {
         Change::SetRegion {
             instance,

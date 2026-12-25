@@ -8,6 +8,8 @@ mod fixture;
 #[allow(dead_code)]
 #[path = "support/socket.rs"]
 mod socket;
+#[path = "support/statements.rs"]
+mod statements;
 
 use commonfabric_core_abi::{
     session::{ClientKind, Control, Open},
@@ -2088,8 +2090,9 @@ fn assert_expired(reply: &FrameMessage) {
 #[tokio::test]
 async fn an_event_sent_again_without_its_delivery_number_gets_the_first_answer() {
     use commonfabric_core_abi::space::arguments;
-    use commonfabric_core_kernel::Stated;
+    use commonfabric_core_kernel::{IntegrityAtom, Stated};
     use commonfabric_core_protocol::statement::{Provenance, Statement};
+    use commonfabric_core_server::directory::sharded_path;
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let setter = install_live_setter(&server).await;
@@ -2148,6 +2151,25 @@ async fn an_event_sent_again_without_its_delivery_number_gets_the_first_answer()
     }
     assert_eq!(answers[0], answers[1]);
     server.stop().await;
+
+    // A call of a verb does not take the way of a press through the queue of
+    // the space. The log has its statement too.
+    let data = dir.path().join("directory/data");
+    let path = sharded_path(&data, id(10)).join("space.sqlite");
+    let (store, labels, stated) = statements::logged(&path);
+    let [call] = &stated[..] else {
+        panic!("the event ran once")
+    };
+    let [(0, text)] = &call.arguments[..] else {
+        panic!("the call has one argument")
+    };
+    let class = labels.class_shape(text.label).unwrap();
+    let person = key(1).did().to_string();
+    assert!(matches!(
+        class.integrity(),
+        [IntegrityAtom::AuthoredBy { sender, .. }] if *sender == person
+    ));
+    store.park().unwrap();
 }
 
 #[tokio::test]

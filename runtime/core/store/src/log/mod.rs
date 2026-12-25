@@ -178,9 +178,12 @@ impl LoggedOrigin {
 impl LoggedProvenance {
     /// The size that it counts in the batch bound, with fixed-width numbers.
     pub fn byte_len(&self) -> usize {
-        33 + 2 * 4
-            + (4 + LoggedOrigin::BYTES) * self.arguments.len()
-            + LoggedOrigin::BYTES * (1 + self.fields.len())
+        Self::byte_len_of(self.arguments.len(), self.fields.len())
+    }
+
+    /// The size of a record with so many arguments and tab fields.
+    pub fn byte_len_of(arguments: usize, fields: usize) -> usize {
+        33 + 2 * 4 + (4 + LoggedOrigin::BYTES) * arguments + LoggedOrigin::BYTES * (1 + fields)
     }
 }
 
