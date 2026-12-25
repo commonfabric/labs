@@ -275,7 +275,7 @@ describe("CollaborativeEditor", { ignore: unitOnly }, () => {
     withEditor(async (page) => {
       await open(page);
       await type(page);
-      const steps = await page.evaluate(async (address) => {
+      const steps = await page.evaluate(async () => {
         const f: Fixture = Reflect.get(globalThis, "fixture");
         const steps: [number, string[], number][] = [];
         const step = () =>
@@ -298,7 +298,7 @@ describe("CollaborativeEditor", { ignore: unitOnly }, () => {
           step();
         }
         return steps;
-      }, address);
+      });
       expect(steps).toEqual([[1, [], 0], [2, [], 0], [2, ["leave"], 1]]);
     }));
 
@@ -445,7 +445,7 @@ describe("CollaborativeEditor", { ignore: unitOnly }, () => {
     withEditor(async (page) => {
       await open(page);
       await type(page);
-      const result = await page.evaluate(async (address) => {
+      const result = await page.evaluate(async () => {
         const f: Fixture = Reflect.get(globalThis, "fixture");
         f.editor.dispose(() => f.released++);
         await f.editor.receive({
@@ -464,7 +464,7 @@ describe("CollaborativeEditor", { ignore: unitOnly }, () => {
           minted: [],
         });
         return [before, f.released, f.notices];
-      }, address);
+      });
       expect(result).toEqual([0, 1, []]);
     }));
 
