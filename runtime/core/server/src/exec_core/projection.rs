@@ -557,13 +557,25 @@ impl Read<'_> {
         demand: &mut Demand,
         worlds: &mut Worlds,
     ) -> HostResult<world::Output> {
+        let offers = cursor::check_loads().then(|| self.roots.home_offers(self.actor));
         let actual = self.project_at(verified, demand, worlds, ProjectionMode::Live);
-        if cursor::check_loads() {
+        if let Some(offers) = offers {
             // Compare complete checked windows, including child mounts.
             let expected = self.fresh(verified, demand);
+            // The thread of a Home can replace what it offers while this one
+            // computes the page. The Home then asks for the page once more.
+            let now = self.roots.home_offers(self.actor);
+            let replaced = offers.iter().zip(&now).any(|(before, now)| {
+                before.as_ref().map(Arc::as_ptr) != now.as_ref().map(Arc::as_ptr)
+            });
+            // A session can end in between, and then it reads no instances.
+            let links = self.host.directory_links.get(&self.actor.id);
+            let ended = links.is_some_and(|links| links.ended());
             assert!(
-                actual.as_ref().map_err(ToString::to_string)
-                    == expected.as_ref().map_err(ToString::to_string),
+                replaced
+                    || ended
+                    || actual.as_ref().map_err(ToString::to_string)
+                        == expected.as_ref().map_err(ToString::to_string),
                 "Incremental projection disagrees with fresh hydration"
             );
         }

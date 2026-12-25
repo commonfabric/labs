@@ -38,6 +38,9 @@ pub(crate) mod mounts;
 pub(crate) trait DirectoryLinks: Send + Sync {
     fn columns(&self) -> Option<Arc<std::sync::Mutex<columns::SessionColumns>>>;
     fn busy(&self) -> bool;
+    /// Whether the session of the page has ended. It reads no other instance
+    /// from then on.
+    fn ended(&self) -> bool;
     fn inside(&self, store: &Store, handle: [u8; 32]) -> Option<String>;
     fn outside(&self, url: &str) -> bool;
     #[allow(clippy::too_many_arguments)]
