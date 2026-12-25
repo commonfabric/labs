@@ -178,6 +178,10 @@ each visitor's page again to find that out, so this press costs more with
 visitors than without them. The difference is the cost of pages that do not
 change.
 
+`long-search` shows 20 of the 200 hits of a search in 2,000 rows. The index
+names the hits, so an opening and a press read the rows of these hits and no
+others.
+
 "Server" and "rows" come from the server's `CF_WORK_LOG`. The line of an event
 covers the time and the store reads from the start of the request until the
 server has computed and queued the change for every subscriber of that space,

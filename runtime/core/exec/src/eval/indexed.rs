@@ -1046,6 +1046,21 @@ impl Evaluator<'_> {
         })
     }
 
+    /// Evaluates a search from the hits that `prepare_search()` found, with a
+    /// world that holds the rows of these hits and not the whole collection.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_search_hits<'a>(
+        &'a self,
+        world: &'a crate::World,
+        hits: &'a super::postings::Prepared,
+    ) -> Evaluator<'a> {
+        Evaluator {
+            world,
+            prepared_search: Some(hits),
+            ..*self
+        }
+    }
+
     /// The host must supply the same owner and snapshot used to project
     /// this per-space collection. Only the verified prefix can use the index.
     #[cfg(not(target_arch = "wasm32"))]

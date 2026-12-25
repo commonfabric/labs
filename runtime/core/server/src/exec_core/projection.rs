@@ -7,6 +7,7 @@ use commonfabric_core_exec::{
     eval::{
         EvalCounters, QueryOutput, indexed,
         invalidation::{Interest, Positions},
+        postings::{Page, Postings, Prepared, Site},
     },
 };
 use commonfabric_core_kernel::{Clearance, LabelDictionary};
@@ -214,6 +215,64 @@ impl Read<'_> {
         )
         .ok()
         .map(|_| (world, bound)))
+    }
+
+    /// The hits of a search whose collection is not in memory, and a world with
+    /// their rows. Without such hits the caller loads the collection, and that
+    /// read also decides about every failure.
+    #[allow(clippy::too_many_arguments)]
+    fn search_page(
+        &self,
+        reader: &Evaluator,
+        source: &Postings,
+        view: ViewId,
+        params: &[Datum],
+        labels: &mut LabelDictionary,
+        missing: &BTreeSet<RelationId>,
+        classes: &BTreeMap<u32, commonfabric_core_kernel::TimedLabel>,
+    ) -> Option<(commonfabric_core_exec::World, Prepared)> {
+        let plan = reader.plan();
+        let query = plan.views[&view].query;
+        let relation = source.sites.get(&query)?.relation;
+        // A retired index makes the search read every row.
+        if source.sites[&query].scan_only
+            || reader.world.rows.len() > world::PageRows::LIMIT
+            || missing.iter().ne([&relation])
+        {
+            return None;
+        }
+        let page = Page {
+            owner: &self.policy.instance,
+            after: None,
+            count: usize::MAX,
+            reference: false,
+        };
+        let mut hits = reader
+            .prepare_search(source, query, params, page, labels)
+            .ok()??;
+        let scope = self.host.reader(self.actor.principal, self.policy.instance);
+        let mut rows = Vec::with_capacity(hits.rows.len());
+        let mut references = BTreeMap::new();
+        for row in hits.rows.drain(..) {
+            let row = image::Row::from(row);
+            if !scope.visible(plan, relation, &row) {
+                return None;
+            }
+            references.insert(row.id, relation);
+            rows.push(confirmed_row(relation, row));
+        }
+        let mut world = reader.world.clone();
+        client::update_rows(
+            &mut world,
+            self.policy,
+            plan,
+            rows,
+            classes,
+            &labels.public(),
+            &references,
+        )
+        .ok()?;
+        Some((world, hits))
     }
 
     fn check_existence(&self) -> HostResult<()> {
@@ -745,6 +804,11 @@ impl Read<'_> {
                 let has_indexes = |relation| {
                     snapshot.has_indexes(key(plan, relation), &plan.relations[&relation])
                 };
+                // The index of a search has entries for expired rows too.
+                let holds_expired = |relation| {
+                    let first = snapshot.next_expiry(key(plan, relation), i64::MIN)?;
+                    Ok::<_, binding::Error>(first.is_some_and(|end| end < self.policy.time as i64))
+                };
                 // SQLite indexes describe the head. Rewound projections read
                 // their materialized relations in the private image.
                 let lineage = plan.header.lineage;
@@ -777,7 +841,10 @@ impl Read<'_> {
                             && cursor::local_fields(plan, relation)
                             && !directory.borrowed.contains_key(&relation)
                             && (projection.loaded.contains(&relation)
-                                || projection.activated.contains(&relation))
+                                || projection.activated.contains(&relation)
+                                || demand.deferred.contains_key(view)
+                                    && Site::windowed(plan, &plan.queries[&id]).is_some()
+                                    && !holds_expired(relation)?)
                         {
                             sites.insert(id, site.for_owners([directory.instance].into()));
                         }
@@ -786,13 +853,11 @@ impl Read<'_> {
                 } else {
                     None
                 };
-                let postings = ready.as_deref().map(|sites| {
-                    commonfabric_core_exec::eval::postings::Postings {
-                        expired: &projection.expired,
-                        snapshot,
-                        sites,
-                        classes: &projection.classes,
-                    }
+                let postings = ready.as_deref().map(|sites| Postings {
+                    expired: &projection.expired,
+                    snapshot,
+                    sites,
+                    classes: &projection.classes,
                 });
                 let mut evaluator = Evaluator::new(
                     verified,
@@ -899,7 +964,24 @@ impl Read<'_> {
                         }
                         let page;
                         let bounded;
-                        if !missing_inputs.is_empty() {
+                        let searched = postings
+                            .as_ref()
+                            .filter(|_| !missing_inputs.is_empty())
+                            .and_then(|postings| {
+                                self.search_page(
+                                    reader,
+                                    postings,
+                                    id,
+                                    &params,
+                                    dictionary,
+                                    &missing_inputs,
+                                    &projection.classes,
+                                )
+                            });
+                        if let Some((world, hits)) = &searched {
+                            bounded = reader.with_search_hits(world, hits);
+                            reader = &bounded;
+                        } else if !missing_inputs.is_empty() {
                             let candidate = source
                                 .map(|relation| {
                                     self.page(
