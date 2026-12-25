@@ -10,6 +10,7 @@ import {
   DeviceHandshakeInterrupted,
   didFromDigest,
   ensurePersonalRoot,
+  installBrowserSignOut,
   invokeSettled,
   lookupSettled,
   mintPersona,
@@ -39,7 +40,8 @@ import {
 import { buildAssets, importMainModule } from "./build-module.ts";
 import { action, element } from "./controls.ts";
 import { embeddingBuild } from "./embed-bridge.ts";
-import { joinRowSpace } from "./leave.ts";
+import { consumeRowJoin, type InvitationClient } from "./join-link.ts";
+import { joinRowSpace, pendingJoin, resumeRun } from "./leave.ts";
 import {
   isPersonal,
   openExternalUrl,
@@ -48,7 +50,7 @@ import {
   rowLocation,
 } from "./location.ts";
 import { committed, previewInvitation, reviewRows } from "./members.ts";
-import { membershipTarget } from "./membership.ts";
+import { type Connect, membershipTarget } from "./membership.ts";
 import {
   directoryFor,
   displayPanels,
@@ -110,6 +112,60 @@ export function matchesDelegation(
     revoked?.kind === "bool" && !revoked.value;
 }
 
+/** Keeps a newly linked device recoverable until Home confirms its grant. */
+async function pendingDelegation(server: Deployment) {
+  const statementKey = "cf.row.delegation." + server.identity;
+  const statements = binaryRecords();
+  const legacy = localStorage.getItem(statementKey);
+  if (legacy !== null) {
+    await statements.update(
+      statementKey,
+      (prior) => prior ?? Uint8Array.fromBase64(legacy),
+    );
+    localStorage.removeItem(statementKey);
+  }
+
+  const save: RecordStatement = async (_verb, bytes) => {
+    await statements.write(statementKey, bytes);
+  };
+
+  async function register(record: RecordStatement) {
+    const statement = await statements.read(statementKey);
+    if (statement instanceof Uint8Array) {
+      await record("record-delegation", statement.slice());
+      try {
+        await statements.update(
+          statementKey,
+          (current) =>
+            current instanceof Uint8Array && sameStatement(current, statement)
+              ? undefined
+              : current,
+        );
+      } catch {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  return { save, register };
+}
+
+/** Records a signed device change, including a retry after a lost receipt. */
+async function recordStatement(
+  server: Deployment,
+  conn: DeviceConnection,
+  verb: Parameters<RecordStatement>[0],
+  bytes: Bytes,
+) {
+  const { driver } = conn;
+  const [instance] = await Promise.all([
+    lookupSettled(() => driver.spaceInstance()),
+    verb === "record-delegation" ? ensurePersonalRoot(server, conn) : undefined,
+  ]);
+  await storeStatement(driver, instance, verb, bytes);
+}
+
 /**
  * Stores a delegation or its revocation in Home, waiting while Home is moving
  * or waking. Returns also if Home already holds the same delegation.
@@ -145,6 +201,199 @@ export async function storeStatement(
     }
   }
   committed(outcome);
+}
+
+/** Links or restores a device for an independently hosted pattern mount. */
+export async function signInForMount(server: Deployment) {
+  installTheme();
+  const pending = await pendingDelegation(server);
+  const login = deviceLogin();
+  const end = () => Promise.resolve();
+  const { device, connection } = await login.authenticate(
+    server,
+    pending.save,
+    end,
+  );
+  let enrollment = connection;
+  try {
+    await pending.register(async (verb, bytes) => {
+      enrollment ??= await connectDevice(server, device, device.principal, end);
+      await recordStatement(server, enrollment, verb, bytes);
+    });
+    if (!device.initialPersona) return device;
+    enrollment ??= await connectDevice(server, device, device.principal, end);
+    const home = await directoryFor(
+      () => Promise.resolve(enrollment!),
+      device.principal,
+      device.principal,
+      server.base.host,
+    );
+    const profile = (await home.personas()).find((p) =>
+      p.principal === device.initialPersona
+    );
+    if (!profile) throw new Error("Profile unavailable");
+    return device.asPersona({
+      principal: profile.principal,
+      control: Uint8Array.fromBase64(profile.control),
+    });
+  } finally {
+    enrollment?.socket.close();
+  }
+}
+
+/** One invitation and one authenticated principal for its preview and redemption. */
+function invitationClient(
+  authority: string,
+  session: () => Promise<{ principal: string; connect: Connect }>,
+  joined: (root: string) => void,
+): InvitationClient & {
+  interrupted(
+    address: string,
+    invitationId: string,
+    instance?: string,
+  ): Promise<boolean>;
+} {
+  let previewedInstance: string | undefined;
+  let resumeId: string | undefined;
+  async function open(address: string) {
+    const { space } = parseAddressStrict(address);
+    if (!space || !address.startsWith("cf://" + authority + "/")) {
+      throw new Error("Unsupported deployment");
+    }
+    const { principal, connect } = await session();
+    const remote = await connect(space);
+    const home = () => directoryFor(connect, principal, principal, authority);
+    return { principal, remote, home, space };
+  }
+  return {
+    async interrupted(address, invitationId, instance) {
+      // Home can confirm a previous join even when its single use is spent.
+      const { remote, principal, home, space } = await open(address);
+      const run = await pendingJoin(
+        await home(),
+        space,
+        instance,
+        invitationId,
+        true,
+      );
+      if (!run) return false;
+      const target = membershipTarget(
+        remote.driver,
+        principal,
+        authority,
+        space,
+        run.instance,
+      );
+      const entry = await target.me();
+      if (!entry || entry.membershipId === run.membershipId) return false;
+      previewedInstance = run.instance;
+      resumeId = run.id;
+      return true;
+    },
+    async preview({ address, instance, arguments: { secret, invitationId } }) {
+      const { remote } = await open(address);
+      const terms = await previewInvitation(
+        remote,
+        instance,
+        invitationId,
+        secret,
+      );
+      previewedInstance = terms.instance;
+      return terms;
+    },
+    async join(
+      { address, instance: route, arguments: { secret, invitationId } },
+    ) {
+      const { remote, principal, home, space } = await open(address);
+      const directory = await home();
+      const target = async (instance?: string) => {
+        const id = instance ??
+          (await previewInvitation(remote, route, invitationId, secret))
+            .instance;
+        return membershipTarget(remote.driver, principal, authority, space, id);
+      };
+      if (resumeId && previewedInstance) {
+        // The resume button only records the grant the preview observed.
+        const result = await resumeRun(
+          directory,
+          await target(previewedInstance),
+          resumeId,
+        );
+        if (result !== "complete") throw new Error("Membership unconfirmed");
+      } else {
+        await joinRowSpace(
+          { did: space, instance: route ?? previewedInstance, open: target },
+          directory,
+          invitationId,
+          secret,
+        );
+      }
+      joined(address.replace(/~space$/, "~root"));
+    },
+  };
+}
+
+/** Opens an invitation on a host with its own page and navigation. */
+export function invitationForMount(
+  server: Deployment,
+  initialUrl: string,
+  joined: (root: string) => void,
+) {
+  let device: Awaited<ReturnType<typeof signInForMount>> | undefined;
+  let socket: WebSocket | undefined;
+  let closed = false;
+  const { connect } = identityConnections(async (did) => {
+    if (!device) throw new Error("Sign in first");
+    const connection = await connectDevice(
+      server,
+      device,
+      did,
+      () => Promise.resolve(),
+    );
+    socket = connection.socket;
+    return connection;
+  }, () => closed);
+  const client = invitationClient(
+    server.base.host,
+    async () => {
+      device ??= await signInForMount(server);
+      return { principal: device.principal, connect };
+    },
+    joined,
+  );
+  const link = consumeRowJoin(client, globalThis, initialUrl);
+  if (!link) return;
+  if (!link.address.startsWith("cf://" + server.base.host + "/")) {
+    link.cancel();
+    throw new Error("Unsupported deployment");
+  }
+  function close() {
+    closed = true;
+    socket?.close();
+    link?.release();
+  }
+  globalThis.addEventListener("pagehide", close, { once: true });
+  return {
+    address: link.address,
+    expiresAt: link.expiresAt,
+    cancel() {
+      link.cancel();
+      close();
+    },
+    async preview() {
+      if (
+        await client.interrupted(link.address, link.invitationId, link.instance)
+      ) return;
+      return await link.preview();
+    },
+    async join() {
+      try {
+        await link.join();
+      } finally {
+        close();
+      }
+    },
+  };
 }
 
 /** Pins a same-origin deployment before sending a device proof. */
@@ -265,29 +514,31 @@ async function browserRuntime(
   // overlap when a new connection closes at once.
   const recovering = new Set<symbol>();
   const backoff = new Backoff();
-  const statementKey = "cf.row.delegation." + server.identity;
-  const statements = binaryRecords();
-  const legacy = localStorage.getItem(statementKey);
-  if (legacy !== null) {
-    await statements.update(
-      statementKey,
-      (prior) => prior ?? Uint8Array.fromBase64(legacy),
-    );
-    localStorage.removeItem(statementKey);
-  }
-  const personaKey = "cf.row.persona." + server.identity;
-  const requestedPersona = sessionStorage.getItem(personaKey);
+  const pending = await pendingDelegation(server);
+  const legacyKey = "cf.row.persona." + server.identity;
+  const selectionKey = (root: string) => legacyKey + "." + root;
+  const previous = sessionStorage.getItem(legacyKey);
+  let personal = route === "personal";
+  let personaKey = "";
+  const signOut = route && installBrowserSignOut(() => {
+    sessionStorage.removeItem(legacyKey);
+    if (personaKey) sessionStorage.removeItem(personaKey);
+    if (personal) history.replaceState(null, "", "/");
+  });
   // The root session can be needed to select a separate persona.
   const firstView = (active: { principal: string }) =>
-    openingAddress(route, active.principal);
+    previous || sessionStorage.getItem(selectionKey(active.principal))
+      ? undefined
+      : openingAddress(route, active.principal);
   const { device: rootDevice, connection: enrolled } = await login.authenticate(
     server,
-    async (_verb, bytes) => {
-      await statements.write(statementKey, bytes);
-    },
+    pending.save,
     end,
-    requestedPersona ? undefined : firstView,
+    firstView,
   );
+  personaKey = selectionKey(rootDevice.principal);
+  const requestedPersona = sessionStorage.getItem(personaKey) ??
+    previous ?? rootDevice.initialPersona;
   let initial = enrolled;
   const connectRoot = (did: string, address?: string) => {
     const linked = initial;
@@ -320,7 +571,8 @@ async function browserRuntime(
           device = restore(
             saved.readsFor ? Uint8Array.fromBase64(saved.readsFor) : undefined,
           );
-        } catch {
+        } catch (error) {
+          if (!saved.readsFor) throw error;
           try {
             const refreshed = await rootDevice.issueReadsFor(
               saved.principal,
@@ -343,10 +595,19 @@ async function browserRuntime(
         }
       } else {
         sessionStorage.removeItem(personaKey);
+        sessionStorage.removeItem(legacyKey);
+        if (rootDevice.initialPersona) throw new Error("Profile unavailable");
       }
     } finally {
       conn?.socket.close();
     }
+  }
+  // Keep a tab's active persona through an upgrade only after checking its control.
+  if (previous) {
+    if (previous === device.principal) {
+      sessionStorage.setItem(personaKey, previous);
+    }
+    sessionStorage.removeItem(legacyKey);
   }
   const principal = device.principal;
   const current = route === "personal"
@@ -355,6 +616,9 @@ async function browserRuntime(
       embed: false,
     }
     : route;
+  if (current) {
+    personal = !current.embed && localSpace(current.address) === principal;
+  }
   // A framed page has no URL that a person can see or copy.
   const urlParameters = current && !current.embed && self === top
     ? pageParameters(
@@ -565,41 +829,14 @@ async function browserRuntime(
       : await connectRoot(target.principal);
     const owned = target !== device;
     try {
-      const { driver } = conn;
-      const [instance] = await Promise.all([
-        lookupSettled(() => driver.spaceInstance()),
-        verb === "record-delegation"
-          ? ensurePersonalRoot(server, conn)
-          : undefined,
-      ]);
-      await storeStatement(driver, instance, verb, bytes);
+      await recordStatement(server, conn, verb, bytes);
     } finally {
       if (owned) conn.socket.close();
     }
   }
   const record: RecordStatement = (verb, bytes) =>
     recordFor(rootDevice, verb, bytes);
-  const registerPending = () =>
-    registrationStatus(statements.read(statementKey).then(register));
-
-  /** Persists a pending grant and prepares Home for the sidebar. */
-  async function register(statement: unknown) {
-    if (statement instanceof Uint8Array) {
-      await record("record-delegation", statement.slice());
-      try {
-        await statements.update(
-          statementKey,
-          (current) =>
-            current instanceof Uint8Array && sameStatement(current, statement)
-              ? undefined
-              : current,
-        );
-      } catch {
-        return true;
-      }
-    }
-    return false;
-  }
+  const registerPending = () => registrationStatus(pending.register(record));
 
   const origin = document.querySelector<HTMLMetaElement>(
     "meta[name=embedding-origin]",
@@ -741,7 +978,8 @@ async function browserRuntime(
               },
             };
           },
-          current.embed || self !== top ? undefined : {
+          current.embed || self !== top || !signOut ? undefined : {
+            signOut,
             async listPersonas() {
               if (!(await recording).ready) return [];
               const conn = rootDevice === device
@@ -759,12 +997,8 @@ async function browserRuntime(
               }
             },
             switchIdentity(nextPrincipal?: string) {
-              if (nextPrincipal && nextPrincipal !== rootDevice.principal) {
-                sessionStorage.setItem(personaKey, nextPrincipal);
-              } else {
-                sessionStorage.removeItem(personaKey);
-              }
               const targetSpace = nextPrincipal ?? rootDevice.principal;
+              sessionStorage.setItem(personaKey, targetSpace);
               if (localSpace(current.address) === principal) {
                 location.assign(
                   rowLocation(new URL(location.href), {
@@ -925,21 +1159,19 @@ export async function startRowShell(
   installTheme();
   const login = deviceLogin(initialDeviceLink, report);
   let joining: ReturnType<typeof browserRuntime> | undefined;
-  let previewedInstance: string | undefined;
-  async function invitation(address: string) {
-    const did = localSpace(address);
-
+  const invitations = invitationClient(location.host, () => {
     joining ??= deployment().then((server) => browserRuntime(server, login))
-      .then(
-        async (app) => {
-          await startSession(app.runtime);
-          return app;
-        },
-      );
-    const app = await joining;
-    const remote = await app.connect(did);
-    return { ...app, did, remote };
-  }
+      .then(async (app) => {
+        await startSession(app.runtime);
+        return app;
+      });
+    return joining;
+  }, (address) => {
+    location.replace(rowLocation(new URL(location.href), {
+      address,
+      embed: false,
+    }));
+  });
   try {
     if (history.state?.cfUpdate && !location.pathname.startsWith("/join")) {
       const build = await newestBuild(
@@ -963,50 +1195,7 @@ export async function startRowShell(
       }
       return;
     }
-    return await bootRowShell({
-      async preview(
-        { address, instance: route, arguments: { secret, invitationId } },
-      ) {
-        const { remote } = await invitation(address);
-        const terms = await previewInvitation(
-          remote,
-          route,
-          invitationId,
-          secret,
-        );
-        previewedInstance = terms.instance;
-        return terms;
-      },
-      async join(
-        { address, instance: route, arguments: { secret, invitationId } },
-      ) {
-        const { connect, principal, did, remote } = await invitation(address);
-        const personal = await directoryFor(connect, principal);
-        // A spent invitation cannot be previewed again after a lost receipt.
-        const open = async (instance?: string) => {
-          const id = instance ??
-            (await previewInvitation(remote, route, invitationId, secret))
-              .instance;
-          return membershipTarget(
-            remote.driver,
-            principal,
-            location.host,
-            did,
-            id,
-          );
-        };
-        await joinRowSpace(
-          { did, instance: route ?? previewedInstance, open },
-          personal,
-          invitationId,
-          secret,
-        );
-        location.replace(rowLocation(new URL(location.href), {
-          address: address.replace(/~space$/, "~root"),
-          embed: false,
-        }));
-      },
-    }, async () => {
+    return await bootRowShell(invitations, async () => {
       const server = await deployment(await initialDescription);
       const url = new URL(location.href);
       const state = isPersonal(url) ? "personal" : readLocation(url);

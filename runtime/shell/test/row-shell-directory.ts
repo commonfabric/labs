@@ -7,12 +7,19 @@ import { sha256 } from "@commonfabric/content-hash";
 import { parseAddressStrict } from "@commonfabric/client/address";
 import {
   type Bytes,
+  decodeClientMessage,
+  decodeServerMessage,
   inviteArguments,
   spaceVerbs,
 } from "@commonfabric/client/protocol";
+import { spaceDigest } from "@commonfabric/lib-shell/row";
 
 import { addArguments, committed } from "../../client/conformance/matrix.ts";
-import { run, withServer } from "../../client/integration/browser.ts";
+import {
+  type Page,
+  run,
+  withServer,
+} from "../../client/integration/browser.ts";
 import {
   createSpace,
   instantiate,
@@ -28,9 +35,11 @@ import {
 } from "../../client/src/host/transport.ts";
 import {
   didFromDigest,
+  didFromPublicKey,
   parseDid,
   SigningKey,
 } from "../../client/src/identity/mod.ts";
+import { decodeSigned } from "../../client/src/trusted/interaction.ts";
 import {
   connect,
   type Deployment,
@@ -119,6 +128,7 @@ export async function withDirectory(
   settings: Record<string, unknown> = {},
   binary: "commonfabric-row-server" | "cf" = "commonfabric-row-server",
   ownerQuota = guest === owner.did ? 2 : 1,
+  defaultQuota?: number,
 ) {
   const dir = await Deno.makeTempDir();
   try {
@@ -138,6 +148,7 @@ export async function withDirectory(
       dir + "/creation.json",
       JSON.stringify({
         creators: { [guest]: 1, [owner.did]: ownerQuota },
+        default: defaultQuota,
         invitation_lifetime_ms: 120000,
         invitation_by_secret: true,
       }),
@@ -201,6 +212,54 @@ export async function withDirectory(
   } finally {
     await Deno.remove(dir, { recursive: true });
   }
+}
+
+/** Drops the first successful redemption receipt before Home can record the join. */
+export async function loseRedemptionReceipt(page: Page, space: string) {
+  const committed = Promise.withResolvers<void>();
+  const calls = { previews: 0, redemptions: 0 };
+  await page.routeWebSocket("**/*", (socket) => {
+    const upstream = socket.connectToServer();
+    let redeem: string | undefined;
+    socket.onMessage((payload) => {
+      if (typeof payload !== "string" && payload[5] === 0) {
+        const read = decodeClientMessage(new Uint8Array(payload));
+        if (
+          read.kind === "subscribe" && read.space === space &&
+          read.view === 5
+        ) calls.previews++;
+      }
+      if (typeof payload !== "string" && payload[5] === 41) {
+        const event = decodeSigned(new Uint8Array(payload));
+        if (
+          event.kind === "event" &&
+          spaceDigest(didFromPublicKey(event.spaceId)) === space &&
+          event.target.handler === spaceVerbs.redeem
+        ) {
+          calls.redemptions++;
+          if (calls.redemptions === 1) redeem = event.clientEventId.toHex();
+        }
+      }
+      upstream.send(payload);
+    });
+    upstream.onMessage((payload) => {
+      if (redeem && typeof payload !== "string" && payload[5] === 5) {
+        const frame = decodeServerMessage(new Uint8Array(payload));
+        if (
+          frame.kind === "frame" &&
+          frame.outcomes.some((outcome) =>
+            outcome.clientEventId === redeem &&
+            outcome.kind === "committed"
+          )
+        ) {
+          committed.resolve();
+          return;
+        }
+      }
+      socket.send(payload);
+    });
+  });
+  return { calls, committed: committed.promise };
 }
 
 /** Issues a single-use writer invitation for a fresh space. */

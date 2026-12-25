@@ -157,6 +157,21 @@ interface InvitationTarget {
   open(instance?: string): Promise<MembershipTarget>;
 }
 
+/** Finds the confirmed join for this link, including links without an instance. */
+export async function pendingJoin(
+  directory: MembershipDirectory,
+  did: string,
+  instance: string | undefined,
+  invitationId: string,
+  needsSecret: boolean,
+) {
+  return (await directory.pending()).find((run) =>
+    run.kind === "join" && run.did === did &&
+    (instance === undefined || run.instance === instance) &&
+    run.invitationId === invitationId && run.needsSecret === needsSecret
+  );
+}
+
 /** Starts redemption, or records a membership already granted by creation. */
 export async function joinRowSpace(
   destination: MembershipTarget | InvitationTarget,
@@ -167,11 +182,7 @@ export async function joinRowSpace(
 ) {
   const { did, instance } = destination;
   const pending = invitationId || eventId
-    ? (await directory.pending()).find((run) =>
-      run.kind === "join" && run.did === did &&
-      (instance === undefined || run.instance === instance) &&
-      run.invitationId === invitationId && run.needsSecret === !!secret
-    )
+    ? await pendingJoin(directory, did, instance, invitationId, !!secret)
     : undefined;
   const target = "open" in destination
     ? await destination.open(instance ?? pending?.instance)

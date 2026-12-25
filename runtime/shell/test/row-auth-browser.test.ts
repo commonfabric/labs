@@ -231,9 +231,12 @@ describe("row-auth-browser", () => {
           "link",
           { name: "Personal space" },
         ).waitFor();
+        await button(page, "Unnamed profile (active)").waitFor();
+        const personal = await page.getByRole("link", {
+          name: "Personal space",
+        }).getAttribute("href");
         await page.keyboard.press("Escape");
         await checkDevice(page, generated, seed);
-        expect(opens).toHaveLength(1);
         const [first] = opens;
         expect(first.clientKind).toBe("engine");
         expect(first.chain).toHaveLength(1);
@@ -247,6 +250,23 @@ describe("row-auth-browser", () => {
           ).issuer,
         ).toBe(generated);
         expect(first.home).toBeDefined();
+        const acting = opens.find((open) => open.chain.length === 2);
+        if (!acting) throw new Error("Missing profile session");
+        expect(acting.clientKind).toBe("engine");
+        expect(acting.readsFor).toBeUndefined();
+        const [control, device] = acting.chain.map((link) =>
+          decodeDetachedDelegation(
+            link,
+            (issuer) =>
+              acting.keys?.find((key) => didFromPublicKey(key) === issuer),
+          )
+        );
+        expect(control.delegate).toBe(generated);
+        expect(control.issuer).not.toBe(generated);
+        expect(control.expires).toBeUndefined();
+        expect(device.issuer).toBe(generated);
+        expect(acting.chain[1]).toEqual(first.chain[0]);
+        expect(decodeURIComponent(personal!)).toContain(control.issuer);
         const paste = async () => {
           await page.evaluate((key) => {
             location.hash = "k=" + key;

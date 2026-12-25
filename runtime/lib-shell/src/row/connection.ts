@@ -372,7 +372,13 @@ export async function ensurePersonalRoot(
   if (!homeRoot) return;
   const address = `cf://${base.host}/${driver.principal}/~root`;
   const root = await resolveSettled(driver, address);
-  if (root.kind === "found") return;
+  if (root.kind === "found") {
+    if (
+      root.target.kind === "instance" && root.target.lineage === homeRoot &&
+      root.space === spaceDigest(driver.principal)
+    ) return root.entity;
+    return;
+  }
   if (root.kind === "unavailable") throw new DirectoryBusy();
   const instance = await spaceInstanceSettled(driver);
   // A personal space can have a custom lineage or no declared root.
@@ -392,6 +398,7 @@ export async function ensurePersonalRoot(
   ) {
     throw new Error("Home installation failed");
   }
+  return installed.entity;
 }
 
 /** Selects a follow by its row, or by what it follows. */
@@ -659,16 +666,10 @@ export async function registerProfile(
   }
 }
 
-/**
- * Mints an `IDENT-11` persona principal controlled by `device.rootPrincipal`,
- * sets up its Home and default-public Profile space, issues an `IDENT-24`
- * `reads-for` delegation from the person's root key, and discards the persona key.
- */
-export async function mintPersona(
+/** Creates a profile principal and its Home without publishing any personal data. */
+export async function createPersonaControl(
   deployment: Deployment,
   device: DeviceIdentity,
-  prompt: RootPrompt,
-  label: string,
 ) {
   const personaKey = new SigningKey();
   const principal = personaKey.did;
@@ -676,7 +677,7 @@ export async function mintPersona(
     delegate: device.rootPrincipal,
     kind: "represents",
     scope: fullScope,
-    notBefore: BigInt(Date.now()),
+    notBefore: deployment.now?.() ?? BigInt(Date.now()),
   }));
   // Create the persona's Home space with the persona key before discarding it.
   await registerHome({ ...deployment, channels: undefined }, personaKey);
@@ -695,23 +696,35 @@ export async function mintPersona(
       { authority: deployment.base.host },
     );
     const spaceInst = await spaceInstanceSettled(setupDriver);
-    const api = await describeSettled(setupDriver, spaceInst);
-    const recordVerb = api.exports.find((e) =>
-      e.kind === "verb" && e.name === "record-delegation"
+    await commitSettled(
+      setupDriver,
+      spaceInst,
+      spaceVerbs.recordDelegation,
+      new Map([[1, { kind: "bytes", value: control }]]),
+      "Failed to record persona control statement",
     );
-    if (recordVerb) {
-      await commitSettled(
-        setupDriver,
-        spaceInst,
-        recordVerb.id,
-        new Map([[1, { kind: "bytes", value: control }]]),
-        "Failed to record persona control statement",
-      );
-    }
   } finally {
     if (setupDriver) await setupDriver.close();
     else setupSocket.close();
   }
+  return { principal, control, profileRoot };
+}
+
+/**
+ * Mints an `IDENT-11` persona principal controlled by `device.rootPrincipal`,
+ * sets up its Home and default-public Profile space, issues an `IDENT-24`
+ * `reads-for` delegation from the person's root key, and discards the persona key.
+ */
+export async function mintPersona(
+  deployment: Deployment,
+  device: DeviceIdentity,
+  prompt: RootPrompt,
+  label: string,
+) {
+  const { principal, control, profileRoot } = await createPersonaControl(
+    deployment,
+    device,
+  );
   const readsFor = await device.issueReadsFor(principal, prompt);
   // Verify delegated access through the control statement without the persona key.
   const personaDevice = device.asPersona({ principal, control, readsFor });

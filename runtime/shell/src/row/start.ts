@@ -9,6 +9,7 @@ import type { SignedDescription } from "@commonfabric/client";
 import {
   DeviceIdentity,
   type DeviceRequest,
+  installBrowserSignOut,
   type Mount,
   mountAddress,
   type MountEnd,
@@ -17,16 +18,21 @@ import {
 } from "@commonfabric/lib-shell/row";
 
 import { consumeDeviceLinkFragment } from "../lib/device-link.ts";
-import { startRowShell } from "./entry.ts";
+import { invitationForMount, signInForMount, startRowShell } from "./entry.ts";
+
+export { invitationClaims } from "./join-link.ts";
 
 export {
   DeviceIdentity,
   type DeviceRequest,
+  installBrowserSignOut,
+  invitationForMount,
   type Mount,
   mountAddress,
   type MountEnd,
   type MountOptions,
   type PatternAssets,
+  signInForMount,
   startRowShell,
 };
 

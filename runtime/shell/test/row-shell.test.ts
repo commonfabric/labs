@@ -1310,6 +1310,7 @@ describe("Row shell browser", () => {
     expect(page.logs).toEqual([]);
     expect(page.writes).toEqual([null, page.location.href]);
     expect(page.requests).toEqual([]);
+    globalThis.dispatchEvent(new Event("pagehide"));
   });
 
   it("previews explicitly and clears the secret even if redemption fails (T-SHARE-5)", async () => {

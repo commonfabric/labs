@@ -6,6 +6,17 @@ Run `bin/cf dev` from the repository root to serve the application.
 [browser test](test/row-shell-browser.test.ts) exercises device linking, an
 action and a reload against a local server.
 
+**Create New Identity** creates an unnamed profile in the shell and Web Weaver.
+Save the recovery phrase for the identity. The profile delegates to the
+identity, and the identity delegates to the device. The browser signs with the
+device key. Other members see the profile identifier. Creating the profile
+publishes no name and grants no access to the identity's Home.
+
+Signing in again with the recovery phrase restores the same profile from Home.
+Importing a key file or opening a key link signs in directly as that identity.
+Existing identities without an automatic profile keep their original
+memberships. Use **My Spaces** in the shell to switch the active profile.
+
 If you reload while linking a device, Home may have recorded its delegation
 before the browser received the receipt. When Home reports a duplicate ID, the
 shell confirms registration only if Home lists the exact signed delegation and
@@ -14,6 +25,12 @@ shows that it has not been revoked.
 Use the Common Fabric logo to open My Spaces, switch spaces, or create a space.
 Select the title to return to the current space's root. Members, History and
 Inspector stay in the header.
+
+Open **My Spaces** and select **Sign out** under **Acting as** to forget the
+device key in this browser. This signs out other shell tabs on the same origin,
+clears the active persona and dismisses open invitations. A shared space link
+keeps its address so you can sign in with another identity. A personal space
+returns to the sign-in screen for the next person's Home.
 
 My Spaces shows the name you saved in Home. For unnamed spaces, the menu shows
 the root pattern's title, or its text `name` output if it declares no title.
@@ -73,3 +90,52 @@ under. State `frame-src 'none'`, and admit inline scripts: a `script-src`, or a
 `default-src` where the policy has no `script-src`, otherwise refuses the
 guest's script. The [host browser test](test/row-host-browser.test.ts) runs a
 host page on another origin than the server.
+
+Call `installBrowserSignOut` once per page with a callback that clears
+tab-specific state. Bind the returned function to a trusted sign-out action.
+
+## Local Web Weaver
+
+[Web Weaver](scripts/web-weaver.ts) serves the browser client on its own
+loopback origin. Start a disposable deployment with the host origin listed.
+
+```sh
+mkdir -p .cf
+CF_HOST_ORIGINS='["http://127.0.0.1:8787"]' bin/cf dev --port 8790 \
+  --dir .cf/weaver-local --key "$PWD/.cf/weaver-local.key"
+```
+
+In another terminal, use the deployment DID in `.cf/weaver-local/server.json` as
+`SERVER_DID`.
+
+```sh
+deno run --frozen --allow-read --allow-net=127.0.0.1:8790,127.0.0.1:8787 \
+  runtime/shell/scripts/web-weaver.ts http://127.0.0.1:8790 "$SERVER_DID"
+```
+
+The host verifies the signed inventory and each asset at startup. Restart it to
+pick up a new build. Open `http://127.0.0.1:8787/space?address=` followed by the
+URL-encoded address of a space on that deployment. Use the disposable key file
+to link the browser. The address grants no access.
+
+Select **Sign out** in the Web Weaver header to forget the device key in this
+browser. Other open Web Weaver tabs on the same origin sign out too. The shell
+on port 8790 keeps its own sign-in. A space prompts for an identity again.
+Signing out during a preview clears the invitation from the tab. Reopen the
+original invitation link to preview it again.
+
+For a secret-bearing invitation the deployment must allow
+`invitation_by_secret`. Open the invitation's `/join` path, query and fragment
+on the Web Weaver origin. Leave the server in the address unchanged. The page
+clears the URL and keeps the invitation in the tab through sign-in. Select
+**Preview invitation** to check the issuer, note, role and expiry. **Join**
+records the membership in Home and opens the space. **Cancel** removes the tab's
+copy without redeeming. To finish recording an interrupted join, reopen the
+invitation with the same identity and select **Resume join** after preview.
+
+The [Chrome tests](test/web-weaver.test.ts) create temporary Looms and exercise
+sign-in, editing, both invitation forms, reload, refusal and receipt loss.
+
+```sh
+deno test -A --frozen --shuffle=$(deno task -q test-seed) runtime/shell/test/web-weaver.test.ts
+```

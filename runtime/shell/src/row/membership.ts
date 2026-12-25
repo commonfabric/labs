@@ -37,11 +37,12 @@ export async function directoryFor(
   connect: Connect,
   principal: string,
   did = principal,
+  authority = location.host,
 ) {
   const { driver } = await connect(did);
   const result = await resolveSettled(
     driver,
-    `cf://${location.host}/${did}/~root`,
+    `cf://${authority}/${did}/~root`,
   );
   if (
     result.kind !== "found" || result.target.kind !== "instance" ||
