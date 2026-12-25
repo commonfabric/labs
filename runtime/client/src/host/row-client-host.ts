@@ -717,12 +717,14 @@ export class RowClientHost {
         ["click", "cf-submit", "cf-send"].includes(event.eventType) ||
         (event.eventType === "submit" && !target.form));
       const time = this.#clock.now();
+      const texts = this.#renderer.sentTexts;
       if (
         activate && (
           !mounted?.() || globalThis.top !== globalThis.window ||
           !globalThis.navigator.userActivation.isActive
         )
-      ) return;
+      ) return texts.failed(event);
+      let submitted = false;
       // A person who left the view needs no message about its button.
       const left = () =>
         this.#closing || !this.#subscriptions.has(sub.view.subId);
@@ -775,6 +777,7 @@ export class RowClientHost {
           };
           const waits = () =>
             this.#pending.pending && disclosure() === "unconfirmed";
+          submitted = true;
           this.#submit(
             event,
             { target, waits, sign },
@@ -822,6 +825,7 @@ export class RowClientHost {
         const evidence = render
           ? templateEvidence(render, sub.view, positions, proof.payload)
           : encodeSignedGestureEvidence(proof);
+        submitted = true;
         this.#submit(
           event,
           evidence,
@@ -837,6 +841,8 @@ export class RowClientHost {
           event: undefined,
           reason: { class: "evidence" },
         });
+      }).finally(() => {
+        if (!submitted) texts.failed(event);
       });
     };
   }
@@ -939,6 +945,7 @@ export class RowClientHost {
     const mounted = activation(event);
     const epoch = this.#recoveryEpoch;
     const edits = this.#renderer.pendingEdits;
+    const texts = this.#renderer.sentTexts;
     const press = proof instanceof Uint8Array ? undefined : proof;
     const order = ++this.#gestures;
     const earlier = this.#pressed;
@@ -975,6 +982,7 @@ export class RowClientHost {
         const again = first?.id !== undefined && !this.#awaits(first);
         if (!evidence || (again && !mounted?.())) {
           edits.finish(event);
+          texts.failed(event);
           if (again && first?.told) {
             first.last = order;
             return;
@@ -1000,6 +1008,7 @@ export class RowClientHost {
           }],
         });
         edits.finish(event);
+        texts.failed(event);
         return;
       }
       const now = this.#clock.now();
@@ -1066,9 +1075,12 @@ export class RowClientHost {
           submitted?.(result);
           if (result.event) {
             edits.sent(event, result.event.clientEventId);
+            texts.sent(event, result.event.clientEventId);
             if (result.changes.length) {
               signs.finish(result.event.clientEventId);
             }
+          } else if (result.changes.some(({ kind }) => kind === "Refused")) {
+            texts.failed(event);
           }
           this.#apply(result, unpainted && edits.open ? undefined : event);
           edits.finish(event);
@@ -2143,6 +2155,7 @@ export class RowClientHost {
         for (const outcome of message.outcomes) {
           if (outcome.kind !== "committed") continue;
           const { clientEventId: id, positions } = outcome;
+          this.#renderer.sentTexts.committed(id);
           const sub = this.#subscriptions.get(
             this.#pending.subscriptionOf(id) ?? 0,
           );
@@ -2594,6 +2607,7 @@ export class RowClientHost {
     this.#activations.delete(id);
     this.#pending.cancel(id);
     this.#renderer.pendingEdits.failed(id);
+    this.#renderer.sentTexts.failed(id);
     this.#clearInactiveDisplays();
     if (!this.#deliveringOutcomes.some((reply) => reply.clientEventId === id)) {
       this.#guestCalls.get(id)?.({ kind: "fault" });

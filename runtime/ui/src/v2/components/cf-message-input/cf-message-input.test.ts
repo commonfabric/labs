@@ -134,7 +134,10 @@ describe("cf-message-input", () => {
 
       button.click();
 
-      expect(sent).toEqual([{ message: "hello" }]);
+      expect(sent).toEqual([{
+        message: "hello",
+        restore: expect.any(Function),
+      }]);
     });
 
     it("empties the input before announcing the send, and returns focus to it", async () => {
@@ -150,6 +153,64 @@ describe("cf-message-input", () => {
       expect(element.value).toBe("");
       expect(input.value).toBe("");
       expect(input.focusCount).toBe(1);
+    });
+
+    /** Sends `text`, and returns the function that takes it back. */
+    async function send(
+      { element, input, button, sent }: Awaited<
+        ReturnType<typeof messageInputWith>
+      >,
+      text: string,
+    ) {
+      await type(element, input, text);
+      button.click();
+      const { restore } = sent.at(-1) as { restore: () => void };
+      return async () => {
+        restore();
+        await element.updateComplete;
+      };
+    }
+
+    /** The texts that the message input shows below its input. */
+    const unsent = (element: CFMessageInput) =>
+      Array.from(
+        element.shadowRoot!.querySelectorAll("[role=status] span"),
+        (line) => line.textContent,
+      );
+
+    it("puts a text that was not sent back into the empty input", async () => {
+      const fixture = await messageInputWith();
+      const restore = await send(fixture, "hello");
+      const { element, input } = fixture;
+
+      // The answer can come before the message input has rendered.
+      await restore();
+
+      expect(input.value).toBe("hello");
+      expect(element.value).toBe("hello");
+      expect(unsent(element)).toEqual([]);
+      // The person may be somewhere else by now.
+      expect(input.focusCount).toBe(1);
+    });
+
+    it("shows an unsent text below a newer one, and adds it on request", async () => {
+      const fixture = await messageInputWith();
+      const { element, input } = fixture;
+      const first = await send(fixture, "one");
+      const second = await send(fixture, "two");
+      await type(element, input, "three");
+
+      await first();
+      await second();
+
+      expect(input.value).toBe("three");
+      expect(unsent(element)).toEqual(["Not sent: one", "Not sent: two"]);
+      element.shadowRoot!.querySelector<HTMLElement>("[role=status] cf-button")!
+        .click();
+      await element.updateComplete;
+      expect(input.value).toBe("three one");
+      expect(element.value).toBe("three one");
+      expect(unsent(element)).toEqual(["Not sent: two"]);
     });
 
     it("emits nothing while the input holds only whitespace", async () => {
@@ -170,7 +231,10 @@ describe("cf-message-input", () => {
 
       const enter = press(input, { key: "Enter" });
 
-      expect(sent).toEqual([{ message: "hello" }]);
+      expect(sent).toEqual([{
+        message: "hello",
+        restore: expect.any(Function),
+      }]);
       expect(enter.defaultPrevented).toBe(true);
     });
 

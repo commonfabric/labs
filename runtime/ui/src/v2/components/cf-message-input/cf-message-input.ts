@@ -15,7 +15,9 @@ import { BaseElement } from "../../core/base-element.ts";
  * @attr {string} value - Current input value
  * @attr {string} size - Coordinated control size: "xs" | "sm" | "md" | "lg" | "xl" (default: "lg")
  *
- * @fires cf-send - Fired when send button is clicked or Enter is pressed. detail: { message: string }
+ * @fires cf-send - Fired when send button is clicked or Enter is pressed. detail: { message: string, restore: () => void }.
+ *   The input is empty by then. Call `restore()` if the message was not sent. It puts the text back into the empty
+ *   input, or shows it below the text that the person has typed since.
  *
  * @example
  * <cf-message-input
@@ -47,6 +49,19 @@ export class CFMessageInput extends BaseElement {
       cf-button {
         white-space: nowrap;
       }
+
+      .unsent {
+        display: flex;
+        gap: var(--cf-spacing-2, 0.5rem);
+        align-items: center;
+        margin-top: var(--cf-spacing-2, 0.5rem);
+      }
+
+      .unsent span {
+        flex: 1;
+        min-width: 0;
+        overflow-wrap: anywhere;
+      }
     `,
   ];
 
@@ -57,6 +72,7 @@ export class CFMessageInput extends BaseElement {
     disabled: { type: Boolean, reflect: true },
     value: { type: String },
     size: { type: String, reflect: true },
+    unsent: { state: true },
   };
 
   declare placeholder: string;
@@ -65,6 +81,9 @@ export class CFMessageInput extends BaseElement {
   declare disabled: boolean;
   declare value: string;
   declare size: "xs" | "sm" | "md" | "lg" | "xl";
+
+  /** Messages that were not sent while the input held a newer text. */
+  declare private unsent: readonly string[];
 
   private _inputElement?: HTMLElement;
 
@@ -76,6 +95,7 @@ export class CFMessageInput extends BaseElement {
     this.disabled = false;
     this.value = "";
     this.size = "lg";
+    this.unsent = [];
   }
 
   override firstUpdated() {
@@ -92,15 +112,13 @@ export class CFMessageInput extends BaseElement {
 
     const message = input.value;
 
-    // Clear the input
-    input.value = "";
-    this.value = "";
+    this._setText("");
 
     forwardActivation(
       this,
       event,
       new CustomEvent("cf-send", {
-        detail: { message },
+        detail: { message, restore: () => this._restore(message) },
         bubbles: true,
         composed: true,
       }),
@@ -108,6 +126,25 @@ export class CFMessageInput extends BaseElement {
 
     // Restore focus to input for rapid entry (chat, list-building workflows)
     input.focus();
+  }
+
+  /** Changes the text here and in the input, which keeps a value of its own. */
+  private _setText(text: string) {
+    Object.assign(this._inputElement!, { value: text });
+    this.value = text;
+  }
+
+  private _restore(message: string) {
+    const { value } = this._inputElement as HTMLElement & { value?: string };
+    if (value) this.unsent = [...this.unsent, message];
+    else this._setText(message);
+  }
+
+  private _putBack(index: number) {
+    const message = this.unsent[index]!;
+    this.unsent = this.unsent.toSpliced(index, 1);
+    this._setText(this.value ? `${this.value} ${message}` : message);
+    this._inputElement!.focus();
   }
 
   private _handleKeyDown(event: KeyboardEvent) {
@@ -146,6 +183,20 @@ export class CFMessageInput extends BaseElement {
         >
           ${this.buttonText}
         </cf-button>
+      </div>
+      <div role="status">
+        ${this.unsent.map((message, index) =>
+          html`
+            <div class="unsent">
+              <span>Not sent: ${message}</span>
+              <cf-button
+                size="sm"
+                variant="outline"
+                @click="${() => this._putBack(index)}"
+              >Put back</cf-button>
+            </div>
+          `
+        )}
       </div>
     `;
   }

@@ -559,16 +559,20 @@ function fixture(
     typing = false;
   }
 
+  /** Presses the button, which can hand over a way to `restore` its text. */
   function submit(
     result: RenderBatch & { readonly event?: EventMessage },
     subId = 1,
+    restore?: () => void,
   ): void {
     if (result.event) gestures.push({ ...result, event: result.event, subId });
     else {gestures.push({
         changes: result.changes,
         templates: result.templates,
       });}
-    root.elements("button")[0]!.dispatch(new Event("click"));
+    root.elements("button")[0]!.dispatch(
+      new CustomEvent("click", { detail: { restore } }),
+    );
   }
 
   return {
@@ -688,6 +692,64 @@ describe("host", () => {
       expect(f.text()).toBe("confirmed");
       expect(f.transport.events()).toEqual([]);
       expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+  });
+
+  describe("texts that a component has sent", () => {
+    /** Sends a text, and returns how often the component has it back. */
+    function send(result: Parameters<ReturnType<typeof fixture>["submit"]>[0]) {
+      const f = fixture();
+      f.show();
+      const texts = { restored: 0 };
+      f.submit(result, 1, () => texts.restored++);
+      let seq = 2n;
+      const answer = (outcome: EventOutcome, ...changes: Change[]) => {
+        f.stage(changes);
+        f.transport.receive(frame(seq++, [outcome]));
+        f.scheduler.paint();
+      };
+      return { ...f, texts, answer };
+    }
+
+    it("returns the text when the page refuses to send it", async () => {
+      const f = send({ changes: [refused("mine", { class: "handler" })] });
+      expect(f.texts.restored).toBe(1);
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
+    it("returns the text once when the server refuses it", async () => {
+      const f = send({ event: event("mine"), changes: [] });
+      const outcome: EventOutcome = {
+        kind: "refused",
+        clientEventId: id("mine"),
+        generation: 1n,
+        reason: { class: "policy" },
+      };
+      f.answer({ kind: "busy", clientEventId: id("mine"), retryAfterMs: 5 });
+      expect(f.texts.restored).toBe(0);
+      f.answer(outcome, refused("mine", { class: "policy" }));
+      expect(f.texts.restored).toBe(1);
+      f.answer(outcome, refused("mine", { class: "policy" }));
+      expect(f.texts.restored).toBe(1);
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
+    it("returns no text that the server has taken", async () => {
+      const f = send({ event: event("mine"), changes: [] });
+      f.answer(committed("mine"));
+      f.answer(committed("other"), refused("mine", { class: "policy" }));
+      expect(f.texts.restored).toBe(0);
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
+    it("returns no text to a handler that only changes the page", async () => {
+      const f = send({ changes: [setHole(1, 0, "local")] });
+      expect(f.text()).toBe("local");
+      expect(f.texts.restored).toBe(0);
       await f.host.close();
     });
   });
@@ -4015,6 +4077,8 @@ for (
       },
     });
     f.show();
+    let restored = 0;
+    const returned = Promise.withResolvers<void>();
     f.root.elements("button")[0]!.dispatch(new Event("focusin"));
     f.transport.listener!.receive(encodeSpaceMessage({
       kind: "nonce",
@@ -4031,6 +4095,11 @@ for (
       action === "refuse"
         ? { changes: [refused("approved", { class: "evidence" })] }
         : { event: event("approved"), changes: [] },
+      1,
+      () => {
+        restored++;
+        returned.resolve();
+      },
     );
     await opened.promise;
     const pending = () =>
@@ -4072,6 +4141,8 @@ for (
     await new Promise<void>((resolve) => queueMicrotask(resolve));
     const sent = !canceled && action !== "refuse";
     expect(f.transport.events()).toHaveLength(sent ? 1 : 0);
+    if (!sent) await returned.promise;
+    expect(restored).toBe(sent ? 0 : 1);
     if (action === "reconnect") {
       expect(f.notices).toEqual([{
         kind: "Refused",

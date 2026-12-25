@@ -136,6 +136,9 @@ export default pattern((s: PatternState<State>) => {
   `cf-message-input` sends `e.message` with `oncf-send`, and `cf-file` sends
   `e.files` with `oncf-files`. The compiler lists the fields if you name another
   one.
+- `cf-message-input` empties its field when it sends. If the message is refused,
+  the field gets the text back. If the person has typed something else by then,
+  the unsent text appears below the field with a button that adds it.
 - Pass each value unchanged. The compiler refuses `e.message.trim()` in the
   arrow, so compute with the value in the handler.
 - An event that sends nothing, such as a click, takes an arrow without a
