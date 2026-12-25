@@ -900,26 +900,41 @@ impl Live {
                 let time = now() / 1000;
                 let before = self.application.busy_sources.take();
                 let others = self.application.remote_dependencies.take();
+                let check = crate::exec_core::cursor::check_loads();
+                #[cfg(test)]
+                let between = self.application.between_rule_reads.take();
+                #[cfg(test)]
+                let check = check || between.is_some();
                 let rows = binding::Reader::with_snapshot(&self.reader, time, || {
                     let place = (instance, installed);
                     let evaluate =
                         |whole| self.rule_events(&verified, peer, actor, place, id, whole);
                     let rows = evaluate(false);
-                    // If a space was in use or closed, the rule runs again later. The
-                    // space can be free by now, and then the full load has events
-                    // that this evaluation could not have.
-                    let waits = || {
+                    if check {
+                        #[cfg(test)]
+                        if let Some(act) = between {
+                            act();
+                        }
                         let worker = &self.application;
-                        let asked = worker.remote_dependencies.borrow();
-                        !worker.busy_sources.borrow().is_empty()
-                            || !asked.is_disjoint(&worker.remote.borrow().closed)
-                    };
-                    if crate::exec_core::cursor::check_loads() && !waits() {
-                        let [some, all] = [&rows, &evaluate(true)].map(|rows| {
-                            let (projected, sent) = rows.as_ref()?;
-                            Some(comparable(plan, id, sent, &projected.labels))
-                        });
-                        assert_eq!(some, all, "CF_CHECK_LOADS: events of rule {id:?}");
+                        let mut asked = worker.remote_dependencies.borrow().clone();
+                        asked.extend(&*worker.busy_sources.borrow());
+                        // A space that this evaluation asked for can be in use or
+                        // closed for it and not for the full load, or the other way
+                        // round. The events then differ, and the rule runs again. A
+                        // space that only the full load asks for does not count.
+                        let waits = || {
+                            !asked.is_disjoint(&worker.busy_sources.borrow())
+                                || !asked.is_disjoint(&worker.remote.borrow().closed)
+                        };
+                        let waited = waits();
+                        let again = evaluate(true);
+                        if !waited && !waits() {
+                            let [some, all] = [&rows, &again].map(|rows| {
+                                let (projected, sent) = rows.as_ref()?;
+                                Some(comparable(plan, id, sent, &projected.labels))
+                            });
+                            assert_eq!(some, all, "CF_CHECK_LOADS: events of rule {id:?}");
+                        }
                     }
                     rows
                 })?;

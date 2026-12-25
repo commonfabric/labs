@@ -18036,6 +18036,43 @@ export const Relay=pattern((s:PatternState<State>)=>{
         change_before_the_edge(AfterChange::Evicted).await
     }
 
+    /// The comparison of `CF_CHECK_LOADS` evaluates a rule twice. The board is in
+    /// use for one of the evaluations only.
+    #[tokio::test]
+    async fn the_load_check_allows_that_a_space_is_in_use_for_one_evaluation() -> HostResult<()> {
+        for first in [true, false] {
+            let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+            let (_lease, peer, _output) = connect(&host);
+            let dir = tempfile::tempdir()?;
+            let directory = open_watched(dir.path())?;
+            let watcher = RuleSpace::install(&directory, &peer, WATCHER, |_| {}).await?;
+            let board = RuleSpace::install_seeded(&directory, &peer, 9, BOARD, |_| {}).await?;
+            let shared = &directory.shared;
+            let mut turn = shared.turn(board.id).await.unwrap();
+            board.act(shared, &mut turn, (2, &peer), "add", None)?;
+            let in_use = Arc::new(Mutex::new(first.then_some(turn)));
+            let mut turn = shared.turn(watcher.id).await.unwrap();
+            turn.slot.wake(shared, watcher.id)?;
+            let change = {
+                let (shared, in_use) = (shared.clone(), in_use.clone());
+                move || {
+                    let next = (!first).then(|| shared.available(board.id).ok().unwrap());
+                    *in_use.lock().unwrap() = next;
+                }
+            };
+            let live = turn.slot.live.as_mut().unwrap();
+            live.application.between_rule_reads = Some(Box::new(change));
+            watcher.act(shared, &mut turn, (1, &peer), "connect", Some(&board))?;
+            let live = turn.slot.live.as_ref().unwrap();
+            assert!(live.application.between_rule_reads.is_none());
+            drop(turn);
+            in_use.lock().unwrap().take();
+            rules_have_run(shared).await?;
+            assert_eq!(watcher.sent(dir.path())?, 1);
+        }
+        Ok(())
+    }
+
     /// An event waits for its allowance, and the board is sealed before the retry
     /// ends. The retry evaluates the rule that reads the board too, and cannot read
     /// it. If the board `changes`, that is because its writer has the turn, and the

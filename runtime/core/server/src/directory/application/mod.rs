@@ -96,6 +96,10 @@ pub(super) struct Worker {
     /// Runs once after a trigger query has read, before the catalog knows it.
     #[cfg(test)]
     pub(super) after_rule_read: Option<Box<dyn FnOnce() + Send>>,
+    /// Asks for the comparison of `CF_CHECK_LOADS` for one trigger query, and
+    /// runs between its two evaluations.
+    #[cfg(test)]
+    pub(super) between_rule_reads: Option<Box<dyn FnOnce() + Send>>,
     pub(super) issue_deadlines: BTreeMap<u64, u64>,
     /// The server's own session for each creator whose rules have run.
     pub(super) creators: BTreeMap<commonfabric_core_store::events::PrincipalId, Arc<Peer>>,
@@ -417,6 +421,8 @@ impl Worker {
             issue_time: None,
             #[cfg(test)]
             after_rule_read: None,
+            #[cfg(test)]
+            between_rule_reads: None,
             changed: None,
 
             plans: Default::default(),
