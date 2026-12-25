@@ -2192,7 +2192,9 @@ export const Profile = pattern((s: PatternState<State>) => ({
     invoke_unit(&mut owner, app, "add", 5).await;
     assert_value(&rows(&mut owner, app, people, None).await, principal(1));
     if requires_reader {
-        assert_hidden(&mut server.connect(2).await, app, people).await;
+        // The list opens, and the other person's name is withheld (LABEL-92).
+        let reply = read(&mut server.connect(2).await, app, people, vec![], None).await;
+        instance_bindings::assert_withheld(reply, &did(&id(1)));
     } else {
         assert_value(
             &rows(&mut server.connect(2).await, app, people, None).await,

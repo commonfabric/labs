@@ -645,7 +645,7 @@ const Signed = pattern((s: PatternState<{ text: RequiresIntegrity<string, ByOwne
   [UI]: <h5>{s.text}</h5>,
 }));
 const Loose = pattern((s: PatternState<{ text: RequiresIntegrity<string, ByOwner>; TAKES }>) => ({
-  [UI]: <h6>{s.text}</h6>,
+  [UI]: <h6>Beside: {s.text}</h6>,
 }));
 export default pattern((s: PatternState<State>) => ({
   [UI]: <main>
@@ -669,8 +669,9 @@ export default pattern((s: PatternState<State>) => ({
             assert_eq!(view.one("h2").text, "Pear", "{takes}");
             assert_eq!(view.one("h4").text, format!("Memo: {shown}"), "{takes}");
             assert_eq!(texts(view, "h5"), ["Pear"], "{takes} {viewer}");
-            // Nobody vouches for this text.
-            assert!(texts(view, "h6").is_empty(), "{takes} {viewer}");
+            // Nobody vouches for this text, so nobody gets it. Its part stays.
+            let beside = texts(view, "h6");
+            assert_eq!(beside, ["Beside: Not shown to you"], "{takes} {viewer}");
 
             // A press that changes only the session can stay in the browser. The
             // server then reports no outcome, so the count shows whether it ran.
@@ -707,8 +708,8 @@ interface State {
 const add = handler<{ name: string }, Pick<State, "items">>(({ name }, s) => {
   s.items.push({ name, text: `my ${name}` });
 });
-const Card = pattern((s: PatternState<{ item: Item }>) => ({
-  [UI]: <b>{s.item.name}: {s.item.text}</b>,
+const Card = pattern((s: PatternState<{ name: string; text: RequiresIntegrity<string, Author> }>) => ({
+  [UI]: <b>{s.name}: {s.text}</b>,
 }));
 export default pattern((s: PatternState<State>) => ({
   [UI]: <main>
@@ -719,7 +720,7 @@ export default pattern((s: PatternState<State>) => ({
     <ul>{s.items.map((item) => <li>
       <span>{item.name}</span><i title={item.text}>{item.text}</i>
       {isRefused(item.text) && <strong>By somebody else</strong>}
-      <Card item={item} />
+      <Card name={item.name} text={item.text} />
     </li>)}</ul>
   </main>,
 }));"#;

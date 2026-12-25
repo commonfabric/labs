@@ -833,7 +833,7 @@ mod exchange;
 pub use exchange::{reader_fact, records as exchange_records, with_release_reader};
 
 mod parts;
-pub use parts::{PartPolicies, integrity_floor, meets_requirements, unwrap_singleton};
+pub use parts::{PartPolicies, integrity_floor, unwrap_singleton, withhold_unmet};
 
 mod sinks;
 pub use sinks::sink_allowed;

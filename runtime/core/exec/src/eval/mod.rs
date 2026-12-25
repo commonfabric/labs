@@ -862,7 +862,7 @@ impl<'a> Evaluator<'a> {
                 binding,
             ));
         }
-        let data = data.ok_or(Refusal::Missing)?;
+        data.ok_or(Refusal::Missing)?;
         if let InputKind::Reference { writes, .. } = &def.kind
             && !matches!(
                 self.plan.types[def.ty.0 as usize],
@@ -884,33 +884,57 @@ impl<'a> Evaluator<'a> {
                 binding,
             ));
         }
+        let value = self.stored_input(row, *field, &binding, labels)?;
+        Ok(with_presence(self.plan(), def.ty, value))
+    }
+
+    /// Reads the field that holds an input. `binding` is the label of the link to it.
+    fn stored_input(
+        &self,
+        row: &RowKey,
+        field: FieldId,
+        binding: &TimedLabel,
+        labels: &mut LabelDictionary,
+    ) -> Result<Datum, Refusal> {
         let declared = self
             .world
             .field_labels
-            .get(&(row.relation, *field))
+            .get(&(row.relation, field))
             .ok_or(Refusal::Refused)?;
-        let value = data.fields.get(field);
+        let data = self.world.rows.get(row).ok_or(Refusal::Missing)?;
+        let value = data.fields.get(&field);
         let value = self
             .session_inputs
-            .and_then(|inputs| inputs.get(&(row.clone(), *field)))
+            .and_then(|inputs| inputs.get(&(row.clone(), field)))
             .or(value);
         let mut value = value
             .cloned()
             .unwrap_or_else(|| Datum::new(Value::Undefined, labels.public()));
         value.label = cfc::declare(labels, &value.label, declared)?;
-        value.label = cfc::observe(labels, &value.label, &binding)?;
+        value.label = cfc::observe(labels, &value.label, binding)?;
         // A view goes on without an input that its reader may not read. Whether
         // the instance is there, its label says itself (VIEW-83).
         if self.isolated {
             let clearance = self.session.clearance();
             let refused = |_| Refusal::Refused;
-            if labels.can_access_id(clearance, &binding).map_err(refused)?
+            if labels.can_access_id(clearance, binding).map_err(refused)?
                 && !cfc::readable(&value, clearance, labels).map_err(refused)?
             {
-                return cfc::withheld(&binding, self.session, labels).map_err(refused);
+                return cfc::withheld(binding, self.session, labels).map_err(refused);
             }
         }
-        Ok(with_presence(self.plan(), def.ty, value))
+        Ok(value)
+    }
+
+    /// Reads the field that `link` names, for a child that takes its value. The
+    /// reader of the view may lack the value, and the child then goes on without it.
+    pub fn passed_field(
+        &self,
+        (row, field): (&RowKey, FieldId),
+        link: &TimedLabel,
+        labels: &mut LabelDictionary,
+    ) -> Result<Datum, Refusal> {
+        self.as_view().stored_input(row, field, link, labels)
     }
 
     /// Reads an input that a view passes to its child.

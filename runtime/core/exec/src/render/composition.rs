@@ -427,15 +427,8 @@ impl Frame<'_> {
                         };
                         if let Value::Reference(Reference::Field { row, field, .. }) = &*value.value
                         {
-                            let mut datum = evaluator
-                                .world
-                                .rows
-                                .get(row)
-                                .and_then(|r| r.fields.get(field))
-                                .ok_or(Refusal::Missing)?
-                                .clone();
-                            datum.label = cfc::observe(self.labels, &datum.label, &value.label)?;
-                            value = datum;
+                            let place = (row, *field);
+                            value = evaluator.passed_field(place, &value.label, self.labels)?;
                         }
                         input = mapped;
                         if inputs.contains_key(&input) {
@@ -469,11 +462,7 @@ impl Frame<'_> {
         };
         let verified = child.installed.verified();
         let plan = verified.executable();
-        // A value below what the child requires is a failed input (LABEL-92).
-        if !cfc::meets_requirements(plan, &child.world.integrity, &inputs, self.labels) {
-            self.clear(&address, old);
-            return Ok(());
-        }
+        cfc::withhold_unmet(plan, &child.world.integrity, &mut inputs, self.labels);
         let mut scalar = None;
         let view = match slot {
             Slot::Member(interface, view, _) => {

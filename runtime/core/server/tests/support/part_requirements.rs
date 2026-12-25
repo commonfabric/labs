@@ -2,7 +2,7 @@
 //! page.
 
 use super::{
-    instance_bindings::{address, instance, open_view, save_with},
+    instance_bindings::{address, instance, open_view, root_instance, save_with},
     part_lookups::{Tab, call, paints},
     *,
 };
@@ -25,7 +25,8 @@ fn page(parts: &str, added: &str) -> String {
     format!(
         r#"{SHARED}
 const Mine = pattern((s:PatternState<{{text:RequiresIntegrity<string,Author>}}>)=>({{[UI]:<p>{{`mine ${{s.text}}`}}</p>}}));
-const Subjects = pattern((s:PatternState<{{text:RequiresIntegrity<string,Subject>}}>)=>({{[UI]:<p>{{`subject ${{s.text}}`}}</p>}}));
+const Subjects = pattern((s:PatternState<{{text:RequiresIntegrity<string,Subject>}}>)=>({{[UI]:<p><i>subject stays</i>{{`subject ${{s.text}}`}}</p>}}));
+const Omitted = pattern((s:PatternState<{{text?:RequiresIntegrity<string,Author>}}>)=>({{[UI]:<p><i>omitted stays</i>{{s.text}}</p>}}));
 type State = {{
     text:AuthoredByCurrentUser<WriteAuthorizedBy<Default<string,"empty">,typeof write>>;
     secret:Private;
@@ -139,9 +140,10 @@ async fn a_part_of_another_program_keeps_its_own_policies() {
 }
 
 /// The browser composes the parts of the first page, and the server those of the
-/// second. A page that shows either one leaves out the same part of it.
+/// second. A page that shows either one leaves out the same value. The last part gets
+/// no input at all.
 #[tokio::test]
-async fn an_unmet_requirement_empties_only_its_part() {
+async fn an_unmet_requirement_withholds_only_its_value() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let (mut owner, space) = setup(&server).await;
@@ -151,7 +153,10 @@ type State = {{item:InstanceRef<{{[UI]:JSX.Element}}>}};
 export const Page = pattern((s:PatternState<State>)=>({{[UI]:<main><i>Around</i>{{s.item}}</main>}}));"#
     );
     for (n, added) in [(1, ""), (11, ADDED)] {
-        let source = page("<Mine text={s.text}/><Subjects text={s.text}/>", added);
+        let source = page(
+            "<Mine text={s.text}/><Subjects text={s.text}/><Omitted/>",
+            added,
+        );
         let lock = save_with(&mut owner, space, &source, n, lineage(n)).await;
         let app = instance(&mut owner, space, &lock, n + 1, &[]).await;
         call(&mut owner, app, "write", n + 2, text("text", "written")).await;
@@ -160,10 +165,17 @@ export const Page = pattern((s:PatternState<State>)=>({{[UI]:<main><i>Around</i>
         let shows = instance(&mut owner, space, &around, n + 4, &bound).await;
         for (app, lock, outside) in [(app, &lock, false), (shows, &around, true)] {
             let (_, shown) = Tab::open(&server, "Page", app, lock).await;
-            let texts = ["Around", "page written", "mine written", "subject written"];
+            let texts = [
+                "Around",
+                "page written",
+                "mine written",
+                "subject stays",
+                "omitted stays",
+                "subject written",
+            ];
             assert_eq!(
                 texts.map(|text| paints(&shown, text)),
-                [outside, true, true, false],
+                [outside, true, true, true, true, false],
                 "{added}"
             );
         }
@@ -192,28 +204,84 @@ async fn a_row_of_another_author_withholds_only_its_text() {
         let source = format!(
             r#"{SHARED}
 import {{type AllowListingSkip,listWithSkip}} from "@commonfabric/pattern-language";
-interface Item {{text:RequiresIntegrity<AuthoredByCurrentUser<WriteAuthorizedBy<string,typeof write>>,Author>;open:boolean}}
+interface Item {{text:RequiresIntegrity<AuthoredByCurrentUser<WriteAuthorizedBy<string,typeof write>>,Author>;by:string;open:boolean}}
 type State = {{items:AllowListingSkip<Default<Item[],[]>>}};
-const write = handler<{{text:string}},State>(({{text}},s)=>{{s.items.push({{text,open:true}});}});
+const write = handler<{{text:string;by:string}},State>(({{text,by}},s)=>{{s.items.push({{text,by,open:true}});}});
 export const Page = pattern((s:PatternState<State>)=>({{
     write:write(s),
-    [UI]:<main><b>page</b>{{{rows}.map(item=><p>{{item.text}}</p>)}}</main>
+    [UI]:<main><b>page</b>{{{rows}.map(item=><p><i>{{item.by}}</i>{{item.text}}</p>)}}</main>
 }}));
 export default Page;"#
         );
         let lock = save_with(&mut owner, space, &source, n, lineage(n)).await;
         let app = instance(&mut owner, space, &lock, n + 1, &[]).await;
-        call(&mut owner, app, "write", n + 2, text("text", "from one")).await;
-        call(&mut other, app, "write", n + 3, text("text", "from two")).await;
+        for (n, socket, words, by) in [
+            (n + 2, &mut owner, "from one", "first person"),
+            (n + 3, &mut other, "from two", "second person"),
+        ] {
+            let mut row = text("text", words);
+            row.extend(text("by", by));
+            call(socket, app, "write", n, row).await;
+        }
         for (viewer, own, foreign) in [(1, "from one", "from two"), (2, "from two", "from one")] {
             let socket = socket::authenticate_url(url.clone(), viewer).await;
             let (_, shown) = Tab::show(socket, "Page", app, &lock).await;
-            let texts = ["page", own, "Not shown to you", foreign];
+            let texts = ["page", "first person", "second person", own, foreign];
             assert_eq!(
                 texts.map(|text| paints(&shown, text)),
-                [true, true, true, false],
+                [true, true, true, true, false],
                 "{rows} {viewer}"
             );
         }
+    }
+}
+
+/// The default of a field has no author. The queue of a space draws the page of its
+/// root and sent the stored row, which cannot leave out one value. The directory
+/// draws the page of another instance.
+#[tokio::test]
+async fn a_page_opens_without_the_evidence_that_a_field_requires() {
+    let fields = [
+        ("a shared field", "Certified", ""),
+        ("a personal field", "PerUser<Certified>", ""),
+        (
+            "an editor",
+            "Certified",
+            "<cf-code-editor $value={s.body}/>",
+        ),
+    ];
+    for (name, field, editor) in fields {
+        let source = format!(
+            r#"{SHARED}
+import {{type PerUser,type Text}} from "@commonfabric/pattern-language";
+type Certified = RequiresIntegrity<Default<string,"none">,Author>;
+type State = {{
+    text:AuthoredByCurrentUser<WriteAuthorizedBy<Default<string,"empty">,typeof write>>;
+    note:{field};
+    body:Default<Text,"">;
+}};
+const write = handler<{{text:string}},Pick<State,"text">>(({{text}},s)=>{{s.text=text;}});
+export const Page = pattern((s:PatternState<State>)=>({{
+    write:write(s),
+    [UI]:<main><b>{{`page ${{s.text}}`}}</b>{editor}</main>
+}}));
+export default Page;"#
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let modules = [("main.tsx", source.as_str())];
+        let (mut owner, lock, space) = save_first(&server, 1, 1, "main.tsx", &modules, true).await;
+        let root = root_instance(&mut owner, space, &lock, 10).await;
+        let other = instance(&mut owner, space, &lock, 20, &[]).await;
+        for (n, page, app) in [(11, "root", root), (21, "another instance", other)] {
+            let page = format!("{name}, {page}");
+            let (mut tab, first) = Tab::open(&server, &page, app, &lock).await;
+            assert!(paints(&first, "page empty"), "{page}");
+            call(&mut owner, app, "write", n, text("text", "written")).await;
+            tab.follow(&page, vec!["page written"]).await;
+            let (_, again) = Tab::open(&server, &page, app, &lock).await;
+            assert!(paints(&again, "page written"), "{page}");
+        }
+        server.stop().await;
     }
 }

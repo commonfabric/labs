@@ -9,7 +9,7 @@ use crate::{
 };
 use commonfabric_core_exec::{
     Datum, Reference, VerifiedPlan, World,
-    cfc::{PartPolicies, Session, meets_requirements},
+    cfc::{PartPolicies, Session, withhold_unmet},
     client::projected,
     eval::OutputRow,
 };
@@ -493,7 +493,7 @@ fn mount(
                 hash
             })?;
             let child = assets.entries.get(&hash)?.installed.verified();
-            let Some((values, relations)) =
+            let Some((mut values, relations)) =
                 captured(eval, &child, row, &captures, configured, labels)
             else {
                 if matches!(site.target, SubPlanTarget::Reference { .. }) {
@@ -501,8 +501,6 @@ fn mount(
                 }
                 return None;
             };
-            // A position whose child has a failed input shows nothing (LANG-92).
-            // A value below what the child requires is one (LABEL-92).
             let own = match parts.policies.entry(hash) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
@@ -510,12 +508,12 @@ fn mount(
                     entry.insert(PartPolicies::new(&child, eval.session, space, labels))
                 }
             };
+            // A position whose child has a failed input shows nothing (LANG-92).
             // The child stays without an input that its viewer may not read.
-            if values.values().any(Datum::empties_child)
-                || !meets_requirements(&child, own.floors(), &values, labels)
-            {
+            if values.values().any(Datum::empties_child) {
                 return Some(());
             }
+            withhold_unmet(&child, own.floors(), &mut values, labels);
             let open = lookups::open(&child, |id| {
                 captures.contains_key(id) || values.contains_key(id)
             })
@@ -835,9 +833,8 @@ fn captured(
                         TypeDef::Reference { .. }
                     )
                 {
-                    let mut datum = eval.world.rows.get(row)?.fields.get(field)?.clone();
-                    datum.label = labels.join_ids(&datum.label, &value.label).ok()?;
-                    datum
+                    let place = (row, *field);
+                    eval.passed_field(place, &value.label, labels).ok()?
                 } else {
                     value
                 }

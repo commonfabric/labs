@@ -207,13 +207,12 @@ pub(super) fn checked_inputs(plan: &ExecutablePlan, policy: &BrowserPolicy) -> b
     })
 }
 
-/// Whether a read of the relation can withhold a field from somebody.
+/// Whether a read of the relation can withhold a field from somebody. A selection
+/// that starts empty has its evidence from the server.
 fn is_checked(plan: &ExecutablePlan, relation: &RelationDef) -> bool {
-    if relation
-        .fields
-        .values()
-        .any(|f| f.ty.requires_integrity.is_some())
-    {
+    if relation.fields.values().any(|field| {
+        field.ty.requires_integrity.is_some() && !super::seed::empty_selection(plan, field)
+    }) {
         return true;
     }
     let policies = &relation.policies;
