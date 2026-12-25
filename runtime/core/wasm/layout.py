@@ -24,7 +24,7 @@ def frame(data):
 
 
 class Reader:
-    """Reads the stripped, import-free module emitted by the browser build."""
+    """Reads the import-free module emitted by the browser build."""
 
     def __init__(self, data):
         self.data = data
@@ -163,16 +163,48 @@ def rewrite(data, references, indices):
     return result
 
 
-def unpack(module):
+def framed_sections(module):
+    """Yields each section's number and its bytes, in their order."""
     reader = Reader(module)
     if reader.take(8) != HEADER:
         raise ValueError("Invalid Wasm header")
-    sections = {}
     while reader.pos < len(module):
-        section = reader.byte()
+        yield reader.byte(), reader.frame()
+
+
+def function_names(module):
+    """Reads the names that the compiler gave to the functions, by index."""
+    names = {}
+    for section, data in framed_sections(module):
+        reader = Reader(data)
+        if section != 0 or reader.frame() != b"name":
+            continue
+        while reader.pos < len(data):
+            kind = reader.byte()
+            entries = Reader(reader.frame())
+            if kind == 1:
+                for _ in range(entries.integer()):
+                    index = entries.integer()
+                    names[index] = entries.frame().decode()
+                entries.finish()
+    return names
+
+
+def without_names(module):
+    """Removes the custom sections, which a page does not need."""
+    return HEADER + b"".join(
+        bytes([section]) + frame(data)
+        for section, data in framed_sections(module)
+        if section != 0
+    )
+
+
+def unpack(module):
+    sections = {}
+    for section, data in framed_sections(module):
         if section not in (1, 3, 4, 5, 6, 7, 9, 10, 11, 12) or section in sections:
             raise ValueError(f"Unsupported browser section {section}")
-        sections[section] = reader.frame()
+        sections[section] = data
 
     functions = Reader(sections[3])
     types = [functions.integer() for _ in range(functions.integer())]
@@ -186,8 +218,13 @@ def unpack(module):
     return sections, types, bodies, refs
 
 
-def assemble(sections, types, bodies, refs, order, inverse):
-    """Copies selected functions, redirecting references to their new indices."""
+def assemble(sections, types, bodies, refs, order, inverse, names=None):
+    """Copies selected functions, redirecting references to their new indices.
+
+    Moves `names` in the same way. Shared code gets its name here.
+    """
+    if names is not None:
+        names[:] = [names[i] if i < len(names) else "shared code" for i in order]
     count = leb(len(order))
     sections[3] = count + b"".join(leb(types[i]) for i in order)
     sections[10] = count + b"".join(
@@ -226,7 +263,7 @@ def stack_sequences(body):
             yield begin, start + len(op), (2, 0, body[begin:start + len(op)]), b""
 
 
-def outline(module):
+def outline(module, names=None):
     """Shares repeated straight-line sequences using existing i32 signatures."""
     sections, types, bodies, refs = unpack(module)
     reader = Reader(sections[1])
@@ -267,10 +304,10 @@ def outline(module):
         bodies[i] = bytes(out)
         refs[i] = list(Reader(out).calls())
     indices = range(len(types))
-    return assemble(sections, types, bodies, refs, indices, indices)
+    return assemble(sections, types, bodies, refs, indices, indices, names)
 
 
-def deduplicate(module):
+def deduplicate(module, names=None):
     """Shares identical private functions and then their identical callers."""
     sections, types, bodies, refs = unpack(module)
     # Keep every externally visible identity, including references obtained
@@ -320,10 +357,10 @@ def deduplicate(module):
             != rewrite(bodies[target], refs[target], inverse)
         ):
             raise ValueError("Browser function bodies differ after redirection")
-    return assemble(sections, types, bodies, refs, order, inverse)
+    return assemble(sections, types, bodies, refs, order, inverse, names)
 
 
-def permute(module, choose_order):
+def permute(module, choose_order, names=None):
     sections, types, bodies, refs = unpack(module)
     order = choose_order(refs, bodies)
     if sorted(order) != list(range(len(types))):
@@ -331,12 +368,12 @@ def permute(module, choose_order):
     inverse = [0] * len(order)
     for new, old in enumerate(order):
         inverse[old] = new
-    return assemble(sections, types, bodies, refs, order, inverse), inverse
+    return assemble(sections, types, bodies, refs, order, inverse, names), inverse
 
 
-def reorder(module, choose_order):
+def reorder(module, choose_order, names=None):
     """Checks the permutation by reversing it and comparing the entire module."""
-    result, inverse = permute(module, choose_order)
+    result, inverse = permute(module, choose_order, names)
     original, _ = permute(result, lambda refs, bodies: inverse)
     if original != module:
         raise ValueError("Reversing the function layout changed the browser module")
@@ -400,4 +437,13 @@ def layout(refs, bodies):
 
 if __name__ == "__main__":
     source = Path(sys.argv[1]).read_bytes()
-    Path(sys.argv[2]).write_bytes(reorder(deduplicate(outline(source)), layout))
+    known = function_names(source)
+    source = without_names(source)
+    names = [known.get(i, "merged code") for i in range(len(unpack(source)[1]))]
+    # The module without names is a candidate too, so it can stay as it is.
+    if sys.argv[3:] != ["--strip"]:
+        source = reorder(deduplicate(outline(source, names), names), layout, names)
+    Path(sys.argv[2]).write_bytes(source)
+    if known:
+        lines = "".join(f"{i} {name}\n" for i, name in enumerate(names))
+        Path(sys.argv[2] + ".names").write_text(lines)
