@@ -41,10 +41,7 @@ impl Windows {
         Self {
             time,
             branch,
-            patterns: pattern::Patterns {
-                branch,
-                ..Default::default()
-            },
+            patterns: pattern::Patterns::on(branch),
             ..Default::default()
         }
     }
