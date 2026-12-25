@@ -1420,7 +1420,18 @@ async fn a_press_reads_what_the_session_may_read_for_a_person() {
     let event = ClientMessage::Event(press(10)).encode().unwrap();
     let reply = multiplex::routed(&mut owner, session, event).await;
     let frame = FrameMessage::decode_batch(&reply).unwrap().0;
-    assert_eq!(result(&frame), &one, "{frame:?}");
+    // The handler read the note. Its result is shown only if the grant also
+    // covers the person's Home.
+    assert!(
+        matches!(
+            receipt(&frame).disposition,
+            Disposition::Committed {
+                result: Shown::Withheld,
+                ..
+            }
+        ),
+        "{frame:?}"
+    );
     server.stop().await;
 }
 
