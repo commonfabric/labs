@@ -1,11 +1,13 @@
 [
     {
         "pulls": [
-            "main"
+            11329,
+            11343
         ],
-        "commit": "263bfe94092610e9275b2b845159f08c400e907b",
-        "main": "263bfe94092610e9275b2b845159f08c400e907b",
         "kinds": [
+            "rust 1/2",
+            "rust 2/2",
+            "clippy",
             "previous deployment"
         ],
         "previous": [
@@ -14,21 +16,17 @@
     },
     {
         "pulls": [
-            "open tab"
+            "part-calls-a-verb-without-data"
         ],
-        "commit": "263bfe94092610e9275b2b845159f08c400e907b",
-        "main": "263bfe94092610e9275b2b845159f08c400e907b",
+        "commit": "aea9877a42ccbb6047276609b4b3640e70a3fa68",
         "kinds": [
-            "own checks"
+            "rust 1/2",
+            "rust 2/2",
+            "clippy",
+            "previous deployment"
         ],
         "previous": [
             "0bb94ca639"
-        ],
-        "extra": [
-            "open-tab",
-            "open-tab-frames",
-            "open-tab-text",
-            "open-tab-reload"
         ]
     }
 ]
