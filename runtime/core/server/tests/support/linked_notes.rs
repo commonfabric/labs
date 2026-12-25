@@ -260,6 +260,81 @@ export const Page = pattern((s:PatternState<State>)=>({
     server.stop().await;
 }
 
+/// Two instances read one shelf through different interfaces, and each takes
+/// another list from it. The shelf itself takes the lists from two other
+/// instances. It is composed once, and each reader gets the list that it names.
+#[tokio::test]
+async fn readers_of_one_instance_get_the_lists_that_their_interfaces_name() {
+    const BOX: &str = r#"
+import {pattern,type PatternState} from "@commonfabric/pattern-language";
+type Item = {title:string};
+export const Page = pattern((s:PatternState<{items:Item[]}>)=>({items:s.items.map(({title})=>({title}))}));
+"#;
+    const SHELF: &str = r#"
+import {pattern,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+type Item = {title:string};
+type Box = InstanceRef<{items:Item[]}>;
+export const Page = pattern(({one,two}:PatternState<{one:Box;two:Box}>)=>({
+    first:one.items.map(({title})=>({title:`first ${title}`})),
+    second:two.items.map(({title})=>({title:`second ${title}`}))
+}));
+"#;
+    const READER: &str = r#"
+import {pattern,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+type Item = {title:string};
+export const Page = pattern(({shelf}:PatternState<{shelf:InstanceRef<{LIST:Item[]}>}>)=>({
+    shown:`LIST list: ${shelf.LIST.map(i=>i.title).join(",")}`
+}));
+"#;
+    const PAGE: &str = r#"
+import {pattern,UI,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+type Entry = {reader:InstanceRef<{shown:string}>};
+export const Page = pattern(({entries}:PatternState<{entries:Entry[]}>)=>({
+    [UI]:<div>{entries.map(e=><p>{e.reader.shown}</p>)}</div>
+}));
+"#;
+    // The counter belongs to the process.
+    if !plan_loads::alone() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let lock = pattern(&mut owner, space, BOX, 1).await;
+    let mut boxes = vec![];
+    for (n, title) in [(2, "apple"), (3, "pear")] {
+        let rows = [("items", items(&lock, title))];
+        boxes.push(instance(&mut owner, space, &lock, n, &rows).await);
+    }
+    let shelf = pattern(&mut owner, space, SHELF, 4).await;
+    let boxes = [
+        ("one", Value::Ref(boxes[0].1)),
+        ("two", Value::Ref(boxes[1].1)),
+    ];
+    let shelf = instance(&mut owner, space, &shelf, 5, &boxes).await;
+    let shelf = [("shelf", Value::Ref(shelf.1))];
+    let mut readers = vec![];
+    for (n, list) in [(6, "first"), (8, "second")] {
+        let source = READER.replace("LIST", list);
+        let lock = pattern(&mut owner, space, &source, n).await;
+        readers.push(instance(&mut owner, space, &lock, n + 1, &shelf).await);
+    }
+    let page = pattern(&mut owner, space, PAGE, 10).await;
+    // The engine follows a reference in an input by itself. Those in a list are
+    // composed for each read.
+    let field = page.fields[&page.relations.active["entry#Page.entries"]].active["reader"];
+    let entry = |reader: &Space| Some(Value::Record([(field, Value::Ref(reader.1))].into()));
+    let entries = Value::Array(readers.iter().map(entry).collect());
+    let app = instance(&mut owner, space, &page, 11, &[("entries", entries)]).await;
+    let (rows, composed) = open(&server, app, &page).await;
+    for shown in ["first list: first apple", "second list: second pear"] {
+        assert_value(&rows, text(shown));
+    }
+    // Two readers, the shelf and two boxes. The page itself is not counted.
+    assert_eq!(composed, 5);
+    server.stop().await;
+}
+
 /// A page reads one note through an open reference and through one that only its
 /// owner may know of. What each path gives keeps the label of that path.
 #[tokio::test]
