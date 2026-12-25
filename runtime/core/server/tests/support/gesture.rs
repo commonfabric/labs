@@ -803,7 +803,13 @@ impl Harness {
         if let Some(event) = &submission.event {
             let viewer = &mut self.viewers[submission.actor];
             viewer.send(ClientMessage::Event(event.clone())).await;
-            let frame = viewer.frame().await;
+            // Changes of other people can come before the answer.
+            let frame = loop {
+                let frame = viewer.frame().await;
+                if !frame.outcomes.is_empty() {
+                    break frame;
+                }
+            };
             let [receipt] = frame.outcomes.as_slice() else {
                 panic!("Expected one settlement, got {:?}", frame.outcomes)
             };
