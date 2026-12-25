@@ -1730,3 +1730,145 @@ async fn a_file_here_that_another_server_names_follows_the_label_it_states() -> 
     assert!(matches!(fetched, Fetched::Unavailable), "{fetched:?}");
     Ok(())
 }
+
+/// A profile with a verb.
+const NAMED: &str = r#"
+import {pattern, handler, type PatternState, type Default} from "@commonfabric/pattern-language";
+type State = {name:Default<string,"">};
+const rename = handler<{text:string},State>(({text},s)=>{s.name=text;});
+export default pattern((s:PatternState<State>)=>({rename:rename(s), name:s.name}));
+"#;
+
+/// A page with a shared text, whose events the page engine runs. Every handler but
+/// `follow` and `count` reads the profile.
+const NOTEBOOK: &str = r#"
+import {pattern, handler, isUnavailable, UI, type PatternState, type InstanceRef, type Default, type Text, type Verb}
+    from "@commonfabric/pattern-language";
+type Profile = InstanceRef<{name:string; rename:Verb<{text:string}>}>;
+type Entry = {profile:Profile};
+type State = {body:Default<Text,"">; profile?:Profile;
+    presses:Default<number,0>;
+    greeting:Default<string,"none">};
+const nameOf = (s:State)=>s.profile?.name ?? "nobody";
+const follow = handler<Entry,State>(({profile},s)=>{s.profile=profile;});
+const greet = handler<void,State>((_,s)=>{s.greeting=s.profile?.name ?? "nobody";});
+const help = handler<void,State>((_,s)=>{s.greeting=nameOf(s);});
+const ask = handler<void,State>((_,s)=>{
+    s.greeting=s.profile!==undefined && isUnavailable(s.profile.name) ? "gone" : "there";
+});
+const tell = handler<void,State>((_,s)=>{if(s.profile!==undefined) s.profile.rename({text:"Eve"});});
+const count = handler<void,State>((_,s)=>{s.presses+=1;});
+export default pattern((s:PatternState<State>)=>({
+    follow:follow(s), greeting:s.greeting, presses:s.presses,
+    [UI]:<main><cf-code-editor $value={s.body}/><button onClick={greet(s)}>Greet</button>
+        <button onClick={help(s)}>Help</button><button onClick={ask(s)}>Ask</button>
+        <button onClick={tell(s)}>Tell</button>
+        <button onClick={count(s)}>Count</button><p>{s.presses}</p></main>
+}));
+"#;
+
+impl Host {
+    /// Lets everybody read a space, so that events can store its values in
+    /// other spaces.
+    fn publish(&self, space: SpaceId) -> HostResult<()> {
+        self.directory.park_idle(std::time::Duration::ZERO)?;
+        let tree = self._root.path().join("data");
+        let file = crate::directory::sharded_path(&tree, space).join("space.sqlite");
+        let mut store = commonfabric_core_store::binding::Store::open(file)?;
+        store.set_member(Subject::Everyone, Some(Role::Reader))?;
+        store.park()?;
+        Ok(())
+    }
+
+    /// Presses a button. Returns `None` if the press has no answer in time.
+    async fn press(
+        &self,
+        browser: &mut Client,
+        handler: &str,
+        id: u8,
+    ) -> HostResult<Option<Outcome>> {
+        let settled = self.settle(browser, self.action(handler, id));
+        let settled = tokio::time::timeout(Duration::from_secs(30), settled).await;
+        settled.ok().transpose()
+    }
+
+    /// Opens the page of the pattern in a browser session of its own.
+    async fn open_page(&self) -> HostResult<Client> {
+        let mut browser = self.browse();
+        let page = crate::http::web_view(self.plan.verified().executable()).unwrap();
+        self.request(&browser, page).await?;
+        let first = browser.next().await;
+        assert!(matches!(first, ServerMessage::First(_)), "{first:?}");
+        Ok(browser)
+    }
+}
+
+/// Whether an event of a page or a call of a verb committed.
+fn saved(outcome: &Outcome) -> bool {
+    match outcome {
+        Outcome::Committed { .. } => true,
+        Outcome::Receipt(receipt) => {
+            matches!(receipt.disposition, Disposition::Committed { .. })
+        }
+        _ => false,
+    }
+}
+
+/// SERVER-21, LANG-114. A press waits while its handler reads an instance of a space
+/// that another request uses or that is closed for now. Any other press runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_press_waits_only_for_a_space_that_its_handler_reads() -> HostResult<()> {
+    const READS: [&str; 4] = ["greet", "help", "ask", "tell"];
+    let plain = NOTEBOOK.replace("<cf-code-editor $value={s.body}/>", "");
+    let mut wrong = vec![];
+    for (kind, page) in [("editor", NOTEBOOK), ("plain", plain.as_str())] {
+        for closed in [false, true] {
+            let mut host = Host::with(page, RemoteLookup::Refused).await?;
+            host.peers.alone.store(true, Ordering::Relaxed);
+            let mut client = host.connect();
+            let notebook = host.open(&client, 4, NAMED).await?;
+            let profile = std::mem::replace(&mut host.place, notebook);
+            host.publish(profile.home)?;
+            let follow = host.link("follow", profile.home, profile.people, 1);
+            committed(host.settle(&mut client, follow).await?);
+
+            // A session's later presses wait behind one that waits.
+            let mut sessions = vec![];
+            for (id, handler) in (2..).zip(["count"].into_iter().chain(READS)) {
+                sessions.push((id, handler, host.open_page().await?));
+            }
+            let name = did(&profile.home);
+            let held = if closed {
+                host.gate.seal(&name);
+                None
+            } else {
+                Some(host.directory.shared.turn(profile.home).await?)
+            };
+            for (id, handler, browser) in &mut sessions {
+                let outcome = host.press(browser, handler, *id).await?;
+                let expected = match *handler {
+                    "count" => outcome.as_ref().is_some_and(saved),
+                    _ => matches!(outcome, Some(Outcome::Busy { .. })),
+                };
+                if !expected {
+                    wrong.push(format!("{kind}, closed {closed}, {handler}: {outcome:?}"));
+                }
+            }
+
+            drop(held);
+            if closed {
+                host.gate.open(&name, 1);
+            }
+            for (id, handler, browser) in &mut sessions[1..] {
+                let outcome = host.press(browser, handler, *id).await?;
+                if !outcome.as_ref().is_some_and(saved) {
+                    wrong.push(format!(
+                        "{kind}, was closed {closed}, {handler}: {outcome:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}

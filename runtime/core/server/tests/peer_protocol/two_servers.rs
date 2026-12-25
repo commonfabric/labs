@@ -19,7 +19,7 @@ use commonfabric_core_server::{
     http::serve_directory,
     lifecycle::SessionConfig,
     peer_protocol::consumer::{LEASE, Limits, RemoteExports, Route},
-    protocol::{ReasonClass, ServerMessage},
+    protocol::{Outcome, ReasonClass, ServerMessage},
 };
 use commonfabric_core_store::events::PrincipalId;
 use tokio::net::TcpListener;
@@ -122,6 +122,44 @@ export const Home = pattern((s: PatternState<State>)=>({
 }));
 "#;
 
+/// The root of a home that offers the first profile added to it.
+const OFFERING: &str = r#"
+import {pattern, handler, type PatternState, type InstanceRef, type Default}
+    from "@commonfabric/pattern-language";
+type Entry = {profile: InstanceRef<{name: string}>};
+type State = {profiles: Default<Entry[], []>};
+const add = handler<Entry,State>(({profile},s)=>{s.profiles.push({profile});});
+export const Home = pattern((s: PatternState<State>)=>({
+    add: add(s), note: "home", card: s.profiles.at(0)?.profile
+}));
+"#;
+
+/// A page that looks up the profile that its reader's home offers. Every handler but
+/// `write` reads it.
+const LOOKING: &str = r#"
+import {pattern, handler, isUnavailable, UI, type PatternState, type InstanceRef, type Default,
+    type Confidential, type CurrentPrincipal, type Text, type Wish} from "@commonfabric/pattern-language";
+type Own = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal}];
+type State = {
+    body: Default<Text, "">; seen: Confidential<Default<string, "none">, Own>;
+    card?: Wish<InstanceRef<{name: string}>, "home", "card">;
+};
+type Entry = {text: string};
+const nameOf = (s: State) => s.card===undefined ? "nothing" : s.card.name;
+const write = handler<Entry,State>(({text},s)=>{s.seen=text;});
+const copy = handler<Entry,State>(({text},s)=>{
+    s.seen = text+(s.card===undefined ? "nothing" : s.card.name);
+});
+const help = handler<Entry,State>(({text},s)=>{s.seen = text+nameOf(s);});
+const ask = handler<Entry,State>(({text},s)=>{
+    s.seen = text+(s.card!==undefined && isUnavailable(s.card.name) ? "gone" : "there");
+});
+export const Page = pattern((s: PatternState<State>)=>({
+    write: write(s), copy: copy(s), help: help(s), ask: ask(s), note: "page",
+    [UI]: <main><cf-code-editor $value={s.body}/><p>{s.seen}</p></main>
+}));
+"#;
+
 /// A profile that a home on the consumer can refer to.
 struct Pair {
     cluster: Arc<Cluster>,
@@ -210,6 +248,24 @@ impl Pair {
             space: self.profile.space(),
             instance: self.profile.row(),
         }
+    }
+
+    /// Starts with a page that looks up the profile, which `holder` has.
+    async fn looking(holder: &str, page: &str) -> Self {
+        let mut pair = Self::start_with(holder, page, PROFILE).await;
+        let mut owner = pair.consumer.client(OWNER).await;
+        let root = pair.install_root(&mut owner, 60, OFFERING, true).await;
+        let page = std::mem::replace(&mut pair.home, root);
+        if holder == "consumer" {
+            pair.add_in_place().await;
+        } else {
+            let mut session = pair.session(OWNER).await;
+            session.follow("note").await;
+            session.shows("home").await;
+            pair.add(&mut session, 1).await;
+        }
+        pair.home = page;
+        pair
     }
 
     /// Puts the profile on the owner's home.
@@ -603,6 +659,121 @@ async fn a_view_keeps_what_it_wished_from_a_home_that_is_away() {
     assert_eq!(session.shows("Grace").await, NOTHING);
     drop(owner);
     pair.stop().await;
+}
+
+/// Presses the button `verb` of a [`LOOKING`] page as client event `n`.
+async fn press(session: &mut Session, verb: &str, n: u8) -> Outcome {
+    let text = Argument::Text(format!("{verb} {n} ").as_str().into());
+    session.call(verb, vec![("text", text)], n).await;
+    session.outcome().await
+}
+
+/// Whether an event that was not saved can be tried again.
+fn waits(outcome: &Outcome) -> bool {
+    match outcome {
+        Outcome::Busy { .. } => true,
+        Outcome::Rejected { reason } => reason.class() == ReasonClass::Unavailable,
+        _ => false,
+    }
+}
+
+/// [`LOOKING`] on the page engine, and on the directory.
+fn looking_pages() -> [String; 2] {
+    let editor = "<cf-code-editor $value={s.body}/>";
+    [LOOKING.into(), LOOKING.replace(editor, "")]
+}
+
+/// LANG-114. A press does not need a profile that a lookup found on another server,
+/// unless its handler reads it. While that server does not answer or is away, the press
+/// can be tried again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_button_works_without_the_profile_that_another_server_holds() {
+    for source in looking_pages() {
+        let pair = Pair::looking("source", &source).await;
+        let mut session = pair.open_page().await;
+        let mut view = pair.open_page().await;
+        let mut page = Page::default();
+        page.wait(&mut view, "none").await;
+
+        pair.cluster.hold(true);
+        session
+            .call("write", vec![("text", Argument::Text("silent".into()))], 2)
+            .await;
+        session.committed().await;
+        page.wait(&mut view, "silent").await;
+        pair.cluster.route(pair.profile.space(), Route::Down);
+        let written = press(&mut session, "write", 3).await;
+        assert!(matches!(written, Outcome::Committed { .. }), "{written:?}");
+        page.wait(&mut view, "write 3 ").await;
+        for (n, verb) in (4..).zip(["copy", "help", "ask"]) {
+            let outcome = press(&mut session, verb, n).await;
+            assert!(waits(&outcome), "{verb}: {outcome:?}");
+        }
+        pair.stop().await;
+    }
+}
+
+/// LANG-114. A person who may not read the profile that a lookup found can press every
+/// button whose handler does not read it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_button_works_without_a_profile_that_its_person_may_not_read() {
+    for source in looking_pages() {
+        let mut pair = Pair::looking("source", &source).await;
+        grant(&mut pair.owner, &pair.profile, READER, Role::Owner, 20).await;
+        let leave = format!("{}/leave", pair.profile.base);
+        administer(&mut pair.owner, &leave, json!({}), 21).await;
+
+        let mut session = pair.open_page().await;
+        let mut view = pair.open_page().await;
+        let mut page = Page::default();
+        page.wait(&mut view, "none").await;
+        let written = press(&mut session, "write", 2).await;
+        assert!(matches!(written, Outcome::Committed { .. }), "{written:?}");
+        page.wait(&mut view, "write 2 ").await;
+        pair.stop().await;
+    }
+}
+
+/// LANG-114. A profile in a space of this server that is closed for now holds up only a
+/// press whose handler reads it. That press works once the space opens again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_button_works_without_the_profile_of_a_space_that_is_away() {
+    for source in looking_pages() {
+        let pair = Pair::looking("consumer", &source).await;
+        let mut session = pair.open_page().await;
+        let mut view = pair.open_page().await;
+        let mut page = Page::default();
+        page.wait(&mut view, "none").await;
+
+        let name = pair.profile.name();
+        pair.consumer.gate.seal(name);
+        pair.consumer.spaces.evict_space(name).await.unwrap();
+        let written = press(&mut session, "write", 2).await;
+        assert!(matches!(written, Outcome::Committed { .. }), "{written:?}");
+        page.wait(&mut view, "write 2 ").await;
+        for (n, verb) in (3..).zip(["copy", "help", "ask"]) {
+            let outcome = press(&mut session, verb, n).await;
+            assert!(
+                matches!(outcome, Outcome::Busy { .. }),
+                "{verb}: {outcome:?}"
+            );
+        }
+
+        pair.consumer.gate.open(name, 1);
+        for (n, verb, seen) in [
+            (6, "copy", "copy 6 Ada"),
+            (7, "help", "help 7 Ada"),
+            (8, "ask", "ask 8 there"),
+        ] {
+            let outcome = press(&mut session, verb, n).await;
+            assert!(
+                matches!(outcome, Outcome::Committed { .. }),
+                "{verb}: {outcome:?}"
+            );
+            page.wait(&mut view, seen).await;
+        }
+        pair.stop().await;
+    }
 }
 
 /// XSPACE-59, XSPACE-62. No stream is opened for a derivation that would come
