@@ -822,7 +822,7 @@ fn an_upgrade_keeps_the_row_identity_of_a_list_that_another_instance_reads() {
             r#"
 import {{pattern,type PatternState,type Default}} from '@commonfabric/pattern-language';
 type Item = {{title:string; kind:string; at:number}};
-export const List = pattern((s:PatternState<{{items:Default<Item[],[]>}}>)=>({{
+export const List = pattern((s:PatternState<{{items:Default<Item[],[]>; more:Default<Item[],[]>}}>)=>({{
     {before} list:{list}
 }}));
 "#
@@ -864,9 +864,17 @@ export const List = pattern((s:PatternState<{{items:Default<Item[],[]>}}>)=>({{
     let window = "s.items.map(r=>({at:r.at,title:r.title})).toSorted((a,b)=>b.at-a.at).slice(0,3)";
     let distinct = "[...new Set(s.items.map(i=>i.title))]";
     let ordered = "[...new Set(s.items.map(i=>i.title))].toSorted((a,b)=>a<b?-1:1)";
+    let both = "[...s.items,...s.more].map(i=>i.title)";
     let mut wrong = vec![];
     for (old, new, expected) in [
         (titles, titles.to_owned(), true),
+        (titles, titles.replace("items", "more"), true),
+        (titles, both.to_owned(), true),
+        (
+            both,
+            both.replace("s.items", "s.items.toSorted((a,b)=>b.at-a.at)"),
+            true,
+        ),
         (titles, sorted.to_owned(), true),
         (sorted, sorted.replace("at>5", "at>9"), true),
         (sorted, titles.to_owned(), true),

@@ -1466,19 +1466,24 @@ fn same_query(old: &PlanSchema<'_>, from: QueryId, new: &PlanSchema<'_>, to: Que
     let (a, b) = (&old.queries[&from], &new.queries[&to]);
     a.row_set_mode == b.row_set_mode
         && same_parameters(old, &a.parameters, new, &b.parameters)
-        && same_identity(old, &a.identity, new, &b.identity)
+        && same_identity(old, a, new, b)
 }
 
-/// Compares what identifies the rows of two queries. A computed key is
-/// compared by its type, because its number moves when the pattern changes
-/// elsewhere.
-fn same_identity(
-    old: &PlanSchema<'_>,
-    a: &ElementIdentity,
-    new: &PlanSchema<'_>,
-    b: &ElementIdentity,
-) -> bool {
+/// Compares what identifies the rows of two queries. A row that comes from a
+/// stored one has its identity, whichever step of the query reads it. A computed
+/// key is compared by its type. The numbers of steps and functions move when the
+/// pattern changes elsewhere.
+fn same_identity(old: &PlanSchema<'_>, a: &QueryDef, new: &PlanSchema<'_>, b: &QueryDef) -> bool {
     use ElementIdentity::*;
+    let reads = |query: &QueryDef, node: &NodeId| {
+        let node = query.nodes.get(node.0 as usize);
+        node.is_some_and(|node| {
+            matches!(
+                node.operator,
+                Operator::Scan { .. } | Operator::Input { .. } | Operator::Union { .. }
+            )
+        })
+    };
     let same_key = |x: &FunctionId, y: &FunctionId| {
         let made = |plan: &PlanSchema<'_>, id: &FunctionId| {
             let signature = plan.functions.get(id.0 as usize)?.signature;
@@ -1491,7 +1496,8 @@ fn same_identity(
             .zip(made(new, y))
             .is_some_and(|(x, y)| old.accepts_export(x, new, y) && new.accepts_export(y, old, x))
     };
-    match (a, b) {
+    match (&a.identity, &b.identity) {
+        (Input { from: x }, Input { from: y }) => x == y || reads(a, x) && reads(b, y),
         (Group { key: x, site: s }, Group { key: y, site: t })
         | (Distinct { key: x, site: s }, Distinct { key: y, site: t }) => s == t && same_key(x, y),
         (
@@ -1506,6 +1512,6 @@ fn same_identity(
                 site: t,
             },
         ) => v == w && s == t && same_key(x, y),
-        _ => a == b,
+        (x, y) => x == y,
     }
 }
