@@ -231,6 +231,36 @@ fn child_resolves_the_second_hop_without_extending_the_parent_window() {
     )));
 }
 
+/// A row that lacks a value which the plan requires. A save can have removed
+/// the field while an instance on the earlier plan still shows it.
+#[test]
+fn a_row_without_a_required_value_reaches_a_child() {
+    let mut f = Fixture::new();
+    f.world
+        .rows
+        .get_mut(&key(3))
+        .unwrap()
+        .fields
+        .remove(&KEY)
+        .unwrap();
+    let packed = f.pack("reader", "reader").unwrap();
+    let fields = &packed.support[&key(3)].fields;
+    assert_eq!(fields[&KEY.0].reason, Some(UnavailableReason::Error));
+    assert_eq!(fields[&COUNT.0].reason, None);
+    let image = [((VIEW, 0), packed)].into();
+    let mut first = baseline(&f.parent);
+    first.rows.clear();
+    first.plans.push(PlanBytes {
+        hash: f.child.verified().hash(),
+        bytes: encode_executable(f.child.verified().executable()).unwrap(),
+    });
+    let mut core = BrowserCore::default();
+    let views = views::diff(&Default::default(), &image);
+    core.first_with_views(first, vec![], vec![], views).unwrap();
+    let batch = core.tick_composed(0.).unwrap();
+    hole(&batch.roots, 7);
+}
+
 #[test]
 fn a_cycle_and_repeated_roots_deliver_each_target_once() {
     let mut f = Fixture::new();

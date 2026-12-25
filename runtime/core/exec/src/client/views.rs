@@ -843,6 +843,9 @@ pub(super) fn support_row(
                 break;
             }
         }
+        if crate::cfc::lost(plan, address, Some(&value)) {
+            value = Datum::new(Value::Reason(UnavailableReason::Error), value.label);
+        }
         fields.insert(field.0, Field::pack(plan, ty, &value, labels)?);
     }
     Ok(Row {

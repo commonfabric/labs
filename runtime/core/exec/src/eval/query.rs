@@ -2294,15 +2294,33 @@ impl Read<'_, '_> {
         let mut fields = PlanTable::new();
         for (field, column) in &definition.fields {
             self.charge(1)?;
-            let value = cfc::project_field(
-                self.evaluator.world,
-                (key.relation, *field),
-                &column.ty,
-                row.fields.get(field),
-                self.labels,
-            )?;
+            let stored = row.fields.get(field);
+            let place = FieldUse {
+                relation: key.relation,
+                field: *field,
+            };
+            let lost = self.evaluator.isolated && cfc::lost(self.evaluator.plan(), place, stored);
+            let value = if lost {
+                let slot = (key.relation, *field);
+                let label = self.evaluator.world.field_labels.get(&slot);
+                let mut label = label.ok_or(Refusal::Refused)?.clone();
+                if let Some(absence) = stored {
+                    let joined = self.labels.join_ids(&label, &absence.label);
+                    label = joined.map_err(|_| Refusal::Refused)?;
+                }
+                Datum::new(Value::Reason(UnavailableReason::Error), label)
+            } else {
+                cfc::project_field(
+                    self.evaluator.world,
+                    (key.relation, *field),
+                    &column.ty,
+                    stored,
+                    self.labels,
+                )?
+            };
             // A view shows the row without a field that its reader may not
-            // read. Neither the field's label nor its state is observed.
+            // read. Neither the field's label nor its state is observed, nor
+            // that the row lacks it.
             if self.evaluator.isolated
                 && !cfc::readable(&value, self.evaluator.session.clearance(), self.labels)
                     .map_err(|_| Refusal::Refused)?
@@ -2310,6 +2328,10 @@ impl Read<'_, '_> {
                 let withheld = cfc::withheld(&self.shared, self.evaluator.session, self.labels)
                     .map_err(|_| Refusal::Refused)?;
                 fields.insert(field.0, withheld);
+                continue;
+            }
+            if lost {
+                fields.insert(field.0, value);
                 continue;
             }
             let mut remaining = self.fuel.remaining();
