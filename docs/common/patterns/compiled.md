@@ -138,6 +138,12 @@ export default pattern((s: PatternState<State>) => {
   one.
 - Pass each value unchanged. The compiler refuses `e.message.trim()` in the
   arrow, so compute with the value in the handler.
+- `<cf-code-editor>` sends the selected text's place with
+  `oncf-selection-change`, in `detail`: the offsets `from` and `to`, the
+  `version` of the text they count in, and `hasUnconfirmedBefore`. An arrow can
+  pass one of them, as in `(e) => end(s)({ to: e.detail.to })`. Bind a handler
+  without an arrow, as in `oncf-selection-change={select(s)}`, if it takes
+  `detail` with all four fields.
 - An event that sends nothing, such as a click, takes an arrow without a
   parameter.
 
@@ -373,6 +379,53 @@ A view can also pass a collection to a child, as in
 may be optional or allow `null`, and the list of the parent may not be a `Wish`.
 If the patterns are in two files, export the `interface` from one and import it
 in the other.
+
+A child can also take an object that the view writes, as in
+`<Pair both={{ title: s.title, price: "x" }} />`. Declare its type as a `type`.
+An input whose type is an `interface` refers to a stored row.
+
+A handler's state in a child holds stored fields of the page. To give such a
+handler another value, leave the field out of the type of its state and send the
+value with the event:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+  type PerSession,
+  UI,
+} from "@commonfabric/pattern-language";
+
+type Both = { title: string; price: string };
+interface Part {
+  both: Both;
+  picks: PerSession<Default<number, 0>>;
+}
+const pick = handler<{ both: Both }, Pick<Part, "picks">>(({ both }, s) => {
+  if (both.title) s.picks += 1;
+});
+const Pair = pattern((s: PatternState<Part>) => ({
+  [UI]: (
+    <button type="button" onClick={() => pick(s)({ both: s.both })}>
+      {s.both.title}: {s.picks}
+    </button>
+  ),
+}));
+
+interface State {
+  title: Default<string, "Pear">;
+}
+export default pattern((s: PatternState<State>) => ({
+  [UI]: (
+    <main>
+      <Pair both={{ title: s.title, price: "x" }} />
+    </main>
+  ),
+}));
+```
 
 A new instance starts with public data only:
 
@@ -2094,6 +2147,13 @@ control discloses is fixed at that moment.
 
 `TrustedActionUiContract<T, "Reserve", "Bakery">` requires the gesture
 independently of any restriction on which handler writes the field.
+
+A handler can add a row and leave out a field that needs a press or names its
+writer. The row then starts with the default that you declare for the field.
+Nobody wrote that default, so it does not count as pressed or written by the
+named writer. The same holds for a field that belongs to one person: somebody
+else can add the row, and only that person can fill the field later. A handler that gives the field a value, in the new row or later, has to
+meet every restriction that the field declares.
 
 For a conditional event binding, put the three attributes on the control
 itself and show the disclosed values inside it. Each branch has its own
