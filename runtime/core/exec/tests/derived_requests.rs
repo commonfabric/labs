@@ -17,7 +17,7 @@ use commonfabric_core_kernel::{
 };
 use commonfabric_core_store::{
     binding::{Row, Store},
-    events::{AdmissionConfig, EventAdmission, EventTarget, PrincipalId},
+    events::{AdmissionConfig, EventAdmission, EventTarget, PrincipalId, pending_internal},
     labels::LabelStore,
     members::{Role, Subject},
     outbox::{Egress, Outbox},
@@ -440,6 +440,20 @@ fn a_lost_answer_leaves_an_error_and_a_new_request_can_follow() {
                 received_at_ms: 3
             })
         );
+        // The service can still finish. A second answer makes no second event,
+        // so it can run no handler again.
+        let request = f.outbox.request(id).unwrap().unwrap();
+        let late = OutboxResponse::Ok(b"late".to_vec());
+        let egress = Egress {
+            response: late.clone(),
+            recorded_at_ms: 4,
+            retry: false,
+        };
+        assert!(f.outbox.record(&request, egress).is_err());
+        assert!(f.outbox.settle(&request, late).is_err());
+        let events = f.outbox.store().read(pending_internal).unwrap();
+        assert!(events.is_empty());
+        assert!(matches!(f.read(1, 0, 4), Some(DerivedState::Failed { .. })));
         // The row keeps its error for this request, and another payload asks again.
         assert!(f.fire(4).outbox.is_empty());
         f.ask(1, 0, b"second", 2000);
