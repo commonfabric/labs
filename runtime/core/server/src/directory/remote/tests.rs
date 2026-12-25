@@ -918,6 +918,60 @@ async fn t_store_34_a_large_event_waits_for_the_log_without_the_turn() -> HostRe
     Ok(())
 }
 
+/// The log cannot be emptied while somebody reads for long. A person who saves
+/// meanwhile must not wait because somebody else imports.
+#[tokio::test]
+async fn t_store_35_a_large_event_waits_for_a_long_read_without_the_turn() -> HostResult<()> {
+    use commonfabric_core_store::binding::COMMIT_PAGES;
+
+    let host = Host::new(RemoteLookup::Refused).await?;
+    let (mut importer, mut other) = (host.connect(), host.connect());
+    let mut turn = host.directory.shared.turn(host.home).await?;
+    let mut reader = turn.slot.live.as_ref().unwrap().core.store().reader()?;
+    reader.let_commits_end(true);
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (finish, finished) = std::sync::mpsc::channel::<()>();
+    let read = std::thread::spawn(move || {
+        reader.read(|snapshot| {
+            snapshot.image_positions()?;
+            started.send(()).unwrap();
+            let _ = finished.recv();
+            Ok(())
+        })
+    });
+    ready.await?;
+    turn.slot.update(|mut live| {
+        let (mut store, resume) = live.core.pause_rows()?;
+        store.fill_wal_for_test(COMMIT_PAGES as u32)?;
+        live.core = resume(store)?;
+        Ok(live)
+    })?;
+    drop(turn);
+
+    let import = host.send(&importer, host.sign(&"a".repeat(40_000), 1));
+    let after = host.send(&importer, host.sign("after", 2));
+    let position = committed(host.settle(&mut other, host.sign("small", 3)).await?);
+    assert!(!import.is_finished() && !after.is_finished());
+    assert!(importer.is_silent());
+
+    // The work in the background leaves the room in the log to such events.
+    let mut turn = host.directory.shared.turn(host.home).await?;
+    let live = turn.slot.live.as_mut().unwrap();
+    assert!(live.application.maintain(&mut live.core).is_err());
+    drop(turn);
+
+    drop(finish);
+    assert!(read.join().unwrap().is_ok(), "a large event ended the read");
+    for id in [1, 2] {
+        let (settled, outcome) = importer.outcome().await;
+        assert_eq!(settled, [id; 32]);
+        assert_eq!(committed(outcome), position + u64::from(id));
+    }
+    import.await??;
+    after.await??;
+    Ok(())
+}
+
 #[tokio::test]
 async fn an_arriving_image_commits_the_event_once_and_updates_live_views() -> HostResult<()> {
     let mut host = Host::new(RemoteLookup::Pending).await?;

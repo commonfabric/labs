@@ -46,7 +46,7 @@ impl Store {
         }
         self.ensure_writable_connection()?;
         self.merge_pending_text_indexes(false)?;
-        let _pause = self.readers.pause()?;
+        let _pause = self.readers.pause_briefly()?;
         let (history_floor, retry_pending, mut cleanup_pending) = self.maintenance(|db| {
             let cutoff = i128::from(policy.now_ms) - i128::from(policy.retry_window_ms);
             let (floor, retry_pending) =

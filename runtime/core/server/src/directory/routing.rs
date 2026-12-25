@@ -1527,6 +1527,8 @@ struct Waiting {
     /// Rises with each event that joins a queue.
     order: u64,
     fetches: Fetches,
+    /// Whether this event has waited for the reads that keep the log full.
+    waited_for_reads: bool,
     /// How often this event has waited for a copy of the space's log.
     log_waits: usize,
 }
@@ -1535,6 +1537,9 @@ struct Waiting {
 enum Aside {
     /// Images of instances on other servers.
     Images(super::remote::Missing),
+    /// The end of the reads that keep the log from being emptied. They drop the
+    /// sender.
+    Reads(tokio::sync::oneshot::Receiver<()>),
     /// The end of a copy of the log, and whether it left almost nothing. A copy
     /// that panics drops the sender.
     Log(tokio::sync::oneshot::Receiver<bool>),
@@ -1614,6 +1619,10 @@ impl Pending {
     /// next one leaves out what others save meanwhile. A third leaves so
     /// little that the event copies the rest in its turn.
     const MAX_LOG_WAITS: usize = 3;
+    /// A read keeps what is written after its start in the log. A large event
+    /// leaves it this long before it fills the room of the small ones.
+    const READS_WAIT: std::time::Duration =
+        std::time::Duration::from_secs(if cfg!(test) { 3600 } else { 30 });
     const MAX_ASIDE_PER_SESSION: usize = 8;
     const MAX_ASIDE: usize = 64;
 
@@ -1869,6 +1878,7 @@ impl Shared {
                 bytes,
                 order,
                 fetches: Fetches::default(),
+                waited_for_reads: false,
                 log_waits: 0,
             };
             if lane.aside.contains_key(&item.peer.id) {
@@ -1917,7 +1927,7 @@ impl Shared {
                 Some(deadline)
             }
             // The images that it has can lapse meanwhile, so it may fetch again.
-            Aside::Log(_) => {
+            Aside::Reads(_) | Aside::Log(_) => {
                 item.fetches = Fetches::default();
                 None
             }
@@ -1945,6 +1955,10 @@ impl Shared {
                         match lacks {
                             Aside::Images(missing) => {
                                 shared.images(missing).await;
+                                Resume::Again
+                            }
+                            Aside::Reads(ended) => {
+                                let _ = tokio::time::timeout(Pending::READS_WAIT, ended).await;
                                 Resume::Again
                             }
                             Aside::Log(copied) => match copied.await {
@@ -2128,7 +2142,6 @@ impl Shared {
                 }
                 let mut item = lane.queue.pop_front().unwrap();
                 lane.bytes -= item.bytes;
-                item.log_waits += 1;
                 next = Next::Aside(Box::new(item));
                 break;
             }
@@ -2152,7 +2165,16 @@ impl Shared {
         let mut batch = loop {
             match self.next_batch(id, full) {
                 Next::Batch(batch) => break batch,
-                Next::Aside(item) => {
+                Next::Aside(mut item) => {
+                    if !std::mem::replace(&mut item.waited_for_reads, true)
+                        && let Some(live) = &turn.slot.live
+                    {
+                        let (reading, ended) = tokio::sync::oneshot::channel::<()>();
+                        if live.core.store().after_long_reads(reading) {
+                            return Some((*item, Aside::Reads(ended)));
+                        }
+                    }
+                    item.log_waits += 1;
                     let (done, copied) = tokio::sync::oneshot::channel();
                     if let Some(live) = &turn.slot.live {
                         // Without a copy, the wait ends because `done` drops.
@@ -2295,6 +2317,7 @@ impl Shared {
                 bytes,
                 order,
                 fetches,
+                waited_for_reads,
                 log_waits,
                 ..
             } = batch.pop().unwrap();
@@ -2333,6 +2356,7 @@ impl Shared {
                         bytes,
                         order,
                         fetches,
+                        waited_for_reads,
                         log_waits,
                     };
                     return Some((item, Aside::Images(missing)));
