@@ -1735,9 +1735,14 @@ impl Read<'_, '_> {
                     &target,
                 )
             }
-            // The rows of this instance's own pattern get an identity each. A host
-            // that also holds their state supplies the identities itself.
-            Operator::PerRow { from, sub_plan } if self.evaluator.query_bindings.is_none() => {
+            // The page has computed the values of the instance. The identity only
+            // names it within this page: two places of one part can give the same.
+            Operator::PerRow { from, sub_plan }
+                if !self
+                    .evaluator
+                    .query_bindings
+                    .is_some_and(|host| host.identifies_instances()) =>
+            {
                 let site = self.evaluator.plan().sub_plans[sub_plan].site;
                 let mut output = Vec::new();
                 for row in rows(from) {

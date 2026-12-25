@@ -110,7 +110,7 @@ impl Read<'_, '_> {
         }
         if !query.nodes[..end]
             .iter()
-            .all(|n| matches!(n.operator, Operator::Scan { .. }))
+            .all(|n| matches!(n.operator, Operator::Scan { .. } | Operator::PerRow { .. }))
         {
             return Ok(mask);
         }
@@ -128,8 +128,15 @@ impl Read<'_, '_> {
         let mut hidden = Vec::new();
         for source in sources {
             let index = source.node.0 as usize;
-            let Operator::Scan { relation } = query.nodes[index].operator else {
-                return Err(Refusal::InvalidInput);
+            let relation = match query.nodes[index].operator {
+                Operator::Scan { relation } => relation,
+                // An instance keeps its normal checks. The row that it belongs to
+                // has a scan of its own, which stays.
+                Operator::PerRow { .. } => {
+                    hidden.push(false);
+                    continue;
+                }
+                _ => return Err(Refusal::InvalidInput),
             };
             let label = cfc::membership(self.evaluator.world, relation, self.labels)?;
             let denied = !self

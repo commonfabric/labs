@@ -713,6 +713,7 @@ const Card = pattern((s:PatternState<{name:string}>)=>{
 type State = {name:Default<string,"Ada">;mine:PerUser<Default<string,"nobody">>;people:Default<{name:string}[],[{name:"Bea"},{name:"Cyd"}]>};
 const rename = handler<{name:string},State>(({name},s)=>{s.name=name;});
 const own = handler<{name:string},State>(({name},s)=>{s.mine=name;});
+const hire = handler<{name:string},State>(({name},s)=>{s.people.push({name});});
 "#;
 
 /// A page creates an instance that has only computed values, and passes it to a
@@ -752,9 +753,21 @@ async fn a_part_shows_what_an_instance_without_a_page_computes() {
         ),
         (
             "<ul>{s.people.map((one)=><Card name={one.name}/>)}</ul>",
-            "Hello Bea",
             "Hello Cyd",
-            "Hello Cyd",
+            "Hello Eve",
+            "Hello Eve",
+        ),
+        (
+            "<Card name=\"Bob\"/><Card name={s.name}/>",
+            "Hello Ada",
+            "Hello Eve",
+            "Hello Eve",
+        ),
+        (
+            "<Shown greeting={shared}/><Shown greeting={private_}/>",
+            "Hello nobody",
+            "Hello Eve",
+            "Hello nobody",
         ),
     ];
     for (n, (content, before, after, others)) in pages.into_iter().enumerate() {
@@ -766,17 +779,16 @@ async fn a_part_shows_what_an_instance_without_a_page_computes() {
             .collect();
         let source = format!(
             "{GREETING}export const Page = pattern((s:PatternState<State>)=>{{{created}\
-             return {{rename:rename(s),own:own(s),[UI]:<main>{content}</main>}};}});export default Page;"
+             return {{rename:rename(s),own:own(s),hire:hire(s),[UI]:<main>{content}</main>}};}});\
+             export default Page;"
         );
         let lock = pattern(&mut owner, space, &source, n).await;
         let app = instance(&mut owner, space, &lock, n + 1, &[]).await;
         let (mut tab, first) = Tab::open(&server, content, app, &lock).await;
         assert_eq!(times(&first, before), 1, "{content}");
-        if content.contains("people") {
-            assert_eq!(times(&first, after), 1, "{content}");
-            continue;
-        }
-        let verb = if content.contains("private_") {
+        let verb = if content.contains("people") {
+            "hire"
+        } else if content.contains("private_") {
             "own"
         } else {
             "rename"
@@ -790,4 +802,83 @@ async fn a_part_shows_what_an_instance_without_a_page_computes() {
         let (_, first) = Tab::show(socket, content, app, &lock).await;
         assert_eq!(times(&first, others), 1, "{content}");
     }
+}
+
+/// A page with an instance that computes a value has the same limits as any other
+/// page. What only the owner may read does not reach another person, and a link that
+/// this person may not follow does not take the rest of the page away.
+#[tokio::test]
+async fn an_instance_without_a_page_gives_no_private_value_to_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let reader = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, space, 80, reader).await;
+    let types = r#"type Mine<T> = Confidential<T,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}]>;"#
+        .replace("OWNER", &did(&id(1)));
+    let greeting = GREETING.replace("type Default,", "type Confidential,type Default,");
+    let has = |message: &[u8], text: &str| {
+        paints(message, text)
+            || message
+                .windows(text.len())
+                .any(|part| part == text.as_bytes())
+    };
+    let pages = [
+        (
+            r#"secret:Mine<Default<string,"hidden">>"#,
+            "Greeting({name:s.secret})",
+            "",
+            "hidden",
+        ),
+        (
+            r#"name:Default<string,"Ada">;link:Mine<Default<string,"https://example.org/hidden">>"#,
+            "Greeting({name:s.name})",
+            "<a href={s.link}>Link</a>",
+            "example.org/hidden",
+        ),
+    ];
+    for (n, (fields, made, link, private)) in pages.into_iter().enumerate() {
+        let n = 10 * n as u8 + 20;
+        let source = format!(
+            "{greeting}{types}export const Page = pattern((s:PatternState<{{{fields}}}>)=>{{\
+             const greeting = {made};\
+             return {{[UI]:<main><Shown greeting={{greeting}}/>{link}</main>}};}});\
+             export default Page;"
+        );
+        let lock = pattern(&mut owner, space, &source, n).await;
+        let app = instance(&mut owner, space, &lock, n + 1, &[]).await;
+        let view = lock.views.active["entry#Page.[UI]"];
+        let url = format!("ws://{}/ws", server.addr);
+        let mut own = socket::authenticate_url(url.clone(), 1).await;
+        let shown = open_view(&mut own, subscription(app.0, app.1, view)).await;
+        assert!(has(&shown.encode().unwrap(), private), "{fields}");
+        let mut other = socket::authenticate_url(url, 2).await;
+        let shown = open_view(&mut other, subscription(app.0, app.1, view)).await;
+        assert!(!has(&shown.encode().unwrap(), private), "{fields}");
+        if !link.is_empty() {
+            let (_, first) = Tab::show(other, link, app, &lock).await;
+            assert_eq!(times(&first, "Hello Ada"), 1);
+        }
+    }
+}
+
+/// The server reads the instances of a space for such a page. The identity of the
+/// instance that the page makes comes from the query all the same.
+#[tokio::test]
+async fn an_instance_without_a_page_works_beside_a_list_of_instances() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let greeting = GREETING.replace("type Default,", "type Default,type Members,");
+    let source = format!(
+        "{greeting}interface Named {{label:string}}\
+         export const Page = pattern((s:PatternState<State & {{cards:Members<Named>}}>)=>{{\
+         const greeting = Greeting({{name:s.name}});\
+         return {{[UI]:<main><Shown greeting={{greeting}}/>\
+         {{s.cards.map(card=><b>{{card.label}}</b>)}}</main>}};}});export default Page;"
+    );
+    let lock = pattern(&mut owner, space, &source, 20).await;
+    let app = instance(&mut owner, space, &lock, 21, &[]).await;
+    let (_, first) = Tab::open(&server, "a page with a list", app, &lock).await;
+    assert_eq!(times(&first, "Hello Ada"), 1);
 }
