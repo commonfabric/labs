@@ -48,6 +48,7 @@ import {
 } from "../src/protocol/space.ts";
 import { ReviewLabels, templateEvidence } from "../src/trusted/interaction.ts";
 import { testDom } from "./dom.ts";
+import { refusingCore } from "./refusing-core.fixture.ts";
 import {
   binding,
   element,
@@ -3025,6 +3026,18 @@ describe("host", () => {
         } finally {
           worker.close();
         }
+      }
+    });
+
+    it("tells the host why the core refused a delivery", async () => {
+      const worker = openWorkerCore(refusingCore("invalid_plan"));
+      try {
+        await expect(
+          worker.core.deliverAndTick!(Uint8Array.of(67, 82, 65, 66, 1), 1),
+        )
+          .rejects.toMatchObject({ cause: "invalid_plan" });
+      } finally {
+        worker.close();
       }
     });
 

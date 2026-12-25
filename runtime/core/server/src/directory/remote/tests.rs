@@ -1944,13 +1944,24 @@ async fn a_later_change_can_take_an_event_that_waits_for_a_home() -> HostResult<
     let friend_space = friend.home;
     let follower = std::mem::replace(&mut host.place, friend);
     let watches = [(friend_space, EdgeKind::RuleTrigger)].into();
+    let mut tried_to = 0;
     for (name, id) in [("Ben", 3), ("Cleo", 4)] {
         let shared = &host.directory.shared;
         shared.catalog.replace_views(follower.home, &watches)?;
         let rename = host.event("rename", Argument::Text(name.into()), id);
         host.commit(&mut client, rename).await?;
-        // The rule runs for this change before the next one.
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // The server tries the rule for this change before the next one.
+        let tried = async {
+            loop {
+                let rules = shared.catalog.pending_rules(None)?;
+                let last = rules.last().map_or(0, |rule| rule.id);
+                if last > tried_to && shared.waves.lock().unwrap().tried.contains(&last) {
+                    return HostResult::Ok(last);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tried_to = tokio::time::timeout(Duration::from_secs(60), tried).await??;
     }
     // Only the later change goes on waiting.
     let one = async {
