@@ -3,7 +3,9 @@
 
 A list has a reference to a removed row. OLD writes that store and cannot read
 the list any more. NEW reads it, writes to it and starts again. OLD opens the
-store afterwards. Ends with status 1 if a line starts with FAIL.
+store afterwards. Ends with status 1 if a line starts with FAIL. With SEARCH=1
+the pattern also searches that list, by a text of its own and by the title
+behind the optional reference.
 """
 import atexit, json, os, re, socket, subprocess, sys, tempfile, threading
 from pathlib import Path
@@ -25,6 +27,13 @@ export default pattern((s: PatternState<State>) => ({
   also: s.links.map((l) => l.also?.title ?? "none"),
   add: add(s), link: link(s), remove: remove(s), label: label(s),
 }));'''
+SEARCH = os.environ.get("SEARCH") == "1"
+if SEARCH:
+    SOURCE = SOURCE.replace("pattern, type PatternState }", "pattern, type PatternState, searchText }").replace(
+        "  add: add(s),", """  byNote: searchText(s.links, "second", { fields: (l) => [l.note] }).map((h) => h.row.note),
+  byTitle: searchText(s.links, "bread", { fields: (l) => [l.also?.title ?? "none"] }).map((h) => h.row.note),
+  gone: searchText(s.links, "milk", { fields: (l) => [l.also?.title ?? "none"] }).map((h) => h.row.note),
+  add: add(s),""")
 failed = []
 
 def check(name, ok, detail=""):
@@ -76,6 +85,9 @@ tasks = values(server.read("rows"))[0]
 check("two tasks have addresses", len(tasks) == 2, server.read("rows"))
 for note, task in zip(("first", "second"), tasks): check(f"link {note}", committed(r := server.call("link", task=task, note=note)), r)
 before = {view: server.read(view) for view in ("notes", "also")}
+if SEARCH:
+    for view, want in (("byNote", ["second"]), ("byTitle", ["second"]), ("gone", ["first"])):
+        got = server.read(view); check(f"before the removal: the search {view}", values(got) == want, values(got) or got)
 print("   before the removal:", {view: values(reply) for view, reply in before.items()})
 check("remove the first task", committed(r := server.call("remove", task=tasks[0])), r)
 broken = server.read("notes")
@@ -85,6 +97,9 @@ server.stop()
 def look(name, notes, also):
     got = server.read("notes"); check(f"{name}: the notes", values(got) == notes, values(got) or got)
     got = server.read("also"); check(f"{name}: the optional references", values(got) == also, values(got) or got)
+    if not SEARCH: return
+    for view, want in (("byNote", notes[1:]), ("byTitle", notes[1:]), ("gone", [])):
+        got = server.read(view); check(f"{name}: the search {view}", values(got) == want, values(got) or got)
 
 print("== the newer program opens it")
 server = Server(NEW)

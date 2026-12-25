@@ -71,6 +71,8 @@ for name in "$@"; do
       run=(python3 -I "$stores" scans "$cf" "$cf" "$out" 1000) ;;
     removed) what="A list with a reference to a removed row"
       run=(python3 -I "$here/rows/removed_rows.py" "$old" "$cf") ;;
+    removed-search) what="The same with a search over that list"
+      run=(env SEARCH=1 python3 -I "$here/rows/removed_rows.py" "$old" "$cf") ;;
     removed-tests) what="Pattern tests with a removed row"
       run=(both "$cf" test "$here/rows/removed-row/main.test.tsx"
         "$here/rows/removed-row/guarded.test.tsx") ;;
