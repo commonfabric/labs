@@ -1,0 +1,703 @@
+diff --git a/runtime/core/exec/src/eval/indexed/groups.rs b/runtime/core/exec/src/eval/indexed/groups.rs
+index b3c8256b94..a4cb31c9ec 100644
+--- a/runtime/core/exec/src/eval/indexed/groups.rs
++++ b/runtime/core/exec/src/eval/indexed/groups.rs
+@@ -7,7 +7,7 @@ use commonfabric_core_store::{
+         Error, Result, Row as Stored, Snapshot,
+         groups::{Entry, Groups, Occurrence, Range},
+     },
+-    sequencer::{ChangeWindow, change_floor, read_change_range},
++    sequencer::change_floor,
+ };
+ use std::sync::{Arc, Mutex};
+ 
+@@ -282,30 +282,20 @@ impl Read<'_> {
+     /// Only a departure of a witness, or an arrival, can change a group.
+     fn update(&self, state: &mut Derived) -> Result<()> {
+         let mut dirty = BTreeSet::new();
+-        for &class in self.classes {
+-            let changes = read_change_range(
+-                self.snapshot,
+-                self.indexes.relation,
+-                ChangeWindow {
+-                    index: self.indexes.grouped,
+-                    partition: 0,
+-                    visibility: class,
+-                    lower: &[],
+-                    upper: &[],
+-                    after: state.position,
+-                },
+-            )?;
+-            for change in changes {
+-                if let Some(group) = state.witnesses.get(&change.id) {
+-                    dirty.insert(group.clone());
+-                }
+-                if change.present {
+-                    self.indexes
+-                        .entries(self.snapshot, class, Range::Row(&change.id), |e| {
+-                            dirty.insert(e.group);
+-                            Ok(false)
+-                        })?;
+-                }
++        let (relation, owner) = (self.indexes.relation, self.indexes.owner);
++        for id in self
++            .snapshot
++            .changed_rows(relation, owner, state.position)?
++        {
++            if let Some(group) = state.witnesses.get(&id) {
++                dirty.insert(group.clone());
++            }
++            for &class in self.classes {
++                self.indexes
++                    .entries(self.snapshot, class, Range::Row(&id), |e| {
++                        dirty.insert(e.group);
++                        Ok(false)
++                    })?;
+             }
+         }
+         for group in dirty {
+diff --git a/runtime/core/exec/src/remote/source.rs b/runtime/core/exec/src/remote/source.rs
+index fed17e2815..a22543e4d8 100644
+--- a/runtime/core/exec/src/remote/source.rs
++++ b/runtime/core/exec/src/remote/source.rs
+@@ -4,7 +4,7 @@ use commonfabric_core_store::{
+     binding::Work,
+     labels::LabelStore,
+     schema::{Index, RelationKey},
+-    sequencer::{ChangeWindow, change_floor, read_change_range},
++    sequencer::{ChangeWindow, index_change_floor, read_change_range},
+     two_commit::Space,
+ };
+ 
+@@ -288,7 +288,7 @@ impl Stage<'_> {
+             .reader()
+             .and_then(|mut connection| {
+                 connection.read(|snapshot| {
+-                    if after < change_floor(snapshot, 0)? {
++                    if after < index_change_floor(snapshot, self.relation, self.index, 0)? {
+                         return Ok(None);
+                     }
+                     let mut ids = BTreeSet::new();
+diff --git a/runtime/core/exec/tests/remote_mirror.rs b/runtime/core/exec/tests/remote_mirror.rs
+index f607dba632..2a6612490b 100644
+--- a/runtime/core/exec/tests/remote_mirror.rs
++++ b/runtime/core/exec/tests/remote_mirror.rs
+@@ -244,6 +244,7 @@ fn fixture_with_expiry(count: u32, private: bool, expiry: Option<i64>) -> (Files
+     let files = Files(path);
+     let mut store = Store::open(files.0.join("source")).unwrap();
+     store.install_plan(&plan()).unwrap();
++    store.name_index(REL, INDEX).unwrap();
+     LabelStore::open(&store)
+         .unwrap()
+         .write(&mut store, |w| {
+diff --git a/runtime/core/floors/catalog-unscheduled.txt b/runtime/core/floors/catalog-unscheduled.txt
+index e7b1bb873e..7197fbe720 100644
+--- a/runtime/core/floors/catalog-unscheduled.txt
++++ b/runtime/core/floors/catalog-unscheduled.txt
+@@ -111,6 +111,9 @@ T-CLIENT-40
+ T-STORE-32
+ T-STORE-33
+ 
++# The entries of the change index. Run by `cargo test -p commonfabric-core-store`.
++T-STORE-34
++
+ # Tool providers: the sources that a run read (TOOL-6). Run by
+ # harness/loop/tests/turn.rs, harness/records/tests/schemas.rs,
+ # harness/skills/src/lib.rs and harness/cf-harness/tests/fabric.rs.
+diff --git a/runtime/core/server/src/directory/catchup.rs b/runtime/core/server/src/directory/catchup.rs
+index 5d2d7a96d1..1fe2b1fed2 100644
+--- a/runtime/core/server/src/directory/catchup.rs
++++ b/runtime/core/server/src/directory/catchup.rs
+@@ -11,7 +11,7 @@ use commonfabric_core_store::{
+     binding::{self, ParkedRead, Row, Snapshot, Window, Work, Writer},
+     log::{history_floor, read_batch},
+     schema::{Index, RelationKey, Value},
+-    sequencer::ChangeWindow,
++    sequencer::{ChangeWindow, index_change_floor},
+     watermarks::{Authority, ExportKey, Watermark},
+ };
+ use std::{
+@@ -681,6 +681,18 @@ impl ColdCatchup {
+                     delta,
+                 );
+                 let mut derived = BTreeMap::new();
++                // The source records the keys of an index only after a reader
++                // has named it.
++                if let Some(after) = plan.changes_after {
++                    for range in inputs.iter().flat_map(|i| &i.ranges) {
++                        let (relation, index) = (range.relation, range.index);
++                        plan.full |= index_change_floor(&snapshot, relation, index, 0)? > after;
++                    }
++                    if plan.full {
++                        plan.changes_after = None;
++                        plan.expiry_from = None;
++                    }
++                }
+                 if plan.changes_after.is_some()
+                     && let Some(old) = &old
+                     && old.export_rev != mark.export_rev
+diff --git a/runtime/core/server/tests/d51_multihop_and_federation.rs b/runtime/core/server/tests/d51_multihop_and_federation.rs
+index cc6a545c0a..f809f8d2cb 100644
+--- a/runtime/core/server/tests/d51_multihop_and_federation.rs
++++ b/runtime/core/server/tests/d51_multihop_and_federation.rs
+@@ -462,6 +462,7 @@ fn t_xspace_17_once_overlays_fifty_indexed_changes_then_promotes_only_consumers(
+         let path = dir.path().join(i.to_string());
+         let mut store = Store::open(&path).unwrap();
+         store.install_plan(&plan()).unwrap();
++        store.name_index(REL, INDEX).unwrap();
+         let mut inputs = vec![];
+         if i > 0 {
+             let source = [C, B][i - 1];
+@@ -709,6 +710,7 @@ fn cold_seek_reads_only_the_bound_group() {
+         let path = root.path().join(space[0].to_string());
+         let mut store = Store::open(&path).unwrap();
+         store.install_plan(&plan()).unwrap();
++        store.name_index(REL, INDEX).unwrap();
+         let mut inputs = vec![];
+         if space == C {
+             let mut source = Space::open(C, store, 0, |_| Ok(())).unwrap();
+diff --git a/runtime/core/server/tests/two_servers.rs b/runtime/core/server/tests/two_servers.rs
+index 334d24cd3b..505af80925 100644
+--- a/runtime/core/server/tests/two_servers.rs
++++ b/runtime/core/server/tests/two_servers.rs
+@@ -323,6 +323,7 @@ impl Provider {
+         let mut store = Store::open(&path).unwrap();
+         let plan = plan();
+         store.install_plan(&plan).unwrap();
++        store.name_index(REL, INDEX).unwrap();
+         let hash = executable_hash(&plan).unwrap();
+         let plan = commonfabric_core_verify::InstalledPlan::from_executable(plan, hash).unwrap();
+         store
+diff --git a/runtime/core/store/src/binding/mod.rs b/runtime/core/store/src/binding/mod.rs
+index 47bf44bd64..27406af34e 100644
+--- a/runtime/core/store/src/binding/mod.rs
++++ b/runtime/core/store/src/binding/mod.rs
+@@ -331,6 +331,11 @@ impl Catalog {
+             if self.aggregates.contains_key(&key) {
+                 return Err(Error::Format("Aggregate source changes require a rebuild"));
+             }
++            for (name, access) in prior.iter().flat_map(|prior| &prior.indexes) {
++                if schema.indexes.get(name) != Some(access) {
++                    crate::sequencer::forget_index(db, key, name)?;
++                }
++            }
+             match prior {
+                 None => {
+                     db.batch(&schema.create_table(&table))?;
+diff --git a/runtime/core/store/src/sequencer/change_index.rs b/runtime/core/store/src/sequencer/change_index.rs
+index d92a67c513..8202f797e4 100644
+--- a/runtime/core/store/src/sequencer/change_index.rs
++++ b/runtime/core/store/src/sequencer/change_index.rs
+@@ -1,6 +1,12 @@
+ //! Records the old and new visibility-led keys reached by a row write.
++//!
++//! Each write has an entry under the owner of the row. That entry serves undo
++//! and every reader that needs the rows of one collection. The keys of another
++//! index are recorded only after a reader has named the index, because each
++//! entry costs every later write of the relation.
+ 
+ use std::collections::{BTreeMap, BTreeSet};
++use std::fmt::Write as _;
+ 
+ use commonfabric_core_ir::plan::{LineageId, RelationId};
+ 
+@@ -9,14 +15,17 @@ use rusqlite::params;
+ use crate::{
+     LabelClassId,
+     binding::{
+-        BLOB_THRESHOLD, BlobCache, Database, Error, Result, Row, Snapshot, Writer, column_hash,
+-        column_key, external_hash, load_column, retain_blob, retire_blob,
++        BLOB_THRESHOLD, BlobCache, Database, Error, Result, Row, Snapshot, Store, Writer,
++        column_hash, column_key, external_hash, load_column, retain_blob, retire_blob,
+     },
+     log::{encode_index, sql_position},
+     schema::{Access, Column, Index, RelationKey, Schema, Value, index_id, index_name, key},
+ };
+ 
+-use super::{RowId, SpacePositions, commit::load_schema};
++use super::{
++    RowId, SpacePositions,
++    commit::{load_schema, read_positions},
++};
+ 
+ /// An inclusive window of full keys in the index's declared order.
+ pub struct ChangeWindow<'a> {
+@@ -81,7 +90,7 @@ fn read_range(
+     mut cursor: Option<&mut Option<Resume>>,
+ ) -> Result<Vec<IndexedChange>> {
+     let db = snapshot.db();
+-    let floor = change_floor(snapshot, window.partition)?;
++    let floor = index_change_floor(snapshot, relation, window.index, window.partition)?;
+     if window.after < floor {
+         return Err(Error::BelowChangeFloor {
+             partition: window.partition,
+@@ -184,6 +193,52 @@ fn read_range(
+ }
+ 
+ impl Snapshot<'_> {
++    /// The rows of one owner that changed after a position in the space
++    /// partition, in any visibility class.
++    pub fn changed_rows(
++        &self,
++        relation: RelationKey,
++        owner: &RowId,
++        after: u64,
++    ) -> Result<BTreeSet<RowId>> {
++        let floor = change_floor(self, 0)?;
++        if after < floor {
++            return Err(Error::BelowChangeFloor {
++                partition: 0,
++                floor,
++            });
++        }
++        let schema = self.change_schema(relation)?;
++        let access = schema
++            .indexes
++            .get(&index_name(Index::Owner))
++            .ok_or(Error::Format("Unknown change index"))?;
++        let key = Bound::new(relation, schema, access, &[Some(Value::Ref(*owner))])?.full;
++        let index = encode_index(Index::Owner) as i64;
++        let after = sql_position(after)?;
++        let mut changed = BTreeSet::new();
++        let mut last = -1i64;
++        while let Some(class) = self
++            .db()
++            .query(
++                "SELECT vis FROM change_index WHERE relation = ? AND idx = ? AND part = 0
++                 AND vis > ? ORDER BY vis LIMIT 1",
++                params![relation.relation.0, index, last],
++                |row| row.get::<_, i64>(0),
++            )?
++            .pop()
++        {
++            changed.extend(self.db().query(
++                "SELECT id FROM change_index WHERE relation = ? AND idx = ? AND part = 0
++                 AND vis = ? AND key = ? AND position > ?",
++                params![relation.relation.0, index, class, key, after],
++                |row| row.get::<_, RowId>(0),
++            )?);
++            last = class;
++        }
++        Ok(changed)
++    }
++
+     /// Apply the same key ordering to a current or transient row that a
+     /// durable change-index seek applies to a stored entry.
+     pub fn in_change_window(
+@@ -326,17 +381,97 @@ struct Entry {
+ #[derive(Default)]
+ pub(super) struct Keys(BTreeMap<Entry, BTreeMap<[u8; 32], Vec<u8>>>);
+ 
++/// The indexes that a reader has named, with the positions of the partitions
++/// at that time. The entries of an index are complete from there on.
++pub(super) struct NamedIndexes(BTreeMap<String, BTreeMap<u32, u64>>);
++
++/// The key in `meta` of an index that a reader has named.
++fn named(relation: RelationKey, name: &str) -> String {
++    let mut key = String::from("changes/");
++    for byte in relation.lineage.0 {
++        write!(key, "{byte:02x}").expect("writing to a String");
++    }
++    write!(key, "/{}/{}", relation.relation.0, name).expect("writing to a String");
++    key
++}
++
++/// Ends the record of an index whose keys are no longer the ones that it has
++/// entries for. A reader names the new index again.
++pub(crate) fn forget_index(db: &Database, relation: RelationKey, name: &str) -> Result<()> {
++    db.execute("DELETE FROM meta WHERE k = ?", [named(relation, name)])?;
++    Ok(())
++}
++
++impl NamedIndexes {
++    pub(super) fn load(db: &Database) -> Result<Self> {
++        let rows = db.query(
++            // The character after a slash is a zero.
++            "SELECT k, v FROM meta WHERE k > 'changes/' AND k < 'changes0'",
++            [],
++            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
++        )?;
++        rows.into_iter()
++            .map(|(name, bytes)| {
++                let positions = rmp_serde::from_slice(&bytes)
++                    .map_err(|_| Error::Format("Invalid positions of a named index"))?;
++                Ok((name, positions))
++            })
++            .collect::<Result<_>>()
++            .map(Self)
++    }
++
++    fn contains(&self, relation: RelationKey, index: Index) -> bool {
++        index == Index::Owner
++            || !self.0.is_empty() && self.0.contains_key(&named(relation, &index_name(index)))
++    }
++}
++
++impl Store {
++    /// Records the changes of an index from now on, for a reader that catches
++    /// up by its keys. The entries under the owner need no such call. This is a
++    /// transaction of its own: within a commit, the position would say that the
++    /// commit's own changes are recorded, and they are not.
++    pub fn name_index(&mut self, relation: RelationKey, index: Index) -> Result<()> {
++        self.write(|writer| {
++            let db = writer.db();
++            if NamedIndexes::load(db)?.contains(relation, index) {
++                return Ok(());
++            }
++            let schema = load_schema(db, relation)?;
++            if !schema.indexes.contains_key(&index_name(index)) {
++                return Err(Error::Format("Unknown change index"));
++            }
++            let (head, _) = read_positions(db)?;
++            let mut positions = head.partition_positions;
++            positions.insert(0, head.space_position);
++            let bytes = rmp_serde::to_vec(&positions)
++                .map_err(|_| Error::Format("Invalid positions of a named index"))?;
++            db.execute(
++                "INSERT INTO meta VALUES (?, ?)",
++                params![named(relation, &index_name(index)), bytes],
++            )?;
++            Ok(())
++        })
++    }
++}
++
+ /// Builds bounded keys for change tracking. A lineage prefix distinguishes
+ /// independently allocated relation IDs in the same space.
+-pub(super) fn keys(relation: RelationKey, schema: &Schema, row: Option<&Row>) -> Result<Keys> {
++pub(super) fn keys(
++    relation: RelationKey,
++    schema: &Schema,
++    row: Option<&Row>,
++    read: &NamedIndexes,
++) -> Result<Keys> {
+     let Some(row) = row else {
+         return Ok(Keys::default());
+     };
+     schema
+         .indexes
+         .iter()
+-        .map(|(name, access)| {
+-            let index = index_id(name);
++        .map(|(name, access)| (index_id(name), access))
++        .filter(|&(index, _)| read.contains(relation, index))
++        .map(|(index, access)| {
+             let visibility = row
+                 .visibility
+                 .get(&index)
+@@ -459,6 +594,25 @@ pub fn change_floor(snapshot: &Snapshot<'_>, partition: u32) -> Result<u64> {
+         .unwrap_or(0))
+ }
+ 
++/// Returns the oldest cursor from which a reader of this index can catch up.
++/// No cursor reaches back to a change that was not recorded.
++pub fn index_change_floor(
++    snapshot: &Snapshot<'_>,
++    relation: RelationKey,
++    index: Index,
++    partition: u32,
++) -> Result<u64> {
++    let floor = change_floor(snapshot, partition)?;
++    if index == Index::Owner {
++        return Ok(floor);
++    }
++    let read = NamedIndexes::load(snapshot.db())?;
++    let Some(positions) = read.0.get(&named(relation, &index_name(index))) else {
++        return Ok(u64::MAX);
++    };
++    Ok(floor.max(positions.get(&partition).copied().unwrap_or(0)))
++}
++
+ /// The last discarded batch supplies the exclusive catch-up cursor. A
+ /// partition can stay at the same position through many later batches.
+ pub(crate) fn advance_floors(db: &Database, mut header: crate::log::Header) -> Result<()> {
+diff --git a/runtime/core/store/src/sequencer/commit.rs b/runtime/core/store/src/sequencer/commit.rs
+index 1c734d8d76..df53d85362 100644
+--- a/runtime/core/store/src/sequencer/commit.rs
++++ b/runtime/core/store/src/sequencer/commit.rs
+@@ -147,6 +147,7 @@ impl PreparedBatch {
+             writer.text_appends.replace(Some(BTreeMap::new()));
+         }
+         let mut inserts = BTreeMap::new();
++        let read = change_index::NamedIndexes::load(writer.db())?;
+         let mut prior_rows = Vec::with_capacity(self.rows.changes.len());
+         for ((relation, id), RowChange { before, after }) in std::mem::take(&mut self.rows.changes)
+         {
+@@ -157,8 +158,8 @@ impl PreparedBatch {
+                 Entry::Occupied(entry) => entry.into_mut(),
+                 Entry::Vacant(entry) => entry.insert(load_schema(writer.db(), relation)?),
+             };
+-            let old_keys = change_index::keys(relation, schema, before.as_ref())?;
+-            let new_keys = change_index::keys(relation, schema, after.as_ref())?;
++            let old_keys = change_index::keys(relation, schema, before.as_ref(), &read)?;
++            let new_keys = change_index::keys(relation, schema, after.as_ref(), &read)?;
+             let new = before.is_none();
+             let mut prior = capture(writer, relation, id, before, after.as_ref())?;
+             prior.sender = crate::binding::sender::transition(
+diff --git a/runtime/core/store/src/sequencer/mod.rs b/runtime/core/store/src/sequencer/mod.rs
+index fd3a8997e9..f8638e6225 100644
+--- a/runtime/core/store/src/sequencer/mod.rs
++++ b/runtime/core/store/src/sequencer/mod.rs
+@@ -34,9 +34,9 @@ use self::{
+ };
+ 
+ pub use change_index::{
+-    ChangeWindow, IndexedChange, change_floor, read_change_range, read_changes,
++    ChangeWindow, IndexedChange, change_floor, index_change_floor, read_change_range, read_changes,
+ };
+-pub(crate) use change_index::{advance_floors, trim_changes};
++pub(crate) use change_index::{advance_floors, forget_index, trim_changes};
+ pub use overlay::{BatchView, OverlayView, RowChange, RowKey};
+ 
+ /// The runtime's fixed-width row identifier.
+diff --git a/runtime/core/store/tests/retention_erase.rs b/runtime/core/store/tests/retention_erase.rs
+index f9aa2b8e22..4ccb8ac8b8 100644
+--- a/runtime/core/store/tests/retention_erase.rs
++++ b/runtime/core/store/tests/retention_erase.rs
+@@ -394,6 +394,7 @@ fn t_store_15_partition_cursors_survive_interrupted_cleanup_and_shared_keys() {
+     let path = dir.path().join("partitions.sqlite");
+     let mut store = Store::open(&path).unwrap();
+     store.install_plan(&plan()).unwrap();
++    store.name_index(NOTES, Index::Declared(3)).unwrap();
+     let mut note = Note::new(1, "garden", b"shared", &[1., 2.]);
+     note.payload.truncate(1024);
+     {
+@@ -693,6 +694,7 @@ fn t_store_15_a_steady_stream_of_large_replacements_keeps_the_file_bounded() {
+     let path = dir.path().join("steady.sqlite");
+     let mut store = Store::open(&path).unwrap();
+     store.install_plan(&plan()).unwrap();
++    store.name_index(NOTES, Index::Declared(3)).unwrap();
+     let mut state = SequencerState::open(&mut store, BatchLimits::default()).unwrap();
+     let mut note = Note::new(1, "steady", b"changing-payload", &[1., 2.]);
+     for batch in 1..=32 {
+diff --git a/runtime/core/store/tests/sequencer.rs b/runtime/core/store/tests/sequencer.rs
+index ec9b927ab6..d693c0e5e7 100644
+--- a/runtime/core/store/tests/sequencer.rs
++++ b/runtime/core/store/tests/sequencer.rs
+@@ -27,7 +27,7 @@ use commonfabric_core_store::{
+         BatchLimits, BatchOptions, BatchReport, BatchView, ChangeWindow, DeriveHook, DerivedBatch,
+         DerivedRows, EventOverlay, IndexedChange, OutboxEntry, OverlayView, OwnedWrite,
+         QueuedEvent, RowWrites, RuleFiring, Sequencer, SequencerState, SpacePositions,
+-        read_changes,
++        read_change_range, read_changes,
+     },
+     space::Genesis,
+ };
+@@ -150,9 +150,14 @@ fn plan() -> ExecutablePlan {
+     }
+ }
+ 
++/// A store in which a reader has named each index, so that every write has an
++/// entry for each.
+ fn installed(path: &Path) -> Store {
+     let mut store = Store::open(path).unwrap();
+     store.install_plan(&plan()).unwrap();
++    for index in [ORDERED, INVERSE] {
++        store.name_index(RELATION, index).unwrap();
++    }
+     // Drain any passive checkpoint scheduled by plan DDL so tests measuring
+     // writer syncs do not race an asynchronous WAL reset.
+     store.park().unwrap();
+@@ -2566,6 +2571,137 @@ fn bounds_and_duplicate_ingress_reject_the_whole_submission_before_running() {
+     assert_eq!(record(&store, 0, 1).events[1].ingress, u64::MAX);
+ }
+ 
++/// Each write has one entry, under the owner of the row. The keys of another
++/// index are recorded only from the time when a reader names it.
++#[test]
++fn a_write_has_one_change_entry_until_a_reader_names_another_index() {
++    let dir = tempfile::tempdir().unwrap();
++    let path = dir.path().join("one entry");
++    let mut store = Store::open(&path).unwrap();
++    store.install_plan(&plan()).unwrap();
++    let submit = |store: &mut Store, number, overlay: EventOverlay| {
++        let mut sequencer = Sequencer::open(store, BatchLimits::default()).unwrap();
++        let mut run = |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(overlay.clone());
++        let report = sequencer
++            .submit(vec![event(number)], &mut run, BatchOptions::default())
++            .unwrap();
++        report.change_index_writes
++    };
++    let changes = |store: &Store, after| {
++        store.reader().unwrap().read(|snapshot| {
++            let window = ChangeWindow {
++                index: ORDERED,
++                partition: 0,
++                visibility: 8,
++                lower: &[],
++                upper: &[],
++                after,
++            };
++            let changes = read_change_range(snapshot, RELATION, window)?;
++            Ok(changes.len())
++        })
++    };
++    assert_eq!(submit(&mut store, 1, put(row(1, 0, 1))), 1);
++    assert_eq!(submit(&mut store, 2, put(row(1, 0, 2))), 1);
++    // No position is recent enough for an index that nobody records.
++    let refused = changes(&store, 2);
++    assert!(matches!(
++        refused,
++        Err(Error::BelowChangeFloor {
++            floor: u64::MAX,
++            ..
++        })
++    ));
++
++    let unknown = store.name_index(RELATION, Index::Declared(99));
++    assert!(matches!(
++        unknown,
++        Err(Error::Format("Unknown change index"))
++    ));
++    for _ in 0..2 {
++        store.name_index(RELATION, ORDERED).unwrap();
++    }
++    assert_eq!(submit(&mut store, 3, put(row(2, 0, 3))), 2);
++    let refused = changes(&store, 1);
++    assert!(matches!(
++        refused,
++        Err(Error::BelowChangeFloor { floor: 2, .. })
++    ));
++    assert_eq!(changes(&store, 2).unwrap(), 1);
++
++    // The name outlives the process.
++    drop(store);
++    let mut store = Store::open(&path).unwrap();
++    assert_eq!(submit(&mut store, 4, put(row(3, 0, 4))), 2);
++    assert_eq!(changes(&store, 2).unwrap(), 2);
++
++    // Another definition gives other keys, which nobody has named. The rows go
++    // first, because their label class has no shape in this store.
++    let mut empty = accepted();
++    empty.deletes = (1..=3).map(|n| (RELATION, id(n))).collect();
++    submit(&mut store, 5, empty);
++    let mut later = plan();
++    let relation = later.relations.get_mut(&RELATION.relation).unwrap();
++    let ordered = relation.indexes.get_mut(&SearchIndexId(17));
++    let Some(IndexDef::Ordered { keys }) = ordered else {
++        panic!("another index")
++    };
++    keys[0].direction = match keys[0].direction {
++        Direction::Ascending => Direction::Descending,
++        Direction::Descending => Direction::Ascending,
++    };
++    store.install_plan(&later).unwrap();
++    assert!(matches!(
++        changes(&store, 5),
++        Err(Error::BelowChangeFloor {
++            floor: u64::MAX,
++            ..
++        })
++    ));
++}
++
++/// The entries under an owner name every row of that owner which changed, also
++/// a row that is gone, that went to another owner or that is in another class.
++#[test]
++fn the_changed_rows_of_an_owner_include_those_that_left() {
++    let dir = tempfile::tempdir().unwrap();
++    let mut store = Store::open(dir.path().join("owners")).unwrap();
++    store.install_plan(&plan()).unwrap();
++    let mut sequencer = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
++    let owned = |number, owner, class| {
++        let mut row = row(number, 0, 1);
++        row.owner = id(owner);
++        row.visibility.insert(Index::Owner, class);
++        row
++    };
++    let mut deletion = accepted();
++    deletion.deletes.push((RELATION, id(1)));
++    let steps = [
++        put(owned(1, 500, 0)),
++        put(owned(2, 500, 7)),
++        put(owned(3, 501, 0)),
++        put(owned(2, 501, 7)),
++        deletion,
++    ];
++    for (number, overlay) in (1..).zip(steps) {
++        let mut run = |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(overlay.clone());
++        sequencer
++            .submit(vec![event(number)], &mut run, BatchOptions::default())
++            .unwrap();
++    }
++    let changed = |owner, after| -> Vec<_> {
++        let mut reader = sequencer.store().reader().unwrap();
++        let changed = reader.read(|s| s.changed_rows(RELATION, &id(owner), after));
++        changed.unwrap().into_iter().collect()
++    };
++    assert_eq!(changed(500, 0), [id(1), id(2)]);
++    assert_eq!(changed(500, 3), [id(1), id(2)]);
++    assert_eq!(changed(500, 4), [id(1)]);
++    assert_eq!(changed(501, 0), [id(2), id(3)]);
++    assert_eq!(changed(501, 3), [id(2)]);
++    assert_eq!(changed(500, 5), [[0; 32]; 0]);
++}
++
+ #[test]
+ fn change_index_seeks_shared_prefixes_with_bounded_small_field_writes() {
+     let dir = tempfile::tempdir().unwrap();
+@@ -2591,6 +2727,7 @@ fn change_index_seeks_shared_prefixes_with_bounded_small_field_writes() {
+     );
+     let mut store = Store::open(&path).unwrap();
+     store.install_plan(&plan).unwrap();
++    store.name_index(RELATION, Index::Declared(24)).unwrap();
+     let large_key = |number: u64| {
+         let size = match number {
+             2 => 16 * 1024,
+@@ -2911,6 +3048,7 @@ fn opening_a_legacy_space_rebuilds_large_files_and_retains_index_blob_ownership(
+         },
+     );
+     store.install_plan(&plan).unwrap();
++    store.name_index(RELATION, Index::Declared(17)).unwrap();
+     use commonfabric_core_ir::identity::{Cause, SiteId, mint};
+     let cause = Cause::Created {
+         ingress: 1,
+diff --git a/runtime/core/tests/recompute/durable.rs b/runtime/core/tests/recompute/durable.rs
+index 92eca55e7b..34ee8a0e46 100644
+--- a/runtime/core/tests/recompute/durable.rs
++++ b/runtime/core/tests/recompute/durable.rs
+@@ -386,6 +386,7 @@ fn wake_and_first_window_are_independent_of_unrelated_history() {
+ fn positioned_catch_up_reads_only_changes_inside_the_registered_key() {
+     use crate::eval::invalidation::*;
+     let (_file, mut store) = File::new(&window_plan(50, false));
++    store.name_index(SOURCE, INDEX).unwrap();
+     events(&mut store, 1, 10000, |n| i64::from(n) + 1);
+     events(&mut store, 10001, 50, |_| 1);
+     let input = ViewInput::Relation { relation: REL };
+@@ -722,6 +723,7 @@ fn parked_window_reuses_only_current_ranges_and_refills_after_trim_and_expiry()
+     )
+     .unwrap();
+     let (_file, mut store) = File::new(&plan);
++    store.name_index(SOURCE, INDEX).unwrap();
+     let mut key = key();
+     key.plan = verified.hash();
+     let mut views = Views::new(100, 64000);
+diff --git a/runtime/core/workloads/src/lunch_poll/meaning.rs b/runtime/core/workloads/src/lunch_poll/meaning.rs
+index 5b0758d012..24088be1cd 100644
+--- a/runtime/core/workloads/src/lunch_poll/meaning.rs
++++ b/runtime/core/workloads/src/lunch_poll/meaning.rs
+@@ -835,7 +835,7 @@ pub fn batch_equivalence(
+             batch.index_entries_written,
+             batch.change_index_entries_written,
+         ),
+-        (200, 200),
++        (200, 100),
+     )?;
+     let rows = observe(BATCH, batched.durable_votes())?;
+     equal(
+diff --git a/runtime/core/workloads/topics/fixture.rs b/runtime/core/workloads/topics/fixture.rs
+index 4ceac7bb2f..3a385569af 100644
+--- a/runtime/core/workloads/topics/fixture.rs
++++ b/runtime/core/workloads/topics/fixture.rs
+@@ -122,6 +122,11 @@ impl Fixture {
+             .keys()
+             .map(|&relation| (relation, store.indexes(key(relation)).unwrap()))
+             .collect();
++        // The parked readers of the activity and filing windows catch up by key.
++        for id in [ACTIVITY_INDEX, FILING_INDEX] {
++            let index = Index::Declared(id.0);
++            store.name_index(key(TOPICS), index).unwrap();
++        }
+         let mut topic_columns = client::storage_columns(&plan, TOPICS).unwrap();
+         topic_columns.indexes = store.image_indexes(key(TOPICS)).unwrap();
+         let mut label_store = LabelStore::open(&store).unwrap();
