@@ -395,7 +395,7 @@ impl Live {
             // Keep what runs as a person pinned to the triggering event.
             if self.core.store().holds_issues(batch)? {
                 let holder = Holder::Batch(batch, target.instance);
-                restore::release_creator_issues(self.core.store().path(), holder)?;
+                restore::release_issues(self.core.store().path(), holder, None)?;
             }
             self.application.issue_deadlines.remove(&ingress);
             let mut store = self.core.into_store()?;
@@ -539,7 +539,7 @@ impl Live {
         }
         if !self.core.store().queued_issues(cause.id)?.is_empty() {
             let holder = Holder::Cause(cause.id);
-            restore::release_creator_issues(self.core.store().path(), holder)?;
+            restore::release_issues(self.core.store().path(), holder, None)?;
         }
         // A newer projection may have withdrawn a deferred candidate. One of
         // an instance that did not run stays.
@@ -588,11 +588,12 @@ impl Live {
     }
 
     /// Settles what is left of `causes`, which a later change of the same space
-    /// has replaced (VIEW-95). The evaluation for that change sends the events of
-    /// the creators that they still held back.
+    /// has replaced (VIEW-95). The evaluation for that change sends the events that
+    /// they still held back for a creator, or for the `writer` of that change.
     pub(in crate::directory) fn replace_causes(
         mut self,
         causes: &[PendingRule],
+        writer: &RuleWriter,
         settings: &CreationPolicy,
     ) -> HostResult<Self> {
         for cause in causes {
@@ -600,7 +601,7 @@ impl Live {
                 continue;
             }
             let holder = Holder::Cause(cause.id);
-            restore::release_creator_issues(self.core.store().path(), holder)?;
+            restore::release_issues(self.core.store().path(), holder, Some(writer))?;
             let remaining = self.core.store().queued_issues(cause.id)?;
             self = self.refuse_issues(cause, remaining, settings)?;
         }
@@ -754,22 +755,26 @@ impl Live {
         actor: PrincipalId,
         (instance, installed): ([u8; 32], &InstancePlan),
         rule: RuleId,
+        (payer, unattended): (PrincipalId, bool),
         whole: bool,
     ) -> Option<(Projection, Result<Sent, Failure>)> {
         let named = (!whole)
             .then(|| crate::exec_core::cursor::rule(&installed.plan, rule))
             .flatten();
-        let mut projected = match peer {
-            Some(peer) => {
-                let windows = Default::default();
-                self.projection_of(peer, instance, installed, false, named, &windows, None)
-            }
-            None => {
-                let labels = &mut LabelDictionary::new();
-                let execution = self.execution();
-                execution.project_with(actor, None, instance, installed, false, labels, named)
-            }
-        }?;
+        let windows = Default::default();
+        let mut execution = self.execution();
+        execution.windows = peer.map(|_| &windows);
+        // What the rule reads counts for the chain that led to it.
+        execution.began = Some(payer);
+        execution.unattended = unattended;
+        let actor = peer.map_or(actor, |peer| peer.session.principal);
+        let labels = &mut LabelDictionary::new();
+        let mut projected =
+            execution.project_with(actor, peer, instance, installed, false, labels, named)?;
+        if let Some(peer) = peer {
+            let trail = Trail::new(instance);
+            projected = self.compose_projection(peer, installed, false, projected, &trail)?;
+        }
         let session = projected
             .policy
             .session(&projected.session, 0, &projected.labels);
@@ -907,8 +912,17 @@ impl Live {
                 let others = self.application.remote_dependencies.take();
                 let rows = binding::Reader::with_snapshot(&self.reader, time, || {
                     let place = (instance, installed);
-                    let evaluate =
-                        |whole| self.rule_events(&verified, peer, actor, place, id, whole);
+                    let evaluate = |whole| {
+                        self.rule_events(
+                            &verified,
+                            peer,
+                            actor,
+                            place,
+                            id,
+                            (payer, unattended),
+                            whole,
+                        )
+                    };
                     let rows = evaluate(false);
                     if crate::exec_core::cursor::check_loads() {
                         let [some, all] = [&rows, &evaluate(true)].map(|rows| {

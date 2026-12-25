@@ -637,10 +637,12 @@ impl Machine<'_, '_, '_> {
     }
 
     /// Checks writer fit and returns whether the destination declares a floor.
+    /// A declared `default` in a new row needs no writer (§8.15.4).
     fn admit(
         &mut self,
         destination: &Destination,
         label: &TimedLabel,
+        default: bool,
         site: &InstructionSite,
     ) -> Step<bool> {
         if let Destination::Effect(effect) = destination {
@@ -686,7 +688,7 @@ impl Machine<'_, '_, '_> {
                 return Err(RunFault::PolicyUnavailable.into());
             }
         }
-        let allowed = self.writer_allowed(destination)?
+        let allowed = (default || self.writer_allowed(destination)?)
             && (match existence_ceiling {
                 Some(ceiling) => self.labels.can_write_ids(label, ceiling)?,
                 None => true,
@@ -736,7 +738,8 @@ impl Machine<'_, '_, '_> {
             if let Change::Set(key, field, value) = &mut entry.change {
                 let label = self.joined(overwrite.as_ref(), &value.label)?;
                 let label = self.attest(key, *field, value, label, false)?;
-                let has_integrity_floor = self.admit(&entry.destination, &label, &entry.site)?;
+                let has_integrity_floor =
+                    self.admit(&entry.destination, &label, false, &entry.site)?;
                 // A replacement can reveal admission to readers of the old
                 // field, even if the write ceiling accepts the new label.
                 let declared = world
@@ -754,7 +757,7 @@ impl Machine<'_, '_, '_> {
                 }
                 value.label = label;
             } else {
-                self.admit(&entry.destination, &entry.label, &entry.site)?;
+                self.admit(&entry.destination, &entry.label, false, &entry.site)?;
             }
             if let Change::Create(key, row) = &mut entry.change {
                 row.existence = self.joined(admission.as_ref(), &row.existence)?;
@@ -762,9 +765,11 @@ impl Machine<'_, '_, '_> {
                     let label = self.joined(admission.as_ref(), &value.label)?;
                     value.label = self.attest(key, *field, value, label, true)?;
                     self.charge(1)?;
+                    let default = self.defaults.contains(&(key.clone(), *field));
                     self.admit(
                         &Destination::Field(key.relation, *field),
                         &value.label,
+                        default,
                         &entry.site,
                     )?;
                 }
@@ -919,7 +924,12 @@ impl Machine<'_, '_, '_> {
                     Datum::new(Value::Principal(self.principal()?), self.operation_label()?)
                 }
                 (Some(value), _) => value.clone(),
-                (None, Some(constant)) => self.constant(constant)?,
+                (None, Some(constant)) => {
+                    if definition.write_ceiling.is_some() {
+                        self.defaults.insert((key.clone(), *field));
+                    }
+                    self.constant(constant)?
+                }
                 // An omitted optional field has no writer until its first assignment.
                 (None, None) if definition.ty.optional => continue,
                 (None, None) => Datum::new(Value::Undefined, existence.clone()),

@@ -3931,7 +3931,12 @@ export const Note=pattern((s:PatternState<State>)=>{
 
 #[cfg(test)]
 async fn private_generation(scope: &str, viewer: u8, recipient: Recipient) -> HostResult<()> {
-    foreign_windows(&private_note(scope), Check::Private { viewer, recipient }).await
+    let check = Check::Private {
+        viewer,
+        recipient,
+        reader: None,
+    };
+    foreign_windows(&private_note(scope), check).await
 }
 
 #[tokio::test]
@@ -3952,6 +3957,23 @@ async fn the_service_and_the_viewer_decide_about_private_generation() -> HostRes
     private_generation("PerSpace", 1, Recipient::Everyone).await?;
     // Only this reader can see the note. The person who made the page cannot.
     private_generation("PerUser", 2, Recipient::Service).await
+}
+
+/// A session can read for somebody else. The request then has the access of that
+/// person, also if the session may read the space itself.
+#[tokio::test]
+async fn a_session_that_reads_for_a_person_asks_with_their_access() -> HostResult<()> {
+    let subject = format!("subject:\"{}\"", socket::key(1).did());
+    let note = private_note("PerSpace").replace("subject:CurrentPrincipal", &subject);
+    for member in [false, true] {
+        let check = Check::Private {
+            viewer: 1,
+            recipient: Recipient::Service,
+            reader: Some(member),
+        };
+        foreign_windows(&note, check).await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -4121,6 +4143,56 @@ async fn triangle_refresh_uses_the_reserved_leaf_through_the_first_provider() ->
     foreign_windows(SHELF, Check::Triangle).await
 }
 
+/// Lets `delegate` read `space` for the issuer.
+#[cfg(test)]
+fn read_grant(issuer: u8, delegate: u8, space: Space) -> Vec<u8> {
+    use commonfabric_core_identity::{Covered, ReadDelegation, ReadsFor, Role, Scope};
+    use socket::key;
+
+    let start = crate::lifecycle::now() / 1000 * 1000;
+    let scope = Scope {
+        spaces: Covered::Only(vec![crate::auth::did(&space).parse().unwrap()]),
+        role: Role::Reader,
+        further: false,
+        verbs: Covered::Only(vec![]),
+        reads: None,
+    };
+    let grant = ReadDelegation::issue(
+        &key(issuer),
+        key(delegate).did().clone(),
+        Some(key(99).did().clone()),
+        ReadsFor,
+        scope,
+        start,
+        Some(start + 60_000),
+    );
+    grant.unwrap().encode().unwrap()
+}
+
+/// A deployment in which nobody took a delegation back.
+#[cfg(test)]
+struct NoneRevoked;
+
+#[cfg(test)]
+impl crate::lifecycle::chain::Revocations for NoneRevoked {
+    fn revoked(
+        &self,
+        _: &commonfabric_core_identity::MlDsa65Did,
+        _: commonfabric_core_identity::DelegationId,
+        _: &commonfabric_core_identity::MlDsa65Did,
+    ) -> Option<bool> {
+        Some(false)
+    }
+
+    fn record(
+        &self,
+        _: &commonfabric_core_identity::MlDsa65Did,
+        _: &commonfabric_core_identity::Target,
+    ) -> HostResult<()> {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 enum Check {
     Intersecting,
@@ -4128,6 +4200,9 @@ enum Check {
     Private {
         viewer: u8,
         recipient: Recipient,
+        /// Whether the second person opens the page for the viewer, and whether
+        /// they are a reader of the space.
+        reader: Option<bool>,
     },
     Sender,
     Wave,
@@ -4334,6 +4409,7 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
         auth::Auth,
         compile::{CompileConfig, CompileMode},
         directory::Directory,
+        lifecycle::{SessionConfig, chain::Policy},
         protocol::{
             ClientMessage, FrameMessage, Outcome, ReadOptions, Refusal, ServerMessage,
             SubscribeMessage, ViewWindow, WindowMessage,
@@ -4507,7 +4583,18 @@ export const Profile=pattern((s:PatternState<{title:Default<string,"NAME">}>)=>(
     let server = tokio::spawn(crate::http::serve(
         listener,
         public.path().into(),
-        Auth::new(key(99), Default::default())?,
+        Auth::new(
+            key(99),
+            SessionConfig {
+                delegations: Some(Policy {
+                    represents_ms: 0,
+                    acts_for_ms: 0,
+                    reads_for_ms: 60_000,
+                    revocations: Arc::new(NoneRevoked),
+                }),
+                ..Default::default()
+            },
+        )?,
         directory,
         CompileConfig {
             mode: CompileMode::InProcess,
@@ -4753,11 +4840,15 @@ export const Page=pattern((s:PatternState<State>)=>({shown:s.card?.title ?? "Non
         return Ok(());
     }
     let private = match check {
-        Check::Private { viewer, recipient } => Some((viewer, recipient)),
-        Check::Intersecting | Check::WindowDemand => Some((1, Recipient::Service)),
+        Check::Private {
+            viewer,
+            recipient,
+            reader,
+        } => Some((viewer, recipient, reader)),
+        Check::Intersecting | Check::WindowDemand => Some((1, Recipient::Service, None)),
         _ => None,
     };
-    if let Some((viewer, recipient)) = private {
+    if let Some((viewer, recipient, reader)) = private {
         use commonfabric_core_kernel::Atom;
         use commonfabric_core_store::{events::PrincipalId, members::Subject, schema::Role};
         let desc = client.describe_labeled(&note).await?;
@@ -4777,7 +4868,7 @@ export const Page=pattern((s:PatternState<State>)=>({shown:s.card?.title ?? "Non
                 live.application.effects = Arc::new(model_registry(recipient)?);
             }
             let mut store = live.core.into_store()?;
-            if viewer != 1 || intersecting {
+            if viewer != 1 || intersecting || reader == Some(true) {
                 store.set_member(
                     Subject::Principal(PrincipalId(key(2).did().digest())),
                     Some(Role::Reader),
@@ -4805,9 +4896,14 @@ export const Page=pattern((s:PatternState<State>)=>({shown:s.card?.title ?? "Non
             .store()
             .read(|s| s.image_positions())?;
         drop(turn);
-        let mut socket = socket::open_kind(format!("{endpoint}/ws"), viewer, ClientKind::Row)
-            .await
-            .0;
+        let grant = reader.map(|_| read_grant(viewer, 2, space));
+        let opener = if reader.is_some() { 2 } else { viewer };
+        let open = || async {
+            let url = format!("{endpoint}/ws");
+            let opened = socket::open_with_reader(url, opener, ClientKind::Row, grant.as_deref());
+            opened.await.0
+        };
+        let mut socket = open().await;
         let request = SubscribeMessage {
             sub_id: 1,
             request_id: 41,
@@ -4894,9 +4990,7 @@ export const Page=pattern((s:PatternState<State>)=>({shown:s.card?.title ?? "Non
         }
         drop(turn);
         if issued {
-            let mut reader = socket::open_kind(format!("{endpoint}/ws"), viewer, ClientKind::Row)
-                .await
-                .0;
+            let mut reader = open().await;
             assert_eq!(
                 titles(exchange(&mut reader, request.clone()).await),
                 ["done"]

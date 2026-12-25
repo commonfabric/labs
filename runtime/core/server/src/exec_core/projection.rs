@@ -756,14 +756,7 @@ impl Read<'_> {
                     &self.host.effects,
                     self.host.installations[&self.policy.instance]
                         .creator
-                        .map(|person| {
-                            let payer = crate::connectors::Payer {
-                                person,
-                                space: self.roots.space,
-                                unattended: false,
-                            };
-                            (self.roots.roles.clone(), payer)
-                        }),
+                        .map(|_| self.roots.askers(self.actor)),
                 ))
             });
             if let Some(requests) = &requests {
@@ -1699,7 +1692,7 @@ impl ExecSpaceCore {
             policy: &policy,
         };
         let first = checked(with_release_reader(reader.clone(), || {
-            release.first_views(&baseline, &support, &classes, false, views)
+            release.first_views(&baseline, &support, &classes, None, views)
         }))?;
         let mut prior = Recipient::new(peer.session.clone());
         checked(prior.admit(&first))?;

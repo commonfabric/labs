@@ -163,7 +163,7 @@ impl Attempt {
                 return Ok((live, none, failed));
             }
         };
-        let live = live.replace_causes(&causes, &directory.policy)?;
+        let live = live.replace_causes(&causes, &cause.writer, &directory.policy)?;
         let depths = causes.iter().map(|cause| cause.depth);
         cause.depth = depths.fold(cause.depth, u32::min);
         let (id, depth) = (cause.id, cause.depth);

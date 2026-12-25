@@ -86,8 +86,14 @@ impl Clearance {
 
     /// A reader at the same time of whom nothing is known.
     pub(crate) fn anybody(&self) -> Self {
+        self.knowing(vec![])
+    }
+
+    /// A reader at the same time of whom only these facts are known.
+    pub fn knowing(&self, mut facts: Vec<Atom>) -> Self {
+        crate::sort_unique(&mut facts);
         Self {
-            requirements: AccessRequirements::new(vec![], &[]),
+            requirements: AccessRequirements::new(facts, &[]),
             derivations: Arc::default(),
             ..self.clone()
         }

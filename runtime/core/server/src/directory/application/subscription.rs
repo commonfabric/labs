@@ -579,6 +579,12 @@ impl Subscription {
                 // contributors under the same snapshot and policy.
                 rendered = evaluate(None, &mut scan);
             }
+            // A lookup in a Home names the person, whose number is also that of
+            // the space. The root of the space answers it.
+            if dependencies.contains(&live.core.space_id()) {
+                let root = live.reader.borrow_mut().read(|s| s.root_instance());
+                dependencies.extend(root.ok().flatten().map(|root| *root.id.as_bytes()));
+            }
             (rendered, failure, dependencies)
         };
         // All deltas at one publication observe expiry at the same instant.
