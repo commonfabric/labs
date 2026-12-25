@@ -352,7 +352,7 @@ impl Live {
         })
         .map_err(|_| ReasonClass::Unavailable)?;
         // A source in use can withhold a value, or make the handler fail.
-        if !self.application.busy_sources.borrow().is_empty() {
+        if !self.application.busy_sources.borrow().is_empty() || self.awaits_index() {
             return Err(ReasonClass::Unavailable);
         }
         let (overlay, requests, effects) = prepared?;
@@ -1241,7 +1241,8 @@ impl Live {
                 // evaluation. Leave the event ID available for retry.
                 let mut prepared = match prepared {
                     _ if !self.application.busy_sources.borrow().is_empty()
-                        || self.application.awaits_image() =>
+                        || self.application.awaits_image()
+                        || self.awaits_index() =>
                     {
                         Err(ReasonClass::Unavailable)
                     }
@@ -1804,7 +1805,10 @@ impl Live {
                 !sources.is_empty() && sources.iter().all(|&space| directory.returns(space))
             })
         };
-        if class == ReasonClass::Unavailable && !worker.awaits_image() && return_soon() {
+        if class == ReasonClass::Unavailable
+            && !worker.awaits_image()
+            && (self.awaits_index() || return_soon())
+        {
             Outcome::Busy {
                 retry_after_ms: peer.limits.retry_after_ms,
             }

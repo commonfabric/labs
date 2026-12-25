@@ -6,7 +6,11 @@
 //! views. Each release records the last second of the periods and the rows that
 //! it read. A space keeps one timer, for the earliest of these seconds.
 
-use super::{SpaceId, application::ProviderExpiry, create::Shared};
+use super::{
+    SpaceId,
+    application::ProviderExpiry,
+    create::{Shared, Turn},
+};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Weak},
@@ -53,6 +57,19 @@ impl Shared {
             .tasks
             .spawn_on(wake(self.weak.clone(), self.stop.clone(), id, at), &host);
         timers.insert(id, (due, timer.abort_handle()));
+    }
+
+    /// Sends the views of a space again after an index was built.
+    pub(super) fn refresh_searches(self: &Arc<Self>, turn: &mut Turn) {
+        let refreshed = turn.slot.update(|mut live| {
+            live.application.index_ready = false;
+            let mut live = live.refresh_searches()?;
+            self.finish_sources(&mut live)?;
+            Ok(live)
+        });
+        if let Err(error) = refreshed {
+            crate::auth::log_error("Cannot refresh the searches of a space", error);
+        }
     }
 
     /// Sends the views of the space `id` that changed with the clock.

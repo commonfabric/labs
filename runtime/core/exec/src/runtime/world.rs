@@ -470,6 +470,17 @@ pub enum ArraySource {
 }
 
 /// Authenticated inputs shared by function calls in one event.
+/// Searches over lists that are too long to read without their index, while
+/// that is being built.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Default)]
+pub struct Unindexed {
+    pub queries: std::collections::BTreeSet<QueryId>,
+    /// Set when an evaluation came to one of them. An event that did can be
+    /// sent again.
+    pub read: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
 #[derive(Clone, Default)]
 pub struct World {
     pub issue_instance: Option<Id>,
@@ -519,6 +530,9 @@ pub struct World {
     pub withheld: super::Withheld,
     /// Authenticated member projections, including absence and UI presence.
     pub member_values: PlanTable<(Id, InterfaceId, Option<ExportFieldId>), Datum>,
+    /// The searches that have no answer until their index is built.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub unindexed: Unindexed,
     /// The members of instances in other spaces whose label is only that of
     /// their space. A member that is not here can have more.
     pub plain_members: PlanKeys<(Id, InterfaceId, Option<ExportFieldId>)>,

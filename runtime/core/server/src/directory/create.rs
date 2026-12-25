@@ -359,6 +359,7 @@ impl SpaceSlot {
             && !live.application.pending
             && !live.application.awaited()
             && live.active_subscriptions() == 0
+            && live.core.store().text_builds().next().is_none()
         {
             if !live.consumers.is_empty() {
                 catalog.replace_follows(id, &super::follow::index(live)?)?;
@@ -697,12 +698,20 @@ impl Sweeper {
                                 None
                             }
                         };
+                        let ready = |live: &Live| live.application.index_ready;
+                        let refresh = turn.slot.live.as_ref().is_some_and(ready);
+                        if refresh {
+                            shared.refresh_searches(&mut turn);
+                        }
                         // The checkpoint opens and writes the space's files
                         // outside its turn, but not outside the gate's count:
                         // the space does not drain, and so is not evicted,
                         // until the checkpoint is done.
                         let permit = turn.permit.take();
                         drop(turn);
+                        if refresh {
+                            shared.deliver_once_admitted(id);
+                        }
                         if let Some(job) = passive
                             && let Err(error) = job.run()
                         {

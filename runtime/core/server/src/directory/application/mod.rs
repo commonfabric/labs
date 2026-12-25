@@ -142,6 +142,10 @@ pub(super) struct Worker {
     pub effects: std::sync::Arc<crate::connectors::Registry>,
     pub receipts: Receipts,
     pub pending: bool,
+    /// Whether an index was built whose searches the open pages wait for.
+    pub(super) index_ready: bool,
+    /// Whether the last evaluation came to a search that waits for its index.
+    pub(super) index_waits: Arc<std::sync::atomic::AtomicBool>,
     pub(super) calls: event::calls::Calls,
     pub(super) refresh_demand: std::collections::BTreeSet<(super::SpaceId, u32)>,
     /// Subscriptions with a request over the rate, and when it can be sent.
@@ -341,7 +345,13 @@ impl Worker {
         &mut self,
         core: &mut commonfabric_core_exec::space_instance::SpaceInstance,
     ) -> HostResult<Option<super::restore::Passive>> {
-        core.maintain_text_indexes()?;
+        let store = core.text_store()?;
+        if store.text_build_turn() {
+            let checked = &mut self.sequencing.checked;
+            self.index_ready |= ExecSpaceCore::advance_text_build(store, checked)?;
+        } else {
+            store.maintain_text_indexes()?;
+        }
         if self.low_ingress() {
             self.admission = Some(core.reserve_application(admission_config())?);
             #[cfg(feature = "measure")]
@@ -421,6 +431,8 @@ impl Worker {
             receipts,
             pending: false,
             calls: Default::default(),
+            index_ready: false,
+            index_waits: Default::default(),
             refresh_demand: Default::default(),
             held_demand: Default::default(),
             composition: policy.composition,
@@ -631,6 +643,13 @@ impl Live {
             settings.configure(&mut self.core);
         }
         self.prepare_actor(actor, instance, &plan, settings)
+    }
+
+    /// Whether the event came to a search that waits for its index. The person
+    /// can send it again.
+    pub(super) fn awaits_index(&self) -> bool {
+        let waits = &self.application.index_waits;
+        waits.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Internal events also need the principal-dependent policy classes
@@ -1065,6 +1084,7 @@ impl Execution<'_> {
         let mut pending_windows = Vec::new();
         let posting_query = named.as_ref().and_then(|n| n.posting_query);
         let mut pending_search = None;
+        let mut unindexed = std::collections::BTreeSet::new();
         let mut loaded = None;
 
         let (bindings, positions) = if let Some((view, image)) = &installed.branch {
@@ -1199,6 +1219,7 @@ impl Execution<'_> {
                     } else {
                         snapshot.bindings(id)?
                     };
+                    unindexed = ExecSpaceCore::unindexed(snapshot, plan, installed.hash)?;
                     let relations = snapshot.relations();
                     for (&relation, def) in &plan.relations {
                         if def.scope == Scope::PerSession {
@@ -1250,6 +1271,10 @@ impl Execution<'_> {
                             if let Some((query, r)) = loaded.search
                                 && r == relation
                             {
+                                // The search has no answer yet.
+                                if unindexed.contains(&query) {
+                                    continue;
+                                }
                                 if let Some(site) = ExecSpaceCore::directory_site(
                                     snapshot,
                                     plan,
@@ -1881,6 +1906,7 @@ impl Execution<'_> {
             && withheld_membership.is_empty()
             && withheld.is_empty()
             && pending_search.is_none()
+            && unindexed.is_empty()
             && mounted.sites.is_empty()
             && plan.interface.requires.is_empty()
             && plan.rules.is_empty()
@@ -1909,6 +1935,12 @@ impl Execution<'_> {
             let mut world = client::materialize(&policy, plan, rows, labels, &classes).ok()?;
             inputs::apply_references(plan, &references, &did(&actor.0), &mut world, labels)?;
             world.issue_instance = Some(Id::from_bytes(instance));
+            let waits = &self.application.index_waits;
+            waits.store(false, std::sync::atomic::Ordering::Relaxed);
+            world.unindexed = commonfabric_core_exec::Unindexed {
+                queries: unindexed,
+                read: waits.clone(),
+            };
             for (relation, id) in grouped_labels {
                 let value = labels
                     .intern(bindings::portable(cursor::resolved_class(&store, id)?)?)

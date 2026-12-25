@@ -5615,6 +5615,13 @@ impl Live {
         self.release(None, true, None, Publication::Clock(now))
     }
 
+    /// Shows the open pages the searches whose index was built.
+    pub(super) fn refresh_searches(self) -> HostResult<Self> {
+        let mut live = self.refresh_sessions(|_, _, _| true)?;
+        live.release(None, true, None, Publication::Private)?;
+        Ok(live)
+    }
+
     pub(super) fn publish_response(&mut self, instance: SpaceId) -> HostResult<()> {
         self.release(
             None,

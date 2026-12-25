@@ -1014,6 +1014,17 @@ impl Read<'_, '_> {
 
         let (params, _mask) = self.parameters(id, query, arguments)?;
         #[cfg(not(target_arch = "wasm32"))]
+        if self.evaluator.world.unindexed.queries.contains(&id) {
+            let read = &self.evaluator.world.unindexed.read;
+            read.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.counts.unavailable = Some(crate::availability::Unavailable {
+                reason: UnavailableReason::Syncing.into(),
+                label: self.labels.public(),
+            });
+            self.counts.waiting = true;
+            return Err(Refusal::Refused);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         let mask = _mask;
         let end = query.output.node.0 as usize;
         self.charge(end + 1)?;

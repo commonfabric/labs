@@ -19,6 +19,10 @@ use std::{borrow::Cow, sync::Arc};
 /// takes about as long as a commit.
 const AT_ONCE: usize = 1000;
 
+/// A search reads a list of at most this many rows while its index is built.
+/// A longer list has no answer until then.
+const READ_WITHOUT: usize = 10_000;
+
 pub type Sites = BTreeMap<LineageId, BTreeMap<QueryId, Site>>;
 
 /// The checked plans whose functions project the rows that a write changes.
@@ -86,6 +90,30 @@ impl ExecSpaceCore {
             return Ok(None);
         }
         Ok(Some(site))
+    }
+
+    /// The searches of `plan` that wait for an index in the directory's
+    /// layout, over a list too long to read at every search.
+    pub(crate) fn unindexed(
+        snapshot: &binding::Snapshot,
+        plan: &ExecutablePlan,
+        hash: PlanHash,
+    ) -> binding::Result<BTreeSet<QueryId>> {
+        let lineage = plan.header.lineage;
+        let building = snapshot.building_text_sites(&lineage.0)?;
+        let mut waiting = BTreeSet::new();
+        if building.is_empty() {
+            return Ok(waiting);
+        }
+        for (&id, query) in &plan.queries {
+            if building.contains_key(&Layout::Directory.definition(lineage, hash, id))
+                && let Some(site) = Site::new(plan, query, 0)
+                && snapshot.relation_exceeds(key(plan, site.relation), READ_WITHOUT)?
+            {
+                waiting.insert(id);
+            }
+        }
+        Ok(waiting)
     }
 
     /// Installs missing sites before admitting a directory write. A new
@@ -2077,21 +2105,29 @@ pub(crate) mod tests {
         let relation = key(plan, REL);
         store.install_plan(plan).unwrap();
         let indexes = store.indexes(relation).unwrap();
+        for start in (0..rows).step_by(500) {
+            store
+                .write(|w| {
+                    for n in start..rows.min(start + 500) {
+                        let row = arrived(n, &indexes);
+                        w.upsert(relation, &row)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
         store
-            .write(|w| {
-                for n in 0..rows {
-                    let mut id = [0; 32];
-                    id[..4].copy_from_slice(&n.wrapping_mul(0x9E37_79B1).to_be_bytes());
-                    let mut row = empty(id, [(n % 3) as u8; 32], 0, &indexes);
-                    let value = format!("alpha w{} n{n}", n % 7);
-                    row.fields
-                        .insert(KEY.0, Stored::text(&Text::from(value.as_str())));
-                    w.upsert(relation, &row)?;
-                }
-                Ok(())
-            })
-            .unwrap();
-        store
+    }
+
+    /// The row that arrived as number `n`.
+    fn arrived(n: u32, indexes: &[commonfabric_core_store::schema::Index]) -> Row {
+        let mut id = [0; 32];
+        id[..4].copy_from_slice(&n.wrapping_mul(0x9E37_79B1).to_be_bytes());
+        let mut row = empty(id, [(n % 3) as u8; 32], 0, indexes);
+        let value = format!("alpha w{} n{n}", n % 7);
+        row.fields
+            .insert(KEY.0, Stored::text(&Text::from(value.as_str())));
+        row
     }
 
     /// Everything that an index stores for its rows, apart from how FTS5
@@ -2174,6 +2210,161 @@ pub(crate) mod tests {
                 "{numbers} numbers, {added} entries"
             );
         }
+    }
+
+    /// The entries of the only index by the row's number and by the values of
+    /// its part. The numbers of the parts depend on the order of the writes.
+    fn contents(path: &std::path::Path) -> Vec<Vec<String>> {
+        let db = rusqlite::Connection::open(path).unwrap();
+        [
+            "SELECT m.n||' '||hex(r.id)||' '||hex(p.vals)||' '||p.conf||' '||m.existence||' '||hex(m.position)
+             FROM search_members m JOIN search_parts p USING(part) LEFT JOIN search_rows r USING(n)
+             ORDER BY m.n",
+            "SELECT hex(p.vals)||' '||term||' '||df
+             FROM search_term_stats JOIN search_parts p USING(part) ORDER BY 1",
+            "SELECT hex(p.vals)||' '||field||' '||n_rows||' '||n_tokens
+             FROM search_stats JOIN search_parts p USING(part) ORDER BY 1",
+        ]
+        .map(|sql| {
+            let mut select = db.prepare(sql).unwrap();
+            let rows = select.query_map([], |r| r.get(0)).unwrap();
+            rows.collect::<Result<_, _>>().unwrap()
+        })
+        .into()
+    }
+
+    #[test]
+    fn commits_go_on_while_an_index_is_built_in_turns() {
+        const ROWS: u32 = 2500;
+        let dir = tempfile::tempdir().unwrap();
+        let plan = search_plan();
+        let hash = executable_hash(&plan).unwrap();
+        let relation = key(&plan, REL);
+        let ensure = |store: &mut Store, checked: &mut Checked| {
+            ExecSpaceCore::ensure_directory_text(store, &plan, hash, checked).unwrap()
+        };
+        let id = |n: u32| arrived(n, &[]).id;
+        for restart in [None, Some(3), Some(20)] {
+            let path = dir.path().join(format!("{restart:?}"));
+            let mut store = unindexed(&path, &plan, ROWS);
+            let indexes = store.indexes(relation).unwrap();
+            let checked = &mut Checked::default();
+            let mut sites = ensure(&mut store, checked);
+            let mut live: BTreeSet<_> = (0..ROWS).collect();
+            let (mut next, mut steps) = (ROWS, 0);
+            loop {
+                assert!(store.text_maintenance_pending());
+                let done = ExecSpaceCore::advance_text_build(&mut store, checked).unwrap();
+                steps += 1;
+                if restart == Some(steps) {
+                    drop(store);
+                    store = Store::open(&path).unwrap();
+                    assert!(store.text_builds().next().is_none());
+                    sites = ensure(&mut store, checked);
+                    continue;
+                }
+                // A commit adds a row, changes one and removes one, wherever
+                // the build is.
+                let site = &sites.sites[&plan.header.lineage][&QUERY];
+                let row = |n: u32| {
+                    let row = store.read(|s| s.get(relation, &id(n))).unwrap();
+                    row.expect("the row is there")
+                };
+                let of = |k: u32| *live.iter().nth((k as usize * 611) % live.len()).unwrap();
+                let removed = of(steps);
+                let changed = (steps + 1..).map(&of).find(|&n| n != removed).unwrap();
+                let (gone, before) = (row(removed), row(changed));
+                let mut after = before.clone();
+                after.fields.insert(
+                    KEY.0,
+                    Stored::text(&Text::from(format!("beta changed{steps}").as_str())),
+                );
+                let added = arrived(next, &indexes);
+                store
+                    .write(|w| {
+                        w.upsert(relation, &added)?;
+                        w.upsert(relation, &after)?;
+                        w.delete(relation, &gone.id)?;
+                        change(w, site, None, Some(&added))?;
+                        change(w, site, Some(&before), Some(&after))?;
+                        change(w, site, Some(&gone), None)
+                    })
+                    .unwrap();
+                live.remove(&removed);
+                live.insert(next);
+                next += 1;
+                if done {
+                    break;
+                }
+            }
+            assert!(store.text_builds().next().is_none());
+            let built = contents(&path);
+            assert_eq!(built[0].len(), live.len(), "{restart:?}");
+
+            // The numbers follow the identifiers of the rows that were there
+            // at the start, and then the arrival of the others.
+            let db = rusqlite::Connection::open(&path).unwrap();
+            let mut select = db.prepare("SELECT id FROM search_rows ORDER BY n").unwrap();
+            let numbered = select.query_map([], |r| r.get::<_, [u8; 32]>(0)).unwrap();
+            let numbered: Vec<_> = numbered.collect::<Result<_, _>>().unwrap();
+            let mut expected: Vec<_> = live.range(..ROWS).map(|&n| id(n)).collect();
+            expected.sort();
+            expected.extend(live.range(ROWS..).map(|&n| id(n)));
+            assert!(numbered == expected, "{restart:?}");
+
+            // The same index, built from the rows at once.
+            let mut site = sites.sites[&plan.header.lineage][&QUERY].clone();
+            store.clear_text_site(site.index.id).unwrap();
+            let definition = Layout::Directory.definition(plan.header.lineage, hash, QUERY);
+            build_directory_site(&mut store, relation, &mut site, &definition).unwrap();
+            assert!(contents(&path) == built, "{restart:?}");
+        }
+    }
+
+    #[test]
+    fn a_row_leaves_an_index_that_is_built_beside_another_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let plan = search_plan();
+        let hash = executable_hash(&plan).unwrap();
+        let relation = key(&plan, REL);
+        let mut store = unindexed(&path, &plan, 1500);
+        let mut root = Site::new(&plan, &plan.queries[&QUERY], 0).unwrap();
+        let definition = Layout::Root.definition(plan.header.lineage, hash, QUERY);
+        assert!(prepare(&mut store, &root, &definition).unwrap());
+        backfill(&mut store, relation, &root, &definition).unwrap();
+        root = root.clone();
+        let checked = &mut Checked::default();
+        let sites = ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash, checked).unwrap();
+        let directory = &sites.sites[&plan.header.lineage][&QUERY];
+        let count = |sql: &str| {
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap()
+        };
+        let entries = format!(
+            "SELECT count(*) FROM search_members WHERE idx={}",
+            directory.index.id
+        );
+        while count(&entries) == 0 {
+            assert!(!ExecSpaceCore::advance_text_build(&mut store, checked).unwrap());
+        }
+        let rows = store.read(|s| s.scan_relation(relation)).unwrap();
+        let first = rows.iter().min_by_key(|row| row.id).unwrap();
+        let last = rows.iter().max_by_key(|row| row.id).unwrap();
+        for (row, order) in [(first, [directory, &root]), (last, [&root, directory])] {
+            store
+                .write(|w| {
+                    w.delete(relation, &row.id)?;
+                    order
+                        .into_iter()
+                        .try_for_each(|site| change(w, site, Some(row), None))
+                })
+                .unwrap();
+        }
+        assert_eq!(count("SELECT count(*) FROM search_rows"), 1498);
+        while !ExecSpaceCore::advance_text_build(&mut store, checked).unwrap() {}
+        assert_eq!(count("SELECT count(*) FROM search_members"), 2 * 1498);
+        assert_eq!(count("SELECT count(*) FROM search_rows"), 1498);
     }
 
     #[test]

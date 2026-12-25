@@ -1746,7 +1746,7 @@ impl Live {
 
     /// Renders the queued sessions that `stale` selects from their peer, the
     /// expiry of their views, and the spaces that they read.
-    fn refresh_sessions(
+    pub(super) fn refresh_sessions(
         mut self,
         stale: impl Fn(
             &Peer,
