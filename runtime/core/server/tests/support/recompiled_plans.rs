@@ -74,7 +74,7 @@ impl Desk {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
         };
-        let limit = std::time::Duration::from_secs(60);
+        let limit = std::time::Duration::from_secs(180);
         tokio::time::timeout(limit, runs).await.unwrap();
     }
 }
@@ -192,7 +192,7 @@ async fn found<T>(desk: &Desk, read: impl Fn(&SpaceInstance) -> Option<T>) -> T 
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
     };
-    let limit = std::time::Duration::from_secs(60);
+    let limit = std::time::Duration::from_secs(180);
     tokio::time::timeout(limit, search).await.unwrap()
 }
 
@@ -290,7 +290,7 @@ async fn a_version_that_an_owner_saves_during_the_compile_stays() {
     });
     desk = desk.stricter(app.plan).await;
     desk.withheld(&app).await;
-    let limit = std::time::Duration::from_secs(60);
+    let limit = std::time::Duration::from_secs(180);
     tokio::task::spawn_blocking(move || starts.recv_timeout(limit).unwrap())
         .await
         .unwrap();

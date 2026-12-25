@@ -2239,6 +2239,26 @@ fn a_space_keeps_the_last_try_for_the_plan_that_runs() {
     assert_eq!(space.recompile(LINEAGE).unwrap(), None);
 }
 
+#[test]
+fn an_open_editor_does_not_install_a_removed_pattern_again() {
+    let f = Fixture::new("removed-while-edited");
+    let mut space = f.create();
+    let first = install(&mut space, 1, &handler(1), "main");
+    space.forget(session(OWNER), LINEAGE, 105).unwrap();
+    let stale = request(&[2; 16], SaveCondition::Revision(first.revision));
+    let refused = save(&mut space, session(OWNER), stale, &handler(2), "main");
+    assert!(
+        matches!(
+            refused,
+            Err(AdminError::Save(SaveRefusal::Condition {
+                present_revision: None
+            }))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(space.running(LINEAGE), None);
+}
+
 fn add_reference(p: &mut ExecutablePlan, id: InputId, kind: RefKind) {
     let ty = TypeId(p.types.len() as u32);
     p.types.push(TypeDef::Reference { kind });
@@ -3112,10 +3132,25 @@ impl Texts {
     }
 
     fn save(self, s: &mut SpaceInstance, id: u8, indexed: bool) -> Result<SaveResult, AdminError> {
+        self.compiled(s.running(LINEAGE), id, indexed, |compiled| {
+            let key = [id; 16];
+            let request = request(&key, SaveCondition::None);
+            s.save(session(OWNER), request, || Ok(compiled))
+        })
+    }
+
+    /// Runs `work` with the plan that a compiler gave for the source `source`.
+    fn compiled<T>(
+        self,
+        previous: Option<Saved>,
+        source: u8,
+        indexed: bool,
+        work: impl FnOnce(CompiledSave<'_>) -> T,
+    ) -> T {
         let p = self.plan(indexed);
         let files = SourceFiles {
             entry: "main.ts".into(),
-            modules: [("main.ts".into(), vec![b'a' + id])].into(),
+            modules: [("main.ts".into(), vec![b'a' + source])].into(),
             lock: b"fixed".to_vec(),
         };
         let plans = [SourcePlan {
@@ -3135,22 +3170,15 @@ impl Texts {
                 .map(|(n, name)| (n, LockScope::Fields(R), Some(name.as_str()))),
         );
         let lock = LockSnapshot::new(LINEAGE, names, BTreeMap::new()).unwrap();
-        let previous = s.running(LINEAGE).map(|saved| (saved.bundle_id, &lock));
-        s.save(
-            session(OWNER),
-            request(&[id; 16], SaveCondition::None),
-            || {
-                Ok(CompiledSave {
-                    plans: &plans,
-                    files: &files,
-                    compiler_version: "v1",
-                    lock: &lock,
-                    previous_lock: previous,
-                    consumers: &[],
-                    diagnostics: vec![],
-                })
-            },
-        )
+        work(CompiledSave {
+            plans: &plans,
+            files: &files,
+            compiler_version: "v1",
+            lock: &lock,
+            previous_lock: previous.map(|saved| (saved.bundle_id, &lock)),
+            consumers: &[],
+            diagnostics: vec![],
+        })
     }
 
     /// Runs one instance of the plan without the index over `rows` rows.
@@ -3255,6 +3283,20 @@ fn a_save_adds_an_index_to_more_rows_than_one_transaction_can_rewrite() {
             assert_eq!(row, expected);
         }
     }
+}
+
+#[test]
+fn a_recompiled_plan_that_exceeds_the_commit_limit_is_declined_for_now() {
+    let f = Fixture::new("oversized-recompile");
+    let mut s = WIDE.populated(&f, 64, 8);
+    let first = s.running(LINEAGE).unwrap();
+    let result = WIDE.compiled(Some(first), 1, true, |compiled| {
+        s.install_recompiled(first, &[77; 32], 120, compiled)
+    });
+    let declined = result.unwrap().unwrap_err();
+    assert!(declined.for_now, "{declined:?}");
+    assert_eq!(s.running(LINEAGE), Some(first));
+    assert_eq!(active_plans(&s), [first.plan_hash]);
 }
 
 #[test]

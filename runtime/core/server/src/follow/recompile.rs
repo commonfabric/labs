@@ -17,9 +17,10 @@ use tokio::sync::OnceCell;
 /// version, for example after a change of what an install accepts.
 const RULES: u32 = 1;
 
-/// A compile can end without an answer, because the server is overloaded or
-/// the source stops the compiler. These are the times until the next start
-/// after the first one, the second one and each further one.
+/// A try can end without a lasting result, because the source stops the
+/// compiler or the rest of the space does not fit the plan yet. These are the
+/// times until the next start after the first one, the second one and each
+/// further one.
 const WAITS: [Duration; 3] = [
     Duration::from_secs(60),
     Duration::from_secs(10 * 60),
@@ -126,6 +127,10 @@ fn wait(last: &Recompile) -> Option<Duration> {
     let wait = WAITS[(starts as usize).min(WAITS.len() - 1)];
     let next = last.time_ms.saturating_add(wait.as_millis() as i64);
     let left = Duration::from_millis(next.saturating_sub(now() as i64).max(0) as u64);
+    // The clock of the server can run a little behind that of a sleeping task.
+    if left < Duration::from_secs(1) {
+        return Some(Duration::ZERO);
+    }
     (left <= WAITS[1]).then_some(left)
 }
 
@@ -180,15 +185,17 @@ async fn replace(
             }
         }
     };
-    let compiled = loop {
-        if !answer.initialized() {
-            // The space can go to sleep meanwhile. Then its next opening
-            // starts from here.
-            tokio::time::sleep(left).await;
-        }
-        let asked = answer.get_or_try_init(|| ask(dir, space, running));
-        match asked.await {
-            Ok(compiled) => break compiled.clone(),
+    let (compiled, counted) = loop {
+        // The space can go to sleep meanwhile. Then its next opening starts
+        // from here.
+        tokio::time::sleep(left).await;
+        let mut asked = false;
+        let compiled = answer.get_or_try_init(|| {
+            asked = true;
+            ask(dir, space, running)
+        });
+        match compiled.await {
+            Ok(compiled) => break (compiled.clone(), asked),
             Err(Stopped::Gone) => return Ok(()),
             Err(Stopped::Refused) => {
                 if dir.turn_once_admitted(space).await.is_none() {
@@ -209,7 +216,7 @@ async fn replace(
     };
     let shared = dir.clone();
     let installed = in_turn(dir, turn, running, move |live| {
-        finish(&shared, live, running, compiled)
+        finish(&shared, live, running, compiled, counted)
     });
     if installed.await?.is_some() {
         let shared = dir.clone();
@@ -234,22 +241,31 @@ async fn ask(dir: &Arc<Shared>, space: SpaceId, running: Saved) -> Result<Compil
     compile(rt, request).await.ok_or(Stopped::Unanswered(entry))
 }
 
-/// Counts a start. Returns what to compile and the new entry, or nothing where
-/// no compile is due.
-fn begin(live: &mut Live, running: &Saved) -> HostResult<Option<(CompileRequest, Recompile)>> {
+/// Counts a start and returns the new entry, or nothing where none is due.
+fn count(live: &mut Live, running: &Saved) -> HostResult<Option<Recompile>> {
     let mut entry = last(live, running)?;
     if wait(&entry) != Some(Duration::ZERO) {
         return Ok(None);
     }
+    entry.starts += 1;
+    entry.time_ms = now() as i64;
+    live.core.record_recompile(running.lineage, &entry)?;
+    Ok(Some(entry))
+}
+
+/// Counts a start. Returns what to compile and the new entry, or nothing where
+/// no compile is due.
+fn begin(live: &mut Live, running: &Saved) -> HostResult<Option<(CompileRequest, Recompile)>> {
+    let Some(mut entry) = count(live, running)? else {
+        return Ok(None);
+    };
     let source = live.core.installed_source(running.plan_hash)?;
     let source = source.ok_or("Missing source of a running plan")?;
     let request = stored_request(&source).ok();
-    entry.time_ms = now() as i64;
-    match request {
-        Some(_) => entry.starts += 1,
-        None => entry.refused = Some("The stored source is damaged or has no lock".into()),
+    if request.is_none() {
+        entry.refused = Some("The stored source is damaged or has no lock".into());
+        live.core.record_recompile(running.lineage, &entry)?;
     }
-    live.core.record_recompile(running.lineage, &entry)?;
     Ok(request.map(|request| (request, entry)))
 }
 
@@ -288,13 +304,19 @@ async fn compile(rt: &Runtime, request: CompileRequest) -> Option<Compiled> {
     }
 }
 
-/// Installs the new plan, or records why there is none.
+/// Installs the new plan, or records why there is none. Counts the start
+/// where the answer came from another space's compile, since an installation
+/// can fail each time as well.
 fn finish(
     dir: &Shared,
     live: &mut Live,
     running: Saved,
     compiled: Compiled,
+    counted: bool,
 ) -> HostResult<Option<()>> {
+    if !counted && count(live, &running)?.is_none() {
+        return Ok(None);
+    }
     let installed = match compiled {
         Ok((request, plan)) => {
             if let Err(error) = stage::retain_recompiled(dir, live, running.lineage, &plan) {

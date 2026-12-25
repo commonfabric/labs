@@ -16175,11 +16175,9 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     async fn park(directory: &super::super::Directory, space: SpaceId) -> HostResult<()> {
         loop {
             directory.park_idle(std::time::Duration::ZERO)?;
-            let registry = directory.shared.registry.lock().unwrap();
-            if !registry.slots.get(&space).is_some_and(|slot| slot.open) {
+            if directory.shared.readers(space).is_none() {
                 return Ok(());
             }
-            drop(registry);
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
     }

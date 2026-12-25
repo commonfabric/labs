@@ -350,27 +350,33 @@ source with the plan.
   version than its own compiler has (PLAN-96), because the same compiler
   gives the same plan. It runs these compiles one at a time, under its own
   principal's bounds (SERVER-53), and installs the result only if the lineage
-  still runs the old plan. Spaces that run one plan from one bundle share a
-  compile. A version that an owner saves in the meantime stays. If an owner
-  goes back to an outdated plan that the server has replaced, that stays too.
+  still runs the old plan. Spaces that run one plan from one bundle share the
+  compiler's answer. A version that an owner saves in the meantime stays. If an
+  owner goes back to an outdated plan that the server has replaced, that stays
+  too.
 
   A followed lineage stays followed, and the next release replaces the
   server's plan as it would replace the release's own (LIFE-90). A space that
   was restored from a backup first gets the releases that it lacks
-  (FOLLOW-46).
+  (FOLLOW-46). One case is not built. The replacement map of a deprecated
+  lineage names the release's plan (FOLLOW-57), and until LABEL-126 is built it
+  does not cover the plan that the server made from the same source.
 
   The space records for the lineage which compiler version tried, and why the
   try gave no plan. If the source does not compile, or the space does not take
-  the result, the same compiler version does not try again. The rest of the
-  space can also be the reason, as with a binding to another lineage. The
-  server then tries again when the space opens anew.
+  the result, the same compiler version does not try again.
 
-  A compile can also end without an answer, because it took too long, or
-  because the compiler or the server stopped. The second one starts after a
-  minute and the third one after ten. Before each further one, a day has to
-  pass and the space has to open anew. The server's log names the plans by
-  their hashes. The reason of a failure can quote the source, so only the space
-  keeps it. The inspector shows it.
+  A try can also end without a lasting result. The compile took too long, or
+  the compiler or the server stopped. Or the rest of the space was the reason,
+  because a binding to another lineage would break or the installation was too
+  large for one commit. The second try may start a minute after the first one,
+  the third one ten minutes after the second, and each further one a day after
+  the one before. The server waits for the second and the third one where the
+  compiler gave no answer. In all other cases, it tries when the space opens
+  anew.
+
+  The server's log names the plans by their hashes. The reason of a failure can
+  quote the source, so only the space keeps it. The inspector shows it.
 
   The comparison with a refused plan works under the conditions that LIFE-98
   sets for an owner's save. A plan that does not decode is therefore not
@@ -812,7 +818,8 @@ an outcome, a retry key, and a place in the batch log
   nothing, and tells an owner the present revision. A save with no
   condition installs over whatever the space holds. A version that the
   server compiled from the same bundle (LIFE-90) does not count as a
-  difference, because the editor has read its source.
+  difference, because the editor has read its source. A save on a branch
+  has to name the present revision also then.
 - **LIFE-65.** The condition and the claim of LIFE-54 are two checks, and
   a save may carry either, both, or neither:
 

@@ -1549,6 +1549,10 @@ impl Live {
         if prepared.hash == running.plan_hash.0 {
             return declined("This compiler gives the same plan");
         }
+        let head = |space: &core::SpaceInstance| -> HostResult<_> {
+            Ok(space.store().reader()?.read(|s| s.image_positions())?)
+        };
+        let before = head(&self.core)?.batch;
         // The lock can be formatted otherwise than this server writes it.
         let files = installed.files;
         let event = host_event()?;
@@ -1562,12 +1566,13 @@ impl Live {
             }
             Err(reason) => return declined(reason),
         };
+        let head = head(&self.core)?;
         if result.is_ok() {
-            let store = self.core.store();
-            let last = store
-                .reader()?
-                .read(|s| Ok(s.image_positions()?.space_position))?;
-            self.position = last + 1;
+            self.position = head.space_position + 1;
+        } else if head.batch != before {
+            // The recorded refusal of an oversized commit takes a batch, which
+            // the image must hold.
+            self.retire_engine()?;
         }
         Ok(result)
     }

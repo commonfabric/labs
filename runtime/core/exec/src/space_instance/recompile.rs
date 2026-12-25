@@ -33,10 +33,10 @@ pub struct Recompile {
     /// Names the compiler and the rules of this try. A try under another name
     /// can end differently.
     pub build: String,
-    /// How often a compile was started under this name. It is counted before
-    /// the compile, which can end the server.
+    /// How often a try was started under this name. It is counted before the
+    /// compile, which can end the server.
     pub starts: u64,
-    /// When the last compile was started.
+    /// When the last try was started.
     pub time_ms: i64,
     /// Why the bundle gives no plan that the space takes, where another try
     /// under this name ends the same way.
@@ -159,6 +159,10 @@ impl super::SpaceInstance {
             },
             || Ok(compiled),
         );
+        let saved = saved.map_err(|error| match error {
+            AdminError::Store(Error::WalBudgetExceeded) => AdminError::Save(SaveRefusal::TooLarge),
+            error => error,
+        });
         match saved {
             Ok(SaveResult::Saved(saved)) => Ok(Ok(saved)),
             Ok(_) => Err(INVALID.into()),

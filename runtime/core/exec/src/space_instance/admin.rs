@@ -309,7 +309,8 @@ impl Administration {
     /// the host has installed since then has the same source (LIFE-90).
     fn holds_revision(&self, lineage: LineageId, revision: u64) -> bool {
         let versions = self.versions.get(&lineage).into_iter().flatten();
-        let mut newest_first = versions.rev().filter_map(|(_, saved)| *saved);
+        // An entry without a version is a removal, which ends the search.
+        let mut newest_first = versions.rev().map_while(|(_, saved)| *saved);
         newest_first
             .find(|saved| saved.actor != HOST || saved.revision <= revision)
             .is_some_and(|saved| saved.revision == revision)

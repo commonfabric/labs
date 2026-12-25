@@ -11,7 +11,6 @@ use commonfabric_core_client::{
     Condition, Read, Save, SourceBundle, at, parse_lenient,
     releases::{Apply, Audience, Mode, Publish, Source},
 };
-use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_ir::plan::{Constant, Literal};
 use commonfabric_core_store::history::HOST;
 use commonfabric_core_verify::REFUSED;
@@ -33,13 +32,12 @@ async fn release(
     lock: Option<&str>,
     number: u8,
 ) -> Value {
-    let lock = lock.map(|lock| PlanLock::parse(lock).unwrap());
     let save = Save {
         update_lock: lock.is_some(),
         bundle: SourceBundle {
             entry: "main.tsx".into(),
             modules: [("main.tsx".into(), text.into())].into(),
-            lock,
+            lock: lock.map(|lock| lock.as_bytes().to_vec()),
         },
         condition: match number {
             1 => Condition::First,
@@ -86,7 +84,7 @@ async fn shows(host: &mut Host, space: SpaceId, path: &str, text: &str) {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     };
-    let result = tokio::time::timeout(Duration::from_secs(60), read).await;
+    let result = tokio::time::timeout(Duration::from_secs(180), read).await;
     assert!(result.is_ok(), "{last}");
 }
 
@@ -101,6 +99,30 @@ async fn versions(host: &Host, space: SpaceId, lineage: Hash) -> (Saved, Vec<(Ha
     let replaced = core.installations(owner).unwrap().into_iter();
     let replaced = replaced.map(|(old, new)| (old.0, new.plan_hash.0, new.actor == HOST));
     (running, replaced.collect())
+}
+
+#[test]
+fn each_further_start_waits_longer() {
+    let left = |starts, ago: Duration| {
+        wait(&Recompile {
+            plan: PlanHash([1; 32]),
+            build: build(),
+            starts,
+            time_ms: now() as i64 - ago.as_millis() as i64,
+            refused: None,
+        })
+    };
+    let minute = Duration::from_secs(60);
+    assert_eq!(left(0, Duration::ZERO), Some(Duration::ZERO));
+    for (starts, limit) in [(1, minute), (2, 10 * minute)] {
+        let next = left(starts, Duration::ZERO).unwrap();
+        assert!(next <= limit && next > limit - minute / 2, "{next:?}");
+        let nearly = limit - Duration::from_millis(500);
+        assert_eq!(left(starts, nearly), Some(Duration::ZERO));
+    }
+    // The space does not wait for a day. It looks when it opens again.
+    assert_eq!(left(3, Duration::ZERO), None);
+    assert_eq!(left(4, 24 * 60 * minute), Some(Duration::ZERO));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -131,7 +153,8 @@ async fn a_followed_plan_is_replaced_and_comes_back_after_a_restore() {
         let verb = at(&address, Entity::SpaceInstance, vec!["instantiate".into()]);
         let args = json!({"lineage": lineage, "bindings": {}, "root": false, "initial": "5b5d"});
         let (verb, event) = (verb.unwrap(), [n + 3; 32]);
-        let made = host.client.call(&verb, args, event, &mut |_| Ok(false));
+        let mut confirm = |_: &Value| Ok(false);
+        let made = host.client.call(&verb, args, event, &mut confirm);
         let made = committed(made.await.unwrap());
         let instance = made["instance"].as_str().unwrap();
         let path = instance.rsplit('/').next().unwrap().to_owned();

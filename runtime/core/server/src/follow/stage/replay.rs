@@ -74,7 +74,8 @@ pub(in crate::directory::follow) fn lacks_releases(
 
 /// Keeps the plan that the host is about to install for a followed lineage
 /// (LIFE-90). The record of the next release names it as the replaced plan, so
-/// a restore installs it again before that release.
+/// a restore installs it again before that release. Another plan can hold
+/// private code, which stays in the space.
 pub(in crate::directory::follow) fn retain_recompiled(
     dir: &Shared,
     live: &Live,
@@ -104,10 +105,13 @@ fn restore_recompiled(
     let source = live.core.installed_source(running.plan_hash)?;
     let source = source.ok_or("Missing source of a recompiled plan")?;
     let request = stored_request(&source).map_err(|error| format!("{error:?}"))?;
-    let compiled = Box::new(rmp_serde::from_slice(&input)?);
+    let compiled: Box<CompiledPlan> = Box::new(rmp_serde::from_slice(&input)?);
+    if compiled.plan_hash != prior {
+        return Err("Another plan was kept for a restore".into());
+    }
     live.install_recompiled(running, request, compiled)?
         .map_err(|declined| declined.reason)?;
-    Ok(())
+    live.retire_engine()
 }
 
 fn pairing(
