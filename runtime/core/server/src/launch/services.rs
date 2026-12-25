@@ -209,7 +209,15 @@ fn add_headers(headers: &mut HeaderMap, given: BTreeMap<String, String>) -> Host
         let (Some(header), Some(value)) = (header, value) else {
             return Err(format!("The header {name:?} in \"headers\" is invalid").into());
         };
-        let secret = ["authoriz", "cookie", "key", "secret", "token"];
+        let secret = [
+            "authentic",
+            "authoriz",
+            "cookie",
+            "key",
+            "password",
+            "secret",
+            "token",
+        ];
         let mut words = header.as_str().split(['-', '_']);
         if secret.iter().any(|part| header.as_str().contains(part))
             || words.any(|word| word == "auth")
@@ -564,6 +572,14 @@ mod tests {
         for (headers, reason) in [
             (
                 json!({ "X-Api-Key": "one" }),
+                "belongs in \"credential_file\"",
+            ),
+            (
+                json!({ "X-Password": "one" }),
+                "belongs in \"credential_file\"",
+            ),
+            (
+                json!({ "X-Authentication": "one" }),
                 "belongs in \"credential_file\"",
             ),
             (json!({ "X-Auth": "one" }), "belongs in \"credential_file\""),

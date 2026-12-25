@@ -454,6 +454,7 @@ fn decode(
     if fields.len() == 1
         && let Some(written) = object(&text)
         && let Some(inner) = field(&written, "text")
+        && (written.len() == 1 || written.len() == 2 && field(&written, "calls").is_some())
     {
         text = string(inner)?;
         fields = written;
@@ -770,15 +771,14 @@ impl Turn<'_, '_> {
         let Some(sink) = self.check.sinks.get(&dest.sink) else {
             return Ok(false);
         };
+        let roles = SpaceRoles::new(self.outbox.store().members());
         Ok(dest.expires_at_ms > self.event.admitted_at_ms
             && sink.sink_id == dest.sink
             && (!external || !sink.repeatable)
             && !sink.integrity.iter().any(IntegrityAtom::is_of_one_value)
             && sink.fits(&label)
-            && super::authorized(
-                &SpaceRoles::new(self.outbox.store().members()),
-                self.dialog.principal,
-            ))
+            && sink.serves(&roles)
+            && super::authorized(&roles, self.dialog.principal))
     }
 
     fn enqueue(&mut self, dest: Destination, row: Id, payload: Vec<u8>, class: LabelClassId) {

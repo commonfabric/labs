@@ -1011,7 +1011,7 @@ none. State `model` only if the pattern needs that model.
 
 | `error` | What happened |
 | --- | --- |
-| `MissingService` | The server has no service with this name. If the operator adds it, the request is sent |
+| `MissingService` | The server has no service with this name. If the operator adds it before the time of the request is over, the request is sent |
 | `Destination` | The service cannot do what the call asks for. It does not offer the model, the method or the response header, the model does not accept the `schema` of a `generateObject`, or a filter for content stopped the answer. The server's log names the reason. Also a second attempt at a request that `Unsupported` would now refuse |
 | `Denied` | A value in the request has declared readers |
 | `Unsupported` | Everybody can read what this service receives, and not everybody may read the space. Or the request uses a `PerSession` value |
@@ -1718,10 +1718,10 @@ one.
 No server can run an agent for a pattern yet. On a server, an `agent` call gets
 the `error` `unavailable` at once. In `cf test`, a mock answers it.
 
-An `agent` call works for the person whose change made it due, with that
+An `agent` call is made for the person whose change made it due, with that
 person's access, and storing its result needs somebody who may write. If the
 person may only send events, the call therefore waits. The next change by
-somebody who may write starts it, and it works for whoever made that change.
+somebody who may write starts it, and it is made for whoever made that change.
 
 Write `once<PerUser<Result>>(send, event)` for a call that each person makes for
 themselves, such as filling in a page that they open for the first time. It is

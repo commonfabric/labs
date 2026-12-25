@@ -211,8 +211,8 @@ and at most 1,000 different lines appear in an hour.
 
 Restart after changing the configuration or rotating credentials. If you remove
 an entry, its waiting requests stay until their `request_ms` is over. With an
-entry of the same name and kind they are sent after all, and until then a page
-reads `MissingService`.
+entry of the same name, kind and `response_headers` they are sent after all, and
+until then a page reads `MissingService`.
 
 ## Test a pattern locally
 

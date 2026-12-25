@@ -636,6 +636,12 @@ fn a_dialog_reads_the_calls_in_the_text_that_a_model_wrote() {
         (json!({"text":"Sent","calls":[call]}), "Sent", 1),
         (json!({"text":"Sent"}), "Sent", 0),
         (json!({"note":"Sent"}), r#"{"note":"Sent"}"#, 0),
+        // An object of another form is what the person asked for.
+        (
+            json!({"note":"b","text":"a"}),
+            r#"{"note":"b","text":"a"}"#,
+            0,
+        ),
     ] {
         let mut f = Fixture::new();
         f.start();
