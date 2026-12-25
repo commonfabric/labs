@@ -1324,7 +1324,7 @@ const countTitle=handler<void,State>((_,s)=>{
   if(found) found.count=found.count+1;
 });
 export const Notes=pattern((s:PatternState<State>)=>({
-  title:s.title,summary:s.title+": "+s.notes.map((note)=>note.name+" "+note.count).join(),
+  title:s.title,summary:s.title+": "+s.notes.map((note)=>`${note.name} ${note.count}`).join(),
   edit:edit(s),add:add(s),count:count(s),countTitle:countTitle(s),
 }));
 "#;
