@@ -181,15 +181,15 @@ async fn a_handler_that_stores_a_value_adds_a_line() {
     }
 }
 
-/// A page that the directory serves lacks the stored fields, so its own run could
-/// make another line than the server's run made. It then makes none. The engine
-/// sends the fields, and no page knows the members.
+/// A page that the directory serves lacks the stored fields and the members, so
+/// its own run could make another line than the server's run made. It then makes
+/// none. The engine sends both.
 #[tokio::test]
 async fn a_page_keeps_no_line_that_depends_on_the_space() {
     let act = "s.saved = s.lines.at(-1)?.text ?? \"no line\";";
     for (line, engine) in [
         ("`${s.saved}!`", "!"),
-        ("`${members().length} people`", "no line"),
+        ("`${members().length} people`", "1 people"),
     ] {
         for (page, kept) in pages(LIST, act).iter().zip([engine, "no line"]) {
             let page = page.replace("\"both\"", line);
@@ -311,11 +311,12 @@ async fn a_list_that_is_too_large_for_an_event_changes_nothing() {
     assert_eq!(reason.class(), ReasonClass::Budget);
     assert!(app.view(0).refused);
     assert_eq!(texts(app.view(1), "p"), ["0", ""]);
-    for _ in 0..4 {
+    // Each line has 20,000 bytes.
+    for _ in 0..6 {
         app.fire(0, click("Drop")).await;
     }
     committed(&app.fire(0, click("Act")).await);
-    assert_eq!(texts(app.view(1), "p"), ["4", ""]);
+    assert_eq!(texts(app.view(1), "p"), ["2", ""]);
     app.shutdown().await;
 }
 
