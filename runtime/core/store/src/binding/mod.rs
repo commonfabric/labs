@@ -607,6 +607,7 @@ pub struct Store {
     lineages: Arc<Mutex<BTreeMap<PlanHash, (LineageId, bool)>>>,
     pub(crate) reference_publisher: Option<Arc<crate::space::follow::ReferencePublisher>>,
     text_merges: TextMerges,
+    backward: Vec<String>,
     wal_budget_rollbacks: u64,
     unlogged: u64,
     // Weak leases distinguish live staging work from crash leftovers.
@@ -726,6 +727,7 @@ impl Store {
             retry_limits: Default::default(),
             release_jobs: Default::default(),
             text_merges: TextMerges::default(),
+            backward: Vec::new(),
             wal_budget_rollbacks: 0,
             unlogged: next_unlogged(),
             reference_publisher: None,
@@ -842,6 +844,7 @@ impl Store {
             retry_limits: Default::default(),
             release_jobs: Default::default(),
             text_merges,
+            backward: Vec::new(),
             wal_budget_rollbacks: 0,
             unlogged: next_unlogged(),
             reference_publisher: None,
@@ -850,6 +853,17 @@ impl Store {
         };
         if store.checkpointer.is_some() {
             store.ensure_projection_indexes()?;
+        }
+        let converting = store.db.query(
+            "SELECT 1 FROM meta WHERE k='class_indexes' AND v=X'00'",
+            [],
+            |_| Ok(()),
+        )?;
+        if !converting.is_empty() {
+            store.backward = backward_indexes(&store.db)?
+                .into_iter()
+                .map(|(_, index)| index)
+                .collect();
         }
         store.open_members()?;
         #[cfg(feature = "test-support")]
@@ -863,33 +877,66 @@ impl Store {
     // Only mark the catalog ready once every index is durable. A restart
     // skips completed indexes. Each build gets its own bounded WAL turn.
     fn ensure_projection_indexes(&mut self) -> Result<()> {
-        if !self
-            .db
-            .query(
-                "SELECT 1 FROM meta WHERE k='projection_indexes'",
-                [],
-                |_| Ok(()),
-            )?
-            .is_empty()
-        {
+        if projection_indexes_ready(&self.db)? {
             return Ok(());
         }
-        let indexes = self
-            .catalog
-            .schemas
-            .iter()
-            .flat_map(|(&key, schema)| rows::projection_indexes(key, schema))
-            .collect::<Vec<_>>();
+        // A server that expects the backward indexes builds them again when
+        // its own mark is missing.
+        self.transact(|db, _| {
+            db.execute("DELETE FROM meta WHERE k='projection_indexes'", [])?;
+            Ok(())
+        })?;
+        // This also covers the private tables of an unfinished migration,
+        // which the catalog does not name.
+        let mut indexes = BTreeSet::new();
+        for (table, index) in backward_indexes(&self.db)? {
+            if let Some(name) = index
+                .strip_prefix(&format!("{table}_"))
+                .and_then(|name| name.strip_suffix("_rev_scoped"))
+            {
+                indexes.insert(rows::class_index(&table, name));
+            }
+        }
+        for (&key, schema) in &self.catalog.schemas {
+            indexes.extend(rows::projection_indexes(key, schema));
+        }
         for ddl in indexes {
             self.transact_bounded(COMMIT_PAGES, |db, _| db.batch(&ddl))?;
         }
         self.transact(|db, _| {
             db.execute(
-                "INSERT INTO meta (k,v) VALUES ('projection_indexes', X'01')",
+                "INSERT OR REPLACE INTO meta (k,v) VALUES ('class_indexes', X'00')",
                 [],
             )?;
             Ok(())
         })
+    }
+
+    /// Drops one index that holds an order backward. No read uses it, but every
+    /// write of a row maintains it. Dropping it writes each of its pages, so
+    /// this does not run while the space opens.
+    fn drop_backward_index(&mut self) -> Result<()> {
+        let Some(index) = self.backward.last().cloned() else {
+            return Ok(());
+        };
+        let done = self.backward.len() == 1;
+        let finish = |db: &Database| {
+            if done {
+                db.execute("UPDATE meta SET v=X'01' WHERE k='class_indexes'", [])?;
+            }
+            Ok(())
+        };
+        match self.transact_bounded(COMMIT_PAGES, |db, _| {
+            db.batch(&format!("DROP INDEX IF EXISTS {index}"))?;
+            finish(db)
+        }) {
+            Ok(()) => {}
+            // An index that is too large for one transaction stays.
+            Err(Error::WalBudgetExceeded) => self.transact(|db, _| finish(db))?,
+            Err(error) => return Err(error),
+        }
+        self.backward.pop();
+        Ok(())
     }
 
     fn prepare_metadata(
@@ -953,9 +1000,9 @@ impl Store {
                 .query("SELECT 1 FROM plans LIMIT 1", [], |_| Ok(()))?
                 .is_empty()
             {
-                db.execute(
-                    "INSERT OR IGNORE INTO meta (k, v) VALUES ('projection_indexes', X'01')",
-                    [],
+                db.batch(
+                    "DELETE FROM meta WHERE k='projection_indexes';
+                     INSERT OR IGNORE INTO meta (k, v) VALUES ('class_indexes', X'01')",
                 )?;
             }
             validate(db)
@@ -1414,7 +1461,7 @@ impl Store {
         pass.work = TextWork::Drain;
         // Each cleanup chunk yields to other sites. Use the rest of
         // the park or retention budget once they have all had a turn.
-        while pass.remaining > 0 && self.text_maintenance_pending() {
+        while pass.remaining > 0 && !self.text_merges.pending.is_empty() {
             self.run_text_pass(&mut pass)?;
         }
         Ok(())
@@ -1427,12 +1474,15 @@ impl Store {
     }
 
     /// Whether a writer turn can advance index maintenance.
-    pub fn text_maintenance_pending(&self) -> bool {
-        !self.text_merges.pending.is_empty()
+    pub fn index_maintenance_pending(&self) -> bool {
+        !self.text_merges.pending.is_empty() || !self.backward.is_empty()
     }
 
     /// Yields the writer to queued requests after each maintenance attempt.
-    pub fn maintain_text_indexes(&mut self) -> Result<()> {
+    pub fn maintain_indexes(&mut self) -> Result<()> {
+        if self.text_merges.pending.is_empty() {
+            return self.drop_backward_index();
+        }
         self.run_text_pass(&mut TextPass {
             remaining: 1,
             ..TextPass::new(false)
@@ -1481,7 +1531,7 @@ impl Store {
     ) -> Result<T> {
         // A host with a maintenance queue yields ordinary merges to it.
         // Standalone importers supply their own progress between batches.
-        if self.text_maintenance_pending() {
+        if !self.text_merges.pending.is_empty() {
             let mut pass = TextPass {
                 work: std::mem::take(&mut self.text_merges.foreground),
                 ..TextPass::new(false)
@@ -1933,6 +1983,7 @@ impl Store {
                 retry_limits: self.retry_limits.clone(),
                 release_jobs: Default::default(),
                 text_merges: TextMerges::default(),
+                backward: Vec::new(),
                 wal_budget_rollbacks: 0,
                 unlogged: next_unlogged(),
                 reference_publisher: None,
@@ -2036,10 +2087,32 @@ fn writable_metadata(db: &Database) -> Result<bool> {
         [],
         |_| Ok(()),
     )?;
-    Ok(!indexed.is_empty() && current_metadata(db)?)
+    Ok(!indexed.is_empty() && current_metadata(db)? && projection_indexes_ready(db)?)
 }
 
-/// Legacy sparse heads can write a verified position during validation.
+/// Whether each relation has the indexes that a read of one owner's rows uses
+/// and no other server version has changed them since.
+fn projection_indexes_ready(db: &Database) -> Result<bool> {
+    let marks = db.query(
+        "SELECT k FROM meta WHERE k IN ('class_indexes','projection_indexes')",
+        [],
+        |row| row.get::<_, String>(0),
+    )?;
+    Ok(marks.as_slice() == ["class_indexes"])
+}
+
+/// The table and name of each index that holds an order backward.
+fn backward_indexes(db: &Database) -> Result<Vec<(String, String)>> {
+    db.query(
+        "SELECT tbl_name, name FROM sqlite_schema WHERE type='index' AND tbl_name GLOB 'r_*'
+         AND (name GLOB '*_rev' OR name GLOB '*_rev_scoped') ORDER BY name",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+}
+
+/// Legacy sparse heads can write a verified position during validation. A
+/// parked read uses no index of one owner's rows, so it needs no conversion.
 fn current_metadata(db: &Database) -> Result<bool> {
     if db
         .query(
@@ -2054,7 +2127,6 @@ fn current_metadata(db: &Database) -> Result<bool> {
     let ready = db.query(
         "SELECT v FROM meta WHERE k='format'
          AND EXISTS (SELECT 1 FROM meta WHERE k='store_instance_id')
-         AND EXISTS (SELECT 1 FROM meta WHERE k='projection_indexes')
          AND EXISTS (SELECT 1 FROM pragma_table_info('invitations') WHERE name='space_name')
          AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='sender_rows' AND type='table')
          AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='file_refs' AND type='table')

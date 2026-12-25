@@ -1008,7 +1008,6 @@ pub(crate) fn configured_window(
                 index: window.index,
                 class: 0,
                 prefix,
-                reverse: false,
                 limit,
             },
         )

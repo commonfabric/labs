@@ -342,7 +342,7 @@ impl Worker {
         &mut self,
         core: &mut commonfabric_core_exec::space_instance::SpaceInstance,
     ) -> HostResult<Option<super::restore::Passive>> {
-        core.maintain_text_indexes()?;
+        core.maintain_indexes()?;
         if self.low_ingress() {
             self.admission = Some(core.reserve_application(admission_config())?);
             #[cfg(feature = "measure")]

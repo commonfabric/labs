@@ -67,7 +67,7 @@ fn summary(l: &Layout, s: &Snapshot<'_>, n: i64) -> Fields {
             .can_access_id(&clearance("ada"), &classes.public())
             .unwrap()
     );
-    let mut result = l.window(s, 0, 0, &[Value::Int(n)], false, 1).pop().unwrap();
+    let mut result = l.window(s, 0, 0, &[Value::Int(n)], 1).pop().unwrap();
     let row = s.get(l.key(0), id(0).as_bytes()).unwrap().unwrap();
     assert_eq!(l.unpack(row.clone()), result);
     result.push(Value::Int(row.labels.existence.into()));

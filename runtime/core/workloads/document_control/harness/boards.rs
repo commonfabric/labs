@@ -260,7 +260,7 @@ pub(super) fn file(p: &VerifiedPlan<'_>, n: i64) -> Fields {
 
 fn activity(l: &Layout, s: &Snapshot<'_>, limit: usize) -> Vec<Fields> {
     if l.arm == Rows {
-        return l.window(s, 0, topics::ACTIVITY_INDEX.0, &[], false, limit);
+        return l.window(s, 0, topics::ACTIVITY_INDEX.0, &[], limit);
     }
     let mut rows = l.scan(s, 0);
     rows.sort_unstable_by_key(|(id, r)| (std::cmp::Reverse(int(&r[4])), *id));

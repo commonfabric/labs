@@ -172,7 +172,6 @@ fn window(index: Index) -> Window<'static> {
         index,
         class: GRANTED,
         prefix: &[],
-        reverse: false,
         limit: 50,
     }
 }
@@ -252,7 +251,7 @@ fn t_store_9_window_stays_proportional_to_50_after_restart() {
                 (&[None][..], Some(1)),
                 (&[Some(Value::number(5.0))][..], None),
             ] {
-                for reverse in [false, true] {
+                {
                     let mut reader = store.reader().unwrap();
                     reader.read(|_| Ok(())).unwrap();
                     reader.take_work();
@@ -262,22 +261,13 @@ fn t_store_9_window_stays_proportional_to_50_after_restart() {
                                 RELATION,
                                 Window {
                                     prefix,
-                                    reverse,
                                     ..window(ORDERED)
                                 },
                             )
                         })
                         .unwrap();
                     let expected = parity.map_or_else(Vec::new, |parity| {
-                        (0..50)
-                            .map(|step| {
-                                id(if reverse {
-                                    size - 2 - step * 2
-                                } else {
-                                    step * 2
-                                } + parity)
-                            })
-                            .collect()
+                        (0..50).map(|step| id(step * 2 + parity)).collect()
                     });
                     assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), expected);
                     let work = reader.take_work();
@@ -607,23 +597,15 @@ fn t_store_9_windows_seek_past_repeated_external_keys() {
         }
         store.park().unwrap();
         let store = Store::open(&path).unwrap();
-        for reverse in [false, true] {
+        {
             let mut reader = store.reader().unwrap();
             reader.read(|_| Ok(())).unwrap();
             reader.take_work();
             let rows = reader
-                .read(|snapshot| {
-                    snapshot.window(
-                        RELATION,
-                        Window {
-                            reverse,
-                            ..window(ORDERED)
-                        },
-                    )
-                })
+                .read(|snapshot| snapshot.window(RELATION, window(ORDERED)))
                 .unwrap();
             let work = reader.take_work();
-            let expected = if distinct == 2 && !reverse {
+            let expected = if distinct == 2 {
                 (9_980..10_000).chain(0..30).map(id).collect::<Vec<_>>()
             } else {
                 (0..50).map(id).collect()
@@ -707,13 +689,6 @@ fn t_store_23_and_24_pack_nested_values_and_compare_absence_after_restart() {
         reader
             .read(|read| {
                 let asc = read.window(RELATION, window(ORDERED))?;
-                let desc = read.window(
-                    RELATION,
-                    Window {
-                        reverse: true,
-                        ..window(ORDERED)
-                    },
-                )?;
                 let absent = read.window(
                     RELATION,
                     Window {
@@ -730,7 +705,6 @@ fn t_store_23_and_24_pack_nested_values_and_compare_absence_after_restart() {
                 )?;
                 let ids = |rows: &[Row]| rows.iter().map(|row| row.id[31]).collect::<Vec<_>>();
                 assert_eq!(ids(&asc), [5, 2, 3, 6, 7, 4, 0, 1]);
-                assert_eq!(ids(&desc), [4, 7, 2, 3, 6, 5, 0, 1]);
                 assert_eq!(ids(&absent), [0, 1]);
                 assert_eq!(ids(&zeros), [2, 3, 6]);
                 assert_eq!(zeros[0].fields[&2], Value::number(-0.0));
@@ -1891,14 +1865,13 @@ fn t_store_23_external_columns_preserve_full_order_and_release_their_blobs() {
         13
     );
     let mut reader = store.reader().unwrap();
-    let mut read = |index, reverse, prefix: &[Option<Value>], limit| {
+    let mut read = |index, prefix: &[Option<Value>], limit| {
         reader
             .read(|snapshot| {
                 snapshot.window(
                     RELATION,
                     Window {
                         prefix,
-                        reverse,
                         limit,
                         ..window(index)
                     },
@@ -1909,33 +1882,22 @@ fn t_store_23_external_columns_preserve_full_order_and_release_their_blobs() {
             .map(|row| row.id[31])
             .collect::<Vec<_>>()
     };
-    for (index, asc, desc) in [
-        (text_index, [2, 3, 5, 1, 4], [1, 4, 5, 3, 2]),
-        (bytes_index, [2, 3, 4, 5, 1], [1, 4, 5, 3, 2]),
-        (composite, [4, 1, 5, 3, 2], [2, 3, 5, 1, 4]),
+    for (index, order) in [
+        (text_index, [2, 3, 5, 1, 4]),
+        (bytes_index, [2, 3, 4, 5, 1]),
+        (composite, [4, 1, 5, 3, 2]),
     ] {
-        for (reverse, order) in [(false, asc), (true, desc)] {
-            assert_eq!(read(index, reverse, &[], 50), order);
-            assert_eq!(read(index, reverse, &[], 2), order[..2]);
-        }
+        assert_eq!(read(index, &[], 50), order);
+        assert_eq!(read(index, &[], 2), order[..2]);
     }
-    for reverse in [false, true] {
-        for (index, field, number, matches) in
-            [(text_index, 80, 1, [1, 4]), (bytes_index, 81, 5, [4, 5])]
-        {
-            assert_eq!(
-                read(
-                    index,
-                    reverse,
-                    &[Some(rows[&number].fields[&field].clone())],
-                    50
-                ),
-                matches,
-            );
-        }
+    for (index, field, number, matches) in
+        [(text_index, 80, 1, [1, 4]), (bytes_index, 81, 5, [4, 5])]
+    {
+        let prefix = [Some(rows[&number].fields[&field].clone())];
+        assert_eq!(read(index, &prefix, 50), matches);
     }
     let prefix = [Some(Value::number(0.0)), Some(rows[&1].fields[&80].clone())];
-    assert_eq!(read(composite, false, &prefix, 50), [4, 1]);
+    assert_eq!(read(composite, &prefix, 50), [4, 1]);
     let mut replacement = rows[&1].clone();
     replacement.fields.insert(80, rows[&3].fields[&80].clone());
     replacement.fields.insert(81, rows[&3].fields[&81].clone());
@@ -2276,9 +2238,9 @@ fn projection_seeks_skip_sibling_classes_after_a_store_upgrade() {
     // A catalog written without scoped indexes still has all the row labels.
     let db = Connection::open(&path).unwrap();
     let table = relation_table(&db);
-    db.execute("DELETE FROM meta WHERE k='projection_indexes'", [])
+    db.execute("DELETE FROM meta WHERE k='class_indexes'", [])
         .unwrap();
-    let names = db.prepare("SELECT name FROM sqlite_schema WHERE type='index' AND tbl_name=? AND (name GLOB '*_scoped' OR name GLOB '*_admit_*')")
+    let names = db.prepare("SELECT name FROM sqlite_schema WHERE type='index' AND tbl_name=? AND (name GLOB '*_scoped' OR name GLOB '*_admit_*' OR name GLOB '*_classes')")
         .unwrap().query_map([table], |row| row.get::<_, String>(0)).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
     for name in names {
         db.execute_batch(&format!("DROP INDEX {name}")).unwrap();
@@ -2300,6 +2262,264 @@ fn projection_seeks_skip_sibling_classes_after_a_store_upgrade() {
         work.rows_read < 10 && work.read_steps < 500 && work.read_sorts == 0,
         "{work:?}"
     );
+}
+
+const DESCENDING: Index = Index::Declared(18);
+
+/// The plan of `plan` with a second order, from the highest value down.
+fn plan_with_both_orders() -> ExecutablePlan {
+    let mut plan = plan();
+    let indexes = &mut plan.relations.get_mut(&RELATION.relation).unwrap().indexes;
+    let IndexDef::Ordered { mut keys } = indexes[&SearchIndexId(17)].clone() else {
+        unreachable!("ordered index")
+    };
+    keys[0].direction = Direction::Descending;
+    indexes.insert(SearchIndexId(18), IndexDef::Ordered { keys });
+    plan
+}
+
+/// Rows of an owner whose index entries differ in class from their row in
+/// every way that a write can produce.
+fn mixed_row(number: u64, owner: u64) -> Row {
+    let mut row = row(number, [GRANTED, 5][number as usize % 2]);
+    row.owner = id(owner);
+    row.partition = u32::from(number % 11 == 10);
+    row.expiry = match number % 7 {
+        5 => Some(commonfabric_core_store::TimestampSecs(9)),
+        6 => Some(commonfabric_core_store::TimestampSecs(10)),
+        _ => None,
+    };
+    row.fields
+        .insert(2, Value::number((number * 7 % 13) as f64));
+    let own = row.labels.existence;
+    let class = |every: u64, other| if number % every == 0 { other } else { own };
+    row.visibility = BTreeMap::from([
+        (Index::Owner, own),
+        (ORDERED, class(3, WITHHELD)),
+        (DESCENDING, class(4, 11 + owner as u32)),
+        (INVERSE, class(5, 6)),
+    ]);
+    row
+}
+
+fn relation_indexes(path: &std::path::Path) -> Vec<(String, String)> {
+    let db = Connection::open(path).unwrap();
+    let table = relation_table(&db);
+    let mut find = db
+        .prepare(
+            "SELECT name, sql FROM sqlite_schema
+             WHERE type='index' AND tbl_name=? AND sql IS NOT NULL ORDER BY name",
+        )
+        .unwrap();
+    find.query_map([&table], |row| {
+        let name: String = row.get(0)?;
+        Ok((name.replace(&table, "r"), row.get(1)?))
+    })
+    .unwrap()
+    .collect::<Result<_, _>>()
+    .unwrap()
+}
+
+#[test]
+fn an_owner_reads_every_order_and_class_without_a_sort_or_a_scan() {
+    const NOW: i64 = 10;
+    for owners in [1, 200] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("owners")).unwrap();
+        store.install_plan(&plan_with_both_orders()).unwrap();
+        let rows: Vec<_> = (0..4_000)
+            .map(|number| mixed_row(number, 1_000 + number % owners))
+            .collect();
+        for rows in rows.chunks(50) {
+            store
+                .write(|w| rows.iter().try_for_each(|row| w.upsert(RELATION, row)))
+                .unwrap();
+        }
+        let mut reader = store.reader().unwrap();
+        for owner in [1_000, 1_000 + owners / 2, 1_000 + owners] {
+            let owner = id(owner);
+            for index in [Index::Owner, ORDERED, DESCENDING, INVERSE] {
+                let mut classes = BTreeMap::<u32, Vec<&Row>>::new();
+                for row in rows.iter().filter(|row| {
+                    row.owner == owner
+                        && row.partition == 0
+                        && row.expiry.is_none_or(|t| t.0 as i64 >= NOW)
+                }) {
+                    classes.entry(row.visibility[&index]).or_default().push(row);
+                }
+                reader.read(|_| Ok(())).unwrap();
+                reader.take_work();
+                let found = reader
+                    .read(|s| s.projection_classes(RELATION, index, NOW, &owner))
+                    .unwrap();
+                let work = reader.take_work();
+                let expected: Vec<_> = classes.keys().copied().collect();
+                assert_eq!(found, expected, "{owners} owners, {index:?}");
+                assert_eq!(work.read_sorts, 0, "{work:?}");
+                assert!(work.rows_read < 12, "{owners} owners, {index:?}: {work:?}");
+                assert!(work.read_steps < 1_000, "{owners} owners: {work:?}");
+
+                for (class, mut rows) in classes {
+                    rows.sort_by(|a, b| {
+                        let key = |row: &Row| match row.fields[&2] {
+                            Value::Number(bits) => f64::from_bits(bits),
+                            _ => unreachable!("number"),
+                        };
+                        let order = match index {
+                            ORDERED => key(a).total_cmp(&key(b)),
+                            DESCENDING => key(b).total_cmp(&key(a)),
+                            _ => std::cmp::Ordering::Equal,
+                        };
+                        order.then(a.id.cmp(&b.id))
+                    });
+                    let window = Window {
+                        index,
+                        class,
+                        prefix: &[],
+                        limit: 5,
+                    };
+                    let page = reader
+                        .read(|s| s.scoped_window(RELATION, window, Some((&owner, NOW))))
+                        .unwrap();
+                    let work = reader.take_work();
+                    assert_eq!(
+                        page.iter().map(|row| row.id).collect::<Vec<_>>(),
+                        rows.iter().take(5).map(|row| row.id).collect::<Vec<_>>(),
+                        "{owners} owners, {index:?}, class {class}"
+                    );
+                    assert_eq!(work.read_sorts, 0, "{work:?}");
+                    assert!(work.rows_read <= 6, "{work:?}");
+                    // An expired row costs a step of the index, not a result.
+                    assert!(work.read_steps < 1_000, "{owners} owners: {work:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_store_with_backward_indexes_drops_them_after_any_interruption() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("current");
+    let mut store = Store::open(&path).unwrap();
+    store.install_plan(&plan_with_both_orders()).unwrap();
+    store
+        .write(|w| (0..200).try_for_each(|n| w.upsert(RELATION, &mixed_row(n, 1_000 + n % 3))))
+        .unwrap();
+    let classes = |store: &Store| {
+        let mut reader = store.reader().unwrap();
+        [Index::Owner, ORDERED, DESCENDING, INVERSE].map(|index| {
+            reader
+                .read(|s| s.projection_classes(RELATION, index, 10, &id(1_001)))
+                .unwrap()
+        })
+    };
+    let expected = classes(&store);
+    store.park().unwrap();
+    let indexes = relation_indexes(&path);
+    let names: Vec<_> = indexes.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "r_admit_deriv",
+            "r_admit_exist",
+            "r_admit_l_2",
+            "r_admit_l_25",
+            "r_exp",
+            "r_in25",
+            "r_in25_classes",
+            "r_in25_scoped",
+            "r_owner",
+            "r_owner_classes",
+            "r_x17",
+            "r_x17_classes",
+            "r_x17_scoped",
+            "r_x18",
+            "r_x18_classes",
+            "r_x18_scoped",
+        ]
+    );
+    // The first number counts the class indexes that an interrupted conversion
+    // built, and the second one the backward indexes that it dropped.
+    for (built, dropped) in [(0, 0), (2, 0), (4, 0), (4, 3), (4, 8)] {
+        let path = dir.path().join(format!("{built}-{dropped}"));
+        std::fs::copy(dir.path().join("current"), &path).unwrap();
+        let db = Connection::open(&path).unwrap();
+        let table = relation_table(&db);
+        let order = |direction| format!("(f_2 IS NULL) ASC, f_2 {direction}, id ASC");
+        let backward: Vec<_> = [
+            ("owner", "owner DESC, id ASC".to_owned(), "id ASC".to_owned()),
+            ("x17", order("DESC"), order("DESC")),
+            ("x18", order("ASC"), order("ASC")),
+            (
+                "in25",
+                "(f_25 IS NULL) ASC, f_25 DESC, id ASC".to_owned(),
+                "(f_25 IS NULL) ASC, f_25 DESC, id ASC".to_owned(),
+            ),
+        ]
+        .into_iter()
+        .flat_map(|(name, all, scoped)| {
+            [
+                format!("CREATE INDEX {table}_{name}_rev ON {table} (v_{name}, {all})"),
+                format!("CREATE INDEX {table}_{name}_rev_scoped ON {table} (owner, v_{name}, {scoped}) WHERE part=0"),
+            ]
+        })
+        .collect();
+        for ddl in &backward[dropped..] {
+            db.execute_batch(ddl).unwrap();
+        }
+        for name in ["owner", "x17", "x18", "in25"].into_iter().skip(built) {
+            db.execute_batch(&format!("DROP INDEX {table}_{name}_classes"))
+                .unwrap();
+        }
+        // The private table of an unfinished migration is in no catalog.
+        db.execute_batch(&format!(
+            "CREATE TABLE {table}_staged AS SELECT * FROM {table};
+             CREATE INDEX {table}_staged_x17_rev_scoped ON {table}_staged (owner, v_x17) WHERE part=0;
+             DELETE FROM meta WHERE k='class_indexes';"
+        ))
+        .unwrap();
+        if built == 0 {
+            db.execute_batch("INSERT INTO meta (k,v) VALUES ('projection_indexes', X'01')")
+                .unwrap();
+        }
+        drop(db);
+        // Reads work before the first drop, and a restart continues the drops.
+        let mut turns = 0;
+        for limit in [0, 1, usize::MAX] {
+            let mut store = Store::open(&path).unwrap();
+            assert_eq!(classes(&store), expected);
+            let end = usize::saturating_add(turns, limit);
+            while turns < end && store.index_maintenance_pending() {
+                store.maintain_indexes().unwrap();
+                turns += 1;
+            }
+            assert_eq!(classes(&store), expected);
+            store.park().unwrap();
+        }
+        assert_eq!(turns, backward.len() - dropped + 1);
+        let db = Connection::open(&path).unwrap();
+        let marks: Vec<String> = db
+            .prepare("SELECT k || hex(v) FROM meta WHERE k GLOB '*_indexes'")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(marks, ["class_indexes01"]);
+        let staged: Vec<String> = db
+            .prepare("SELECT name FROM sqlite_schema WHERE type='index' AND tbl_name=?")
+            .unwrap()
+            .query_map([format!("{table}_staged")], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(staged, [format!("{table}_staged_x17_classes")]);
+        db.execute_batch(&format!("DROP TABLE {table}_staged"))
+            .unwrap();
+        drop(db);
+        assert_eq!(relation_indexes(&path), indexes);
+    }
 }
 
 #[test]

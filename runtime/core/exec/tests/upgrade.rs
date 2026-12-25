@@ -898,7 +898,6 @@ fn index_build_visits_unread_rows_and_catches_inserts_and_deletes() {
                     class: 0,
                     prefix: &[],
                     limit: 100,
-                    reverse: false,
                 },
             )
         })

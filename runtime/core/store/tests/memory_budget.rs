@@ -155,7 +155,6 @@ fn indexed(open: &commonfabric_core_store::park::OpenSpace<'_>, n: u32) {
                         index: Index::Owner,
                         class: 0,
                         prefix: &[Some(Value::Ref(id(i)))],
-                        reverse: false,
                         limit: 1,
                     },
                 )?;
@@ -168,7 +167,6 @@ fn indexed(open: &commonfabric_core_store::park::OpenSpace<'_>, n: u32) {
                         index: Index::Owner,
                         class: 0,
                         prefix: &[],
-                        reverse: false,
                         limit: 20
                     }
                 )?
@@ -298,7 +296,6 @@ fn t_store_76_reads_only_requested_fields_and_parks_the_cache_and_order() {
                 index: Index::Owner,
                 class: 0,
                 prefix: &[],
-                reverse: false,
                 limit: 1,
             })
             .unwrap();

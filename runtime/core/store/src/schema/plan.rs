@@ -572,36 +572,28 @@ impl Schema {
             ));
         }
         for (name, access) in &self.indexes {
-            for reversed in [false, true] {
-                let order = self.order(access, reversed, 0);
-                let index = physical_index(table, name, reversed);
-                indexes.push(format!(
-                    "CREATE INDEX {index} ON {table} (v_{name}, {order})"
-                ));
-            }
+            let order = self.order(access, 0);
+            let index = physical_index(table, name);
+            indexes.push(format!(
+                "CREATE INDEX {index} ON {table} (v_{name}, {order})"
+            ));
         }
         indexes
     }
 
-    pub(crate) fn order(&self, access: &Access, reversed: bool, prefix: usize) -> String {
-        self.order_terms(access, reversed, prefix, false)
+    pub(crate) fn order(&self, access: &Access, prefix: usize) -> String {
+        self.order_terms(access, prefix, false)
     }
 
     /// The order for a query that excludes rows without a value for the first
     /// key after `prefix`. SQLite recognizes a fixed column in ORDER BY but not
     /// a fixed expression, so to name the test for a value here would make it
     /// read and sort every remaining row.
-    pub(crate) fn order_present(&self, access: &Access, reversed: bool, prefix: usize) -> String {
-        self.order_terms(access, reversed, prefix, true)
+    pub(crate) fn order_present(&self, access: &Access, prefix: usize) -> String {
+        self.order_terms(access, prefix, true)
     }
 
-    fn order_terms(
-        &self,
-        access: &Access,
-        reversed: bool,
-        prefix: usize,
-        first_present: bool,
-    ) -> String {
+    fn order_terms(&self, access: &Access, prefix: usize, first_present: bool) -> String {
         let mut order = Vec::new();
         // SQLite can scan the index in suffix order once these terms are fixed.
         for (position, &(column, descending)) in access.keys[prefix..].iter().enumerate() {
@@ -610,7 +602,7 @@ impl Schema {
             if !present && matches!(column, Column::Field(_) | Column::Occurrence) {
                 order.push(format!("({name} IS NULL) ASC"));
             }
-            let direction = if descending ^ reversed { "DESC" } else { "ASC" };
+            let direction = if descending { "DESC" } else { "ASC" };
             order.push(format!("{key} {direction}"));
         }
         if !access.keys.iter().any(|(column, _)| *column == Column::Id) {
@@ -634,8 +626,8 @@ impl Schema {
     }
 }
 
-pub(crate) fn physical_index(table: &str, name: &str, reverse: bool) -> String {
-    format!("{table}_{name}{}", if reverse { "_rev" } else { "" })
+pub(crate) fn physical_index(table: &str, name: &str) -> String {
+    format!("{table}_{name}")
 }
 
 fn order_column(key: &OrderKey, occurrence: Option<FieldId>) -> (Column, bool) {

@@ -1421,7 +1421,6 @@ fn measure(
                                     index,
                                     class,
                                     prefix: &[Some(key)],
-                                    reverse: false,
                                     limit: u32::MAX,
                                 },
                             )?;

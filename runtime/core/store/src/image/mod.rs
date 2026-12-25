@@ -284,7 +284,6 @@ pub struct Window<'a> {
     pub class: LabelClassId,
     /// Equality filters on leading keys. An absent value matches absence.
     pub prefix: &'a [Option<Value>],
-    pub reverse: bool,
     pub limit: u32,
 }
 

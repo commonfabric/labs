@@ -127,7 +127,6 @@ pub struct Window<'a> {
     pub class: LabelClassId,
     /// Equality predicates over consecutive leading index keys. `None` matches absence.
     pub prefix: &'a [Option<Value>],
-    pub reverse: bool,
     pub limit: u32,
 }
 
@@ -295,7 +294,7 @@ impl Snapshot<'_> {
         } else {
             query.live(now)
         };
-        let order = schema.order(access, window.reverse, window.prefix.len());
+        let order = schema.order(access, window.prefix.len());
         self.db.query(
             &query.select("id, part", &order),
             query.params(window.limit as usize),
@@ -381,20 +380,26 @@ impl Snapshot<'_> {
         if !self.db.query(&expiry, [supplier], |_| Ok(()))?.is_empty() {
             return Ok(false);
         }
-        // Both indexes contain the row ID. Read the supplied IDs once instead
-        // of fetching a target payload for every source reference.
-        let index = physical_index(&rows, &inverse, true);
+        // Both indexes contain the row ID. Read the supplied IDs once for each
+        // class instead of fetching a target payload for every reference.
+        let index = physical_index(&rows, &inverse);
         let sql = format!(
             "SELECT 1 FROM {rows} INDEXED BY {index}_scoped
-             WHERE owner=? AND part=0 AND (f_{field} IS NULL OR f_{field} NOT IN (
+             WHERE v_{inverse}=? AND owner=? AND part=0
+             AND (f_{field} IS NULL OR f_{field} NOT IN (
                  SELECT id FROM {targets} INDEXED BY {targets}_admit_exist
                  WHERE owner=? AND part=0))
              LIMIT 1"
         );
-        Ok(self
-            .db
-            .query(&sql, params![owner, supplier], |_| Ok(()))?
-            .is_empty())
+        for class in self.projection_classes(source, Index::Inverse(field), i64::MIN, owner)? {
+            let dangling = self
+                .db
+                .query(&sql, params![class, owner, supplier], |_| Ok(()))?;
+            if !dangling.is_empty() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// An upper bound on the number of live rows for omitted scan work.
@@ -575,7 +580,6 @@ impl Snapshot<'_> {
             db: self.db,
             schema,
             access,
-            reverse: window.reverse,
             limit: window.limit as usize,
             columns: schema.value_columns().join(", "),
             blobs: BlobCache::default(),
@@ -633,9 +637,18 @@ impl Seek {
     }
 }
 
-/// Directory reads fix the owner and partition. The reverse index also
-/// lets class discovery jump to the next class within this owner, even
-/// when the owner has no rows and siblings have many distinct classes.
+/// Names the classes of an owner's index entries that differ from the class
+/// of their row. Most relations have none, so the index is usually empty.
+/// With the class index of the rows, it lets class discovery jump to the next
+/// class of this owner, however many classes the rows of other owners have.
+pub(super) fn class_index(table: &str, name: &str) -> String {
+    format!(
+        "CREATE INDEX IF NOT EXISTS {}_classes ON {table} (owner, v_{name}) WHERE part=0 AND v_{name}<>exist",
+        physical_index(table, name)
+    )
+}
+
+/// Directory reads fix the owner and partition.
 pub(super) fn projection_indexes(relation: RelationKey, schema: &Schema) -> Vec<String> {
     let mut indexes = Vec::new();
     let table = schema.table(relation);
@@ -645,23 +658,16 @@ pub(super) fn projection_indexes(relation: RelationKey, schema: &Schema) -> Vec<
         ));
     }
     for (name, access) in &schema.indexes {
-        let by_owner = access.keys == [(Column::Owner, false)];
-        for reverse in [false, true] {
-            if by_owner && !reverse {
-                // The global index already starts with visibility and owner.
-                continue;
-            }
-            let physical = physical_index(&table, name, reverse);
-            let prefix = if reverse {
-                format!("owner, v_{name}")
-            } else {
-                format!("v_{name}, owner")
-            };
-            let order = schema.order(access, reverse, usize::from(by_owner));
-            indexes.push(format!(
-                "CREATE INDEX IF NOT EXISTS {physical}_scoped ON {table} ({prefix}, {order}) WHERE part=0"
-            ));
+        indexes.push(class_index(&table, name));
+        if access.keys == [(Column::Owner, false)] {
+            // The global index already starts with visibility and owner.
+            continue;
         }
+        let physical = physical_index(&table, name);
+        let order = schema.order(access, 0);
+        indexes.push(format!(
+            "CREATE INDEX IF NOT EXISTS {physical}_scoped ON {table} (v_{name}, owner, {order}) WHERE part=0"
+        ));
     }
     indexes
 }
@@ -714,9 +720,9 @@ pub(super) fn uncovered_windows(
             continue;
         }
         let name = index_name(Index::Declared(id.0));
-        let base = physical_index(&table, &name, false);
+        let base = physical_index(&table, &name);
         let access = &schema.indexes[&name];
-        let order = schema.order(access, false, 0);
+        let order = schema.order(access, 0);
         let visibility = format!("v_{name}");
         for scoped in [false, true] {
             let physical = if scoped {
@@ -817,8 +823,8 @@ fn window_seek<'a>(
             filters.push(format!("{order} IS NULL"));
         }
     }
-    let mut physical = physical_index(&table, &name, window.reverse);
-    if owner.is_some() && (window.reverse || access.keys != [(Column::Owner, false)]) {
+    let mut physical = physical_index(&table, &name);
+    if owner.is_some() && access.keys != [(Column::Owner, false)] {
         physical.push_str("_scoped");
     }
     let mut seek = Seek {
@@ -836,7 +842,6 @@ struct WindowRead<'a> {
     db: &'a Database,
     schema: &'a Schema,
     access: &'a Access,
-    reverse: bool,
     limit: usize,
     columns: String,
     blobs: BlobCache,
@@ -869,10 +874,9 @@ impl WindowRead<'_> {
             .any(|&(column, _)| self.external(column))
         {
             let order = if first_present {
-                self.schema
-                    .order_present(self.access, self.reverse, position)
+                self.schema.order_present(self.access, position)
             } else {
-                self.schema.order(self.access, self.reverse, position)
+                self.schema.order(self.access, position)
             };
             self.rows.extend(select_rows(
                 self.db,
@@ -893,7 +897,6 @@ impl WindowRead<'_> {
         } else {
             query.clone()
         };
-        let descending = descending ^ self.reverse;
         let direction = if descending { "DESC" } else { "ASC" };
         let order = format!("{key} {direction}");
         let after = if descending { "<" } else { ">" };
@@ -1805,29 +1808,81 @@ impl Snapshot<'_> {
     ) -> Result<Vec<u32>> {
         let name = index_name(index);
         let schema = self.catalog.schema(relation)?;
-        if !schema.indexes.contains_key(&name) {
-            return Err(Error::Format("Unknown index"));
-        }
+        let access = schema
+            .indexes
+            .get(&name)
+            .ok_or(Error::Format("Unknown index"))?;
         let table = schema.table(relation);
-        let physical = if owner.is_some() {
-            format!("{}_scoped", physical_index(&table, &name, true))
-        } else {
-            physical_index(&table, &name, false)
+        let physical = physical_index(&table, &name);
+        let Some(owner) = owner else {
+            let classes = self.jump_classes(
+                &format!("v_{name}"),
+                &format!("{table} INDEXED BY {physical}"),
+                "(expiry IS NULL OR expiry>=?2)",
+                &[integer(now)],
+            )?;
+            return Ok(classes);
         };
-        let scope = if owner.is_some() {
-            "(expiry IS NULL OR expiry>=?2) AND part=0 AND owner=?3"
+        let live = "(expiry IS NULL OR expiry>=?2) AND part=0 AND owner=?3";
+        let scope = [integer(now), blob(owner)];
+        // An entry has the class of its row or stands in the class index.
+        let mut classes: BTreeSet<_> = self
+            .jump_classes(
+                &format!("v_{name}"),
+                &format!("{table} INDEXED BY {physical}_classes"),
+                &format!("{live} AND v_{name}<>exist"),
+                &scope,
+            )?
+            .into_iter()
+            .collect();
+        let scoped = if access.keys == [(Column::Owner, false)] {
+            physical
         } else {
-            "(expiry IS NULL OR expiry>=?2) AND ?3 IS NULL"
+            format!("{physical}_scoped")
         };
-        let sql = format!(
-            "SELECT v_{name} FROM {table} INDEXED BY {physical}
-            WHERE v_{name}>?1 AND {scope} ORDER BY v_{name} LIMIT 1"
+        let entry = format!(
+            "SELECT 1 FROM {table} INDEXED BY {scoped} WHERE v_{name}=?1 AND {live} LIMIT 1"
         );
-        let mut classes = vec![];
+        let rows = self.jump_classes(
+            "exist",
+            &format!("{table} INDEXED BY {table}_admit_exist"),
+            "part=0 AND owner=?2",
+            &scope[1..],
+        )?;
+        for class in rows {
+            if !classes.contains(&class)
+                && !self
+                    .db
+                    .query(&entry, params![class, now, owner], |_| Ok(()))?
+                    .is_empty()
+            {
+                classes.insert(class);
+            }
+        }
+        Ok(classes.into_iter().collect())
+    }
+
+    /// Reads the distinct values of a leading index column in order. `filter`
+    /// takes its parameters from ?2 on.
+    fn jump_classes(
+        &self,
+        column: &str,
+        source: &str,
+        filter: &str,
+        parameters: &[Sql],
+    ) -> Result<Vec<u32>> {
+        let sql = format!(
+            "SELECT {column} FROM {source} WHERE {column}>?1 AND {filter} ORDER BY {column} LIMIT 1"
+        );
+        let mut classes = Vec::new();
         let mut previous = -1i64;
         while let Some(class) = self
             .db
-            .query(&sql, params![previous, now, owner], |r| r.get::<_, u32>(0))?
+            .query(
+                &sql,
+                params_from_iter([integer(previous)].iter().chain(parameters)),
+                |r| r.get::<_, u32>(0),
+            )?
             .pop()
         {
             classes.push(class);
@@ -1939,7 +1994,7 @@ impl Snapshot<'_> {
                     access
                         .keys
                         .iter()
-                        .map(|&(col, desc)| (schema.column(col).2, desc ^ window.reverse)),
+                        .map(|&(col, desc)| (schema.column(col).2, desc)),
                 )
                 .map_err(|_| Error::Format("Invalid index cursor"))
         };
@@ -1948,7 +2003,6 @@ impl Snapshot<'_> {
             db: self.db,
             schema,
             access,
-            reverse: window.reverse,
             limit: window.limit as usize,
             columns: schema.value_columns().join(", "),
             blobs: BlobCache::default(),
@@ -2042,7 +2096,7 @@ impl WindowRead<'_> {
             let (name, key, kind) = self.schema.column(column);
             let stored = kind.store(value)?;
             let bytes = kind.order_bytes(&stored);
-            let op = if desc ^ self.reverse { "<" } else { ">" };
+            let op = if desc { "<" } else { ">" };
             let boundary = if self.external(column) {
                 column_key(bytes, external_hash(bytes))
             } else {
@@ -2062,7 +2116,6 @@ impl WindowRead<'_> {
                     &format!("{key} >= ? AND {key} < ?"),
                     [blob(low), blob(&high)],
                 );
-                let desc = desc ^ self.reverse;
                 let order = format!("{key} {}", if desc { "DESC" } else { "ASC" });
                 if let Some(first) = self.first_key(&run, &key, &order)? {
                     for physical in self.external_keys(&run, &key, &order, op, first, desc)? {
@@ -2219,7 +2272,6 @@ mod tests {
                 index,
                 class: 0,
                 prefix: &[],
-                reverse: false,
                 limit: 1,
             };
             assert_eq!(
@@ -2266,7 +2318,7 @@ mod tests {
             db.batch(&ddl).unwrap();
         }
         for prefix in [None, Some(Value::Bytes(vec![1, 2, 3]))] {
-            for reverse in [false, true] {
+            {
                 let (query, access) = window_query(
                     relation,
                     &schema,
@@ -2274,14 +2326,13 @@ mod tests {
                         index,
                         class: 3,
                         prefix: std::slice::from_ref(&prefix),
-                        reverse,
                         limit: 50,
                     },
                     None,
                 )
                 .unwrap()
                 .unwrap();
-                let order = schema.order(access, reverse, 1);
+                let order = schema.order(access, 1);
                 let sql = query.select(&schema.value_columns().join(", "), &order);
                 let details = db
                     .query(
@@ -2290,7 +2341,7 @@ mod tests {
                         |row| row.get::<_, String>(3),
                     )
                     .unwrap();
-                let physical = physical_index(&table, &index_name(index), reverse);
+                let physical = physical_index(&table, &index_name(index));
                 assert!(
                     details.iter().any(|line| line
                         .contains(&format!("SEARCH {table} USING INDEX {physical}"))

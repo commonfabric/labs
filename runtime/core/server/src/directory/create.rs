@@ -563,7 +563,7 @@ impl Drop for Turn {
         // The lease drops after the writer unlocks. Wake maintenance then.
         self.lease.maintenance = self.slot.live.as_ref().is_some_and(|live| {
             (!self.sweeping && live.application.needs_maintenance())
-                || (!self.slot.fenced() && live.core.store().text_maintenance_pending())
+                || (!self.slot.fenced() && live.core.store().index_maintenance_pending())
         });
         let mut registry = self.lease.registry.lock().expect("directory registry");
         let resident = registry.slots.get_mut(&self.id).unwrap();
@@ -3075,7 +3075,7 @@ async fn busy_text_checkpoint_resumes_on_the_same_writable_space() -> HostResult
                         result => result?,
                     }
                 }
-                assert!(store.text_maintenance_pending());
+                assert!(store.index_maintenance_pending());
                 // Merge steps have the larger WAL limits of bulk commits.
                 store.fill_wal_for_test()?;
                 live.core = resume(store)?;
@@ -3101,7 +3101,7 @@ async fn busy_text_checkpoint_resumes_on_the_same_writable_space() -> HostResult
     let mut turn = shared.turn(id).await.unwrap();
     let live = turn.slot.live.as_mut().unwrap();
     assert!(same_writer(live.core.store()));
-    assert!(!live.core.store().text_maintenance_pending());
+    assert!(!live.core.store().index_maintenance_pending());
     let before = reserved_bound(live.core.store())?;
     live.core.reserve_application(Default::default())?;
     assert!(reserved_bound(live.core.store())? > before);
