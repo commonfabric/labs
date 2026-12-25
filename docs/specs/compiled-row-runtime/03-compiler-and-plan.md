@@ -171,8 +171,8 @@ with it.
   moving another site in the same declaration changes no site's identifier
   (DATA-64). Where two sites of one declaration cannot be told apart, the
   compiler reports them, and the author says which entry each continues.
-  Every `push` of one handler to the same list of its state is one site, and
-  the rows count on in the order in which the handler adds them.
+  Every `push` of one handler to the same list of its state is one site. Its
+  rows are numbered in the order in which the handler adds them.
   A request, a search, a call of `requireIntegrity`, and a child or an instance
   that is made through a reference are named by the pattern or the handler, by
   every constant, property and attribute whose value contains them, by the lists

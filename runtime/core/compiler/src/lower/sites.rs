@@ -45,8 +45,8 @@ pub(super) fn parameter(params: &FormalParameters, index: usize) -> Option<Symbo
 /// The field of the state that `list` names in a handler with these parameters:
 /// `items` for `s.items`, and for a variable that the second parameter or
 /// `const { items } = s` takes from the state.
-pub(super) fn state_field<'a>(
-    graph: &Graph<'a, '_>,
+pub(super) fn state_field(
+    graph: &Graph,
     file: &str,
     params: &FormalParameters,
     list: &Expression,
@@ -75,6 +75,9 @@ pub(super) fn state_field<'a>(
         else {
             return None;
         };
+        if constant.kind != VariableDeclarationKind::Const {
+            return None;
+        }
         let state = self::parameter(params, 1)?;
         match constant.init.as_ref()?.get_inner_expression() {
             Expression::Identifier(id) if graph.symbol(file, id)?.1 == state => taken(&constant.id),

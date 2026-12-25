@@ -279,8 +279,10 @@ export default pattern((s: PatternState<State>) => ({{ items: s.items.length, ad
         }
         assert_eq!(sites.len(), lists, "{body}");
     }
-    let snapshot = source("s", "const items = s.items; items.push({ title })");
-    refused_with(&snapshot, "as in `s.items.push(...)`", "a constant");
+    for list in ["const items = s.items", "let { items } = s"] {
+        let source = source("s", &format!("{list}; items.push({{ title }})"));
+        refused_with(&source, "as in `s.items.push(...)`", "a constant");
+    }
 }
 
 #[test]
