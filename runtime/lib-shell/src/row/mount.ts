@@ -89,7 +89,11 @@ const sessions = {
   scope: "The access that this session was given does not cover this action.",
 };
 
-/** Only public handler text carries displayable detail. */
+/**
+ * Says why an action was refused. From the server, only the public text of a
+ * handler and the name of a limit are shown. A value that a person could not
+ * see comes from their own page, which already holds it.
+ */
 export function refusalMessage(reason: Reason): string {
   if (reason === changedReview) {
     return "The page changed while you pressed. Look again and press once more.";
