@@ -284,7 +284,7 @@ async fn measure_a_page_that_reads_instances() {
                         let title = format!("changed {n}");
                         let start = std::time::Instant::now();
                         calls(&mut front, changing, "rename", serde_json::json!({ "title": title }), 30_000 + n).await;
-                        follows(&mut tabs[0], &title).await;
+                        page_shows(&mut tabs[0], &title).await;
                         times.push(start.elapsed().as_secs_f64() * 1000.0);
                     }
                     let cpu = (cpu_ms() - start_cpu) / 11.0;
