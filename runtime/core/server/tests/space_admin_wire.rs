@@ -6380,6 +6380,8 @@ mod cross_space_verbs;
 mod instance_bindings;
 #[path = "support/older_fields.rs"]
 mod older_fields;
+#[path = "support/older_indexes.rs"]
+mod older_indexes;
 #[path = "support/part_lookups.rs"]
 mod part_lookups;
 #[path = "support/part_requirements.rs"]
@@ -6394,6 +6396,8 @@ mod refused_plans;
 mod removed_instances;
 #[path = "support/root_upgrades.rs"]
 mod root_upgrades;
+#[path = "support/saved_types.rs"]
+mod saved_types;
 #[path = "support/undone_rows.rs"]
 mod undone_rows;
 #[path = "support/wished_instances.rs"]
