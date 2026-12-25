@@ -211,12 +211,16 @@ fn introductions(db: &Database, key: RelationKey) -> Result<BTreeMap<u32, (u64, 
         .map_or_else(|| Ok(BTreeMap::new()), |bytes| from_bytes(&bytes))
 }
 
-pub(crate) struct LaterColumns(BTreeMap<u32, Value>);
+/// The columns of a relation's present table that an earlier row lacks.
+pub(crate) struct LaterColumns<'a> {
+    schema: &'a Schema,
+    added: BTreeMap<u32, Value>,
+}
 
 impl Snapshot<'_> {
-    pub(crate) fn later_columns(&self, key: RelationKey, batch: u64) -> Result<LaterColumns> {
+    pub(crate) fn later_columns(&self, key: RelationKey, batch: u64) -> Result<LaterColumns<'_>> {
         let schema = self.catalog.schema(key)?;
-        let mut later = BTreeMap::new();
+        let mut added = BTreeMap::new();
         for (id, (through, value)) in introductions(self.db, key)? {
             if through >= batch
                 && let Some(field) = schema.fields.get(&id)
@@ -224,20 +228,25 @@ impl Snapshot<'_> {
                 if !field.accepts(&value) || !field.requires_top_level_value() {
                     return Err(Error::Format("Invalid column introduction"));
                 }
-                later.insert(id, value);
+                added.insert(id, value);
             }
         }
-        Ok(LaterColumns(later))
+        Ok(LaterColumns { schema, added })
     }
 }
 
-impl LaterColumns {
+impl LaterColumns<'_> {
+    /// Whether the table still has a column. A pattern can retire one.
+    pub(crate) fn is_stored(&self, id: u32) -> bool {
+        self.schema.fields.contains_key(&id)
+    }
+
     pub(crate) fn contains(&self, id: u32) -> bool {
-        self.0.contains_key(&id)
+        self.added.contains_key(&id)
     }
 
     pub(crate) fn omit(&self, rows: &mut BTreeMap<[u8; 32], Row>) {
-        for field in self.0.keys() {
+        for field in self.added.keys() {
             for row in rows.values_mut() {
                 row.fields.remove(field);
                 row.field_labels.remove(field);
@@ -246,7 +255,7 @@ impl LaterColumns {
     }
 
     pub(crate) fn supply(&self, row: &mut Row) {
-        for (&id, value) in &self.0 {
+        for (&id, value) in &self.added {
             row.fields.insert(id, value.clone());
             row.field_labels.insert(id, 0);
         }

@@ -3,7 +3,7 @@ import { takeActivation } from "@commonfabric/ui-handles";
 
 import { ownsActivationPath, ReviewPresses } from "./review-press.ts";
 import { PendingDisplays } from "./pending.ts";
-import { PendingEdits } from "./editing.ts";
+import { PendingEdits, reportsEntry } from "./editing.ts";
 import { bindLink } from "./links.ts";
 import {
   bindGuest,
@@ -180,6 +180,9 @@ interface HoleWriter {
   readonly editingValue: boolean;
   readonly write: (value: unknown) => boolean;
 
+  /** The latest value from the core for a control that a person can edit. */
+  latest?: unknown;
+
   /** Names that `write` restores before its component receives the value. */
   readonly shape?: ValueShape;
 
@@ -268,6 +271,58 @@ export interface PaintedTemplate {
   readonly top: boolean;
 }
 
+/** A mounted control that asks for a review, with the values that it shows. */
+export interface ReviewTarget {
+  planHash: string;
+  templateHash: string;
+
+  /** Projection slot of the owning list, or zero for the subscription. */
+  windowId: number;
+
+  handler: number;
+  node: number;
+
+  /** Surface name from the signed template's constants. */
+  pattern: string;
+
+  /** Action name on this control. */
+  action: string;
+
+  /** Evidence names declared on the surface, in order. */
+  integrity: readonly string[];
+
+  /** Key of the owning row. The server's answer can replace one made here. */
+  readonly owningRow: string | undefined;
+
+  /** What the page showed for each hole when it made this target. */
+  disclosed: Record<string, string>;
+
+  view: number;
+  columns: ReadonlyMap<string, number>;
+
+  /** Names of the disclosed string literal unions, by hole and tag. */
+  cases: ReadonlyMap<string, ReadonlyMap<number, string>>;
+
+  /** A challenge protocol can prepare the binding before activation. */
+  onFocus: boolean;
+
+  /** Native submit events can originate outside the submitter. */
+  form: boolean;
+
+  /**
+   * Whether the field of a disclosed hole shows what a person entered, and no
+   * answer can still confirm it.
+   */
+  settled: (hole: string) => boolean;
+
+  /**
+   * Writes the core's value into each disclosed field that still shows what a
+   * person entered, although the core has made something else of it. A press
+   * that such a field had refused can then succeed.
+   */
+  showCurrent: () => void;
+}
+
 /** Browser callbacks for declared gestures and core-side refusals. */
 export interface RendererOptions {
   /** Receives a checked address and the person's new-tab preference. */
@@ -290,42 +345,12 @@ export interface RendererOptions {
 
   /** Captures the confirmed disclosure while a browser control is pressed. */
   readonly onReviewPress?: (
-    target: Parameters<NonNullable<RendererOptions["onReview"]>>[0],
+    target: ReviewTarget,
   ) => (() => boolean) | undefined;
 
-  readonly onReview?: (target: {
-    planHash: string;
-    templateHash: string;
-
-    /** Projection slot of the owning list, or zero for the subscription. */
-    windowId: number;
-
-    handler: number;
-    node: number;
-
-    /** Surface name from the signed template's constants. */
-    pattern: string;
-
-    /** Action name on this control. */
-    action: string;
-
-    /** Evidence names declared on the surface, in order. */
-    integrity: readonly string[];
-
-    owningRow?: string;
-    disclosed: Record<string, string>;
-    view: number;
-    columns: ReadonlyMap<string, number>;
-
-    /** Names of the disclosed string literal unions, by hole and tag. */
-    cases: ReadonlyMap<string, ReadonlyMap<number, string>>;
-
-    /** A challenge protocol can prepare the binding before activation. */
-    onFocus: boolean;
-
-    /** Native submit events can originate outside the submitter. */
-    form: boolean;
-  }) => ((event: RenderEvent) => void) | undefined;
+  readonly onReview?: (
+    target: ReviewTarget,
+  ) => ((event: RenderEvent) => void) | undefined;
   readonly guests?: GuestSession;
   readonly onGuest?: SubmitGuest;
   readonly onEvent?: (event: RenderEvent) => void;
@@ -905,7 +930,7 @@ export class Renderer {
         }));
         continue;
       }
-      this.#pendingEdits.bind(element, eventType, cleanups);
+      this.#pendingEdits.bind(element, eventType, cleanups, !review);
       let challenge: ((event: RenderEvent) => void) | undefined;
       const target = (onFocus: boolean) => {
         if (!review || this.#disposed || this.#applying) return;
@@ -918,7 +943,7 @@ export class Renderer {
           const hole = definition.holes.get(id)!;
           columns.set(String(id), hole.field);
           if (hole.cases) cases.set(String(id), hole.cases);
-          const value = mounted.shown.get(id);
+          const value = this.#displayed(mounted, id, element);
           if (value === undefined) return;
           disclosed[id] = String(value);
         }
@@ -928,11 +953,20 @@ export class Renderer {
           form: element.localName === "form",
           windowId: owner?.list?.windowId ?? 0,
           planHash: templateKey.planHash,
-          owningRow: owner?.item?.key.toString(),
+          get owningRow() {
+            return owner?.item?.key.toString();
+          },
           disclosed,
           view,
           columns,
           cases,
+          settled: (hole: string) =>
+            this.#entries(mounted, [Number(hole)], element)
+              .some(({ node }) => this.#pendingEdits.settled(node)),
+          showCurrent: () =>
+            this.#showCurrent(
+              this.#entries(mounted, review.discloses, element),
+            ),
         };
       };
       const focus = (focusEvent?: Event) => {
@@ -941,6 +975,13 @@ export class Renderer {
         if (current) challenge = this.#options.onReview?.(current);
       };
       if (review) {
+        for (const id of review.discloses) {
+          for (const { node, editingValue } of holes.get(id) ?? []) {
+            if (editingValue) {
+              this.#pendingEdits.follow(node as DomElement, cleanups);
+            }
+          }
+        }
         if (this.#presses && element instanceof Element) {
           cleanups.push(this.#presses.bind(element, eventType, () => {
             const start = target(false);
@@ -1183,6 +1224,7 @@ export class Renderer {
     let declaration: string | undefined;
     for (const writer of writers) {
       const { node, editingValue, refused } = writer;
+      if (editingValue) writer.latest = value;
       // Other destinations of this hole still show the value.
       if (this.#isOlder(writer, gesture) || this.#isComposing(writer)) {
         this.#deferredWrites.set(writer, {
@@ -1210,6 +1252,45 @@ export class Renderer {
     ) {
       mounted.shown.set(hole, shown);
     } else mounted.shown.delete(hole);
+  }
+
+  /**
+   * Returns the fields that show something else than the core's value for one
+   * of the holes. The text of the pressed control itself is its input, unless
+   * a handler also receives its edits.
+   */
+  #entries(
+    mounted: Mounted,
+    holes: readonly HoleId[],
+    pressed: DomNode,
+  ): HoleWriter[] {
+    const edits = this.#pendingEdits;
+    return holes.flatMap((id) => mounted.holes.get(id) ?? []).filter((writer) =>
+      writer.editingValue &&
+      (edits.entered(writer.node) || this.#deferredWrites.has(writer)) &&
+      (writer.node !== pressed || edits.reported(pressed))
+    );
+  }
+
+  /** Returns the value that the page shows for a hole at a press. */
+  #displayed(mounted: Mounted, hole: HoleId, pressed: DomNode): unknown {
+    const [edited] = this.#entries(mounted, [hole], pressed);
+    if (!edited) return mounted.shown.get(hole);
+    const { node } = edited;
+    return this.#options.components?.readText?.(node as DomElement) ??
+      Reflect.get(node, "value");
+  }
+
+  /** Writes the core's value into each control that shows a superseded one. */
+  #showCurrent(writers: readonly HoleWriter[]): void {
+    for (const writer of writers) {
+      const { node, latest } = writer;
+      if (this.#isComposing(writer) || !this.#pendingEdits.yields(node)) {
+        continue;
+      }
+      writer.write(latest);
+      this.#pendingEdits.written(node);
+    }
   }
 
   /** Returns whether a value could replace newer text of a control. */
@@ -1467,7 +1548,7 @@ export class Renderer {
       handles,
       ...(payloadNames.length > 0 ? { payload } : {}),
     };
-    const edited = event.type === "cf-input" || event.type === "cf-change";
+    const edited = reportsEntry(element, event.type);
     this.#pendingEdits.capture(gesture, edited ? element : undefined);
     if (
       reviewed ? takeActivation(event) : event.isTrusted &&

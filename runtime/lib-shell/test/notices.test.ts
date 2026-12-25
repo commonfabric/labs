@@ -2,7 +2,7 @@ import { expect } from "@std/expect";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { notices } from "../src/row/notices.ts";
+import { unsavedNotices } from "../src/row/notices.ts";
 
 /** An element with the few operations that the notices use. */
 class TestElement {
@@ -42,41 +42,17 @@ class TestElement {
   }
 }
 
-/** Returns an empty page, its notices and a way to report unsaved text. */
-function setup() {
-  const page = new TestElement();
-  const shown = notices(page as unknown as HTMLElement);
-  const lose = (text: string) => {
-    const notice = new TestElement();
-    notice.textContent = text;
-    shown.unsaved(notice as unknown as HTMLElement);
-  };
-  return { page, shown, lose };
-}
-
-describe("notices", () => {
-  it("keeps each unsaved text through the outcomes of later actions", () => {
-    const { page, shown, lose } = setup();
-    lose("Milk");
-    shown.refused("Only an owner can do this.");
-    lose("Eggs");
-    expect(page.texts).toEqual(["Eggs", "Only an owner can do this.", "Milk"]);
-    shown.settled();
+describe("unsavedNotices", () => {
+  it("keeps each text until the view closes", () => {
+    const page = new TestElement();
+    const unsaved = unsavedNotices(page as unknown as HTMLElement);
+    for (const text of ["Milk", "Eggs"]) {
+      const notice = new TestElement();
+      notice.textContent = text;
+      unsaved.show(notice as unknown as HTMLElement);
+    }
     expect(page.texts).toEqual(["Eggs", "Milk"]);
-  });
-
-  it("shows only the last refusal", () => {
-    const { page, shown } = setup();
-    shown.refused("Enter a title.");
-    shown.refused("Only an owner can do this.");
-    expect(page.texts).toEqual(["Only an owner can do this."]);
-  });
-
-  it("leaves nothing behind when the view closes", () => {
-    const { page, shown, lose } = setup();
-    lose("Milk");
-    shown.refused("Enter a title.");
-    shown.close();
+    unsaved.close();
     expect(page.texts).toEqual([]);
   });
 });

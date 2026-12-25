@@ -3498,7 +3498,7 @@ describe("host", () => {
       await host.close();
     });
 
-    it("cancels a dependent event before reconnecting between delivery and paint", async () => {
+    it("sends a dependent event again after reconnecting between delivery and paint", async () => {
       const { instance, scan } = await releaseCore();
       const { document, root } = testDom();
       const scheduler = new TestScheduler();
@@ -3542,7 +3542,13 @@ describe("host", () => {
       }]));
       transport.setConnected(false);
       transport.setConnected(true);
-      expect(transport.events()).toHaveLength(2);
+      // The answer lists no row for the one that the second event names. Only
+      // the server can tell whether that row exists (CLIENT-46).
+      expect(transport.events().map((event) => event.clientEventId)).toEqual([
+        create!.clientEventId,
+        follow!.clientEventId,
+        follow!.clientEventId,
+      ]);
       expect(errors).toEqual([]);
       await host.close();
     });

@@ -105,6 +105,13 @@ impl Pattern {
         applicable
     }
 
+    /// The name that the pattern's source declares.
+    pub(super) fn name(&self) -> &str {
+        // The lock names the declaration `entry#Name`.
+        let root = &self.compiled.root;
+        root.rsplit('#').next().unwrap_or(root)
+    }
+
     pub fn hash(&self) -> PlanHash {
         PlanHash(self.compiled.plan_hash)
     }
@@ -301,6 +308,7 @@ pub(super) fn decides(surface: &Surface) -> bool {
 #[derive(Default)]
 pub struct Supplied {
     earlier: OnceLock<Vec<Proposals>>,
+    refused: OnceLock<BTreeMap<String, String>>,
 }
 
 impl Supplied {
@@ -310,6 +318,13 @@ impl Supplied {
             return Some(&CURRENT);
         }
         self.earlier.get()?.iter().find(|r| r.plan == plan)
+    }
+
+    /// The system patterns that this server could not update at its start, each
+    /// with the rule that refused the update. Their installed versions stay in
+    /// use.
+    pub(crate) fn refused(&self) -> Option<&BTreeMap<String, String>> {
+        self.refused.get().filter(|refused| !refused.is_empty())
     }
 
     pub(crate) fn contains(&self, plan: PlanHash) -> bool {
@@ -372,6 +387,7 @@ fn only_a_decision_on_a_proposal_names_the_view_that_shows_it() {
         reviewed_actions: propose.into(),
         supplied: Supplied {
             earlier: vec![release].into(),
+            ..Default::default()
         }
         .into(),
         ..Default::default()

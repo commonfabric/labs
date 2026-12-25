@@ -672,9 +672,11 @@ unreadable text gives a `reason` that does not repeat it. `from`, for example
 `Temporal.PlainDate.from("2026-12-23")`, refuses the event instead, so use it for
 texts that you wrote yourself.
 
-- There is no `Temporal.Now`. A handler gets the time of its event in seconds:
-  `Temporal.Instant.fromEpochMilliseconds(context.time * 1000)`. A view gets the
-  start of the current period: [Show what depends on the time of
+- There is no `Temporal.Now`. A handler gets the time of its event as
+  `context.time`, in seconds since 1970. `Temporal.Instant` and `Date` take
+  milliseconds: `Temporal.Instant.fromEpochMilliseconds(context.time * 1000)` or
+  `new Date(context.time * 1000)`. A view gets the start of the current period,
+  also in seconds: [Show what depends on the time of
   day](#show-what-depends-on-the-time-of-day).
 - `pattern((s, { utcDay }) => ...)` gives a view the present day in UTC, in days
   since 1970. `new Temporal.PlainDate(1970, 1, 1).add({ days: utcDay })` is its
@@ -1038,6 +1040,49 @@ confidential, because the row then shows something about that value. So `push`
 cannot add such a row to a public list. Assign the value in another handler, in
 a later event. A field whose type is `Confidential` hides its own value, but not
 that the row exists.
+
+An optional wish reads as `undefined` only if the home or the space offers
+nothing under that name. A required wish refuses the whole page then. If there
+is an offer of another type, or one that this person may not read, either wish
+is unavailable. An expression that uses it then shows nothing, and the rest of
+the page stays. That also holds for a comparison with `undefined`. To show
+something else, ask `isUnavailable` first, and offer to make a profile only
+where the wish reads as `undefined`. If the page shows a list whose `filter`
+uses the wish, the whole page is refused. Show such a list only where
+`isUnavailable` is false:
+
+```tsx
+// Shown at module scope.
+import {
+  isUnavailable,
+  pattern,
+  type PatternState,
+  UI,
+  type Wish,
+} from "@commonfabric/pattern-language";
+
+interface State {
+  profile?: Wish<{ name: string }, "home", "profile">;
+}
+export const Greeting = pattern((s: PatternState<State>) => ({
+  [UI]: (
+    <p>
+      {isUnavailable(s.profile)
+        ? "Your profile cannot be shown here."
+        : s.profile === undefined
+        ? "You have no profile yet."
+        : `Hello ${s.profile.name}`}
+    </p>
+  ),
+}));
+```
+
+In a handler, an optional wish also reads as `undefined` if the caller may not
+read the offer. For example, an agent that may use only this space cannot read
+the person's home. So `undefined` in a handler does not prove that the person has
+no profile. A handler is refused with a message that names the wish if it uses a
+required wish without a value, or if the offer has another type. A handler that
+does not use the wish runs, even if its state type lists it.
 
 **Submit a guarded draft.** A baker edits a public notice in
 `draft: PerSession<string | undefined>`. If the edit handler checks the

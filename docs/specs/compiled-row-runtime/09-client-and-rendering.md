@@ -121,7 +121,10 @@ dedicated worker.
   unanswered, what the core received before a gesture is painted before that
   gesture is submitted, because the reply contains both. When a view waits
   for a new baseline, that paint is not possible, and the text field values in
-  the reply wait too. A composition counts as an edit when it starts and when
+  the reply wait too. The same holds for a native `input`, `select` or
+  `textarea`. One that reports only `change` tells the core of its text when
+  the person leaves it, and a value that arrives before that replaces the text.
+  A composition counts as an edit when it starts and when
   it ends. A value that waited for it is applied after the field has reported
   the composed text, so the value cannot replace that text first.
   The binding of a text field is required to do three things,
@@ -269,7 +272,7 @@ that a reader can skip
 | `first` | Server to client | The response to a `subscribe` (and a slow-session resync, CONN-18): the plans the client lacks, the confirmed window rows and support rows at the durable positions, a filled change list, and for a maintained subscription (without `once`) an optional `provisional_snapshot` with its `provisional_rev` when speculative overlays touch the window (VIEW-93) |
 | `frame` | Server to client | A session sequence number, positions, the confirmed deltas of every subscription that changed, any provisional live deltas, byte-equivalent seal promotions, provisional reverts, or `burst_expired(burst_id)` writer notices (VIEW-93, CLIENT-114 to CLIENT-116), the plans the client lacks for rows those deltas add, and the outcomes of this session's events that those positions include |
 | `released` | Server to client | A subscription number and the positions the client holds for it. The server no longer keeps the subscription current, and the client keeps its rows ([REPLICA-28](30-client-replica.md#holding-more-than-is-shown)) |
-| `refusal` | Server to client | A subscription number and the uniform refusal of LABEL-33, or the bound a read reached and its value (READ-20) |
+| `refusal` | Server to client | A subscription number and the uniform refusal of LABEL-33, or the bound a read reached and its value (READ-20), or that the server cannot run the plan of an instance the session may see (LIFE-98) |
 | `stream` | Server to client | Display-only values for one hole, as [Effects and agents](10-effects-and-agents.md#streaming) defines |
 | `present` | Client to server | A room, named by a subscription that reads it, the field, and the owning row. The label of the value. The session's value for the room, or none to clear it (CLIENT-95) |
 | `presence` | Server to client | A room, and each entry that changed since the last such message to the session: its number, its principal, and its value, or its removal. Or that the session may not read the room, or that its entry is not relayed (LABEL-106, SERVER-59) |
@@ -377,7 +380,9 @@ the lineage's revision (LIFE-63). An `event` may name a branch.
   after the stated time.
 - **CLIENT-88.** A shell that is given a space's address and nothing
   more shows the view of `~root` (ADDR-9, READ-2), which designates
-  nothing where the space has no root. The shell draws no profile, no
+  nothing where the space has no root. Where the instance it opens is
+  unavailable (LIFE-98), the shell says so and that its data has not changed,
+  and offers no other root. The shell draws no profile, no
   chooser, and no list of what a home offers. Each of those is a view
   of a pattern, shown where a pattern's view places it.
 
@@ -650,6 +655,14 @@ the only source of confirmed state.
     sends the rows those lookups return for the mounted items, cleared for
     the viewer, with the window. These are the _support rows_. They are
     bounded by the window.
+  - The server sends a row for prediction only if the clearances of the session
+    and of the display admit the row's existence and each of its fields. That
+    includes a field which the row lacks. The person can tell a row that arrives
+    from one that does not, so the choice cannot depend on a field that they may
+    not read. The page opens without the row, and an event that needs it waits
+    for the server (CLIENT-50). This does not cover support rows and the rows
+    that the page's inputs are bound to. The client cannot decode the page
+    without them, so the page is refused if the person may not read one.
   - A view stage whose inputs the client holds is computed again by the
     recomputing evaluator.
   - A view stage the server evaluates, such as a count over rows the client
@@ -1121,6 +1134,31 @@ collaboration were compared against the real-time targets:
   returns. Unrelated deliveries leave the press valid. On reconnect,
   the browser refuses direct activations until the subscription has
   a confirmed view on the new connection.
+  A disclosed text field, text area or native `select` shows what the person
+  entered, so that is part of the slice, also while the server has yet to
+  confirm it. The text of the activated control itself is an input of the
+  action, and not part of the slice unless an unreviewed handler also receives
+  its edits.
+  An activation discloses the slice that the page showed at that moment,
+  whatever the person types next. If the newest delivery holds other values,
+  the activation waits in the browser while an event of the page is unanswered,
+  unless a disclosed field shows a text that no answer can confirm any longer.
+  An activation also waits for the answer to an unanswered one of the same
+  control that the person made directly before it, with the same slice and the
+  same input. Later gestures of the page wait behind it, except the edits of a
+  shared text. The page shows no result of an activation that waits, because
+  closing the page would lose it. As soon as a delivery holds the disclosed
+  values, the shell signs the evidence from that delivery. If the wait ends
+  without such a delivery, or if the connection breaks first, the activation is
+  refused: nothing is sent, and no confirmation surface opens. A disclosed
+  field then shows what the core made of the person's entry, so that another
+  activation can succeed. It keeps a text that the server refused. If an event
+  committed at positions that the view has not reached, its rows can still
+  come, and the field keeps the text at the first refusal, unless the core gave
+  the field an older text before. The message of a refusal stays until something
+  that the person did after it commits. A repeated activation ends without a
+  message if that answer commits or refuses the first one, and the control is
+  then gone or discloses something else. After any other answer it is refused.
   The evidence is signed
   in zero extra round trips with the session's signing key
   (`"cf-gesture-v2\0"`). The signature covers every field of CLIENT-112
@@ -1143,13 +1181,14 @@ collaboration were compared against the real-time targets:
   a list that show the same values share a plan, a template, and an action
   node, and evidence of a gesture on one does not authorize the action on
   the other.
-- **CLIENT-90.** The shell signs the gesture evidence of CLIENT-65 at the
-  moment the person activates the element that the host drew from the
-  template (CLIENT-31), or confirms on the shell's confirmation surface
-  (CLIENT-73), on a browser event marked trusted (`event.isTrusted`), and
-  sends one `event` message. A session with an `acts-for` link (IDENT-15),
-  code of a pattern, and a guest frame never produce gesture evidence, and
-  gesture evidence presented on an `acts-for` session is refused.
+- **CLIENT-90.** The shell signs the gesture evidence of CLIENT-65 when the
+  person activates the element that the host drew from the template
+  (CLIENT-31), or confirms on the shell's confirmation surface (CLIENT-73), on
+  a browser event marked trusted (`event.isTrusted`), and sends one `event`
+  message. CLIENT-65 says when the signature waits for a delivery. A session
+  with an `acts-for` link (IDENT-15), code of a pattern, and a guest frame
+  never produce gesture evidence, and gesture evidence presented on an
+  `acts-for` session is refused.
 - **CLIENT-66.** The server verifies the signature and each covered field
   against the session's authenticated key and `session_anchor`. It does not
   construct evidence, and no field has a default. A reviewed action with no
@@ -1180,7 +1219,14 @@ collaboration were compared against the real-time targets:
   ([CALL-14](20-invocation-and-outcomes.md))—identically whether other
   principals were idle or active before or after delivery (CALL-13,
   T-CALL-1)—so the shell refreshes the subscription's confirmed state at a
-  new `render_seq` and asks for a fresh gesture.
+  new `render_seq` and asks for a fresh gesture. Both times are the
+  server's. The `created_at_ms` that the evidence signs is the device's. It
+  is within the bounds of [CALL-6](20-invocation-and-outcomes.md), as for
+  every event, and is compared with neither of them. It can be earlier than the
+  delivery, because a press right after typing waits for the delivery that
+  holds the typed text (CLIENT-65). The shell names only a delivery that it
+  has received, and for a direct activation only one that holds what the
+  control showed at the press.
 - **CLIENT-69.** The digest of the signed gesture evidence is consumed in
   the transaction that commits the handler, in the monotone plane of
   LABEL-51 (LABEL-77). A redelivery of the same `(principal, target,
@@ -2026,8 +2072,16 @@ run in a native application in place of a browser.
   zero pre-flight messages. A scripted activation supplies no proof.
   Changing the disclosed title while the pointer or Space key is down
   cancels the press without signing or clearing the draft. A new press
-  succeeds. When the disclosed title changes after signing and before
-  the gesture commits, the action is
+  succeeds. A press right after typing, before the server has answered,
+  commits the text that stood on the page at the press, and a letter typed
+  after it stays in its field. Until then the page shows nothing of what the
+  press does. This holds for a field whose edits the page predicts and for
+  one whose edits it does not. A second press before the first one's answer is
+  sent only if that answer leaves the same text. When a disclosed value
+  changes elsewhere in that time, or because the press makes a field report
+  its text, the press is refused. The message stays when the answer to a
+  letter arrives and goes with the next press. When the disclosed title
+  changes after signing and before the gesture commits, the action is
   refused and the client is given the new title; when the title is changed
   and changed back to the disclosed value, or when a non-disclosed field
   on the same row changes, the action commits. An event whose payload
@@ -2042,7 +2096,10 @@ run in a native application in place of a browser.
   (both gestures commit) and after `render_validity_ms` (both gestures
   settle as `Refused` with class `stale-render`, after which refreshing the
   subscription at a new `render_seq` and confirming with a fresh gesture
-  commits).
+  commits). A gesture commits on a device whose clock is five minutes behind
+  the server's and on one whose clock is ahead by less than the bound of
+  CALL-6. On one that is further ahead it is `rejected` as `expired`, as any
+  event is.
 - **T-CLIENT-25. A principal in a view.** `cf-principal` bound to the
   viewer shows the identifier IDENT-1 gives and copies that text.
   `cf-principal-input` sends an event that carries a `Principal` for a

@@ -1620,3 +1620,22 @@ fn fetches_that_share_a_name_need_functions() {
     );
     assert!(message.contains("fetch/0"), "{message}");
 }
+
+/// A name takes every character that JavaScript allows in an identifier, such
+/// as a combining mark, a connector and a joiner, and not only letters and
+/// digits.
+#[test]
+fn a_shorthand_property_names_the_whole_identifier() {
+    for name in ["to", "a\u{301}", "a\u{203f}b", "a\u{200d}b"] {
+        let call = |object: &str| {
+            let pick = format!("const pick = (q: {{{name}: string}}) => q.{name};");
+            let body = format!(r#"{pick} const {name} = s.text; "#);
+            fetch_name(&(body + &post(&format!("pick({object})"))))
+        };
+        assert_eq!(
+            call(&format!("{{{name}}}")),
+            call(&format!("{{{name}: {name}}}")),
+            "{name:?}"
+        );
+    }
+}
