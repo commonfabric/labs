@@ -2143,6 +2143,7 @@ export class RowClientHost {
         for (const outcome of message.outcomes) {
           if (outcome.kind !== "committed") continue;
           const { clientEventId: id, positions } = outcome;
+          if (outcome.notKept) this.#renderer.pendingEdits.notKept(id);
           const sub = this.#subscriptions.get(
             this.#pending.subscriptionOf(id) ?? 0,
           );

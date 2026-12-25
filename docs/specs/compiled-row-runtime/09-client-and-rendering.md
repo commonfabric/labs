@@ -132,21 +132,24 @@ dedicated worker.
   the server waits. When the last of these answers is applied, the field shows
   the latest value. The core's immediate result for the last edit, or for a
   gesture after it, does not wait once the field has reported its text
-  (CLIENT-10). While an edit is unanswered, what the core received before a
-  gesture is painted before that gesture is submitted, because the reply
-  contains both. When a view waits for a new baseline, that paint is not
+  (CLIENT-10). If the answer to an edit says that a value is not kept (CALL-31),
+  the page has the only copy of the text. If the person is still in the field
+  and it shows that text, every value waits until they leave the field or it
+  reports another text. While an edit is unanswered, what the core received
+  before a gesture is painted before that gesture is submitted, because the
+  reply contains both. When a view waits for a new baseline, that paint is not
   possible, and the text field values in the reply wait too. A composition
-  counts as an edit when it starts and when it ends. A value that waited for
-  it is applied after the field has reported the composed text, so the value
-  cannot replace that text first. Not every browser sends an event for the
-  text that a composition leaves in an element with `onInput`, so the client
-  reports that text itself. The binding of a text field is required to do
-  three things, and where a kept component does not, the component is changed.
-  It neither submits nor replaces text while an input-method composition is in
-  progress. It shows a value that arrives from the core, a reset to the empty
-  string included, when the component's property already holds that value and
-  only the inner field differs. It delivers one event for one gesture, for a
-  component that today sends both its own event and a native one.
+  counts as an edit when it starts and when it ends. A value that waited for it
+  is applied after the field has reported the composed text, so the value cannot
+  replace that text first. Not every browser sends an event for the text that a
+  composition leaves in an element with `onInput`, so the client reports that
+  text itself. The binding of a text field is required to do three things, and
+  where a kept component does not, the component is changed. It neither submits
+  nor replaces text while an input-method composition is in progress. It shows a
+  value that arrives from the core, a reset to the empty string included, when
+  the component's property already holds that value and only the inner field
+  differs. It delivers one event for one gesture, for a component that today
+  sends both its own event and a native one.
 - **CLIENT-12.** The first screen has a combined budget of 470,000 gzip
   bytes for WebAssembly and client JavaScript (CORE-17). Gzip each executable
   separately and sum the sizes. JavaScript includes the shell, browser host,

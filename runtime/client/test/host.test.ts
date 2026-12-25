@@ -964,6 +964,24 @@ describe("host", () => {
       await f.host.close();
     });
 
+    it("keeps the text that the server did not keep", () => {
+      const f = answers();
+      const field = f.root.elements("cf-input")[0]!;
+      const document = { activeElement: field };
+      Object.assign(field, { getRootNode: () => document });
+      f.type("Milk", typed("Milk"));
+      f.answer("none", {
+        ...committed("Milk"),
+        notKept: { fields: ["note"], others: false },
+      });
+      expect(f.typed()).toBe("Milk");
+      f.type("Mint", typed("Mint"));
+      f.answer("Mint", committed("Mint"));
+      f.answer("theirs");
+      expect(f.typed()).toBe("theirs");
+      expect(f.errors).toEqual([]);
+    });
+
     it("keeps the text when the server refuses or changes earlier letters", () => {
       const f = answers();
       for (const value of ["Milk", "Mik", "Mi", "Mint"]) {
