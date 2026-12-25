@@ -185,7 +185,7 @@ impl OrderState {
         }
     }
 
-    /// Builds the index unless another reader did while this one waited.
+    /// Builds the index unless it was built while this reader waited for the lock.
     fn build_alone(
         &self,
         arena: &MemoryAccounting,
