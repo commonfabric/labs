@@ -496,8 +496,11 @@ import {
   type Default, handler, pattern, type PatternState, type PerSession, UI, type Verb,
   type WriteAuthorizedBy,
 } from "@commonfabric/pattern-language";
-interface State { title: WriteAuthorizedBy<Default<string, "">, typeof rename> }
-const rename = handler<{ text: string }, State>(({ text }, s) => { s.title = text; });
+interface State {
+  title: WriteAuthorizedBy<Default<string, "">, typeof rename>;
+  uses: PerSession<Default<number, 0>>;
+}
+const rename = handler<{ text: string }, Pick<State, "title">>(({ text }, s) => { s.title = text; });
 DECLARED
 export default pattern((s: PatternState<State>) => ({
   [UI]: <main>
@@ -507,7 +510,7 @@ export default pattern((s: PatternState<State>) => ({
   </main>,
 }));"#;
     let declared_count = r#"
-interface CountState { text: string; uses: PerSession<Default<number, 0>> }
+interface CountState { text: string; uses: PerSession<number> }
 const use = handler<void, CountState>((_, s) => { if (s.text === "Pear") s.uses += 1; });
 const Count = pattern((s: PatternState<CountState>) => ({
   [UI]: <div>
@@ -521,11 +524,14 @@ const Eat = pattern((s: PatternState<{ text: string; rename: Verb<{ text: string
   [UI]: <button onClick={() => s.rename({ text: `${s.text} core` })}>Eat</button>,
 }));
 "#;
-    // A page opens only if no part that the server draws shows a session field,
-    // and the server draws the parts of a page that passes a verb.
     let count = [("Use", "nothing 0"), ("Pear", "Pear 0"), ("Use", "Pear 1")];
     let eat = [("Pear", "Pear"), ("Eat", "Pear core")];
-    let count = (declared_count, "<Count text={s.title} />", "h4", &count[..]);
+    let count = (
+        declared_count,
+        "<Count text={s.title} uses={s.uses} />",
+        "h4",
+        &count[..],
+    );
     let eat = (
         declared_eat,
         "<Eat text={s.title} rename={rename(s)} />",
