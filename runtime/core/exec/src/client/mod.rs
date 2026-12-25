@@ -2519,7 +2519,14 @@ impl BrowserCore {
                             })
                     };
                     let evidence = projected::Evidence {
-                        basis: projected::Basis::new(browser.clone(), policy),
+                        // `delivery_policy` replaced the delivered revisions.
+                        basis: projected::Basis::new(
+                            browser.clone(),
+                            BrowserPolicy {
+                                position: snapshot.policy.position,
+                                ..policy
+                            },
+                        ),
                         time,
                         ended_since: &ended_since,
                     };
