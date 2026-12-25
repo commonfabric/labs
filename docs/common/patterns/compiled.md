@@ -503,6 +503,11 @@ its place shows "This item is not available." and the rest of the page stays.
 The pattern cannot tell that this happened. An instance is never drawn inside
 itself, so two boards that show each other end in the same text.
 
+A page that shows or reads an instance can have up to 16 instances and
+sub-patterns inside each other. The place of a deeper one shows that text too.
+The same limit applies to a value that one instance reads from another, which
+reads it from a third, and so on. Past the limit, the value is unavailable.
+
 An instance of another space, on this server or on another one, shows that text
 too, because only instances of the page's own space are drawn. Its exported
 fields can still be read, as

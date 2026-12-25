@@ -392,7 +392,7 @@ impl Read<'_> {
                 columns::Source::Store(self.store),
                 &|id| crate::describe::visible(self.store, self.actor.principal, self.labels, id),
                 Some(demand),
-                0,
+                &Trail::new(self.policy.instance),
             )?;
         }
         if mode != ProjectionMode::Historical && !demand.deferred.is_empty() {
@@ -565,6 +565,7 @@ impl Read<'_> {
                 &|id| Ok(self.store.read(|s| s.external_instance(id))?),
                 &|wish| has_editor || demand.wishes.contains(&wish),
                 Some((&mut demand.targets_read, &mut demand.expiry)),
+                &Trail::new(self.policy.instance),
             )?;
             if !externals.is_empty() || demand.targets_read.len() > before_handles {
                 demand.cache.park();

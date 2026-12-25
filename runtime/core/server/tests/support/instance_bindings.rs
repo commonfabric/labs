@@ -8899,6 +8899,60 @@ export const Page = pattern((s:PatternState<{shown:InstanceRef<Titled>}>)=>({sho
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+// XSPACE-59, LABEL-32. An instance that looks itself up reads nothing of itself. The
+// reason is as private as a value of the instance would be.
+#[tokio::test]
+async fn the_reason_of_a_lookup_that_closes_a_cycle_has_the_label_of_the_instance() {
+    let home = r#"
+import {pattern,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+type State = {shown:InstanceRef<{title:string}>};
+export const Page = pattern((s:PatternState<State>)=>({shown:s.shown}));
+"#;
+    let source = r#"
+import {isUnavailable,pattern,type InstanceRef,type PatternState,type Wish,UI} from "@commonfabric/pattern-language";
+type State = {title:string;itself?:Wish<InstanceRef<{title:string}>,"home","shown">};
+export const Page = pattern((s:PatternState<State>)=>({
+    title:s.title,
+    [UI]:<p>{s.itself===undefined ? "none" : isUnavailable(s.itself.title) ? "bound" : s.itself.title}</p>
+}));
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let mut space = genesis(1, 1, 7);
+    space.genesis.root = Some(commonfabric_core_ir::plan::LineageId([42; 32]));
+    space.genesis.sign(&key(1)).unwrap();
+    let place = (id(1), create(&mut owner, &space).await);
+    let page = pattern(&mut owner, place, source, 11).await;
+    let app = instance(&mut owner, place, &page, 12, &[("title", text("first"))]).await;
+    let lock = save_as(&mut owner, place, home, 13, true).await;
+    let root = instance(
+        &mut owner,
+        place,
+        &lock,
+        14,
+        &[("shown", Value::Ref(app.1))],
+    )
+    .await;
+    designate(&mut owner, root).await;
+    drop(owner);
+    for protected in [false, true] {
+        if protected {
+            server.stop().await;
+            protect(dir.path(), app);
+            server = Server::start(dir.path(), 99).await;
+        }
+        let first = shows(open(&server, 1, app, &page).await, "bound");
+        let labels = bound_labels(&first);
+        let own = &alice().confidentiality[0];
+        let private = labels
+            .iter()
+            .any(|label| label.confidentiality.contains(own));
+        assert_eq!(private, protected, "{labels:?}");
+    }
+    server.stop().await;
+}
+
 // LABEL-32, LANG-125. Whatever a page reads of an instance that only one person may
 // know of tells that it is there: a value, a list or one of its elements, whether a
 // value is available, the person's role, the members and the result of a query. No

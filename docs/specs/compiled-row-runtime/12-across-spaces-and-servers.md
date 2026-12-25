@@ -121,11 +121,20 @@ cross-space queries (D51).
   `MAX_DERIVATION_HOPS`, fixed at `16`. Adding or retargeting a derived
   dependency edge that creates a cycle or exceeds `16` hops marks that
   foreign input `Unavailable` with reason `Error` (VIEW-79, VIEW-80) at
-  once, without recursion or waiting. A reference or a wish that closes a
-  cycle inside one space is unavailable to its reader in the same way.
+  once, without recursion or waiting. The same number limits how many
+  instances and sub-patterns one read has open inside each other, below its
+  page or below an instance that its event names. Each of them counts as one,
+  whether the read draws it or takes a value from it, and whether it is in the
+  same space, in another space or on another server. A sub-pattern that the
+  browser draws from the rows of its page opens no read. The limit protects the
+  stack of the thread that evaluates, because every level uses part of it. A
+  reference, a wish or a part that closes a cycle or goes past the limit is
+  unavailable to its reader in the same way, and what surrounds it stays. Where
+  an instance takes some of its fields from another one that the limit leaves
+  out, only these fields are unavailable.
   A read can use the result for an instance again on every path that would
-  give the same result. A cycle or the number of levels can make results
-  differ. A read does not follow the references of an instance if the
+  give the same result. A cycle or the number of levels that are left can make
+  results differ. A read does not follow the references of an instance if the
   values that its reader takes do not depend on them. A read computes at
   most 16,384 results for instances that the page does not refer to
   directly, and a reference beyond that is unavailable with reason

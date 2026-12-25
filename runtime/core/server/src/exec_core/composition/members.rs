@@ -395,7 +395,7 @@ impl Frame {
             ));
             let sources = world.member_queries.entry(key).or_default();
             for id in queries {
-                sources.insert(id, source.clone());
+                sources.insert(id, Ok(source.clone()));
             }
         }
         Ok(())

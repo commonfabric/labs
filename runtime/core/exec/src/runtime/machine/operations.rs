@@ -653,7 +653,7 @@ impl Machine<'_, '_, '_> {
                                 .ok_or_else(Failure::invalid_plan)?;
                             let budget = self.fuel.remaining();
                             let mut remaining = budget;
-                            let result = if let Some(source) = source {
+                            let result = if let Some(Ok(source)) = source {
                                 let result = source.call(
                                     self.environment,
                                     contract,
@@ -685,10 +685,12 @@ impl Machine<'_, '_, '_> {
                                         let query = contract.queries.get(&ExportQueryId(field.0));
                                         query.map(|q| &q.name)
                                     };
-                                    return self.missing_member(
-                                        world.member_unavailable.get(&slot),
-                                        name.map(|name| &name.current),
-                                    );
+                                    let status = match source {
+                                        Some(Err(status)) => Some(status),
+                                        _ => world.member_unavailable.get(&slot),
+                                    };
+                                    return self
+                                        .missing_member(status, name.map(|name| &name.current));
                                 };
                                 crate::eval::member::window(
                                     array,

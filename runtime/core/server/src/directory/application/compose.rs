@@ -10,7 +10,10 @@ use crate::{
 };
 use commonfabric_core_exec::{Reference, Value};
 
-use crate::directory::remote::{ExportImage, ImageKey, RemoteLookup, SourceCut};
+use crate::directory::{
+    remote::{ExportImage, ImageKey, RemoteLookup, SourceCut},
+    wave::MAX_DERIVATION_HOPS,
+};
 use crate::exec_core::composition::Unfit;
 use crate::exec_core::{
     Handles, PublishedSpaceHead, columns::flag_key, readable_field, wished_handles,
@@ -210,24 +213,15 @@ pub(in crate::directory) struct Observation {
 }
 
 impl Worker {
-    /// XSPACE-59. An edge back into a space on the current path, or one
-    /// past the hop limit, is unavailable at once. Its turn is held by a
-    /// caller of this read, so waiting for it would never end.
+    /// XSPACE-59. An edge back into a space on the current path is unavailable
+    /// at once. Its turn is held by a caller of this read, so waiting for it
+    /// would never end. [`Trail`] limits how long the path is.
     fn follows(&self, space: Space) -> bool {
-        let held = self.held.borrow();
-        let follows =
-            held.len() < super::super::wave::MAX_DERIVATION_HOPS && !held.contains(&space);
-        if follows {
-            self.height.set(self.height.get().max(1));
-        } else {
+        let follows = !self.held.borrow().contains(&space);
+        if !follows {
             self.cuts.borrow_mut().insert(space);
         }
         follows
-    }
-
-    /// Counts the edge to a provider that itself read `height` edges deep.
-    fn rise(&self, height: usize) {
-        self.height.set(self.height.get().max(height + 1));
     }
 
     /// Takes over the edges a provider's read could not follow. An edge back
@@ -383,8 +377,8 @@ struct PreparedExports {
     /// Spaces read through images. A new image reaches this reader, but the
     /// prepared fields answer no later read.
     remote: std::collections::BTreeSet<Space>,
-    /// The number of edges on the longest path the provider followed.
-    height: usize,
+    /// The most levels that the provider had open below its own.
+    levels: usize,
     #[cfg(test)]
     after_read: RefCell<Option<crate::protocol::EventMessage>>,
 }
@@ -399,13 +393,12 @@ impl PreparedExports {
         Some(())
     }
 
-    /// A prepared value that read a space on the current path, or that ends
-    /// past the hop limit from here, would answer an edge that a cold read
+    /// A prepared value that read a space on the current path, or that has more
+    /// levels than fit below `trail`, would answer an edge that a cold read
     /// cuts. Both must give the same result.
-    fn crosses(&self, worker: &Worker) -> bool {
+    fn crosses(&self, worker: &Worker, trail: &Trail) -> bool {
         let held = worker.held.borrow();
-        held.len() + self.height >= super::super::wave::MAX_DERIVATION_HOPS
-            || held.iter().any(|space| self.sources.contains_key(space))
+        !trail.holds(self.levels) || held.iter().any(|space| self.sources.contains_key(space))
     }
 
     fn current(&self, worker: &Worker) -> bool {
@@ -857,8 +850,11 @@ impl Live {
             }
             let worker = &self.application;
             if !worker.follows(address.space) {
-                return None;
+                return ended();
             }
+            let Some(trail) = &trail.leave(*address.instance.as_bytes()) else {
+                return ended();
+            };
             worker
                 .remote_dependencies
                 .borrow_mut()
@@ -871,15 +867,25 @@ impl Live {
                 interface,
             );
             let directory = worker.directory.upgrade()?;
-            let elsewhere = directory.elsewhere(address.space);
             // The files of a space that left can still be open here.
-            if !elsewhere
-                && let Some(source) = worker.foreign.borrow().get(&key)
+            if directory.elsewhere(address.space) {
+                return self.project_remote(
+                    &directory,
+                    peer,
+                    host,
+                    reader,
+                    (handle, interface, known),
+                    address,
+                    labels,
+                    trail,
+                );
+            }
+            if let Some(source) = worker.foreign.borrow().get(&key)
                 && let Some(head) = directory.heads.get(address.space)
                 && source.current(Some(&head))
                 && source.exports.as_ref().is_none_or(|exports| {
                     !exports.dependencies_only
-                        && !exports.crosses(worker)
+                        && !exports.crosses(worker, trail)
                         && exports.current(worker)
                 })
                 && (!reader.reads_space_members() || source.members.is_some())
@@ -911,7 +917,7 @@ impl Live {
                 };
                 if let Some(exports) = &source.exports {
                     exports.record_sources(worker, address.space)?;
-                    worker.rise(exports.height);
+                    trail.reach(exports.levels);
                     #[cfg(test)]
                     if let Some(write) = exports.after_read.take() {
                         advance_source(worker, peer, write).unwrap();
@@ -969,17 +975,6 @@ impl Live {
                 }
                 return Some(Ok(source.expiry));
             }
-            if elsewhere {
-                return self.project_remote(
-                    &directory,
-                    peer,
-                    host,
-                    reader,
-                    (handle, interface, known),
-                    address,
-                    labels,
-                );
-            }
             let remote = self.acquire_source(address.space)?;
             let live = remote.slot.live.as_deref()?;
             let result = self.project_provider(
@@ -996,8 +991,16 @@ impl Live {
             self.observe(address.space)?;
             result
         } else {
+            let instance = *edge.0.as_bytes();
+            let Some(trail) = trail.enter(instance) else {
+                // The reason tells that the instance exists, as a value would.
+                if let Some(target) = self.instance_plan(peer, instance, None) {
+                    *edge.2 = labels.intern(target.existence.clone()).ok()?;
+                }
+                return ended();
+            };
             let context = (labels, dependencies);
-            self.project_provider(peer, host, reader, edge, None, context, trail)
+            self.project_provider(peer, host, reader, edge, None, context, &trail)
         }
     }
 
@@ -1024,8 +1027,10 @@ impl Live {
         if !peer.verified.covers(&target.space) || target.space == self.core.space_id() {
             return Err(NotFound);
         }
-        let key =
-            ImageKey::new(peer, target, reader, interface, self.remote_path()).ok_or(NotFound)?;
+        // A page that shows the instance itself reads the same image.
+        let path = self.remote_path();
+        let above = path.len();
+        let key = ImageKey::new(peer, target, reader, interface, path, above).ok_or(NotFound)?;
         let mut remote = worker.remote.borrow_mut();
         match remote.read(directory.remote.as_ref(), &key) {
             RemoteLookup::Ready(image)
@@ -1102,6 +1107,7 @@ impl Live {
         (handle, interface, known): (Id, InterfaceId, &mut commonfabric_core_kernel::TimedLabel),
         address: commonfabric_core_store::instances::ExternalInstance,
         labels: &mut LabelDictionary,
+        trail: &Trail,
     ) -> Option<HostResult<ProviderExpiry>> {
         let worker = &self.application;
         if !worker.remote.borrow().display {
@@ -1109,7 +1115,8 @@ impl Live {
             host.world.withheld.instance(handle, address.space);
             return Some(Ok(ProviderExpiry(None)));
         }
-        let key = ImageKey::new(peer, address, reader, interface, self.remote_path())?;
+        let path = self.remote_path();
+        let key = ImageKey::new(peer, address, reader, interface, path, trail.outer())?;
         let lookup = worker
             .remote
             .borrow_mut()
@@ -1117,15 +1124,12 @@ impl Live {
         let RemoteLookup::Ready(image) = lookup else {
             return None;
         };
-        // XSPACE-59. The provider followed these edges without knowing the
-        // path that leads to it from here.
+        // The provider ended at the levels that were left for it (XSPACE-59). Its
+        // image takes no stack here.
+        trail.reach(image.levels);
         {
             let held = worker.held.borrow();
             let mut cuts = worker.cuts.borrow_mut();
-            if held.len() + image.hops >= super::super::wave::MAX_DERIVATION_HOPS {
-                cuts.insert(address.space);
-                return None;
-            }
             let own = self.core.space_id();
             let mut cycles = image
                 .sources
@@ -1135,10 +1139,9 @@ impl Live {
                 .peekable();
             if cycles.peek().is_some() {
                 cuts.extend(cycles);
-                return None;
+                return ended();
             }
         }
-        worker.rise(image.hops);
         worker.record_image(address.space, &image)?;
         let projected = image.project(
             peer,
@@ -1236,8 +1239,20 @@ impl Live {
             let (frame, source) = if owner == instance {
                 (wrapper.0, &mut *wrapper.1)
             } else {
+                let Some(trail) = trail.enter(owner) else {
+                    let reference = (site.handle, site.interface);
+                    let audience = passed_on(labels, &site.audience, path).ok()?;
+                    unavailable_members(
+                        world,
+                        reference,
+                        &fields,
+                        &audience,
+                        UnavailableReason::Error,
+                    );
+                    continue;
+                };
                 let labels = &mut LabelDictionary::new();
-                let trail = trail.enter(owner)?.apart();
+                let trail = trail.apart();
                 nested = self
                     .execution()
                     .composed(peer, &installed, true, labels, &trail)?;
@@ -1281,7 +1296,8 @@ impl Live {
         Some(Ok(expiry))
     }
 
-    /// Projects one external instance from this space into a SpaceEngine world.
+    /// Projects one external instance from this space, the last of `trail`, into
+    /// a SpaceEngine world.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::directory) fn project_external_handle(
         &self,
@@ -1292,6 +1308,7 @@ impl Live {
         edge: (Id, InterfaceId, &mut commonfabric_core_kernel::TimedLabel),
         address: commonfabric_core_store::instances::ExternalInstance,
         labels: &mut LabelDictionary,
+        trail: &Trail,
     ) -> Option<HostResult<ProviderExpiry>> {
         let (handle, interface, known) = edge;
         let role = peer.access(self)?;
@@ -1329,8 +1346,7 @@ impl Live {
             &mut LabelDictionary::new(),
             None,
         )?;
-        let trail = Trail::new(*address.instance.as_bytes());
-        let Some(mut nested) = self.compose_projection(peer, &target, true, current, &trail) else {
+        let Some(mut nested) = self.compose_projection(peer, &target, true, current, trail) else {
             return Some(Err("Provider composition failed".into()));
         };
         let frame = nested.frame(target.hash)?;
@@ -1353,7 +1369,7 @@ impl Live {
                 world,
                 session,
                 labels,
-                &trail,
+                trail,
             )? {
                 Ok(inherited) => expiry.include(inherited),
                 Err(error) => return Some(Err(error)),
@@ -1386,6 +1402,7 @@ impl Live {
         Some(Ok(expiry))
     }
 
+    /// Projects the last instance of `trail` into the world of its reader.
     #[allow(clippy::too_many_arguments)]
     fn project_provider(
         &self,
@@ -1439,11 +1456,6 @@ impl Live {
         if target.plan.interface.delegate.is_none() && !reader.accepts_slot(interface, &pd.plan) {
             return Some(Err(Unfit::new(reader, &pd.plan).into()));
         }
-        let trail = if external.is_some() {
-            trail.leave(*id.as_bytes())?
-        } else {
-            trail.enter(*id.as_bytes())?
-        };
         let mut cacheable = true;
         let mut exports = PreparedExports::default();
         if external.is_some()
@@ -1478,20 +1490,18 @@ impl Live {
             // Isolate this composition's reads from the provider's own events.
             let previous = live.application.observed.take();
             let cuts = live.application.cuts.take();
-            let height = live.application.height.take();
-            let (projection, attempt) = {
+            let ((projection, attempt), levels) = trail.levels_of(|| {
                 let loan =
                     SourceLoan::new(&self.application, self.core.space_id(), &live.application);
-                let projection = live.compose_projection(peer, &target, true, current, &trail);
+                let projection = live.compose_projection(peer, &target, true, current, trail);
                 exports.remote = loan.touched();
                 (projection, loan.attempt())
-            };
+            });
+            exports.levels = levels;
             let cuts = live.application.cuts.replace(cuts);
             cacheable &= !self.application.absorb_cuts(self.core.space_id(), cuts);
-            // Another path can read what this one had no count left for.
-            cacheable &= !trail.full();
-            exports.height = live.application.height.replace(height);
-            self.application.rise(exports.height);
+            // Another read can reach what this one left out.
+            cacheable &= !trail.full() && trail.holds(exports.levels);
             exports.sources = live.application.observed.replace(previous);
             if self.blocked_by(address.space, &attempt) {
                 return None;
@@ -1546,7 +1556,7 @@ impl Live {
                 &mut host.world,
                 &host.session,
                 labels,
-                &trail,
+                trail,
             )?;
             match result {
                 Ok(expiry) => nested.provider_expiry.include(expiry),
@@ -1555,7 +1565,6 @@ impl Live {
         } else if spread {
             let previous = live.application.observed.take();
             let cuts = live.application.cuts.take();
-            let height = live.application.height.take();
             let (result, attempt) = {
                 let loan =
                     SourceLoan::new(&self.application, self.core.space_id(), &live.application);
@@ -1568,15 +1577,13 @@ impl Live {
                     &mut host.world,
                     &host.session,
                     labels,
-                    &trail,
+                    trail,
                 );
                 exports.remote.append(&mut loan.touched());
                 (inherited, loan.attempt())
             };
             let cuts = live.application.cuts.replace(cuts);
             self.application.absorb_cuts(self.core.space_id(), cuts);
-            exports.height = exports.height.max(live.application.height.replace(height));
-            self.application.rise(exports.height);
             exports.dependencies_only = true;
             exports
                 .sources
@@ -1720,8 +1727,8 @@ const MAX_KEPT: usize = 256;
 /// state of its instance. A result beyond this is computed again for each path.
 const MAX_KEPT_BYTES: usize = 64 * 1024 * 1024;
 
-/// The levels of one page, the page included.
-const MAX_LEVELS: usize = 12;
+/// The levels of one read, its page included.
+const MAX_LEVELS: usize = 1 + MAX_DERIVATION_HOPS;
 
 /// The instances composed so far by this process.
 #[doc(hidden)]
@@ -1747,42 +1754,50 @@ struct Reach {
     /// The instances on the path to it that it refers to, directly or through
     /// others. Such a reference closes a cycle and has no value (XSPACE-59).
     cut: std::collections::BTreeSet<Space>,
-    /// The number of levels that it needs below its own.
-    height: usize,
-    /// Whether a reference had no level left.
-    full: bool,
 }
 
 /// A result that another path of the same read can use.
 struct Kept<T> {
-    depth: usize,
+    /// The levels that were open at its instance.
+    levels: usize,
+    /// The levels that it opened below them, and one more where an instance was
+    /// left out because none was free.
+    below: usize,
     reach: Reach,
     /// Empty if the instance could not be composed.
     composed: Option<T>,
 }
 
 impl<T> Kept<T> {
-    /// Whether a path with `levels` to the instance gives the same result. The
-    /// path has to cut the same references, for a cycle and for its depth.
-    fn holds(&self, levels: &[Space]) -> bool {
-        let depth = levels.len();
-        let Reach { met, cut, .. } = &self.reach;
-        (depth == self.depth || !self.reach.full && depth + self.reach.height <= MAX_LEVELS)
-            && cut.iter().all(|id| levels.contains(id))
-            && !levels.iter().any(|id| met.contains(id))
+    /// Whether `trail` leads to the same result. It has to leave out the same
+    /// references, those that close a cycle and those that have no level left.
+    fn holds(&self, trail: &Trail) -> bool {
+        let complete = self.levels + self.below <= MAX_LEVELS;
+        let Reach { met, cut } = &self.reach;
+        (trail.total() == self.levels || complete && trail.holds(self.below))
+            && cut.iter().all(|id| trail.levels.contains(id))
+            && !trail.levels.iter().any(|id| met.contains(id))
     }
 }
 
 /// Results by instance, and by whether the instance was composed alone.
 type KeptInstances<T> = RefCell<BTreeMap<(Space, bool), Vec<Kept<T>>>>;
 
-type Through = RefCell<BTreeMap<(PlanHash, std::collections::BTreeSet<ViewId>), bool>>;
+type Through = BTreeMap<(PlanHash, std::collections::BTreeSet<ViewId>), bool>;
 
-/// The levels from the root of a page to the instance being read or drawn. An
-/// application is on the level below its page and belongs to the same instance.
+/// The levels from a page or an event down to the instance being read or drawn.
+/// An application of a sub-pattern repeats its instance.
+///
+/// Every level needs a part of the stack of the thread that evaluates
+/// ([`EVALUATION_STACK_BYTES`](crate::launch::EVALUATION_STACK_BYTES)). XSPACE-59
+/// ends a trail at [`MAX_DERIVATION_HOPS`] levels below its page. A level counts
+/// the same whether an instance is drawn or read, here or in another space.
 #[derive(Clone)]
 pub(crate) struct Trail {
+    /// The levels since the last start, for the instances that close a cycle.
     levels: Vec<[u8; 32]>,
+    /// The levels of the windows and spaces around these.
+    above: usize,
     /// Whether it came here from another space.
     crossed: bool,
     /// Whether the reader of the last instance takes only values that do not
@@ -1790,16 +1805,26 @@ pub(crate) struct Trail {
     /// instance refers to are not composed for it. What it looks up and the
     /// instances of other spaces are.
     alone: bool,
-    /// Whether the views of a plan read through a reference.
-    through: std::rc::Rc<Through>,
-    indirect: std::rc::Rc<std::cell::Cell<usize>>,
+    used: std::rc::Rc<Used>,
     /// Compositions whose labels are in the dictionary of this read.
     kept: std::rc::Rc<KeptInstances<std::rc::Rc<Composed>>>,
+    /// What each composition since the last start that has not ended yet has met
+    /// so far.
+    reaches: std::rc::Rc<RefCell<Vec<Reach>>>,
+}
+
+/// What all paths of one read share.
+#[derive(Default)]
+struct Used {
+    /// The instances reached through another instance.
+    indirect: std::cell::Cell<usize>,
+    /// The most levels that were open, and one more where an instance was left
+    /// out because none was free.
+    levels: std::cell::Cell<usize>,
     /// The size of all results that this read has kept.
-    bytes: std::rc::Rc<std::cell::Cell<usize>>,
-    /// What each composition that has not ended yet has met so far, with the
-    /// number of levels to its instance.
-    reaches: std::rc::Rc<RefCell<Vec<(usize, Reach)>>>,
+    bytes: std::cell::Cell<usize>,
+    /// Whether the views of a plan read through a reference.
+    through: RefCell<Through>,
 }
 
 impl Trail {
@@ -1808,13 +1833,21 @@ impl Trail {
     pub fn outside() -> Self {
         Self {
             levels: vec![],
+            above: 0,
             crossed: false,
             alone: false,
-            through: Default::default(),
-            indirect: Default::default(),
+            used: Default::default(),
             kept: Default::default(),
-            bytes: Default::default(),
             reaches: Default::default(),
+        }
+    }
+
+    /// Starts outside every instance, below this trail.
+    pub fn detached(&self) -> Self {
+        Self {
+            above: self.total(),
+            used: self.used.clone(),
+            ..Self::outside()
         }
     }
 
@@ -1825,16 +1858,62 @@ impl Trail {
         }
     }
 
-    /// Starts at `instance`, as on its own page, and counts with this trail.
+    /// Starts at `instance` for a reader on another server, which has `above`
+    /// levels open.
+    pub fn under(above: usize, instance: [u8; 32]) -> Self {
+        Self {
+            above,
+            ..Self::new(instance)
+        }
+    }
+
+    /// Starts at `instance`, the last of this trail, as on its own page.
     pub fn restart(&self, instance: [u8; 32]) -> Self {
         Self {
             levels: vec![instance],
-            indirect: self.indirect.clone(),
-            bytes: self.bytes.clone(),
+            above: self.above + self.depth(),
+            used: self.used.clone(),
             ..Self::outside()
         }
     }
 
+    /// The levels that are open.
+    fn total(&self) -> usize {
+        self.above + self.levels.len()
+    }
+
+    /// The levels that are open above the last one.
+    pub fn outer(&self) -> usize {
+        self.total().saturating_sub(1)
+    }
+
+    /// How many more levels fit.
+    pub fn room(&self) -> usize {
+        MAX_LEVELS.saturating_sub(self.total())
+    }
+
+    /// Whether `below` more levels fit.
+    pub fn holds(&self, below: usize) -> bool {
+        below <= self.room()
+    }
+
+    /// Records that `below` more levels were open.
+    pub fn reach(&self, below: usize) {
+        let levels = &self.used.levels;
+        levels.set(levels.get().max(self.total() + below));
+    }
+
+    /// Runs `read`, and returns with its result how many levels it opened.
+    pub fn levels_of<T>(&self, read: impl FnOnce() -> T) -> (T, usize) {
+        let before = self.used.levels.replace(self.total());
+        let result = read();
+        let below = self.used.levels.get() - self.total();
+        self.used.levels.set(before);
+        self.reach(below);
+        (result, below)
+    }
+
+    /// The levels below the last start.
     pub fn depth(&self) -> usize {
         self.levels.len().saturating_sub(1)
     }
@@ -1850,13 +1929,13 @@ impl Trail {
     /// Goes to an instance as [`Self::enter`] does, but does not count it.
     fn follow(&self, instance: Space) -> Option<Self> {
         if self.levels.contains(&instance) {
-            self.record(|_, reach| {
+            self.record(|reach| {
                 reach.cut.insert(instance);
             });
             return None;
         }
         let next = self.below(instance)?;
-        self.record(|_, reach| {
+        self.record(|reach| {
             reach.met.insert(instance);
         });
         Some(next)
@@ -1870,31 +1949,27 @@ impl Trail {
         }
     }
 
-    /// Changes the record of the innermost composition that has not ended yet,
-    /// which also gets the number of levels to its instance.
-    fn record(&self, change: impl FnOnce(usize, &mut Reach)) {
-        if let Some((depth, reach)) = self.reaches.borrow_mut().last_mut() {
-            change(*depth, reach);
+    /// Changes the record of the innermost composition that has not ended yet.
+    fn record(&self, change: impl FnOnce(&mut Reach)) {
+        if let Some(reach) = self.reaches.borrow_mut().last_mut() {
+            change(reach);
         }
     }
 
-    /// Adds what the instance at the end of this path has met to the
-    /// composition that asked for it.
+    /// Adds what an instance has met to the composition that asked for it.
     fn pass_on(&self, reach: &Reach) {
-        self.record(|depth, outer| {
+        self.record(|outer| {
             outer.met.extend(&reach.met);
             outer.cut.extend(&reach.cut);
-            outer.height = outer.height.max(self.levels.len() + reach.height - depth);
-            outer.full |= reach.full;
         });
     }
 
     /// Counts the size of another kept result. Returns whether the read may keep it.
     fn hold(&self, bytes: usize) -> bool {
-        let total = self.bytes.get().saturating_add(bytes);
+        let total = self.used.bytes.get().saturating_add(bytes);
         let fits = total <= MAX_KEPT_BYTES;
         if fits {
-            self.bytes.set(total);
+            self.used.bytes.set(total);
         }
         fits
     }
@@ -1913,22 +1988,23 @@ impl Trail {
         let id = *self.levels.last()?;
         let key = (id, self.alone);
         let known = kept.borrow().get(&key).and_then(|kept| {
-            let mut same = kept.iter().filter(|kept| kept.holds(&self.levels));
+            let mut same = kept.iter().filter(|kept| kept.holds(self));
             let kept = same.find(|kept| kept.composed.as_ref().is_none_or(&usable))?;
-            Some((kept.composed.clone(), kept.reach.clone()))
+            Some((kept.composed.clone(), kept.reach.clone(), kept.below))
         });
-        if let Some((composed, reach)) = known {
+        if let Some((composed, reach, below)) = known {
             self.pass_on(&reach);
+            // It opens no level again, but its reader depends on them.
+            self.reach(below);
             return composed;
         }
         outer.count()?;
-        let depth = self.levels.len();
-        self.reaches.borrow_mut().push((depth, Reach::default()));
-        let composed = compose();
-        let (_, mut reach) = self.reaches.borrow_mut().pop()?;
+        self.reaches.borrow_mut().push(Reach::default());
+        let (composed, below) = self.levels_of(compose);
+        let mut reach = self.reaches.borrow_mut().pop()?;
         // A cycle that lies wholly below this instance, or that ends at it, is
         // cut in the same way on every path to it.
-        let Reach { met, cut, .. } = &mut reach;
+        let Reach { met, cut } = &mut reach;
         cut.retain(|cut| *cut != id && !met.contains(cut));
         self.pass_on(&reach);
         // Another path can read what this one had no count left for.
@@ -1937,7 +2013,8 @@ impl Trail {
             let kept = kept.entry(key).or_default();
             if kept.len() < MAX_KEPT && composed.as_ref().is_none_or(fits) {
                 kept.push(Kept {
-                    depth,
+                    levels: self.total(),
+                    below,
                     reach,
                     composed: composed.clone(),
                 });
@@ -1946,34 +2023,41 @@ impl Trail {
         composed
     }
 
-    /// Goes to an instance of another space, where the levels start again.
-    /// [`Worker::follows`] ends a cycle of spaces.
-    fn leave(&self, instance: [u8; 32]) -> Option<Self> {
+    /// Goes to an instance of another space, where the same identifier names
+    /// another instance. [`Worker::follows`] ends a cycle of spaces.
+    pub fn leave(&self, instance: [u8; 32]) -> Option<Self> {
         self.count()?;
-        Some(Self {
+        self.fits().then(|| Self {
+            levels: vec![instance],
             crossed: true,
-            ..self.restart(instance)
+            ..self.detached()
         })
     }
 
     fn count(&self) -> Option<()> {
         if self.crossed || self.depth() > 0 {
-            let count = self.indirect.get();
+            let count = self.used.indirect.get();
             if count >= MAX_INDIRECT {
                 if count == MAX_INDIRECT {
                     crate::exec_core::diagnostics::left_out(&self.levels[0], MAX_INDIRECT);
-                    self.indirect.set(count + 1);
+                    self.used.indirect.set(count + 1);
                 }
                 return None;
             }
-            self.indirect.set(count + 1);
+            self.used.indirect.set(count + 1);
         }
         Some(())
     }
 
+    /// Whether there is room for one more level.
+    fn fits(&self) -> bool {
+        self.reach(1);
+        self.holds(1)
+    }
+
     /// Whether the count can have left an instance out.
     fn full(&self) -> bool {
-        self.indirect.get() >= MAX_INDIRECT
+        self.used.indirect.get() >= MAX_INDIRECT
     }
 
     /// Goes to an application of the same instance.
@@ -1982,14 +2066,12 @@ impl Trail {
     }
 
     fn below(&self, instance: [u8; 32]) -> Option<Self> {
-        if self.depth() + 1 >= MAX_LEVELS {
-            self.record(|_, reach| reach.full = true);
+        if !self.fits() {
             return None;
         }
         let mut next = self.clone();
         next.alone = false;
         next.levels.push(instance);
-        self.record(|depth, reach| reach.height = reach.height.max(next.levels.len() - depth));
         Some(next)
     }
 }
@@ -2019,7 +2101,7 @@ impl Execution<'_> {
         let outputs = installed.plan.interface.outputs.iter();
         let views = outputs.filter(|(_, output)| taken(&output.name));
         let views: std::collections::BTreeSet<_> = views.map(|(&view, _)| view).collect();
-        let mut through = trail.through.borrow_mut();
+        let mut through = trail.used.through.borrow_mut();
         let key = (installed.hash, views);
         let reads = through.entry(key).or_insert_with_key(|(_, views)| {
             // An export that a pattern takes from an instance in its input is an
@@ -2085,7 +2167,7 @@ impl Execution<'_> {
 }
 
 #[test]
-fn a_trail_ends_at_a_cycle_at_twelve_levels_and_at_its_count() {
+fn a_trail_ends_at_a_cycle_at_its_levels_and_at_its_count() {
     let trail = Trail::new([0; 32]);
     assert!(trail.enter([0; 32]).is_none());
     let next = trail.enter([1; 32]).unwrap();
@@ -2093,14 +2175,17 @@ fn a_trail_ends_at_a_cycle_at_twelve_levels_and_at_its_count() {
     assert!(next.application().unwrap().enter([1; 32]).is_none());
 
     let mut deep = trail.clone();
-    for level in 1..12 {
+    for level in 1..=MAX_DERIVATION_HOPS as u8 {
+        assert!(deep.holds(1));
         deep = deep.enter([level; 32]).unwrap();
     }
-    assert!(deep.enter([12; 32]).is_none());
+    assert!(!deep.holds(1));
+    assert!(deep.enter([99; 32]).is_none());
     assert!(deep.application().is_none());
+    assert!(deep.leave([99; 32]).is_none());
 
     // Instances that the page itself refers to are not counted.
-    trail.indirect.set(MAX_INDIRECT - 1);
+    trail.used.indirect.set(MAX_INDIRECT - 1);
     assert!(next.enter([2; 32]).is_some());
     assert!(next.enter([2; 32]).is_none());
     assert!(next.restart([2; 32]).enter([3; 32]).is_some());
@@ -2130,11 +2215,12 @@ fn a_read_keeps_a_result_only_if_it_fits() {
     assert!(!trail.hold(1));
 }
 
-/// Reads instance 0 of instances that refer to each other as `edges` say. The
-/// text of an instance holds the texts of those it refers to, with `-` for each
-/// that it has no value of. Returns the text and the number of compositions.
+/// Reads instance 0 of instances that refer to each other as `edges` say, with
+/// `above` levels open. The text of an instance holds the texts of those it
+/// refers to, with `-` for each that it has no value of. Returns the text with
+/// the levels that the read opened, and the number of compositions.
 #[cfg(test)]
-fn read_text(edges: &[(u8, u8)], reuse: bool) -> (std::rc::Rc<str>, usize) {
+fn read_text(edges: &[(u8, u8)], above: usize, reuse: bool) -> ((std::rc::Rc<str>, usize), usize) {
     type Texts = KeptInstances<std::rc::Rc<str>>;
     struct Read<'a> {
         edges: &'a [(u8, u8)],
@@ -2165,7 +2251,9 @@ fn read_text(edges: &[(u8, u8)], reuse: bool) -> (std::rc::Rc<str>, usize) {
         kept: reuse.then(Texts::default),
         count: Default::default(),
     };
-    (text(&read, 0, &Trail::new([0; 32])), read.count.get())
+    let trail = Trail::under(above, [0; 32]);
+    let found = trail.levels_of(|| text(&read, 0, &trail));
+    (found, read.count.get())
 }
 
 #[test]
@@ -2177,13 +2265,18 @@ fn a_kept_composition_is_what_its_path_would_have_read() {
         let chosen = edges.iter().enumerate();
         let chosen = chosen.filter(|(n, _)| graph >> n & 1 == 1);
         let graph = chosen.map(|(_, &edge)| edge).collect::<Vec<_>>();
-        let (kept, fresh) = (read_text(&graph, true), read_text(&graph, false));
-        assert_eq!(kept.0, fresh.0, "{graph:?}");
-        assert!(kept.1 <= fresh.1);
+        // All levels are free, or two below the first instance.
+        for above in [0, MAX_LEVELS - 3] {
+            let read = |reuse| read_text(&graph, above, reuse);
+            let (kept, fresh) = (read(true), read(false));
+            assert_eq!(kept.0, fresh.0, "{above} {graph:?}");
+            assert!(kept.1 <= fresh.1);
+        }
     }
 
     // Each instance refers to the next ones, past the last level. A cycle at
     // the end is cut in a different place for each path that enters it.
+    let above = 5;
     for (count, skip, cycle) in [(16, 2, false), (14, 3, false), (14, 2, true)] {
         let mut graph = vec![];
         for from in 0..count {
@@ -2193,7 +2286,8 @@ fn a_kept_composition_is_what_its_path_would_have_read() {
         if cycle {
             graph.extend([(count - 1, count - 4), (5, 3)]);
         }
-        let (kept, fresh) = (read_text(&graph, true), read_text(&graph, false));
+        let read = |reuse| read_text(&graph, above, reuse);
+        let (kept, fresh) = (read(true), read(false));
         assert!(fresh.1 < MAX_INDIRECT, "{}", fresh.1);
         assert_eq!(kept.0, fresh.0, "{graph:?}");
         assert!(kept.1 * 2 < fresh.1, "{} of {}", kept.1, fresh.1);
@@ -2201,7 +2295,7 @@ fn a_kept_composition_is_what_its_path_would_have_read() {
 
     // Notes that each read all later ones.
     let graph = (0..14).flat_map(|from| (from + 1..14).map(move |to| (from, to)));
-    let (_, count) = read_text(&graph.collect::<Vec<_>>(), true);
+    let (_, count) = read_text(&graph.collect::<Vec<_>>(), above, true);
     assert!(count <= 14 * MAX_LEVELS, "{count}");
 }
 
@@ -2215,12 +2309,125 @@ fn a_trail_starts_outside_and_counts_on_in_another_space() {
     let away = page.enter([1; 32]).unwrap().leave([2; 32]).unwrap();
     assert_eq!(away.depth(), 0);
     assert!(away.enter([2; 32]).is_none());
-    away.indirect.set(MAX_INDIRECT - 1);
+    away.used.indirect.set(MAX_INDIRECT - 1);
     assert!(!away.full());
     assert!(away.enter([1; 32]).is_some());
     assert!(away.full());
     assert!(away.enter([1; 32]).is_none());
     assert!(away.leave([3; 32]).is_none());
+
+    // A part of the page starts outside again, with the same count.
+    let part = away.detached().enter([0; 32]).unwrap();
+    assert!(part.enter([1; 32]).unwrap().enter([2; 32]).is_none());
+}
+
+#[test]
+fn a_trail_counts_a_window_and_a_space_as_any_other_level() {
+    let read = Trail::new([0; 32]).enter([1; 32]).unwrap();
+    assert_eq!(read.total(), 2);
+    assert_eq!(read.restart([1; 32]).total(), 2);
+    assert_eq!(read.application().unwrap().total(), 3);
+    assert_eq!(read.leave([0; 32]).unwrap().total(), 3);
+    assert_eq!(read.detached().enter([0; 32]).unwrap().total(), 3);
+    assert_eq!(Trail::under(2, [0; 32]).total(), 3);
+
+    let steps: [fn(&Trail, u8) -> Option<Trail>; 4] = [
+        |trail, id| trail.enter([id; 32]),
+        |trail, id| Some(trail.enter([id; 32])?.restart([id; 32])),
+        |trail, id| trail.leave([id; 32]),
+        |trail, _| trail.application(),
+    ];
+    for step in steps {
+        let mut trail = Trail::new([0; 32]);
+        for id in 1..=MAX_DERIVATION_HOPS as u8 {
+            trail = step(&trail, id).unwrap();
+        }
+        assert!(step(&trail, 99).is_none());
+    }
+}
+
+#[test]
+fn a_read_reports_the_levels_that_it_opened() {
+    let page = Trail::new([0; 32]);
+    let open = |trail: &Trail, id| trail.leave([id; 32]).unwrap();
+    let ((), below) = page.levels_of(|| {
+        let ((), below) = open(&page, 1).levels_of(|| {});
+        assert_eq!(below, 0);
+        open(&open(&page, 2), 3);
+    });
+    assert_eq!(below, 2);
+    assert!(page.holds(below));
+
+    // One more level says that an instance was left out.
+    let last = Trail::under(MAX_DERIVATION_HOPS, [0; 32]);
+    assert_eq!(last.levels_of(|| last.enter([1; 32]).is_none()), (true, 1));
+    assert!(!last.holds(1));
+}
+
+#[test]
+fn a_reader_that_takes_no_referenced_value_says_nothing_about_the_next_instance() {
+    let mut trail = Trail::new([0; 32]).enter([1; 32]).unwrap();
+    trail.alone = true;
+    let below = [
+        trail.enter([2; 32]),
+        trail.leave([2; 32]),
+        trail.application(),
+        Some(trail.restart([1; 32])),
+        Some(trail.detached()),
+    ];
+    assert!(below.iter().flatten().all(|next| !next.alone));
+    assert_eq!(below.iter().flatten().count(), 5);
+}
+
+/// Why a reader gets no value of a member. `Error` also tells it from a member that
+/// its reader may not have.
+fn absent(
+    label: commonfabric_core_kernel::TimedLabel,
+    reason: UnavailableReason,
+) -> commonfabric_core_exec::Datum {
+    let status = match reason {
+        UnavailableReason::Syncing | UnavailableReason::Error => Value::Reason(reason),
+        _ => Value::Bool(true),
+    };
+    commonfabric_core_exec::Datum::new(status, label)
+}
+
+/// Makes one member unavailable to its reader.
+pub(crate) fn unavailable_member(
+    world: &mut World,
+    slot: (
+        Id,
+        InterfaceId,
+        Option<commonfabric_core_ir::plan::ExportFieldId>,
+    ),
+    label: commonfabric_core_kernel::TimedLabel,
+    reason: UnavailableReason,
+) {
+    world.member_values.remove(&slot);
+    world.plain_members.remove(&slot);
+    world.member_unavailable.insert(slot, absent(label, reason));
+}
+
+/// Makes the fields and queries unavailable that a reference takes from an
+/// instance that declares them. The other members of the reference stay.
+pub(crate) fn unavailable_members(
+    world: &mut World,
+    (id, interface): (Id, InterfaceId),
+    selected: &MemberSelection,
+    label: &commonfabric_core_kernel::TimedLabel,
+    reason: UnavailableReason,
+) {
+    for &field in &selected.fields {
+        unavailable_member(world, (id, interface, Some(field)), label.clone(), reason);
+    }
+    if selected.queries.is_empty() {
+        return;
+    }
+    let sources = world.member_queries.entry((id, interface)).or_default();
+    for &query in &selected.queries {
+        let member = commonfabric_core_exec::eval::member::Member::Method(query);
+        sources.insert(member, Err(absent(label.clone(), reason)));
+    }
 }
 
 /// Adds the label of the inputs that led to an instance to the label that its
@@ -2242,11 +2449,6 @@ pub(crate) fn unavailable_instance(
     audience: commonfabric_core_kernel::TimedLabel,
     reason: UnavailableReason,
 ) {
-    let missing = match reason {
-        UnavailableReason::Syncing | UnavailableReason::Error => Value::Reason(reason),
-        _ => Value::Bool(true),
-    };
-    let missing = commonfabric_core_exec::Datum::new(missing, audience);
     world.member_queries.remove(&(id, interface));
     world.member_arrays.retain(|_, source| !matches!(source, commonfabric_core_exec::runtime::ArraySource::Member(handle, contract, ..) if (*handle, *contract) == (id,interface)));
     for export in std::iter::once(None).chain(
@@ -2256,11 +2458,26 @@ pub(crate) fn unavailable_instance(
             .copied()
             .map(Some),
     ) {
-        let slot = (id, interface, export);
-        world.member_values.remove(&slot);
-        world.plain_members.remove(&slot);
-        world.member_unavailable.insert(slot, missing.clone());
+        unavailable_member(world, (id, interface, export), audience.clone(), reason);
     }
+}
+
+/// Says that a trail ends before an instance (XSPACE-59). The instance has the
+/// reason `Error`, as any other computation that cannot finish. `Refused` would
+/// say that its reader may not have it.
+#[derive(Debug)]
+pub(in crate::directory) struct Ended;
+
+impl std::fmt::Display for Ended {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("A reference closes a cycle or goes too deep")
+    }
+}
+
+impl std::error::Error for Ended {}
+
+fn ended<T>() -> Option<HostResult<T>> {
+    Some(Err(Ended.into()))
 }
 
 impl Live {
@@ -2274,6 +2491,7 @@ impl Live {
     ) -> Result<T, UnavailableReason> {
         match projected {
             Some(Ok(value)) => return Ok(value),
+            Some(Err(error)) if error.is::<Ended>() => return Err(UnavailableReason::Error),
             Some(Err(error)) => {
                 if let Some(unfit) = error.downcast_ref() {
                     crate::exec_core::diagnostics::unfit(unfit);
@@ -2705,15 +2923,16 @@ impl Live {
                                 trail,
                             );
                             let Some(projection) = projection else {
+                                let reference = (id, interface);
                                 let reason = UnavailableReason::Error;
-                                let world = &mut host.world;
-                                let known = audience.clone();
-                                unavailable_instance(world, &d.plan, id, interface, known, reason);
-                                let labels = &mut current.labels;
-                                program
-                                    .external_arguments(id, interface, labels, world)
-                                    .ok()?;
-                                continue 'edges;
+                                unavailable_members(
+                                    &mut host.world,
+                                    reference,
+                                    &fields,
+                                    &audience,
+                                    reason,
+                                );
+                                continue;
                             };
                             current.provider_expiry.include(projection.expiry);
                             current.dependencies.extend(&projection.dependencies);
@@ -5604,27 +5823,25 @@ export default Page;
         client.set_busy_retry(Some(BusyRetry::default()));
         let reply = client.replay([63; 32]).await?;
         assert_eq!(reply["status"], "committed", "{reply}");
-        // XSPACE-59. At the hop limit the shelf's own edge is cut, with the
+        // XSPACE-59. An edge back into a space of the path is cut, with the
         // shelf's exports prepared or not. This view stays open when it is.
         let guarded = exchange(&mut socket, subscribe("available", false, 3)).await;
         assert_eq!(titles(guarded), ["Empty", "Empty"]);
         let mut consumer = shared.turn(space(&book)?).await.unwrap();
         consumer.slot.update(|mut live| {
-            let limit = super::super::wave::MAX_DERIVATION_HOPS;
-            for (hops, warm, cut) in [
-                (limit - 2, true, vec![]),
-                (limit - 1, true, vec![leaf]),
-                (limit - 1, false, vec![leaf]),
-                (limit - 2, true, vec![]),
+            for (path, warm, cut) in [
+                (vec![[1; 32]], true, vec![]),
+                (vec![leaf], true, vec![leaf]),
+                (vec![leaf], false, vec![leaf]),
+                (vec![[1; 32]], true, vec![]),
             ] {
                 if !warm {
                     live.application.foreign.get_mut().clear();
                 }
-                let path = (0..hops).map(|n| [n as u8; 32]).collect();
-                live.application.held.replace(path);
+                live.application.held.replace(path.clone());
                 live = live.refresh_home([shelf].into(), &shared.policy)?;
                 let cuts = live.application.cuts.take();
-                assert_eq!(Vec::from_iter(cuts), cut, "{hops} {warm}");
+                assert_eq!(Vec::from_iter(cuts), cut, "{path:?} {warm}");
                 assert!(live.application.observed.get_mut().contains_key(&shelf));
                 shared.finish_sources(&mut live)?;
             }

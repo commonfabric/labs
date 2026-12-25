@@ -508,10 +508,7 @@ pub struct World {
     /// Reader-scoped targets for parameterized queries. The client receives
     /// the projected result, never a provider's private execution frame.
     #[cfg(not(target_arch = "wasm32"))]
-    pub member_queries: PlanTable<
-        (Id, InterfaceId),
-        PlanTable<crate::eval::member::Member, Rc<crate::eval::member::QuerySource>>,
-    >,
+    pub member_queries: PlanTable<(Id, InterfaceId), crate::eval::member::QuerySources>,
     /// Bind a list input to the same projected value as a direct field read.
     #[cfg(not(target_arch = "wasm32"))]
     pub member_arrays: PlanTable<InputId, ArraySource>,

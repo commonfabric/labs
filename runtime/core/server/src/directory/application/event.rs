@@ -2828,6 +2828,8 @@ impl Execution<'_> {
                     world,
                     positions.space,
                 );
+                // An event can name the instance that it is sent to.
+                let trail = Trail::outside();
                 for &(id, interface) in edges.union(&wishes) {
                     // A page names an instance of another space by the handle
                     // that this space stored for it.
@@ -2857,8 +2859,7 @@ impl Execution<'_> {
                             (id, interface, &mut audience),
                             target,
                             (&mut labels, &mut Default::default()),
-                            // An event can name the instance that it is sent to.
-                            &Trail::outside(),
+                            &trail,
                         )
                         // An argument does not say that its instance is protected.
                         // A handler could store it where others can read it.

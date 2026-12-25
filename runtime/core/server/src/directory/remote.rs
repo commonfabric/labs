@@ -63,17 +63,21 @@ pub struct ImageKey {
     /// The spaces the derivation crossed on its way to `space`, from its first
     /// consumer to the space that reads (XSPACE-59).
     pub path: Arc<[SpaceId]>,
+    /// How many levels the derivation has open above the instance. Its source
+    /// can open what is left of them.
+    pub open_levels: u8,
 }
 
 impl ImageKey {
     /// Names `peer`'s image of `target` through one interface of `reader`,
-    /// at the end of `path`.
+    /// at the end of `path` and below `open_levels` others.
     pub(super) fn new(
         peer: &Peer,
         target: ExternalInstance,
         reader: &VerifiedPlan,
         interface: InterfaceId,
         path: Vec<SpaceId>,
+        open_levels: usize,
     ) -> Option<Self> {
         let required = &reader.interface.requires.get(&interface)?.outputs;
         let exports = required
@@ -88,6 +92,7 @@ impl ImageKey {
             authority: peer.verified.read_authority().ok()?,
             exports: Arc::new(exports),
             path: path.into(),
+            open_levels: open_levels.try_into().ok()?,
         })
     }
 
@@ -118,8 +123,8 @@ pub struct ExportImage {
     pub members: Option<Vec<SpaceMember>>,
     /// The cuts of other spaces that the exports were computed from.
     pub sources: Vec<RemoteBasisEntry>,
-    /// The number of edges on the longest path the provider followed.
-    pub hops: usize,
+    /// The most levels that the provider had open below the instance.
+    pub levels: usize,
 }
 
 impl ExportImage {

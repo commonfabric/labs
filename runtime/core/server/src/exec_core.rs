@@ -61,6 +61,8 @@ pub(crate) trait DirectoryLinks: Send + Sync {
         // Whether the result only reaches viewers. A handler gets a remote
         // reference without its values.
         _display: bool,
+        // The levels from the page to the reader.
+        _trail: &Trail,
     ) -> HostResult<
         Result<
             (
@@ -90,7 +92,7 @@ pub use world::Worlds;
 use crate::{
     HostResult,
     auth::did,
-    directory::application::ProviderExpiry,
+    directory::application::{ProviderExpiry, Trail},
     http::PlanAssets,
     plans::verified::{Declared, SpacePlans, declared},
     protocol::{
@@ -1171,6 +1173,7 @@ impl BrowserBindings {
             self.root.as_ref().ok_or("Missing image")?,
             Some(overlay),
         )?;
+        let trail = Trail::new(policy.instance);
         let direct = self.compose_inputs(
             &mut guard,
             actor,
@@ -1182,7 +1185,7 @@ impl BrowserBindings {
                 crate::describe::visible_in(overlay.durable_snapshot(), actor.principal, labels, id)
             },
             None,
-            0,
+            &trail,
         )?;
         let projection = &mut *guard;
         self.roots
@@ -1310,6 +1313,7 @@ impl BrowserBindings {
             // The caller can pass a handle that only an unread wish resolves.
             &|_| true,
             None,
+            &trail,
         )?;
         // The sender has to look again before it acts on a row that the run of
         // an earlier event did not create where the sender expected it.
