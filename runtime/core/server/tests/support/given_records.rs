@@ -44,15 +44,16 @@ async fn a_part_shows_the_record_that_its_page_gives() {
     tab.follow("Page", vec!["part second", "made first"]).await;
 }
 
-/// Offers a record with a field that only its writer may read.
+/// Offers a record with a field that only one person may read after `hide`.
 const ROOT: &str = r#"
 import {pattern,handler,type PatternState,type Default,type Confidential,type CurrentPrincipal} from "@commonfabric/pattern-language";
 type Mine = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
 interface Item {text:string;hidden:Confidential<string,Mine>}
 type State = {items:Default<Item[],[]>};
-const write = handler<{text:string},State>(({text},s)=>{s.items.push({text,hidden:"private"});});
+const write = handler<{text:string},State>(({text},s)=>{s.items.push({text,hidden:"nothing"});});
+const hide = handler<{text:Confidential<string,Mine>},State>(({text},s)=>{for (const item of s.items) item.hidden=text;});
 export const Root = pattern((s:PatternState<State>)=>({
-    write:write(s),item:s.items.map(({text,hidden})=>({text,hidden})).at(-1)
+    write:write(s),hide:hide(s),item:s.items.map(({text,hidden})=>({text,hidden})).at(-1)
 }));
 "#;
 
@@ -88,7 +89,8 @@ async fn a_part_follows_a_wished_record_that_its_viewer_may_read() {
     let lock = pattern(&mut owner, space, WISHING, 20).await;
     let app = instance(&mut owner, space, &lock, 21, &[]).await;
     let text = |text: &str| vec![("text", Argument::Text(text.into()))];
-    call(&mut owner, root, "write", 29, text("open")).await;
+    call(&mut owner, root, "write", 28, text("open")).await;
+    call(&mut owner, root, "hide", 29, text("private")).await;
     let mut tabs = vec![];
     for (signer, reads) in [(1, true), (2, false)] {
         let url = format!("ws://{}/ws", server.addr);
