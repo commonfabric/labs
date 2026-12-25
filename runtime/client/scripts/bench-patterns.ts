@@ -31,7 +31,7 @@ const steps = ["compile", "check", "install"] as const;
 type Step = typeof steps[number];
 
 /** Runs a program and returns what it prints. */
-async function output(command: string, args: string[]): Promise<string> {
+export async function output(command: string, args: string[]): Promise<string> {
   const result = await new Deno.Command(command, { args }).output();
   const decoder = new TextDecoder();
   const text = decoder.decode(result.stdout);

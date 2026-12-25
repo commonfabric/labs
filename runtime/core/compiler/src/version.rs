@@ -49,6 +49,8 @@ const PLAN_CHANGES: &[&str] = &[
     "A name in the lock keeps every character of an identifier.",
     "A handler can add to one list in several places.",
     "A plan states the names of the arguments of its verbs and of the verbs it calls.",
+    "A handler can `push` to a list that it takes from its state by name.",
+    "A function can end with an assignment, and with a call that gives no value.",
     "An event arrow passes values that the event sends by their own names. [refused]",
     "A press sends its place in the element, and a pointer no longer its place in the window. [refused]",
 ];

@@ -524,7 +524,7 @@ pub(super) fn a_reviewed_press_discloses_each_column_that_it_sends() {
     disclose(&mut button, [HoleId(0)]);
     set_buttons(&mut plan, &button, 1, hole.clone());
     verify_plan(&plan).unwrap();
-    mutation(&plan, UndisclosedArgument, |plan| {
+    mutation(&plan, UndisclosedArgument(TEMPLATE, 0), |plan| {
         set_buttons(plan, &hidden, 1, hole);
     });
 }
