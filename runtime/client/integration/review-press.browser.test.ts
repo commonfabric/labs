@@ -564,6 +564,10 @@ const cases: Record<string, (press: Press, page: Page) => Promise<void>> = {
     await press.wait(100);
     await press.click("form > button");
     await press.expect(changed);
+    // A new text of the person needs no wait after such a change.
+    await page.locator("form > input").fill("60 euros");
+    await pay.press("Enter");
+    await press.expect({ pressed: ["60 euros Ben"] });
   },
 
   async "a fade that has not ended"(press, page) {

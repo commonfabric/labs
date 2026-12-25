@@ -1037,11 +1037,7 @@ export class Renderer {
             ),
             changedAt: review.discloses.reduce(
               (last, id) =>
-                mounted.holes.get(id)!.reduce(
-                  (last, { replacedAt = -Infinity }) =>
-                    Math.max(last, replacedAt),
-                  Math.max(last, mounted.changedAt.get(id) ?? -Infinity),
-                ),
+                Math.max(last, this.#changedAt(mounted, id, element)),
               -Infinity,
             ),
           })));
@@ -1345,6 +1341,21 @@ export class Renderer {
     const [edited] = this.#entries(mounted, [hole], pressed);
     if (!edited) return mounted.shown.get(hole);
     return this.#text(edited);
+  }
+
+  /**
+   * Returns when the value that the page shows for a hole changed last, other
+   * than by what the person typed just now.
+   */
+  #changedAt(mounted: Mounted, hole: HoleId, pressed: DomNode): number {
+    const [edited] = this.#entries(mounted, [hole], pressed);
+    if (edited && this.#presses?.isTyped(String(this.#text(edited)).trim())) {
+      return -Infinity;
+    }
+    return mounted.holes.get(hole)!.reduce(
+      (last, { replacedAt = -Infinity }) => Math.max(last, replacedAt),
+      mounted.changedAt.get(hole) ?? -Infinity,
+    );
   }
 
   /** Returns the text that a control shows, which a person can have entered. */
