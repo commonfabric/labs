@@ -1363,12 +1363,27 @@ fn a_directory_refuses_an_installation_without_its_program_unless_it_was_removed
     Ok(())
 }
 
-/// The notice of a value that is not kept goes only with a committed outcome
-/// (CALL-31), so a receiver who may not learn the outcome does not learn that.
+/// The notice of a value that is not kept goes only with a committed outcome,
+/// and only to a receiver who may read the row (CALL-31).
 #[test]
 fn a_withheld_outcome_does_not_say_that_a_value_is_not_kept() -> HostResult<()> {
     let dir = tempfile::tempdir()?;
-    let (mut core, store, _, actor, request) = prepared_scan(dir.path());
+    let (mut core, mut store, _, actor, request) = prepared_scan(dir.path());
+    let plan = fixture();
+    let relation = key(&plan, REL);
+    let sender = PrincipalId([4; 32]);
+    let member = commonfabric_core_store::members::Subject::Principal(sender);
+    store.set_member(member, Some(Role::Sender))?;
+    let indexes = store.indexes(relation)?;
+    let row = [5; 32];
+    store.write(|w| {
+        let mut row = empty(row, actor.principal.0, 0, &indexes);
+        row.version = 1;
+        row.fields.insert(0, Stored::Int(42));
+        row.fields.insert(1, Stored::Text(vec![b'a']));
+        w.upsert(relation, &row)?;
+        Ok(())
+    })?;
     let target = |instance| {
         commonfabric_core_store::events::EventTarget {
             instance,
@@ -1377,8 +1392,14 @@ fn a_withheld_outcome_does_not_say_that_a_value_is_not_kept() -> HostResult<()> 
         }
         .encode()
     };
+    let lost = |field, row| NotKept::Field {
+        plan: [1; 32],
+        relation: REL.0,
+        field,
+        row,
+    };
     let instance: [u8; 32] = request.instance.as_slice().try_into()?;
-    let deliver = |core: &ExecSpaceCore, target: &[u8]| -> HostResult<call::Outcome> {
+    let deliver = |core: &ExecSpaceCore, target: &[u8], receiver| -> HostResult<call::Outcome> {
         let mut receipt = call::Outcome {
             event: Some(vec![1; 32]),
             request: None,
@@ -1388,20 +1409,22 @@ fn a_withheld_outcome_does_not_say_that_a_value_is_not_kept() -> HostResult<()> 
                 result: Shown::Value(Stored::Unit),
                 minted: vec![],
             },
-            not_kept: true,
+            not_kept: vec![lost(98, [6; 32]), lost(99, row), lost(99, row)],
             observation: None,
         };
-        Receipts::detached(&store, core)?.deliver_to(
-            &store,
-            actor.principal,
-            target,
-            &mut receipt,
-        )?;
+        Receipts::detached(&store, core)?.deliver_to(&store, receiver, target, &mut receipt)?;
         Ok(receipt)
     };
-    assert!(deliver(&core, &target(instance))?.not_kept);
+    // The first row is not there. The two others are one place.
+    let shown = deliver(&core, &target(instance), actor.principal)?;
+    assert_eq!(shown.not_kept, [lost(99, row)]);
+    // The row's label does not name the sender, who may still learn that the
+    // event committed.
+    let shown = deliver(&core, &target(instance), sender)?;
+    assert!(matches!(shown.disposition, Disposition::Committed { .. }));
+    assert_eq!(shown.not_kept, []);
 
-    let mut withheld = vec![deliver(&core, &target([9; 32]))?];
+    let mut withheld = vec![deliver(&core, &target([9; 32]), actor.principal)?];
     let guarded = target(instance);
     let missing = Observation {
         policy: None,
@@ -1412,10 +1435,10 @@ fn a_withheld_outcome_does_not_say_that_a_value_is_not_kept() -> HostResult<()> 
         ..Default::default()
     };
     core.set_outcome_policy(commonfabric_core_ir::bundle::content_hash(&guarded), policy);
-    withheld.push(deliver(&core, &guarded)?);
+    withheld.push(deliver(&core, &guarded, actor.principal)?);
     for receipt in withheld {
         assert_eq!(receipt.disposition, Disposition::Undisclosed);
-        assert!(!receipt.not_kept);
+        assert_eq!(receipt.not_kept, []);
     }
     Ok(())
 }

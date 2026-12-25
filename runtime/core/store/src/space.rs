@@ -229,7 +229,7 @@ impl Sequencer<'_> {
                 };
                 logged.outcome = EventOutcome::Invocation {
                     receipt: Box::new(RecordedOutcome {
-                        not_kept: false,
+                        not_kept: vec![],
                         observation: None,
                         event: Some(key.clone()),
                         request: None,

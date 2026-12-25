@@ -3,19 +3,28 @@
  * until a later one succeeds.
  */
 
-import type { EventOutcome } from "@commonfabric/client/protocol";
+import type { EventOutcome, NotKept } from "@commonfabric/client/protocol";
 
 /** What the message needs of its element. */
 type Alert = Pick<Element, "remove" | "setAttribute" | "textContent">;
 
-/** Says no more than that: neither the field nor the value. */
-export const NOT_KEPT =
-  "Something you entered or changed here is not kept. This card runs an earlier version of its pattern.";
-
 /** What the message needs to know of an outcome. */
 type Settled = Pick<EventOutcome, "clientEventId" | "kind"> & {
-  readonly notKept?: true;
+  readonly notKept?: NotKept;
 };
+
+/** Names the fields that the server named, and never the values. */
+function notKeptMessage({ fields, others }: NotKept): string {
+  const lost = fields.map((field) => `"${field}"`);
+  if (others) lost.push("something else you entered or changed here");
+  const last = lost.pop();
+  const what = !fields.length
+    ? "Something you entered or changed here is"
+    : lost.length
+    ? `${lost.join(", ")} and ${last} are`
+    : `${last} is`;
+  return `${what} not kept. This card runs an earlier version of its pattern.`;
+}
 
 /** The message about the last action that failed, above the view it belongs to. */
 export class RefusalNotice<A extends Alert> {
@@ -55,7 +64,7 @@ export class RefusalNotice<A extends Alert> {
     if (outcome.kind === "busy") return;
     const madeAt = this.#made.get(outcome.clientEventId);
     this.#made.delete(outcome.clientEventId);
-    if (outcome.notKept) return this.show(NOT_KEPT);
+    if (outcome.notKept) return this.show(notKeptMessage(outcome.notKept));
     if (outcome.kind !== "committed" || madeAt === undefined) return;
     if (madeAt > this.#shownAt) this.remove();
   }

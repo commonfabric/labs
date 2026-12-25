@@ -260,7 +260,7 @@ impl Live {
                 EventOverlay::new(EventOutcome::Invocation {
                     applied: true,
                     receipt: Box::new(crate::protocol::call::Outcome {
-                        not_kept: false,
+                        not_kept: vec![],
                         observation: None,
                         generation: self.generation,
                         event: Some(m.client_event_id.clone()),

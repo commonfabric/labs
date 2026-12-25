@@ -1380,7 +1380,7 @@ impl Outcome {
             Self::PlanChanged => Disposition::PlanChanged,
         };
         call::Response::Settled(call::Outcome {
-            not_kept: false,
+            not_kept: vec![],
             observation: None,
             event: None,
             request: None,

@@ -214,7 +214,7 @@ event that creates an instance is refused with `unavailable`. The instances that
 exist keep their version of the pattern and go on working. A row that one of
 them adds has the default of each field that its version lacks. What a person
 enters there for a field that you removed is not kept, and the page says so to
-that person above the instance's view. Two things can fail in them. They cannot
+that person above the instance's view, with the name of the field. Two things can fail in them. They cannot
 add a row if a field that their version lacks has no default, or one whose
 readers depend on the person. A value that they show from a field that you
 removed is not available if that field had no such default. Creation is also

@@ -12,15 +12,20 @@ use crate::{
     describe::verb_role,
     directory::{
         CreationPolicy, SpaceId,
+        plan_files::may_fetch_source,
         routing::{Publication, RuleWriter},
         views::InstancePlan,
     },
     exec_core::{ExecSpaceCore, Retry},
     lifecycle::now,
     plans::verified::{SpacePlans, declared},
-    protocol::{Disposition, EventMessage, Outcome, ReasonClass, SettledState, call},
+    protocol::{
+        Disposition, EventMessage, Outcome, ReasonClass, SettledState,
+        call::{self, NotKept},
+    },
     queue::rejected,
 };
+use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
     Datum, Value,
     client::{self, BrowserSession},
@@ -713,6 +718,7 @@ impl Live {
         for ((peer, message), reply) in calls.iter().zip(&mut replies) {
             self.application
                 .filter_receipt(self.core.store(), peer, message, reply)?;
+            self.name_lost_fields(peer, reply)?;
         }
         Ok((self, replies, changed))
     }
@@ -829,7 +835,7 @@ impl Live {
             };
             controls.lock().expect("branch controls").write(edits, None);
             let outcome = Outcome::Receipt(Box::new(call::Outcome {
-                not_kept: false,
+                not_kept: vec![],
                 observation: peer.verified.entry(Default::default()).map(Box::new),
                 generation: self.generation,
                 event: Some(message.client_event_id.clone()),
@@ -1543,10 +1549,11 @@ impl Live {
                         if applied {
                             // The answer to a paired edit is read from the log,
                             // which does not keep this notice (CALL-31).
-                            receipt.not_kept |= outcomes.iter().any(|(_, outcome)| {
-                                matches!(outcome,
-                                    EventOutcome::Invocation { receipt, .. } if receipt.not_kept)
-                            });
+                            for (_, outcome) in &outcomes {
+                                if let EventOutcome::Invocation { receipt: edit, .. } = outcome {
+                                    receipt.not_kept.extend_from_slice(&edit.not_kept);
+                                }
+                            }
                             if let Some(flags) = session_columns
                                 && !flags.is_empty()
                             {
@@ -1642,6 +1649,7 @@ impl Live {
         }
         self.application
             .filter_receipt(self.core.store(), peer, message, &mut outcome)?;
+        self.name_lost_fields(peer, &mut outcome)?;
         if opened {
             self.open_reply(peer, &mut outcome);
         }
@@ -1723,6 +1731,47 @@ impl Live {
             client_event_id: edit.client_event_id,
             kind,
         }))
+    }
+
+    /// Names the fields whose value the event lost, for a session that may
+    /// fetch the source with these names now (LABEL-96). Any other session
+    /// learns only that a value is not kept (CALL-31).
+    fn name_lost_fields(&self, peer: &Peer, outcome: &mut Outcome) -> HostResult<()> {
+        let Outcome::Receipt(receipt) = outcome else {
+            return Ok(());
+        };
+        let mut locks = BTreeMap::new();
+        for lost in &mut receipt.not_kept {
+            let NotKept::Field {
+                plan,
+                relation,
+                field,
+                ..
+            } = *lost
+            else {
+                continue;
+            };
+            let lock =
+                match locks.entry(plan) {
+                    std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(e) => {
+                        let hash = PlanHash(plan);
+                        let bytes = if may_fetch_source(self, peer, hash) {
+                            self.core.store().read(|s| s.source_lock(hash))?
+                        } else {
+                            None
+                        };
+                        e.insert(bytes.and_then(|bytes| {
+                            PlanLock::parse(std::str::from_utf8(&bytes).ok()?).ok()
+                        }))
+                    }
+                };
+            let name = lock
+                .as_ref()
+                .and_then(|lock| layout::own_name(lock, RelationId(relation), FieldId(field)));
+            *lost = name.map_or(NotKept::Unnamed, |name| NotKept::Named(name.into()));
+        }
+        Ok(())
     }
 
     fn open_reply(&self, peer: &Peer, outcome: &mut Outcome) {
@@ -3929,7 +3978,7 @@ impl Execution<'_> {
         let singletons: std::collections::BTreeSet<_> =
             policy.inputs.values().map(|f| f.relation).collect();
         let mut tables = BTreeMap::new();
-        let mut not_kept = false;
+        let mut not_kept = vec![];
         for k in changed {
             if borrowed.contains(&k.relation) {
                 return Err(ReasonClass::Policy);
@@ -4161,10 +4210,9 @@ impl Execution<'_> {
                 }
             };
             // A caller learns of a dropped value only if this event wrote it
-            // and the caller may read it (CALL-31).
-            if let Input::Verb(peer, ..) = input
-                && !not_kept
-            {
+            // and the caller may read it (CALL-31). The delivery of the outcome
+            // checks the row and adds the name.
+            if let Input::Verb(peer, ..) = input {
                 let wrote = |field| {
                     run.changes.iter().any(|entry| match &entry.change {
                         Change::Set(row, f, _) => *row == k && *f == field,
@@ -4186,9 +4234,15 @@ impl Execution<'_> {
                                 })
                     })
                 };
-                not_kept = layout.dropped(&stored).any(|field| {
-                    wrote(field) && row.fields.get(&field).is_some_and(|v| reads(&v.label))
+                let lost = layout.dropped(&stored).filter(|field| {
+                    wrote(*field) && row.fields.get(field).is_some_and(|v| reads(&v.label))
                 });
+                not_kept.extend(lost.map(|field| NotKept::Field {
+                    plan: installed.hash.0,
+                    relation: k.relation.0,
+                    field: field.0,
+                    row: id,
+                }));
             }
             let def = layout.fit(
                 def,

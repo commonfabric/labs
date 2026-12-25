@@ -362,17 +362,18 @@ fn compound_depth_counts_values_and_excludes_presence_tags() {
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 #[test]
 fn the_log_keeps_no_notice_of_a_dropped_value() {
-    use super::outcome::{Disposition, Outcome};
+    use super::outcome::{Disposition, NotKept, Outcome};
     let mut outcome = Outcome {
         event: Some(vec![1]),
         request: None,
         generation: 2,
         disposition: Disposition::PlanChanged,
-        not_kept: false,
+        not_kept: vec![],
         observation: None,
     };
     let plain = rmp_serde::to_vec(&outcome).unwrap();
-    outcome.not_kept = true;
+    outcome.not_kept = vec![NotKept::Named("note".into())];
     assert_eq!(rmp_serde::to_vec(&outcome).unwrap(), plain);
-    assert!(!rmp_serde::from_slice::<Outcome>(&plain).unwrap().not_kept);
+    let read = rmp_serde::from_slice::<Outcome>(&plain).unwrap();
+    assert!(read.not_kept.is_empty());
 }

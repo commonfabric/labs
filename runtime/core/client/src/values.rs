@@ -275,7 +275,7 @@ pub fn receipt(r: &outcome::Outcome, address: &Address) -> Result<Json> {
         };
         reply[field] = observation(entry);
     }
-    if r.not_kept {
+    if !r.not_kept.is_empty() {
         reply["not_kept"] = json!(
             "A value from this event is not kept. The instance runs an earlier version of its pattern."
         );

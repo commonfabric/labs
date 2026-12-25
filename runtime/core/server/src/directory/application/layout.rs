@@ -216,11 +216,16 @@ fn field_name(lock: Option<&[u8]>, relation: RelationId, field: FieldId) -> Stri
         let lock = PlanLock::parse(std::str::from_utf8(lock?).ok()?).ok()?;
         let mut names = lock.relations.active.iter();
         let (list, _) = names.find(|(_, id)| **id == relation.0)?;
-        let fields = &lock.fields.get(&relation.0)?.active;
-        let (name, _) = fields.iter().find(|(_, id)| **id == field.0)?;
-        Some(format!("{list}.{name}"))
+        Some(format!("{list}.{}", own_name(&lock, relation, field)?))
     };
     name().unwrap_or_else(|| format!("field {} of relation {}", field.0, relation.0))
+}
+
+/// The name of a field in the source of the plan that `lock` belongs to.
+pub(super) fn own_name(lock: &PlanLock, relation: RelationId, field: FieldId) -> Option<&str> {
+    let fields = &lock.fields.get(&relation.0)?.active;
+    let (name, _) = fields.iter().find(|(_, id)| **id == field.0)?;
+    Some(name)
 }
 
 /// Gives rows of the store the fields that `plan` declares. A field that the

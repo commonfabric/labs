@@ -1,9 +1,10 @@
 import { expect } from "@std/expect";
 import { FakeTime } from "@std/testing/time";
 
+import type { NotKept } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { NOT_KEPT, RefusalNotice } from "../src/row/refusal.ts";
+import { RefusalNotice } from "../src/row/refusal.ts";
 
 /** A page whose first element can be the message. */
 function page() {
@@ -67,10 +68,10 @@ describe("RefusalNotice", () => {
       expect(shown).toEqual(["The page changed"]);
     });
 
-    it("says for each event that a value from it is not kept", () => {
+    it("says for each event which of its values are not kept", () => {
       using time = new FakeTime(1_000);
       const { notice, shown } = page();
-      const settle = (clientEventId: string, notKept?: true) => {
+      const settle = (clientEventId: string, notKept?: NotKept) => {
         time.tick(10);
         notice.made(clientEventId, Date.now());
         notice.settle({
@@ -79,14 +80,23 @@ describe("RefusalNotice", () => {
           ...(notKept && { notKept }),
         });
       };
-      settle("first", true);
-      expect(shown).toEqual([NOT_KEPT]);
-      settle("second", true);
-      expect(shown).toEqual([NOT_KEPT]);
+      const says = (what: string) =>
+        expect(shown).toEqual([
+          `${what} not kept. This card runs an earlier version of its pattern.`,
+        ]);
+      const unnamed = "Something you entered or changed here is";
+      settle("first", { fields: [], others: true });
+      says(unnamed);
+      settle("second", { fields: ["note"], others: false });
+      says('"note" is');
       settle("kept");
       expect(shown).toEqual([]);
-      settle("third", true);
-      expect(shown).toEqual([NOT_KEPT]);
+      settle("third", { fields: ["note", "<b>mood</b>"], others: false });
+      says('"note" and "<b>mood</b>" are');
+      settle("fourth", { fields: ["a", "b"], others: true });
+      says('"a", "b" and something else you entered or changed here are');
+      settle("fifth", { fields: [], others: true });
+      says(unnamed);
     });
 
     it("waits for the outcome of an event that is sent again", () => {

@@ -396,7 +396,7 @@ fn call_29_wal_guard_settles_an_invocation_and_redelivers_after_reopen() {
             generation: 0,
             request: None,
             event: Some(vec![8; 16]),
-            not_kept: false,
+            not_kept: vec![],
             observation: None,
             disposition: Disposition::Committed {
                 positions: Positions::default(),

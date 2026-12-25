@@ -122,7 +122,7 @@ impl EventOutcome {
         if let Self::Invocation { receipt, applied } = self {
             *applied = false;
             // Nothing is stored, so no value of the event is lost (CALL-31).
-            receipt.not_kept = false;
+            receipt.not_kept.clear();
             if !matches!(receipt.disposition, Disposition::Undisclosed) {
                 // CALL-29. The bound depends on the handler's reads. Without
                 // an observation label only the budget class can be released.
@@ -458,7 +458,7 @@ mod outcome_tests {
                     result: crate::schema::outcome::Shown::Withheld,
                     minted: vec![],
                 },
-                not_kept: true,
+                not_kept: vec![crate::schema::outcome::NotKept::Unnamed],
                 observation: None,
             }),
             applied: true,
@@ -467,7 +467,7 @@ mod outcome_tests {
         let EventOutcome::Invocation { receipt, applied } = outcome else {
             unreachable!()
         };
-        assert!(!applied && !receipt.not_kept);
+        assert!(!applied && receipt.not_kept.is_empty());
         assert!(matches!(receipt.disposition, Disposition::Refused { .. }));
     }
 }

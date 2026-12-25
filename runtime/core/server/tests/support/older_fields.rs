@@ -8,7 +8,7 @@ use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_ir::{identity::Id, plan::RelationId};
 use commonfabric_core_store::{
     binding::{Row, Store},
-    schema::RelationKey,
+    schema::{RelationKey, outcome::NotKept},
 };
 use std::collections::BTreeMap;
 
@@ -323,50 +323,82 @@ async fn an_older_instance_writes_rows_without_a_field_that_a_save_removed() {
     assert_eq!(rows[0].fields[&fields["rank"]], Value::number(9.0));
 }
 
-/// The card stays on its version, so a person can enter a value that no table
-/// has a field for. Only the reply to that person's event says so.
-#[tokio::test]
-async fn an_older_instance_says_when_it_does_not_keep_a_value() {
-    async fn not_kept(socket: &mut Socket, event: EventMessage) -> bool {
-        let reply = invoke(socket, event).await;
-        assert_eq!(result(&reply), &Value::Unit);
-        let Outcome::Receipt(receipt) = &reply.replies[0].kind else {
+/// The notice in the reply to `event`, if it committed with one.
+async fn not_kept(socket: &mut Socket, event: EventMessage) -> Vec<NotKept> {
+    let id = event.client_event_id.clone();
+    let bytes = ClientMessage::Event(event).encode().unwrap();
+    socket.send(Message::Binary(bytes.into())).await.unwrap();
+    // A page can get its changed rows before the reply.
+    loop {
+        let ServerMessage::Frame(frame) = ServerMessage::decode(&receive(socket).await).unwrap()
+        else {
+            continue;
+        };
+        let mut replies = frame.replies.into_iter();
+        let Some(reply) = replies.find(|reply| reply.client_event_id == id) else {
+            continue;
+        };
+        let Outcome::Receipt(receipt) = reply.kind else {
             panic!("{reply:?}")
         };
-        receipt.not_kept
+        let committed = matches!(receipt.disposition, Disposition::Committed { .. });
+        assert!(committed, "{receipt:?}");
+        return receipt.not_kept;
     }
-    fn source(field: &str, value: &str, fill: &str, clear: &str) -> String {
-        let mut source = page_with(field, value, "", r#"[{text:"first", rank:7}]"#);
-        for (at, with) in [
-            (
-                "change:Verb<void>; ",
-                "change:Verb<void>; fill:Verb<void>; clear:Verb<void>; ",
-            ),
-            (
-                "change:change(s), ",
-                "change:change(s), fill:fill(s), clear:clear(s), ",
-            ),
-        ] {
-            assert_eq!(source.matches(at).count(), 1, "{at}");
-            source = source.replace(at, with);
-        }
-        let verb = |name: &str, body: &str| {
-            format!(
-                "const {name} = handler<void,CardInput>((_,s)=>{{ \
-                 for (const line of s.lines) {body} }});\n"
-            )
-        };
-        let verbs = verb("fill", fill) + &verb("clear", clear);
-        let card = "export const Card";
-        source.replace(card, &format!("{verbs}{card}"))
+}
+
+/// The page with verbs that write to `note` in the lines of the card. `send`
+/// adds a line, and a person with the role `sender` may call it.
+fn noted(field: &str, value: &str, fill: &str, clear: &str) -> String {
+    let mut source = page_with(field, value, "", r#"[{text:"first", rank:7}]"#);
+    for (at, with) in [
+        ("type Confidential,", "type AdmitsSender,type Confidential,"),
+        (
+            "change:Verb<void>; ",
+            "change:Verb<void>; fill:Verb<void>; clear:Verb<void>; send:Verb<void>; ",
+        ),
+        (
+            "change:change(s), ",
+            "change:change(s), fill:fill(s), clear:clear(s), send:send(s), ",
+        ),
+    ] {
+        assert_eq!(source.matches(at).count(), 1, "{at}");
+        source = source.replace(at, with);
     }
-    let mut older = Older::new(&source(
+    let verb = |name: &str, body: &str| {
+        format!(
+            "const {name} = handler<void,CardInput>((_,s)=>{{ \
+             for (const line of s.lines) {body} }});\n"
+        )
+    };
+    let send = format!(
+        "const send = handler<AdmitsSender<void>,CardInput>((_,s)=>{{ \
+         s.lines.push({{text:\"sent\", rank:1{value}}}); }});\n"
+    );
+    let verbs = verb("fill", fill) + &verb("clear", clear) + &send;
+    let card = "export const Card";
+    source.replace(card, &format!("{verbs}{card}"))
+}
+
+fn noted_earlier() -> String {
+    noted(
         r#"; note:Default<string,"none">"#,
         r#", note:"n""#,
         r#"line.note = "typed";"#,
         r#"line.note = "none";"#,
-    ))
-    .await;
+    )
+}
+
+fn noted_later() -> String {
+    let same = "line.rank = line.rank;";
+    noted("", "", same, same)
+}
+
+/// The card stays on its version, so a person can enter a value that no table
+/// has a field for. Only the reply to that person's event says so.
+#[tokio::test]
+async fn an_older_instance_says_when_it_does_not_keep_a_value() {
+    let mut older = Older::new(&noted_earlier()).await;
     let grant = SpaceVerb::Grant(person(2), Role::Reader);
     commit(&mut older.owner, older.target, 240, grant).await;
     let view = older.lock.views.active["entry#Card.lines"];
@@ -374,10 +406,9 @@ async fn an_older_instance_says_when_it_does_not_keep_a_value() {
     subscribe(&mut other, older.card, view).await;
     let card = older.card;
     let fill = unit_event(&mut older.owner, card, "fill", 70).await;
-    assert!(!not_kept(&mut older.owner, fill).await);
+    assert_eq!(not_kept(&mut older.owner, fill).await, []);
 
-    let same = "line.rank = line.rank;";
-    older.save(source("", "", same, same)).await;
+    older.save(noted_later()).await;
     for (verb, nonce, lost) in [
         ("fill", 71, true),
         // The log names the field once, and each event gets its own answer.
@@ -388,9 +419,11 @@ async fn an_older_instance_says_when_it_does_not_keep_a_value() {
     ] {
         let event = unit_event(&mut older.owner, card, verb, nonce).await;
         let reply = not_kept(&mut older.owner, event.clone()).await;
-        assert_eq!(reply, lost, "{verb}");
+        // A program has no page open, so it does not get the name.
+        let expected: &[_] = if lost { &[NotKept::Unnamed] } else { &[] };
+        assert_eq!(reply, expected, "{verb}");
         // The log answers a repeated event, and it does not keep the notice.
-        assert!(!not_kept(&mut older.owner, event).await, "{verb}");
+        assert_eq!(not_kept(&mut older.owner, event).await, [], "{verb}");
     }
     // The rest of the event is stored, and another page gets rows alone.
     until(&mut other, |frame, _| {
@@ -400,6 +433,71 @@ async fn an_older_instance_says_when_it_does_not_keep_a_value() {
     })
     .await;
     older.shows("lines", text("added")).await;
+}
+
+/// The name of the field goes to a page that can fetch the source of the card.
+/// Nobody learns of a value in a row that they may not read.
+#[tokio::test]
+async fn only_an_open_page_learns_which_field_an_older_instance_does_not_keep() {
+    let mut older = Older::new(&noted_earlier()).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Sender);
+    commit(&mut older.owner, older.target, 240, grant).await;
+    let view = older.lock.views.active["entry#Card.[UI]"];
+    let card = older.card;
+    older.save(noted_later()).await;
+
+    let open_card = |socket| {
+        let (space, instance) = (card.0.to_vec(), card.1.to_vec());
+        socket::subscription(socket, space, instance, false, view)
+    };
+
+    let mut sender = older.server.connect(2).await;
+    let sent = unit_event(&mut sender, card, "send", 70).await;
+    assert_eq!(not_kept(&mut sender, sent).await, []);
+
+    // An agent of this person, and a page of the person with a limited scope.
+    let scope = Scope {
+        role: Ceiling::Writer,
+        ..Scope::ALL
+    };
+    let start = now() / 1000 * 1000;
+    let agent = Delegation::issue(
+        &key(1),
+        key(3).did().clone(),
+        Some(key(99).did().clone()),
+        Kind::ActsFor,
+        scope.clone(),
+        start,
+        Some(start + 55000),
+    )
+    .unwrap();
+    for (nonce, n, chain, scope) in [
+        (71, 3, vec![agent.encode().unwrap()], None),
+        (72, 1, vec![], Some(scope.encode().unwrap())),
+    ] {
+        let base = vec!["base".into()];
+        let addr = older.server.addr;
+        let (socket, control, _) =
+            open_enrolled(addr, n, socket::browser(), chain, scope, vec![], base, None).await;
+        assert!(matches!(control, Control::Welcome { .. }), "{control:?}");
+        let (mut socket, _) = open_card(socket).await;
+        let fill = unit_event(&mut older.owner, card, "fill", nonce).await;
+        let reply = not_kept(&mut socket, fill).await;
+        assert_eq!(reply, [NotKept::Unnamed], "{n}");
+    }
+
+    // The same person gets the name as soon as the page shows the card.
+    let url = format!("ws://{}/ws", older.server.addr);
+    let mut page = socket::authenticate_url(url, 1).await;
+    let fill = unit_event(&mut older.owner, card, "fill", 80).await;
+    assert_eq!(not_kept(&mut page, fill).await, [NotKept::Unnamed]);
+    let (mut page, _) = open_card(page).await;
+    let named = [NotKept::Named("note".into())];
+    for (nonce, verb) in [(81, "fill"), (82, "send")] {
+        let event = unit_event(&mut older.owner, card, verb, nonce).await;
+        assert_eq!(not_kept(&mut page, event).await, named, "{verb}");
+    }
+    older.shows("lines", text("sent")).await;
 }
 
 /// The number of the index that the card uses stands for another key after the

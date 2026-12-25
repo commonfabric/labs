@@ -79,7 +79,9 @@ out. When a call ends with either status, whether its event committed is
 unknown, and `cf outcome ID` finds out. `error` covers failures without a status of their
 own. A committed call has `not_kept` in its result if the instance runs an
 earlier version of its pattern and wrote a value for a field that the installed
-version no longer has. That value is lost, and the rest is saved.
+version no longer has. That value is lost, and the rest is saved. The result
+does not name the field. Only a page that shows the instance gets the name,
+because the names are in the pattern's source, and `cf call` has no page open.
 
 ### Bind a space to a connector
 

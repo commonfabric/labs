@@ -841,7 +841,7 @@ async fn receipt_integers_bytes_and_rows_survive_native_json_and_typed_conversio
             event: None,
             request: None,
             generation: 1,
-            not_kept: false,
+            not_kept: vec![],
             observation: None,
             disposition: Disposition::Committed {
                 positions: Positions::default(),
@@ -1374,7 +1374,7 @@ fn committed() -> commonfabric_core_protocol::protocol::Outcome {
             result: Shown::Value(Value::Unit),
             minted: vec![],
         },
-        not_kept: false,
+        not_kept: vec![],
         observation: None,
     }))
 }
