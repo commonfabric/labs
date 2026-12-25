@@ -23,7 +23,7 @@ const Words = pattern((s:PatternState<{words?:string[]}>)=>({[UI]:<p>{s.words===
 const Outer = pattern((s:PatternState<{note?:string}>)=>({[UI]:<section><Inner title="inner" note={s.note}/></section>}));
 const Unread = pattern((s:PatternState<{title:string;proven?:RequiresIntegrity<string,Author>}>)=>({[UI]:<p>{`unread ${s.title}`}</p>}));
 export const Page = pattern((s:PatternState<State>)=>({
-    [UI]:<main><h1>page</h1><Stored title={s.title}/><Literal title="literal"/><Given title="given" note="a note"/><Alone/><Linked/><Words/><Outer/><Unread title={s.title}/>{["one","two"].map(name=><Listed title={name}/>)}ADDED</main>
+    [UI]:<main><h1>page</h1><Stored title={s.title}/><Literal title="literal"/><Given title="given" note="a note"/><Alone/><Words/><Outer/><Unread title={s.title}/>{["first","second"].map(name=><Listed title={name}/>)}ADDED</main>
 }));
 export default Page;
 "#;
@@ -35,7 +35,7 @@ async fn a_part_reads_undefined_for_an_input_that_its_page_leaves_out() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let (mut owner, space) = setup(&server).await;
-    for (n, added) in [(1, ""), (11, "{s.kinds.map(row=><row.kind/>)}")] {
+    for (n, added) in [(1, ""), (11, "<Linked/>{s.kinds.map(row=><row.kind/>)}")] {
         let source = PAGE.replace("ADDED", added);
         let lock = pattern(&mut owner, space, &source, n).await;
         let app = instance(&mut owner, space, &lock, n + 1, &[]).await;
@@ -45,14 +45,15 @@ async fn a_part_reads_undefined_for_an_input_that_its_page_leaves_out() {
             "literal",
             "a note",
             "alone",
-            "no item",
             "no words",
             "inner",
             "unread Rye",
-            "one",
-            "two",
+            "first",
+            "second",
         ];
-        assert_eq!(texts.map(|text| times(&render, text)), [1; 10], "{added}");
+        assert_eq!(texts.map(|text| times(&render, text)), [1; 9], "{added}");
+        let linked = usize::from(!added.is_empty());
+        assert_eq!(times(&render, "no item"), linked, "{added}");
         // The first two cards, the inner one and the two of the list.
         assert_eq!(times(&render, "no note"), 5, "{added}");
     }
@@ -64,7 +65,7 @@ async fn trial_required_and_read() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let (mut owner, space) = setup(&server).await;
-    for (n, added) in [(1, ""), (11, "{s.kinds.map(row=><row.kind/>)}")] {
+    for (n, added) in [(1, ""), (11, "<Linked/>{s.kinds.map(row=><row.kind/>)}")] {
         let source = PAGE
             .replace("ADDED", added)
             .replace("`unread ${s.title}`", r#"`read ${s.proven ?? "nothing"}`"#);
