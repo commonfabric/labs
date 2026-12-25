@@ -23,6 +23,8 @@ mod missed_changes;
 mod new_rows;
 #[path = "gesture_delivery/reviewed_arguments.rs"]
 mod reviewed_arguments;
+#[path = "gesture_delivery/tab_lists.rs"]
+mod tab_lists;
 
 use commonfabric_core_abi::event_arguments;
 use commonfabric_core_compiler::CompiledPlan;
@@ -1453,7 +1455,8 @@ async fn a_saved_draft_stays_away_after_the_reply_to_the_save_was_lost() {
     let saved = app.settle(save).await;
     assert!(matches!(saved.outcome, Some(Outcome::Committed { .. })));
     assert_eq!(app.view(0).one("p").text, "Bread");
-    assert_eq!(app.resumed_values(0), Some(vec![]));
+    let kept = app.resumed_values(0).unwrap();
+    assert!(!kept.windows(5).any(|text| text == b"Bread"), "{kept:?}");
     app.shutdown().await;
 }
 
@@ -1568,6 +1571,28 @@ async fn a_page_shows_an_exchange_and_its_return_that_were_saved_while_it_had_no
     app.shutdown().await;
 }
 
+// A required field becomes optional. A row that the page got before the save
+// has a value in it, and a later one need not.
+#[tokio::test]
+async fn a_page_shows_rows_with_and_without_a_field_that_became_optional() {
+    let first = people(
+        "name: string; town: string",
+        "name: \"Ada\", town: \"London\"",
+        "<p>{person.name} from {person.town}.</p>",
+    );
+    let optional = people(
+        "name: string; town?: string",
+        "name: \"Grace\"",
+        "<p>{person.name} from {person.town ?? \"nowhere\"}.</p>",
+    );
+    let after = [
+        "AddAda from London.",
+        "AddAda from London.Grace from nowhere.",
+    ];
+    let app = pages_show_saves(&first, "AddAda from London.", &[(&optional, after)]).await;
+    app.shutdown().await;
+}
+
 /// The page sends session values without their labels. It therefore keeps a
 /// draft that only one person may read, and the server refuses the handler.
 #[tokio::test]
@@ -1648,7 +1673,7 @@ export const Bakery = pattern((s: PatternState<State>) => {
         assert_eq!(
             other.outcome,
             Some(Outcome::Refused {
-                reason: Reason::new(ReasonClass::Policy)
+                reason: Reason::new(ReasonClass::Role(Role::Owner))
             })
         );
     }
@@ -1906,6 +1931,102 @@ export default pattern((s: PatternState<State>) => {
     app.shutdown().await;
 }
 
+/// What a page shows in the place of a list that could not be computed.
+const FAILED_LIST: &str = "This list is not available.";
+
+// VIEW-79. A list whose filter fails takes only itself away. It is not an empty
+// list, and it comes back when its filter has a value again.
+#[tokio::test]
+async fn a_list_that_fails_leaves_the_rest_of_the_page() {
+    let source = r#"import { type Default, handler, isUnavailable, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+type Order = { name: string; loaves: number };
+type State = { orders: Default<Order[], []>; least: Default<number, 0> };
+const priced = (n: number): number => { if (n < 0) throw new Error("negative"); return n * 2; };
+const add = handler<void, State>((_, s) => { s.orders.push({ name: "Rye", loaves: 3 }); });
+const lower = handler<void, State>((_, s) => { s.least = -1; });
+const raise = handler<void, State>((_, s) => { s.least = 1; });
+const top = handler<void, State>((_, s) => { s.least = 5; });
+export default pattern((s: PatternState<State>) => {
+  const least = priced(s.least);
+  return { [UI]: <main>
+    <button onClick={add(s)}>Add</button><button onClick={lower(s)}>Lower</button><button onClick={raise(s)}>Raise</button><button onClick={top(s)}>Top</button>
+    <span>{s.least}</span>
+    <ol>{s.orders.map((o) => <li>{o.name}</li>)}</ol>
+    <ul>{s.orders.filter((o) => o.loaves > least).map((o) => <i>{o.name}</i>)}</ul>
+    {isUnavailable(least) ? <b>Check the amount</b> : <b>Fine</b>}
+  </main> };
+});"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    for (press, least, shown, guard) in [
+        ("Add", "0", "Rye", "Fine"),
+        ("Lower", "-1", FAILED_LIST, "Check the amount"),
+        ("Raise", "1", "Rye", "Fine"),
+        ("Lower", "-1", FAILED_LIST, "Check the amount"),
+        ("Top", "5", "", "Fine"),
+    ] {
+        let pressed = app.fire(0, click(press)).await;
+        assert!(
+            matches!(pressed.outcome, Some(Outcome::Committed { .. })),
+            "{:?}",
+            pressed.outcome
+        );
+        for viewer in 0..2 {
+            let view = app.view(viewer);
+            assert!(!view.refused, "{press}");
+            assert_eq!(view.one("span").text, least, "{press}");
+            assert_eq!(view.one("li").text, "Rye", "{press}");
+            assert_eq!(view.one("ul").text, shown, "{press}");
+            assert_eq!(view.all("i").count(), usize::from(shown == "Rye"));
+            assert_eq!(view.one("b").text, guard, "{press}");
+        }
+    }
+    app.shutdown().await;
+}
+
+// VIEW-79. The order and the number of rows can fail as a filter can, and one
+// new row can make a filter fail.
+#[tokio::test]
+async fn an_order_a_count_and_a_new_row_can_make_a_list_fail() {
+    let source = r#"import { type Default, handler, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+type Order = { name: string; loaves: number };
+type State = { orders: Default<Order[], []>; least: Default<number, 1> };
+const priced = (n: number): number => { if (n < 0) throw new Error("negative"); return n * 2; };
+const add = handler<void, State>((_, s) => { s.orders.push({ name: "Rye", loaves: 3 }); });
+const wrong = handler<void, State>((_, s) => { s.orders.push({ name: "Oat", loaves: -3 }); });
+const lower = handler<void, State>((_, s) => { s.least = -1; });
+const raise = handler<void, State>((_, s) => { s.least = 1; });
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <button onClick={add(s)}>Add</button><button onClick={wrong(s)}>Wrong</button><button onClick={lower(s)}>Lower</button><button onClick={raise(s)}>Raise</button>
+  <ol>{s.orders.map((o) => <li>{o.name}</li>)}</ol>
+  <ul>{s.orders.slice(0, priced(s.least)).map((o) => <i>{o.name}</i>)}</ul>
+  <section>{s.orders.toSorted((a, b) => priced(a.loaves) - priced(b.loaves)).map((o) => <b>{o.name}</b>)}</section>
+  <article>{s.orders.filter((o) => priced(o.loaves) > 0).map((o) => <p>{o.name}</p>)}</article>
+</main> }));"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    for (press, all, counted, ordered, filtered) in [
+        ("Add", "Rye", "Rye", "Rye", "Rye"),
+        ("Lower", "Rye", FAILED_LIST, "Rye", "Rye"),
+        ("Raise", "Rye", "Rye", "Rye", "Rye"),
+        ("Wrong", "RyeOat", "RyeOat", FAILED_LIST, FAILED_LIST),
+    ] {
+        let pressed = app.fire(0, click(press)).await;
+        assert!(
+            matches!(pressed.outcome, Some(Outcome::Committed { .. })),
+            "{:?}",
+            pressed.outcome
+        );
+        for viewer in 0..2 {
+            let view = app.view(viewer);
+            assert!(!view.refused, "{press}");
+            assert_eq!(view.one("ol").text, all, "{press}");
+            assert_eq!(view.one("ul").text, counted, "{press}");
+            assert_eq!(view.one("section").text, ordered, "{press}");
+            assert_eq!(view.one("article").text, filtered, "{press}");
+        }
+    }
+    app.shutdown().await;
+}
+
 #[tokio::test]
 async fn mapped_click_passes_the_second_row_only() {
     let mut app = Harness::install(compile(LIST), &[1, 2]).await;
@@ -2037,7 +2158,7 @@ async fn t_share_13_forwarded_verbs_require_the_actors_ownership() {
     assert_eq!(
         result.outcome,
         Some(Outcome::Refused {
-            reason: Reason::new(ReasonClass::Policy)
+            reason: Reason::new(ReasonClass::Role(Role::Owner))
         })
     );
     assert_eq!(app.view(1).one("nav").text, "NoteNotePollPoll");

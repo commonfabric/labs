@@ -788,18 +788,22 @@ fn a_page_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
     drop(sequencer);
 
     let mut revision = 0;
-    // The change, the seconds since the start, and what they cost and show.
+    // The change, the seconds since the start, and what they cost and show. The
+    // page has taken its time from the clock since then, so the first change is
+    // some seconds later.
     for (change, time, [loads, deltas, rows]) in [
-        (Change::Row(hidden, 3), 0, [0, 0, 2]),
-        (Change::Row(REL, 4), 1, [1, 1, 3]),
-        (Change::Row(hidden, 5), 2, [0, 0, 3]),
-        (Change::None, 2, [0, 0, 3]),
+        (Change::Row(hidden, 3), 10, [0, 0, 2]),
+        (Change::Row(REL, 4), 11, [1, 1, 3]),
+        (Change::Row(hidden, 5), 12, [0, 0, 3]),
+        (Change::None, 12, [0, 0, 3]),
         // The row can be read in the second in which it expires.
         (Change::Row(hidden, 6), 100, [0, 0, 3]),
         (Change::Row(hidden, 7), 101, [1, 1, 2]),
         (Change::Row(hidden, 8), 102, [0, 0, 2]),
         (Change::Role(Role::Reader), 103, [1, 1, 2]),
         (Change::Row(hidden, 9), 104, [0, 0, 2]),
+        (Change::Role(Role::Writer), 104, [1, 1, 2]),
+        (Change::Row(hidden, 14), 104, [0, 0, 2]),
         (Change::Unnamed(REL, 10), 105, [1, 1, 3]),
         (Change::Row(hidden, 11), 106, [0, 0, 3]),
         // The class of a label does not hold its deadline, so nobody may read

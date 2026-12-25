@@ -198,7 +198,11 @@ pub(super) async fn open_with_reader(
     kind: ClientKind,
     reads_for: Option<&[u8]>,
 ) -> (Socket, [u8; 32]) {
-    open_with_features(url, signer, kind, reads_for, vec!["base".into()]).await
+    let mut understands = vec!["base".into()];
+    if matches!(kind, ClientKind::Engine(_)) {
+        understands.push("list-reason".into());
+    }
+    open_with_features(url, signer, kind, reads_for, understands).await
 }
 
 pub(super) async fn open_with_features(
