@@ -719,7 +719,7 @@ async fn routes_exported_verbs_and_browser_handlers_on_the_same_board() {
     refresh.target = Some(client::Target::Refresh);
     let relation = lock.relations.active["entry#Topics/PerSession"];
     let partition = u32::from_le_bytes(installed::id(1)[..4].try_into().unwrap()).max(1);
-    refresh.session_values.insert(
+    refresh.session_values.fields.insert(
         (
             client::session_key(browser.instance, RelationId(relation), partition),
             FieldId(lock.fields[&relation].active["draft"]),
@@ -2792,7 +2792,7 @@ impl Shelves {
         let instance = event.instance.as_slice().try_into().unwrap();
         let row = client::session_key(instance, RelationId(relation), partition);
         let value = Datum::new(value, LabelDictionary::new().public());
-        event.session_values.insert((row, field), value);
+        event.session_values.fields.insert((row, field), value);
     }
 
     /// Who made each call that the shelf ran, from the rows that the shelf owns.
@@ -2916,6 +2916,176 @@ async fn a_button_calls_an_instance_and_changes_what_its_page_holds() {
     assert_eq!(shelves.callers(), [person(1), person(1)]);
 }
 
+/// A board whose buttons read the shelf that the tab keeps, or only look whether
+/// it keeps one. The directory serves the page because it shows an answer.
+fn labeled_shelves() -> String {
+    let mut source = SHELVES.to_owned();
+    for (from, to) in [
+        ("note: Verb<void> }", "note: Verb<void>; label: string }"),
+        (
+            "  note: note(s),\n",
+            "  note: note(s),\n  label: s.notes.length === 0 ? \"Empty\" : \"Used\",\n",
+        ),
+        ("  handler, pattern,", "  generateText, handler, pattern,"),
+        (
+            "<i>{s.presses}</i>",
+            "<i>{s.presses}</i><b>{generateText({ prompt: \"\" }).result ?? \"idle\"}</b>",
+        ),
+        (r#"Pick<Board, "open">"#, r#"Pick<Board, "open" | "marks">"#),
+        (
+            "const shelf = s.open;\n  if (shelf !== undefined) shelf.note();",
+            "const shelf = s.open;\n  if (shelf !== undefined) s.marks.push({ mark: shelf.label });",
+        ),
+        (
+            "const tellFirst =",
+            r#"const look = handler<void, Pick<Board, "open" | "marks">>((_, s) => {
+  s.marks.push({ mark: s.open === undefined ? "None" : "Open" });
+});
+const forget = handler<void, Pick<Board, "shelf" | "shelves">>((_, s) => {
+  s.shelf = undefined;
+  for (const row of s.shelves) s.shelves.remove(row);
+});
+const tellFirst ="#,
+        ),
+        (
+            "<button onClick={press(s)}>",
+            "<button onClick={look(s)}>Look</button>
+      <button onClick={forget(s)}>Forget</button>
+      <button onClick={press(s)}>",
+        ),
+    ] {
+        assert_eq!(source.matches(from).count(), 1, "{from}");
+        source = source.replace(from, to);
+    }
+    source
+}
+
+/// Presses `handler` on a page that keeps the instance `open`.
+async fn press_with_open(
+    shelves: &Shelves,
+    page: &mut socket::Socket,
+    (handler, id): (&str, u8),
+    member: u8,
+    open: [u8; 32],
+) -> Outcome {
+    use commonfabric_core_exec::Reference;
+    use commonfabric_core_ir::identity::Id;
+    let mut press = shelves.press(page, handler, id);
+    let open = Value::Reference(Reference::Handle(Id::from_bytes(open)));
+    shelves.with_session(&mut press, member, "open", open);
+    settle(page, &press).await
+}
+
+/// The handler reads a field of the instance that its tab keeps, whether a row
+/// of the page names that instance or not.
+#[tokio::test]
+async fn a_button_reads_the_instance_that_its_page_holds() {
+    let shelves = Shelves::new(&labeled_shelves()).await;
+    let (addr, stop, task) = installed::serve(shelves.dir.path()).await;
+    let mut page = shelves.page(addr, 1).await;
+    let named = press_with_open(&shelves, &mut page, ("entry#tellOpen", 1), 1, shelves.shelf).await;
+    let forget = shelves.press(&page, "entry#forget", 2);
+    let forgotten = settle(&mut page, &forget).await;
+    let unnamed =
+        press_with_open(&shelves, &mut page, ("entry#tellOpen", 3), 1, shelves.shelf).await;
+    drop(page);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    for outcome in [&named, &forgotten, &unnamed] {
+        assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    }
+    let marks = stored(shelves.dir.path(), &shelves.lock, "mark");
+    let text = commonfabric_core_store::schema::Value::text(&"Empty".into());
+    assert_eq!(marks, [text.clone(), text]);
+}
+
+/// Only a read of the instance is refused, with the same answer whether the
+/// person may not read the instance, it was removed, or it never existed.
+#[tokio::test]
+async fn a_button_does_not_read_an_instance_that_is_closed_to_the_person() {
+    use commonfabric_core_abi::space::arguments;
+    use commonfabric_core_exec::space_instance::SpaceVerbId;
+    use commonfabric_core_ir::identity::Id;
+    use commonfabric_core_kernel::{Atom, Label};
+    use commonfabric_core_server::{
+        protocol::{EventMessage, call},
+        resolve::space_instance,
+    };
+    use commonfabric_core_store::labels::LabelStore;
+
+    for removed in [false, true] {
+        let shelves = Shelves::new(&labeled_shelves()).await;
+        let mut store = Store::open(installed::path(shelves.dir.path(), 7)).unwrap();
+        let reserved = space_instance(&store).unwrap();
+        if !removed {
+            let owner = Atom::User(socket::key(1).did().to_string());
+            let mut labels = LabelStore::open(&store).unwrap();
+            let class = labels
+                .write(&mut store, |tx| {
+                    tx.intern_class(Label {
+                        confidentiality: vec![vec![owner]],
+                        ..Default::default()
+                    })
+                })
+                .unwrap();
+            store
+                .write(|w| w.label_instance(Id::from_bytes(shelves.shelf), class))
+                .unwrap();
+        }
+        store.park().unwrap();
+        let (addr, stop, task) = installed::serve(shelves.dir.path()).await;
+        // The page can only name an instance that the server showed to it.
+        let mut page = shelves.page(addr, 2).await;
+        if removed {
+            let mut owner = shelves.page(addr, 1).await;
+            let forget = shelves.press(&owner, "entry#forget", 80);
+            settle(&mut owner, &forget).await;
+            let shelf = call::Value::Bytes(shelves.shelf.to_vec());
+            let remove = ClientMessage::Event(EventMessage {
+                space: installed::id(7).to_vec(),
+                instance: reserved.as_bytes().to_vec(),
+                handler: SpaceVerbId::Remove as u32,
+                client_event_id: vec![81; 32],
+                plan: None,
+                created_at_ms: forget.created_at,
+                arguments: arguments(&[(1, shelf)].into()).unwrap(),
+                evidence: None,
+                session_values: vec![],
+                owning_row: None,
+                dependencies: vec![],
+            });
+            owner
+                .send(Message::Binary(remove.encode().unwrap().into()))
+                .await
+                .unwrap();
+            let reply = socket::receive(&mut owner).await;
+            assert!(
+                matches!(&reply, ServerMessage::Frame(frame)
+                if matches!(frame.outcomes[0].kind, Outcome::Committed { .. })),
+                "{reply:?}"
+            );
+        }
+        let looked =
+            press_with_open(&shelves, &mut page, ("entry#look", 1), 2, shelves.shelf).await;
+        let closed =
+            press_with_open(&shelves, &mut page, ("entry#tellOpen", 2), 2, shelves.shelf).await;
+        let unknown = press_with_open(&shelves, &mut page, ("entry#tellOpen", 3), 2, [9; 32]).await;
+        drop(page);
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        assert!(matches!(looked, Outcome::Committed { .. }), "{looked:?}");
+        assert!(
+            matches!(&closed, Outcome::Refused { reason } | Outcome::Rejected { reason }
+                if reason.class() == ReasonClass::NotFound),
+            "{closed:?}"
+        );
+        assert_eq!(closed, unknown);
+        let marks = stored(shelves.dir.path(), &shelves.lock, "mark");
+        let text = commonfabric_core_store::schema::Value::text(&"Open".into());
+        assert_eq!(marks, [text]);
+    }
+}
+
 #[tokio::test]
 async fn a_button_calls_an_instance_only_as_the_person_who_presses() {
     let source = SHELVES.replace(
@@ -3022,7 +3192,7 @@ async fn a_readers_button_sends_a_verb_that_admits_readers() {
                 let row = client::session_key(instance, RelationId(relation), partition);
                 let draft = Value::Text("my reason".into());
                 let draft = Datum::new(draft, LabelDictionary::new().public());
-                event.session_values.insert((row, field), draft);
+                event.session_values.fields.insert((row, field), draft);
             }
             let outcome = settle(&mut page, &event).await;
             let class = match outcome {
@@ -3077,4 +3247,50 @@ async fn a_readers_button_sends_a_verb_that_admits_readers() {
     ];
     expected.sort_by_key(|vote| format!("{vote:?}"));
     assert_eq!(votes, expected);
+}
+
+/// A call from outside a page has no tab, so nobody states its lists (CLIENT-53).
+/// The handler runs on the declared default.
+#[tokio::test]
+async fn a_call_without_a_page_finds_no_list_of_a_tab() {
+    let board = [
+        (
+            "title: Default",
+            "lines: PerSession<Default<{ text: string }[], []>>;\n  title: Default",
+        ),
+        (
+            r#"const file = handler<void, Pick<Board, "title">>((_, s) => {
+  s.title = "Filed";"#,
+            r#"const file = handler<void, Pick<Board, "title" | "lines">>((_, s) => {
+  s.title = `Filed ${s.lines.length}`;"#,
+        ),
+    ];
+    let engine = board.iter().fold(BOARD.to_string(), |source, (old, new)| {
+        assert!(source.contains(old));
+        source.replacen(old, new, 1)
+    });
+    let directory = engine
+        .replacen("handler, pattern,", "generateText, handler, pattern,", 1)
+        .replacen(
+            "<span>{s.title}",
+            r#"<b>{generateText({ prompt: "" }).result ?? "idle"}</b><span>{s.title}"#,
+            1,
+        );
+    for source in [engine, directory] {
+        let (dir, hash, lock, _) = seed_source(&source, false);
+        let (addr, stop, task) = installed::serve(dir.path()).await;
+        let mut caller = board_caller(addr).await;
+        let mut event = socket::browser_event(&caller, 7, hash, &[1; 32]);
+        event.handler = HandlerId(lock.exports.active["verb:entry#Topics.file"]);
+        event.arguments.clear();
+        let outcome = settle(&mut caller, &event).await;
+        assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+        drop(caller);
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        let stored = stored(dir.path(), &lock, "title");
+        let title = commonfabric_core_ir::plan::Text::from("Filed 0");
+        let title = commonfabric_core_store::schema::Value::Text(title.index_key().to_vec());
+        assert_eq!(stored, [title]);
+    }
 }

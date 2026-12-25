@@ -38,7 +38,7 @@ struct Tree {
     active: Vec<Rc<Context>>,
 }
 
-struct Context {
+pub(super) struct Context {
     key: ChildKey,
     hash: PlanHash,
     instance: Vec<u8>,
@@ -65,8 +65,83 @@ impl QueryBindings for Context {
     }
 }
 
+/// Where a painted template is. A press on the template and a text editor in it
+/// take the instance and the plan that they address from here.
+pub(super) struct Occurrence<'a> {
+    /// The subscription that shows it.
+    pub subscription: u32,
+    pub instance: &'a [u8],
+    /// The nested patterns of the instance around it, from the outside.
+    pub path: &'a [Step],
+    /// The template with the list item that it shows.
+    pub mount: &'a render::Mounted,
+    pub owner: Owner<'a>,
+}
+
+/// What has painted a template.
+pub(super) enum Owner<'a> {
+    /// The subscription, from its own plan.
+    Page,
+    /// The server, in a slot of the page.
+    Window(&'a projected::Entry),
+    /// The browser, in a slot of the page.
+    Child(&'a Context),
+}
+
+impl Occurrence<'_> {
+    /// Finds the event binding of a gesture that a person made on `page` on a
+    /// template in a slot. Returns nothing if the template changed and has no
+    /// such binding any more.
+    pub fn event(
+        &self,
+        gesture: &Gesture,
+        plans: &PlanMap<PlanHash, Rc<InstalledPlan>>,
+        page: u32,
+    ) -> Result<Option<EventSource>, Refusal> {
+        let hash = self.mount.plan;
+        let Some(plan) = plans.get(&hash) else {
+            return Ok(None);
+        };
+        let template = &plan.verified().templates[&self.mount.template];
+        let shown = self.mount.on(page).filter(|_| match self.owner {
+            Owner::Window(entry) => entry.since <= page,
+            Owner::Page | Owner::Child(_) => true,
+        });
+        let Some(binding) = render::gesture_binding(template, gesture, shown.is_some())? else {
+            return Ok(None);
+        };
+        let mut binding = binding.clone();
+        let (world, projected) = match self.owner {
+            Owner::Page => return Ok(None),
+            Owner::Child(context) => (context.world.clone(), None),
+            Owner::Window(entry) => {
+                let mut target = hash;
+                if let EventBindingTarget::VerbRef {
+                    reference: Binding::Input { input },
+                } = binding.target
+                {
+                    let Some((host, handler)) = entry.verb(input) else {
+                        return Ok(None);
+                    };
+                    target = host;
+                    binding.target = EventBindingTarget::Handler { handler };
+                }
+                (Default::default(), Some(target))
+            }
+        };
+        Ok(Some(EventSource {
+            plan: hash,
+            instance: self.instance.to_vec(),
+            world,
+            row: self.mount.row.clone(),
+            shown: shown.map(|row| row.cloned()),
+            binding,
+            projected,
+        }))
+    }
+}
+
 pub(super) struct EventSource {
-    pub id: u32,
     pub plan: PlanHash,
     pub instance: Vec<u8>,
     pub world: World,
@@ -156,49 +231,25 @@ impl Trees {
         })
     }
 
-    /// Finds the event binding of a gesture that a person made on `page` in an
-    /// embedded view of a subscription. Returns nothing if the element is gone,
-    /// or if it changed and has no such binding any more.
+    /// Finds a painted template in an embedded view of a subscription.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
-    pub fn event(
-        &self,
-        id: u32,
-        gesture: &mut Gesture,
-        plans: &PlanMap<PlanHash, Rc<InstalledPlan>>,
-        page: u32,
-    ) -> Result<Option<EventSource>, Refusal> {
-        let Some(tree) = self.trees.get(&id) else {
-            return Ok(None);
-        };
-        let target = explicit(&mut gesture.instance);
-        let Some((&local, _)) = tree.ids.iter().find(|(_, global)| *global == target) else {
-            return Ok(None);
-        };
-        *target = local;
+    pub fn occurrence(&self, subscription: u32, painted: &InstanceRef) -> Option<Occurrence<'_>> {
+        let tree = self.trees.get(&subscription)?;
+        let mut painted = painted.clone();
+        let target = explicit(&mut painted);
+        *target = *tree.ids.iter().find(|(_, global)| *global == target)?.0;
         if let Some(windows) = &tree.windows {
-            return windows.event(gesture, plans, id, page);
+            return windows.occurrence(&painted, subscription);
         }
-        let Some((key, mount)) = tree.composition.mounted(&gesture.instance) else {
-            return Ok(None);
-        };
-        let mut active = tree.active.iter();
-        let Some(context) = active.find(|c| c.hash == mount.plan && &c.key == key) else {
-            return Ok(None);
-        };
-        let plan = plans[&mount.plan].verified();
-        let template = &plan.executable().templates[&mount.template];
-        let shown = mount.on(page).map(|row| row.cloned());
-        let binding = render::gesture_binding(template, gesture, shown.is_some())?;
-        Ok(binding.map(|binding| EventSource {
-            id,
-            plan: mount.plan,
-            instance: context.instance.clone(),
-            world: context.world.clone(),
-            row: mount.row.clone(),
-            shown,
-            binding: binding.clone(),
-            projected: None,
-        }))
+        let (key, mount) = tree.composition.mounted(&painted)?;
+        let context = (tree.active.iter()).find(|c| c.hash == mount.plan && c.key == *key)?;
+        Some(Occurrence {
+            subscription,
+            instance: &context.instance,
+            path: &[],
+            mount,
+            owner: Owner::Child(context),
+        })
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -339,6 +390,7 @@ impl Trees {
                     }
                     Change::ListMove { list, .. }
                     | Change::ListRemove { list, .. }
+                    | Change::ListReason { list, .. }
                     | Change::Rekey { list, .. } => id(explicit(&mut list.instance))?,
                     Change::Refused { .. }
                     | Change::Replaced
@@ -539,7 +591,7 @@ impl<'a> Library<'a> {
                 let TypeDef::Row { fields } = &parent.types[def.row_type.0 as usize] else {
                     return Err(Refusal::InvalidInput);
                 };
-                let Some(output) = delivered.get(&(def.query, slot)) else {
+                let Some(Ok(output)) = delivered.get(&(def.query, slot)) else {
                     continue;
                 };
                 for row in &output.rows {

@@ -26,6 +26,7 @@ pub mod presence;
 pub mod projected;
 mod slots;
 pub use slots::BrowserBatch;
+pub mod tab_lists;
 pub mod views;
 use commonfabric_core_ir::identity::Id;
 pub use prediction::{AllocationCause, Creation, Target};
@@ -36,6 +37,7 @@ pub use image::{
     storage_columns, update_rows, valid_input,
 };
 pub use session::{SessionResult, session_values};
+pub use tab_lists::{TabLists, TabValues};
 
 /// Authenticated evidence for a subscription, refreshed with its delivered rows.
 #[derive(Default, Clone, Eq, PartialEq)]
@@ -194,6 +196,30 @@ pub struct Gesture {
     pub payload: PlanTable<Text, GesturePayload>,
 }
 
+/// The place of a nested pattern: a slot of a template that shows a row.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Step {
+    pub template: TemplateId,
+    pub row: Id,
+    pub slot: u32,
+}
+
+/// What a painted template belongs to.
+#[derive(Debug, PartialEq)]
+pub struct Location<'a> {
+    /// The subscription that shows it.
+    pub subscription: u32,
+    pub space: &'a [u8],
+    pub instance: &'a [u8],
+    /// The nested patterns of the instance around it, from the outside.
+    pub path: &'a [Step],
+    pub plan: PlanHash,
+    pub view: ViewId,
+    pub template: TemplateId,
+    /// The row that the template shows.
+    pub row: Option<Id>,
+}
+
 /// A durable event to be sent by the host under the authenticated session.
 pub struct Event {
     pub subscription: u32,
@@ -204,7 +230,7 @@ pub struct Event {
     pub handler: HandlerId,
     pub target: Option<Target>,
     pub causes: PlanTable<Id, AllocationCause>,
-    pub session_values: PlanTable<(crate::RowKey, FieldId), Datum>,
+    pub session_values: TabValues,
     pub created_at: f64,
     pub owning_row: Option<[u8; 32]>,
     pub arguments: PlanTable<u32, Datum>,
@@ -366,7 +392,8 @@ struct Pending {
     /// The session fields that the handler can write.
     session_writes: PlanKeys<FieldUse>,
     args: Vec<Datum>,
-    session_values: PlanTable<(crate::RowKey, FieldId), Datum>,
+    session_values: SessionFields,
+    lists: TabLists,
     template: TemplateId,
     holes: PlanKeys<HoleId>,
     edits: Vec<Staged>,
@@ -396,7 +423,6 @@ pub enum GestureMode {
 
 /// The element of a gesture in a view that is not embedded.
 struct Mount {
-    id: u32,
     plan: PlanHash,
     template: TemplateId,
     row: Option<OutputRow>,
@@ -445,6 +471,8 @@ pub struct BrowserCore {
     /// The bound that refused the last delivery or paint, where the viewer
     /// may learn it.
     limit: Option<(&'static str, u64)>,
+    /// Whether the last delivery held a plan that this core does not admit.
+    unreadable: bool,
 }
 
 impl BrowserCore {
@@ -457,14 +485,22 @@ impl BrowserCore {
         self.limit.take()
     }
 
+    /// Whether the last call failed because this core does not admit a plan that
+    /// the server sent. A newer core may know what the plan contains.
+    pub fn take_unreadable_plan(&mut self) -> bool {
+        std::mem::take(&mut self.unreadable)
+    }
+
     fn install_plans(
         &mut self,
         plans: &mut PlanMap<PlanHash, Rc<InstalledPlan>>,
         incoming: Vec<PlanBytes>,
     ) -> Result<(), Refusal> {
         let result = install_plans(plans, incoming);
-        if result == Err(Refusal::Limit) {
-            self.limit = Some(("plans", MAX_PLANS as u64));
+        match result {
+            Err(Refusal::Limit) => self.limit = Some(("plans", MAX_PLANS as u64)),
+            Err(_) => self.unreadable = true,
+            Ok(()) => {}
         }
         result
     }
@@ -1180,10 +1216,12 @@ impl BrowserCore {
                 entry.dependencies.retain(|id| !completed.contains(id));
                 for (&old, &new) in &rekeys {
                     if entry.causes.remove(&old).is_some() {
+                        let rows = entry.lists.values_mut().flatten();
                         for arg in entry
                             .args
                             .iter_mut()
                             .chain(entry.session_values.values_mut())
+                            .chain(rows.flat_map(|row| row.fields.values_mut()))
                         {
                             rewrite_reference(arg, old, new);
                         }
@@ -1347,6 +1385,52 @@ impl BrowserCore {
         Err(Refusal::Missing)
     }
 
+    /// Finds a painted template.
+    fn occurrence(&self, painted: &InstanceRef) -> Option<slots::Occurrence<'_>> {
+        self.snapshots.iter().find_map(|(&id, snapshot)| {
+            let root = self.subscriptions.root(id);
+            let Some(mount) = root.and_then(|root| root.find(painted)) else {
+                return self.trees.occurrence(id, painted);
+            };
+            Some(slots::Occurrence {
+                subscription: id,
+                instance: &snapshot.request.instance,
+                path: &[],
+                mount,
+                owner: slots::Owner::Page,
+            })
+        })
+    }
+
+    /// The instance that gets the events of a painted template, and the nested
+    /// patterns of that instance around it. A child that is installed on its own
+    /// keeps its state in its own instance, and not in the one that shows it.
+    fn receiver<'a>(&'a self, place: &slots::Occurrence<'a>) -> (&'a [u8], &'a [Step]) {
+        let targets = &self.snapshots[&place.subscription].policy.targets;
+        match targets.get(&place.mount.plan) {
+            Some(target) if !matches!(place.owner, slots::Owner::Page) => (target.as_bytes(), &[]),
+            _ => (place.instance, place.path),
+        }
+    }
+
+    /// The address of a template that the page shows now, as a press on it
+    /// would use it.
+    pub fn locate(&self, painted: &InstanceRef) -> Option<Location<'_>> {
+        let place = self.occurrence(painted)?;
+        let (plan, template) = (place.mount.plan, place.mount.template);
+        let (instance, path) = self.receiver(&place);
+        Some(Location {
+            subscription: place.subscription,
+            space: &self.snapshots[&place.subscription].request.space,
+            instance,
+            path,
+            plan,
+            view: self.plans.get(&plan)?.verified().templates[&template].view,
+            template,
+            row: place.mount.row.as_ref().map(|row| row.id),
+        })
+    }
+
     /// Executes the template binding for a gesture against the visible state.
     pub fn submit(&mut self, gesture: Gesture, now_ms: f64) -> Result<Submission, Refusal> {
         self.submit_with(gesture, now_ms, Ok)
@@ -1397,61 +1481,55 @@ impl BrowserCore {
             // Gestures arrive in the order in which people made them.
             self.waiting = behind;
         }
-        let mut gesture = gesture;
-        let (id, plan, template, row, shown, child) =
-            if let Some(mount) = self.mount(&gesture.instance, page, time)? {
-                let Mount {
-                    id,
-                    plan,
-                    template,
-                    row,
-                    shown,
-                } = mount;
-                (id, plan, template, row, shown, None)
-            } else {
-                let instance = gesture.instance.clone();
-                let child = self.snapshots.keys().find_map(|&id| {
-                    gesture.instance.clone_from(&instance);
-                    let found = self.trees.event(id, &mut gesture, &self.plans, page);
-                    found.transpose()
-                });
-                let Some(mut child) = child.transpose()? else {
+        let Some(place) = self.occurrence(&gesture.instance) else {
+            return publish(outdated());
+        };
+        let id = place.subscription;
+        let (plan, template, row, shown, child) = if let slots::Owner::Page = place.owner {
+            let Some(mount) = self.mount(id, &gesture.instance, page, time)? else {
+                return publish(outdated());
+            };
+            let Mount {
+                plan,
+                template,
+                row,
+                shown,
+            } = mount;
+            (plan, template, row, shown, None)
+        } else {
+            let Some(mut child) = place.event(&gesture, &self.plans, page)? else {
+                return publish(outdated());
+            };
+            let snapshot = &self.snapshots[&id];
+            let now =
+                time.max(i64::try_from(snapshot.policy.time).map_err(|_| Refusal::InvalidInput)?);
+            if snapshot.deadlines.needs_refresh(now) {
+                // Only a deadline can have changed what the page shows.
+                let expired = snapshot.deadlines.painted_at.is_some() && child.shown.is_some();
+                // Resolve the same mount through its current ancestors. Keep
+                // the repaint unpublished until the submission succeeds.
+                let (_, trees, _) = self.prepare_tick(time, Some(id))?;
+                let current = match trees.occurrence(id, &gesture.instance) {
+                    Some(place) => place.event(&gesture, &self.plans, page)?,
+                    None => None,
+                };
+                let Some(current) = current.filter(|current| {
+                    current.plan == child.plan
+                        && current.instance == child.instance
+                        && current.projected == child.projected
+                        && current.binding == child.binding
+                        && current.shown.is_some()
+                }) else {
+                    if expired {
+                        return Err(Refusal::Refused);
+                    }
                     return publish(outdated());
                 };
-                let snapshot = &self.snapshots[&child.id];
-                let now = time
-                    .max(i64::try_from(snapshot.policy.time).map_err(|_| Refusal::InvalidInput)?);
-                if snapshot.deadlines.needs_refresh(now) {
-                    // Only a deadline can have changed what the page shows.
-                    let expired = snapshot.deadlines.painted_at.is_some() && child.shown.is_some();
-                    // Resolve the same mount through its current ancestors. Keep
-                    // the repaint unpublished until the submission succeeds.
-                    let (_, trees, _) = self.prepare_tick(time, Some(child.id))?;
-                    gesture.instance = instance;
-                    let current = trees.event(child.id, &mut gesture, &self.plans, page)?;
-                    let Some(current) = current.filter(|current| {
-                        current.plan == child.plan
-                            && current.instance == child.instance
-                            && current.projected == child.projected
-                            && current.binding == child.binding
-                            && current.shown.is_some()
-                    }) else {
-                        if expired {
-                            return Err(Refusal::Refused);
-                        }
-                        return publish(outdated());
-                    };
-                    child = current;
-                }
-                (
-                    child.id,
-                    child.plan,
-                    TemplateId(0),
-                    child.row.take(),
-                    child.shown.take(),
-                    Some(child),
-                )
-            };
+                child = current;
+            }
+            let (row, shown) = (child.row.take(), child.shown.take());
+            (child.plan, TemplateId(0), row, shown, Some(child))
+        };
         let browser = self.session.clone().ok_or(Refusal::Missing)?;
         let mut request = self.snapshots[&id].request.clone();
         let installed = self.plans[&plan].clone();
@@ -1719,6 +1797,21 @@ impl BrowserCore {
                 }
             }
         }
+        let mut lists = TabLists::new();
+        if !session_local {
+            let handler = match &target {
+                Target::Handler(id, _) => Some(*id),
+                _ => None,
+            };
+            lists = tab_lists::collect(
+                &evaluator,
+                &policy,
+                handler,
+                &mut session_fields,
+                &mut observed,
+                &mut self.labels,
+            );
+        }
         // A paint shows a pending event only through the holes that its binding
         // predicts and through its presence fields.
         let predicts = matches!(&binding.prediction, Prediction::Predict { holes } if !holes.is_empty())
@@ -1790,7 +1883,10 @@ impl BrowserCore {
                 arguments: Default::default(),
                 dependencies: vec![],
                 causes: Default::default(),
-                session_values: values,
+                session_values: TabValues {
+                    fields: values,
+                    ..Default::default()
+                },
             });
             self.session_local.push(SessionOverlay {
                 ordinal,
@@ -1811,13 +1907,17 @@ impl BrowserCore {
                     session_values.insert((row.clone(), *field), value.clone());
                 }
             }
-            let (dependencies, causes) = prediction::dependencies(
+            let (dependencies, mut causes) = prediction::dependencies(
                 &candidates,
                 &observed,
                 row.as_ref().map(|row| row.id),
                 &args,
                 &target,
             );
+            // The event states these rows itself. No answer lists them.
+            for row in lists.values().flatten() {
+                causes.remove(&row.id);
+            }
             let (destination, routed) = match binding.target {
                 EventBindingTarget::Handler { handler }
                 | EventBindingTarget::Reviewed { handler, .. } => (handler, None),
@@ -1834,6 +1934,8 @@ impl BrowserCore {
                 session_values.clone(),
                 &mut self.labels,
             )?;
+            let stated =
+                tab_lists::payload(verified.executable(), lists.clone(), &mut self.labels)?;
             if !preview {
                 self.pending.push(Pending {
                     id: event_id.clone(),
@@ -1854,6 +1956,7 @@ impl BrowserCore {
                         .unwrap_or_default(),
                     args,
                     session_values,
+                    lists,
                     template,
                     holes: match &binding.prediction {
                         Prediction::Predict { holes } => holes.clone(),
@@ -1893,7 +1996,10 @@ impl BrowserCore {
                 arguments: fields,
                 dependencies,
                 causes,
-                session_values: payload,
+                session_values: TabValues {
+                    fields: payload,
+                    lists: stated,
+                },
             })
         };
         // Session-local edits have their own overlay, which every paint shows.
@@ -1937,32 +2043,32 @@ impl BrowserCore {
             })
     }
 
-    /// Finds the element of a gesture that a person made on `page`, with the
-    /// row that it stands for now, also if that is not painted yet.
+    /// Finds the element of a gesture that a person made on `page` in a view that
+    /// is not embedded, with the row that it stands for now, also if that is not
+    /// painted yet.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn mount(
         &mut self,
+        id: u32,
         instance: &InstanceRef,
         page: u32,
         time: i64,
     ) -> Result<Option<Mount>, Refusal> {
-        let Some((id, mount)) = self.subscriptions.mounted(instance) else {
-            return Ok(None);
+        let next;
+        // Nothing arrived since the page was painted.
+        let mounts = if self.snapshots[&id].deadlines.painted_at.is_some() {
+            &self.subscriptions
+        } else {
+            next = self.prepare_tick(time, Some(id))?.0;
+            &next
         };
-        let found = |mount: &render::Mounted| Mount {
-            id,
+        let mount = mounts.root(id).and_then(|root| root.find(instance));
+        Ok(mount.map(|mount| Mount {
             plan: mount.plan,
             template: mount.template,
             row: mount.row.clone(),
             shown: mount.on(page).map(|row| row.cloned()),
-        };
-        // Nothing arrived since the page was painted.
-        if self.snapshots[&id].deadlines.painted_at.is_some() {
-            return Ok(Some(found(mount)));
-        }
-        let next = self.prepare_tick(time, Some(id))?.0;
-        let next = next.root(id).and_then(|root| root.find(instance));
-        Ok(next.map(found))
+        }))
     }
 
     /// The second at which the current subscriptions next change with no message:
@@ -2223,7 +2329,7 @@ impl BrowserCore {
             let event = &self.pending[index];
             if event.handler.is_none() {
                 let plan = self.plans[&event.plan].verified();
-                image::bind_write_only(
+                image::bind_written(
                     &mut root,
                     &policy,
                     &plan,
@@ -2248,8 +2354,10 @@ impl BrowserCore {
         let identity = prediction_identity(&self.first_session);
         let bindings = PlanTable::new();
         let authority = PlanTable::new();
-        let mut evaluator =
-            Evaluator::new(&verified, world, &session, &identity, &bindings, &authority);
+        let world = tab_lists::as_stated(world, &event.lists, &session, &self.labels);
+        let mut evaluator = Evaluator::new(
+            &verified, &world, &session, &identity, &bindings, &authority,
+        );
         evaluator.session_inputs = Some(&event.session_values);
         evaluator.committed_session = true;
         evaluator.origin = EventOrigin::Session;
@@ -2265,7 +2373,11 @@ impl BrowserCore {
                 )?);
             }
         }
-        evaluator.run_handler(handler, args, event.ordinal, &mut self.labels, BUDGET)
+        let run = evaluator.run_handler(handler, args, event.ordinal, &mut self.labels, BUDGET)?;
+        if event.handler.is_none() && tab_lists::reads_space(&verified, &run, &world) {
+            return Err(Refusal::Missing);
+        }
+        Ok(run)
     }
 
     /// Puts the session values of the server's run in the place of those that
@@ -2709,7 +2821,8 @@ impl BrowserCore {
                         }
                         result.include_fields(fields.values().flatten());
                     }
-                    views::Edit::Remove(_) | views::Edit::Place { .. } => {}
+                    views::Edit::Reason(_) | views::Edit::Remove(_) | views::Edit::Place { .. } => {
+                    }
                 }
             }
         }

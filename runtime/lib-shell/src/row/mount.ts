@@ -39,6 +39,7 @@ import {
 import { registerComponents } from "../../../client/src/boot/components.ts";
 import { guestSession } from "../../../client/src/guest/compiled.ts";
 import type { UnconfirmedAction } from "../../../client/src/host/pending-events.ts";
+import { closeInOrder } from "../../../client/src/host/signing-queue.ts";
 import type { HostTheme } from "../../../ui/src/v2/components/cf-theme/row.ts";
 import { Backoff } from "./backoff.ts";
 import {
@@ -47,6 +48,7 @@ import {
   DeviceHandshakeInterrupted,
 } from "./connection.ts";
 import type { DeviceIdentity } from "./device-identity.ts";
+import { unsavedNotices } from "./notices.ts";
 import {
   type Deployment,
   type Recovered,
@@ -216,6 +218,7 @@ export async function mountPattern(
     };
     const notice = new RefusalNotice(root, document.createElement("p"));
     const refused = (reason: Reason) => notice.show(refusalMessage(reason));
+    const unsaved = unsavedNotices(root);
     const guests = guestSession(
       server.base,
       sub.space,
@@ -348,7 +351,14 @@ export async function mountPattern(
           callbacks.onCommit?.();
         }
       },
-      onError: report,
+      onUnsavedText(notice) {
+        if (!closed) unsaved.show(notice);
+      },
+      onError: session.errors(
+        assets.wasm,
+        () => closed ? undefined : current,
+        report,
+      ),
       onRenderIssues: (issues) =>
         console.warn("Pattern rendering issues", issues),
       onSubscriptionRefused(_, request, bound) {
@@ -382,6 +392,7 @@ export async function mountPattern(
         session.releaseBaseline(sub.space, sub.subId);
         session.releaseRecovered(forwardRecovered);
         notice.remove();
+        unsaved.close();
         provider.remove();
         return closing;
       },
@@ -458,7 +469,7 @@ export type MountEnd =
    */
   | { kind: "ended"; message: EndSession }
   /**
-   * The deployment requires a newer build, which is verified here. The host
+   * The mount needs a newer build, which is verified here. The host
    * serves it and mounts again with `journal`, which sends the actions saved
    * under it again. `unconfirmed` lists actions that could not be saved.
    */
@@ -486,8 +497,9 @@ export interface MountOptions extends MountCallbacks {
   assets: PatternAssets;
 
   /**
-   * Receives a failure that does not end the mount, such as a render error.
-   * It defaults to `reportError`.
+   * Receives a failure that does not end the mount, such as a render error. If
+   * no build can read the pattern's plan, the element stays empty and only this
+   * error says why. It defaults to `reportError`.
    */
   onError?: (error: unknown) => void;
 
@@ -661,7 +673,7 @@ export async function mountAddress(
       connection,
       retire() {
         retired = true;
-        connection.socket.close();
+        closeInOrder(connection.socket);
       },
     };
     return connection;

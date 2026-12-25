@@ -30,9 +30,10 @@ that reads every row, and is not part of the count. Append a plan's debug frame
 to its executable to decode it with `decode_plan`.
 
 A change after which the compiler can give another plan for the same source or
-refuse it, or the verifier can refuse an installed plan, adds a line to the list
-in `src/version.rs`. The length of that list is the compiler's version, which
-each plan's source record names.
+refuse it, or the verifier can refuse an installed plan, adds a file to
+[`plan-changes/`](plan-changes/README.md). The number of these files, plus the
+changes listed in `src/version.rs`, is the compiler's version, which each plan's
+source record names.
 
 Before parsing, the compiler checks each source module for excessive nesting,
 long operator chains and a total of more than 2,048 syntax markers such as

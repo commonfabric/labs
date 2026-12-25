@@ -4,7 +4,7 @@
 mod first_view;
 
 use super::*;
-use crate::directory::{DeliveryQueue, Peer};
+use crate::directory::{DeliveryQueue, Peer, SessionEnded};
 use crate::interconnect::{
     ConnectedRouter, GateRefusal, HostMsg, InterconnectGate, REFUSED, StreamOpenHeader,
     WritePermit, read_frame, write_frame,
@@ -252,6 +252,7 @@ fn authenticate(
             (lease.live_edits, "live-edits"),
             (lease.restore_gap, "restore-gap"),
             (lease.mount_reuse, "mount-reuse"),
+            (lease.list_reason, "list-reason"),
             (lease.release_session, session::RELEASE_SESSION),
         ] {
             if enabled && !offers.iter().any(|s| s == name) {
@@ -319,7 +320,10 @@ impl Request {
 
     pub(crate) fn refused(&self) -> Option<Vec<u8>> {
         let view = match self {
-            Self::Editor(m) => return m.refusal().encode(),
+            Self::Editor(m) => {
+                use commonfabric_core_abi::collaborative::End;
+                return m.refusal(End::Withheld).encode();
+            }
             Self::Create(m) => {
                 return Created {
                     seq: 1,
@@ -773,10 +777,7 @@ impl Routing {
             } else {
                 (request, extensions, Default::default())
             };
-        if !prepare
-            && extensions.branch.is_none()
-            && matches!(&request, Request::View(ClientMessage::Event(_), _))
-        {
+        if queued(&request, &extensions) {
             return match directory
                 .enqueue(
                     &state.lookups,
@@ -788,6 +789,7 @@ impl Routing {
                 .await
             {
                 Ok(()) => Ok(()),
+                Err(error) if error.is::<SessionEnded>() => Err(End::NotRun),
                 Err(error) => match error.downcast_ref::<GateRefusal>() {
                     Some(&refusal) => Err(refusal.into()),
                     None => Err(Closing::Restart.into()),
@@ -873,6 +875,15 @@ impl Routing {
     }
 }
 
+/// Whether [`Routing::dispatch`] puts `request` in the event queue of its
+/// space, which runs it even if the session no longer waits.
+fn queued(request: &Request, extensions: &Options) -> bool {
+    use commonfabric_core_exec::space_instance::SpaceVerbId;
+    extensions.branch.is_none()
+        && matches!(request, Request::View(ClientMessage::Event(m), _)
+            if m.handler != SpaceVerbId::Merge as u32)
+}
+
 fn pattern_review(bytes: &[u8]) -> Option<Request> {
     let (review, instance, action) = Review::decode_pattern(bytes)?;
     Some(Request::PatternReview(review, instance, action))
@@ -885,6 +896,8 @@ enum End {
     Protocol,
     /// The gate refused a routed session's space.
     Refused(GateRefusal),
+    /// An admitted event did not run, because the session had ended already.
+    NotRun,
 }
 
 impl From<Closing> for End {
@@ -1004,6 +1017,7 @@ pub(crate) fn register(
     verified.live_edits = lease.live_edits;
     verified.restore_gap = lease.restore_gap;
     verified.mount_reuse = lease.mount_reuse;
+    verified.list_reason = lease.list_reason;
     verified.description_suffix_bytes = description_suffix_bytes(lease.signed);
     // A session with no welcome, as a routed one, has no interaction
     // binding, so nothing it signs verifies.
@@ -1396,10 +1410,43 @@ impl Edits {
             .await
             .map_err(|_| BurstError::Protocol)
     }
+
+    /// Clears what a request that has run no longer needs: its evidence, and
+    /// the burst whose edit it committed.
+    async fn dispatched(
+        &mut self,
+        routing: &Routing,
+        paired: Option<(u16, [u8; 16])>,
+    ) -> Result<(), End> {
+        let invocation = &routing.peer.verified.invocation;
+        invocation.lock().map_err(|_| Closing::Restart)?.take();
+        let Some((slot, id)) = paired else {
+            return Ok(());
+        };
+        let Some(event) = self.events.get(&slot).filter(|e| e.client_event_id == id) else {
+            return Ok(());
+        };
+        let state = &routing.state;
+        let actor = routing.peer.session.principal;
+        if state
+            .directory
+            .predecessor_settled(&state.lookups, actor, event, &id)
+            .await
+            .map_err(|_| Closing::Restart)?
+        {
+            self.chains.committed(slot);
+            let event = self.events.remove(&slot).unwrap();
+            Self::clear(routing, &event).await;
+        }
+        Ok(())
+    }
 }
 
 enum Lookup {
     Outcome(Result<(), End>),
+    /// An event has run, and its changes are sent. With the slot and the
+    /// identifier of the burst that was paired with it.
+    Event(Result<(), End>, Option<(u16, [u8; 16])>),
     Invocation(Result<Box<SignedLookup>, End>),
     Seal(Result<bool, BurstError>),
 }
@@ -1436,12 +1483,15 @@ async fn run(
     let mut burst_slots = BTreeMap::new();
     let mut edits = Edits::default();
     // Keep one request in flight. Delivery and burst deadlines stay live
-    // while maintenance holds the snapshot needed for its receipt.
+    // while maintenance holds the snapshot needed for its receipt, and while
+    // an event waits for its turn or its changes go to other sessions.
     let peer = routing.peer.clone();
     let mut pending: Option<MaybeDone<BoxFuture<'_, (Bytes, Lookup)>>> = None;
     let mut sequences = crate::lifecycle::interaction::Sequences::default();
     let mut ended = lease.ended.clone();
     let mut waiting = None;
+    // The identifier of the event that `pending` runs.
+    let mut admitted = None;
     let relay = routing.peer.presence.get().cloned();
     let mut flush = tokio::time::interval(std::time::Duration::from_millis(
         lease
@@ -1537,6 +1587,17 @@ async fn run(
                         result?;
                         continue;
                     }
+                    if let Some(Lookup::Event(result, paired)) = lookup {
+                        let event = admitted.take();
+                        edits.sealing = None;
+                        if matches!(result, Err(End::NotRun)) {
+                            waiting = event;
+                            return Err(lease.live().err().unwrap_or(Closing::Restart).into());
+                        }
+                        result?;
+                        edits.dispatched(&routing, paired).await?;
+                        continue;
+                    }
                     #[cfg(feature = "measure")]
                     if lookup.is_none() {
                         crate::directory::measurement::record(
@@ -1578,7 +1639,7 @@ async fn run(
                             let Body::Seal{burst,..}=&seal.body else {return Err(End::Protocol)};
                             let slot = burst.burst_slot;
                             let result = match lookup {
-                                Some(Lookup::Invocation(_) | Lookup::Outcome(_)) => return Err(End::Protocol),
+                                Some(Lookup::Invocation(_) | Lookup::Outcome(_) | Lookup::Event(..)) => return Err(End::Protocol),
                                 Some(Lookup::Seal(result)) => {
                                     edits.sealing = None;
                                     if matches!(result, Ok(true)) {
@@ -1686,6 +1747,7 @@ async fn run(
                                 }
                                 _=>()
                             };
+                            let in_queue = queued(&request, &extensions);
                             let dispatch = Routing::dispatch(&peer, scope.as_deref(), &state, lease.token, request, extensions);
                             if bytes[5] == OUTCOME {
                                 pending = Some(maybe_done(Box::pin(async move {
@@ -1693,17 +1755,21 @@ async fn run(
                                 }) as BoxFuture<'_, _>));
                                 continue;
                             }
-                            dispatch.await?;
-                            routing.peer.verified.invocation.lock().map_err(|_|Closing::Restart)?.take();
-
-                            if let Some((slot,id))=paired_slot
-                                && let Some(event)=edits.events.get(&slot)
-                                && event.client_event_id==id
-                                && state.directory.predecessor_settled(&state.lookups, routing.peer.session.principal,event,&event.client_event_id).await.map_err(|_|Closing::Restart)?{
-                                edits.chains.committed(slot);
-                                let event=edits.events.remove(&slot).unwrap();
-                                Edits::clear(&routing,&event).await;
+                            if in_queue {
+                                // The event can commit this burst, which must not expire meanwhile.
+                                edits.sealing = paired_slot.map(|(slot, _)| slot);
+                                let mut event = maybe_done(Box::pin(async move {
+                                    (bytes, Lookup::Event(dispatch.await, paired_slot))
+                                }) as BoxFuture<'_, _>);
+                                // One poll admits the event, before anything else can end the
+                                // session. Its answer then comes through the peer's queue.
+                                let _ = futures_util::poll!(&mut event);
+                                pending = Some(event);
+                                admitted = waiting.take();
+                                continue;
                             }
+                            dispatch.await?;
+                            edits.dispatched(&routing, paired_slot).await?;
                             waiting = None;
                             continue;
                         }
@@ -1731,6 +1797,16 @@ async fn run(
         }
     };
     let result = exchange.await;
+    // The server runs an admitted event only while its session is registered.
+    if admitted.is_some()
+        && let Some(event) = &mut pending
+    {
+        (&mut *event).await;
+        let ran = std::pin::Pin::new(event).take_output();
+        if matches!(ran, Some((_, Lookup::Event(Err(End::NotRun), _)))) {
+            waiting = admitted;
+        }
+    }
     drop(pending);
     for event in edits.events.values() {
         Edits::clear(&routing, event).await
@@ -1801,6 +1877,7 @@ fn end_message(reason: End) -> Option<Vec<u8>> {
             .encode();
         }
         End::Session(c) => c,
+        End::NotRun => Closing::Restart,
         End::Protocol => Closing::Features,
         End::Refused(_) => Closing::Authority,
     })
@@ -1845,6 +1922,29 @@ async fn write(
         .ok()
 }
 
+/// How many requests of any size can wait for a session's worker.
+const MAILBOX: usize = 32;
+/// How many can wait if each one past `MAILBOX` has at most `SMALL_REQUEST`
+/// bytes. A page opens all of its editors at once with two requests for each,
+/// and at the same time it can leave as many others.
+const SMALL_MAILBOX: usize = MAILBOX + 4 * commonfabric_core_abi::collaborative::MAX_STREAMS;
+/// Holds a request for an editor with the longest address.
+const SMALL_REQUEST: usize = 2048;
+
+/// Requests that wait for the worker behind a mailbox of `SMALL_MAILBOX`.
+fn waiting(mailbox: &mpsc::Sender<Bytes>) -> usize {
+    mailbox.max_capacity() - mailbox.capacity()
+}
+
+/// Leaves a request for the worker. Returns whether the mailbox had room.
+fn post(mailbox: &mpsc::Sender<Bytes>, request: Bytes) -> bool {
+    (waiting(mailbox) < MAILBOX || request.len() <= SMALL_REQUEST)
+        && !matches!(
+            mailbox.try_send(request),
+            Err(mpsc::error::TrySendError::Full(_))
+        )
+}
+
 async fn multiplex(
     state: &Arc<HttpState>,
     authority: &str,
@@ -1875,7 +1975,7 @@ async fn multiplex(
                 let bytes = welcome.encode_with_presence(lease.presence)?;
                 let bytes = if lease.signed {lease.interaction.attach(&bytes).ok()?} else {bytes};
                 write(socket, number, Some(limit), bytes).await?;
-                let (tx, rx) = mpsc::channel(32);
+                let (tx, rx) = mpsc::channel(SMALL_MAILBOX);
                 let inbox = first_view::Inbox::new(rx, first);
                 let worker = workers.spawn(run(state.clone(), number, lease, kind, routing, inbox, outgoing.clone()));
                 sessions.insert(number, (tx, worker));
@@ -1968,12 +2068,12 @@ async fn multiplex(
                         return write(socket, 0, None, end_message(End::Protocol)?).await;
                     };
                     if let Some((tx, worker)) = sessions.get(&number) {
-                        if kind == commonfabric_core_protocol::presence::PRESENT && tx.capacity() <= 1 {
+                        if kind == commonfabric_core_protocol::presence::PRESENT && waiting(tx) + 1 >= MAILBOX {
                             continue;
                         }
                         // Waiting on a full mailbox here would also block the
                         // writer that drains it and every sibling on the socket.
-                        if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(bytes) {
+                        if !post(tx, bytes) {
                             worker.abort();
                             sessions.remove(&number);
                             write(socket, number, None, closing(Closing::Restart).encode()?).await?;
@@ -2188,7 +2288,7 @@ pub(super) async fn routed(
         let _ = recv.stop(refused);
         return;
     };
-    let (incoming, mailbox) = mpsc::channel(32);
+    let (incoming, mailbox) = mpsc::channel(MAILBOX);
     let (outgoing, mut packets) = mpsc::channel::<Packet>(1);
     let worker = tokio::spawn(run(
         state.clone(),
@@ -2261,6 +2361,61 @@ pub(super) async fn routed(
 mod tests {
     use super::*;
     use commonfabric_core_identity::SigningKey;
+
+    #[test]
+    fn many_small_requests_and_few_large_ones_can_wait_for_a_worker() {
+        let (tx, mut rx) = mpsc::channel(SMALL_MAILBOX);
+        let small = || Bytes::from(vec![0; SMALL_REQUEST]);
+        let large = || Bytes::from(vec![0; SMALL_REQUEST + 1]);
+        assert!((0..MAILBOX).all(|_| post(&tx, large())));
+        assert!(!post(&tx, large()));
+        assert!((MAILBOX..SMALL_MAILBOX).all(|_| post(&tx, small())));
+        assert!(!post(&tx, small()));
+        rx.try_recv().unwrap();
+        assert!(!post(&tx, large()));
+        assert!(post(&tx, small()));
+        // A worker that has ended reports its own reason.
+        drop(rx);
+        assert!(post(&tx, small()));
+    }
+
+    #[test]
+    fn an_editor_with_the_longest_address_can_open_in_a_small_request() {
+        use commonfabric_core_abi::collaborative::{Action, Editor, Occurrence, Request, Step};
+        let step = Step {
+            template: 1,
+            row: [2; 32],
+            slot: 3,
+        };
+        let at = |steps| Occurrence {
+            space: [4; 32],
+            instance: [5; 32],
+            path: vec![step; steps],
+            plan: [6; 32],
+            template: 7,
+            row: Some([8; 32]),
+            mount: 9,
+        };
+        let open = |steps| {
+            let editor = Editor {
+                sub_id: 1,
+                view: 2,
+                hole: 3,
+                at: Some(at(steps)),
+            };
+            let event = Some(vec![1; 32]);
+            let action = Action::Resume { base: 1, event };
+            Request { editor, action }.encode()
+        };
+        let longest = open(32).unwrap();
+        assert!(Request::decode(&longest).is_some());
+        assert!(open(33).is_none());
+        let route = Route {
+            session: u16::MAX.into(),
+            ..Default::default()
+        };
+        assert!(route.attach(longest).unwrap().len() <= SMALL_REQUEST);
+    }
 
     #[test]
     fn only_signed_descriptions_need_room_for_the_space_key() {

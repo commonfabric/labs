@@ -12,6 +12,7 @@ pub(crate) struct Mounted {
     pub(super) leaf_cost: usize,
     regions: Vec<(Option<u32>, Option<Mounted>)>,
     pub(super) lists: Vec<Vec<(Id, Mounted)>>,
+    reasons: Vec<Option<UnavailableReason>>,
     slots: Vec<Slot>,
     /// The first page on which the element stands for this row and values.
     since: u32,
@@ -365,6 +366,10 @@ impl Renderer {
                     batch,
                 )?,
             );
+            let reason = node.reasons[index];
+            if previous.and_then(|old| old.reasons[index]) != reason {
+                batch.changes.push(Change::ListReason { list, reason });
+            }
         }
         Ok(Mounted {
             instance,
@@ -375,6 +380,7 @@ impl Renderer {
             leaf_cost: node.leaf_cost,
             regions,
             lists,
+            reasons: node.reasons,
             slots: node.slots,
             since,
             before,

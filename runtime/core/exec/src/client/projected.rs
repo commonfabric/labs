@@ -315,21 +315,31 @@ fn hidden_region(
                     } else {
                         &[]
                     };
-                    let base = eval.delivered_slot(query, 0, args)?;
-                    let derived;
+                    let base = eval
+                        .delivered_slot(query, 0, args)?
+                        .and_then(|output| output.as_ref().ok());
+                    let mut derived = None;
+                    // Only a failure of this list may leave it out below.
+                    counters.unavailable = None;
                     let output = match eval
-                        .delivered_window(query, window, args, labels, BUDGET, counters)?
+                        .delivered_window(query, window, args, labels, BUDGET, counters)
                     {
-                        Some(output) => output,
-                        None => {
+                        Ok(Some(output)) => Ok(output),
+                        Err(error) => Err(error),
+                        Ok(None) => {
                             let Some(source) = base else {
                                 continue;
                             };
-                            derived = eval.window_from_rows(
+                            eval.window_from_rows(
                                 query, window, args, source, labels, BUDGET, counters,
-                            )?;
-                            &derived
+                            )
+                            .map(|rows| &*derived.insert(rows))
                         }
+                    };
+                    let output = match output {
+                        // A list that could not be computed has no rows.
+                        Err(_) if counters.unavailable.is_some() => continue,
+                        output => output?,
                     };
                     let owns_row = output.rows.iter().any(|r| r.id == target.row);
                     if *item == target.template {
@@ -357,14 +367,24 @@ fn hidden_region(
 const UNAVAILABLE: &str = "This item is not available.";
 
 #[derive(Clone)]
-struct Entry {
+pub(super) struct Entry {
     id: u32,
     parent: SlotRef,
     instance: Id,
+    /// The nested patterns of `instance` down to this one.
+    path: Vec<Step>,
     plan: PlanHash,
     verbs: PlanTable<InputId, (Id, PlanHash, HandlerId)>,
     /// The first page on which its verbs call these handlers.
-    since: u32,
+    pub since: u32,
+}
+
+impl Entry {
+    /// The plan and the handler of a verb that the page passes in.
+    pub fn verb(&self, input: InputId) -> Option<(PlanHash, HandlerId)> {
+        let (_, plan, handler) = *self.verbs.get(&input)?;
+        Some((plan, handler))
+    }
 }
 
 #[derive(Clone, Default)]
@@ -392,50 +412,20 @@ impl Windows {
         self.replaced || self.renderer.replaced()
     }
 
-    pub(super) fn event(
+    pub(super) fn occurrence(
         &self,
-        gesture: &Gesture,
-        plans: &PlanMap<PlanHash, Rc<InstalledPlan>>,
-        id: u32,
-        page: u32,
-    ) -> Result<Option<slots::EventSource>, Refusal> {
-        let Some((key, node)) = self.renderer.mounted(&gesture.instance) else {
-            return Ok(None);
-        };
-        let Some(entry) = self.entries.iter().find(|e| e.id == key) else {
-            return Ok(None);
-        };
-        let Some(plan) = plans.get(&entry.plan) else {
-            return Ok(None);
-        };
-        let plan = plan.verified();
-        let shown = node.on(page).filter(|_| entry.since <= page);
-        let template = &plan.templates[&node.template];
-        let Some(binding) = render::gesture_binding(template, gesture, shown.is_some())? else {
-            return Ok(None);
-        };
-        let mut binding = binding.clone();
-        let mut target = entry.plan;
-        if let EventBindingTarget::VerbRef {
-            reference: Binding::Input { input },
-        } = binding.target
-        {
-            let Some(&(_, host, handler)) = entry.verbs.get(&input) else {
-                return Ok(None);
-            };
-            target = host;
-            binding.target = EventBindingTarget::Handler { handler };
-        }
-        Ok(Some(slots::EventSource {
-            id,
-            plan: entry.plan,
-            instance: entry.instance.as_bytes().to_vec(),
-            world: Default::default(),
-            row: node.row.clone(),
-            shown: shown.map(|row| row.cloned()),
-            binding,
-            projected: Some(target),
-        }))
+        painted: &InstanceRef,
+        subscription: u32,
+    ) -> Option<slots::Occurrence<'_>> {
+        let (key, mount) = self.renderer.mounted(painted)?;
+        let entry = self.entries.iter().find(|e| e.id == key)?;
+        Some(slots::Occurrence {
+            subscription,
+            instance: entry.instance.as_bytes(),
+            path: &entry.path,
+            mount,
+            owner: slots::Owner::Window(entry),
+        })
     }
 
     // Removing an ancestor disposes its entire subtree, including scalar slots.
@@ -507,7 +497,8 @@ impl Windows {
         let by_row = || {
             let mut rows = Confirmed::new();
             for ((query, _), output) in confirmed {
-                rows.extend(output.rows.iter().map(|row| ((*query, row.id), row)));
+                let shown = output.iter().flat_map(|o| &o.rows);
+                rows.extend(shown.map(|row| ((*query, row.id), row)));
             }
             rows
         };
@@ -785,6 +776,15 @@ impl Windows {
                     other => Command::Render(other),
                 });
             }
+            let mut path = Vec::new();
+            if let TemplateNode::Application { .. } = site {
+                path.extend(owner_entry.into_iter().flat_map(|entry| &entry.path));
+                path.push(Step {
+                    template: m.template,
+                    row: m.row,
+                    slot: m.slot,
+                });
+            }
             // Several hidden slots can share the same list window.
             owner_images.insert(index as u32 + 1, delivered);
             rendered[index] = Some(self.entries.len());
@@ -792,6 +792,7 @@ impl Windows {
                 id: local,
                 parent: parent_slot,
                 instance: m.instance,
+                path,
                 plan: m.plan,
                 verbs,
                 since,

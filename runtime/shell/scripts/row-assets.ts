@@ -18,6 +18,7 @@ const inputs = [
   "rust-toolchain.toml",
   "wasm/build-browser.sh",
   "wasm/layout.py",
+  "wasm/panics.py",
   ...[
     "abi",
     "exec",

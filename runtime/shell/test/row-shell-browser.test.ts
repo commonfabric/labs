@@ -27,7 +27,11 @@ import {
 } from "../../client/integration/directory.ts";
 import { RowDriver } from "../../client/src/driver/mod.ts";
 import { commitGesture } from "../../client/scripts/browser-transfers.ts";
-import { decodeDelegation, SigningKey } from "../../client/src/identity/mod.ts";
+import {
+  decodeDelegation,
+  didFromPublicKey,
+  SigningKey,
+} from "../../client/src/identity/mod.ts";
 import { decodeSigned } from "../../client/src/trusted/interaction.ts";
 import { rowLocation } from "../src/row/mod.ts";
 import {
@@ -121,14 +125,14 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
             }));
           const saved = await storage();
           const device = await page.evaluate(readBrowserDevice);
-          expect(new SigningKey(Uint8Array.fromHex(device.deviceSeed)).did)
+          expect(didFromPublicKey(Uint8Array.fromHex(device.publicKey!)))
             .toBe(delegation.delegate);
           expect(Object.keys(saved.local)).toEqual([]);
           expect(saved.session).toEqual({});
           expect(saved.databases.map((d) => d.name)).toContain("cf.row");
           expect(device).toEqual({
             principal,
-            deviceSeed: device.deviceSeed,
+            publicKey: device.publicKey,
             chain: records,
           });
           for (
@@ -307,10 +311,15 @@ async function exerciseInstance(
             socket.on("framereceived", ({ payload }) => {
               if (typeof payload === "string") return;
               const message = decodeServerMessage(new Uint8Array(payload));
-              if (message.kind === "presence" && message.admitted) {
-                admitted = true;
+              if (message.kind !== "editors") return;
+              for (const { update, editors } of message.updates) {
+                if (update.kind === "presence" && update.admitted) {
+                  admitted = true;
+                }
+                if (update.kind === "editorClosed") {
+                  for (const { subId } of editors) closed.push(subId);
+                }
               }
-              if (message.kind === "editorClosed") closed.push(message.subId);
             });
           });
           await page.goto(route.href);
@@ -1001,21 +1010,46 @@ describe("directory instances", { ignore: unavailable }, () => {
       new URL("./covering-view.fixture.tsx", import.meta.url),
       async (page) => {
         await page.getByRole("button", { name: "grant…" }).press("Enter");
-        const message = page.locator("body > p");
+        const messages = page.locator(".row-messages");
+        const message = messages.getByRole("alert").locator("p");
         await message.waitFor();
-        await message.scrollIntoViewIfNeeded();
-        for (const own of [message, page.locator("nav a").first()]) {
-          expect(
-            await own.evaluate((element) => {
-              const { x, y, width, height } = element.getBoundingClientRect();
-              const top = document.elementFromPoint(
-                x + width / 2,
-                y + height / 2,
-              );
-              return element.contains(top);
-            }),
-          ).toBe(true);
-        }
+        const inSight = async () => {
+          for (const own of [message, page.locator("nav a").first()]) {
+            expect(
+              await own.evaluate((element) => {
+                const { x, y, width, height } = element.getBoundingClientRect();
+                const top = document.elementFromPoint(
+                  x + width / 2,
+                  y + height / 2,
+                );
+                return element.contains(top);
+              }),
+            ).toBe(true);
+          }
+        };
+        await inSight();
+        expect(await page.evaluate(() => scrollY)).toBe(0);
+        const scrolled = await page.evaluate(() => {
+          document.querySelector<HTMLElement>(".row-shell > main")!.style
+            .minHeight = "3000px";
+          scrollTo(0, 1000);
+          return scrollY;
+        });
+        expect(scrolled).toBe(1000);
+        await inSight();
+        // While a notice hides the page, a message stands beside it.
+        const hidden = await page.evaluate(() => {
+          const notice = document.createElement("section");
+          notice.className = "row-interruption";
+          document.body.append(notice);
+          const selector = ".row-shell:not(:has(~ .row-interruption)) > nav";
+          const found = document.body.querySelector(selector);
+          notice.remove();
+          return !found && !!document.body.querySelector(selector);
+        });
+        expect(hidden).toBe(true);
+        await messages.getByRole("button", { name: "Dismiss" }).click();
+        await message.waitFor({ state: "detached" });
       },
     );
   });

@@ -163,8 +163,24 @@ canonical envelopes.
   with u32 0xffffffff and one target — tag 0 with u32 handler and captured value
   list, tag 1 with a 32-byte verb handle, or tag 2 with row target and u32
   field. The session input blob is empty or a list of row target, u32 field, and
-  value triples. An expected refusal succeeds with a Refused, a Threw, or an
-  Outdated command and no outbound event.
+  value triples. If the event carries lists of the tab, a list of them follows:
+  each is a u32 relation and a list of its rows in order, which can be empty,
+  and each row is its 32-byte identifier and a list of u32 field numbers and
+  values. An expected refusal succeeds with a Refused, a Threw, or an Outdated
+  command and no outbound event.
+- `submit` with a u64 of `0xfffffffffffffffd` in place of the time, followed by
+  a list of instance references, asks where the painted templates belong. The
+  reply is a list with one optional entry for each: the u32 subscription, the
+  space and the instance as identifiers, a list of the nested patterns of the
+  instance around the template (a u32 template, a 32-byte row and a u32 slot,
+  from the outside), the 32-byte plan hash, the u32 view, the u32 template and
+  its optional 32-byte row. The instance is empty in the entry of a subscription
+  that names no instance. A template that is no longer painted has no entry. An
+  event of the template goes to the same instance. The entry has everything in
+  the address of an editor in the template except two numbers that the host
+  adds: the hole of the editor in the template, and the number that the host
+  gave the editor when it mounted it. Two editors that show one text on the same
+  page differ only in the second number.
 - `tick` accepts the binary64 host time and a u32, and replies with a render
   batch. The number says how many Replaced commands the page applied after the
   person made the oldest gesture that the host has yet to submit. It is zero if

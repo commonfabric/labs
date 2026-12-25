@@ -350,14 +350,14 @@ fn mixed_members_keep_child_events_through_moves_and_use_only_declared_minimum_t
     for kind in 1..=2 {
         let id = member(kind);
         let child = library.entries[&id].0.verified();
-        let gesture = Gesture {
-            instance: InstanceRef::Explicit(mounts[&id]),
-            binding: 0,
-            event_type: "click".into(),
-            handles: Default::default(),
-            payload: Default::default(),
+        let painted = InstanceRef::Explicit(mounts[&id]);
+        let (key, plan, template, row) = composition.mounted(&painted).unwrap();
+        assert_eq!(plan, child.hash());
+        let TemplateNode::Element { events, .. } = &child.executable().templates[&template].root
+        else {
+            unreachable!()
         };
-        let (key, binding, row) = composition.event(&child, &gesture).unwrap();
+        let binding = &events[&"click".into()];
         assert_eq!(
             key,
             &ChildKey::Member {
@@ -1383,6 +1383,67 @@ fn nested_delivery_with_host(selection: Selection, mut host: ExecutablePlan) -> 
     }
     first.policy.mounts = Some(mounts);
     first
+}
+
+#[test]
+fn a_painted_template_is_located_below_the_patterns_of_its_own_instance() {
+    let step = |row, slot| Step {
+        template: TemplateId(0),
+        row: Id::from_bytes([row; 32]),
+        slot,
+    };
+    // The page applies two patterns. The first one contains a third view: a
+    // pattern that it applies, or an instance that it shows.
+    for (selection, inner) in [
+        (Selection::Forwarded, vec![step(1, 0), step(3, 0)]),
+        (Selection::Member, vec![]),
+    ] {
+        let mut core = BrowserCore::default();
+        core.first(nested_delivery(selection)).unwrap();
+        let batch = core.tick_composed(0.).unwrap();
+        let located = |painted: u32| {
+            let place = core.locate(&InstanceRef::Explicit(painted)).unwrap();
+            assert_eq!((place.subscription, place.view), (1, VIEW));
+            (place.instance.to_vec(), place.path.to_vec(), place.row)
+        };
+        let page = batch.roots.changes.iter().find_map(|change| match change {
+            Change::Mount { instance, .. } => Some(*instance),
+            _ => None,
+        });
+        let (_, path, row) = located(page.unwrap());
+        assert_eq!((path, row), (vec![], Some(Id::from_bytes([1; 32]))));
+        let shown: Vec<_> = (batch.children.iter())
+            .filter_map(|command| match command {
+                Command::MountSlot { instance, .. } => Some(located(*instance)),
+                _ => None,
+            })
+            .collect();
+        let row = Some(Id::from_bytes([3; 32]));
+        let expected =
+            [vec![step(1, 0)], inner, vec![step(1, 1)]].map(|path| (vec![4; 32], path, row));
+        assert_eq!(shown, expected);
+        assert_eq!(core.locate(&InstanceRef::Explicit(u32::MAX)), None);
+    }
+}
+
+#[test]
+fn a_child_that_is_installed_on_its_own_is_located_in_its_own_instance() {
+    let mut first = nested_delivery(Selection::Forwarded);
+    let child = first.policy.mounts.as_ref().unwrap()[1].plan;
+    first.policy.targets.insert(child, Id::from_bytes([9; 32]));
+    let mut core = BrowserCore::default();
+    core.first(first).unwrap();
+    let batch = core.tick_composed(0.).unwrap();
+    let shown: Vec<_> = (batch.children.iter())
+        .filter_map(|command| match command {
+            Command::MountSlot { instance, .. } => {
+                let place = core.locate(&InstanceRef::Explicit(*instance)).unwrap();
+                Some((place.plan == child, place.instance[0], place.path.len()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shown, [(false, 4, 1), (true, 9, 0), (true, 9, 0)]);
 }
 
 /// T-CLIENT-40. The text stands in the slot only while no window does.

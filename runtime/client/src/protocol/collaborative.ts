@@ -7,7 +7,10 @@ import {
   type Session,
 } from "./binary.ts";
 
-/** The server resolves these coordinates against the session's verified view. */
+/** The feature of a server that reads the `at` of an address. */
+export const editorOccurrence = "editor-occurrence";
+
+/** The server resolves these coordinates in a plan that it has verified. */
 export interface EditorAddress {
   /** Mount lifetime. */
   readonly subId: number;
@@ -17,7 +20,66 @@ export interface EditorAddress {
 
   /** The editor's value property. */
   readonly hole: number;
+
+  /**
+   * What the view and the hole belong to. An address without it names an editor
+   * of the instance that the subscription shows.
+   */
+  readonly at?: EditorOccurrence;
 }
+
+/** Which of the editors with one number in a page an address means. */
+export interface EditorOccurrence {
+  readonly space: string;
+
+  /** The page's own instance, or one that the page shows. */
+  readonly instance: string;
+
+  /**
+   * The nested patterns of the instance that contain the editor, from the
+   * outside.
+   */
+  readonly path: readonly PatternStep[];
+
+  /** The plan that has the view. */
+  readonly planHash: string;
+
+  /** The template that has the hole. */
+  readonly template: number;
+
+  /** The row that the template shows. */
+  readonly row?: string;
+
+  /** The client's number for one mounted element. */
+  readonly mount: number;
+}
+
+/** The place of a nested pattern: a slot of a template that shows a row. */
+export interface PatternStep {
+  readonly template: number;
+  readonly row: string;
+  readonly slot: number;
+}
+
+/** Why an editor gets no text and no changes. */
+export type EditorEnd =
+  /** The text is not there, or the person may not read it. */
+  | "withheld"
+  /** The session has `maxEditors` open editors. */
+  | "limit"
+  /** The page does not have this editor any more. */
+  | "changed"
+  | "unsupported"
+  /** The server cannot open the text now. */
+  | "unavailable"
+  /** A reason that this client does not know. */
+  | "unknown";
+
+/** The most editors that a session can have open. */
+export const maxEditors = 1024;
+
+/** The most nested patterns around an editor that an address can have. */
+export const maxPath = 32;
 
 /** A half-open replacement in UTF-16 code units. */
 export interface Replacement {
@@ -82,29 +144,43 @@ export type EditorRequest =
   );
 
 /** Text version advances and complete replacements of the sibling list. */
+export type EditorUpdate =
+  | {
+    readonly kind: "snapshot";
+    readonly version: bigint;
+    readonly text: string;
+  }
+  | {
+    readonly kind: "edit";
+    readonly version: bigint;
+    readonly clientEventId?: string;
+    readonly changes: readonly Replacement[];
+  }
+  | { readonly kind: "editorClosed"; readonly reason: EditorEnd }
+  | {
+    readonly kind: "presence";
+    readonly admitted: boolean;
+    readonly peers: readonly Peer[];
+  };
+
+/** An update of one editor whose address has no `at`. */
 export type EditorDelivery =
   & Session
-  & EditorAddress
+  & Omit<EditorAddress, "at">
   & { readonly seq: bigint }
-  & (
-    | {
-      readonly kind: "snapshot";
-      readonly version: bigint;
-      readonly text: string;
-    }
-    | {
-      readonly kind: "edit";
-      readonly version: bigint;
-      readonly clientEventId?: string;
-      readonly changes: readonly Replacement[];
-    }
-    | { readonly kind: "editorClosed" }
-    | {
-      readonly kind: "presence";
-      readonly admitted: boolean;
-      readonly peers: readonly Peer[];
-    }
-  );
+  & EditorUpdate;
+
+/** Everything that the server has for the editors whose addresses have `at`. */
+export interface EditorDeliveries extends Session {
+  readonly kind: "editors";
+  readonly seq: bigint;
+
+  /** The updates of an editor are in their order. */
+  readonly updates: readonly {
+    readonly update: EditorUpdate;
+    readonly editors: readonly Required<EditorAddress>[];
+  }[];
+}
 
 /** Reserved handler number for authenticated edits. */
 export const textHandler = 0xffff_fffe;
@@ -117,6 +193,77 @@ function writeAddress(w: FrameWriter, a: EditorAddress) {
   w.u32(a.subId);
   w.u32(a.view);
   w.u32(a.hole);
+}
+
+function readOccurrence(r: FrameReader): EditorOccurrence {
+  const id = () => r.bytes(32).toHex();
+  return {
+    space: id(),
+    instance: id(),
+    path: r.list(
+      () => ({ template: r.u32(), row: id(), slot: r.u32() }),
+      maxPath,
+    ),
+    planHash: id(),
+    template: r.u32(),
+    ...(r.bool() && { row: id() }),
+    mount: r.u32(),
+  };
+}
+
+function writeOccurrence(w: FrameWriter, at: EditorOccurrence) {
+  const id = (value: string) => {
+    if (!/^[0-9a-f]{64}$/.test(value)) {
+      throw new TypeError("Invalid editor address");
+    }
+    w.bytes(Uint8Array.fromHex(value));
+  };
+  if (at.path.length > maxPath) throw new RangeError("Too many patterns");
+  id(at.space);
+  id(at.instance);
+  w.list(at.path, (step) => {
+    w.u32(step.template);
+    id(step.row);
+    w.u32(step.slot);
+  });
+  id(at.planHash);
+  w.u32(at.template);
+  w.bool(at.row !== undefined);
+  if (at.row !== undefined) id(at.row);
+  w.u32(at.mount);
+}
+
+/** An editor without `at` receives only the first. */
+const reasons: readonly EditorEnd[] = [
+  "withheld",
+  "limit",
+  "changed",
+  "unsupported",
+  "unavailable",
+];
+
+const occurrenceTag = 1;
+
+/** The tagged fields of an editor message. */
+export function editorFields(
+  { at }: EditorAddress,
+): [number, Bytes][] {
+  if (!at) return [];
+  const w = new FrameWriter("payload");
+  writeOccurrence(w, at);
+  return [[occurrenceTag, w.finish()]];
+}
+
+/** Adds a tagged field of an editor message to its address. */
+export function editorField(
+  tag: number,
+  bytes: Bytes,
+): Pick<EditorAddress, "at"> {
+  if (tag !== occurrenceTag) return {};
+  const r = new FrameReader(bytes, "payload");
+  const at = readOccurrence(r);
+  r.end();
+  return { at };
 }
 
 /** Reads the ordered edit format shared with the browser mapping ABI. */
@@ -150,8 +297,9 @@ export function writeChanges(w: FrameWriter, changes: readonly Replacement[]) {
 export function encodeTextEdit(edit: TextEdit): Bytes {
   const w = new FrameWriter("payload");
   if (!edit.changes.length) throw new TypeError("Empty text event");
-  w.u8(33);
+  w.u8(edit.at ? 39 : 33);
   writeAddress(w, edit);
+  if (edit.at) writeOccurrence(w, edit.at);
   w.u64(edit.base);
   writeChanges(w, edit.changes);
   return w.finish();
@@ -160,8 +308,14 @@ export function encodeTextEdit(edit: TextEdit): Bytes {
 /** Reads a versioned edit event's argument. */
 export function decodeTextEdit(bytes: Bytes): TextEdit {
   const r = new FrameReader(bytes, "payload");
-  if (r.u8() !== 33) throw new TypeError("Invalid text event");
-  const event = { ...address(r), base: r.u64(), changes: readChanges(r) };
+  const kind = r.u8();
+  if (kind !== 33 && kind !== 39) throw new TypeError("Invalid text event");
+  const event = {
+    ...address(r),
+    ...(kind === 39 && { at: readOccurrence(r) }),
+    base: r.u64(),
+    changes: readChanges(r),
+  };
   r.end();
   if (!event.changes.length) throw new TypeError("Empty text event");
   return event;
@@ -187,7 +341,10 @@ function writePresence(w: FrameWriter, p: Presence) {
 const actions = ["join", "publish", "leave", "snapshot", "resume"] as const;
 
 /** Writes a host message, leaving its extension list to the session codec. */
-export function writeEditor(w: FrameWriter, m: EditorRequest | EditorDelivery) {
+export function writeEditor(
+  w: FrameWriter,
+  m: EditorRequest | EditorDelivery | EditorDeliveries,
+) {
   if (m.kind === "editor") {
     w.messageKind(35);
     writeAddress(w, m);
@@ -200,10 +357,35 @@ export function writeEditor(w: FrameWriter, m: EditorRequest | EditorDelivery) {
     }
     return;
   }
-  w.messageKind(m.kind === "presence" ? 36 : 34);
+  w.messageKind(m.kind === "editors" ? 45 : updateKind(m));
   if (m.seq === 0n) throw new RangeError("Invalid editor sequence");
   w.u64(m.seq);
-  writeAddress(w, m);
+  if (m.kind !== "editors") {
+    writeAddress(w, m);
+    // Without `at`, the message does not say why an editor is closed.
+    writeUpdate(
+      w,
+      m.kind === "editorClosed" ? { kind: m.kind, reason: "withheld" } : m,
+    );
+    return;
+  }
+  const groups = new FrameWriter("payload");
+  for (const { update, editors } of m.updates) {
+    groups.u8(updateKind(update));
+    writeUpdate(groups, update);
+    groups.list(editors, (editor) => {
+      writeAddress(groups, editor);
+      writeOccurrence(groups, editor.at);
+    });
+  }
+  w.blob(groups.finish());
+}
+
+function updateKind(update: EditorUpdate): 34 | 36 {
+  return update.kind === "presence" ? 36 : 34;
+}
+
+function writeUpdate(w: FrameWriter, m: EditorUpdate) {
   switch (m.kind) {
     case "snapshot":
       w.u8(0);
@@ -217,9 +399,13 @@ export function writeEditor(w: FrameWriter, m: EditorRequest | EditorDelivery) {
       if (m.clientEventId !== undefined) w.identifier(m.clientEventId);
       writeChanges(w, m.changes);
       break;
-    case "editorClosed":
-      w.u8(2);
+    case "editorClosed": {
+      const reason = reasons.indexOf(m.reason);
+      if (reason < 0) throw new TypeError("Invalid editor reason");
+      w.u8(reason ? 3 : 2);
+      if (reason) w.u8(reason);
       break;
+    }
     case "presence":
       if (!m.admitted && m.peers.length) {
         throw new TypeError("Unadmitted presence");
@@ -239,8 +425,8 @@ export function writeEditor(w: FrameWriter, m: EditorRequest | EditorDelivery) {
 /** Reads a bounded editor message body, preserving the outer session sequence. */
 export function readEditor(
   r: FrameReader,
-  tag: 34 | 35 | 36,
-): EditorRequest | EditorDelivery {
+  tag: 34 | 35 | 36 | 45,
+): EditorRequest | EditorDelivery | EditorDeliveries {
   if (tag === 35) {
     const target = address(r);
     const action = actions[r.u8()];
@@ -260,7 +446,22 @@ export function readEditor(
   }
   const seq = r.u64();
   if (!seq) throw new TypeError("Invalid editor sequence");
-  const target = { seq, ...address(r) };
+  if (tag !== 45) return { seq, ...address(r), ...readUpdate(r, tag) };
+  const groups = new FrameReader(r.blob(), "payload");
+  const updates = [];
+  while (!groups.done) {
+    updates.push({
+      update: readUpdate(groups, groups.u8()),
+      editors: groups.list(
+        () => ({ ...address(groups), at: readOccurrence(groups) }),
+        maxEditors,
+      ),
+    });
+  }
+  return { kind: "editors", seq, updates };
+}
+
+function readUpdate(r: FrameReader, tag: number): EditorUpdate {
   if (tag === 36) {
     const admitted = r.bool();
     const peers = r.list(() => ({
@@ -269,21 +470,26 @@ export function readEditor(
       ...presence(r),
     }));
     if (!admitted && peers.length) throw new TypeError("Unadmitted presence");
-    return { kind: "presence", ...target, admitted, peers };
+    return { kind: "presence", admitted, peers };
   }
+  if (tag !== 34) throw new TypeError("Invalid editor delivery");
   switch (r.u8()) {
     case 0:
-      return { kind: "snapshot", ...target, version: r.u64(), text: r.text() };
+      return { kind: "snapshot", version: r.u64(), text: r.text() };
     case 1:
       return {
         kind: "edit",
-        ...target,
         version: r.u64(),
         ...(r.bool() ? { clientEventId: r.identifier() } : {}),
         changes: readChanges(r),
       };
     case 2:
-      return { kind: "editorClosed", ...target };
+      return { kind: "editorClosed", reason: "withheld" };
+    case 3:
+      return {
+        kind: "editorClosed",
+        reason: reasons[r.u8()] ?? "unknown",
+      };
     default:
       throw new TypeError("Invalid editor delivery");
   }

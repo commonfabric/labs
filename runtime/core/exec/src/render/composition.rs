@@ -198,21 +198,6 @@ impl Composition {
         Ok(output)
     }
 
-    /// Returns the current child event binding and its captured row.
-    pub fn event<'a>(
-        &self,
-        plan: &'a crate::VerifiedPlan,
-        gesture: &crate::client::Gesture,
-    ) -> Result<(&ChildKey, &'a EventBinding, Option<&OutputRow>), Refusal> {
-        let (key, mount) = self.mounted(&gesture.instance).ok_or(Refusal::Missing)?;
-        if mount.plan != plan.hash() {
-            return Err(Refusal::Refused);
-        }
-        let template = &plan.executable().templates[&mount.template];
-        let binding = gesture_binding(template, gesture, true)?.ok_or(Refusal::Missing)?;
-        Ok((key, binding, mount.row.as_ref()))
-    }
-
     /// Finds the element of a child, and which child shows it.
     pub(crate) fn mounted(&self, instance: &InstanceRef) -> Option<(&ChildKey, &Mounted)> {
         self.children.values().find_map(|child| {

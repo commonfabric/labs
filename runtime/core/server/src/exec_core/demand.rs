@@ -389,15 +389,11 @@ impl Demand {
                 ) {
                     display_views.insert(template.view);
                 }
-                if let Some(input) = plan
-                    .interface
-                    .text_editors
-                    .get(&template.view)
-                    .and_then(|map| map.get(&hole_id))
-                    && let Some(field) = policy.inputs.get(input)
+                if let Some(input) = plan.shared_editor(id, hole_id)
+                    && let Some(field) = policy.inputs.get(&input)
                 {
                     projected_editors
-                        .entry(*input)
+                        .entry(input)
                         .or_insert_with(|| ProjectedEditor {
                             field: field.clone(),
                             copies: Default::default(),
@@ -637,9 +633,9 @@ impl Demand {
         }
         let join_responses = mounted.iter().any(|&id| window::needs_responses(plan, id));
         if join_responses
-            || mounted
-                .iter()
-                .any(|v| plan.interface.text_editors.contains_key(v))
+            || plan
+                .shared_editors()
+                .any(|(template, ..)| mounted.contains(&plan.templates[&template].view))
         {
             // The server joins responses for the viewer and delivers editor
             // columns as version steps. Every mounted reader uses that image.

@@ -33,6 +33,7 @@ import { bindPicker, type FileSession, fileWriter } from "./files.ts";
 import type { HoleId, TemplateDef, TemplateKey, ValueShape } from "./ir.ts";
 import { namedWriter, restoreNames } from "./names.ts";
 import { type ComponentBindingRegistry, makeWriter } from "./sinks.ts";
+import { svgNamespace } from "./svg.ts";
 import { atPath, compileTemplate, TemplateCompileError } from "./template.ts";
 import { type UrlParameters, urlParameterWriter } from "./url-parameter.ts";
 
@@ -148,6 +149,26 @@ interface Region extends MountSlot {
   selection?: { readonly arm: number | undefined };
 }
 
+/**
+ * Stands in the place of a list that could not be computed (VIEW-79). A drawing
+ * and a selection show text only in an element of their own.
+ */
+function failedList(host: DomHost, parent: DomNode, drawing: boolean): DomNode {
+  const text = host.createTextNode("This list is not available.");
+  const { localName } = parent as Partial<DomElement>;
+  const choices = localName === "select" || localName === "optgroup";
+  if (!choices && (!drawing || localName === "text" || localName === "tspan")) {
+    return text;
+  }
+  const element = choices
+    ? host.createElement("option")
+    : host.createElementNS(svgNamespace, "text");
+  if (choices) element.setAttribute("disabled", "");
+  else element.setAttribute("y", "1em");
+  element.insertBefore(text, null);
+  return element;
+}
+
 interface List {
   readonly windowId: number;
   readonly anchor: DomNode;
@@ -156,6 +177,9 @@ interface List {
   readonly drawing: boolean;
 
   readonly items: Map<ListKey, Mounted>;
+
+  /** What the page shows in the place of a list that failed. */
+  notice?: DomNode;
 }
 
 interface Mounted {
@@ -263,13 +287,13 @@ interface Destination {
   readonly list?: List;
 }
 
-/**
- * Whether a template mounted here belongs to an instance that the page shows or
- * to a pattern nested in it, and not to the page's own plan.
- */
-function embedded({ owner, slot }: Destination): boolean {
-  while (slot?.kind !== "slot" && owner) ({ owner, slot } = owner);
-  return slot?.kind === "slot";
+/** A template on the page, which the core can find by `instance`. */
+export interface PaintedTemplate {
+  readonly instance: InstanceRef;
+  readonly key: TemplateKey;
+
+  /** Whether it is the template of the page itself, inside no other one. */
+  readonly top: boolean;
 }
 
 /** A mounted control that asks for a review, with the values that it shows. */
@@ -370,17 +394,11 @@ export interface RendererOptions {
   /** Uploads selections and reads files for the mounted session. */
   readonly files?: FileSession;
 
-  /**
-   * Binds a code editor to the coordinates of its value hole. `embedded` says
-   * that the template belongs to an instance or a pattern inside the page, whose
-   * views and holes are counted separately from the page's own.
-   */
+  /** Binds a code editor to the value hole it has in a painted template. */
   readonly bindEditor?: (
     element: DomElement,
-    planHash: string,
-    view: number,
+    painted: PaintedTemplate,
     hole: HoleId,
-    embedded: boolean,
   ) => (() => void) | undefined;
 }
 
@@ -603,6 +621,18 @@ export class Renderer {
           gesture,
         );
       }
+      case "ListReason": {
+        const list = this.#list(change.list);
+        const parent = list?.anchor.parentNode;
+        if (!list || !parent) return "unknown-target";
+        list.notice?.parentNode?.removeChild(list.notice);
+        list.notice = undefined;
+        if (change.reason === "failed") {
+          list.notice = failedList(this.#document, parent, list.drawing);
+          parent.insertBefore(list.notice, list.anchor);
+        }
+        return;
+      }
       case "ListInsert":
       case "ListMove":
       case "ListRemove":
@@ -812,10 +842,12 @@ export class Renderer {
           if (element.localName !== "cf-code-editor") continue;
           const release = this.#options.bindEditor(
             element,
-            templateKey.planHash,
-            view,
+            {
+              instance,
+              key: templateKey,
+              top: destination.owner === undefined,
+            },
             hole,
-            embedded(destination),
           );
           if (release) cleanups.push(release);
         }

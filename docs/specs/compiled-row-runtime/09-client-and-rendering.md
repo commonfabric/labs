@@ -555,6 +555,7 @@ enum Change {
     ListMove { list: ListRef, key: Key, before: Option<Key> },
     ListRemove { list: ListRef, key: Key },
     Rekey { list: ListRef, from: Key, to: Key },
+    ListReason { list: ListRef, reason: Option<UnavailableReason> },
     Refused { event: ClientEventId, reason: Reason },
 }
 ```
@@ -562,7 +563,9 @@ enum Change {
 - **CLIENT-33.** `ListMove` moves the existing element. `Rekey` changes the
   key of an existing element. Neither removes an element and creates another,
   so focus, selection, scroll position, and text being composed stay with the
-  item.
+  item. `ListReason` says why a list has no rows (VIEW-79), and without a
+  reason that it can be computed again. The host shows a text for a failed
+  list and nothing for one that is pending or syncing.
 
 ### Lists and windows
 
@@ -748,10 +751,28 @@ tracking still follow CLIENT-42 through CLIENT-51.
   are sent together in the next event. An unconfirmed edit is a pending
   event like any other (CLIENT-42 to CLIENT-51): it is shown, it is
   confirmed or refused by the server's outcome, and it is never dropped
-  without a report. An editor of an instance that the page shows
-  (CLIENT-41) is read-only and says so: the editor's address names the
-  page's subscription, a view and a hole, but not the instance, so the
-  server could store the change in a field of the page.
+  without a report. An editor addresses its text as a press addresses its
+  handler: by the space and the instance that the core gives for the template
+  on the page, the nested patterns around the template (a template, a row and
+  a slot for each), the plan, the view, the template, its row and the hole,
+  and by a number that the client gives to each editor on its page. So each
+  editor reaches its own field, in a conditional part, in each item of a
+  list, and in each place where the page shows an instance (CLIENT-41). The
+  server serves an address under the checks of the instance that it names.
+  An editor that gets no text from the server shows the text that its host
+  passes, is read-only, and says one of these reasons:
+  - The text is not shown to this person, or it does not exist. The client
+    cannot tell which.
+  - The page has changed and does not have the editor any more.
+  - The editor is in a nested pattern, whose shared text the server cannot
+    serve yet, or on a page that shows a branch or an earlier state.
+  - The session has 1,024 editors of the space open. The editor keeps the text that the
+    server sent last, and says that it shows no later changes.
+  - The server cannot open the text now.
+
+  When the part of
+  the page with an editor closes, the client still sends what the person
+  typed there. It shows a report with the text if the server refuses it.
 - **CLIENT-82.** A client that has an editor on a text field is sent that
   field's changes as edits with their versions and committed `span_token`
   slice coordinates, and not as the whole text
@@ -872,9 +893,18 @@ server's durable store (DATA-24).
 - **CLIENT-53.** A handler that reads session-scope rows and writes rows of
   another scope runs on the client as a prediction and on the server for the
   commit. The plan lists the session-scope fields the handler reads, and the
-  `event` message carries the values that they had before the handler ran. On
-  the server they are inputs of the event, with the label of a value the acting
-  principal supplied.
+  `event` message carries the values that they had before the handler ran. It
+  also carries each session-scope list that the handler can read or that has a
+  row which one of these values names. It states every row of the list in order,
+  with the fields that the handler reads, and it states a list without rows too.
+  On the server these are inputs of the event, with the label of a value the
+  acting principal supplied, and the rows of a list exist for this run alone.
+  The message has no labels, so the client leaves out a whole list if not
+  everybody may read each part of it that the message would state. The server
+  refuses an event as `invalid` if its handler read a session-scope field or
+  list that the message does not carry, or if it would store a reference to a
+  session-scope row. The values are bounded in bytes. An event over the bound is
+  refused as `budget` with the bound `event-bytes` (CALL-29).
 - **CLIENT-54.** A session-scope write by such a handler, such as clearing a
   draft after a send, belongs to the client. The server does not store it.
   The client makes it final when the event commits and undoes it when the
@@ -890,7 +920,9 @@ server's durable store (DATA-24).
   confidentiality that it has on the server and no integrity, since the
   client cannot vouch for it in a later event. The client's own run stays
   in force for changes to a session-scope list, and for the fields too where
-  nothing is returned:
+  nothing is returned. A client that lacks a stored field which the handler
+  writes runs it only once the event has committed, and drops that run if it
+  read anything that the space stores. Nothing is returned in these cases:
   - The person may not read one of the values on this page, or a later event
     could not restore its confidentiality from the declaration of the field.
   - An outcome policy or the label of the instance can hide the outcome
@@ -1229,7 +1261,15 @@ collaboration were compared against the real-time targets:
   instance and owning row (CLIENT-80). It accepts a client's value only for
   a hole the template declares as a person's input, checked against the
   signed person-input digest, and reads no row binding from the event's
-  untrusted payload.
+  untrusted payload. The event also carries the value that the page had for
+  each other argument when it sent the event. The server refuses the action as
+  `evidence` unless all of them are there and equal its own values, apart from
+  their labels: the control can send a value that it does not disclose, and
+  the action uses the values of the person's page. A press can wait in the page
+  for the answer to earlier typing. The page compares what the control
+  discloses with what it showed at the press, and takes the other arguments
+  when it sends the event. A value that the handler reads from its state is not
+  an argument, and is the one at commit.
 - **CLIENT-68.** The server session maps each confirmed delivery's
   `render_seq` for a space to the delivery's server timestamp
   `rendered_at_ms` (on SERVER-16's clock) and internal durable batch number
@@ -1290,8 +1330,9 @@ collaboration were compared against the real-time targets:
   canonical label records, component provenance, and integrity thresholds
   under §3.8.1 and §3.8.4) and `discloses_digest`, as the owner has ruled
   ([Rulings needed](08-labels-and-policy.md#rulings-needed)). If both match
-  the signed digests, the check passes even when unrelated rows or
-  non-disclosed fields of the owning row changed after `rendered_positions`.
+  the signed digests, the check passes even when unrelated rows, or fields of
+  the owning row that the action neither discloses nor sends (CLIENT-67),
+  changed after `rendered_positions`.
   If any disclosed value or required label changed, the action is refused
   and the current disclosed values are returned.
 - **CLIENT-73.** An action whose policy requires it is confirmed in a surface
@@ -1888,6 +1929,7 @@ presence.
 | The server builds gesture evidence itself, with defaults that pass, and then verifies it | CLIENT-65, CLIENT-66, LABEL-25 | T-CLIENT-12 | B-110, C-164 |
 | Evidence is unsigned, and names which stored row backs each argument | CLIENT-65, CLIENT-67 | T-CLIENT-12 | C-165 |
 | Handler arguments of a trusted action come from the request | CLIENT-67 | T-CLIENT-12 | C-164 |
+| A trusted action commits with an argument that differs from the one that the person's page sent | CLIENT-67 | T-CLIENT-24 | |
 | A draw position later than the current position is accepted | CLIENT-68 | T-CLIENT-12 | C-165 |
 | Consumed gesture digests are kept in memory only and can be replayed under a new event identifier after a restart | CLIENT-69 | T-CLIENT-12 | C-165 |
 | A reviewed action waits on a pre-flight `review -> nonce` round trip, or ordinary discrete events carry no client signature | CLIENT-65, CLIENT-90, CLIENT-112 | T-CLIENT-24, T-CLIENT-32 | |
@@ -2092,7 +2134,11 @@ run in a native application in place of a browser.
   whose role is `reader` opens the editor, is shown both carets, and has
   none. With profile records passed to the editor, each caret shows its
   writer's name, a caret of a person with no record shows none, and each
-  caret has one color in every browser.
+  caret has one color in every browser. Text typed into the editors of the
+  two parts of one condition, of a list item, and of one instance that the
+  page shows in two places reaches its own field, and both places show it.
+  Letters typed just before a part closes are in the field when it opens
+  again.
 - **T-CLIENT-20. Bindings, evidence, and the first screen.** Two approval
   cards in one list show the same amount. Evidence signed for a gesture on
   the first is sent with an event that names the second, and is refused.
@@ -2122,8 +2168,11 @@ run in a native application in place of a browser.
   letter arrives and goes with the next press. When the disclosed title
   changes after signing and before the gesture commits, the action is
   refused and the client is given the new title; when the title is changed
-  and changed back to the disclosed value, or when a non-disclosed field
-  on the same row changes, the action commits. An event whose payload
+  and changed back to the disclosed value, or when a field on the same row
+  changes that the action neither discloses nor sends, the action commits.
+  When a value that it sends without disclosing it changes after the page sent
+  the event, the action is refused and writes nothing, and a new press sends
+  the new value. An event whose payload
   names another row than the signed gesture evidence is refused, a gesture
   signed on a session with an `acts-for` link is refused, and comparing a
   quiet space against a run in which another member commits 1,000 private

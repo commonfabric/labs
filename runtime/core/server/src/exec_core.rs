@@ -1215,13 +1215,16 @@ impl BrowserBindings {
             };
             let Some(input) = self.editor_input(
                 actor,
-                submission.editor,
+                &submission.editor,
                 verified.hash(),
                 &request.target.instance,
             ) else {
                 return decline(ReasonClass::NotFound);
             };
+            let snapshot = overlay.durable_snapshot();
+            let instance = Id::from_bytes(policy.instance);
             if !self.roots.can_read(actor)
+                || !crate::describe::visible_in(snapshot, actor.principal, labels, instance)
                 || policy.inputs.get(&input).is_some_and(|f| {
                     self.installations[&policy.instance].external(f.relation, f.field)
                 })
@@ -1349,58 +1352,44 @@ impl BrowserBindings {
         } else {
             None
         };
-        let Some(values) = commonfabric_core_abi::Core::session_inputs(
-            &message.session_values,
-            &supplied,
-            &created,
-        ) else {
+        let Some(values) =
+            commonfabric_core_abi::Core::tab_values(&message.session_values, &supplied, &created)
+        else {
             return unnamed(ReasonClass::Invalid);
         };
         let definition = &plan.handlers[&handler];
-        let declared = client::session_reads(plan, definition, &policy);
-        for ((row, field), value) in &values {
-            let use_field = FieldUse {
-                relation: row.relation,
-                field: *field,
-            };
-            if !declared.contains(&use_field)
-                || !plan
-                    .relations
-                    .get(&row.relation)
-                    .is_some_and(|r| r.scope == Scope::PerSession)
-                || !world
-                    .inputs
-                    .values()
-                    .any(|pair| pair == &(row.clone(), *field))
-                || !crate::resolve::valid_principals(value)
-                || !client::valid_input(
-                    plan,
-                    &plan.relations[&row.relation].fields[field].ty,
-                    value,
-                )
-            {
-                return decline(ReasonClass::Invalid);
-            }
+        if !crate::resolve::valid_tab_values(plan, definition, &policy, world, &values) {
+            return decline(ReasonClass::Invalid);
+        }
+        // Later events of the batch find a projection without these rows.
+        let mut stated = std::borrow::Cow::Borrowed(&*world);
+        if !values.lists.is_empty() {
+            let world = stated.to_mut();
+            client::tab_lists::state_lists(world, &values.lists, &session, &supplied);
         }
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
         let allocations = Default::default();
         let mut evaluator = Evaluator::new(
             &verified,
-            world,
+            &stated,
             &session,
             self.identity.as_ref().ok_or("Missing mint")?,
             &bindings,
             &authority,
         );
-        if owner.is_some_and(|id| !evaluator.may_name_owner(&id, dictionary)) {
+        if owner.is_some_and(|id| {
+            client::tab_lists::has_row(&values.lists, &id)
+                || !evaluator.may_name_owner(&id, dictionary)
+        }) || !client::tab_lists::may_name(&evaluator, &values.lists, dictionary)
+        {
             return decline(ReasonClass::NotFound);
         }
         if rule.is_none() {
             evaluator.origin = EventOrigin::Session;
         }
         evaluator.allocations = Some(&allocations);
-        evaluator.session_inputs = Some(&values);
+        evaluator.session_inputs = Some(&values.fields);
         let mut fuel = request.fuel();
         let event = if let Some(rule) = rule {
             let mut counters = Default::default();
@@ -1462,9 +1451,9 @@ impl BrowserBindings {
         )) {
             return decline(ReasonClass::Policy);
         }
-        if run.observations.fields.keys().any(|key| {
-            plan.relations[&key.0.relation].scope == Scope::PerSession && !values.contains_key(key)
-        }) {
+        if !client::tab_lists::knew_reads(plan, &run, &values)
+            || client::tab_lists::leaves_row(plan, &run)
+        {
             return decline(ReasonClass::Invalid);
         }
         if let Some(disposition) =
@@ -2921,7 +2910,16 @@ impl Bindings for BrowserBindings {
                     demand::collections(plan, plan.queries[&rule.query].inputs.iter().cloned()),
                 )?;
                 rule.handler
-            } else if is_refresh(&event.message) || event.message.handler == EDIT {
+            } else if event.message.handler == EDIT {
+                // An editor can write to an instance that no subscription on
+                // this writer has loaded.
+                let state = &self.installations[&event.target.instance];
+                let inputs = state.inputs.values().map(|field| field.relation);
+                let loaded = &self.publication.dependencies;
+                world::promote(loaded, image, store, plan, inputs.collect())?;
+                self.promote_instances(image, store, event.target.instance)?;
+                continue;
+            } else if is_refresh(&event.message) {
                 continue;
             } else {
                 let handler = HandlerId(event.target.handler);
@@ -3248,7 +3246,7 @@ impl Bindings for BrowserBindings {
                     self.peers.remove(&actor.id);
                 }
                 diagnostics::subscription(&request, "subscribe", &*error);
-                ViewReply::Refusal(Refusal::Refused)
+                ViewReply::Refusal(diagnostics::refusal(&*error))
             }
         })
     }
@@ -3264,7 +3262,7 @@ impl Bindings for BrowserBindings {
         let Ok(delivery_time) = policy_time(read.sequencer) else {
             return Ok(ViewReply::Refusal(Refusal::Refused));
         };
-        let Ok(delivery) = self.refresh(
+        let delivery = match self.refresh(
             actor.id,
             read.sequencer,
             read.labels,
@@ -3274,8 +3272,9 @@ impl Bindings for BrowserBindings {
             &[],
             read.worlds,
             &mut Vec::new(),
-        ) else {
-            return Ok(ViewReply::Refusal(Refusal::Refused));
+        ) {
+            Ok(delivery) => delivery,
+            Err(error) => return Ok(ViewReply::Refusal(diagnostics::refusal(&*error))),
         };
         let demand = self
             .peers

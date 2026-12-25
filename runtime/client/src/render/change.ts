@@ -49,6 +49,12 @@ export type Change =
     readonly reason: "error";
   }
   | {
+    /** Says why the list has no items, or that it has items again. */
+    readonly kind: "ListReason";
+    readonly list: ListRef;
+    readonly reason: "loading" | "failed" | undefined;
+  }
+  | {
     readonly kind: "Minimum";
     readonly instance: InstanceRef;
     readonly slot: number;

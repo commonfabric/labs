@@ -234,6 +234,9 @@ fn skip_payload(kind: u8, r: &mut Reader) -> Result<()> {
                     }
                 }
                 2 => {}
+                3 => {
+                    r.byte()?;
+                }
                 _ => return Err(Error::Encoding),
             }
         }
@@ -243,6 +246,10 @@ fn skip_payload(kind: u8, r: &mut Reader) -> Result<()> {
                 r.take(56)?;
                 r.text_bytes()?;
             }
+        }
+        crate::collaborative::PLACED => {
+            r.u64()?;
+            blob(r)?;
         }
         43 => {
             r.take(12)?;

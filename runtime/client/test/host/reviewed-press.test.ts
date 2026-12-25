@@ -396,6 +396,8 @@ async function page(
         taken.push(payload?.value ?? "press");
         return none;
       },
+      encodeLocate: () => none,
+      decodeLocate: () => [],
       decodeSubmit: batch,
       decodeChanges: batch,
       encodeDelivery: (bytes) => bytes,

@@ -23,6 +23,7 @@ import {
   packagedAssets,
   root,
   run,
+  type WebSocketRoute,
   withServer,
 } from "../../client/integration/browser.ts";
 import { buildFixture } from "../../client/scripts/native-fixture.ts";
@@ -40,6 +41,9 @@ import { publishFiles } from "./row-shell-directory.ts";
 const entry = fromFileUrl(new URL("patterns/system/home/main.tsx", root));
 const chatRoom = "patterns/system/fabrichat/main.tsx";
 const chatManager = "patterns/system/fabrichat/manager.tsx";
+const sharedTexts = fromFileUrl(
+  new URL("./shared-texts.fixture.tsx", import.meta.url),
+);
 const plainFields = fromFileUrl(
   new URL("./plain-text-fields.fixture.tsx", import.meta.url),
 );
@@ -2389,10 +2393,11 @@ describe("row-assets", () => {
       const heading = page.getByRole("heading", { name: /no root instance/i });
       await heading.or(page.getByText(/Device registration failed/)).waitFor();
       expect(await heading.isVisible()).toBe(true);
-      expect(submissions).toBe(2);
+      // Home holds the delegation already, so no page sends it again.
+      expect(submissions).toBe(1);
       await page.reload();
       await heading.waitFor();
-      expect(submissions).toBe(2);
+      expect(submissions).toBe(1);
     }));
 
   it("files the full title at zero key delay in a rootless Topics instance", () =>
@@ -3073,6 +3078,82 @@ it("does not report the text of another person when the field is left", () =>
     }
   }));
 
+/** Types at the end of the shared editor with this number. */
+async function typeInEditor(page: Page, index: number, text: string) {
+  const editor = page.locator("cf-code-editor textarea:not([readonly])");
+  await editor.nth(index).evaluate((area: HTMLTextAreaElement) => {
+    area.focus();
+    area.setSelectionRange(area.value.length, area.value.length);
+  });
+  await page.keyboard.type(text);
+}
+
+it("keeps two people in one shared text when one of them reconnects", () =>
+  withPatterns(async ({ page, install, open, writer, secondDevice }) => {
+    const address = await install(sharedTexts, "root");
+    await writer(address);
+    const sockets: WebSocketRoute[] = [];
+    let online = Promise.resolve();
+    await page.routeWebSocket("**/*", async (route) => {
+      await online;
+      route.connectToServer();
+      sockets.push(route);
+    });
+    await open(address);
+    await page.getByRole("button", { name: "Notes" }).click();
+    const other = await secondDevice(address);
+    const people = [page, other];
+    for (const each of people) {
+      const editors = each.locator("cf-code-editor textarea:not([readonly])");
+      await editors.nth(1).waitFor();
+    }
+    /** Waits until both pages show this text in the editor. */
+    const shows = async (index: number, text: string) => {
+      for (const each of people) {
+        await each.waitForFunction(
+          ([index, text]) => {
+            const areas = document.querySelectorAll("cf-code-editor");
+            const editor = areas[index as number];
+            const area = editor?.querySelector("textarea") ??
+              editor?.shadowRoot?.querySelector("textarea");
+            return area?.value === text;
+          },
+          [index, text] as const,
+        );
+      }
+    };
+    await typeInEditor(page, 0, "Milk");
+    await shows(0, "Milk");
+    await typeInEditor(other, 0, " and tea");
+    await shows(0, "Milk and tea");
+    await typeInEditor(other, 1, "Bring");
+    await shows(1, "Bring");
+
+    const back = Promise.withResolvers<void>();
+    online = back.promise;
+    const lost = sockets.splice(0);
+    expect(lost.length).toBeGreaterThan(0);
+    await Promise.all(lost.map((socket) => socket.close()));
+    const interruption = page.getByText("Connection interrupted.");
+    await interruption.first().waitFor();
+    // The other person goes on without the first one.
+    await typeInEditor(other, 0, " for two");
+    await typeInEditor(other, 1, " cups");
+    await settled(other);
+    back.resolve();
+    await shows(0, "Milk and tea for two");
+    await shows(1, "Bring cups");
+    await interruption.first().waitFor({ state: "detached" });
+
+    await typeInEditor(page, 0, ".");
+    await shows(0, "Milk and tea for two.");
+    await typeInEditor(other, 1, "!");
+    await shows(1, "Bring cups!");
+    await page.reload();
+    await shows(0, "Milk and tea for two.");
+    await shows(1, "Bring cups!");
+  }));
+
 const LETTER = "runtime/shell/test/message-press.fixture.tsx";
 
 /**
@@ -3180,4 +3261,42 @@ it("refuses a reviewed press whose disclosed value changes, until the next press
     },
     false,
     [LETTER],
+  ));
+
+const ORDER = "runtime/shell/test/order-press.fixture.tsx";
+
+it("refuses a reviewed press if a value that it sends has changed", () =>
+  withPatterns(
+    async ({ page, install, open, writer, secondDevice }) => {
+      const hold = await holdGestures(page);
+      const address = await install(ORDER, "root");
+      await writer(address);
+      await open(address);
+      await page.getByRole("button", { name: "Add", exact: true }).click();
+      const send = page.getByRole("button", { name: "Send", exact: true });
+      await send.waitFor();
+      await settled(page);
+      const other = await secondDevice(address);
+      const more = other.getByRole("button", { name: "More", exact: true });
+      await more.waitFor();
+      await settled(other);
+      const sent = page.getByLabel("Sent", { exact: true });
+      const alert = page.getByRole("alert");
+
+      // The button discloses only the name, which stays the same.
+      await hold(() => send.click(), async () => {
+        await more.click();
+        await settled(other);
+        await page.getByText("2 Tea", { exact: true }).waitFor();
+      });
+      await alert.waitFor();
+      expect(await sent.innerText()).toBe("");
+
+      await send.click();
+      await settled(page);
+      expect(await sent.innerText()).toBe("2 Tea");
+      expect(await alert.count()).toBe(0);
+    },
+    false,
+    [ORDER],
   ));
