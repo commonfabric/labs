@@ -812,7 +812,7 @@ async fn a_private_link_beside_an_instance_without_a_page_withholds_only_itself(
     let (mut owner, space) = setup(&server).await;
     let reader = SpaceVerb::Grant(person(2), Role::Reader);
     commit(&mut owner, space, 80, reader).await;
-    let link = r#"link:Confidential<Default<string,"https://example.org/hidden">,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}]>"#
+    let link = r#"link:Confidential<Default<string,"mailto:hidden@example.org">,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}]>"#
         .replace("OWNER", &did(&id(1)));
     let greeting = GREETING.replace("type Default,", "type Confidential,type Default,");
     let source = format!(
@@ -823,7 +823,7 @@ async fn a_private_link_beside_an_instance_without_a_page_withholds_only_itself(
     );
     let lock = pattern(&mut owner, space, &source, 20).await;
     let app = instance(&mut owner, space, &lock, 21, &[]).await;
-    let address = "example.org/hidden";
+    let address = "hidden@example.org";
     for (person, followed) in [(1, true), (2, false)] {
         let url = format!("ws://{}/ws", server.addr);
         let socket = socket::authenticate_url(url, person).await;
