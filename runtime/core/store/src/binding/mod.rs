@@ -571,7 +571,7 @@ pub struct PlanDeclarations {
     pub lineage: LineageId,
     pub relations: BTreeMap<RelationId, RelationDef>,
     pub(crate) hash: PlanHash,
-    pub(crate) policies: BTreeMap<PolicyId, PolicyDef>,
+    pub policies: BTreeMap<PolicyId, PolicyDef>,
 }
 
 /// The declarations of the retained plans that this build can decode.

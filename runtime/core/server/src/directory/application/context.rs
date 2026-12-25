@@ -30,13 +30,37 @@ struct Payload {
     labels: BTreeMap<u32, u32>,
 }
 
-pub(super) fn contextual(plan: &ExecutablePlan, relation: RelationId) -> bool {
-    let def = &plan.relations[&relation];
+type Declared<'a> = (
+    &'a BTreeMap<RelationId, RelationDef>,
+    &'a BTreeMap<PolicyId, PolicyDef>,
+);
+
+/// The relations of `plan` whose rows the store cannot check. It checks a row
+/// with the declarations of the plans that it retains, so a relation stays here
+/// when a version of the branch ends such a declaration.
+fn contextual(store: &Store, plan: &ExecutablePlan) -> HostResult<BTreeSet<RelationId>> {
+    let retained = store.retained_declarations()?;
+    let lineage = plan.header.lineage;
+    let retained = retained.plans.iter().filter(|p| p.lineage == lineage);
+    let declared = retained
+        .map(|p| (&p.relations, &p.policies))
+        .chain([(&plan.relations, &plan.policies)])
+        .collect::<Vec<_>>();
+    let relations = plan.relations.keys().copied();
+    Ok(relations
+        .filter(|&relation| declared.iter().any(|&d| is_contextual(d, relation)))
+        .collect())
+}
+
+fn is_contextual((relations, policies): Declared<'_>, relation: RelationId) -> bool {
+    let Some(def) = relations.get(&relation) else {
+        return false;
+    };
     def.policies.authorized_writers.is_some()
         || def.fields.values().any(|f| {
             f.ty.requires_integrity.is_some()
                 || [f.floor, f.write_ceiling].into_iter().flatten().any(|id| {
-                    let p = &plan.policies[&id];
+                    let p = &policies[&id];
                     p.authorship.is_some()
                         || p.represented_principal.is_some()
                         || p.authorized_writers.is_some()
@@ -44,11 +68,24 @@ pub(super) fn contextual(plan: &ExecutablePlan, relation: RelationId) -> bool {
         })
 }
 
-pub(super) fn extract(plan: &ExecutablePlan, overlay: &mut EventOverlay) -> Vec<Edit> {
+/// Takes the rows for the directory's branch log out of what an event wrote. A
+/// row that the log already has stays there, because it can have a field that no
+/// plan of the store declares.
+pub(super) fn extract(
+    store: &Store,
+    plan: &ExecutablePlan,
+    logged: &Edits,
+    overlay: &mut EventOverlay,
+) -> HostResult<Vec<Edit>> {
+    let contextual = contextual(store, plan)?;
+    let stays = |key: RelationKey, id| {
+        contextual.contains(&key.relation)
+            || logged.0.contains_key(&(key.relation.0, id, key.lineage.0))
+    };
     let mut edits = vec![];
     for (key, row) in overlay
         .upserts
-        .extract_if(.., |(key, _)| contextual(plan, key.relation))
+        .extract_if(.., |(key, row)| stays(*key, row.id))
     {
         let header = RowHeader {
             partition: row.partition,
@@ -70,10 +107,7 @@ pub(super) fn extract(plan: &ExecutablePlan, overlay: &mut EventOverlay) -> Vec<
             }),
         });
     }
-    for (key, id) in overlay
-        .deletes
-        .extract_if(.., |(key, _)| contextual(plan, key.relation))
-    {
+    for (key, id) in overlay.deletes.extract_if(.., |(key, id)| stays(*key, *id)) {
         edits.push(Edit {
             lineage: key.lineage.0,
             relation: key.relation.0,
@@ -81,12 +115,12 @@ pub(super) fn extract(plan: &ExecutablePlan, overlay: &mut EventOverlay) -> Vec<
             value: None,
         });
     }
-    edits
+    Ok(edits)
 }
 
 /// The rows whose last write is in the directory's branch log. A version that is
-/// saved on the branch can make a relation contextual or end that, so the last
-/// event that wrote a row decides where its value is, and not the version.
+/// saved on the branch can make a relation contextual, so the last event that
+/// wrote a row decides where its value is, and not the version.
 #[derive(Default)]
 pub(in crate::directory) struct Edits(BTreeMap<(u32, [u8; 32], [u8; 32]), Written>);
 
@@ -191,6 +225,7 @@ impl Rows {
 /// without evidence is withheld only from what asks for the evidence. Returns
 /// the rows that a later read cannot take from the store.
 pub(super) fn read(
+    store: &Store,
     branch: &Branch,
     installed: &InstancePlan,
     labels: &LabelStore,
@@ -203,13 +238,13 @@ pub(super) fn read(
     let lineage = plan.header.lineage;
     // The labels of a row do not have what a later declaration of the space
     // asks for, so the store checks each row then.
-    let changed = plan.policies.iter().any(|(&id, def)| {
-        let declared = labels.policies().get(&(lineage, id));
-        branch.overrides().contains_key(&(lineage, id)) || declared.is_some_and(|p| p != def)
-    });
+    let changed = branch.overrides().keys().any(|key| key.0 == lineage)
+        || (labels.policies().iter())
+            .any(|(key, def)| key.0 == lineage && plan.policies.get(&key.1) != Some(def));
+    let contextual = contextual(store, plan).ok()?;
     let mut rows = Rows::default();
     for (&relation, def) in &plan.relations {
-        if def.scope != Scope::PerSession && contextual(plan, relation) {
+        if def.scope != Scope::PerSession && contextual.contains(&relation) {
             rows.relations.insert(RelationKey { lineage, relation });
         }
     }
@@ -224,7 +259,7 @@ pub(super) fn read(
             continue;
         };
         let contextual = rows.relations.contains(&key);
-        if changed || !contextual {
+        if changed || !(contextual || elsewhere) {
             reader.check(key, &row).ok()?;
         }
         if contextual || elsewhere {

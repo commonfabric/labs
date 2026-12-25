@@ -1358,14 +1358,19 @@ impl Live {
                         rejected(ReasonClass::Policy),
                         false,
                     ),
-                    (Ok((mut overlay, _, _)), Some((view, _))) => {
+                    (Ok((mut overlay, _, _)), Some((view, image))) => {
                         let id = view.branch_id;
                         // Contextual rows move into the branch log below. Session
                         // edits have already been removed from the overlay.
                         let writes_rows =
                             !overlay.upserts.is_empty() || !overlay.deletes.is_empty();
                         let mut queued = queued;
-                        let edits = super::context::extract(&installed.plan, &mut overlay);
+                        let edits = super::context::extract(
+                            self.core.store(),
+                            &installed.plan,
+                            &image.edits,
+                            &mut overlay,
+                        )?;
                         if ui.is_some() || !edits.is_empty() {
                             queued.arguments.push(LoggedArgument {
                                 value: crate::persistence::encode(&edits)?,

@@ -1138,10 +1138,15 @@ impl Execution<'_> {
             branch_keys = Some(keys.clone());
             let clearance = crate::describe::clearance_at(actor, &store, time);
             let mut reader = branch.reader(core.store(), actor, &clearance).ok()?;
-            contextual =
-                context::read(&branch, installed, &store, &mut reader, keys, |key, row| {
-                    collect(key, row.into())
-                })?;
+            contextual = context::read(
+                core.store(),
+                &branch,
+                installed,
+                &store,
+                &mut reader,
+                keys,
+                |key, row| collect(key, row.into()),
+            )?;
             let bindings = core
                 .bindings_at(actor, Id::from_bytes(instance), view.base_batch)
                 .ok()?;
