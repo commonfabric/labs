@@ -132,3 +132,107 @@ fn rename(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LINES: RelationId = RelationId(1);
+
+    fn ordered(field: u32) -> IndexDef {
+        IndexDef::Ordered {
+            keys: vec![OrderKey {
+                column: OrderColumn::Field {
+                    field: FieldId(field),
+                },
+                direction: Direction::Ascending,
+            }],
+        }
+    }
+
+    fn vector() -> IndexDef {
+        IndexDef::Vector {
+            site: SiteId(1),
+            key: FieldId(9),
+            metric: Metric::Cosine,
+            filter: None,
+        }
+    }
+
+    /// A plan with these indexes on a list, whose queries read the ordered ones.
+    fn plan(relation: RelationId, indexes: &[(u32, IndexDef)]) -> ExecutablePlan {
+        let mut plan = emit::new_plan(LineageId([1; 32]));
+        let list = RelationDef {
+            row_type: TypeId(0),
+            kind: RowKind::Record,
+            scope: Scope::PerSpace,
+            fields: Map::new(),
+            owner_column: None,
+            policies: Default::default(),
+            allow_skip: false,
+            indexes: Default::default(),
+            source: RelationSource::Stored,
+        };
+        let list = plan.relations.entry(relation).or_insert(list);
+        for (query, (id, def)) in indexes.iter().enumerate() {
+            let index = SearchIndexId(*id);
+            list.indexes.insert(index, def.clone());
+            if matches!(def, IndexDef::Ordered { .. }) {
+                let read = IndexRead { relation, index };
+                let query = QueryId(query as u32);
+                plan.interface.index_reads.insert(query, read);
+            }
+        }
+        plan
+    }
+
+    /// The index that each query reads, in the order of the queries.
+    fn read(plan: &ExecutablePlan) -> Vec<IndexDef> {
+        let reads = plan.interface.index_reads.values();
+        let index = |read: &IndexRead| plan.relations[&read.relation].indexes[&read.index].clone();
+        reads.map(index).collect()
+    }
+
+    #[test]
+    fn every_plan_of_a_shared_list_reads_the_index_that_it_declared() {
+        let own = [
+            vec![(0, ordered(1)), (4, ordered(2))],
+            vec![(0, ordered(2)), (1, ordered(3))],
+            vec![(0, ordered(4)), (1, ordered(1)), (2, ordered(3))],
+        ];
+        let mut plans = own.each_ref().map(|own| plan(LINES, own));
+        let mut other = plan(RelationId(2), &own[1]);
+        let apart = other.clone();
+        let [entry, card, note] = &mut plans;
+        let all = &mut [entry, card, note, &mut other];
+        share(all, "main.tsx", &mut Budget(1 << 20)).unwrap();
+
+        // A list that one plan has alone keeps its indexes.
+        assert_eq!(other, apart);
+        let table = &plans[0].relations[&LINES].indexes;
+        assert_eq!(table.len(), 4);
+        for (id, def) in &own[0] {
+            assert_eq!(table[&SearchIndexId(*id)], *def);
+        }
+        for (plan, own) in plans.iter().zip(&own) {
+            assert_eq!(plan.relations[&LINES].indexes, *table);
+            let declared: Vec<_> = own.iter().map(|(_, def)| def.clone()).collect();
+            assert_eq!(read(plan), declared);
+        }
+    }
+
+    #[test]
+    fn the_index_of_a_search_keeps_its_number_in_its_own_plan() {
+        let mut entry = plan(LINES, &[(0, ordered(1)), (7, ordered(2))]);
+        let mut card = plan(LINES, &[(0, ordered(3)), (7, vector())]);
+        let plans = &mut [&mut entry, &mut card];
+        share(plans, "main.tsx", &mut Budget(1 << 20)).unwrap();
+        let of = |plan: &ExecutablePlan| plan.relations[&LINES].indexes.clone();
+        let (page, mut searched) = (of(&entry), of(&card));
+        assert_eq!(searched.remove(&SearchIndexId(7)), Some(vector()));
+        assert_eq!(page, searched);
+        assert!(!page.contains_key(&SearchIndexId(7)));
+        assert_eq!(read(&entry), [ordered(1), ordered(2)]);
+        assert_eq!(read(&card), [ordered(3)]);
+    }
+}

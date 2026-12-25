@@ -514,6 +514,8 @@ an `Apply`.
   each of their plans declares the indexes that any of them needs on that
   list, under the same numbers. Whoever writes a row then gives it a class
   in each index (STORE-73), also in those that only another pattern reads.
+  A key that is a prefix of a key in another of these plans stays an index of
+  its own, so that a read of one pattern never depends on the reads of another.
   The store names an index by its number, so a new number builds the index
   again. An index gets one only where its own stands for something else in
   another of these plans, and then the entry's index keeps the number unless
