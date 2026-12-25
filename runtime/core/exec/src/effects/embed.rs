@@ -32,7 +32,7 @@ mod index {
         identity::Id,
         plan::{Text, VectorOrigin},
     };
-    use commonfabric_core_kernel::{FactoredLabel, Label, Principal};
+    use commonfabric_core_kernel::{Clearance, FactoredLabel};
     use commonfabric_core_oplib::Fuel;
     pub use commonfabric_core_oplib::vector::{Metric, Vector};
     use commonfabric_core_store::{
@@ -52,7 +52,7 @@ mod index {
         outbox::{
             Failure, OutboxCheck, OutboxResponse, SinkId, State,
             derived::{
-                Binding, Demand, DerivedFailure, DerivedRequests, DerivedState, PayerConfig, Site,
+                Asking, Binding, Demand, DerivedFailure, DerivedRequests, DerivedState, Site,
                 embedding_parameters, request_digest,
             },
         },
@@ -123,7 +123,7 @@ mod index {
         Pending,
         Ready {
             vector: Value,
-            response_label: Label,
+            response_label: FactoredLabel,
         },
         Failed(DerivedFailure),
     }
@@ -158,13 +158,12 @@ mod index {
     }
 
     impl EmbeddingIndex {
-        /// Installs demand paid by the installer or the space. Index writes
-        /// run under the rule principal even when there are no subscriptions.
+        /// Installs the demand of an index. Its writes count for the principal of
+        /// their event, even when there are no subscriptions.
         pub fn new(site: Site, binding: EmbeddingBinding, policy: Binding) -> Result<Self> {
             if binding.dimension == 0
                 || binding.sink_id != policy.sink_id
                 || binding.parameters() != policy.parameters
-                || matches!(policy.payer, Some(PayerConfig::Viewer))
             {
                 return Err(Error::Format("Invalid embedding index binding"));
             }
@@ -197,12 +196,17 @@ mod index {
                 .admitted_at_ms
                 .try_into()
                 .map_err(|_| Error::Format("Negative request time"))?;
+            let person = PrincipalId(event.principal);
+            let asking = Asking {
+                person,
+                payer: person,
+            };
             for (id, change) in changes {
                 let demand = self.demand(id);
                 if let Some(row) = change {
                     self.rule.demand(
                         demand,
-                        PrincipalId(event.principal),
+                        asking,
                         row.class,
                         row.text.index_key().to_vec(),
                         now,
@@ -267,20 +271,17 @@ mod index {
             id: Id,
             outbox: &Outbox,
             classes: &LabelStore,
-            principal: &Principal<'_>,
+            clearance: &Clearance,
             now_ms: u64,
         ) -> Result<Option<Entry>> {
-            let Some(state) = self.read(id, outbox, principal, now_ms)? else {
+            let Some(state) = self.read(id, outbox, clearance, now_ms)? else {
                 return Ok(None);
             };
             let row = &self.rows[&id];
             let class = match &state {
-                EmbeddingState::Ready { response_label, .. } => {
-                    FactoredLabel::try_from(response_label.clone())
-                        .ok()
-                        .and_then(|label| classes.find_class(&label))
-                        .ok_or(Error::Format("Missing embedding response class"))?
-                }
+                EmbeddingState::Ready { response_label, .. } => classes
+                    .find_class(response_label)
+                    .ok_or(Error::Format("Missing embedding response class"))?,
                 _ => row.class,
             };
             Ok(Some(Entry {
@@ -302,7 +303,7 @@ mod index {
             &self,
             id: Id,
             outbox: &Outbox,
-            principal: &Principal<'_>,
+            clearance: &Clearance,
             now_ms: u64,
         ) -> Result<Option<EmbeddingState>> {
             let Some(row) = self.rows.get(&id) else {
@@ -310,7 +311,7 @@ mod index {
             };
             let state = self
                 .rule
-                .read(outbox, self.demand(id), row.class, principal, now_ms)?;
+                .read(outbox, self.demand(id), row.class, clearance, now_ms)?;
             Ok(state.map(|state| match state {
                 DerivedState::Pending { .. } => EmbeddingState::Pending,
                 DerivedState::Failed { failure, .. } => EmbeddingState::Failed(failure),

@@ -7,8 +7,8 @@ use super::{
     DerivedRequestKey, SinkId,
     derived::{Site, request_digest},
 };
-use crate::{Datum, Row, Value, World, client, requests::Reply};
-use commonfabric_core_ir::plan::*;
+use crate::{Datum, Row, Value, World, client, eval::order::Key, requests::Reply};
+use commonfabric_core_ir::{identity::key_bytes, plan::*};
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use commonfabric_core_oplib::collections::{MAX_DEPTH, MAX_ELEMENTS, MAX_VALUE_BYTES};
 use serde_json::{Value as Json, json};
@@ -61,6 +61,9 @@ pub fn direct_event_input(
 
 pub struct Request {
     pub bytes: Vec<u8>,
+    /// The author's key in its canonical form (EFFECT-86). It names the answer
+    /// together with the bytes, and the destination does not get it.
+    pub key: Vec<u8>,
     pub label: TimedLabel,
     schema: Shape,
 }
@@ -162,49 +165,36 @@ impl Request {
         })
     }
 
-    /// HTTP requests require a public payload, including all nested fields.
-    pub fn public(payload: &Datum, labels: &LabelDictionary, demand: bool) -> Option<Vec<u8>> {
-        if !crate::cfc::is_public(payload, labels) || (demand && Self::idle(payload)) {
-            return None;
-        }
+    /// Encodes a request that a page makes, which can only read.
+    pub fn of_page(payload: &Datum) -> Option<Self> {
         let Value::Record(fields) = present(payload) else {
             return None;
         };
-        if matches!(fields.len(), 3 | 4) {
-            let Value::Text(method) = &*fields.get(&1)?.value else {
-                return None;
-            };
-            if demand {
-                if method.index_key() != b"GET"
-                    || !matches!(&*fields.get(&2)?.value,Value::Text(t) if t.index_key().is_empty())
-                {
-                    return None;
-                }
-            } else if fields.len() != 3
-                || !matches!(method.index_key(), b"PUT" | b"PATCH" | b"POST" | b"DELETE")
-            {
-                return None;
-            }
-        } else if !demand {
+        let text = |i| match fields.get(&i).map(|field| &*field.value) {
+            Some(Value::Text(text)) => Some(text.index_key()),
+            _ => None,
+        };
+        let sends_nothing = || text(1) == Some(b"GET") && text(2) == Some(b"");
+        if Self::idle(payload) || matches!(fields.len(), 3 | 4) && !sends_nothing() {
             return None;
         }
-        Some(Self::encode_fields(fields, labels.public())?.bytes)
+        Self::encode_fields(fields, payload.label.clone())
     }
 
-    pub fn is_generation(payload: &Datum) -> bool {
-        matches!(present(payload), Value::Record(fields) if matches!(fields.len(), 5 | 7))
-    }
-
-    /// Authenticated demand may carry a labeled model prompt. HTTP
-    /// requests continue to use the public method and path checks.
-    pub fn generation(payload: &Datum) -> Option<Vec<u8>> {
+    /// Encodes a web request that a handler or a rule makes to change something.
+    pub fn of_handler(payload: &Datum) -> Option<Self> {
         let Value::Record(fields) = present(payload) else {
             return None;
         };
-        if !Self::is_generation(payload) || Self::idle(payload) {
+        let changes = |method: &Value| {
+            matches!(method, Value::Text(method) if matches!(
+                method.index_key(), b"PUT" | b"PATCH" | b"POST" | b"DELETE"
+            ))
+        };
+        if fields.len() != 3 || !changes(&fields.get(&1)?.value) {
             return None;
         }
-        Some(Self::encode_fields(fields, payload.label.clone())?.bytes)
+        Self::encode_fields(fields, payload.label.clone())
     }
 
     pub fn encode(payload: &Datum, labels: &mut LabelDictionary) -> Option<Self> {
@@ -222,7 +212,17 @@ impl Request {
             Value::Text(s) => String::from_utf16(&s.to_utf16()).ok(),
             _ => None,
         };
-        let (bytes, schema) = match fields.len() {
+        // A model request with a key has one field more, after the others.
+        let count = fields.len();
+        let key = match count {
+            6 | 8 => {
+                let key = fields.get(&(count as u32 - 1))?;
+                let key = Key::new(&key.value).ok()?;
+                key.with(|key| key_bytes(&key))
+            }
+            _ => Vec::new(),
+        };
+        let (bytes, schema) = match count {
             3 | 4 => {
                 let path = text(0)?;
                 if !path.starts_with('/') || path.starts_with("//") || path.contains(['\r', '\n']) {
@@ -249,8 +249,8 @@ impl Request {
                 bytes.extend(text(2)?.as_bytes());
                 (bytes, shape)
             }
-            5 | 7 => {
-                let mut obj = if fields.len() == 7 {
+            5..=8 => {
+                let mut obj = if count >= 7 {
                     // Keep author data in the user prompt. Canonical JSON
                     // separates it from instructions and preserves structure.
                     let context =
@@ -285,6 +285,7 @@ impl Request {
         };
         Some(Self {
             bytes,
+            key,
             label,
             schema,
         })
@@ -294,7 +295,7 @@ impl Request {
         DerivedRequestKey {
             instance: site.instance,
             call_site: site.call_site,
-            digest: request_digest(sink, &[], &self.bytes),
+            digest: request_digest(sink, &self.key, &self.bytes),
             label_class: class,
             freshness_bucket: site.freshness_bucket(time),
         }
@@ -599,8 +600,10 @@ pub fn read_tool(
 }
 
 #[test]
-fn a_request_with_a_typed_text_is_public_unless_somebody_may_not_read_it() {
-    use commonfabric_core_kernel::{Atom, IntegrityAtom, Label};
+fn everyone_can_read_a_request_with_a_typed_text_unless_it_has_readers() {
+    use commonfabric_core_kernel::{
+        Access, Atom, Clearance, IntegrityAtom, Label, MemoPosition, Recipient, make_principal,
+    };
     let mut labels = LabelDictionary::new();
     let public = labels.public();
     let sender = String::from("did:alice");
@@ -608,7 +611,10 @@ fn a_request_with_a_typed_text_is_public_unless_somebody_may_not_read_it() {
         sender: sender.clone(),
         message_id: None,
     };
-    let private = vec![vec![Atom::User(sender.clone())]];
+    let reader = Atom::User(sender.clone());
+    let person = make_principal(0, std::slice::from_ref(&reader));
+    let asking = Clearance::new(&person, &[], MemoPosition::default());
+    let private = vec![vec![reader.clone()]];
     for (integrity, confidentiality, sent) in [
         (vec![], vec![], true),
         (vec![authored.clone()], vec![], true),
@@ -628,8 +634,10 @@ fn a_request_with_a_typed_text_is_public_unless_somebody_may_not_read_it() {
             (2, field("", &public)),
         ];
         let payload = Datum::new(Value::Record(fields.into()), public.clone());
-        let request = Request::public(&payload, &labels, true);
-        assert_eq!(request.is_some(), sent, "{label:?}");
+        assert!(Request::of_page(&payload).is_some());
+        let label = disclosure(&payload, &mut labels).unwrap();
+        let access = labels.may_send(&asking, &label, Recipient::Everyone);
+        assert_eq!(access == Ok(Access::Allowed), sent, "{label:?}");
     }
 }
 

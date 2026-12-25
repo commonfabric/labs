@@ -1567,7 +1567,7 @@ fn repeated_demand_after_restart_writes_and_queues_only_once() {
         demand::Consumer,
         outbox::{
             OutboxCheck, SinkSpec,
-            derived::{Binding, Demand, DerivedRequests, PayerConfig, Site, embedding_parameters},
+            derived::{Asking, Binding, Demand, DerivedRequests, Site, embedding_parameters},
         },
     };
     use commonfabric_core_store::{
@@ -1594,14 +1594,11 @@ fn repeated_demand_after_restart_writes_and_queues_only_once() {
     store
         .set_member(Subject::Principal(WRITER), Some(Role::Owner))
         .unwrap();
-    let grant = grant(1);
-    let sink_id = grant.resource;
+    let sink_id = [8; 32];
     let binding = Binding {
         sink_id,
         parameters: embedding_parameters([7; 32], 256),
         allow_demand: true,
-        payer: Some(PayerConfig::Viewer),
-        grant: grant.id,
         expires_at_ms: 150,
         debounce_ms: 0,
         max_requests: 10,
@@ -1609,24 +1606,24 @@ fn repeated_demand_after_restart_writes_and_queues_only_once() {
         charge_limit: 10,
         interval_ms: 1000.try_into().unwrap(),
     };
+    // The class of the public request, which a server records before it asks.
     LabelStore::open(&store)
         .unwrap()
-        .write(&mut store, |tx| tx.record_grant(grant))
+        .write(&mut store, |tx| tx.intern_class(Label::default()))
         .unwrap();
     drop(store);
     let sink = SinkSpec {
         sink_id,
-        ceiling: vec![],
         integrity: vec![],
-        response_confidentiality: vec![],
         repeatable: true,
         idempotent: true,
         max_retries: 0,
+        max_requests: 64,
         max_response_bytes: 1024,
+        recipient: commonfabric_core_kernel::Recipient::Service,
     };
     let check = OutboxCheck {
         sinks: &[(sink_id, sink)].into(),
-        subject: |_| "Ada".into(),
     };
     let mut pending = None;
     for i in 1..=2 {
@@ -1640,7 +1637,10 @@ fn repeated_demand_after_restart_writes_and_queues_only_once() {
                 consumer: Consumer::Subscription { session: i, id: 1 },
                 row: id(0),
             },
-            WRITER,
+            Asking {
+                person: WRITER,
+                payer: WRITER,
+            },
             0,
             b"unchanged".to_vec(),
             i,

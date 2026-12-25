@@ -475,7 +475,7 @@ impl Subscription {
                 self.hash,
             );
         } else if self.window.delivery.is_none() {
-            self.sponsor(live, &installed, crate::lifecycle::now() as i64)?;
+            self.serves(live, &installed, crate::lifecycle::now() as i64)?;
         }
         let plan = &installed.plan;
         if self.browser.is_some()

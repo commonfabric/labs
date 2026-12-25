@@ -26,7 +26,6 @@ use std::collections::BTreeMap;
 use super::{Peer, create::Live, views};
 use crate::{
     HostResult,
-    auth::did,
     connectors::AgentPayload,
     lifecycle::now,
     protocol::{EventMessage, Outcome, ReasonClass},
@@ -91,7 +90,6 @@ pub(super) fn settle(live: &mut Live, peer: &Peer, message: &EventMessage) -> Ho
         let effects = live.application.effects.clone();
         let check = OutboxCheck {
             sinks: effects.specs(),
-            subject: did,
         };
         let Ok(sink) = check.verify(live.core.store(), request, time) else {
             return Ok(rejected(ReasonClass::Policy));

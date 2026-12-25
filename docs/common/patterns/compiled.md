@@ -990,10 +990,50 @@ export default pattern((s: PatternState<State>) => {
 ```
 
 `headers.get` takes a name from `responseHeaders`, written the same way, and
-gives `undefined` if the response has no such header. The server that runs the
-pattern has to allow each header for the destination. If it does not, `error` is
-`Destination`, nothing is sent, and the server prints the name of the header.
-Cookies and authentication headers never reach a pattern.
+gives `undefined` if the response has no such header. The service has to allow
+each header. If it does not, `error` is `Destination`, nothing is sent, and the
+server prints the name of the header. Cookies and authentication headers never
+reach a pattern.
+
+A request goes to a _service_ that the operator of the server
+[configured](../../development/cf.md#configure-services) under a name. Web
+requests use the name `http`, and model calls use the name `model`. Choose
+another one with `sink`, as in `fetch({ sink: "maps", url: "/tiles/7" })`. The
+same name works in every space of the server. If the server has no service with
+this name, nothing is sent and `error` is set.
+
+A request of a page is sent for the person who opened the page, and one of a
+handler for the person of the event. It may contain what this person may read,
+such as their private note, and only the people who may read the whole request
+read its answer. This holds for a service that keeps its requests to itself,
+such as most models. A service whose answers or requests everybody can read,
+such as a public web API, takes only values without declared readers, and only
+from a space that everybody may read.
+
+Each server offers its own models, and it chooses one for a call that names
+none. State `model` only if the pattern needs that model.
+
+`error` is one of these names:
+
+| `error` | What happened |
+| --- | --- |
+| `MissingService` | The server has no service with this name. If the operator adds it, the request is sent |
+| `Destination` | The service cannot do what the call asks for. It does not offer the model, the method or the response header, the model does not accept the `schema` of a `generateObject`, or a filter for content stopped the answer. The server's log names the reason. Also a second attempt at a request that `Unsupported` would now refuse |
+| `Denied` | The person may not read a value in the request, or everybody can read what this service receives and a value has declared readers |
+| `Unsupported` | Everybody can read what this service receives, and not everybody may read the space. Or the request uses a `PerSession` value |
+| `Canceled` | Before the request of a handler was sent, its person lost the right to write in the space, or the server lost the service |
+| `Budget` | The person has used the requests that this call or this service allows them in a second. A page sends the request later. An event from a press is refused, and an event of `once` is tried again later |
+| `Unsent` | The server could not make the request, for example because it is longer than 1,000,000 bytes. The page asks again when its values change |
+| `Expired` | The server did not send the request in time |
+| `Timeout` | The service did not answer in time |
+| `Closed`, `Connector` | The service could not be reached, or it failed |
+| `Decode` | The answer is too long, or it does not have the form that the call asks for. A text that ends at your own `maxTokens` is an answer |
+| `Unknown` | The server stopped before the answer arrived, and it cannot ask this service again |
+
+Not every model can answer a `generateObject`. For example, on December 24,
+2026, one gateway accepted the schema for `gpt-5.6-luna` and `gemini-3.5-flash`,
+refused it for `claude-sonnet-5` (`Destination`), and returned plain text from
+`claude-opus-5` (`Decode`).
 
 A response is stored and used again, whatever its status is. This page asks
 again after a minute because it sets `freshness_interval_ms`.
@@ -1209,22 +1249,35 @@ export default pattern((s: PatternState<State>) => {
 });
 ```
 
-- Adding a review sends one request. Rows with equal prompts share one
-  request and its answer if the same people can read them.
+- Adding a review sends one request. Rows with equal prompts, and equal keys if
+  you pass one, share one request and its answer if the same people can read
+  them.
 - Editing the text sends a new request. The third argument of `once` lets the
   new answer replace the stored topic. Without it, only the first answer is
   stored. An answer to the old text that arrives later is not stored.
-- A failed request is sent again only when the text changes, when the time in
-  `freshness_interval_ms` has passed if you set it, or after the server has
-  removed the stored answer. Store `answer.error` in the same way to show it.
-  The error is `Timeout` if the service did not answer in time. It is `Expired`
-  if the server did not send the request in time, for example because many others
-  waited in front of it, or if an update of the pattern replaced the request
-  before its answer was stored.
-- Each call site sends at most 64 requests per second for rows with the same
-  readers, or `maxRequests` if you set it. The rest follow in the next
-  seconds. Nothing limits the number of requests per day, so importing 5,000
-  reviews sends 5,000 requests.
+- A failed request is sent again only when the text or its `key` changes, when
+  the time in `freshness_interval_ms` has passed if you set it, or after the
+  server has removed the stored answer. Store `answer.error` in the same way to
+  show it. The error is `Timeout` if the service did not answer in time. It is
+  `Expired` if the server did not send the request in time, for example because
+  many others waited in front of it, or if an update of the pattern replaced the
+  request before its answer was stored.
+- To ask again with the same text, pass a `key` and change it:
+  `generateText({ prompt: review.text, key: { of: review, attempt:
+  review.attempt } })`, where the handler of a "Try again" button adds one to
+  `review.attempt`. Only that review asks again. Without the row in the key, two
+  reviews with the same text and the same attempt share one answer. Always use a
+  value that the key did not have before: with an earlier key, the call shows
+  the answer that was stored for it and asks nobody. Pass the attempt also in the
+  third argument of `once`, as `` `${review.attempt} ${review.text}` ``, so that
+  the new answer is stored. The key can be a text, a number, a boolean, a
+  person, a row or a record of these. If the value can be missing, write what to
+  use then, as in `review.attempt ?? 0`. The model does not get the key.
+- Each call site sends at most 64 requests per second for one person, or
+  `maxRequests` if you set it. The rest follow in the next seconds. The server
+  can also have a limit for all requests of a person to a service. Visitors who
+  are not in the member list of the space share one limit. Nothing limits the
+  number of requests per day, so importing 5,000 reviews sends 5,000 requests.
 - Keep such a list to about 100 rows for now. The server goes through the whole
   list again for each answer that it stores. Storing 100 answers took 3 seconds
   of processor time, 250 took 12, and 1,000 took 105. Other events of the space
@@ -1681,6 +1734,9 @@ send events to the space. The call always runs as the creator of the instance.
 It reads what the creator may read, and its result has the readers of what it
 read. It is not a gesture of the creator, so it cannot call a verb that needs
 one.
+
+No server can run an agent for a pattern yet. On a server, an `agent` call gets
+the `error` `unavailable` at once. In `cf test`, a mock answers it.
 
 An `agent` call works for the person whose change made it due, with that
 person's access, and storing its result needs somebody who may write. If the

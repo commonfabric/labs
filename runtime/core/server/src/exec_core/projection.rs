@@ -536,11 +536,13 @@ impl Read<'_> {
                     self.labels,
                     &session,
                     &self.host.effects,
-                    &|installer| role(installer, &self.roots.roles).is_some_and(Role::can_write),
+                    self.host.installations[&self.policy.instance]
+                        .creator
+                        .map(|creator| (self.roots.roles.clone(), creator)),
                 ))
             });
             if let Some(requests) = &requests {
-                demand.expiry.include(requests.expiry(world));
+                demand.expiry.include(requests.expiry());
             }
             world.requests = requests
                 .clone()

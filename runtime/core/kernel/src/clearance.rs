@@ -84,6 +84,15 @@ impl Clearance {
         }
     }
 
+    /// A reader at the same time of whom nothing is known.
+    pub(crate) fn anybody(&self) -> Self {
+        Self {
+            requirements: AccessRequirements::new(vec![], &[]),
+            derivations: Arc::default(),
+            ..self.clone()
+        }
+    }
+
     /// Compares authenticated facts, floors and derivations only. Any
     /// decision still needs the current clock and dictionary position.
     #[cfg(not(target_arch = "wasm32"))]

@@ -234,7 +234,7 @@ The profile's `ceiling` is the read ceiling stated at session open (IDENT-17).
 | Hold an action for a person's review | EFFECT-45, IDENT-15, CLIENT-65 | The tool call is stored as a proposal, the session carries no evidence, and a person's gesture in the shell commits it. |
 | Make, name, and revise an instance | LIFE-54, LIFE-59, IDENT-15, LIFE-69, ADDR-17 | A session whose scope holds the `owner` role saves a bundle, a `writer` sends `instantiate`, and `name` is refused where the name is bound. |
 | List and remove what the agent made | LIFE-68, LIFE-69 | A session whose scope holds the `owner` role reads `instances`, which states the principal that made each one, and that principal or an owner sends `remove`. |
-| Start a task from a pattern | EFFECT-48, EFFECT-8, EFFECT-9, EFFECT-10 | A handler enqueues one request to the harness's sink, checked against the sink's ceiling, with a key that an event delivered again reproduces. |
+| Start a task from a pattern | EFFECT-48, EFFECT-8, EFFECT-9, EFFECT-10 | A handler enqueues one request to the harness's sink, if the person may send it to that sink, with a key that an event delivered again reproduces. |
 | Learn of new requests without polling | READ-14 | A worker subscribes to the view that lists requests and is told when the subscription is lost. |
 | Claim a request, renew a lease, and report progress | STORE-22, SHARE-2 | Claims, leases, and progress are rows of a pattern, and a verb with a guard on the row version admits one claimant. |
 | List a person's requests across spaces | XSPACE-9, XSPACE-10 | The commit that records a request causes an event in the person's home space, delivered with a retry key. |
@@ -275,7 +275,7 @@ engine holds no relation, verb, or route for it (SHARE-2).
 | Have a root follow a newer version with no save by an owner | FOLLOW-9, FOLLOW-10, FOLLOW-21, FOLLOW-27 | An owner records a follow of the root's lineage once, from any session of theirs or through an agent, and the server installs each later release of its publisher as that owner. |
 | Know that a pattern has a newer version, and what it adds | FOLLOW-19, FOLLOW-33, FOLLOW-35, FOLLOW-51 | The `follows` view shows owners the staged release, its changes, and its difference in reach, and the difference of each release installed. |
 | Bring a fix to the spaces that nobody opens | FOLLOW-54 | An operator's command wakes each space on its server that follows a publication, and each installs the release under its own follow. |
-| Replace a pattern by another and keep what was granted to it | FOLLOW-56 to FOLLOW-58 | The publisher deprecates the pattern with a replacement map, and a following space installs the replacement with the sink bindings, the verbs in delegations, and the owners' statements of the first. No instance moves. |
+| Replace a pattern by another and keep what was granted to it | FOLLOW-56 to FOLLOW-58 | The publisher deprecates the pattern with a replacement map, and a following space installs the replacement with the verbs in delegations and the owners' statements of the first. A service is found by its name. No instance moves. |
 | Learn a deployment's invitation limits before issuing | Not served | The server description states features and no limits (CONN-3), so an `invite` over a bound is refused when it is sent. |
 | Carry a suggested profile and picture in an invitation | Not served | SHARE-3 limits display text to a note and optional space and inviter names. |
 | Ask the person whose data is shared again when the audience grows | Not served | SPACE-18 reviews a grant with the owner who makes it, and whether adding a member is a new release is a ruling module 21 lists. |
@@ -404,7 +404,7 @@ is undecided.
 | Ask the person whose data is shared again when the audience grows | CFS and Loom | SPACE-18, and the ruling "Adding a member as a release" in module 21. |
 | Copy a person's root key to each device | Weaver | IDENT-10. Replacing a lost root key is an open question of module 22. |
 | Accept a webhook or an ingest channel's append | Services outside a space | No requirement defines an endpoint for a caller with a bearer secret. Which endpoints the server serves at its first release is an open question of module 11. |
-| Connect an account by OAuth and keep its token | Services outside a space | EFFECT-3 places credentials with the server host. Binding a sink is an open question of module 10. |
+| Connect an account by OAuth and keep its token | Services outside a space | EFFECT-3 places credentials with the server host. A service has one account, that of the deployment. |
 | Call a model or a web tool outside any pattern | Services outside a space | EFFECT-8. |
 | Send telemetry from a client | Services outside a space | No message carries it. |
 | Route by a space identifier a proxy reads, and move a space | Services outside a space | CONN-12, and open in module 11 as "Which server holds a space". |

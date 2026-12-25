@@ -618,7 +618,6 @@ mod tests {
                 digest: [6; 32],
                 principal: PERSON.0,
                 binding: Binding {
-                    grant: [7; 32],
                     idempotent: true,
                     response_label: Default::default(),
                     instance: [8; 32],

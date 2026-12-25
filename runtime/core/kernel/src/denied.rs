@@ -45,6 +45,17 @@ impl Denied {
     }
 }
 
+/// Who learns what somebody sends to a service.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Recipient {
+    /// The service alone. What it answers depends on nothing that another
+    /// request sent.
+    Service,
+
+    /// Others can see what arrives, or read it back later.
+    Everyone,
+}
+
 /// The answer of a check.
 #[derive(Debug, Eq, PartialEq)]
 #[must_use]
@@ -73,6 +84,19 @@ impl LabelDictionary {
             Check::Readers
         };
         Ok(refused(check, value, None))
+    }
+
+    /// Decides whether a request of the person `asking` may carry the value to a
+    /// service. The person must be allowed to read it. A service that everyone
+    /// can read counts as a reader without any facts, so it receives only what
+    /// everyone may read, also through a release rule of the label.
+    // SPEC-PENDING https://github.com/commonfabric/specs/pull/166
+    pub fn may_send(&mut self, asking: &Clearance, value: &TimedLabel, to: Recipient) -> Checked {
+        let read = self.check_read(asking, value)?;
+        if to == Recipient::Service || read != Access::Allowed {
+            return Ok(read);
+        }
+        self.check_read(&asking.anybody(), value)
     }
 
     /// Decides whether everybody who can read the field may read the value. The
@@ -202,6 +226,65 @@ mod tests {
         assert_eq!(check_of(stranger), Some(Check::Readers));
         let written = labels.check_write(&ballot, &public);
         assert_eq!(check_of(written), Some(Check::FieldReaders));
+    }
+
+    #[test]
+    fn a_service_receives_what_the_person_who_asks_may_read() {
+        let mut labels = LabelDictionary::new();
+        let mut readers = |names: &[&str]| {
+            let clause = names.iter().map(|name| user(name)).collect::<Vec<_>>();
+            let confidentiality = [clause].into_iter().filter(|c| !c.is_empty());
+            let label = Label {
+                confidentiality: confidentiality.collect(),
+                ..Label::default()
+            };
+            labels.intern(label).unwrap()
+        };
+        let (note, shared, public) = (readers(&["ada"]), readers(&["ada", "ben"]), readers(&[]));
+        for (name, value, to, expected) in [
+            ("ada", &note, Recipient::Service, None),
+            ("ben", &note, Recipient::Service, Some(Check::Readers)),
+            ("ben", &shared, Recipient::Service, None),
+            ("ada", &note, Recipient::Everyone, Some(Check::Readers)),
+            ("ada", &public, Recipient::Everyone, None),
+            ("ben", &public, Recipient::Service, None),
+        ] {
+            let sent = labels.may_send(&person(&[user(name)], &[]), value, to);
+            assert_eq!(check_of(sent), expected, "{name}, {to:?}");
+        }
+    }
+
+    #[test]
+    fn a_rule_of_the_label_decides_for_the_person_and_for_everyone() {
+        let reference = PolicyRef {
+            module: [1; 32],
+            symbol: "published".into(),
+            digest: [2; 32],
+            space: [3; 32],
+        };
+        let mut labels = LabelDictionary::new();
+        let policy = Atom::ModulePolicy(Box::new(reference.clone()));
+        let post = labels
+            .intern(Label {
+                confidentiality: vec![vec![policy]],
+                ..Label::default()
+            })
+            .unwrap();
+        let member = Atom::SpaceReader {
+            space: [3; 32],
+            principal: "ada".into(),
+        };
+        let ada = person(&[member, user("ada")], &[]);
+        let missing = Err(KernelFault::Exchange(ExchangeFailure::Unresolved));
+        assert_eq!(labels.may_send(&ada, &post, Recipient::Service), missing);
+        labels.install_exchange(vec![ModulePolicy {
+            reference,
+            rules: vec![ExchangeRule::Reader],
+        }]);
+        let private = labels.may_send(&ada, &post, Recipient::Service);
+        assert_eq!(check_of(private), None);
+        let shown = labels.may_send(&ada, &post, Recipient::Everyone);
+        assert_eq!(check_of(shown), Some(Check::Readers));
     }
 
     #[test]

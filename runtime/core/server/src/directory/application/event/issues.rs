@@ -695,7 +695,7 @@ impl Live {
             .session(&projected.session, 0, &projected.labels);
         let (caller, _) = session.ok()?;
         if let Some(requests) = &projected.requests {
-            requests.wait_over_rate();
+            requests.wait_for_requests();
         }
         let sent = issues::trigger(
             verified,
@@ -1047,6 +1047,7 @@ impl Live {
                             .is_some_and(|verb| settings.reviews(installed.hash, verb));
                         let mut observed = shape.clone();
                         let before = self.application.busy_sources.take();
+                        let mut over_rate = None;
                         let prepared = if let Some((reason, label)) = &refused {
                             observed = label.clone();
                             Err(*reason)
@@ -1059,7 +1060,8 @@ impl Live {
                         } else if depth > HOP_LIMIT {
                             Err(ReasonClass::Budget)
                         } else {
-                            let execution = self.execution();
+                            let mut execution = self.execution();
+                            execution.began = Some(began);
                             let prepared = execution.run(
                                 Input::Issue(peer, id, marker, &arg, &projected.labels),
                                 installed,
@@ -1069,6 +1071,7 @@ impl Live {
                                 &self.application.effects,
                             );
                             observed = execution.used.refusal(&shape, user.clone())?;
+                            over_rate = execution.over_rate.get();
                             prepared
                         };
                         let busy = self.application.busy_sources.replace(before);
@@ -1082,6 +1085,17 @@ impl Live {
                             break;
                         }
                         self.application.busy_sources.get_mut().extend(busy);
+                        // Like an event over the rate of its rule, this one is
+                        // kept for a later interval.
+                        if let Some(at) = over_rate {
+                            self.application.reserved()?.release(&entry);
+                            *used -= 1;
+                            if let Some(scan) = local.as_mut() {
+                                scan.deferred.insert(target.encode());
+                            }
+                            retry = retry.into_iter().chain([at]).min();
+                            break;
+                        }
                         let mut store = self.core.into_store()?;
                         let class = LabelStore::open(&store)?
                             .write(&mut store, |tx| tx.intern_class_shape(&shape))?;

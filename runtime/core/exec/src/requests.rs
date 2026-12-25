@@ -22,7 +22,7 @@ pub trait Host {
         &self,
         rule: RuleId,
         request: &Request,
-        labels: &LabelDictionary,
+        labels: &mut LabelDictionary,
     ) -> Result<DerivedRequestKey, &'static str>;
 
     /// Reports a request that has no stored response in `world`. An error is
@@ -46,13 +46,13 @@ impl Host for Unsent {
         &self,
         _: RuleId,
         _: &Request,
-        _: &LabelDictionary,
+        _: &mut LabelDictionary,
     ) -> Result<DerivedRequestKey, &'static str> {
-        Err("MissingPayer")
+        Err("Unsupported")
     }
 
     fn absent(&self, _: Asked, _: &World, _: &LabelDictionary) -> Result<(), &'static str> {
-        Err("MissingPayer")
+        Err("Unsupported")
     }
 
     fn unsettled(&self, _: Asked, _: bool) {}

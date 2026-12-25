@@ -9,7 +9,7 @@ use commonfabric_core_server::{auth::did, connectors::OutboxDispatcher};
 use commonfabric_core_store::{
     binding::Store,
     events::{AdmissionConfig, EventAdmission, EventTarget, PrincipalId},
-    labels::{Grant, LabelStore},
+    labels::LabelStore,
     members::{Role, Subject},
     outbox::Outbox,
     sequencer::QueuedEvent,
@@ -19,16 +19,17 @@ pub type Id = [u8; 32];
 pub const USER: PrincipalId = PrincipalId([4; 32]);
 pub const INSTANCE: Id = [5; 32];
 pub const SINK: Id = [6; 32];
-pub const GRANT: Id = [7; 32];
 pub const LIMIT: usize = 256 * 1024;
 pub const TEAM: u32 = 1;
 pub const PRIVATE: u32 = 2;
 pub const AUTHOR: u32 = 3;
 pub const MODEL: u32 = 4;
 
+/// The person who asks may read this class.
 pub fn team() -> Atom {
-    Atom::Service("team".into())
+    Atom::User(did(&USER.0))
 }
+/// The person who asks may not read this class.
 pub fn private() -> Atom {
     Atom::Service("private".into())
 }
@@ -48,23 +49,20 @@ pub fn sinks() -> BTreeMap<Id, SinkSpec> {
         SINK,
         SinkSpec {
             sink_id: SINK,
-            ceiling: model().confidentiality,
             integrity: model().integrity,
-            response_confidentiality: vec![],
             repeatable: true,
             idempotent: true,
             max_retries: 1,
+            max_requests: 64,
             max_response_bytes: LIMIT,
+            recipient: commonfabric_core_kernel::Recipient::Service,
         },
     )]
     .into()
 }
 
 pub fn check(sinks: &BTreeMap<Id, SinkSpec>) -> OutboxCheck<'_> {
-    OutboxCheck {
-        sinks,
-        subject: did,
-    }
+    OutboxCheck { sinks }
 }
 
 pub fn install(path: &Path, plan: &ExecutablePlan) -> Store {
@@ -77,13 +75,6 @@ pub fn install(path: &Path, plan: &ExecutablePlan) -> Store {
         .unwrap()
         .write(&mut store, |tx| {
             let user = did(&USER.0);
-            tx.record_grant(Grant {
-                id: GRANT,
-                kind: "send".into(),
-                resource: SINK,
-                grantee: Atom::User(user.clone()),
-                deadline: None,
-            })?;
             for (class, label) in [
                 (
                     TEAM,
