@@ -2283,7 +2283,7 @@ type Item={title:string;tag:PerUser<string>};
 export default pattern((s:PatternState<{items:Wish<Item[],'space','items'>}>)=>({[UI]:isReady(s.items)?<ul>{s.items.map(i=><li>{i.tag}</li>)}</ul>:<p>none</p>}));
 "#,
     );
-    assert_eq!(notices(&wished), []);
+    assert!(notices(&wished).is_empty());
 }
 
 #[test]

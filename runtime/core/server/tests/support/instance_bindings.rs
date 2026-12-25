@@ -1610,6 +1610,7 @@ async fn a_required_scoped_field_of_a_row_needs_no_default() {
 
 /// `titles` counts the titles of a row that a person without a value sees.
 async fn required_without_a_default(part: &str, titles: usize, had_default: bool) {
+    const LINE: &str = "const Line = pattern((s:PatternState<{title:string;tag:string}>)=>({[UI]:<p>{s.title}{s.tag}</p>}));";
     let dir = tempfile::tempdir().unwrap();
     let mut server = Server::start(dir.path(), 99).await;
     let (mut owner, target) = setup(&server).await;
@@ -1623,12 +1624,13 @@ const add = handler<void,State>((_,s)=>{s.items.push({title:"first",tag:"given"}
 const mark = handler<void,State>((_,s)=>{for(const item of s.items) item.tag="changed";});
 const rename = handler<void,State>((_,s)=>{for(const item of s.items) item.title="second";});
 const copy = handler<void,State>((_,s)=>{for(const item of s.items) item.title=item.tag;});
-const Line = pattern((s:PatternState<{title:string;tag:string}>)=>({[UI]:<p>{s.title}{s.tag}</p>}));
+LINE
 export const Page = pattern((s:PatternState<State>)=>({
     add:add(s), mark:mark(s), rename:rename(s), copy:copy(s), items:s.items,
     [UI]: <div>PART</div>
 }));
 "#
+    .replace("LINE", if part.contains("<Line") { LINE } else { "" })
     .replace("PART", part);
     let first = if had_default {
         source.replace("PerUser<string>", r#"PerUser<Default<string,"none">>"#)
