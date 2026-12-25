@@ -255,7 +255,7 @@ impl BrowserCore {
                 (
                     &event.id,
                     event.ordinal,
-                    &event.session_writes,
+                    event.session_writes.iter().collect::<Vec<_>>(),
                     event.known,
                     None,
                 )
@@ -266,7 +266,7 @@ impl BrowserCore {
                 (
                     &other.id,
                     u64::from(other.number),
-                    &other.writes,
+                    other.writes.iter().collect(),
                     false,
                     Some(other),
                 )
