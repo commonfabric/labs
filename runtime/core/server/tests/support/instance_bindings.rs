@@ -6210,23 +6210,11 @@ pub(super) async fn upgrade(
     save_next(owner, target, source, lock, options).await.0
 }
 
-/// Saves a pattern's second version, whose list `Page.{list}` has no `field` any more.
-async fn save_without(
-    owner: &mut Socket,
-    target: Space,
-    source: &str,
-    lock: &PlanLock,
-    [list, field]: [&str; 2],
-) {
-    let relation = lock.relations.active[&format!("entry#Page.{list}")];
-    let mut options = options(30, Condition::ExpectedRevision(1));
-    options.edits.push(LockEdit {
-        section: format!("fields/{relation}"),
-        name: field.into(),
-        rename_to: None,
-    });
-    let (saved, _) = save_next(owner, target, source, lock, options).await;
-    assert!(matches!(saved, SaveResult::Accepted { .. }), "{saved:?}");
+/// Saves a pattern's second version and its third. One save cannot remove a field
+/// of a list that has rows and add another one with a default.
+async fn save_two(owner: &mut Socket, target: Space, sources: [&str; 2], lock: &PlanLock) {
+    let removed = accepted(upgrade(owner, target, sources[0], lock, 30, 1).await);
+    accepted(upgrade(owner, target, sources[1], &removed, 31, 2).await);
 }
 
 /// Saves the next version of a pattern, with the changes to its lock that `options` confirm.
@@ -9261,11 +9249,12 @@ export const Page = pattern((s:PatternState<State>)=>({
     title:s.title+s.items.map(i=>" "+i.name).join(""), add:add(s)
 }));
 "#;
-        // The save also removes a field.
-        let later = note
+        let removed = note
             .replace(",former:\"former\"", "")
+            .replace(";former:string", "");
+        let later = removed
             .replace(
-                "{name:string;former:string};",
+                "{name:string};",
                 "{name:string;kind:Default<string,\"plain\">};",
             )
             .replace(
@@ -9280,8 +9269,7 @@ export const Page = pattern((s:PatternState<State>)=>({
         front.call(front.note, "add", args, 21).await;
         shows(front.open(2).await, "first item");
         let mut owner = front.server.connect(1).await;
-        let removed = ["items", "former"];
-        save_without(&mut owner, front.spaces[1], &later, &front.card, removed).await;
+        save_two(&mut owner, front.spaces[1], [&removed, &later], &front.card).await;
         drop(owner);
         shows(front.open(2).await, "first calm item plain");
         for page in front.restarted(dir.path(), [1, 2]).await {
@@ -9299,12 +9287,12 @@ fn listing(field: &str, value: &str) -> String {
     source.replace("type State = {", "type State = {title:string; ")
 }
 
-// A handler made the card, and it stays on its plan when a save changes the fields
+// A handler made the card, and it stays on its plan when saves change the fields
 // of its lines. The engine of a root and of a page with a text editor holds one plan
 // of each lineage, so such a page has no values of a card of its own space. It has
 // them of a card in another space, and its other parts stay in any case.
 #[tokio::test]
-async fn a_page_shows_a_card_on_an_earlier_version_after_a_save_changed_its_lines() {
+async fn a_page_shows_a_card_on_an_earlier_version_after_saves_changed_its_lines() {
     for elsewhere in [false, true] {
         each_case("text editor", |rooted, editing| async move {
             let dir = tempfile::tempdir().unwrap();
@@ -9337,8 +9325,9 @@ async fn a_page_shows_a_card_on_an_earlier_version_after_a_save_changed_its_line
                 }
             };
             check(front.open(2).await, ["first", "turns 0"]);
+            let removed = listing("", "");
             let later = listing(r#"; color:Default<string,"red">"#, "");
-            save_without(&mut owner, place, &later, &front.card, ["lines", "note"]).await;
+            save_two(&mut owner, place, [&removed, &later], &front.card).await;
             check(front.open(2).await, ["first", "turns 0"]);
             invoke_unit(&mut owner, card, "add", 61).await;
             invoke_unit(&mut owner, card, "change", 62).await;
