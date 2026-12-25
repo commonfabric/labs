@@ -8,13 +8,7 @@ use commonfabric_core_store::schema::outcome::{
     Detail, Disposition, Minted, Positions, Reason, ReasonClass, Shown,
 };
 
-#[track_caller]
 fn refuse(class: ReasonClass) -> Disposition {
-    eprintln!(
-        "REFUSE {} at {}",
-        class.name(),
-        std::panic::Location::caller()
-    );
     Disposition::Refused {
         reason: Reason::new(class),
     }
@@ -23,10 +17,7 @@ fn refuse(class: ReasonClass) -> Disposition {
 impl From<Refusal> for ReasonClass {
     fn from(error: Refusal) -> Self {
         match error {
-            Refusal::Missing => {
-                eprintln!("REFUSE missing");
-                ReasonClass::NotFound
-            }
+            Refusal::Missing => ReasonClass::NotFound,
             Refusal::InvalidInput => ReasonClass::Invalid,
             Refusal::Limit => ReasonClass::Budget,
             Refusal::Refused => ReasonClass::Policy,
@@ -66,11 +57,7 @@ impl Evaluator<'_> {
                 inputs.any(|input| !self.finds(input, self.gone, labels))
             })
         {
-            eprintln!(
-                "NOTFOUND names {:?} gone {:?}",
-                args.first().map(|a| self.may_name(a, labels)),
-                self.gone.map(|g| g.len())
-            );
+            eprintln!("NOTFOUND names {:?} gone {:?}", args.first().map(|a| self.may_name(a, labels)), self.gone.map(|g| g.len()));
             return Err(refuse(ReasonClass::NotFound));
         }
         // State arguments are supplied by the installation. A caller cannot
@@ -89,12 +76,6 @@ impl Evaluator<'_> {
         let result = match &run.result {
             Ok(value) => value,
             Err(error) => {
-                eprintln!(
-                    "REFUSE run fields {:?} rows {:?} scans {:?}",
-                    run.observations.fields.keys().collect::<Vec<_>>(),
-                    run.observations.rows,
-                    run.observations.scans
-                );
                 if !disclosed {
                     return Err(Disposition::Undisclosed);
                 }
