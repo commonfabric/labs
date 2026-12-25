@@ -6159,7 +6159,8 @@ export const Page=pattern((s:PatternState<{entries:{page:Titled}[];page?:Wish<Ti
     let wrapper = pattern(&mut owner, space, WRAPPER, 2).await;
     let list = pattern(&mut owner, space, LIST, 3).await;
     let mut cards = vec![];
-    for (n, title) in [(4, "first"), (5, "second"), (6, "third")] {
+    // `designate` sends its event as number 5.
+    for (n, title) in [(4, "first"), (6, "second"), (18, "third")] {
         cards.push(instance(&mut owner, space, &card, n, &[("title", text(title))]).await);
     }
     // The first of these is the one next to the card.
