@@ -868,8 +868,9 @@ export const List = pattern((s:PatternState<{{items:Default<Item[],[]>; more:Def
     let mut wrong = vec![];
     for (old, new, expected) in [
         (titles, titles.to_owned(), true),
-        (titles, titles.replace("items", "more"), true),
-        (titles, both.to_owned(), true),
+        // The label of a title names the stored field that it comes from.
+        (titles, titles.replace("items", "more"), false),
+        (titles, both.to_owned(), false),
         (
             both,
             both.replace("s.items", "s.items.toSorted((a,b)=>b.at-a.at)"),

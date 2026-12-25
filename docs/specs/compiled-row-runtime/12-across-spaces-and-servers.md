@@ -643,9 +643,10 @@ their types and whether each may be empty; what identifies a row; its
 parameters and their types; its row mode; and the labels its fields may
 carry. A row has the identity of the stored row that it comes from, or a key
 that an operator computes. An upgrade keeps which of the two it is, and for
-a key also the operator and the type of the key. Which list the rows come
-from, how the key is computed, and the order of the rows are not part of the
-contract. An element of a computed list is a value, and a consumer that keeps
+a key also the operator and the type of the key. How the key is computed and
+the order of the rows are not part of the contract. The label of each column
+is. Where it names the stored fields that the column is read from, a list
+that reads other fields does not fit. An element of a computed list is a value, and a consumer that keeps
 one keeps a copy and no reference. If the key is computed in another way, each
 element is a new one, without the state of an earlier element (DATA-41).
 
