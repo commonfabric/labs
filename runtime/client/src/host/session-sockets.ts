@@ -50,6 +50,16 @@ export function rememberServerKey(
 }
 
 /**
+ * Returns when the message that `socket` is delivering arrived, on the page's
+ * clock. A prepared connection delivers what it held later than that.
+ */
+export function arrivedAt(socket: WebSocket) {
+  return socket instanceof Channel && socket.arrived !== undefined
+    ? socket.arrived
+    : performance.now();
+}
+
+/**
  * How long a prepared connection waits for its session. The server gives a
  * proof 30 seconds and bounds the handshakes that wait for one.
  */
@@ -80,11 +90,11 @@ export class SessionSockets {
   prepare(url: URL) {
     if (this.#closed || this.#prepared) return;
     const channel = new Channel(url.href, false, true);
+    this.#start(channel);
     this.#prepared = {
       channel,
       limit: setTimeout(() => this.#takePrepared()?.close(), PREPARED_LIMIT_MS),
     };
-    this.#start(channel);
   }
 
   /** Opens a session. A principal login starts on a fresh connection and
@@ -94,8 +104,7 @@ export class SessionSockets {
     if (this.#closed) throw new Error("Session sockets closed");
     const prepared = this.#takePrepared();
     if (
-      prepared && !keepAlive && prepared.url === url.href &&
-      prepared.readyState < WebSocket.CLOSING
+      prepared?.usable && !keepAlive && prepared.url === url.href
     ) return prepared;
     prepared?.close();
     const channel = new Channel(url.href, keepAlive);
@@ -187,8 +196,11 @@ class Channel extends EventTarget implements WebSocket {
   /** Slot assigned by the authenticated welcome. */
   slot?: number;
 
+  /** When the held message that is being delivered arrived. */
+  arrived?: number;
+
   #wire?: Wire;
-  #held?: Bytes[];
+  #held?: { bytes: Bytes; arrived: number }[];
   #message: WebSocket["onmessage"] = null;
   #close: WebSocket["onclose"] = null;
 
@@ -256,8 +268,17 @@ class Channel extends EventTarget implements WebSocket {
     queueMicrotask(() => {
       const held = this.#held ?? [];
       this.#held = undefined;
-      for (const bytes of held) this.receive(bytes);
+      for (const { bytes, arrived } of held) {
+        this.arrived = arrived;
+        this.receive(bytes);
+      }
+      this.arrived = undefined;
     });
+  }
+
+  /** Whether neither this session nor its physical socket is closing. */
+  get usable() {
+    return this.readyState < WebSocket.CLOSING && !this.#wire?.closing;
   }
 
   /** Associates a queued session with its physical transport. */
@@ -293,7 +314,7 @@ class Channel extends EventTarget implements WebSocket {
   /** Delivers a complete binary frame unless the caller has closed this session. */
   receive(bytes: Bytes) {
     if (this.#held) {
-      this.#held.push(bytes);
+      this.#held.push({ bytes, arrived: performance.now() });
       return;
     }
     if (this.readyState === WebSocket.CONNECTING) {
@@ -351,7 +372,7 @@ class Wire {
     });
   }
 
-  /** Socket endpoint verified for this deployment. */
+  /** Address of the physical socket. */
   get url() {
     return this.#socket.url;
   }
@@ -366,10 +387,15 @@ class Wire {
     return !!this.#opening;
   }
 
+  /** Whether the physical socket is closing or closed. */
+  get closing() {
+    return this.#socket.readyState >= WebSocket.CLOSING;
+  }
+
   /** Whether another session can wait for a slot on this connection. */
   get available() {
     return !this.#stopped && this.#share && this.#next <= 65535 &&
-      this.#socket.readyState < WebSocket.CLOSING &&
+      !this.closing &&
       this.#sessions.size < this.#max && !this.#sessions.get(0)?.keepAlive;
   }
 

@@ -27,20 +27,28 @@ export function startEarly(
   assets: PatternAssets,
   connect = true,
 ): EarlyStart {
+  // What the browser refuses with an exception fails again, and is reported,
+  // where the session or the view starts its own.
+  function attempt<T>(start: () => T) {
+    try {
+      return start();
+    } catch {
+      return undefined;
+    }
+  }
   const sockets = new SessionSockets();
   if (connect) {
     const socket = new URL("/ws", origin);
     socket.protocol = origin.protocol === "https:" ? "wss:" : "ws:";
-    sockets.prepare(socket);
+    attempt(() => sockets.prepare(socket));
   }
   // The browser keeps the database ready for a moment after a first read.
   // This key holds nothing. A failure shows again where a record is read, also
   // where the browser blocks storage and `localStorage` itself throws.
   (async () => await binaryRecords(localStorage).read(""))().catch(() => {});
   const wasm = new URL(assets.wasm, origin);
-  let worker: WorkerCore | undefined = openWorkerCore(
-    wasm,
-    new URL(assets.worker, origin),
+  let worker: WorkerCore | undefined = attempt(() =>
+    openWorkerCore(wasm, new URL(assets.worker, origin))
   );
   // Without a cached copy, the core loads beside the worker's script. The
   // worker loads it again where this fails. Only a path that names the content

@@ -6,6 +6,7 @@ import { FakeTime } from "@std/testing/time";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import {
+  arrivedAt,
   rememberServerKey,
   SessionSockets,
   welcomeServerKey,
@@ -272,6 +273,55 @@ describe("SessionSockets", () => {
         open();
         time.tick(10_000);
         expect(peers[0].socket.readyState).toBe(WebSocket.OPEN);
+        pool.close();
+      });
+
+      it("opens a new connection where the prepared one is closing", () => {
+        const { open, peers, pool } = fixture();
+        pool.prepare(url);
+        const [remote] = peers;
+        remote.deliver(challenge);
+        remote.socket.readyState = WebSocket.CLOSING;
+        open();
+        expect(peers).toHaveLength(2);
+        expect(remote.sent).toEqual([]);
+        pool.close();
+      });
+
+      it("tells when a held message arrived", async () => {
+        const { peers, pool } = fixture();
+        pool.prepare(url);
+        const [remote] = peers;
+        const before = performance.now();
+        remote.deliver(challenge);
+        const after = performance.now();
+        await new Promise((resolve) => setTimeout(resolve, 5));
+
+        const channel = pool.open(url);
+        const arrived: number[] = [];
+        channel.onmessage = ({ data }) => {
+          arrived.push(arrivedAt(channel));
+          if (new Uint8Array(data)[5] === 13) channel.send(proof);
+        };
+        await Promise.resolve();
+        const delivered = performance.now();
+        remote.deliver(encodeControl({ ...welcome, session: 0 }));
+        expect(arrived[0]).toBeGreaterThanOrEqual(before);
+        expect(arrived[0]).toBeLessThanOrEqual(after);
+        expect(arrived[1]).toBeGreaterThanOrEqual(delivered);
+        pool.close();
+      });
+
+      it("leaves nothing behind where the browser refuses the socket", () => {
+        let refuse = true;
+        const pool = new SessionSockets((url) => {
+          if (refuse) throw new DOMException("Refused", "SecurityError");
+          return peer(url).socket as WebSocket;
+        });
+        expect(() => pool.prepare(url)).toThrow("Refused");
+        expect(() => pool.open(url)).toThrow("Refused");
+        refuse = false;
+        expect(pool.open(url).readyState).toBe(WebSocket.CONNECTING);
         pool.close();
       });
 

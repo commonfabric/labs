@@ -182,6 +182,46 @@ describe("startEarly()", () => {
     expect(started.workers).toHaveLength(1);
   });
 
+  it("opens the key storage at once", () => {
+    using _ = page();
+    const opened: string[] = [];
+    const storage = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
+    Object.defineProperty(globalThis, "indexedDB", {
+      configurable: true,
+      value: {
+        open(name: string) {
+          opened.push(name);
+          return {};
+        },
+      },
+    });
+    try {
+      startEarly(origin, assets).sockets.close();
+    } finally {
+      if (storage) Object.defineProperty(globalThis, "indexedDB", storage);
+      else Reflect.deleteProperty(globalThis, "indexedDB");
+    }
+
+    expect(opened).toEqual(["cf.row"]);
+  });
+
+  it("leaves a refused socket and worker to the session and the view", () => {
+    using _ = page();
+    const refuse = {
+      construct() {
+        throw new DOMException("Refused", "SecurityError");
+      },
+    };
+    globalThis.WebSocket = new Proxy(WebSocket, refuse);
+    globalThis.Worker = new Proxy(Worker, refuse);
+    const early = startEarly(origin, assets);
+
+    expect(early.assets.startedWorker?.()).toBeUndefined();
+    expect(() => early.sockets.open(new URL("wss://server.invalid/ws")))
+      .toThrow("Refused");
+    early.sockets.close();
+  });
+
   it("hands the worker to one view", () => {
     using _ = page();
     const early = startEarly(origin, assets);
@@ -205,7 +245,9 @@ describe("startEarly()", () => {
     const key = new SigningKey();
     const device = await link(key.did);
     const { sockets } = startEarly(origin, assets);
+    const before = performance.now();
     started.challenge(key.did);
+    const after = performance.now();
     const [socket] = started.sockets;
     const server = await browserDeployment(
       origin,
@@ -214,6 +256,14 @@ describe("startEarly()", () => {
       sockets,
     );
     expect(socket.sent).toEqual([]);
+
+    // The device's clock counts from the arrival of the challenge.
+    const open = device.open.bind(device);
+    let arrived: number | undefined;
+    device.open = (...args) => {
+      arrived = args[6];
+      return open(...args);
+    };
 
     const opening = connectDevice(
       server,
@@ -228,6 +278,8 @@ describe("startEarly()", () => {
       "open",
     ]);
     expect(started.sockets).toHaveLength(1);
+    expect(arrived).toBeGreaterThanOrEqual(before);
+    expect(arrived).toBeLessThanOrEqual(after);
     server.channels!.close();
     await failed;
   });
