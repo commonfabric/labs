@@ -53,6 +53,9 @@ fn comparable(
     Ok((events, sent.failed.clone()))
 }
 
+/// When a rule tries again whose search waits for its index.
+const INDEX_RETRY_MS: u64 = 1000;
+
 struct LocalScan {
     batch: u64,
     retained: Option<DeferredScan>,
@@ -856,7 +859,18 @@ impl Live {
                     failed: rows,
                 } = match sent {
                     Ok(sent) => sent,
-                    Err(Failure::Waiting) => continue,
+                    Err(Failure::Waiting) => {
+                        // An index that is ready changes no row, so nothing
+                        // else starts the rule again.
+                        if self.awaits_index() {
+                            if let Some(scan) = local.as_mut() {
+                                scan.failed.insert(id.0);
+                            }
+                            let again = now() + INDEX_RETRY_MS;
+                            retry = retry.into_iter().chain([again]).min();
+                        }
+                        continue;
+                    }
                     Err(failure) => {
                         failed(&mut self, &failure);
                         // The rows that the query reads decide what it costs.
