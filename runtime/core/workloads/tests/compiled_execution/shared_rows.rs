@@ -1,7 +1,8 @@
 //! The part of a list callback that does not depend on the row runs once.
 
 use super::*;
-use commonfabric_core_ir::plan::{Operator, QueryArgument, QueryNode};
+use commonfabric_core_ir::plan::{LibraryOpId, Operator, QueryArgument, QueryNode};
+use commonfabric_core_oplib::{collections::Family, profile::BootstrapLibraryOp};
 use commonfabric_core_reference::plan_exec as reference;
 use std::collections::BTreeMap;
 
@@ -10,6 +11,7 @@ const HEAD: &str = r#"
     interface Part { id: number; amount: number }
     interface Mark { id: number; part: number }
     interface Item { n: number; group: number }
+    interface Group { n: number; group: number }
     function need(parts: readonly Part[], id: number): number {
         const found = parts.find(p => p.id === id);
         if (!found) throw new Error("missing");
@@ -46,8 +48,11 @@ const HEAD: &str = r#"
         list.push(value);
         return list.length;
     }
+    function place(items: readonly Item[], item: Item): number {
+        return items.indexOf(item) + 1;
+    }
     type State = {
-        items: Item[]; marks: Mark[]; parts: Part[]; groups: Item[]; open: boolean;
+        items: Item[]; marks: Mark[]; parts: Part[]; groups: Group[]; open: boolean;
         config: { sizes: number[] };
     };
 "#;
@@ -59,12 +64,12 @@ const NAMED: &str = "const named = s.marks.map(m => ({
 
 const USE: &str = "(named.find(m => m.id === r.group)?.amount ?? 0)";
 
-struct List {
-    app: Survey,
-    query: QueryId,
+pub(super) struct List {
+    pub(super) app: Survey,
+    pub(super) query: QueryId,
 }
 
-fn board(body: &str, ui: &str, view: &str) -> List {
+pub(super) fn board(body: &str, ui: &str, view: &str) -> List {
     let app = Survey::source(&format!(
         "{HEAD}
         export const Board = pattern((s: PatternState<State>) => {{
@@ -113,7 +118,7 @@ impl List {
         }
     }
 
-    fn fuel(&mut self) -> u64 {
+    pub(super) fn fuel(&mut self) -> u64 {
         let mut counts = EvalCounters::default();
         self.app.query_output(self.query, &mut counts);
         counts.fuel_used
@@ -131,13 +136,21 @@ impl List {
             &[],
             MemoPosition::default(),
         );
+        let library = [
+            (BootstrapLibraryOp::ArrayIndexOf, "indexOf"),
+            (BootstrapLibraryOp::ArrayLastIndexOf, "lastIndexOf"),
+        ]
+        .map(|(op, name)| {
+            let operation = reference::LibraryOp::Collection(Family::Array, name);
+            (LibraryOpId(op as u32), operation)
+        });
         let environment = reference::Environment {
             delegate: None,
             origin: Default::default(),
             world: &world,
             clearance: &clearance,
             reader: None,
-            library: &BTreeMap::new(),
+            library: &BTreeMap::from(library),
             identity: &SpaceIdentity::new(&[8; 32]),
             ingress: 0,
         };
@@ -148,7 +161,7 @@ impl List {
     }
 
     /// Compares each row's value and label with the reference interpreter's.
-    fn assert_matches_reference(&mut self) {
+    pub(super) fn assert_matches_reference(&mut self) {
         let expected = self.reference().result.unwrap();
         let reference::Value::Array(expected) = &*expected.value else {
             panic!("{expected:?}")
