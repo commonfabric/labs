@@ -28,6 +28,8 @@ long as the deployment accepts, which is 30 days unless `acts_for_ms` in
 Fabric provider to `~/.cf/agent-provider.json` and prints that path. Copy the
 JSON object into the `providers` list of a
 [harness profile](../../runtime/core/harness/cf-harness/README.md#a-fabric-provider).
+The home is private to you, so the provider opens there only when the profile's
+`ceiling` names you, and the gateway's `service` label has to admit that ceiling.
 The object names the agent's key and link by path. Keep the personal key out
 of the agent's environment. Run the command again to renew the link; the
 provider entry stays valid while the port and the deployment are the same.
@@ -636,7 +638,9 @@ can be sent back unchanged. The Rust client returns such text as
   position, released row and reference addresses in `rows`, and hex ABI
   bytes in `projection`, `identifiers` and `labels`. `more` says whether the
   view has rows after the window, which `--after` with the last row's ID
-  reads. The `edits` array gives
+  reads. If the view no longer has that row for you, the read is refused. Then
+  use an earlier row of those that you have, or leave `--after` out, and skip
+  the rows that come again. The `edits` array gives
   each row's canonical `address`, `view`, `slot`, and operation (`op`).
   A `place` sets the row's index in `at`, and a `remove` drops the row.
   An `update` carries decoded `fields` keyed by numeric field ID and a

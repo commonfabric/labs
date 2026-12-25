@@ -97,7 +97,7 @@ impl Unrecorded {
 const MAX_JOURNAL_BYTES: usize = 2 * MAX_FRAME_BYTES;
 const MAX_INSTANCES: usize = 1024;
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Entry {
     sent_generation: Option<u64>,
     client_event_id: Id,
@@ -561,6 +561,17 @@ pub(crate) fn uncertain_miss(result: &Json, generation: Option<u64>, created: f6
     )
 }
 
+/// Whether the connection ended, rather than the server or a deadline.
+fn lost(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|err| err.kind() != ErrorKind::TimedOut)
+        || error.is::<tokio_tungstenite::tungstenite::Error>()
+        || error
+            .downcast_ref::<ClientError>()
+            .is_some_and(ClientError::is_unreachable)
+}
+
 impl Client {
     /// Journals and sends a write, then waits out `busy` replies as the
     /// busy retry policy allows, resending the journaled request.
@@ -696,6 +707,16 @@ impl Client {
             _ => entry.timestamp,
         };
         Ok(Some((created, entry.verb, entry.args)))
+    }
+
+    /// The instance that a journaled event targets.
+    pub fn journaled_target(&self, id: Id) -> Result<Option<Address>> {
+        let Some(entry) = self.optional_entry(id)? else {
+            return Ok(None);
+        };
+        let target = parse_lenient(&entry.target, None)?;
+        let entity = target.entity().ok_or("Missing entity")?.clone();
+        Ok(Some(at(&target, entity, vec![])?))
     }
 
     /// Whether this event has a durable refusal, even after the replay
@@ -1050,7 +1071,8 @@ impl Client {
             let previous = journal.0.join(&name);
             if previous.try_exists()? {
                 let old: Json = serde_json::from_reader(File::open(previous)?)?;
-                if old["status"] != "rejected" {
+                // Another session of the principal can be told more.
+                if old["status"] != "rejected" && old["status"] != "undisclosed" {
                     return Ok(());
                 }
             }
@@ -1291,7 +1313,42 @@ impl Client {
         signed.encode().map_err(|_| "Invalid signed event".into())
     }
 
+    /// Whether this session, opened in place of `previous`, may send `entry`
+    /// again.
+    fn may_resend(&self, previous: &Self, entry: &Entry) -> bool {
+        self.deployment == previous.deployment
+            && self.principal == previous.principal
+            && now().saturating_sub(entry.timestamp) < self.retry_window_ms
+    }
+
     async fn transmit(&mut self, entry: Entry, replay: bool) -> Result<LabeledOutcome> {
+        if let Some(writer) = self.writer.as_mut() {
+            let sent = match Box::pin(writer.transmit(entry.clone(), replay)).await {
+                Err(e) if self.auto_reconnect && lost(&*e) => {
+                    let mut next = Box::pin(self.reopened()).await?;
+                    if (entry.verb == "save" && self.lock_edits && !next.lock_edits)
+                        || !next.may_resend(self, &entry)
+                    {
+                        return Err(e);
+                    }
+                    if let Some(result) = next.recover_call(&entry).await? {
+                        *self = next;
+                        return self.record(entry, result).await;
+                    }
+                    let writer = next.writer.as_mut().ok_or("Missing writing session")?;
+                    let sent = Box::pin(writer.transmit(entry.clone(), true)).await?;
+                    *self = next;
+                    sent
+                }
+                sent => sent?,
+            };
+            if sent.json["status"] != "undisclosed" {
+                return Ok(sent);
+            }
+            self.clear_cache();
+            let found = self.query_entry(&entry, entry.client_event_id).await?;
+            return self.record(entry, found).await;
+        }
         let address = parse_lenient(&entry.target, None)?;
         let id = entry.client_event_id;
         let bytes = &entry.request;
@@ -1375,21 +1432,9 @@ impl Client {
         let bytes = self.sign_event(event.as_ref(), &entry, bytes)?;
         let reply = match self.exchange(key, bytes).await {
             Ok(reply) => reply,
-            Err(e)
-                if self.auto_reconnect
-                    && (e
-                        .downcast_ref::<io::Error>()
-                        .is_some_and(|err| err.kind() != ErrorKind::TimedOut)
-                        || e.is::<tokio_tungstenite::tungstenite::Error>()
-                        || e.downcast_ref::<ClientError>()
-                            .is_some_and(ClientError::is_unreachable)) =>
-            {
+            Err(e) if self.auto_reconnect && lost(&*e) => {
                 let mut next = Box::pin(self.reopened()).await?;
-                if (needs_edits && !next.lock_edits)
-                    || next.deployment != self.deployment
-                    || next.principal != self.principal
-                    || now().saturating_sub(entry.timestamp) >= next.retry_window_ms
-                {
+                if (needs_edits && !next.lock_edits) || !next.may_resend(self, &entry) {
                     return Err(e);
                 }
                 if let Some(result) = next.recover_call(&entry).await? {
