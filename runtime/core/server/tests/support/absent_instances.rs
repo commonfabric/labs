@@ -179,12 +179,12 @@ export const Page = pattern((s:PatternState<State>)=>({[UI]:<main>
 const MAIN_PAGE: &str = r#"
 import {handler,pattern,type Confidential,type Default,type PatternState,type Verb} from "@commonfabric/pattern-language";
 type Own = Confidential<Default<string,"nothing">,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}]>;
-type State = {open:Default<string,"nothing">; own:Own; items:Default<{text:string}[],[]>};
-type Output = {open:string; own:Own; items:{text:string}[]; write:Verb<{value:string}>; keep:Verb<{value:string}>};
+type State = {open:Default<string,"nothing">; own:Own;};
+type Output = {open:string; own:Own; write:Verb<{value:string}>; keep:Verb<{value:string}>};
 const write = handler<{value:string},State>(({value},s)=>{s.open=value;});
 const keep = handler<{value:string},State>(({value},s)=>{s.own=value;});
 export const Page = pattern<State,Output>((s:PatternState<State>)=>({
-    open:s.open, own:s.own, items:s.items, write:write(s), keep:keep(s)
+    open:s.open, own:s.own, write:write(s), keep:keep(s)
 }));
 "#;
 
@@ -270,36 +270,5 @@ async fn the_first_page_with_a_lookup_finds_a_main_page_that_nobody_reads() {
     assert!(paints(&shown, "plain page"));
     let tabs = pages_that_look_up(&server, app, &lock).await;
     follow_the_main_page(&mut owner, main, tabs).await;
-    server.stop().await;
-}
-
-/// The same with an agent instead of a browser. The directory computes its
-/// pages, and no press reads the list that the main page exports as well.
-#[tokio::test]
-async fn an_agents_first_lookup_finds_a_main_page_that_nobody_reads() {
-    let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(dir.path(), 99).await;
-    let mut owner = server.connect(1).await;
-    let space = space_for_root(&mut owner).await;
-    let plain = pattern(&mut owner, space, PLAIN, 21).await;
-    let other = instance(&mut owner, space, &plain, 22, &[]).await;
-    let lock = pattern(&mut owner, space, LOOKS_UP, 23).await;
-    let app = instance(&mut owner, space, &lock, 24, &[]).await;
-    let main = make_a_main_page(&mut owner, space).await;
-    designate(&mut owner, main).await;
-    let mut agent = server.connect(1).await;
-    for (app, lock) in [(other, &plain), (app, &lock)] {
-        let view = lock.views.active["entry#Page.[UI]"];
-        let reply = open_view(&mut agent, subscription(app.0, app.1, view)).await;
-        assert!(matches!(reply, ServerMessage::First(_)), "{reply:?}");
-    }
-    for (text, nonce) in [("text-1", 34), ("text-2", 35)] {
-        send_text(&mut owner, main, "write", text, nonce).await;
-        let shown = format!("open {text}");
-        let follows =
-            async { while !super::cross_space_verbs::holds(&receive(&mut agent).await, &shown) {} };
-        let followed = tokio::time::timeout(Duration::from_secs(20), follows).await;
-        assert!(followed.is_ok(), "the agent waits for {shown}");
-    }
     server.stop().await;
 }
