@@ -120,7 +120,7 @@ pub fn absent(value: &Datum) -> bool {
 /// This is about evidence only. Whether a reader may know that a value is absent
 /// depends on the confidentiality of its label, which each caller checks apart
 /// from this.
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/65
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/176
 pub fn meets(
     labels: &LabelDictionary,
     floor: &Clearance,

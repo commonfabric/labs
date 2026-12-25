@@ -41,13 +41,23 @@ export default pattern((s:PatternState<State>)=>({approve:approve(s),copyNumber:
 "#;
 
 /// The field `checked` holds only what `approve` certified, or nothing.
-const EMPTIED: &str = r#"
+const CHECKED: &str = r#"
 import {pattern,handler,UI,type PatternState,type AddIntegrity,type RequiresIntegrity} from "@commonfabric/pattern-language";
 type State = {given?:AddIntegrity<string,"approved">;checked?:RequiresIntegrity<string,["approved"]>};
 const approve = handler<void,State>((_,s)=>{s.given="yes";});
 const copy = handler<void,State>((_,s)=>{s.checked=s.given;});
-const clear = handler<void,State>((_,s)=>{s.checked=undefined;});
-export const Page = pattern((s:PatternState<State>)=>({approve:approve(s),copy:copy(s),clear:clear(s),[UI]:<p>{`checked ${s.checked ?? "nothing"}`}</p>}));
+export const Page = pattern((s:PatternState<State>)=>({approve:approve(s),copy:copy(s),[UI]:<p>{`checked ${s.checked ?? "nothing"}`}</p>}));
+export default Page;
+"#;
+
+/// The handler `read` reads the field `note`, which the caller has to have written.
+const OWN_NOTE: &str = r#"
+import {pattern,handler,UI,type PatternState,type Default,type RequiresIntegrity,type AuthoredByCurrentUser,type WriteAuthorizedBy,type CurrentPrincipal} from "@commonfabric/pattern-language";
+type Author = readonly [{kind:"authored-by";subject:CurrentPrincipal}];
+type State = {note?:RequiresIntegrity<AuthoredByCurrentUser<WriteAuthorizedBy<string,typeof write>>,Author>;seen:Default<string,"">};
+const write = handler<void,Pick<State,"note">>((_,s)=>{s.note="yes";});
+const read = handler<void,State>((_,s)=>{s.seen=s.note ?? "nothing";});
+export const Page = pattern((s:PatternState<State>)=>({write:write(s),read:read(s),[UI]:<p>{`seen ${s.seen}`}</p>}));
 export default Page;
 "#;
 
@@ -267,14 +277,13 @@ async fn a_part_shows_an_optional_value_or_a_union_that_has_its_required_author(
     }
 }
 
-/// A field of the page itself, before it has a value, with one, and after a
-/// handler removed it.
+/// A field of the page itself, before it has a value and with one.
 #[tokio::test]
 async fn a_stored_field_without_a_value_needs_no_certificate() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let (mut owner, space) = setup(&server).await;
-    let lock = save_with(&mut owner, space, EMPTIED, 1, lineage(1)).await;
+    let lock = save_with(&mut owner, space, CHECKED, 1, lineage(1)).await;
     let app = instance(&mut owner, space, &lock, 2, &[]).await;
     let (_, shown) = Tab::open(&server, "Page", app, &lock).await;
     assert!(paints(&shown, "checked nothing"));
@@ -283,9 +292,38 @@ async fn a_stored_field_without_a_value_needs_no_certificate() {
     }
     let (_, shown) = Tab::open(&server, "Page", app, &lock).await;
     assert!(paints(&shown, "checked yes"));
-    assert_eq!(send(&mut owner, app, "clear", 5, vec![]).await, None);
+}
+
+/// An empty field has nothing unproven in it, so a handler that reads it runs. The
+/// value that somebody else wrote refuses the event.
+#[tokio::test]
+async fn a_handler_reads_an_empty_field_and_no_value_without_its_required_author() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    commit(
+        &mut owner,
+        space,
+        9,
+        SpaceVerb::Grant(person(2), Role::Writer),
+    )
+    .await;
+    let lock = save_with(&mut owner, space, OWN_NOTE, 1, lineage(1)).await;
+    let app = instance(&mut owner, space, &lock, 2, &[]).await;
+    let url = format!("ws://{}/ws", server.addr);
+    let mut other = socket::authenticate_url(url, 2).await;
+    assert_eq!(send(&mut other, app, "read", 3, vec![]).await, None);
     let (_, shown) = Tab::open(&server, "Page", app, &lock).await;
-    assert!(paints(&shown, "checked nothing"));
+    assert!(paints(&shown, "seen nothing"));
+
+    assert_eq!(send(&mut owner, app, "write", 4, vec![]).await, None);
+    let refusal = send(&mut other, app, "read", 5, vec![]).await;
+    assert!(refusal.is_some());
+    let (_, shown) = Tab::open(&server, "Page", app, &lock).await;
+    assert!(paints(&shown, "seen nothing"));
+    assert_eq!(send(&mut owner, app, "read", 6, vec![]).await, None);
+    let (_, shown) = Tab::open(&server, "Page", app, &lock).await;
+    assert!(paints(&shown, "seen yes"));
 }
 
 /// A copy of a whole field keeps its certificate, also if the field is optional
