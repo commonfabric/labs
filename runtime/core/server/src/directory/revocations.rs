@@ -2,12 +2,15 @@
 
 use std::{collections::BTreeSet, sync::Mutex};
 
-use commonfabric_core_abi::{call::Value, space::read_arguments};
+use commonfabric_core_abi::space::read_arguments;
 use commonfabric_core_exec::space_instance::SpaceVerbId;
 use commonfabric_core_identity::Revocation;
 
 use super::{Peer, Shared, SpaceId, views};
-use crate::{HostResult, protocol::EventMessage};
+use crate::{
+    HostResult,
+    protocol::{EventMessage, call::Value},
+};
 
 /// The homes whose revocations are all on record in the catalog. While a home
 /// is here, a revocation that the catalog does not hold does not exist.

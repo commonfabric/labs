@@ -126,7 +126,7 @@ mod tests {
         sync::{Arc, atomic::Ordering},
     };
 
-    use commonfabric_core_abi::{call::Value, space::arguments};
+    use commonfabric_core_abi::space::arguments;
     use commonfabric_core_exec::space_instance::{
         Review, ReviewSurface, Role, SpaceVerb, SpaceVerbId, Subject, space_review_signing_bytes,
     };
@@ -145,7 +145,7 @@ mod tests {
         lifecycle::{Deployment, Lease, chain::Revocations},
         protocol::{
             ClientMessage, Describe, EventMessage, FrameMessage, Outcome, Refusal, ServerMessage,
-            SubscribeMessage, ViewWindow,
+            SubscribeMessage, ViewWindow, call::Value,
         },
     };
 
