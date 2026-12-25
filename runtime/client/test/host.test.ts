@@ -23,6 +23,7 @@ import {
   FrameReader,
   type FrameScheduler,
   FrameWriter,
+  GestureWait,
   type HostCoreCodec,
   type KnownClientMessage,
   type KnownServerMessage,
@@ -375,6 +376,7 @@ function fixture(
   let heldPlanHashes = [oldHash];
   let releases = 0;
   const resumed = new Map<number, Bytes>();
+  const again: number[] = [];
   let onDeliver = (_message: KnownServerMessage): CoreReply => success();
   let onSessionUnsubscribe = (): CoreReply => success();
   let onTick = (): void => {};
@@ -395,8 +397,9 @@ function fixture(
   }
 
   const codec: HostCoreCodec = {
-    encodeGesture(gesture, behind = 0) {
+    encodeGesture(gesture, behind = 0, waited = 0) {
       overtaken.push(behind);
+      if (waited) again.push(waited);
       const writer = new FrameWriter();
       writer.text(gesture.eventType);
       writer.u32(behind);
@@ -560,13 +563,18 @@ function fixture(
   }
 
   function submit(
-    result: RenderBatch & { readonly event?: EventMessage },
+    result: RenderBatch & {
+      readonly event?: EventMessage;
+      readonly wait?: GestureWait;
+    },
     subId = 1,
   ): void {
-    if (result.event) gestures.push({ ...result, event: result.event, subId });
+    const { wait, ...batch } = result;
+    if (result.event) gestures.push({ ...batch, event: result.event, subId });
     else {gestures.push({
         changes: result.changes,
         templates: result.templates,
+        wait,
       });}
     root.elements("button")[0]!.dispatch(new Event("click"));
   }
@@ -580,6 +588,10 @@ function fixture(
     submissions,
     /** How many new baselines overtook each gesture. */
     overtaken,
+    /** The numbers of the presses that the host has made again. */
+    again,
+    /** What the core returns for the next gestures. */
+    gestures,
     committedReply,
     deliveries,
     resumed,
@@ -733,6 +745,173 @@ describe("host", () => {
     expect(reconnect()[0]!.positions).toBeDefined();
     expect(f.errors).toEqual([]);
     await f.host.close();
+  });
+
+  describe("a press that waits for the answer to an earlier one", () => {
+    const wait = (number: number, name: string, ...earlier: string[]) => ({
+      subId: 1,
+      number,
+      id: id(name),
+      repeats: false,
+      earlier: earlier.map(id),
+    });
+    const outdated: Change = {
+      kind: "Refused",
+      event: undefined,
+      reason: { class: "evidence" },
+    };
+
+    it("goes to the core again after the answer and its paint", () => {
+      const f = fixture();
+      f.show();
+      f.submit({ event: event("one"), changes: [] });
+      f.submit({ wait: wait(2, "two", "one"), changes: [] });
+      f.submit({ event: event("three"), changes: [] });
+      expect(f.transport.events().map((sent) => sent.clientEventId))
+        .toEqual([id("one"), id("three")]);
+
+      f.gestures.push({ event: event("two"), subId: 1, changes: [] });
+      f.stage([setHole(1, 0, "emptied")]);
+      let shown: string | undefined;
+      f.onTick(() => shown = f.text());
+      f.transport.receive(frame(2n, [committed("three")]));
+      expect(f.again).toEqual([]);
+      f.transport.receive(frame(3n, [committed("one")]));
+      expect(shown).toBe("confirmed");
+      expect(f.text()).toBe("emptied");
+      expect(f.again).toEqual([2]);
+      expect(f.transport.events().at(-1)!.clientEventId).toBe(id("two"));
+      expect(f.errors).toEqual([]);
+    });
+
+    it("keeps the order of several presses", () => {
+      const f = fixture();
+      f.show();
+      f.submit({ event: event("one"), changes: [] });
+      f.submit({ wait: wait(2, "two", "one"), changes: [] });
+      f.submit({ wait: wait(3, "three", "one", "two"), changes: [] });
+      f.gestures.push({ event: event("two"), subId: 1, changes: [] });
+      f.transport.receive(frame(2n, [committed("one")]));
+      expect(f.again).toEqual([2]);
+      f.gestures.push({ event: event("three"), subId: 1, changes: [] });
+      f.transport.receive(frame(3n, [committed("two")]));
+      expect(f.again).toEqual([2, 3]);
+      expect(f.transport.events()).toHaveLength(3);
+      expect(f.errors).toEqual([]);
+    });
+
+    it("keeps a later press behind two that go out together", () => {
+      const f = fixture();
+      f.show();
+      f.submit({ event: event("one"), changes: [] });
+      f.submit({ wait: wait(2, "two", "one"), changes: [] });
+      f.submit({ wait: wait(3, "three", "one"), changes: [] });
+      f.submit({ wait: wait(4, "four", "one", "three"), changes: [] });
+      for (const name of ["two", "three", "four"]) {
+        f.gestures.push({ event: event(name), subId: 1, changes: [] });
+      }
+      f.transport.receive(frame(2n, [committed("one")]));
+      expect(f.again).toEqual([2, 3]);
+      f.transport.receive(frame(3n, [committed("two"), committed("three")]));
+      expect(f.again).toEqual([2, 3, 4]);
+      expect(f.errors).toEqual([]);
+    });
+
+    it("shows the message of its handler, also for a repeated press", () => {
+      const own: Change = {
+        kind: "Refused",
+        event: undefined,
+        reason: { class: "handler", detail: "The list is full." },
+      };
+      for (const repeats of [false, true]) {
+        const f = fixture();
+        f.show();
+        f.submit({ event: event("one"), changes: [] });
+        f.submit({ wait: { ...wait(2, "two", "one"), repeats }, changes: [] });
+        f.gestures.push({ changes: [own] });
+        f.transport.receive(frame(2n, [committed("one")]));
+        expect(f.notices).toEqual([own]);
+      }
+    });
+
+    it("ends if it waits again for a press that nobody holds", () => {
+      const f = fixture();
+      f.show();
+      f.gestures.push({ wait: wait(2, "two", "gone"), changes: [] });
+      f.submit({ wait: wait(3, "three", "gone"), changes: [] });
+      expect(f.again).toEqual([2]);
+      expect(f.notices).toEqual([outdated]);
+      expect(f.errors).toEqual([]);
+    });
+
+    it("ends with a refused subscription", () => {
+      const f = fixture();
+      f.show();
+      f.submit({ event: event("one"), changes: [] });
+      f.submit({ wait: wait(2, "two", "one"), changes: [] });
+      f.transport.receive(frame(3n));
+      const { requestId } = f.transport.subscriptions().at(-1)!;
+      f.transport.receive({
+        kind: "refusal",
+        seq: 4n,
+        subId: 1,
+        requestId,
+        reason: "refused",
+      });
+      f.scheduler.paint();
+      f.transport.receive(frame(5n, [committed("one")]));
+      f.scheduler.paint();
+      expect(f.again).toEqual([]);
+      expect(f.root.elements("button")[0]?.getAttribute("aria-busy") ?? null)
+        .toBe(null);
+    });
+
+    it("tells the person that the page changed, unless the press repeats another", () => {
+      for (const repeats of [false, true]) {
+        const f = fixture();
+        f.show();
+        f.submit({ event: event("one"), changes: [] });
+        f.submit({ wait: { ...wait(2, "two", "one"), repeats }, changes: [] });
+        f.gestures.push({ changes: [setHole(1, 0, "next"), outdated] });
+        f.transport.receive(frame(2n, [committed("one")]));
+        expect(f.text()).toBe("next");
+        expect(f.notices).toEqual(repeats ? [] : [outdated]);
+        expect(f.transport.events()).toHaveLength(1);
+        expect(f.root.elements("button")[0]!.getAttribute("aria-busy"))
+          .toBe(null);
+        expect(f.errors).toEqual([]);
+      }
+    });
+
+    it("marks its control until it has an answer or ends", () => {
+      const f = fixture();
+      f.show();
+      const button = f.root.elements("button")[0]!;
+      f.submit({ event: event("one"), changes: [setHole(1, 0, "predicted")] });
+      f.submit({ wait: wait(2, "two", "one"), changes: [] });
+      f.scheduler.advance(150);
+      expect(button.getAttribute("aria-busy")).toBe("true");
+      f.gestures.push({ event: event("two"), subId: 1, changes: [] });
+      f.transport.receive(frame(2n, [committed("one")]));
+      expect(button.getAttribute("aria-busy")).toBe("true");
+      f.transport.receive(frame(3n, [committed("two")]));
+      f.scheduler.paint();
+      expect(button.getAttribute("aria-busy")).toBe(null);
+      expect(f.errors).toEqual([]);
+    });
+
+    it("ends with its view", () => {
+      const f = fixture();
+      f.show();
+      f.open(2);
+      f.transport.receive(first(f.transport.subscriptions()[1]!, 2n));
+      f.submit({ event: event("one"), changes: [] }, 2);
+      f.submit({ wait: wait(2, "two", "one"), changes: [] });
+      f.host.unmount(1);
+      f.transport.receive(frame(3n, [committed("one")]));
+      expect(f.again).toEqual([]);
+      expect(f.errors).toEqual([]);
+    });
   });
 
   describe("the sign on a pressed control", () => {

@@ -41,9 +41,33 @@ export interface RenderBatch {
 export type SubmitResult =
   & RenderBatch
   & (
-    | { readonly event?: undefined }
-    | { readonly event: EventMessage; readonly subId: number }
+    | { readonly event?: undefined; readonly wait?: GestureWait }
+    | {
+      readonly event: EventMessage;
+      readonly subId: number;
+      readonly wait?: undefined;
+    }
   );
+
+/**
+ * A press that uses a value which an earlier press can still change. The host
+ * makes the same gesture again when the earlier ones have their answers.
+ */
+export interface GestureWait {
+  readonly subId: number;
+
+  /** Names the press when the host makes the gesture again. */
+  readonly number: number;
+
+  /** The identifier of the event that the press can still make. */
+  readonly id: string;
+
+  /** Whether the person made one of the earlier presses in the same way. */
+  readonly repeats: boolean;
+
+  /** The identifiers of the events of the earlier presses. */
+  readonly earlier: readonly string[];
+}
 
 /**
  * The browser core's representation of gestures and render batches. Reply
@@ -58,8 +82,9 @@ export interface HostCoreCodec {
   /**
    * Encodes one gesture as a CRAB request. The bridge adds the host time.
    * `behind` counts the `Baseline` changes applied since the person made it.
+   * `waited` is the number of a press that has waited (`GestureWait`).
    */
-  encodeGesture(event: RenderEvent, behind?: number): Bytes;
+  encodeGesture(event: RenderEvent, behind?: number, waited?: number): Bytes;
 
   /** Decodes a gesture's immediate changes and optional durable event. */
   decodeSubmit(payload: Bytes): SubmitResult;

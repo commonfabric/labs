@@ -146,8 +146,9 @@ canonical envelopes.
   new session.
 - `submit` accepts a binary64 host time in milliseconds, an instance reference,
   a u32 binding index, its event type as text, a list of named handles, a list
-  of named payload fields, and a u32 with the number of Baseline commands that
-  the page applied after the person made the gesture. The number counts all
+  of named payload fields, a u32 with the number of Baseline commands that the
+  page applied after the person made the gesture, and a u32 with the number of
+  the press that has waited, or zero. The first of these numbers counts all
   views. The core finds out which of them concern the view of the gesture. It
   keeps what the page showed of each view before the last new baseline, so it
   refuses a gesture that two new baselines of its own view overtook. Each entry
@@ -155,20 +156,25 @@ canonical envelopes.
   8 below. Handles use tags 10, 21, and 22. The core resolves each reference
   against the mounted row or one of its reference fields. Missing or ill-typed
   arguments refuse only that gesture. The reply is a render batch followed by an
-  optional u32 subscription number and a blob containing the complete CRAB
-  `event` message. The instance identifier names the durable event target.
-  Tagged field 1 carries the 32-byte hash of the plan that supplied the binding.
-  The field may occur only once. Outcome tag 4 (`plan-changed`) has no payload
-  and cancels prediction for the stale event. The event's `arguments` blob is a
-  list of u32 field numbers and values. A reference target prefixes that list
-  with u32 0xffffffff and one target — tag 0 with u32 handler and captured value
-  list, tag 1 with a 32-byte verb handle, or tag 2 with row target and u32
-  field. The session input blob is empty or a list of row target, u32 field, and
-  value triples. If the event carries lists of the tab, a list of them follows:
-  each is a u32 relation and a list of its rows in order, which can be empty,
-  and each row is its 32-byte identifier and a list of u32 field numbers and
-  values. An expected refusal succeeds with a Refused, a Threw, or an Outdated
-  command and no outbound event.
+  outcome byte. After 0 nothing follows. After 1 come a u32 subscription number
+  and a blob containing the complete CRAB `event` message. After 2 come a u32
+  subscription number, the u32 number of the press, a blob with the identifier
+  that its event would have, a byte that is 1 if the press repeats an earlier
+  one, and a list of blobs with the identifiers of the presses that it waits for
+  (CLIENT-141). When each of these has ended, the host submits the same gesture
+  again with the number of the press. The instance identifier names the durable
+  event target. Tagged field 1 carries the 32-byte hash of the plan that
+  supplied the binding. The field may occur only once. Outcome tag 4
+  (`plan-changed`) has no payload and cancels prediction for the stale event.
+  The event's `arguments` blob is a list of u32 field numbers and values. A
+  reference target prefixes that list with u32 0xffffffff and one target — tag 0
+  with u32 handler and captured value list, tag 1 with a 32-byte verb handle, or
+  tag 2 with row target and u32 field. The session input blob is empty or a list
+  of row target, u32 field, and value triples. If the event carries lists of the
+  tab, a list of them follows: each is a u32 relation and a list of its rows in
+  order, which can be empty, and each row is its 32-byte identifier and a list
+  of u32 field numbers and values. An expected refusal succeeds with a Refused,
+  a Threw, or an Outdated command and no outbound event.
 - `tick` accepts only the binary64 host time and replies with a render batch.
   When a future stored deadline exists, the earliest one follows the batch as
   u64 seconds. The host schedules another paint at that deadline, even if the

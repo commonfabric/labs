@@ -2209,6 +2209,26 @@ press changes nothing, and the person is asked to check the page and to try
 again. The same happens for a row that the handler created in a loop. Such a row
 can be used as soon as the server has answered.
 
+## Two presses before the first answer
+
+A handler can change a field of the tab, for example empty the text that it has
+saved. Until the server has answered, the page shows the old value. If a person
+presses again and the second press uses that field, the page keeps the press and
+looks again when the answer is there. If the arguments are still the same, the
+press goes out. If not, nothing is sent: a second press on "File" files nothing,
+since the text is saved and the field is empty. A press that only repeats a
+refused one is not sent either. No code is needed for this. It applies if the button passes the field as an argument, if a text field sends the
+text that it shows, and if the handler reads the field.
+
+To make a repeated press harmless, empty the field in the handler that saves its
+value. A press with a text that the person typed in between goes out at once, and
+so does a press that uses no field that the earlier one can change, such as "+1"
+on a stored number.
+
+The rule covers one page and one instance. A program that calls the verb twice
+runs it twice. If the page of a parent passes its own field to a part, a press in
+the part does not wait for a press in the parent.
+
 ## Show a pending action
 
 The browser shows the result of some events before the server answers. For each

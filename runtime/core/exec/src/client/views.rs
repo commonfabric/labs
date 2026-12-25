@@ -1621,7 +1621,7 @@ fn guarded_copy(body: &Block, slot: ValueId) -> Option<ValueId> {
 
 /// Maps a block-local slot to its instruction position and operation.
 /// Only instructions with a result allocate a slot after the parameters.
-fn producer(body: &Block, slot: ValueId) -> Option<(usize, &Operation)> {
+pub(super) fn producer(body: &Block, slot: ValueId) -> Option<(usize, &Operation)> {
     let index = (slot.0 as usize).checked_sub(body.parameters.len())?;
     body.instructions
         .iter()
@@ -1632,7 +1632,7 @@ fn producer(body: &Block, slot: ValueId) -> Option<(usize, &Operation)> {
 }
 
 /// Recognizes a singleton array constructed immediately before the exit.
-fn single_record(body: &Block, slot: ValueId) -> Option<ValueId> {
+pub(super) fn single_record(body: &Block, slot: ValueId) -> Option<ValueId> {
     let (at, Operation::ArrayNew { elements }) = producer(body, slot)? else {
         return None;
     };

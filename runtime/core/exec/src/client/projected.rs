@@ -406,6 +406,7 @@ impl Windows {
             world: Default::default(),
             row: node.row.clone(),
             binding,
+            template: node.template,
             projected: Some(target),
         })
     }

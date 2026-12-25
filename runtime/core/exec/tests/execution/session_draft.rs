@@ -26,7 +26,7 @@ fn mount_draft(source: &str, prepare: impl FnOnce(&mut ExecutablePlan)) -> (Brow
     (core, instance)
 }
 
-fn draft(
+pub(super) fn draft(
     source: &str,
     prepare: impl FnOnce(&mut ExecutablePlan),
 ) -> (First, Box<commonfabric_core_compiler::CompiledPlan>) {
@@ -73,7 +73,7 @@ fn submit_draft(source: &str) -> Result<Submission, Refusal> {
     core.submit_with(typed(instance, "Milk"), 2., Ok)
 }
 
-fn typed(instance: u32, text: &str) -> Gesture {
+pub(super) fn typed(instance: u32, text: &str) -> Gesture {
     let value = Literal::String { value: text.into() };
     Gesture {
         event_type: "cf-input".into(),

@@ -494,7 +494,8 @@ impl Pending {
         Some(run)
     }
 
-    pub(super) fn record(&mut self, run: Option<crate::runtime::Run>) {
+    pub(super) fn record(&mut self, run: Option<crate::runtime::Run>, known: bool) {
+        self.known = known;
         if let Some(run) = run {
             self.edits = run.changes;
             self.allocations = run.observations.allocations;

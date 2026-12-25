@@ -683,6 +683,34 @@ describe("browserCoreCodec.decodeSubmit", () => {
       reason: { class: "handler", detail: "The list is full." },
     }]);
   });
+
+  it("names a press that waits and the presses before it", () => {
+    const write = new FrameWriter("payload");
+    write.u32(0);
+    write.u32(0);
+    write.u8(2);
+    write.u32(1);
+    write.u32(7);
+    write.identifier("0a");
+    write.bool(true);
+    write.list(["0b", "0c"], (id) => write.identifier(id));
+    const { event, wait } = abi.browserCoreCodec.decodeSubmit(write.finish());
+    expect(event).toBeUndefined();
+    expect(wait).toEqual({
+      subId: 1,
+      number: 7,
+      id: "0a",
+      repeats: true,
+      earlier: ["0b", "0c"],
+    });
+
+    const unknown = new FrameWriter("payload");
+    unknown.u32(0);
+    unknown.u32(0);
+    unknown.u8(3);
+    expect(() => abi.browserCoreCodec.decodeSubmit(unknown.finish()))
+      .toThrow(TypeError);
+  });
 });
 
 describe("browserCoreCodec.decodeChanges", () => {
@@ -760,10 +788,11 @@ describe("browserCoreCodec.encodeGesture", () => {
     }
   });
 
-  it("sorts record Map entries and appends the number of new baselines", () => {
+  it("sorts record Map entries and appends the numbers of new baselines and of a waiting press", () => {
     const encoded = abi.browserCoreCodec.encodeGesture(
       gesture({ rec: new Map([[3, "b"], [1, "a"]]) }),
       2,
+      7,
     );
     const reader = new FrameReader(encoded);
     expect(reader.u8()).toBe(0);
@@ -778,6 +807,7 @@ describe("browserCoreCodec.encodeGesture", () => {
     expect([reader.u32(), reader.u8(), reader.text()]).toEqual([1, 4, "a"]);
     expect([reader.u32(), reader.u8(), reader.text()]).toEqual([3, 4, "b"]);
     expect(reader.u32()).toBe(2);
+    expect(reader.u32()).toBe(7);
     reader.end();
   });
 });

@@ -1185,7 +1185,7 @@ fn fabrichat_routes_thread_input_and_keeps_both_drafts_private() {
         handles: Default::default(),
         payload: Default::default(),
     };
-    let (_, binding, _) = tree.event(&editor, &gesture).unwrap();
+    let (_, binding, _, _) = tree.event(&editor, &gesture).unwrap();
     let EventBindingTarget::Handler { handler } = binding.target else {
         panic!()
     };

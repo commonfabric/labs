@@ -131,8 +131,13 @@ fn reconnected(plan: &ExecutablePlan, cards: &[(u8, i64)]) -> First {
 }
 
 fn press(core: &mut BrowserCore, button: u32, behind: u32) -> Submission {
-    core.gesture_with(click(button), 0., GestureMode::Commit { behind }, Ok)
-        .unwrap()
+    core.gesture_with(
+        click(button),
+        0.,
+        GestureMode::Commit { behind, waited: 0 },
+        Ok,
+    )
+    .unwrap()
 }
 
 /// The number that a press sends, or nothing if the core says that the page
@@ -313,6 +318,7 @@ fn a_press_in_a_part_of_a_card_that_closed_is_refused() {
             }
             let mode = GestureMode::Commit {
                 behind: painted.into(),
+                waited: 0,
             };
             let press = click_on(button.unwrap());
             let submission = core.gesture_with(press, 0., mode, Ok).unwrap();

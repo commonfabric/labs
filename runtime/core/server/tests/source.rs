@@ -1590,7 +1590,7 @@ async fn click(session: &mut Socket, first: FirstMessage, survey: Survey) {
     gesture.extend(binding.to_le_bytes());
     gesture.extend(5u32.to_le_bytes());
     gesture.extend("click".encode_utf16().flat_map(u16::to_le_bytes));
-    gesture.extend([0; 12]);
+    gesture.extend([0; 16]);
     let reply = core.submit(&gesture);
     // Both bindings wait for confirmation. The successful reply has no
     // speculative templates or changes and one event on subscription 1.

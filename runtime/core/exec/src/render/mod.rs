@@ -672,15 +672,36 @@ pub(crate) fn event_binding<'a>(
     node: &'a TemplateNode,
     index: &mut usize,
 ) -> Option<(&'a Text, &'a EventBinding)> {
+    event_control(node, index).map(|(name, binding, _)| (name, binding))
+}
+
+/// The type and the binding of an event, and the attributes of its control.
+type EventControl<'a> = (
+    &'a Text,
+    &'a EventBinding,
+    Option<&'a PlanTable<Text, Attribute>>,
+);
+
+/// As `event_binding`, with the attributes of the control. A guest has none.
+pub(crate) fn event_control<'a>(
+    node: &'a TemplateNode,
+    index: &mut usize,
+) -> Option<EventControl<'a>> {
     let children = match node {
         TemplateNode::Element {
-            events, children, ..
+            attributes,
+            events,
+            children,
+            ..
         }
         | TemplateNode::Component {
-            events, children, ..
+            properties: attributes,
+            events,
+            children,
+            ..
         } => {
-            if *index < events.len() {
-                return events.iter().nth(*index);
+            if let Some((name, binding)) = events.iter().nth(*index) {
+                return Some((name, binding, Some(attributes)));
             }
             *index -= events.len();
             children
@@ -688,14 +709,14 @@ pub(crate) fn event_binding<'a>(
         TemplateNode::Guest { events, .. } => {
             let result = events.iter().nth(*index);
             *index = index.saturating_sub(events.len());
-            return result;
+            return result.map(|(name, binding)| (name, binding, None));
         }
         TemplateNode::Fragment { children } => children,
         _ => return None,
     };
     children
         .iter()
-        .find_map(|child| event_binding(child, index))
+        .find_map(|child| event_control(child, index))
 }
 
 mod composition;

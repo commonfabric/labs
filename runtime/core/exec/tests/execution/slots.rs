@@ -357,7 +357,7 @@ fn mixed_members_keep_child_events_through_moves_and_use_only_declared_minimum_t
             handles: Default::default(),
             payload: Default::default(),
         };
-        let (key, binding, row) = composition.event(&child, &gesture).unwrap();
+        let (key, binding, row, _) = composition.event(&child, &gesture).unwrap();
         assert_eq!(
             key,
             &ChildKey::Member {
