@@ -786,8 +786,12 @@ impl Reconcile<'_> {
         // A save writes the numbers of a contract and of its members anew wherever they
         // are stored, so a changed contract needs no decision.
         let made = |name: &str| {
-            let mut contract = ["interface:", "member:"].iter();
-            label(name) || key == "exports" && contract.any(|part| name.starts_with(part))
+            let member = match key {
+                "exports" => "member:",
+                "handlers" => "provide:interface:",
+                _ => "interface:",
+            };
+            label(name) || name.starts_with("interface:") || name.starts_with(member)
         };
         if !self.mode.keeps_numbers() {
             let missing: Vec<_> = scope
