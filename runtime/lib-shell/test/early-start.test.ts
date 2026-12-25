@@ -17,7 +17,7 @@ import { connectDevice } from "../src/row/connection.ts";
 import { DeviceIdentity } from "../src/row/device-identity.ts";
 import { startEarly } from "../src/row/early-start.ts";
 
-const base = new URL("https://server.invalid/");
+const origin = new URL("https://server.invalid/");
 const assets = { worker: "/worker.js", wasm: "/core.wasm" };
 
 /** A server's description of `socket`, signed by `key` in the name of `did`. */
@@ -30,10 +30,10 @@ function description(key: SigningKey, did = key.did, socket = "/ws") {
     validFor: 60_000,
   };
   const signature = key.sign(
-    joseToBeSigned(descriptionStatement(base.host, body)),
+    joseToBeSigned(descriptionStatement(origin.host, body)),
   );
   return {
-    origin: base.origin,
+    origin: origin.origin,
     received: performance.now(),
     date: Date.now(),
     body: JSON.stringify({ ...body, ...jws(signature, key.publicKey) }),
@@ -122,7 +122,7 @@ function link(did: string) {
 describe("startEarly()", () => {
   it("requests the socket and the worker before a description arrives", () => {
     using started = page();
-    const { sockets } = startEarly(base, assets);
+    const { sockets } = startEarly(origin, assets);
 
     expect(started.sockets.map(({ url }) => url)).toEqual([
       "wss://server.invalid/ws",
@@ -135,11 +135,30 @@ describe("startEarly()", () => {
 
   it("starts the worker alone for a page that opens no device session", () => {
     using started = page();
-    const { sockets } = startEarly(base, assets, false);
+    const { sockets } = startEarly(origin, assets, false);
 
     expect(started.sockets).toEqual([]);
     expect(started.workers).toHaveLength(1);
     sockets.close();
+  });
+
+  it("loads the core beside the worker's script where its path names the content", () => {
+    using _ = page();
+    const { fetch } = globalThis;
+    const loaded: string[] = [];
+    globalThis.fetch = (url) => {
+      loaded.push(String(url));
+      return Promise.resolve(new Response());
+    };
+    const wasm = `/assets/${"0".repeat(64)}/commonfabric_core_wasm.wasm`;
+    try {
+      startEarly(origin, assets).sockets.close();
+      startEarly(origin, { ...assets, wasm }).sockets.close();
+    } finally {
+      globalThis.fetch = fetch;
+    }
+
+    expect(loaded).toEqual([new URL(wasm, origin).href]);
   });
 
   it("starts where the browser blocks storage", () => {
@@ -155,7 +174,7 @@ describe("startEarly()", () => {
       },
     });
     try {
-      startEarly(base, assets).sockets.close();
+      startEarly(origin, assets).sockets.close();
     } finally {
       Object.defineProperty(globalThis, "localStorage", storage);
     }
@@ -165,7 +184,7 @@ describe("startEarly()", () => {
 
   it("hands the worker to one view", () => {
     using _ = page();
-    const early = startEarly(base, assets);
+    const early = startEarly(origin, assets);
 
     expect(early.assets.startedWorker?.()).toBeDefined();
     expect(early.assets.startedWorker?.()).toBeUndefined();
@@ -174,7 +193,7 @@ describe("startEarly()", () => {
 
   it("hands over no worker that failed to load", () => {
     using started = page();
-    const early = startEarly(base, assets);
+    const early = startEarly(origin, assets);
     started.workers[0].onerror!(new Event("error"));
 
     expect(early.assets.startedWorker?.()).toBeUndefined();
@@ -185,11 +204,11 @@ describe("startEarly()", () => {
     using started = page();
     const key = new SigningKey();
     const device = await link(key.did);
-    const { sockets } = startEarly(base, assets);
+    const { sockets } = startEarly(origin, assets);
     started.challenge(key.did);
     const [socket] = started.sockets;
     const server = await browserDeployment(
-      base,
+      origin,
       undefined,
       description(key),
       sockets,
@@ -225,10 +244,10 @@ describe("startEarly()", () => {
       ] as const
     ) {
       using started = page();
-      const { sockets } = startEarly(base, assets);
+      const { sockets } = startEarly(origin, assets);
       started.challenge(pinned.did);
 
-      await expect(browserDeployment(base, pin, signed, sockets)).rejects
+      await expect(browserDeployment(origin, pin, signed, sockets)).rejects
         .toThrow("Invalid server description signature");
       const [socket] = started.sockets;
       expect(socket.sent).toEqual([]);
@@ -239,10 +258,10 @@ describe("startEarly()", () => {
   it("closes the early socket where the description states another address", async () => {
     using started = page();
     const key = new SigningKey();
-    const { sockets } = startEarly(base, assets);
+    const { sockets } = startEarly(origin, assets);
     started.challenge(key.did);
     const server = await browserDeployment(
-      base,
+      origin,
       undefined,
       description(key, key.did, "/elsewhere"),
       sockets,

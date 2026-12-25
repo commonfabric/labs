@@ -58,14 +58,6 @@ if (script?.src === import.meta.url) {
     worker && wasm && !history.state?.cfUpdate &&
     !location.pathname.startsWith("/join")
   ) {
-    // Without a cached copy, the core loads beside the worker's script. The
-    // worker loads it again where this fails.
-    if (
-      /^\/assets\/[a-f0-9]{64}\/commonfabric_core_wasm\.wasm$/.test(wasm)
-    ) {
-      fetch(new URL(wasm, location.origin), { redirect: "error" })
-        .then((response) => response.arrayBuffer()).catch(() => {});
-    }
     // A login does not use a prepared connection, and a link's holder has
     // still to confirm it.
     early = startEarly(

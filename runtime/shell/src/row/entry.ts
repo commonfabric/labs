@@ -1022,6 +1022,7 @@ export async function startRowShell(
     }, initialUrl);
   } catch (error) {
     login.discardPending();
+    assets?.startedWorker?.()?.close();
     report(error);
   }
 }

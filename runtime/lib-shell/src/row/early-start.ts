@@ -16,30 +16,41 @@ export interface EarlyStart {
 }
 
 /**
- * Starts the connection to the deployment at `base`, the key storage and the
- * worker at once. The connection goes to the address that servers state in
- * their description, and closes where the verified one states another. A page
- * that does not open a device's session passes false for `connect`.
+ * Starts the connection to the deployment, the key storage and the worker at
+ * once. The page's own `origin` serves the deployment and the assets. The
+ * connection goes to the address that servers state in their description, and
+ * closes where the verified one states another. A page that does not open a
+ * device's session passes false for `connect`.
  */
 export function startEarly(
-  base: URL,
+  origin: URL,
   assets: PatternAssets,
   connect = true,
 ): EarlyStart {
   const sockets = new SessionSockets();
   if (connect) {
-    const socket = new URL("/ws", base);
-    socket.protocol = base.protocol === "https:" ? "wss:" : "ws:";
+    const socket = new URL("/ws", origin);
+    socket.protocol = origin.protocol === "https:" ? "wss:" : "ws:";
     sockets.prepare(socket);
   }
   // The browser keeps the database ready for a moment after a first read.
   // This key holds nothing. A failure shows again where a record is read, also
   // where the browser blocks storage and `localStorage` itself throws.
   (async () => await binaryRecords(localStorage).read(""))().catch(() => {});
+  const wasm = new URL(assets.wasm, origin);
   let worker: WorkerCore | undefined = openWorkerCore(
-    new URL(assets.wasm, base),
-    new URL(assets.worker, base),
+    wasm,
+    new URL(assets.worker, origin),
   );
+  // Without a cached copy, the core loads beside the worker's script. The
+  // worker loads it again where this fails. Only a path that names the content
+  // is sure to be cached.
+  if (
+    /^\/assets\/[a-f0-9]{64}\/commonfabric_core_wasm\.wasm$/.test(assets.wasm)
+  ) {
+    fetch(wasm, { redirect: "error" })
+      .then((response) => response.arrayBuffer()).catch(() => {});
+  }
   return {
     sockets,
     assets: {
