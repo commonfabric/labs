@@ -10,8 +10,10 @@ git worktree add --quiet --detach "$main" origin/main || exit 1
 echo "== change: $(git log -1 --format='%h %s')"
 echo "== main: $(git -C "$main" log -1 --format='%h %s')"
 
+# Each checkout has a build folder of its own. In a common one, cargo takes the
+# crates of the first checkout for those of the second.
 build() { # CHECKOUT ; prints the path of the test program
-  (cd "$1/runtime/core" && cargo test --release --locked \
+  (cd "$1/runtime/core" && CARGO_TARGET_DIR=$PWD/target cargo test --release --locked \
     -p commonfabric-core-server --lib --no-run \
     --message-format=json-render-diagnostics) |
     jq -r 'select(.reason == "compiler-artifact" and .executable != null
@@ -21,6 +23,8 @@ change_program=$(build "$root")
 [ -x "$change_program" ] || { echo "== The change does not compile"; exit 1; }
 main_program=$(build "$main")
 [ -x "$main_program" ] || echo "== The test does not compile on main"
+
+[ "$change_program" != "$main_program" ] || { echo "== Both are one program"; exit 1; }
 
 code=0
 measure() { # NAME CHECKOUT PROGRAM ROUND
