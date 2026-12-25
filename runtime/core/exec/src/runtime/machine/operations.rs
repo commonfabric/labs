@@ -1,5 +1,7 @@
 //! Evaluation of the plan instruction table.
 
+use std::rc::Rc;
+
 use crate::try_map;
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_kernel::PrincipalClaim;
@@ -89,7 +91,28 @@ impl Machine<'_, '_, '_> {
             self.allocate(32 + size)?;
         }
         let label = self.operation_label()?;
-        Ok(Datum::new(Value::literal(value, &label), label))
+        // A handler finds the fuel and the source of a text by the address of
+        // the value, so each use of a constant is a value of its own there.
+        let shared = self.handler.is_none()
+            && matches!(
+                value,
+                Literal::Bool { .. }
+                    | Literal::Int { .. }
+                    | Literal::Number { .. }
+                    | Literal::String { .. }
+            );
+        if !shared {
+            return Ok(Datum::new(Value::literal(value, &label), label));
+        }
+        let kept = &mut self.constants[id.0 as usize % self.constants.len()];
+        if let Some((used, value)) = kept
+            && *used == id
+        {
+            return Ok(Datum::leaf(value.clone(), label));
+        }
+        let value = Rc::new(Value::literal(value, &label));
+        *kept = Some((id, value.clone()));
+        Ok(Datum::leaf(value, label))
     }
 
     // Projection keeps the selected component's label. A row reference
@@ -141,7 +164,7 @@ impl Machine<'_, '_, '_> {
                             .world
                             .deferred
                             .iter()
-                            .any(|(_, leaf)| std::rc::Rc::ptr_eq(&leaf.value, &item.value)) =>
+                            .any(|(_, leaf)| Rc::ptr_eq(&leaf.value, &item.value)) =>
                 {
                     self.charge((frame.block.instructions.len() - frame.next) as u64)?;
                     if member_copy(frame) {

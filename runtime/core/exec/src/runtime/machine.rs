@@ -360,6 +360,10 @@ struct Machine<'p, 'e, 'k> {
     /// Empty vectors of frames and calls that ended, for the next ones.
     spare_slots: Vec<Vec<Slot>>,
     spare_stacks: Vec<Vec<Frame<'p>>>,
+    /// `undefined`, `false` and `true`, from the first use on.
+    simple: [Option<Rc<Value>>; 3],
+    /// Constants that the run has used, each at the place of its last digits.
+    constants: [Option<(ConstantId, Rc<Value>)>; 16],
     legacy_reasons: bool,
     /// A failed expression leaves the others of the same view available.
     isolated: bool,
@@ -477,6 +481,8 @@ pub(crate) fn execute(
         path_start: 0,
         spare_slots: Vec::new(),
         spare_stacks: Vec::new(),
+        simple: Default::default(),
+        constants: Default::default(),
         trace_reads: query.trace_reads,
         positions: query.positions,
         #[cfg(not(target_arch = "wasm32"))]
@@ -926,7 +932,16 @@ impl<'p> Machine<'p, '_, '_> {
     fn result(&mut self, value: Value, mutable: bool) -> Step<Slot> {
         self.allocate_value(&value)?;
         let label = self.operation_label()?;
-        self.new_slot(Datum::new(value, label), mutable)
+        if mutable {
+            return self.new_slot(Datum::new(value, label), true);
+        }
+        let place = match value {
+            Value::Undefined => 0,
+            Value::Bool(answer) => 1 + usize::from(answer),
+            _ => return Ok(Slot::immutable(Datum::new(value, label))),
+        };
+        let value = self.simple[place].get_or_insert_with(|| Rc::new(value));
+        Ok(Slot::immutable(Datum::leaf(value.clone(), label)))
     }
 
     /// Publishes a computed value after the common depth and allocation checks.
