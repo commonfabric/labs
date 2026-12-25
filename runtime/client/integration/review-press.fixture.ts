@@ -1,11 +1,13 @@
 /** Draws reviewed controls in Chrome with the renderer alone. */
 
+import type { DomElement } from "../src/render/dom.ts";
 import type { Attribute, TemplateNode } from "../src/render/ir.ts";
 import {
   type Change,
   changedReview,
   coveredReview,
   Renderer,
+  type RenderEvent,
   scrolledReview,
 } from "../src/render/mod.ts";
 import { activation, type ReviewTarget } from "../src/render/renderer.ts";
@@ -182,6 +184,33 @@ renderer.registerTemplate(
 );
 
 const api = {
+  /** Shows that a control waits for the server, at the palest moment. */
+  async wait(selector: string) {
+    const control = document.querySelector(selector)!;
+    const gesture = {
+      instance: 0,
+      bindingIndex: 0,
+      eventType: "click",
+      handles: {},
+    } as unknown as RenderEvent;
+    const signs = renderer.pendingSigns;
+    signs.capture(gesture, control as unknown as DomElement, { type: "click" });
+    await new Promise<void>((resolve) =>
+      signs.start(gesture, (show) => {
+        queueMicrotask(() => {
+          show();
+          resolve();
+        });
+        return () => {};
+      })
+    );
+    for (const pulse of control.getAnimations()) {
+      pulse.pause();
+      pulse.currentTime = 600;
+    }
+    return getComputedStyle(control).opacity;
+  },
+
   pressed,
   refused,
   apply(changes: readonly Change[]) {

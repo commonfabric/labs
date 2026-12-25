@@ -262,6 +262,26 @@ const cases: Record<string, (press: Press, page: Page) => Promise<void>> = {
     await press.expect(sent);
   },
 
+  async "a pale control that waits for the server"(press, page) {
+    await press.style(share, "opacity:0.5");
+    await press.wait(SETTLED);
+    await page.locator(share).press("Enter");
+    await press.expect(sent);
+    const waiting = await page.evaluate(
+      (share) => document.pressApi.wait(share),
+      share,
+    );
+    expect(Number(waiting)).toBeCloseTo(0.35);
+    await press.wait(SETTLED);
+    await page.locator(share).press("Enter");
+    await press.expect(sent);
+    // What the control confirms still has to be legible.
+    await press.style("p", "opacity:0.35");
+    await press.wait(SETTLED);
+    await page.locator(share).press("Enter");
+    await press.expect(covered);
+  },
+
   async "a parent that cuts off the control"(press, page) {
     await press.wait(SETTLED);
     const { y, height } = (await page.locator(share).boundingBox())!;

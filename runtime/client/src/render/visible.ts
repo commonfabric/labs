@@ -1,5 +1,7 @@
 /** Tests whether a person could see a reviewed control and what it confirms. */
 
+import { opacityBeforePulse } from "./signs.ts";
+
 /**
  * Why a press does not count: something hides or covers a part, or a part is
  * only scrolled out of view.
@@ -137,13 +139,17 @@ function imageOpacity(image: string, box: Box, x: number, y: number) {
   return colorOpacity(fade[2]) * (1 - way) + colorOpacity(fade[3]) * way;
 }
 
-/** The opacity that an element has together with everything around it. */
+/**
+ * The opacity that an element has together with everything around it. The
+ * pulse of a control that waits for the server hides nothing.
+ */
 function opacity(element: Element) {
-  let product = Number(getComputedStyle(element).opacity);
-  for (const at of drawnAncestors(element)) {
-    product *= Number(getComputedStyle(at).opacity);
-  }
-  return product;
+  return [element, ...drawnAncestors(element)].reduce(
+    (product, at) =>
+      product *
+      (opacityBeforePulse(at) ?? Number(getComputedStyle(at).opacity)),
+    1,
+  );
 }
 
 function textBoxes(node: Text): Box[] {
