@@ -16,12 +16,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          persist-credentials: false
+          persist-credentials: true
           fetch-depth: 300
       - name: Build the four programs, one after the other
         run: |
           mkdir -p "$RUNNER_TEMP/out"
           cp -r measure "$RUNNER_TEMP/measure"
+          git fetch --depth 300 origin main claude/text-index-in-turns
           for side in base:ca9613eeaa0d6a7ac025ed562ba8af95988549ad second:36197e03b7d0b4279f6bf2483b24896634a951b6; do
             git checkout --detach "${side#*:}"
             python3 "$RUNNER_TEMP/measure/patch.py" runtime/core
