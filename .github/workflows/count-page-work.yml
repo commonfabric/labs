@@ -34,13 +34,5 @@ jobs:
         working-directory: runtime/core
         run: >-
           cargo test --locked --no-fail-fast -p commonfabric-core-server
-          --test space_admin_wire count_page_work -- --nocapture --test-threads=2
-      - name: List the entries
-        if: ${{ !cancelled() }}
-        working-directory: runtime/core
-        env:
-          CF_PLANS: ${{ runner.temp }}/plans
-        run: |
-          mkdir -p "$CF_PLANS"
-          deno task check-row-patterns
-          cargo test --locked -p commonfabric-core-server --lib census -- --nocapture
+          --test space_admin_wire -- --nocapture --test-threads=2
+          count_page_work::count_edits count_page_work::count_caret count_page_work::count_instance

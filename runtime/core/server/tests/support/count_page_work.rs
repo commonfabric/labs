@@ -84,6 +84,7 @@ struct Bench {
     desk: Desk,
     app: Space,
     view: u32,
+    lock: commonfabric_core_compiler::PlanLock,
     sent: u32,
 }
 
@@ -103,6 +104,7 @@ impl Bench {
             desk,
             app,
             view,
+            lock,
             sent: 0,
         }
     }
@@ -401,6 +403,11 @@ async fn count_edits() {
             report("edits of a shared text", edits, "1 tabs", press);
         }
         drop(tab);
+        settle().await;
+        measure::take();
+        bench.send(None, "hit").await;
+        settle().await;
+        report("edits of a shared text", edits, "0 tabs", "hit");
         bench.desk.server.stop().await;
     }
 }
@@ -412,29 +419,27 @@ async fn count_caret() {
         return;
     }
     let source = page(NOTE);
-    let CompileResponse::Analyzed {
-        executable: Some(executable),
-        ..
-    } = compile_in_process(&CompileRequest {
-        entry: "main.tsx".into(),
-        modules: [("main.tsx".into(), source.clone())].into(),
-        lock: None,
-        edits: Default::default(),
-        lock_mode: LockMode::Init,
-        limits: Default::default(),
-    })
-    else {
-        panic!("Expected an executable")
-    };
-    let (plan, _) = decode_hashed_executable(&executable.plan_bytes).unwrap();
-    let (&view, holes) = plan.interface.text_editors.first_key_value().unwrap();
-    let hole = holes.first_key_value().unwrap().0.0;
     for rows in [10, 100, 1000] {
         for editors in [1, 10] {
             let mut bench = Bench::new(&source).await;
             bench.fill(rows).await;
-            // The compiler of the server numbers the views in the same way.
-            assert!(plan.views.contains_key(&view));
+            let CompileResponse::Analyzed {
+                executable: Some(executable),
+                ..
+            } = compile_in_process(&CompileRequest {
+                entry: "main.tsx".into(),
+                modules: [("main.tsx".into(), source.clone())].into(),
+                lock: Some(bench.lock.clone()),
+                edits: Default::default(),
+                lock_mode: LockMode::Update,
+                limits: Default::default(),
+            })
+            else {
+                panic!("Expected an executable")
+            };
+            let (plan, _) = decode_hashed_executable(&executable.plan_bytes).unwrap();
+            let (&view, holes) = plan.interface.text_editors.first_key_value().unwrap();
+            let hole = holes.first_key_value().unwrap().0.0;
             let editor = Editor {
                 sub_id: bench.view,
                 view: view.0,
