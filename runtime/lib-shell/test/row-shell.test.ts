@@ -772,6 +772,55 @@ describe("Compiled-row shell", () => {
     expect(went).toEqual([]);
   });
 
+  it("asks the device for one delegation and hides why it fails", async () => {
+    const statement = { payload: Uint8Array.of(7) };
+    const asked: unknown[] = [];
+    let fails = false;
+    const bindings = {
+      navigate() {},
+      device: {
+        delegate(...input: unknown[]) {
+          asked.push(input);
+          return fails
+            ? Promise.reject(new Error("sensitive diagnostics"))
+            : Promise.resolve(statement);
+        },
+      } as unknown as DeviceIdentity,
+      prompt: () => Promise.reject(new Error("Unexpected prompt")),
+      record: () => Promise.reject(new Error("Unexpected record")),
+      lifetimeMs: 1000n,
+    };
+    const request = {
+      kind: "delegate",
+      space: "did:key:z6MkSpace",
+      key: Uint8Array.of(1),
+      signature: Uint8Array.of(2),
+    };
+    const { kind: _, ...input } = request;
+    const port = hostChannel("https://host.invalid", bindings);
+    expect(await port.receive(request)).toEqual({
+      kind: "delegation",
+      statement,
+    });
+    expect(asked).toEqual([[
+      {
+        ...input,
+        origin: "https://host.invalid",
+        challenge: port.challenge,
+        lifetimeMs: 1000n,
+      },
+      bindings.prompt,
+      bindings.record,
+    ]]);
+    expect(await port.receive(request)).toEqual({ kind: "refused" });
+    expect(asked).toHaveLength(1);
+
+    fails = true;
+    const other = hostChannel("https://host.invalid", bindings);
+    expect(await other.receive(request)).toEqual({ kind: "refused" });
+    expect(asked).toHaveLength(2);
+  });
+
   it("locates a guest holder on the page's origin only where one is named", () => {
     const assets = { worker: "/worker.js", wasm: "/core.wasm" };
     const original = Object.getOwnPropertyDescriptor(globalThis, "location");
