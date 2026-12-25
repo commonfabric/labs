@@ -584,6 +584,9 @@ export default pattern((state: PatternState<Input>) => {
   collection, so a row that is added during the build has a higher number
   than all of them. A change to a row that has no number yet gives it none.
   A build that is interrupted keeps the reserved numbers for its next start.
+  Where a build ends without them, as one does that holds the space
+  throughout, the rows that had no number get higher ones than the rows that
+  were added since.
   Where a search reads
   several indexes, those of a union (SEARCH-42) or of several spaces
   (SEARCH-37), the rule applies to each, and the result is the best of
