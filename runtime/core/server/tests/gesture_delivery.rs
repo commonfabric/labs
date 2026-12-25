@@ -604,9 +604,7 @@ export default pattern((s: PatternState<State>) => ({
 }
 
 /// A withheld value has nothing whose integrity a part could test, so the part
-/// stays (LABEL-92). Its handlers that use the value are still refused
-/// (VIEW-84). A record is tested as a whole, with the fields that the reader
-/// may read.
+/// stays (LABEL-92). A press that sends the value is still refused (VIEW-84).
 #[tokio::test]
 async fn a_part_that_requires_integrity_stays_beside_a_withheld_value() {
     let owner = socket::key(1).did().to_string();
@@ -628,8 +626,8 @@ interface MemoState {
   text: RequiresIntegrity<string, ByOwner>;
   presses: PerSession<Default<number, 0>>;
 }
-const use = handler<void, MemoState>((_, s) => {
-  if (s.text !== "twelve") s.presses = s.presses + 10;
+const use = handler<{ text: string }, Pick<MemoState, "presses">>(({ text }, s) => {
+  if (text !== "twelve") s.presses = s.presses + 10;
 });
 const skip = handler<void, Pick<MemoState, "presses">>((_, s) => {
   s.presses = s.presses + 1;
@@ -642,20 +640,19 @@ const Memo = pattern((s: PatternState<MemoState & { TAKES }>) => ({
     <button onClick={skip(s)}>Skip</button>
   </section>,
 }));
-interface Both { title: string; price: string }
-const Pair = pattern((s: PatternState<{ both: RequiresIntegrity<Both, ByOwner>; TAKES }>) => ({
-  [UI]: <section><h5>{s.both.title}</h5><b>{s.both.price}</b></section>,
+const Signed = pattern((s: PatternState<{ text: RequiresIntegrity<string, ByOwner>; TAKES }>) => ({
+  [UI]: <h5>{s.text}</h5>,
 }));
-const Loose = pattern((s: PatternState<{ both: RequiresIntegrity<Both, ByOwner>; TAKES }>) => ({
-  [UI]: <section><h5>{s.both.title}</h5><b>{s.both.price}</b></section>,
+const Loose = pattern((s: PatternState<{ text: RequiresIntegrity<string, ByOwner>; TAKES }>) => ({
+  [UI]: <h6>{s.text}</h6>,
 }));
 export default pattern((s: PatternState<State>) => ({
   [UI]: <main>
     <button onClick={add(s)}>Add</button>
     <h2>{s.title}</h2>
     <Memo text={s.note} GIVES />
-    <Pair both={{ title: s.title, price: s.note }} GIVES />
-    <Loose both={{ title: s.plain, price: s.note }} GIVES />
+    <Signed text={s.title} GIVES />
+    <Loose text={s.plain} GIVES />
   </main>,
 }));"#
         .replace("OWNER", &owner);
