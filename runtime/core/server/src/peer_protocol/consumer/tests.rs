@@ -430,21 +430,27 @@ async fn an_image_is_shown_once_a_renewal_confirms_it_and_its_plan_is_here() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_label_beyond_a_limit_withholds_its_value_and_keeps_the_stream() {
+async fn a_value_whose_label_is_beyond_a_limit_returns_once_the_label_fits() {
     let mut consumer = Consumer::serving();
     let mut source = consumer.shown("Ada").await;
-    let mut next = image(1, 1, 6, &[("name", "Bob"), ("other", "Cy")]);
-    let reader = "n".repeat(70_000);
-    next.fields.get_mut("other").unwrap().labels[0].confidentiality =
-        vec![vec![Atom::User(reader)]];
+    let labels = async |consumer: &Consumer| {
+        let shown = consumer.image(1).await.unwrap();
+        shown.fields["name"].labels.clone()
+    };
+    let fitting = labels(&consumer).await;
+    let mut next = image(1, 1, 6, &[("name", "Bob")]);
+    let reader = Atom::User("n".repeat(70_000));
+    next.fields.get_mut("name").unwrap().labels[0].confidentiality = vec![vec![reader]];
     source.send(Reply::Image(Box::new(next))).await;
     source.renewed(6).await;
-    assert_eq!(consumer.name(1).await.as_deref(), Some("Bob"));
+    assert_eq!(labels(&consumer).await[0], wire::beyond_limit());
 
-    // The same stream brings the next image.
-    source.image(1, "Grace", 7).await;
+    // Once the label fits, the next image on the same stream brings the value
+    // back with its own label.
+    source.image(1, "Bob", 7).await;
     source.renewed(7).await;
-    assert_eq!(consumer.name(1).await.as_deref(), Some("Grace"));
+    assert_eq!(consumer.name(1).await.as_deref(), Some("Bob"));
+    assert_eq!(labels(&consumer).await, fitting);
 }
 
 #[tokio::test(start_paused = true)]
