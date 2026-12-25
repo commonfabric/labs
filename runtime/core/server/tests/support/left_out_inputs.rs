@@ -5,6 +5,7 @@ use super::{
     part_lookups::{Tab, call, times},
     *,
 };
+use commonfabric_core_protocol::argument::Argument;
 
 /// Each part reads an input that the page does not give it.
 const PAGE: &str = r#"
