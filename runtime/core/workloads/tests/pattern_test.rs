@@ -980,7 +980,7 @@ fn private_values_refuse_the_first_rows() {
         let report = bakery_test(
             |main| main,
             arguments,
-            r#"ada.sends(main.open,{text:"Good"}).refused("unsupported"),ada.sees(main.lines,[])"#,
+            r#"ada.sends(main.open,{text:"Good"}).refused("policy"),ada.sees(main.lines,[])"#,
         );
         assert!(report.contains("PASS"), "{arguments}: {report}");
     }
