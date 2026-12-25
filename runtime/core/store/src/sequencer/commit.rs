@@ -402,11 +402,11 @@ pub(super) fn verify_head(db: &Database, epoch: u64, positions: &SpacePositions)
 }
 
 /// The generation of a store and the number of its last batch.
-pub(super) fn last_batch(db: crate::binding::ReadOnlyDb<'_>) -> Result<(u64, u64)> {
+pub(super) fn last_batch(db: &crate::binding::ReadOnlyDb<'_>) -> Result<(u64, u64)> {
     Ok((counter(db, "generation")?, counter(db, "batch")?))
 }
 
-fn counter(db: crate::binding::ReadOnlyDb<'_>, key: &str) -> Result<u64> {
+fn counter(db: &crate::binding::ReadOnlyDb<'_>, key: &str) -> Result<u64> {
     let mut values = db.query("SELECT v FROM meta WHERE k = ?", [key], |row| {
         row.get::<_, [u8; 8]>(0)
     })?;
@@ -415,7 +415,7 @@ fn counter(db: crate::binding::ReadOnlyDb<'_>, key: &str) -> Result<u64> {
 
 /// The comparisons of [`verify_head`], as an answer instead of a refusal.
 pub(super) fn holds_head(
-    db: crate::binding::ReadOnlyDb<'_>,
+    db: &crate::binding::ReadOnlyDb<'_>,
     epoch: u64,
     positions: &SpacePositions,
 ) -> Result<bool> {

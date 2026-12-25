@@ -491,14 +491,14 @@ impl SequencerState {
     /// or a failed write of this one, makes it `false`. Each transaction
     /// still verifies the epoch before it writes (STORE-27).
     pub fn holds(&self, store: &Store) -> Result<bool> {
-        Ok(!self.needs_reopen && commit::holds_head(store.db(), self.epoch, &self.durable)?)
+        Ok(!self.needs_reopen && commit::holds_head(&store.db(), self.epoch, &self.durable)?)
     }
 }
 
 /// The generation of the store and the number of its last batch. Every commit
 /// of events raises the number, whoever writes it.
 pub fn last_batch(store: &Store) -> Result<(u64, u64)> {
-    commit::last_batch(store.db())
+    commit::last_batch(&store.db())
 }
 
 impl<'a> Sequencer<'a> {
