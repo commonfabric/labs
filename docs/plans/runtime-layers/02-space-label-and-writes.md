@@ -78,12 +78,13 @@ pub enum Access { Allowed, Refused(Denied), Unknown([u8; 32]) }
   reads A when the write is decided. Example: Ana and Ben share their orders
   and, in another space, a shopping list, and a rule of the list adds an item
   for each order. If Carl may read the list and not the orders, the rule's write
-  is refused with this reason. It is stored if the pattern declares a release,
-  and then Carl sees the item. It is also stored if the list has
-  `AllowListingSkip`, and then Carl does not see it. An item keeps
-  `Space(Orders)` in its label. So if Carl joins a list without either
-  declaration later, they read "Not shown to you" in its place. A pattern whose
-  rule follows another space should therefore declare one of the two.
+  is refused with this reason. Two declarations change that. If the label of the
+  orders has a rule that releases them to the readers of the list (`PolicyOf`),
+  the item is stored and Carl sees it. If the list has `AllowListingSkip` and
+  the runtime chooses the key of the new row, the item is stored and Carl does
+  not see it. The release of plan 3 does not help, because nobody presses. An
+  item keeps `Space(Orders)` in its label. So if Carl later joins a list without
+  either declaration, they read "Not shown to you" in its place.
 
 ## Changes
 
