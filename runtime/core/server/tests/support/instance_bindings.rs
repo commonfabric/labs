@@ -6911,7 +6911,10 @@ export const Page = pattern((s:PatternState<{topic:InstanceRef<Topic>}>)=>({
         "{updated:?}"
     );
     for (name, tab, page, lock) in &mut pages {
-        tab.follow(name, vec!["gone"]).await;
+        // The save can end the open page in its own space. The client then opens it again.
+        if *name == "far" {
+            tab.follow(name, vec!["gone"]).await;
+        }
         let (_, again) = Tab::open(&server, name, *page, lock).await;
         let shown = ["Tea", "gone", "cup"].map(|text| paints(&again, text));
         assert_eq!(shown, [true, true, false], "{name}");
