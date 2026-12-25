@@ -1,7 +1,8 @@
 //! Counts how the pages of compiled patterns are delivered, and what their
 //! controls need before a result can show without an answer. Each argument is
 //! a directory that the compiler wrote with `--out-dir`. The output is one JSON
-//! object with the entries and the totals. For all entries in `patterns/`:
+//! object with the entries and the totals. For all entries in `patterns/`, with
+//! `DIR` as the absolute path of a new directory, from `runtime/core`:
 //!
 //! ```sh
 //! deno task check-row-patterns --out "$DIR"
