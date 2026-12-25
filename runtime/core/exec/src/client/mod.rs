@@ -17,7 +17,7 @@ use crate::{
 mod image;
 #[cfg(test)]
 mod local_model;
-pub mod matching;
+mod matching;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod member;
 #[cfg(not(target_arch = "wasm32"))]
@@ -374,6 +374,9 @@ struct Pending {
     allocations: PlanTable<Id, Creation>,
     causes: PlanTable<Id, AllocationCause>,
     dependencies: Vec<Vec<u8>>,
+    /// Whether two runs in this browser created different rows. The run on the
+    /// server can then be like either of them.
+    varied: bool,
 }
 
 impl Pending {
@@ -1058,38 +1061,18 @@ impl BrowserCore {
                         .as_ref()
                         .map_or(&self.pending[index].edits, |run| &run.changes);
                     let event = &self.pending[index];
-                    let snapshot = &self.snapshots[&event.subscription];
-                    let next = replacement.get(&event.subscription);
-                    let same = (event.plan == snapshot.request.plan)
-                        .then(|| {
-                            let decoded = next.map_or(&snapshot.decoded, |next| &next.decoded);
-                            let edits_of = next.map_or(&[][..], |next| &next.delta.edits);
-                            let verified = self.plans[&event.plan].verified();
-                            let plan = verified.executable();
-                            matching::same_rows(
-                                plan,
-                                edits,
-                                allocations,
-                                |key| !matching::in_session(plan, key),
-                                &mapped,
-                                &rekeys,
-                                |key| {
-                                    decoded
-                                        .row(key)
-                                        .filter(|_| snapshot.confirmed.whole(key, edits_of))
-                                },
-                            )
-                        })
-                        .flatten();
+                    let plan = self.plans[&event.plan].verified();
+                    let same = !event.varied
+                        && matching::same_places(plan.executable(), edits, allocations, &mapped);
                     for (&id, made) in allocations {
                         if let Some(&new) = mapped.get(&(made.site, made.ordinal)) {
                             replaced.insert(id, new);
+                            if same {
+                                rekeys.insert(id, new);
+                            }
                         }
                     }
-                    let same_rows = same.is_some();
-                    if let Some(same) = same {
-                        rekeys.extend(same);
-                    } else {
+                    if !same {
                         differing.insert(settlement.id.clone());
                     }
                     let replay = replay.map(|run| run.changes);
@@ -1116,7 +1099,7 @@ impl BrowserCore {
                                 && let Some(&new) = mapped.get(&(made.site, made.ordinal))
                             {
                                 replaced.insert(id, new);
-                                if same_rows {
+                                if same {
                                     rekeys.insert(id, new);
                                 }
                             }
@@ -1924,6 +1907,7 @@ impl BrowserCore {
                     edits,
                     dependencies: dependencies.clone(),
                     causes: causes.clone(),
+                    varied: false,
                 });
             }
             Some(Event {
@@ -2413,7 +2397,8 @@ impl BrowserCore {
                 .record(&mut pending, &mut world, &mut self.labels);
             } else {
                 for event in pending.iter_mut().filter(|event| event.subscription == id) {
-                    event.record(None);
+                    let plan = self.plans[&event.plan].clone();
+                    event.record(plan.verified().executable(), None);
                 }
             }
         }
@@ -2683,7 +2668,7 @@ impl Replay<'_> {
         {
             let run = event.replay(self, world, labels, None, &mut failed);
             if event.subscription == self.request.id {
-                event.record(run);
+                event.record(self.plan.executable(), run);
             }
         }
     }

@@ -886,17 +886,19 @@ server's durable store (DATA-24).
     the receipt of an earlier run.
 
   A value of the client's own run can name a row that this run created. It
-  becomes the server's row only if the page can tell that both are the same:
-  the two runs created rows at the same sites and ordinals, and the page shows
-  each of these rows with the content that its own run gave it. References to
-  other rows of the event are compared through those rows. A row that is not on
-  the page, a field that the page does not have, and a random value count as
-  different. The client then forgets each value that names a row of the event.
-  An entry of a list or a map goes, an optional field becomes absent, and a
-  field with a default gets the default. Any other field keeps the value from
-  before the event. The other session-scope writes of the event stay. A later
-  event that names such a row is not run on the client, and the server decides
-  about it (CLIENT-46).
+  becomes the server's row if two conditions hold. Every run of the event on
+  the client created the same rows with the same content, and the server's run
+  created rows at the same sites and ordinals and at no others. Otherwise a
+  site and an ordinal can stand for another row than the one the person saw,
+  and the client forgets each value that names a row of the event. An entry of
+  a list goes, an optional field becomes absent, and a field with a default
+  gets the default. Any other field keeps the value from before the event. The
+  other session-scope writes of the event stay. A later event that names such
+  a row is not run on the client, and the server decides about it (CLIENT-46).
+  The client does not compare the content with the server's, since it seldom
+  holds the rows. The server's row at that place can therefore have another
+  content, if the handler read a stored row that the client lacks or drew a
+  random number.
 - **CLIENT-55.** The last stage of a view, which reads session-scope rows, is
   evaluated by the core in the browser. A value that stage computes for a
   hole whose sink class is not plain display is checked by the kernel in the
