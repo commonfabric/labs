@@ -152,6 +152,16 @@ async fn subscribe(
     (space, instance): ([u8; 32], [u8; 32]),
     view: Result<ViewId, Choice>,
 ) -> ServerMessage {
+    subscribe_with(tab, (space, instance), view, false).await
+}
+
+/// With `include_changes`, the server also draws the first screen.
+async fn subscribe_with(
+    tab: &mut socket::Socket,
+    (space, instance): ([u8; 32], [u8; 32]),
+    view: Result<ViewId, Choice>,
+    include_changes: bool,
+) -> ServerMessage {
     let request = SubscribeMessage {
         sub_id: 1,
         request_id: 42,
@@ -165,7 +175,7 @@ async fn subscribe(
         },
         held_plan_hashes: vec![],
         positions: None,
-        include_changes: false,
+        include_changes,
         session_values: vec![],
     };
     let options = ReadOptions {
@@ -252,6 +262,20 @@ impl Pair {
         first(subscribe(&mut tab, at, Ok(self.page())).await)
     }
 
+    /// The parts in the first message for `viewer` that the server also draws.
+    /// The browser core gets the same screen from the message (CLIENT-59).
+    async fn drawn_parts(&self, viewer: u8) -> Vec<Part> {
+        let mut tab = tab(&self.consumer, viewer, &["base", PARTS]).await;
+        let at = (self.home.space(), self.home.row());
+        let page = first(subscribe_with(&mut tab, at, Ok(self.page()), true).await);
+        assert!(page.changes.is_some());
+        let parts = parts(&page);
+        // The page numbers the deliveries of a core from 1.
+        let page = FirstMessage { seq: 1, ..page };
+        first_drawing::check(&ServerMessage::First(page).encode().unwrap());
+        parts
+    }
+
     /// The parts of the home's page for `viewer`.
     async fn parts(&self, viewer: u8) -> Vec<Part> {
         let first = self.first(viewer).await;
@@ -303,6 +327,7 @@ async fn addresses(source: &str) {
     pair.add(&mut session, 56).await;
     let all = [&near, &far.instance, &blank, &home, &pair.profile.instance];
     assert_eq!(pair.parts(OWNER).await, opened(&all), "{source}");
+    assert_eq!(pair.drawn_parts(OWNER).await, opened(&all), "{source}");
 
     // A deleted instance keeps its address. Its own server refuses it.
     let args = json!({"instance": hex::encode(row(&near))});

@@ -6,6 +6,9 @@
 #[path = "support/cluster.rs"]
 mod cluster;
 #[allow(dead_code)]
+#[path = "support/first_drawing.rs"]
+mod first_drawing;
+#[allow(dead_code)]
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
 #[path = "support/host.rs"]
