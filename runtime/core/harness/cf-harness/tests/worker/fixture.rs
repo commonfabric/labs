@@ -198,7 +198,7 @@ impl Pattern {
             sub: 0,
             space: self.space.clone(),
             replaced: self.replaced,
-            described: false,
+            resolved: 0,
         };
         worker.subscribe(self);
         if self.trigger.is_some() {
@@ -563,7 +563,8 @@ pub struct Worker {
     sub: u32,
     space: Label,
     replaced: bool,
-    described: bool,
+    /// How often the worker resolved the address of the queue.
+    resolved: u32,
 }
 
 impl Drop for Worker {
@@ -634,10 +635,11 @@ impl Worker {
         panic!("the worker never reported {text:?}, only {said:#?}");
     }
 
-    /// The plan of the queue's instance. A `replaced` one changes once it was
-    /// described.
+    /// The plan of the queue's instance. The worker resolves the queue when it
+    /// connects, when it describes it and when it subscribes. A `replaced` one
+    /// changes before the last of these.
     fn plan(&self) -> PlanHash {
-        if self.replaced && self.described {
+        if self.replaced && self.resolved > 2 {
             PlanHash([5; 32])
         } else {
             PLAN
@@ -649,6 +651,7 @@ impl Worker {
             let bytes = self.ws.read().unwrap().into_data();
             let seq = self.seq + 1;
             let reply = if let Some(r) = Resolve::decode(&bytes) {
+                self.resolved += u32::from(!r.address.ends_with("/~space"));
                 ResolvedMessage {
                     seq,
                     request_id: r.request_id,
@@ -669,14 +672,12 @@ impl Worker {
                 .encode()
                 .unwrap()
             } else if let Some(d) = Describe::decode(&bytes) {
-                let plan = self.plan();
-                self.described |= d.instance == INSTANCE;
                 let description = Described {
                     origins: None,
                     seq,
                     request_id: d.request_id,
                     lineage: LineageId(INSTANCE),
-                    plan_hash: plan,
+                    plan_hash: self.plan(),
                     system: false,
                     exports: exports(),
                     existence: Some(ObservationLabel {
