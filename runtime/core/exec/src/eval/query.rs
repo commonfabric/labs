@@ -2029,9 +2029,9 @@ impl Read<'_, '_> {
         let mut guarded = Vec::new();
         for argument in arguments {
             let mut value = self.argument(argument, params)?;
-            if let QueryArgument::GuardedParameter { id, .. } = argument {
+            if let QueryArgument::GuardedParameter { id, path, .. } = argument {
                 guarded.push(args.len());
-                if self.untested(*id, &value, arguments, params) {
+                if self.untested(*id, path, &value, arguments, params) {
                     value = Datum::new(Value::Reason(UnavailableReason::Error), value.label);
                 }
             }
@@ -2043,10 +2043,11 @@ impl Read<'_, '_> {
     /// Whether `value` is the reason of a missing input that another stage of the
     /// view tests, but not the function with these `arguments`. The function then
     /// goes on without the value, as a view does without a wish that it does not
-    /// test.
+    /// test. A test of a value also covers the fields inside it.
     fn untested(
         &self,
         id: ParameterId,
+        path: &[FieldId],
         value: &Datum,
         arguments: &[QueryArgument],
         params: &Params<'_>,
@@ -2055,8 +2056,8 @@ impl Read<'_, '_> {
         self.evaluator.isolated
             && matches!(*value.value, Value::Reason(_))
             && !arguments.iter().any(|argument| {
-                matches!(argument, QueryArgument::GuardedParameter { id: test, available: true, .. }
-                    if source(test) == source(&id))
+                matches!(argument, QueryArgument::GuardedParameter { id: test, path: tested, available: true }
+                    if source(test) == source(&id) && path.starts_with(tested))
             })
     }
 
