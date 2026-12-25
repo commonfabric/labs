@@ -830,6 +830,12 @@ fn a_changed_contract_needs_no_decision() {
             format!("member:Page.peer.{contract}"),
             "title".into(),
         ],
+        // The verbs of the contract.
+        handlers: vec![
+            format!("interface:{contract}.open"),
+            format!("provide:interface:{contract}.open"),
+            "add".into(),
+        ],
         ..Default::default()
     };
     let lock = initial(&asks("a"));
@@ -838,6 +844,11 @@ fn a_changed_contract_needs_no_decision() {
     retired.sort();
     assert_eq!(next.exports.retired, retired);
     assert_eq!(next.exports.active["title"], lock.exports.active["title"]);
+    let mut retired =
+        ["interface:a.open", "provide:interface:a.open"].map(|name| lock.handlers.active[name]);
+    retired.sort();
+    assert_eq!(next.handlers.retired, retired);
+    assert_eq!(next.handlers.active["add"], lock.handlers.active["add"]);
 }
 
 #[test]
