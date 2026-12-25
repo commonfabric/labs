@@ -189,6 +189,33 @@ pub(super) fn arguments(
     Ok(fields)
 }
 
+/// Gives each value in an event an address of its own, as the server does when
+/// it decodes the event. A handler finds by address what the event still pays
+/// for a text (CORE-111), so a text that the event carries twice pays twice.
+/// `left` bounds the bytes, since a small value can hold one text many times.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+pub(super) fn separate(datum: &mut Datum, left: &mut usize) -> Result<(), Refusal> {
+    let bytes = match &*datum.value {
+        Value::Text(text) | Value::Principal(text) => text.index_key().len(),
+        Value::Bytes(bytes) | Value::Opaque(bytes) => bytes.0.len(),
+        _ => 0,
+    };
+    *left = left.checked_sub(bytes).ok_or(Refusal::Limit)?;
+    match Rc::make_mut(&mut datum.value) {
+        Value::Record(fields) => fields.values_mut().try_for_each(|v| separate(v, left)),
+        Value::Object(fields) => fields.iter_mut().try_for_each(|(_, v)| separate(v, left)),
+        Value::Array(items) | Value::Set(items) => {
+            items.iter_mut().try_for_each(|v| separate(v, left))
+        }
+        Value::Map(entries) => entries.iter_mut().try_for_each(|(key, v)| {
+            separate(key, left)?;
+            separate(v, left)
+        }),
+        Value::Some(v) | Value::Union { payload: v, .. } => separate(v, left),
+        _ => Ok(()),
+    }
+}
+
 pub(super) fn captured(
     binding: &Binding,
     row: Option<&OutputRow>,

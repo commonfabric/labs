@@ -5,6 +5,7 @@ use std::{collections::BTreeMap, rc::Rc};
 use crate::runtime::{Change as RowChange, Limit, Staged};
 use commonfabric_core_ir::{identity::SpaceIdentity, plan::*};
 use commonfabric_core_kernel::{Atom, Clearance, LabelDictionary, MemoPosition, TimedLabel};
+use commonfabric_core_oplib::collections::MAX_VALUE_BYTES;
 
 use crate::{
     Datum, InstalledPlan, Refusal, Value, World,
@@ -1652,6 +1653,8 @@ impl BrowserCore {
         )];
         crate::eval::types::check(verified.executable(), binding.argument_row_type, &args[0])
             .map_err(|_| Refusal::Refused)?;
+        // No event that the server accepts carries as much as one value may hold.
+        prediction::separate(&mut args[0], &mut { MAX_VALUE_BYTES })?;
         let next_event = self.last_event.checked_add(1).ok_or(Refusal::Limit)?;
         let ordinal = u64::from(next_event);
         // Cores sharing a session count gestures independently. The host

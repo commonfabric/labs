@@ -318,6 +318,51 @@ fn a_loop_in_a_local_handler_ends_or_uses_up_the_fuel() {
     }
 }
 
+/// CORE-111: the server decodes an event before it runs the handler, so each
+/// text there has an address of its own. Here all copies are one value.
+#[test]
+fn an_event_that_carries_one_text_several_times_pays_for_every_copy() {
+    let source = r#"
+    import { type Default, handler, pattern, type PatternState, type PerSession, UI }
+        from "@commonfabric/pattern-language";
+    type List = {
+        draft: PerSession<Default<string, "TEXT">>;
+        kept: PerSession<Default<string[], []>>;
+    };
+    const keep = handler<{ texts: string[] }, List>(({ texts }, s) => { s.kept = texts; });
+    export const ListView = pattern((s: PatternState<List>) => {
+        const save = keep(s);
+        return { [UI]: <button onClick={() => save({ texts: [COPIES] })}>Save</button> };
+    });
+    "#;
+    let length = 300_000;
+    let source = source.replace("TEXT", &"x".repeat(length));
+    // The bytes of six copies exceed the fuel of a handler, and those of 120
+    // copies exceed what any event can carry.
+    for (copies, accepted) in [(1, true), (6, true), (120, false)] {
+        let source = source.replace("COPIES", &vec!["s.draft"; copies].join(", "));
+        let (mut core, instance) = mount_draft(&source, |plan| {
+            for template in plan.templates.values_mut() {
+                if let TemplateNode::Element { events, .. } = &mut template.root {
+                    for binding in events.values_mut() {
+                        binding.prediction = Prediction::Predict { holes: [].into() };
+                    }
+                }
+            }
+        });
+        let submission = core.submit_with(click(instance), 2., Ok);
+        if !accepted {
+            assert_eq!(submission.err(), Some(Refusal::Limit));
+            continue;
+        }
+        let event = submission.unwrap().event.unwrap();
+        let [texts] = event.arguments.values().collect::<Vec<_>>()[..] else {
+            panic!("expected one argument")
+        };
+        assert_eq!(texts.children().count(), copies);
+    }
+}
+
 #[test]
 fn switching_a_null_branch_replaces_the_buttons_and_their_bindings() {
     let source = r#"
