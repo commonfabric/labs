@@ -139,11 +139,13 @@ impl Machine<'_, '_, '_> {
             })
             .or_else(|| self.environment.gone?.get(key));
         if let Some(actual) = last_existence.cloned() {
-            let label = Self::join(self.labels, &label, &actual)?;
+            // The join can drop the evidence that releases the row's own label.
+            // That refuses the read, and it does not make the row look removed.
             let clearance = self.environment.session.clearance();
-            if !self.labels.can_access_id(clearance, &label)? {
+            if !self.labels.can_access_id(clearance, &actual)? {
                 return Err(Failure::removed_row());
             }
+            let label = Self::join(self.labels, &label, &actual)?;
             self.use_read_label(&label)?;
         }
         Ok(())
