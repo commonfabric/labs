@@ -1619,10 +1619,11 @@ async fn a_call_keeps_the_boards_label_if_a_row_of_the_view_has_it() {
         )
         .replace(
             "saved:Default<number,5>};",
-            r#"saved:Default<number,5>;note:PerSession<Default<string,"">>;
-                log:Confidential<Default<{n:number}[],[]>,readonly [
+            r#"saved:Default<number,5>;note:PerSession<Confidential<Default<string,"">,Mine>>;
+                log:Confidential<Default<{n:number}[],[]>,Mine>};
+                type Mine = readonly [
                     {type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}
-                ]>};"#,
+                ];"#,
         )
         .replace(
             "const reset =",
