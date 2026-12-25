@@ -6,10 +6,10 @@
 #![forbid(unsafe_code)]
 
 #[allow(dead_code)]
-#[path = "../../../server/tests/support/installed.rs"]
+#[path = "../../server/tests/support/installed.rs"]
 mod installed;
 #[allow(dead_code)]
-#[path = "../../../server/tests/support/request_queue.rs"]
+#[path = "../../server/tests/support/request_queue.rs"]
 mod request_queue;
 
 use std::{fs, net::SocketAddr, sync::Arc};
@@ -356,14 +356,15 @@ async fn a_described_instance_of_a_private_space_is_called_and_managed() {
     let listed = office.at(Entity::SpaceInstance, "instances");
     let listed = owner.read(&listed, Read::default()).await.unwrap();
     let root = owner.resolve(&office.view("")).await.unwrap();
-    let root = root["address"].as_str().unwrap();
-    let root = root.rsplit_once(':').unwrap().1.to_string();
-    let listed = listed.to_string();
-    let copy = listed
-        .match_indices("cfrow1:")
-        .map(|(at, prefix)| &listed[at + prefix.len()..][..64])
-        .find(|id| *id != root)
+    // The listing also names the space's own instance, as its address.
+    let copy = listed["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row.as_str().unwrap())
+        .find(|row| *row != root["address"])
         .unwrap_or_else(|| panic!("the space lists one instance: {listed}"));
+    let copy = copy.rsplit_once(':').unwrap().1;
     let copy = office.at(Entity::Row(client::fixed(copy).unwrap()), "");
 
     let on = [("/instance", &copy)];
@@ -377,7 +378,11 @@ async fn a_described_instance_of_a_private_space_is_called_and_managed() {
     input["verb"] = json!("save");
     input["args"] = json!({"text":"in the copy"});
     // The description tells that the verb changes only what the space holds.
-    assert_eq!(agent.provider.effect_of(&tool, &input), EffectClass::Change);
+    assert_eq!(
+        agent.provider.effect_of(&tool, &input),
+        EffectClass::Change,
+        "{described:?}"
+    );
     let called = agent.call("fabric_call", input, &on).await;
     assert_eq!(called.disposition, Disposition::Ok, "{called:?}");
     let note = client::at(&copy, copy.entity().unwrap().clone(), vec!["note".into()]).unwrap();
@@ -398,7 +403,7 @@ async fn a_queue_session_learns_the_label_of_a_private_space() {
     let office = Office::start().await;
     let settings: Settings = serde_json::from_value(Value::Object(office.settings())).unwrap();
     let target = office.view("");
-    for (name, ceiling) in [("person", person(1)), ("public", Label::default())] {
+    for (n, name, ceiling) in [(8, "person", person(1)), (9, "public", Label::default())] {
         let (mut session, governed) = settings
             .connect_queue(&ceiling, name, &target)
             .await
@@ -414,7 +419,7 @@ async fn a_queue_session_learns_the_label_of_a_private_space() {
         let args = json!({"text":format!("written by {name}")});
         let saved = session
             .client
-            .call(&office.view("save"), args, [9; 32], &mut |_| Ok(false))
+            .call(&office.view("save"), args, [n; 32], &mut |_| Ok(false))
             .await
             .unwrap();
         // What a public ceiling writes has no floor, and the note takes it.

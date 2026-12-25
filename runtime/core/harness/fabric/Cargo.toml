@@ -17,15 +17,3 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "sync", "time"] }
 zeroize = "1"
-
-[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-harness-kit = { path = "../kit" }
-# The tests open the provider on a space that the actual server serves.
-commonfabric-core-abi = { path = "../../abi" }
-commonfabric-core-compiler = { path = "../../compiler" }
-commonfabric-core-exec = { path = "../../exec" }
-commonfabric-core-ir = { path = "../../ir" }
-commonfabric-core-server = { path = "../../server" }
-commonfabric-core-store = { path = "../../store" }
-tempfile = "3"
-tokio = { version = "1", features = ["net", "rt-multi-thread"] }
