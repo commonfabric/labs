@@ -188,10 +188,10 @@ impl SpaceInstance {
         &mut self,
         input: &'a commonfabric_core_verify::upgrade::UpgradeCheckInput<'a>,
     ) -> crate::upgrade::Result<Option<crate::upgrade::follow::Migration<'a>>> {
-        let removed = &self.admin.removed;
+        let admin = &self.admin;
         crate::upgrade::follow::Migration::begin(
             &mut self.store,
-            &|id| removed.contains_key(&id),
+            &|id| admin.has_removed(id),
             input,
         )
     }
