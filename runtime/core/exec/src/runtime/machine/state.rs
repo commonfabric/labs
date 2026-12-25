@@ -713,6 +713,41 @@ impl Machine<'_, '_, '_> {
             .collect())
     }
 
+    /// The evidence that the write conditions of a field give a value. A new row
+    /// starts with the declared default of a field that the handler left out.
+    /// Nobody writes that value, so it needs neither the named writer nor the
+    /// press (§8.15.4). It gets their evidence only from an event that meets
+    /// every condition.
+    fn write_evidence(
+        &mut self,
+        key: &RowKey,
+        field: FieldId,
+        ceiling: Option<PolicyId>,
+    ) -> Step<Vec<IntegrityAtom>> {
+        let default = self.is_default(key, field);
+        // An owner requirement also names who may write.
+        // SPEC-PENDING https://github.com/commonfabric/specs/pull/176
+        let evidence = match self.conditions(key, ceiling) {
+            Err(Failure(kind))
+                if default && matches!(*kind, FailureKind::Run(RunFault::PolicyUnavailable)) =>
+            {
+                return Ok(vec![]);
+            }
+            evidence => evidence?,
+        };
+        if evidence.is_empty() || self.writer_allowed(&Destination::Field(key.relation, field)) {
+            return Ok(evidence);
+        }
+        if default {
+            return Ok(vec![]);
+        }
+        Err(Failure::policy_unavailable())
+    }
+
+    fn is_default(&self, key: &RowKey, field: FieldId) -> bool {
+        !self.defaults.is_empty() && self.defaults.contains(&(key.clone(), field))
+    }
+
     /// Resolves declared current-principal claims for this exact write.
     fn attest(
         &mut self,
@@ -723,14 +758,16 @@ impl Machine<'_, '_, '_> {
         site: Option<&InstructionSite>,
     ) -> Step<()> {
         let column = &self.plan.relations[&key.relation].fields[&field];
-        let mut evidence = self.conditions(key, column.write_ceiling)?;
+        let mut evidence = self.write_evidence(key, field, column.write_ceiling)?;
         if column.ty.requires_integrity.is_some()
             && let Some(site) = site
         {
-            evidence.extend(self.copied_integrity(site, datum)?);
-        }
-        if !evidence.is_empty() && !self.writer_allowed(&Destination::Field(key.relation, field)) {
-            return Err(Failure::policy_unavailable());
+            let copied = self.copied_integrity(site, datum)?;
+            if !copied.is_empty() && !self.writer_allowed(&Destination::Field(key.relation, field))
+            {
+                return Err(Failure::policy_unavailable());
+            }
+            evidence.extend(copied);
         }
         let policy = column.floor.map(|id| &self.plan.policies[&id]);
         // SPEC-PENDING https://github.com/commonfabric/specs/pull/50
@@ -1040,10 +1077,12 @@ impl Machine<'_, '_, '_> {
     }
 
     /// Checks writer authority, confidentiality and the declared integrity floor.
+    /// A declared `default` in a new row needs no writer.
     fn admit(
         &mut self,
         destination: &Destination,
         label: &TimedLabel,
+        default: bool,
         site: &InstructionSite,
     ) -> Step<()> {
         let policy = self
@@ -1071,7 +1110,7 @@ impl Machine<'_, '_, '_> {
                 return Err(Failure::policy_unavailable());
             }
         }
-        let allowed = self.writer_allowed(destination)
+        let allowed = (default || self.writer_allowed(destination))
             && (match existence_ceiling {
                 Some(ceiling) => self.labels.can_write_ids(label, ceiling)?,
                 None => true,
@@ -1187,7 +1226,7 @@ impl Machine<'_, '_, '_> {
                 self.join_write(overwrite.as_ref(), value)?;
                 self.stamp_field(&entry.site, value)?;
                 self.attest(key, *field, value, false, Some(&entry.site))?;
-                self.admit(&entry.destination, &value.label, &entry.site)?;
+                self.admit(&entry.destination, &value.label, false, &entry.site)?;
                 // A replacement can reveal admission to readers of the old
                 // field, even if the write ceiling accepts the new label.
                 let declared = world
@@ -1200,7 +1239,7 @@ impl Machine<'_, '_, '_> {
                     return Err(Failure::write_refused(&entry.site));
                 }
             } else {
-                self.admit(&entry.destination, &entry.label, &entry.site)?;
+                self.admit(&entry.destination, &entry.label, false, &entry.site)?;
             }
             if let Change::Create(key, row) = &mut entry.change {
                 Self::join_into(self.labels, admission.as_ref(), &mut row.existence)?;
@@ -1209,9 +1248,11 @@ impl Machine<'_, '_, '_> {
                     self.stamp_field(&entry.site, value)?;
                     self.attest(key, *field, value, true, None)?;
                     self.charge(1)?;
+                    let default = self.is_default(key, *field);
                     self.admit(
                         &Destination::Field(key.relation, *field),
                         &value.label,
+                        default,
                         &entry.site,
                     )?;
                 }
@@ -1576,7 +1617,12 @@ impl Machine<'_, '_, '_> {
                     Datum::new(Value::Principal(self.principal()?), self.operation_label()?)
                 }
                 (Some(value), _) => value.clone(),
-                (None, Some(constant)) => self.constant(constant)?,
+                (None, Some(constant)) => {
+                    if definition.write_ceiling.is_some() {
+                        self.defaults.insert((key.clone(), *field));
+                    }
+                    self.constant(constant)?
+                }
                 // An omitted optional field has no writer until its first assignment.
                 (None, None) if definition.ty.optional => continue,
                 (None, None) => Datum::new(Value::Undefined, existence.clone()),

@@ -3309,3 +3309,113 @@ export const check = test("mixed chain", t => {
     );
     run(dir.path(), &["main.test.ts"], 0);
 }
+
+/// A value that a handler gives a new row needs the press or the writer that the
+/// field names. The author's own default needs neither.
+#[test]
+fn first_values_of_a_row_pass_the_checks_of_their_field() {
+    let dir = scenario(
+        r#"import {
+  type Default, handler, pattern, type PatternState,
+  type TrustedActionUiContract, type WriteAuthorizedBy,
+} from "@commonfabric/pattern-language";
+type Card = {
+  title: string;
+  level: TrustedActionUiContract<Default<number, 3>, "Raise", "Card">;
+  note: WriteAuthorizedBy<Default<string, "none">, typeof sign>;
+};
+type State = { cards: Default<Card[], []> };
+const sign = handler<void, State>((_, s) => {
+  for (const card of s.cards) card.note = "signed";
+});
+const plain = handler<void, State>((_, s) => { s.cards.push({ title: "plain" }); });
+const levelled = handler<void, State>((_, s) => { s.cards.push({ title: "a", level: 7 }); });
+const noted = handler<void, State>((_, s) => { s.cards.push({ title: "b", note: "forged" }); });
+export default pattern((s: PatternState<State>) => ({
+  cards: s.cards, sign: sign(s), plain: plain(s), levelled: levelled(s), noted: noted(s),
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import Page from "./main.tsx";
+export const press = test("a press", (t) => {
+  const ada = t.owner("Ada");
+  const page = Page({});
+  return [ada.sends(page.levelled, undefined).refused("policy"), ada.sees(page.cards, [])];
+});
+export const writer = test("a writer", (t) => {
+  const ada = t.owner("Ada");
+  const page = Page({});
+  return [ada.sends(page.noted, undefined).refused("policy"), ada.sees(page.cards, [])];
+});
+export const declared = test("the declared default", (t) => {
+  const ada = t.owner("Ada");
+  const page = Page({});
+  return [
+    ada.sends(page.plain, undefined),
+    ada.sees(page.cards, [{ title: "plain", level: 3, note: "none" }]),
+  ];
+});"#,
+    );
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS a press\nPASS a writer\nPASS the declared default\n"
+    );
+}
+
+/// Only the owner may write the field, but anybody may add a row that leaves it
+/// at its default. That default carries no evidence of the owner.
+#[test]
+fn a_second_person_adds_a_row_with_a_default_that_only_the_owner_may_change() {
+    let dir = scenario(
+        r#"import {
+  type AddIntegrity, type Cfc, type CurrentPrincipal, type Default, handler,
+  pattern, type PatternState, type RequiresIntegrity, type WriteAuthorizedBy,
+} from "@commonfabric/pattern-language";
+type Item = {
+  title: string;
+  done: Cfc<Default<string, "no">, { ownerPrincipal: CurrentPrincipal }>;
+  seal: Cfc<
+    WriteAuthorizedBy<AddIntegrity<Default<string, "open">, "desk">, typeof settle>,
+    { ownerPrincipal: CurrentPrincipal }
+  >;
+};
+type State = {
+  items: Default<Item[], []>;
+  sealed: RequiresIntegrity<Default<string, "">, ["desk"]>;
+};
+const settle = handler<void, State>((_, s) => {
+  for (const item of s.items) item.seal = "closed";
+});
+const add = handler<void, State>((_, s) => { s.items.push({ title: "plain" }); });
+const finish = handler<void, State>((_, s) => {
+  s.items.push({ title: "finished", done: "yes" });
+});
+const read = handler<void, State>((_, s) => {
+  for (const item of s.items) s.sealed = item.seal;
+});
+export default pattern((s: PatternState<State>) => ({
+  items: s.items, sealed: s.sealed,
+  settle: settle(s), add: add(s), finish: finish(s), read: read(s),
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import Page from "./main.tsx";
+export const second = test("a second owner", (t) => {
+  const ada = t.owner("Ada");
+  const bea = t.owner("Bea");
+  const page = Page({});
+  return [
+    bea.sends(page.add, undefined),
+    ada.sees(page.items, [{ title: "plain", done: "no", seal: "open" }]),
+    bea.sends(page.finish, undefined).refused("policy"),
+    ada.sends(page.read, undefined).refused("policy"),
+    bea.sends(page.settle, undefined).refused("policy"),
+    ada.sends(page.settle, undefined),
+    ada.sends(page.read, undefined),
+    ada.sees(page.sealed, "closed"),
+  ];
+});"#,
+    );
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS a second owner\n"
+    );
+}

@@ -2082,6 +2082,11 @@ control discloses is fixed at that moment.
 `TrustedActionUiContract<T, "Reserve", "Bakery">` requires the gesture
 independently of any restriction on which handler writes the field.
 
+A handler can add a row and leave out a field that needs a press, a certain
+handler or the owner. The row then starts with the default that you declare for
+the field, whoever adds it. A handler that gives the field a value needs the
+press, has to be the named handler, or has to run for the owner.
+
 For a conditional event binding, put the three attributes on the control
 itself and show the disclosed values inside it. Each branch has its own
 template. Bind reviewed clicks to the control itself. A click on a `<label>`
