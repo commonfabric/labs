@@ -18,9 +18,8 @@ jobs:
       fail-fast: false
       matrix:
         check:
-          - { name: "test without the fix", kind: unit, ref: 6a39489193572172180fdcb94d3bc81e150ac0b2 }
-          - { name: "test with the fix", kind: unit, ref: 1b4873a43165ba03c5edbbf24488929d89d22629 }
-          - { name: "follow test with a gap", kind: gap, ref: 1b4873a43165ba03c5edbbf24488929d89d22629 }
+          - { name: "test without the fix", kind: unit, ref: 34b5e8a30a7d77d6e78e33a4c157bddda3edf8b0 }
+          - { name: "test with the fix", kind: unit, ref: eb94b57ee1210fd0b6fa310aff5bc82f044f3172 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -45,6 +44,9 @@ jobs:
         run: |
           if [ "$KIND" = unit ]; then
             cargo test --locked -p commonfabric-core-server --lib -- system::publication
+            [ "${{ matrix.check.name }}" = "test with the fix" ] || exit 0
+            bin=$(cargo test --locked -p commonfabric-core-server --lib --no-run --message-format=json 2>/dev/null | jq -r "select(.executable and .target.name==\"commonfabric_core_server\").executable" | tail -1)
+            for i in $(seq 200); do "$bin" a_waiting_turn_does_not | grep "test result"; done | sort | cut -c1-30 | uniq -c
             exit
           fi
           python3 "$RUNNER_TEMP/probe/gap.py"
