@@ -1360,7 +1360,10 @@ impl Live {
         let caller = match session {
             Some(session) => session,
             None => {
-                own = Peer::detached(actor)?;
+                let Ok(peer) = Peer::detached(actor) else {
+                    return Ok((self, Delivered::refused(ReasonClass::Unavailable)));
+                };
+                own = peer;
                 &*own
             }
         };
