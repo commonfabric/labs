@@ -16,6 +16,7 @@ import {
   FrameReader,
   FrameWriter,
   type Reason,
+  type RenderEvent,
   RowClientHost,
   type TemplateNode,
   type TemplateRegistration,
@@ -378,6 +379,29 @@ async function page(
   /** The gestures that the core has taken, in order. */
   const taken: unknown[] = [];
 
+  /**
+   * The type of each event that passed `submit()`, and whether its element was
+   * still shown when its turn came. An event of a person has no such answer.
+   */
+  const submitted: { type: string; shown?: boolean }[] = [];
+
+  /** Overrides `submit()`, as the page does that shows a history of actions. */
+  class ObservedHost extends RowClientHost {
+    override submit(
+      event: RenderEvent,
+      evidence?: Bytes,
+      current?: () => boolean,
+    ) {
+      const seen: typeof submitted[number] = { type: event.eventType };
+      submitted.push(seen);
+      super.submit(
+        event,
+        evidence,
+        current && (() => seen.shown = current()),
+      );
+    }
+  }
+
   /** Events that the next delivery shows as failed. */
   const failed = new Set<string>();
 
@@ -385,7 +409,7 @@ async function page(
   const heldAt = new Map<string, Held>();
   let held: Held = { seq: 0n, positions: { space: 10n, user: 1n } };
 
-  const host = new RowClientHost({
+  const host = new ObservedHost({
     document,
     root,
     sessionId: hex("session"),
@@ -567,6 +591,7 @@ async function page(
     host,
     sent,
     taken,
+    submitted,
     refusals,
     made,
     predictions,
@@ -1563,10 +1588,27 @@ describe("a value in the page's URL", () => {
         linked: "$5",
       });
       expect(f.taken).toEqual([]);
+      expect(f.submitted).toEqual([{ type: "cf-change" }]);
       await f.render(replaces);
+      expect(f.submitted).toEqual([
+        ...replaces ? [{ type: "cf-change", shown: false }] : [],
+        { type: "cf-change", shown: true },
+      ]);
       expect(f.taken).toEqual(["$5"]);
       expect(f.sent).toHaveLength(1);
       expect(f.refusals).toEqual([]);
     });
   }
+});
+
+describe("an event that a person makes", () => {
+  it("passes submit(), also on the server's drawing", async () => {
+    await using f = await page([1], "input", { drawn: "$10" });
+    f.type("Hello");
+    expect(f.submitted).toEqual([{ type: "input" }]);
+    await f.render(false);
+    expect(f.taken).toEqual(["Hello"]);
+    f.type("Hello!");
+    expect(f.submitted).toEqual([{ type: "input" }, { type: "input" }]);
+  });
 });
