@@ -2764,7 +2764,7 @@ impl Bindings for BrowserBindings {
                 }
             }
             Err(error) => {
-                diagnostics::disconnected(&*error);
+                diagnostics::disconnected(&self.roots.space, &*error);
                 delivery.disconnect.push(id);
             }
         }
@@ -3586,7 +3586,7 @@ impl BrowserBindings {
                         }
                     }
                     Err(error) => {
-                        diagnostics::disconnected(&*error);
+                        diagnostics::disconnected(&self.roots.space, &*error);
                         delivery.disconnect.push(id);
                     }
                 }
