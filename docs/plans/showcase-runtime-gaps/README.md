@@ -837,7 +837,11 @@ Run on `main` at `eaf2a5ecd3` with a server and people made for this. The browse
 | labs#11108 | Letters disappear while a person types | **Works** at `f034f2df12`. 32 letters typed quickly into a tab value, three times, on a computer with a load above 200. None was lost |
 | labs#11113 | A reader presses a button that calls another space | **Works** at `f034f2df12`. The person may only read the page's space. The count of the board went from 0 to 1 |
 | labs#11115 | A new instance with a changed field closes the space | **Works** at `f034f2df12`. The event is refused with `unavailable`, the log names the pattern, an open page stays, and the next event is saved |
+| labs#11199 | An address that a person typed opens as a link | **Works** at `e9e0837d5d` ([`retests/typed-link`](cases/retests/typed-link)) from `cf-input` and `<input>`, in a field and in a row, in a private and in a shared space, and for a second person in a shared one. **Not from `cf-message-input`**, because the verifier's list of text controls lacks it. labs#11212 adds it: run this again after that |
 
-All finished showcases also compile at `0c0cebf9be`, and all but Do You Know Anyone at `f034f2df12` (item 28).
+All finished showcases also compile at `0c0cebf9be`, and all 21 entries at `e9e0837d5d`.
 
-SHOW-28, 29 and 33 are small and have no item yet. SHOW-35 has an owner, see above. Whoever takes one adds a line to the status table.
+SHOW-52 is new: the text field of a `cf-message-input` with an `aria-label` has no name for a screen reader. A `cf-input` with the
+same attribute has one (`e9e0837d5d`, [`retests/typed-link`](cases/retests/typed-link)). Five showcases use the message field.
+
+SHOW-28, 29, 33 and 52 are small and have no item yet. SHOW-35 has an owner, see above. Whoever takes one adds a line to the status table.
