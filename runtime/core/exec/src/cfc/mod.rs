@@ -806,7 +806,7 @@ pub use exchange::{reader_fact, records as exchange_records, with_release_reader
 mod parts;
 pub(crate) use parts::cover;
 pub use parts::{
-    PartPolicies, integrity_floor, layers, meets_requirements, tested, unwrap_singleton,
+    PartPolicies, integrity_floor, layers, meets, meets_requirements, tested, unwrap_singleton,
 };
 
 mod sinks;

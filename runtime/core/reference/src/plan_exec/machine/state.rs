@@ -247,7 +247,7 @@ impl Machine<'_, '_, '_> {
         if let Some(requirement) = requirement {
             let tested = self.tested(value)?;
             self.branch_on()?;
-            if !self.meets_requirement(requirement, &tested.label)? {
+            if !self.meets_requirement(requirement, &tested)? {
                 return Err(RunFault::ReadRefused.into());
             }
         }
@@ -282,11 +282,11 @@ impl Machine<'_, '_, '_> {
     }
 
     /// Checks subject-bearing claims against the stored value before any computation.
-    pub(super) fn meets_requirement(&mut self, id: PolicyId, label: &TimedLabel) -> Step<bool> {
+    pub(super) fn meets_requirement(&mut self, id: PolicyId, value: &Datum) -> Step<bool> {
         if let Some(policy) = self.plan.policies.get(&id)
-            && let Some(value) = self.matches_claim(&policy.integrity, label)?
+            && let Some(met) = self.matches_claim(&policy.integrity, &value.tested().label)?
         {
-            return Ok(value);
+            return Ok(met);
         }
         let floor = self
             .environment
@@ -294,7 +294,9 @@ impl Machine<'_, '_, '_> {
             .integrity
             .get(&id)
             .ok_or(RunFault::PolicyUnavailable)?;
-        Ok(self.labels.satisfies_integrity_id(floor, label)?)
+        Ok(self
+            .labels
+            .satisfies_integrity_id(floor, &value.tested().label)?)
     }
 
     fn matches_claim(&mut self, expr: &IntegrityExpr, label: &TimedLabel) -> Step<Option<bool>> {

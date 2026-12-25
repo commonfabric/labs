@@ -6,7 +6,7 @@ use super::{
     AtomParameter, Clearance, LabelDictionary, Refusal, Session, TimedLabel, World, atom_kind, ir,
 };
 use crate::{Datum, Value, runtime::Versioned};
-use commonfabric_core_kernel::{IntegrityPattern, Label};
+use commonfabric_core_kernel::{IntegrityPattern, KernelFault, Label};
 
 type Floors = ir::PlanTable<ir::PolicyId, Vec<IntegrityPattern>>;
 
@@ -97,6 +97,17 @@ pub fn tested(value: &Datum) -> &Datum {
     layers(value).last().unwrap_or(value)
 }
 
+/// Whether `value` meets a requirement for integrity. `undefined` has no evidence
+/// unless its own label has it. `Machine::meets_requirement` decides it inside a
+/// function, for a required value and for `label.meets` alike.
+pub fn meets(
+    labels: &LabelDictionary,
+    floor: &Clearance,
+    value: &Datum,
+) -> Result<bool, KernelFault> {
+    labels.satisfies_integrity_id(floor, &tested(value).label)
+}
+
 /// Gives the values inside an optional value or a union the label of the whole.
 /// The store has one label for a field, and returns it with each value inside.
 /// The fields of a record and the elements of a list keep their labels here.
@@ -126,9 +137,9 @@ pub fn meets_requirements(
     let met = inputs.iter().all(|(id, value)| {
         let required = part.inputs.get(id).and_then(|i| i.requires_integrity);
         required.is_none_or(|policy| {
-            floors.get(&policy).is_some_and(|floor| {
-                labels.satisfies_integrity_id(floor, &tested(value).label) == Ok(true)
-            })
+            floors
+                .get(&policy)
+                .is_some_and(|floor| meets(labels, floor, value) == Ok(true))
         })
     });
     if !met {

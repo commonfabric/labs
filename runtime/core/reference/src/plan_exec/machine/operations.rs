@@ -668,7 +668,7 @@ impl Machine<'_, '_, '_> {
             LabelMeets { value, requirement } => {
                 let value = self.arg(frame, *value)?;
                 let tested = self.tested(&value)?;
-                Value::Bool(self.meets_requirement(*requirement, &tested.label)?)
+                Value::Bool(self.meets_requirement(*requirement, &tested)?)
             }
             BlobType { value } | BlobSize { value } => {
                 let input = self.arg(frame, *value)?;

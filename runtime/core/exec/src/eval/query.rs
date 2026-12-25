@@ -2467,9 +2467,7 @@ impl Read<'_, '_> {
         for layer in cfc::layers(value) {
             self.observe(&layer.label)?;
         }
-        self.labels
-            .satisfies_integrity_id(floor, &cfc::tested(value).label)
-            .map_err(|_| Refusal::Refused)
+        cfc::meets(self.labels, floor, value).map_err(|_| Refusal::Refused)
     }
 
     fn guarded_integrity(

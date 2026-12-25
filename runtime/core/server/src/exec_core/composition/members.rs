@@ -996,8 +996,7 @@ impl Frame {
                     .integrity
                     .get(policy)
                     .ok_or("Missing integrity requirement")?;
-                let tested = commonfabric_core_exec::cfc::tested(&projected.datum);
-                sufficient &= labels.satisfies_integrity_id(floor, &tested.label)?;
+                sufficient &= commonfabric_core_exec::cfc::meets(labels, floor, &projected.datum)?;
             }
             if !sufficient && !options.skip_for_integrity {
                 return Err("Integrity required".into());

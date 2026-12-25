@@ -558,7 +558,7 @@ impl Machine<'_, '_, '_> {
         if let Some(requirement) = requirement {
             let tested = self.tested(value)?;
             self.branch_on()?;
-            if !self.meets_requirement(requirement, &tested.label)? {
+            if !self.meets_requirement(requirement, &tested)? {
                 return Err(Failure::read_refused());
             }
         }
@@ -592,11 +592,12 @@ impl Machine<'_, '_, '_> {
     }
 
     /// Checks subject-bearing claims against the stored value before any computation.
-    pub(super) fn meets_requirement(&mut self, id: PolicyId, label: &TimedLabel) -> Step<bool> {
+    pub(super) fn meets_requirement(&mut self, id: PolicyId, value: &Datum) -> Step<bool> {
         if let Some(policy) = self.plan.policies.get(&id)
-            && let Some(value) = self.matches_claim(&policy.integrity, label)?
+            && let Some(met) =
+                self.matches_claim(&policy.integrity, &crate::cfc::tested(value).label)?
         {
-            return Ok(value);
+            return Ok(met);
         }
         let floor = self
             .environment
@@ -604,7 +605,7 @@ impl Machine<'_, '_, '_> {
             .integrity
             .get(&id)
             .ok_or_else(Failure::policy_unavailable)?;
-        Ok(self.labels.satisfies_integrity_id(floor, label)?)
+        Ok(crate::cfc::meets(self.labels, floor, value)?)
     }
 
     fn matches_claim(&mut self, expr: &IntegrityExpr, label: &TimedLabel) -> Step<Option<bool>> {
