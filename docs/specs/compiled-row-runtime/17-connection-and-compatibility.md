@@ -117,6 +117,10 @@ named features.
   and labels. Indices increase strictly. A first delivery establishes a new
   baseline and carries no references. A receipt replay without its delta
   discards the policy table.
+  With `failed-parts`, the policy of a browser delivery also names the places
+  of sub-patterns that the server could not draw
+  ([CLIENT-41](09-client-and-rendering.md#sub-patterns-in-lists)). For a
+  session without it, those places stay empty.
   With `list-reason`, a page can receive why a list has no rows (VIEW-79). A
   page that does not list it receives the refusal of the whole view instead,
   because a list without rows would look empty. A server that opens a view of

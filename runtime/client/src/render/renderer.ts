@@ -379,9 +379,6 @@ export interface RendererOptions {
   readonly guests?: GuestSession;
   readonly onGuest?: SubmitGuest;
   readonly onEvent?: (event: RenderEvent) => void;
-  readonly onUnavailable?: (
-    change: Extract<Change, { kind: "SlotError" }>,
-  ) => void;
   readonly onRefused?: (refusal: Extract<Change, { kind: "Refused" }>) => void;
   /** Receives rejected writes that waited for a composition, a report or an answer. */
   readonly onDeferredIssue?: (issue: SinkIssue) => void;
@@ -580,12 +577,6 @@ export class Renderer {
     switch (change.kind) {
       case "Mount":
         return this.#mount(change, report);
-      case "SlotError":
-        if (!this.#instance(change.instance)?.slots[change.slot]) {
-          return "unknown-target";
-        }
-        this.#options.onUnavailable?.(change);
-        return;
       case "Minimum": {
         const slot = this.#instance(change.instance)?.slots[change.slot];
         if (!slot?.anchor.parentNode) return "unknown-target";

@@ -392,10 +392,28 @@ fn mixed_members_keep_child_events_through_moves_and_use_only_declared_minimum_t
             integrity: vec![],
         })
         .unwrap();
-    assert!(matches!(
-        refresh(&mut composition, &data, &library, &mut labels),
-        Err(Refusal::Refused)
-    ));
+    // The member that the reader may not see leaves its own place (CLIENT-41).
+    let refused = refresh(&mut composition, &data, &library, &mut labels).unwrap();
+    let [
+        Command::Minimum {
+            parent: cleared,
+            text: None,
+        },
+        Command::Minimum {
+            parent,
+            text: Some(text),
+        },
+    ] = refused.commands.as_slice()
+    else {
+        panic!("{:?}", refused.commands)
+    };
+    assert_eq!(cleared, parent);
+    assert_eq!(
+        *text.value,
+        Value::Text("This item is not available.".into())
+    );
+    let again = refresh(&mut composition, &data, &library, &mut labels).unwrap();
+    assert_eq!(again.commands, []);
 }
 
 #[test]
@@ -510,6 +528,41 @@ fn once_and_per_row_applications_bind_the_site_and_current_owner() {
         })
         .collect::<BTreeSet<_>>();
     assert_eq!(mounted, owners);
+
+    // The viewer may not read what the parts show. A part that fails uses up
+    // the budget of the page as one that is drawn does.
+    let secret = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("another".into())]],
+            integrity: vec![],
+        })
+        .unwrap();
+    for (_, provider) in library.entries.values_mut() {
+        provider.0.existence = secret.clone();
+    }
+    let mut draw = |fuel| {
+        let mut counters = EvalCounters::default();
+        let batch = Composition::default().refresh(
+            &Evaluator::new(
+                &verified,
+                &data,
+                &viewer,
+                &identity,
+                &Default::default(),
+                &Default::default(),
+            ),
+            &request(&verified, viewer.clone()),
+            &library,
+            &mut labels,
+            &mut counters,
+            fuel,
+        );
+        (batch, counters.fuel_used)
+    };
+    let (batch, used) = draw(65536);
+    let failed = |command: &&Command| matches!(command, Command::Minimum { text: Some(_), .. });
+    assert_eq!(batch.unwrap().commands.iter().filter(failed).count(), 3);
+    assert!(matches!(draw(used - 1).0, Err(Refusal::Limit)));
 }
 
 #[test]

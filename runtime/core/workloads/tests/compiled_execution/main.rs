@@ -1317,10 +1317,18 @@ fn mixed_list_requires_certified_titles_and_filters_edited_rows_in_order() {
             ("seen", app.value(Value::Bool(false))),
         ],
     );
-    assert!(matches!(
-        app.try_paint(&mut Default::default()),
-        Err(Refusal::Refused)
-    ));
+    // The row of a note without that proof is not drawn. The other one is.
+    let only_task = |app: &mut Survey| {
+        let page = app.paint(&mut Default::default());
+        assert_eq!(owners(&page), [task.id]);
+        rendered(&page, number(7.));
+        let failed = page.iter().filter(|c| {
+            matches!(c, render::Command::Minimum { text: Some(shown), .. }
+                if *shown.value == text("This item is not available."))
+        });
+        assert_eq!(failed.count(), 1);
+    };
+    only_task(&mut app);
     let title = app.field(note.relation, "title");
     let unrelated = app
         .labels
@@ -1338,10 +1346,7 @@ fn mixed_list_requires_certified_titles_and_filters_edited_rows_in_order() {
         .unwrap()
         .fields
         .insert(title, Datum::new(text("Memo"), unrelated));
-    assert!(matches!(
-        app.try_paint(&mut Default::default()),
-        Err(Refusal::Refused)
-    ));
+    only_task(&mut app);
     app.world
         .rows
         .get_mut(&note)
@@ -4539,14 +4544,19 @@ fn t_lang_24_browser_switches_the_slot_and_restores_only_its_own_session_flag() 
             .collect::<Vec<_>>();
         if n == 3 {
             assert!(mounts.is_empty());
-            assert_eq!(
-                batch
-                    .children
-                    .iter()
-                    .filter(|c| matches!(c, Command::SlotError { .. }))
-                    .count(),
-                3
-            );
+            // Both views show the text. The title is a value, and one that is
+            // not available shows nothing.
+            let failed = text("This item is not available.");
+            let texts = batch.children.iter().filter_map(|c| match c {
+                Command::Minimum { text, .. } => text.as_ref(),
+                _ => None,
+            });
+            assert_eq!(texts.filter(|text| *text.value == failed).count(), 2);
+            let titles = batch.children.iter().filter(|c| {
+                matches!(c, Command::Minimum { text: Some(title), .. }
+                    if (1..5).any(|n| *title.value == text(&format!("Editor{n}"))))
+            });
+            assert_eq!(titles.count(), 0);
             continue;
         }
         assert_eq!(mounts.len(), 2);

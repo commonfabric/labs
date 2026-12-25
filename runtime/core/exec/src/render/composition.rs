@@ -72,9 +72,6 @@ pub trait Snapshot {
 #[derive(Debug, Eq, PartialEq)]
 pub enum Command {
     Render(Change),
-    SlotError {
-        parent: SlotRef,
-    },
     MountSlot {
         instance: u32,
         plan: PlanHash,
@@ -94,9 +91,14 @@ pub struct ComposedBatch {
     pub commands: Vec<Command>,
 }
 
+/// Stands at the position of a child that cannot be drawn (CLIENT-41). The
+/// text is the same for every reason.
+pub(crate) const UNAVAILABLE: &str = "This item is not available.";
+
 #[derive(Clone)]
 struct Child {
-    key: ChildKey,
+    /// A child that cannot be drawn has none.
+    key: Option<ChildKey>,
     root: Option<Rc<Mounted>>,
     minimum: Option<Datum>,
 }
@@ -197,10 +199,10 @@ impl Composition {
     ) -> Result<(&ChildKey, &'a EventBinding, Option<&OutputRow>), Refusal> {
         let (key, mount) = 'find: {
             for child in self.children.values() {
-                if let Some(root) = &child.root
+                if let (Some(key), Some(root)) = (&child.key, &child.root)
                     && let Some(mount) = root.find(&gesture.instance)
                 {
-                    break 'find (&child.key, mount);
+                    break 'find (key, mount);
                 }
             }
             return Err(Refusal::Missing);
@@ -240,7 +242,7 @@ struct Frame<'a> {
     output: ComposedBatch,
 }
 
-impl Frame<'_> {
+impl<'a> Frame<'a> {
     fn paint(
         &mut self,
         source: Source<'_>,
@@ -255,8 +257,10 @@ impl Frame<'_> {
             return Err(Refusal::Limit);
         }
         let start = self.counters.fuel_used;
-        let scene = compose(evaluator, request, self.labels, self.counters, self.fuel)?;
+        let scene = compose(evaluator, request, self.labels, self.counters, self.fuel);
+        // The page goes on after a child that fails, so its fuel counts too.
         self.charge(self.counters.fuel_used - start)?;
+        let scene = scene?;
         let mut batch = RenderBatch::default();
         let root = self.renderer.render(previous, scene, &mut batch)?;
         self.output.templates.append(&mut batch.templates);
@@ -318,7 +322,60 @@ impl Frame<'_> {
         })
     }
 
+    /// Draws a child, or a text in its place if the child fails (CLIENT-41).
+    /// Reaching a limit ends the page, because all its children share one
+    /// budget.
     fn slot(
+        &mut self,
+        source: Source<'_>,
+        address: SlotRef,
+        slot: &Slot,
+        row: Option<&OutputRow>,
+        depth: usize,
+    ) -> Result<(), Refusal> {
+        let (commands, children) = (self.output.commands.len(), self.children.len());
+        match self.draw(source, address.clone(), slot, row, depth) {
+            Err(Refusal::Missing | Refusal::Refused | Refusal::InvalidInput) => {}
+            result => return result,
+        }
+        self.output.commands.truncate(commands);
+        self.children.truncate(children);
+        let old = self.old(&address);
+        // An output that the page reads as a value shows nothing, as any value
+        // that is not available (LANG-92).
+        if let Slot::Application(id, _) = slot {
+            let page = source.evaluator.plan();
+            if page.interface.ref_outputs.contains_key(id) {
+                self.clear(&address, old);
+                return Ok(());
+            }
+        }
+        let text = Datum::new(Value::Text(UNAVAILABLE.into()), self.labels.public());
+        if old.is_none_or(|old| old.key.is_some()) {
+            self.clear(&address, old);
+            self.output.commands.push(Command::Minimum {
+                parent: address.clone(),
+                text: Some(text.clone()),
+            });
+        }
+        let failed = Child {
+            key: None,
+            root: None,
+            minimum: Some(text),
+        };
+        self.children.push((address, failed));
+        Ok(())
+    }
+
+    /// Returns what the last refresh drew at `address`, unless its region has
+    /// changed since.
+    fn old(&self, address: &SlotRef) -> Option<&'a Child> {
+        self.previous
+            .get(address)
+            .filter(|_| !replaced(&self.replaced, &address.instance))
+    }
+
+    fn draw(
         &mut self,
         source: Source<'_>,
         address: SlotRef,
@@ -330,10 +387,7 @@ impl Frame<'_> {
             evaluator, request, ..
         } = source;
         self.charge(1)?;
-        let old = self
-            .previous
-            .get(&address)
-            .filter(|_| !replaced(&self.replaced, &address.instance));
+        let old = self.old(&address);
         let mut inputs = PlanTable::new();
         let key = match slot {
             Slot::Member(_, _, None) => {
@@ -399,10 +453,8 @@ impl Frame<'_> {
                         else {
                             return Err(Refusal::InvalidInput);
                         };
-                        let Some(bound) = evaluator.plan().sub_plans.get(use_id) else {
-                            self.slot_error(&address, old);
-                            return Ok(());
-                        };
+                        let bound = evaluator.plan().sub_plans.get(use_id);
+                        let bound = bound.ok_or(Refusal::Missing)?;
                         target = bound.target.clone();
                         inputs = bindings.clone();
                     }
@@ -417,14 +469,10 @@ impl Frame<'_> {
                     let mut input = *input;
                     if evaluator.plan().interface.ref_sites.contains_key(id) {
                         let SubPlanTarget::Plan { hash } = target else {
-                            self.slot_error(&address, old);
-                            return Ok(());
+                            return Err(Refusal::Missing);
                         };
-                        let Some(mapped) = self.snapshot.slot_input(hash, ExportFieldId(input.0))
-                        else {
-                            self.slot_error(&address, old);
-                            return Ok(());
-                        };
+                        let mapped = self.snapshot.slot_input(hash, ExportFieldId(input.0));
+                        let mapped = mapped.ok_or(Refusal::Missing)?;
                         if let Value::Reference(Reference::Field { row, field, .. }) = &*value.value
                         {
                             let mut datum = evaluator
@@ -439,8 +487,7 @@ impl Frame<'_> {
                         }
                         input = mapped;
                         if inputs.contains_key(&input) {
-                            self.slot_error(&address, old);
-                            return Ok(());
+                            return Err(Refusal::InvalidInput);
                         }
                     }
                     inputs.insert(input, value);
@@ -453,19 +500,12 @@ impl Frame<'_> {
                 }
             }
         };
-        let dynamic = matches!(slot,Slot::Application(id,_) if evaluator.plan().interface.ref_sites.contains_key(id));
         // A position whose child has a failed input shows nothing (LANG-92).
         if inputs.values().any(|value| value.reason().is_some()) {
             self.clear(&address, old);
             return Ok(());
         }
-        let child = match self.snapshot.child(&key, &inputs) {
-            Err(Refusal::Missing | Refusal::Refused | Refusal::InvalidInput) if dynamic => {
-                self.slot_error(&address, old);
-                return Ok(());
-            }
-            result => result?,
-        };
+        let child = self.snapshot.child(&key, &inputs)?;
         let verified = child.installed.verified();
         let plan = verified.executable();
         // A value below what the child requires is a failed input (LABEL-92).
@@ -499,23 +539,17 @@ impl Frame<'_> {
                 }
                 if let SubPlanTarget::Reference { interface } =
                     evaluator.plan().sub_plans[id].target
-                    && if dynamic {
+                    && if evaluator.plan().interface.ref_sites.contains_key(id) {
                         !evaluator.plan().accepts_slot(interface, &verified)
                     } else {
                         !plan.interface.provides.contains_key(&interface)
                     }
                 {
-                    if dynamic {
-                        self.slot_error(&address, old);
-                        return Ok(());
-                    }
                     return Err(Refusal::Refused);
                 }
                 if evaluator.plan().interface.ref_outputs.contains_key(id) {
-                    let Some((view, field)) = evaluator.plan().slot_output(*id, &verified) else {
-                        self.slot_error(&address, old);
-                        return Ok(());
-                    };
+                    let output = evaluator.plan().slot_output(*id, &verified);
+                    let (view, field) = output.ok_or(Refusal::Missing)?;
                     scalar = Some(field);
                     Some(view)
                 } else {
@@ -523,16 +557,12 @@ impl Frame<'_> {
                 }
             }
         };
-        let mut current = Child {
-            key,
-            root: None,
-            minimum: None,
-        };
-        let same = old.filter(|old| old.key == current.key);
+        let same = old.filter(|old| old.key.as_ref() == Some(&key));
+        let (mut root, mut minimum) = (None, None);
         if let ChildKey::Member {
             interface,
             instance,
-        } = current.key
+        } = key
             && view.is_none()
         {
             let contract = evaluator
@@ -573,7 +603,7 @@ impl Frame<'_> {
                     text: Some(text.clone()),
                 });
             }
-            current.minimum = Some(text);
+            minimum = Some(text);
         } else {
             let previous = same.filter(|old| old.minimum.is_none());
             if previous.is_none() {
@@ -650,29 +680,23 @@ impl Frame<'_> {
                     parent: address.clone(),
                     text: Some(text.clone()),
                 });
-                current.minimum = Some(text);
+                minimum = Some(text);
             } else {
-                current.root = self.paint(
+                root = self.paint(
                     Source {
                         evaluator: &eval,
                         request: &sub,
                         inputs: &inputs,
                     },
                     previous.and_then(|old| old.root.as_deref()),
-                    Some((&address, &current.key)),
+                    Some((&address, &key)),
                     depth,
                 )?;
             }
         }
-        self.children.push((address, current));
+        let key = Some(key);
+        self.children.push((address, Child { key, root, minimum }));
         Ok(())
-    }
-
-    fn slot_error(&mut self, address: &SlotRef, previous: Option<&Child>) {
-        self.clear(address, previous);
-        self.output.commands.push(Command::SlotError {
-            parent: address.clone(),
-        });
     }
 
     fn clear(&mut self, address: &SlotRef, previous: Option<&Child>) {
@@ -708,11 +732,16 @@ impl Frame<'_> {
             Binding::Column { field } => row.ok_or(Refusal::Missing)?.field(field)?.clone(),
             Binding::Constant { constant } => evaluator.constant(constant, self.labels)?,
             Binding::Compute { function } => {
-                let (value, used) =
-                    evaluator.computed_capture(function, row, self.labels, self.fuel)?;
-                self.fuel -= used;
-                self.counters.fuel_used += used;
-                return Ok(value);
+                let start = self.counters.fuel_used;
+                let value = evaluator.computed_capture(
+                    function,
+                    row,
+                    self.labels,
+                    self.counters,
+                    self.fuel,
+                );
+                self.charge(self.counters.fuel_used - start)?;
+                return value;
             }
             Binding::FieldRef { row: column, field } => {
                 let source = row.ok_or(Refusal::Missing)?.field(column)?;
@@ -748,8 +777,9 @@ impl Evaluator<'_> {
         function: FunctionId,
         row: Option<&OutputRow>,
         labels: &mut LabelDictionary,
+        counters: &mut EvalCounters,
         fuel: u64,
-    ) -> Result<(Datum, u64), Refusal> {
+    ) -> Result<Datum, Refusal> {
         let mut args = Vec::new();
         if !self.plan().functions[function.0 as usize]
             .body
@@ -768,12 +798,21 @@ impl Evaluator<'_> {
             .inspect_err(|_| {
                 cfc::Cause::ChildInput.refused();
             })?;
-        cfc::event_admitted(&run, self.session.clearance(), labels)?;
+        counters.fuel_used += run.fuel_used;
+        let clearance = self.session.clearance();
+        // A limit ends the page. The viewer learns of it only if they may see
+        // what the function read.
+        if let Err(fault) = &run.result
+            && labels.can_access_id(clearance, &run.fuel_label) == Ok(true)
+        {
+            return Err(cfc::query_fault(fault.fault.clone()));
+        }
+        cfc::event_admitted(&run, clearance, labels)?;
         let value = run.result.map_err(|_| Refusal::Refused)?;
         if !cfc::readable(&value, self.session.clearance(), labels).map_err(|_| Refusal::Refused)? {
             return Err(Refusal::Refused);
         }
-        Ok((value, run.fuel_used))
+        Ok(value)
     }
     /// A local projection can retain explicit presence wrappers that a
     /// delivered row flattens. Give computed bindings the same typed row

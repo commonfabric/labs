@@ -604,12 +604,22 @@ instance of the sub-pattern's template per item.
   `[UI.web]` when present. Its private adapter supplies the row declared
   by the member contract and mounts the presentation with its own fields.
   The adapter is not a public `[UI]` export.
-  An instance that the server cannot draw for this viewer affects only its own
-  place. The rest of the page is drawn, and the place shows a short text. The
-  text is the same whether the instance is missing, refused or failed, and the
-  surrounding pattern cannot read it. The server also draws no instance inside
-  itself, at any depth, and at most 12 levels of instances and sub-patterns.
-  The place where such a chain ends shows the same text.
+  An instance or a sub-pattern (LANG-54, LANG-89) that cannot be drawn for this
+  viewer affects only its own place. The rest of the page is drawn, and the
+  place shows a short text. The text is the same whether an instance is missing,
+  refused or failed, and the surrounding pattern cannot read it. A page cannot
+  draw a sub-pattern with a stored field of its own yet (DATA-36). A browser that
+  draws the parts itself also cannot draw one with a handler that writes a stored
+  field that the page passes to it (LANG-59). An output of a sub-pattern that
+  the page reads as a value shows nothing where the sub-pattern cannot be drawn
+  (LANG-92). In the browser all parts share the page's budget, so reaching a
+  limit there refuses the page. The server gives each part a limit of its own,
+  and a part that reaches it loses only its place. The server's log names the
+  pattern of a sub-pattern that it could not draw. A stored reference to a
+  pattern that its space no longer has shows nothing (DATA-78). The server also
+  draws no instance inside itself, at any depth, and at most 12 levels of
+  instances and sub-patterns. The place where such a chain ends shows the same
+  text.
 
 ### Pending events
 
@@ -1927,7 +1937,7 @@ presence.
 | A widget goes on showing a reader's values after the person signed out | CLIENT-131 | T-CLIENT-35 | |
 | A view builds an image address from row data, and the browser sends it to that host when the view opens | CLIENT-92 | T-CLIENT-26 | |
 | A pattern opens a popover, drives another element, or picks a window through an attribute nobody listed as harmful | CLIENT-134 | T-CLIENT-39 | |
-| One instance in a list is removed or refused, and the whole page that draws the list stops arriving | CLIENT-41 | T-CLIENT-40 | |
+| One instance in a list is removed or refused, or one sub-pattern of a page cannot run, and the whole page stops arriving | CLIENT-41 | T-CLIENT-40, T-CLIENT-42 | |
 | A color or a path computed from row data loads another resource, or shows a value to someone who may not read it | CLIENT-137, CLIENT-62 | T-CLIENT-41 | |
 
 ## Tests
@@ -2406,6 +2416,13 @@ run in a native application in place of a browser.
   value that the viewer may not read is refused in a drawing as it is in a
   style. A region or a list in a drawing that holds an HTML element, a text or a
   child pattern is refused, and so is a shape outside a drawing.
+- **T-CLIENT-42. A part that cannot run.** A page has a sub-pattern with a
+  stored field of its own, one whose button writes a stored field of the page,
+  and one that contains such a sub-pattern, beside sub-patterns that work. One of
+  them stands in each row of a list. The page arrives, and only the places of
+  these sub-patterns show the text of CLIENT-41. The page follows a change of its
+  own state. The same holds if the page can show instances, where the server
+  draws the parts, except that the sub-pattern with the button is drawn there.
 
 ## Interfaces to other modules
 

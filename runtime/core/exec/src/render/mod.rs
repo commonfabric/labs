@@ -699,11 +699,10 @@ pub(crate) fn event_binding<'a>(
 }
 
 mod composition;
-pub(crate) use composition::MountedRoot;
-pub(crate) use composition::replaced;
 pub use composition::{
     ChildKey, ChildSnapshot, Command, ComposedBatch, Composition, SlotRef, Snapshot,
 };
+pub(crate) use composition::{MountedRoot, UNAVAILABLE, replaced};
 
 mod diff;
 pub(crate) use diff::{Mounted, Renderer};

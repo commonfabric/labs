@@ -131,7 +131,7 @@ export const Profile = pattern((s:PatternState<State>,{viewer})=>({
 "#;
 
 /// The text that the pages of these tests can show.
-const SHOWN: [&str; 12] = [
+const SHOWN: [&str; 13] = [
     "Ada",
     "Second",
     "Lovelace",
@@ -144,6 +144,7 @@ const SHOWN: [&str; 12] = [
     "Kept",
     "no motto",
     "counted",
+    "not available",
 ];
 
 /// Sends an event with named arguments to an exported verb, which accepts it.
@@ -397,8 +398,22 @@ impl Tab {
         app: Space,
         lock: &PlanLock,
     ) -> (Self, Vec<u8>) {
+        let features = &["base", "failed-parts"];
+        Self::open_as(server, features, page, app, lock).await
+    }
+
+    /// Opens a page in a browser that understands these features.
+    pub(super) async fn open_as(
+        server: &Server,
+        understands: &[&str],
+        page: &str,
+        app: Space,
+        lock: &PlanLock,
+    ) -> (Self, Vec<u8>) {
         let url = format!("ws://{}/ws", server.addr);
-        let socket = socket::authenticate_url(url, 1).await;
+        let understands = understands.iter().map(|&name| name.into()).collect();
+        let kind = socket::browser();
+        let (socket, _) = socket::open_with_features(url, 1, kind, None, understands).await;
         Self::show(socket, page, app, lock).await
     }
 
@@ -434,8 +449,10 @@ impl Tab {
         render
     }
 
-    /// Waits until the open page has painted each text.
-    pub(super) async fn follow(&mut self, page: &str, mut texts: Vec<&str>) {
+    /// Waits until the open page has painted each text, and returns what it
+    /// painted last.
+    pub(super) async fn follow(&mut self, page: &str, mut texts: Vec<&str>) -> Vec<u8> {
+        let mut render = vec![];
         while !texts.is_empty() {
             let update = self.socket.next();
             let Ok(message) = timeout(std::time::Duration::from_secs(20), update).await else {
@@ -446,9 +463,10 @@ impl Tab {
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                 other => panic!("{page}: {other:?} before a view with {texts:?}"),
             };
-            let render = self.paint(&message);
+            render = self.paint(&message);
             texts.retain(|text| !paints(&render, text));
         }
+        render
     }
 }
 
