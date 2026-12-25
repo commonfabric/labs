@@ -152,7 +152,7 @@ mod tests {
 
     fn vector() -> IndexDef {
         IndexDef::Vector {
-            site: SiteId(1),
+            site: SiteId([1; 32]),
             key: FieldId(9),
             metric: Metric::Cosine,
             filter: None,
