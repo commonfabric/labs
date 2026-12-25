@@ -431,6 +431,18 @@ fn event_reply(id: &[u8], kind: Outcome) -> ServerMessage {
     })
 }
 
+/// The event of a reply that a session still gets when its authority has ended,
+/// and why it was refused. The log has `policy` for an event that the end of a
+/// session refused. No other reply leaves then.
+fn refused_at_end(reply: EventOutcome) -> Option<(Vec<u8>, ReasonClass)> {
+    let Outcome::Refused { reason } = reply.kind else {
+        return None;
+    };
+    let class = reason.class();
+    matches!(class, ReasonClass::ENDED | ReasonClass::Policy)
+        .then_some((reply.client_event_id, class))
+}
+
 /// A session's place in the directory, which it leaves when dropped.
 pub(crate) struct Routing {
     state: Arc<HttpState>,
@@ -1549,10 +1561,7 @@ async fn run(
                     }
                     if let Err(reason) = lease.live() {
                         if let Ok((frame, _)) = FrameMessage::decode_batch(&bytes) {
-                            waiting = frame.outcomes.into_iter().find_map(|reply| {
-                                matches!(reply.kind, Outcome::Refused { reason } if reason.class() == ReasonClass::Policy)
-                                    .then_some(reply.client_event_id)
-                            });
+                            waiting = frame.outcomes.into_iter().find_map(refused_at_end);
                         }
                         return Err(reason.into());
                     }
@@ -1721,7 +1730,7 @@ async fn run(
                             bytes
                         } else {
                             if let Request::View(ClientMessage::Event(event), _) = &request {
-                                waiting = Some(event.client_event_id.clone());
+                                waiting = Some((event.client_event_id.clone(), ReasonClass::ENDED));
                             }
                             lease.live()?;
                             if let Request::View(m,_) = &request {
@@ -1819,21 +1828,16 @@ async fn run(
         let mut ids = waiting.into_iter().collect::<Vec<_>>();
         while let Ok(bytes) = incoming.mailbox.try_recv() {
             if let Ok((ClientMessage::Event(event), _, _)) = ClientMessage::decode_scoped(&bytes) {
-                ids.push(event.client_event_id);
+                ids.push((event.client_event_id, ReasonClass::ENDED));
             }
         }
         while let Ok((bytes, _)) = routing.output.try_recv() {
             if let Ok((frame, _)) = FrameMessage::decode_batch(&bytes) {
-                for reply in frame.outcomes {
-                    if matches!(reply.kind,Outcome::Refused{reason} if reason.class()==ReasonClass::Policy)
-                    {
-                        ids.push(reply.client_event_id);
-                    }
-                }
+                ids.extend(frame.outcomes.into_iter().filter_map(refused_at_end));
             }
         }
-        for id in ids {
-            let mut bytes = event_reply(&id, crate::queue::rejected(ReasonClass::Policy))
+        for (id, class) in ids {
+            let mut bytes = event_reply(&id, crate::queue::rejected(class))
                 .encode()
                 .ok()?;
             seq = seq.checked_add(1)?;
