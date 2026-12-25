@@ -1959,9 +1959,22 @@ export class RowClientHost {
     ) {
       input = encodeMessage({ ...delivery, identifiers: new Uint8Array() });
     }
-    const fragment = codec.encodeDelivery(input, ordinal, mode);
+    let drawn: RenderBatch | undefined;
+    let passed = input;
     if (ordinal === 1n && delivery.kind === "first" && delivery.changes) {
-      this.#apply(codec.decodeChanges(delivery.changes));
+      try {
+        drawn = codec.decodeChanges(delivery.changes);
+      } catch {
+        // The server can know a command that this page does not. Without the
+        // changes the core renders the whole screen itself.
+        passed = encodeMessage({ ...delivery, changes: undefined });
+        const kept = baselineMode.get(input);
+        if (kept) baselineMode.set(passed, kept);
+      }
+    }
+    const fragment = codec.encodeDelivery(passed, ordinal, mode);
+    if (drawn) {
+      this.#apply(drawn);
       this.#drawing = {
         replaced: false,
         checks: [],
