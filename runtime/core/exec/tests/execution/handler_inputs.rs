@@ -215,6 +215,34 @@ impl Case {
         }
     }
 
+    /// Runs the handler over `value` with an instruction that the reference
+    /// does not have.
+    fn run_here(&mut self, value: Datum) -> Result<usize, RunFault> {
+        let verified = verify_plan(&self.plan).unwrap();
+        let viewer = session(&self.labels, "reader", 0);
+        let identity = SpaceIdentity::new(&[7; 32]);
+        let (bindings, authority) = Default::default();
+        let evaluator = Evaluator::new(
+            &verified,
+            &self.world,
+            &viewer,
+            &identity,
+            &bindings,
+            &authority,
+        );
+        let public = self.labels.public();
+        let event = Datum::new(
+            Value::Record([(KEY.0, Datum::new(Value::Int(1), public.clone()))].into()),
+            public,
+        );
+        let run = evaluator
+            .trace_handler(HANDLER, vec![event, value], 1, &mut self.labels, FUEL)
+            .unwrap();
+        run.result
+            .map(|_| run.changes.len())
+            .map_err(|error| error.fault)
+    }
+
     /// Runs the handler over `value` here and in the reference, and returns
     /// the number of changes or the fault.
     fn run(&mut self, value: Datum) -> Result<usize, RunFault> {
@@ -363,6 +391,43 @@ fn a_wish_is_checked_here_only_when_the_instance_binds_it() {
         Err(RunFault::ReadRefused)
     );
     assert_eq!(case.run(Datum::new(Value::Int(3), reviewed)), Ok(1));
+}
+
+/// A handler that asks first can commit without an input that it cannot use.
+#[test]
+fn a_handler_asks_whether_an_input_has_the_required_integrity() {
+    let mut case = Case::with(
+        |_| required(INT),
+        |plan| {
+            let bool = plan_type(plan, TypeDef::Bool);
+            let question = Operation::Library {
+                op: LibraryOpId::UNAVAILABLE,
+                arguments: vec![VALUE],
+                regex: None,
+            };
+            let arm = |instructions| {
+                Box::new(Arm {
+                    arguments: vec![VALUE],
+                    body: Block {
+                        parameters: vec![INT],
+                        result: None,
+                        instructions,
+                        exit: Exit::Yield { value: None },
+                    },
+                })
+            };
+            let branch = Operation::If {
+                condition: NEXT,
+                yes: arm(vec![]),
+                no: arm(vec![negate(ValueId(0))]),
+            };
+            vec![instruction(Some(bool), question), instruction(None, branch)]
+        },
+    );
+    for label in [case.labels.public(), case.reviewed.clone()] {
+        let input = Datum::new(Value::Int(3), label);
+        assert_eq!(case.run_here(input), Ok(1));
+    }
 }
 
 #[test]

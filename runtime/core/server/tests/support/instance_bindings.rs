@@ -7375,6 +7375,51 @@ export const Page=pattern((s:PatternState<State>)=>({send:send(s)}));
     server.stop().await;
 }
 
+/// LABEL-93. A handler and a page can ask first, and go on without a value that
+/// lacks the integrity that they require.
+#[tokio::test]
+async fn a_question_answers_that_a_value_without_its_integrity_is_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let board = r#"
+import {pattern,handler,type AddIntegrity,type Default,type PatternState,type WriteAuthorizedBy} from "@commonfabric/pattern-language";
+type State={score:WriteAuthorizedBy<AddIntegrity<Default<number,3>,"review">,typeof review>};
+const review=handler<{},State>((_,s)=>{s.score=5;});
+export const Page=pattern((s:PatternState<State>)=>({review:review(s), score:s.score}));
+"#;
+    let reader = r#"
+import {pattern,handler,isUnavailable,type Default,type InstanceRef,type PatternState,type RequiresIntegrity,UI} from "@commonfabric/pattern-language";
+type State={
+    board:InstanceRef<{score:RequiresIntegrity<number,["review"]>}>;
+    own:RequiresIntegrity<Default<number,1>,["review"]>;
+    count:Default<number,0>;
+};
+const ask=handler<{},State>((_,s)=>{s.count=isUnavailable(s.board.score) ? 7 : s.board.score;});
+const mine=handler<{},State>((_,s)=>{s.count=isUnavailable(s.own) ? 8 : s.own;});
+export const Page=pattern((s:PatternState<State>)=>({
+    ask:ask(s), mine:mine(s),
+    [UI]:<main><b>{`count ${s.count}`}</b><p>{isUnavailable(s.board.score) ? "not reviewed" : `score ${s.board.score}`}</p></main>
+}));
+"#;
+    let lock = pattern(&mut owner, space, board, 1).await;
+    let board = instance(&mut owner, space, &lock, 2, &[]).await;
+    let page = pattern(&mut owner, space, reader, 3).await;
+    let inputs = [("board", Value::Ref(board.1))];
+    let app = instance(&mut owner, space, &page, 4, &inputs).await;
+    for (n, verb, count) in [(5, "ask", "count 7"), (6, "mine", "count 8")] {
+        invoke_unit(&mut owner, app, verb, n).await;
+        shows(open(&server, 1, app, &page).await, count);
+    }
+    shows(open(&server, 1, app, &page).await, "not reviewed");
+    invoke_unit(&mut owner, board, "review", 7).await;
+    invoke_unit(&mut owner, app, "ask", 8).await;
+    for text in ["count 5", "score 5"] {
+        shows(open(&server, 1, app, &page).await, text);
+    }
+    server.stop().await;
+}
+
 /// LABEL-93. A stored `null` is a value, so it needs the integrity that the
 /// reader requires.
 #[tokio::test]

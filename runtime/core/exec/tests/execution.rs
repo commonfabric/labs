@@ -7061,11 +7061,15 @@ fn a_public_handle_preserves_evidence_only_on_the_certified_member() {
         },
         ty: field(INT),
     };
+    let mut proven = output.clone();
+    proven.name.current = "proven".into();
+    proven.ty.requires_integrity = Some(requirement);
+    let checked = ExportFieldId(export.0 + 1);
     plan.interface.requires.insert(
         interface,
         MinimumInterface {
             inputs: Default::default(),
-            outputs: [(export, output)].into(),
+            outputs: [(export, output), (checked, proven)].into(),
             verbs: Default::default(),
             queries: Default::default(),
             allow_skip: false,
@@ -7082,6 +7086,17 @@ fn a_public_handle_preserves_evidence_only_on_the_certified_member() {
     );
     let meets = body.add(boolean, Operation::LabelMeets { value, requirement });
     let function = body.finish(&mut plan, boolean, meets);
+    let questions = [export, checked].map(|field| {
+        let mut body = PureBody::new(vec![receiver]);
+        let op = LibraryOpId::member(LibraryOpId::MEMBER_UNAVAILABLE, receiver, field);
+        let question = Operation::Library {
+            op: op.unwrap(),
+            arguments: vec![ValueId(0)],
+            regex: None,
+        };
+        let answer = body.add(boolean, question);
+        body.finish(&mut plan, boolean, answer)
+    });
     let verified = verify_plan(&plan).unwrap();
     let mut labels = LabelDictionary::new();
     let viewer = session(&labels, "reader", 0);
@@ -7109,18 +7124,23 @@ fn a_public_handle_preserves_evidence_only_on_the_certified_member() {
     let bindings = BTreeMap::new();
     let writers = BTreeMap::new();
     for (label, expected) in [(certified, true), (labels.public(), false)] {
-        world.member_values.insert(
-            (handle, interface, Some(export)),
-            Datum::new(Value::Int(42), label),
-        );
+        for field in [export, checked] {
+            let slot = (handle, interface, Some(field));
+            let present = Datum::new(Value::Bool(false), label.clone());
+            world.member_unavailable.insert(slot, present);
+            let value = Datum::new(Value::Int(42), label.clone());
+            world.member_values.insert(slot, value);
+        }
         let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
         let arg = Datum::new(Value::Reference(Reference::Handle(handle)), labels.public());
-        let result = evaluator
-            .function(function, vec![arg], &mut labels, 1_000_000)
-            .unwrap()
-            .result
-            .unwrap();
-        assert_eq!(*result.value, Value::Bool(expected));
+        let mut answer = |function| {
+            let run = evaluator.function(function, vec![arg.clone()], &mut labels, 1_000_000);
+            (*run.unwrap().result.unwrap().value).clone()
+        };
+        assert_eq!(answer(function), Value::Bool(expected));
+        // A value without the integrity that its contract requires is not available.
+        let answers = questions.map(&mut answer);
+        assert_eq!(answers, [Value::Bool(false), Value::Bool(!expected)]);
     }
 }
 
