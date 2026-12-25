@@ -502,8 +502,8 @@ pub(crate) struct Render {
     pub positions: Positions,
     pub at: u64,
 
-    /// A press on this delivery can commit until this time. A delivery that
-    /// nothing has replaced gets a later time whenever it is asked for.
+    /// A press on this delivery can commit until this time. There is no end for
+    /// a delivery that nothing has replaced.
     pub until: u64,
 }
 
@@ -592,8 +592,9 @@ impl Renders {
             .binary_search_by_key(&r.render_seq, |d| d.seq)
             .ok()?;
         let Delivery { positions, at, .. } = &deliveries[i];
-        let replaced = deliveries.get(i + 1).map_or(now, |next| next.at);
-        let until = replaced.saturating_add(validity);
+        let until = deliveries
+            .get(i + 1)
+            .map_or(u64::MAX, |next| next.at.saturating_add(validity));
         let mut pos = positions.space.to_le_bytes().to_vec();
         if let Some(user) = positions.user {
             pos.extend(user.to_le_bytes());
@@ -607,7 +608,7 @@ impl Renders {
             && r.path.get(4..8)? == view.to_le_bytes()
             && pos == r.rendered_positions
             && (*at..=until).contains(&now))
-        .then(|| Render {
+        .then_some(Render {
             view: *view,
             positions: *positions,
             at: *at,
@@ -707,15 +708,15 @@ mod tests {
         subscribe(&mut renders);
         deliver(&mut renders, 5, 1000);
         assert_eq!(until(&renders, 5, 999), None);
-        assert_eq!(until(&renders, 5, 1000), Some(1060));
-        assert_eq!(until(&renders, 5, 900_000), Some(900_060));
+        assert_eq!(until(&renders, 5, 1000), Some(u64::MAX));
+        assert_eq!(until(&renders, 5, 900_000), Some(u64::MAX));
         assert_eq!(until(&renders, 6, 1000), None);
 
         // The page can still show a view that a newer one is to replace.
         deliver(&mut renders, 8, 900_000);
         assert_eq!(until(&renders, 5, 900_060), Some(900_060));
         assert_eq!(until(&renders, 5, 900_061), None);
-        assert_eq!(until(&renders, 8, 900_061), Some(900_121));
+        assert_eq!(until(&renders, 8, 900_061), Some(u64::MAX));
     }
 
     #[test]

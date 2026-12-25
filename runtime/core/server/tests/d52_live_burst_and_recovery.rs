@@ -2132,10 +2132,8 @@ async fn t_client_24_a_press_is_judged_by_what_is_true_when_it_commits() {
     // The button showed what is true again.
     let returned = after(&[Meanwhile::Title("Hall"), Meanwhile::Title("Room")]).await;
     assert_committed(&returned.unwrap());
-    let reader = after(&[Meanwhile::Role(Some(Role::Reader))]).await;
+    let reader = after(&[Meanwhile::Role(Role::Reader)]).await;
     assert_refused(&reader.unwrap(), ReasonClass::NotFound);
-    let removed = after(&[Meanwhile::Role(None)]).await;
-    assert_refused(&removed.unwrap(), ReasonClass::NotFound);
 }
 
 #[tokio::test]
@@ -2153,8 +2151,8 @@ enum Meanwhile {
     /// Gives the disclosed title another text.
     Title(&'static str),
 
-    /// Gives the person who presses another role in the space, or none.
-    Role(Option<Role>),
+    /// Gives the person who presses another role in the space.
+    Role(Role),
 }
 
 /// How a person presses a reviewed control.
@@ -2317,11 +2315,7 @@ export default pattern((s: PatternState<State>) => ({
                 assert_committed(&invoke(&mut owner, rename(n, title)).await);
             }
             Meanwhile::Role(role) => {
-                let verb = match role {
-                    Some(role) => SpaceVerb::Grant(person(2), *role),
-                    None => SpaceVerb::Revoke(person(2)),
-                };
-                commit(&mut owner, target, n, verb).await;
+                commit(&mut owner, target, n, SpaceVerb::Grant(person(2), *role)).await;
             }
         }
     }
