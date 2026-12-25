@@ -422,7 +422,9 @@ fn rows_can_share_a_value_computed_from_a_list() {
         let steps = RowSteps::new(&tasks.plan, rule);
         let query = &tasks.plan.queries[&definition.query];
         eprintln!("ZZ {shared} rows {}: {query:#?}", steps.is_some());
-        for f in query.dependencies(&tasks.plan).functions { eprintln!("ZZ {f:?} {:#?}", tasks.plan.functions[f.0 as usize]); }
+        for f in query.dependencies(&tasks.plan).functions {
+            eprintln!("ZZ {f:?} {:#?}", tasks.plan.functions[f.0 as usize]);
+        }
         tasks.insert(1, PUBLIC, "a", None);
         tasks.insert(2, private(), "b", None);
         tasks.insert(3, only_bob(), "c", None);
