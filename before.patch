@@ -1,0 +1,760 @@
+diff --git a/runtime/core/exec/src/runtime/machine/state.rs b/runtime/core/exec/src/runtime/machine/state.rs
+index bfc46606e7..96470962af 100644
+--- a/runtime/core/exec/src/runtime/machine/state.rs
++++ b/runtime/core/exec/src/runtime/machine/state.rs
+@@ -3,7 +3,7 @@
+ use std::rc::Rc;
+ 
+ use commonfabric_core_ir::{
+-    identity::{Cause, Id, mint},
++    identity::{Cause, Id, mint, mint_in_event},
+     plan::*,
+ };
+ use commonfabric_core_kernel::{
+@@ -1641,19 +1641,25 @@ impl Machine<'_, '_, '_> {
+         Ok(())
+     }
+ 
+-    fn next_id(&mut self, site: SiteId) -> Step<(Id, u64)> {
++    fn allocation(&mut self, site: SiteId) -> Step<(Cause<'static>, u64)> {
+         let counter = self.ordinals.entry(site).or_default();
+         let ordinal = *counter;
+         *counter = ordinal.checked_add(1).ok_or_else(Failure::limit)?;
+-        let id = mint(
+-            self.environment.identity,
+-            &Cause::Created {
+-                ingress: self.ingress,
+-                site,
+-                ordinal,
+-            },
+-        );
+-        Ok((id, ordinal))
++        let cause = Cause::Created {
++            ingress: self.ingress,
++            site,
++            ordinal,
++        };
++        Ok((cause, ordinal))
++    }
++
++    /// The public time of the event in whole seconds (SERVER-16).
++    fn event_time(&self) -> Step<i64> {
++        let context = &self.environment.world.context;
++        match context.get(&ContextValue::Time).map(|time| &*time.value) {
++            Some(Value::Time(seconds)) => Ok(*seconds),
++            _ => Err(Failure::policy_unavailable()),
++        }
+     }
+ 
+     // The space key and ingress seed one counter stream across all handlers
+@@ -1661,7 +1667,8 @@ impl Machine<'_, '_, '_> {
+     const RANDOM_SITE: SiteId = SiteId(*b"commonfabric/event-randomness/v1");
+ 
+     pub(super) fn random(&mut self) -> Step<Value> {
+-        let (draw, _) = self.next_id(Self::RANDOM_SITE)?;
++        let (cause, _) = self.allocation(Self::RANDOM_SITE)?;
++        let draw = mint(self.environment.identity, &cause);
+         let bits = u64::from_be_bytes(draw.as_bytes()[..8].try_into().unwrap()) >> 11;
+         Ok(Value::Number(Number::new(
+             bits as f64 / (1u64 << 53) as f64,
+@@ -1672,7 +1679,8 @@ impl Machine<'_, '_, '_> {
+         if site == Self::RANDOM_SITE {
+             return Err(Failure::invalid_plan());
+         }
+-        let (id, ordinal) = self.next_id(site)?;
++        let (cause, ordinal) = self.allocation(site)?;
++        let id = mint_in_event(self.environment.identity, self.event_time()?, &cause);
+         let created = Creation {
+             site,
+             ordinal,
+@@ -1685,8 +1693,9 @@ impl Machine<'_, '_, '_> {
+     pub(super) fn occurrence(&mut self, collection: Id) -> Step<Datum> {
+         let ordinal = self.occurrence_ordinal;
+         self.occurrence_ordinal = ordinal.checked_add(1).ok_or_else(Failure::limit)?;
+-        let id = mint(
++        let id = mint_in_event(
+             self.environment.identity,
++            self.event_time()?,
+             &Cause::Occurrence {
+                 collection,
+                 ingress: self.ingress,
+diff --git a/runtime/core/exec/tests/execution.rs b/runtime/core/exec/tests/execution.rs
+index 16032e2992..746b67dce4 100644
+--- a/runtime/core/exec/tests/execution.rs
++++ b/runtime/core/exec/tests/execution.rs
+@@ -10,7 +10,7 @@ use commonfabric_core_exec::{
+     subs::{Delta, FrameSnapshot, Subscription, SubscriptionManager, ViewWindow},
+ };
+ use commonfabric_core_ir::{
+-    identity::{Cause, SpaceIdentity, mint},
++    identity::{Cause, SpaceIdentity, mint, mint_in_event},
+     plan::*,
+ };
+ use commonfabric_core_kernel::{
+@@ -21,7 +21,10 @@ use commonfabric_core_reference::plan_exec::{
+ };
+ 
+ fn oracle_world(world: &World) -> oracle::World {
++    let public = LabelDictionary::new().public();
++    let time = oracle::Datum::new(oracle::Value::Time(0), public);
+     let mut result = oracle::World {
++        context: [(ContextValue::Time, time)].into(),
+         existence: BTreeMap::clone(&world.existence),
+         policies: world
+             .policies
+@@ -2015,6 +2018,48 @@ fn generated_integer_functions_and_staged_identity_match_the_oracle() {
+     }
+ }
+ 
++// DATA-17. The store keeps rows in the order of their identifiers.
++#[test]
++fn the_rows_of_an_event_follow_those_of_an_earlier_second() {
++    use commonfabric_core_exec::runtime::{self, Staged};
++
++    let plan = fixture();
++    let verified = verify_plan(&plan).unwrap();
++    let mut labels = LabelDictionary::new();
++    let world = world(&labels);
++    let identity = SpaceIdentity::new(&[42; 32]);
++    let mut ids = Vec::new();
++    for time in 1_790_000_000..1_790_000_032 {
++        let viewer = Session::authenticated(
++            "reader".into(),
++            labels.public(),
++            Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default()),
++            vec![0],
++            vec![],
++            time,
++        );
++        let (bindings, writers) = Default::default();
++        let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
++        let key = Datum::new(Value::Int(1), labels.public());
++        let event = Datum::new(Value::Record([(KEY.0, key)].into()), labels.public());
++        let ingress = u64::MAX - time as u64;
++        let run = evaluator.run_handler(HANDLER, vec![event], ingress, &mut labels, 64);
++        let changes = run.unwrap().changes;
++        let [
++            Staged {
++                change: runtime::Change::Create(row, _),
++                ..
++            },
++        ] = changes.as_slice()
++        else {
++            panic!("{changes:?}")
++        };
++        assert_eq!(row.id.as_bytes()[..5], time.to_be_bytes()[3..]);
++        ids.push(row.id);
++    }
++    assert!(ids.is_sorted());
++}
++
+ fn request(verified: &commonfabric_core_exec::VerifiedPlan, viewer: Session) -> Subscription {
+     Subscription {
+         space: vec![1],
+@@ -3234,6 +3279,55 @@ fn predicted_owner_uses_site_and_ordinal_and_only_its_own_answer_refuses_an_even
+     }
+ }
+ 
++// DATA-17. The browser cannot compute the server's identifiers, whatever the
++// time. It names its row by its own key and the time of the click, and the
++// receipt replaces that name.
++#[test]
++fn a_row_predicted_in_one_second_takes_the_identifier_of_a_commit_in_the_next() {
++    let mut plan = fixture();
++    scan_template(&mut plan, REL, ROW);
++    let mut first = baseline(&plan);
++    first.rows.clear();
++    let mut core = BrowserCore::default();
++    core.first(first).unwrap();
++    let [Change::Mount { instance, .. }] = core.tick(1_000.).unwrap().changes[..] else {
++        panic!()
++    };
++    let create = core.submit(click(instance), 1_900.).unwrap().event.unwrap();
++    // A repaint in the next second runs the prediction again.
++    core.tick(2_100.).unwrap();
++    let follow = core.submit(click(instance), 2_100.).unwrap().event.unwrap();
++    let (&predicted, cause) = follow.causes.iter().next().unwrap();
++    assert_eq!(cause.event, create.id);
++    assert_eq!(predicted.as_bytes()[..5], [0, 0, 0, 0, 1]);
++    assert_eq!(follow.owning_row, Some(*predicted.as_bytes()));
++
++    let site = SiteId([3; 32]);
++    let server = SpaceIdentity::new(&[9; 32]);
++    let created = Cause::Created {
++        ingress: 12,
++        site,
++        ordinal: 0,
++    };
++    let stored = *mint_in_event(&server, 2, &created).as_bytes();
++    let mut row = confirmed(2, 2);
++    row.row.id = stored;
++    let mut commit = settled(2, create.id.clone(), Outcome::Committed);
++    commit.settlements[0].allocations.push(Allocation {
++        site,
++        ordinal: 0,
++        confirmed: stored,
++    });
++    commit.deltas = delta(2, vec![RowEdit::Put(Box::new(row))]).deltas;
++    core.frame(commit).unwrap();
++    let batch = core.tick(2_200.).unwrap();
++    let refused = |change: &Change| matches!(change, Change::Refused { .. });
++    assert!(!batch.changes.iter().any(refused), "{batch:?}");
++    let next = core.submit(click(instance), 2_300.).unwrap().event.unwrap();
++    assert_eq!(next.owning_row, Some(stored));
++    assert!(!next.dependencies.contains(&create.id));
++}
++
+ #[test]
+ fn mixed_scope_commits_finalize_session_rows_and_refusals_discard_them() {
+     let mut plan = fixture();
+diff --git a/runtime/core/exec/tests/execution/authorship.rs b/runtime/core/exec/tests/execution/authorship.rs
+index 290b0f460d..013d862c9c 100644
+--- a/runtime/core/exec/tests/execution/authorship.rs
++++ b/runtime/core/exec/tests/execution/authorship.rs
+@@ -2393,10 +2393,14 @@ fn reference_and_runtime_agree_on_session_and_engine_authorship() {
+             (oracle::Destination::Field(RECORDS, KEY), write),
+         ]
+         .into(),
+-        context: [(
+-            ContextValue::Principal,
+-            oracle::Datum::new(oracle::Value::Principal("requester".into()), public.clone()),
+-        )]
++        context: [
++            (
++                ContextValue::Principal,
++                oracle::Value::Principal("requester".into()),
++            ),
++            (ContextValue::Time, oracle::Value::Time(0)),
++        ]
++        .map(|(key, value)| (key, oracle::Datum::new(value, public.clone())))
+         .into(),
+         ..Default::default()
+     };
+diff --git a/runtime/core/exec/tests/execution/handler_admission.rs b/runtime/core/exec/tests/execution/handler_admission.rs
+index 96c3b2b39a..7752a947b5 100644
+--- a/runtime/core/exec/tests/execution/handler_admission.rs
++++ b/runtime/core/exec/tests/execution/handler_admission.rs
+@@ -7,7 +7,7 @@ use commonfabric_core_compiler::{
+     Diagnostic, PlanLock, Severity,
+     flow::{Decision, Verdict},
+ };
+-use commonfabric_core_exec::runtime::RunFault;
++use commonfabric_core_exec::runtime::{self, RunFault, Staged};
+ use commonfabric_core_ir::identity::Id;
+ use commonfabric_core_verify::{InstalledPlan, PlanRejection};
+ 
+@@ -105,8 +105,9 @@ const run = handler<void, State>((_, s) => { BODY });"#;
+         self.check(OPEN_ONE, true, one);
+     }
+ 
++    /// Runs the event twice, which must give the same, and returns its changes.
+     #[track_caller]
+-    fn check(&self, input: Observation, private: bool, expected: Expected) {
++    fn check(&self, input: Observation, private: bool, expected: Expected) -> Vec<Staged> {
+         let verified = self.installed.verified();
+         let plan = verified.executable();
+         let (&handler, def) = plan.handlers.iter().next().unwrap();
+@@ -224,6 +225,7 @@ const run = handler<void, State>((_, s) => { BODY });"#;
+                 );
+             }
+         }
++        run.changes
+     }
+ }
+ 
+@@ -877,3 +879,26 @@ const run = handler<void, State>((_, s) => {{ {body} }});"
+         check_jump_of(handler("s.visible = pick(s);", &pick), &body, false);
+     }
+ }
++
++#[test]
++fn an_event_draws_different_random_numbers_and_the_same_ones_again() {
++    let handler = Handler::new(
++        "
++type State = { gate: boolean; visible: number; target: number };
++const run = handler<void, State>((_, s, ctx) => { s.visible = ctx.random(); s.target = ctx.random(); });",
++    );
++    let changes = handler.check(CLOSED, false, PublicWrites(2));
++    let draws = changes.iter().map(|staged| match &staged.change {
++        runtime::Change::Set(_, _, value) => match *value.value {
++            Value::Number(number) => f64::from_bits(number.bits()),
++            _ => panic!("{value:?}"),
++        },
++        change => panic!("{change:?}"),
++    });
++    let draws: Vec<f64> = draws.collect();
++    assert!(
++        draws.iter().all(|draw| (0. ..1.).contains(draw)),
++        "{draws:?}"
++    );
++    assert_ne!(draws[0], draws[1]);
++}
+diff --git a/runtime/core/ir/README.md b/runtime/core/ir/README.md
+index da6a3a36e7..3dfcb49f6d 100644
+--- a/runtime/core/ir/README.md
++++ b/runtime/core/ir/README.md
+@@ -203,7 +203,9 @@ which the host reads independently of the template root.
+ ## Row identities
+ 
+ The [identity codec and test vectors](vectors/identity/README.md) describe the
+-`cfrow1:` format and its one HMAC-SHA-256 minting entry point. The plan hash
++`cfrow1:` format and its two HMAC-SHA-256 minting entry points. `mint_in_event`
++is for what a handler creates while it runs, and `mint` is for every identity
++that the runtime computes again later from the same cause. The plan hash
+ identifies executable plan content. A minted row identity identifies a cause
+ within one space.
+ 
+diff --git a/runtime/core/ir/src/identity/mod.rs b/runtime/core/ir/src/identity/mod.rs
+index 5551eb01f0..e5066e5115 100644
+--- a/runtime/core/ir/src/identity/mod.rs
++++ b/runtime/core/ir/src/identity/mod.rs
+@@ -6,19 +6,23 @@ use hmac::{Hmac, Mac};
+ use sha2::Sha256;
+ 
+ const DOMAIN: &[u8] = b"cf-row-identity/v1\0";
++const EVENT_DOMAIN: &[u8] = b"cf-row-identity/v2\0";
++/// The bytes of an event's time in whole seconds. They last for 34,000 years.
++const TIME_BYTES: usize = 5;
+ const TEXT_TAG: &str = "cfrow1:";
+ 
+-/// An opaque, version 1 row identity. Comparison orders its digest bytes.
++/// An opaque row identity in the version 1 text form. Comparison orders its
++/// bytes, which puts identities that begin with an earlier time first.
+ #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+ pub struct Id([u8; 32]);
+ 
+ impl Id {
+-    /// Decodes a version 1 digest from a binary row identity field.
++    /// Decodes an identity from a binary row identity field.
+     pub fn from_bytes(bytes: [u8; 32]) -> Self {
+         Self(bytes)
+     }
+ 
+-    /// Returns the stored digest bytes without their text version prefix.
++    /// Returns the stored bytes without their text version prefix.
+     pub fn as_bytes(&self) -> &[u8; 32] {
+         &self.0
+     }
+@@ -143,11 +147,6 @@ impl SpaceIdentity {
+         Self(Hmac::new_from_slice(secret).expect("HMAC accepts every 32-byte key"))
+     }
+ 
+-    /// Checks an opaque identifier against its canonical cause.
+-    pub fn verifies(&self, cause: &Cause<'_>, id: &Id) -> bool {
+-        self.mac(cause).verify_slice(id.as_bytes()).is_ok()
+-    }
+-
+     /// Domain-separated authentication for the host's canonical upload record.
+     pub fn upload_code(&self, record: &[u8]) -> Hmac<Sha256> {
+         let mut code = self.0.clone();
+@@ -158,6 +157,7 @@ impl SpaceIdentity {
+ 
+     fn mac(&self, cause: &Cause<'_>) -> Hmac<Sha256> {
+         let mut hash = self.0.clone();
++        hash.update(DOMAIN);
+         encode(cause, |bytes| hash.update(bytes));
+         hash
+     }
+@@ -186,8 +186,24 @@ pub fn mint(space: &SpaceIdentity, cause: &Cause<'_>) -> Id {
+     Id(space.mac(cause).finalize().into_bytes().into())
+ }
+ 
++/// Mints an identifier for a row, an instance or an occurrence that a handler
++/// creates. It begins with the event's time in whole seconds, so a table in the
++/// order of identifiers adds the rows of new events in one place (DATA-17).
++/// The keyed hash of the time and the cause fills the other 27 bytes.
++pub fn mint_in_event(space: &SpaceIdentity, seconds: i64, cause: &Cause<'_>) -> Id {
++    let seconds = seconds.clamp(0, (1 << (8 * TIME_BYTES)) - 1).to_be_bytes();
++    let time = &seconds[seconds.len() - TIME_BYTES..];
++    let mut hash = space.0.clone();
++    hash.update(EVENT_DOMAIN);
++    hash.update(time);
++    encode(cause, |bytes| hash.update(bytes));
++    let mut id = [0; 32];
++    id[..TIME_BYTES].copy_from_slice(time);
++    id[TIME_BYTES..].copy_from_slice(&hash.finalize().into_bytes()[..32 - TIME_BYTES]);
++    Id(id)
++}
++
+ fn encode(cause: &Cause<'_>, mut out: impl FnMut(&[u8])) {
+-    out(DOMAIN);
+     match cause {
+         Cause::Created {
+             ingress,
+diff --git a/runtime/core/ir/src/identity/tests.rs b/runtime/core/ir/src/identity/tests.rs
+index 0d401b9fa6..7ad902b75d 100644
+--- a/runtime/core/ir/src/identity/tests.rs
++++ b/runtime/core/ir/src/identity/tests.rs
+@@ -198,18 +198,60 @@ fn matches_independent_canonical_cause_and_digest_vectors() {
+     let mut distinct_ids = std::collections::BTreeSet::new();
+     for ((name, cause), fixture) in cases.into_iter().zip(expected) {
+         assert_eq!(fixture["name"], name);
+-        let mut message = Vec::new();
++        let mut message = DOMAIN.to_vec();
+         encode(&cause, |bytes| message.extend_from_slice(bytes));
+         assert_eq!(fixture["messageHex"], hex(&message), "{name} cause");
+         let id = mint(&space, &cause);
+         assert_eq!(fixture["id"], id.to_string(), "{name} digest");
+         assert_eq!(fixture["id"].as_str().unwrap().parse(), Ok(id));
+-        assert!(space.verifies(&cause, &id));
+-        assert!(!SpaceIdentity::new(&[0xff; 32]).verifies(&cause, &id));
++        assert_ne!(mint(&SpaceIdentity::new(&[0xff; 32]), &cause), id);
+         assert!(distinct_ids.insert(id), "{name} overlaps a different cause");
+     }
+ }
+ 
++// DATA-17, DATA-20. The time that starts the identifier is also hashed.
++#[test]
++fn matches_independent_vectors_of_what_an_event_creates() {
++    let fixtures: Value =
++        serde_json::from_str(include_str!("../../vectors/identity/event.json")).unwrap();
++    let space = SpaceIdentity::new(&std::array::from_fn(|i| i as u8));
++    let created = |ingress, ordinal| Cause::Created {
++        ingress,
++        site: SiteId([0xa0; 32]),
++        ordinal,
++    };
++    let occurrence = Cause::Occurrence {
++        collection: Id([0x11; 32]),
++        ingress: 12,
++        ordinal: 1,
++    };
++    let causes = [
++        created(12, 1),
++        created(12, 2),
++        created(13, 1),
++        created(12, 1),
++        created(12, 1),
++        occurrence,
++    ];
++    let expected = fixtures["cases"].as_array().unwrap();
++    assert_eq!(causes.len(), expected.len());
++    let mut ids = std::collections::BTreeSet::new();
++    for (cause, fixture) in causes.iter().zip(expected) {
++        let seconds = fixture["seconds"].as_i64().unwrap();
++        let time = seconds.clamp(0, (1 << 40) - 1).to_be_bytes();
++        let mut message = [EVENT_DOMAIN, &time[3..]].concat();
++        encode(cause, |bytes| message.extend_from_slice(bytes));
++        assert_eq!(fixture["messageHex"], hex(&message), "{}", fixture["name"]);
++        let id = mint_in_event(&space, seconds, cause);
++        assert_eq!(fixture["id"], id.to_string(), "{}", fixture["name"]);
++        assert_eq!(fixture["id"].as_str().unwrap().parse(), Ok(id));
++        assert_ne!(id, mint(&space, cause));
++        assert!(ids.insert(id));
++    }
++    let id = |seconds, ordinal| mint_in_event(&space, seconds, &created(12, ordinal));
++    assert!((0..64).all(|n| id(1_790_000_000, n) < id(1_790_000_001, 64 - n)));
++}
++
+ #[test]
+ fn repeats_an_event_cause_under_the_same_space_key() {
+     let cause = Cause::Created {
+@@ -334,3 +376,52 @@ fn the_bytes_of_a_key_begin_with_those_of_no_other_key() {
+         key_bytes(&IdentityKey::Number(-0.))
+     );
+ }
++
++/// Another value would give every person a new, empty Home.
++#[test]
++fn a_home_is_found_by_the_principal_alone() {
++    assert_eq!(
++        hex(&home_space("did:key:alice")),
++        "4e353d1b98e1bec7797ea4b9d0201390b6f5712bacbb5bd7e44689b32e5dbd3d"
++    );
++}
++
++#[test]
++fn a_repeated_input_of_a_union_differs_by_union_branch_and_input() {
++    let space = SpaceIdentity::new(&[7; 32]);
++    let row = Id([0x11; 32]);
++    let id = union_duplicate(&space, 1, row, 1);
++    assert_eq!(id, union_duplicate(&space, 1, row, 1));
++    for other in [
++        row,
++        union_duplicate(&space, 2, row, 1),
++        union_duplicate(&space, 1, row, 2),
++        union_duplicate(&space, 1, Id([0x22; 32]), 1),
++        union_duplicate(&SpaceIdentity::new(&[8; 32]), 1, row, 1),
++    ] {
++        assert_ne!(id, other);
++    }
++}
++
++#[test]
++fn an_upload_code_holds_for_one_record_in_one_space() {
++    let space = SpaceIdentity::new(&[7; 32]);
++    let code = space.upload_code(b"record").finalize().into_bytes();
++    let accepts = |space: &SpaceIdentity, record: &[u8]| {
++        space.upload_code(record).verify_slice(&code).is_ok()
++    };
++    assert!(accepts(&space, b"record"));
++    assert!(!accepts(&space, b"other"));
++    assert!(!accepts(&SpaceIdentity::new(&[8; 32]), b"record"));
++}
++
++#[test]
++fn a_decimal_zero_has_one_encoding() {
++    let zero = |scale| {
++        key_bytes(&IdentityKey::Decimal {
++            coefficient: 0,
++            scale,
++        })
++    };
++    assert_eq!(zero(0), zero(4));
++}
+diff --git a/runtime/core/ir/vectors/identity/README.md b/runtime/core/ir/vectors/identity/README.md
+index db3aa51587..e684cff646 100644
+--- a/runtime/core/ir/vectors/identity/README.md
++++ b/runtime/core/ir/vectors/identity/README.md
+@@ -1,12 +1,21 @@
+-# Version 1 compiled-row identities
++# Compiled-row identities
+ 
+ DATA-17 through DATA-22 define the cause categories and the boundary for space
+-secrets. The HMAC-SHA-256 recipe uses a 32-byte space secret and its full
+-32-byte result. The text form is `cfrow1:` followed by exactly 64 lowercase
+-hexadecimal digits. Parsing recognizes the form only. A caller still has to
+-resolve the identity under the viewer's authority to obtain a reference.
++secrets. The HMAC-SHA-256 recipe uses a 32-byte space secret. The text form of
++every identity is `cfrow1:` followed by exactly 64 lowercase hexadecimal digits.
++Parsing recognizes the form only. A caller still has to resolve the identity
++under the viewer's authority to obtain a reference.
++
++The HMAC message starts with the ASCII bytes `cf-row-identity/v1` and one NUL,
++and the identity is its full 32-byte result.
++
++A row, an instance or an occurrence that a handler creates uses version 2
++instead. Its message starts with `cf-row-identity/v2` and one NUL. Then comes
++the time of the event in whole seconds, as an unsigned 40-bit big-endian
++integer, and then the cause. A time before 1970 counts as zero, and a time past
++the largest 40-bit integer as that integer. The identity is those five bytes of
++time, followed by the first 27 bytes of the HMAC result.
+ 
+-The HMAC message starts with the ASCII bytes `cf-row-identity/v1` and one NUL.
+ Each cause starts with a discriminant byte.
+ 
+ | Byte | Cause                   | Fields in order                       |
+@@ -46,8 +55,9 @@ Applications use the Created cause with their own permanent site. Per-row and
+ nested state use the State cause with the opaque identity of the owner. Tuple
+ keys may nest. Each level has its own count.
+ 
+-The vector file records one synthetic key, exact input messages and expected
+-identifiers calculated independently using Python's HMAC implementation. Rust
+-checks those bytes and digests in the native and WebAssembly builds. Runtime
+-provisioning of space secrets, durable ingress assignment, and allocation
+-ordinals are separate from this codec.
++The vector files record one synthetic key, exact input messages and expected
++identifiers calculated independently using Python's HMAC implementation.
++`v1.json` covers version 1 and `event.json` covers version 2. Rust checks those
++bytes and digests in the native and WebAssembly builds. Runtime provisioning of
++space secrets, durable ingress assignment, and allocation ordinals are separate
++from this codec.
+diff --git a/runtime/core/ir/vectors/identity/event.json b/runtime/core/ir/vectors/identity/event.json
+new file mode 100644
+index 0000000000..15f7eda87c
+--- /dev/null
++++ b/runtime/core/ir/vectors/identity/event.json
+@@ -0,0 +1,41 @@
++{
++  "secretHex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
++  "cases": [
++    {
++      "name": "created",
++      "seconds": 1790000000,
++      "messageHex": "63662d726f772d6964656e746974792f763200006ab13b8000000000000000000ca0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a00000000000000001",
++      "id": "cfrow1:006ab13b800f62cba68d96a093fe12a27509667e4c3637801f1ae0f926c6a5d2"
++    },
++    {
++      "name": "created-next-ordinal",
++      "seconds": 1790000000,
++      "messageHex": "63662d726f772d6964656e746974792f763200006ab13b8000000000000000000ca0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a00000000000000002",
++      "id": "cfrow1:006ab13b80e961236d1123c870d9b4d31b015bf1cbb2db86800e5b7d21808217"
++    },
++    {
++      "name": "created-next-second",
++      "seconds": 1790000001,
++      "messageHex": "63662d726f772d6964656e746974792f763200006ab13b8100000000000000000da0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a00000000000000001",
++      "id": "cfrow1:006ab13b81bd55078f9906c1e390bc2533c982a92aed09507a28b408de9a0207"
++    },
++    {
++      "name": "created-before-the-epoch",
++      "seconds": -1,
++      "messageHex": "63662d726f772d6964656e746974792f763200000000000000000000000000000ca0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a00000000000000001",
++      "id": "cfrow1:00000000008402544cc49ff7770d5264449b0caff69b081a0de28c13d0d32787"
++    },
++    {
++      "name": "created-after-the-last-second",
++      "seconds": 1099511627776,
++      "messageHex": "63662d726f772d6964656e746974792f763200ffffffffff00000000000000000ca0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a00000000000000001",
++      "id": "cfrow1:ffffffffff4e08d49c949130f4a464f98c6bd49129f9d02cbb292d72e74ad445"
++    },
++    {
++      "name": "occurrence",
++      "seconds": 1790000000,
++      "messageHex": "63662d726f772d6964656e746974792f763200006ab13b80021111111111111111111111111111111111111111111111111111111111111111000000000000000c0000000000000001",
++      "id": "cfrow1:006ab13b80bdebe188a1c71b750ebd03f8e587a2834929666f6404637bcd076a"
++    }
++  ]
++}
+diff --git a/runtime/core/reference/src/plan_exec/machine/state.rs b/runtime/core/reference/src/plan_exec/machine/state.rs
+index f693531859..7520cc863e 100644
+--- a/runtime/core/reference/src/plan_exec/machine/state.rs
++++ b/runtime/core/reference/src/plan_exec/machine/state.rs
+@@ -1,7 +1,7 @@
+ //! Read-your-writes rows and kernel-checked staging.
+ 
+ use commonfabric_core_ir::{
+-    identity::{Cause, Id, mint},
++    identity::{Cause, Id, mint_in_event},
+     plan::*,
+ };
+ use commonfabric_core_kernel::{
+@@ -949,10 +949,21 @@ impl Machine<'_, '_, '_> {
+         Ok(())
+     }
+ 
++    /// The public time of the event in whole seconds (SERVER-16).
++    fn event_time(&self) -> Step<i64> {
++        let context = &self.environment.world.context;
++        match context.get(&ContextValue::Time).map(|time| &*time.value) {
++            Some(Value::Time(seconds)) => Ok(*seconds),
++            _ => Err(RunFault::PolicyUnavailable.into()),
++        }
++    }
++
+     pub(super) fn created_id(&mut self, site: SiteId) -> Step<Id> {
++        let time = self.event_time()?;
+         let ordinal = self.ordinals.entry(site).or_default();
+-        let id = mint(
++        let id = mint_in_event(
+             self.environment.identity,
++            time,
+             &Cause::Created {
+                 ingress: self.environment.ingress,
+                 site,
+@@ -966,8 +977,10 @@ impl Machine<'_, '_, '_> {
+     pub(super) fn occurrence(&mut self, collection: Id) -> Step<Datum> {
+         let ordinal = self.occurrence_ordinal;
+         self.occurrence_ordinal = ordinal.checked_add(1).ok_or(RunFault::ResourceLimit)?;
+-        let id = mint(
++        let time = self.event_time()?;
++        let id = mint_in_event(
+             self.environment.identity,
++            time,
+             &Cause::Occurrence {
+                 collection,
+                 ingress: self.environment.ingress,
+diff --git a/runtime/core/reference/src/plan_exec/tests.rs b/runtime/core/reference/src/plan_exec/tests.rs
+index bd45293610..6ed5783823 100644
+--- a/runtime/core/reference/src/plan_exec/tests.rs
++++ b/runtime/core/reference/src/plan_exec/tests.rs
+@@ -332,6 +332,10 @@ impl Fixture {
+             ),
+         };
+         let world = World {
++            context: BTreeMap::from([(
++                ContextValue::Time,
++                Datum::new(Value::Time(0), public.clone()),
++            )]),
+             existence: BTreeMap::from([(RELATION, public.clone())]),
+             field_labels: BTreeMap::from([((RELATION, FIELD), public.clone())]),
+             destinations: [
+@@ -2387,6 +2391,12 @@ fn collection_append_and_insert_keep_nested_null() {
+             assert_eq!((fields.len(), items.len()), (1, 1));
+             assert_eq!(*items[0].value, leaf);
+         }
++        // The identifier of the new entry begins with the event's time (DATA-17).
++        fixture.world.context.clear();
++        let entry = fixture.public(Value::Int(9));
++        let args = vec![collection.clone(), entry, collection];
++        let run = fixture.run(&plan, handler, args, 256);
++        assert_eq!(run.result.unwrap_err().fault, RunFault::PolicyUnavailable);
+     }
+ }
+ 
+diff --git a/runtime/core/store/tests/sequencer.rs b/runtime/core/store/tests/sequencer.rs
+index 0f147f4672..f5f65a21d8 100644
+--- a/runtime/core/store/tests/sequencer.rs
++++ b/runtime/core/store/tests/sequencer.rs
+@@ -2959,7 +2959,7 @@ fn opening_a_legacy_space_rebuilds_large_files_and_retains_index_blob_ownership(
+         .unwrap();
+     drop(legacy);
+     let mut store = Store::open(&path).unwrap();
+-    assert!(store.space_identity().unwrap().verifies(&cause, &identity));
++    assert_eq!(mint(&store.space_identity().unwrap(), &cause), identity);
+     let migrated = record(&store, 0, 2);
+     assert_eq!(migrated.header.partition_positions[&7], 2);
+     assert_eq!(migrated, deletion);
+diff --git a/runtime/core/workloads/lunch_poll/tests/reference.rs b/runtime/core/workloads/lunch_poll/tests/reference.rs
+index 71077ca306..f48d2ad92e 100644
+--- a/runtime/core/workloads/lunch_poll/tests/reference.rs
++++ b/runtime/core/workloads/lunch_poll/tests/reference.rs
+@@ -1063,10 +1063,11 @@ fn run_cast(
+     .map(|(field, value)| (field.0, Datum::new(value, source.clone())))
+     .collect();
+     let issuer = machine.datum(Value::Principal(string(&profile_id(viewer).to_string())));
+-    machine
+-        .world
+-        .context
+-        .insert(ContextValue::Principal, issuer.clone());
++    let time = machine.datum(Value::Time(request.at));
++    machine.world.context.extend([
++        (ContextValue::Principal, issuer.clone()),
++        (ContextValue::Time, time),
++    ]);
+     fields.insert(ISSUER.0, issuer);
+     fields.insert(VOTER.0, machine.link(PROFILES, profile_id(viewer)));
+     fields.insert(JOINED.0, machine.datum(Value::Bool(joined)));
+diff --git a/runtime/core/workloads/src/pattern_test/execution.rs b/runtime/core/workloads/src/pattern_test/execution.rs
+index 05ec34af04..c2efead13f 100644
+--- a/runtime/core/workloads/src/pattern_test/execution.rs
++++ b/runtime/core/workloads/src/pattern_test/execution.rs
+@@ -2350,7 +2350,10 @@ export const add = test("create a row", t => {
+         ceiling: public.clone(),
+         integrity: None,
+     };
++    let time = reference::Value::Time(super::START / 1000);
++    let time = reference::Datum::new(time, public.clone());
+     let oracle = reference::World {
++        context: [(ContextValue::Time, time)].into(),
+         destinations: [
+             (reference::Destination::Membership(items), write.clone()),
+             (reference::Destination::Field(items, titles), write),
+@@ -2548,7 +2551,10 @@ export const add = test("create a card", t => {
+         inputs: snap.world.inputs.clone(),
+         ..Default::default()
+     };
++    let time = reference::Value::Time(super::START / 1000);
++    let time = reference::Datum::new(time, public.clone());
+     let oracle = reference::World {
++        context: [(ContextValue::Time, time)].into(),
+         destinations: [
+             reference::Destination::Membership(cards),
+             reference::Destination::Field(cards, card),
+diff --git a/runtime/core/workloads/tests/lunch_poll_meaning.rs b/runtime/core/workloads/tests/lunch_poll_meaning.rs
+index eacb00a624..80b6a56753 100644
+--- a/runtime/core/workloads/tests/lunch_poll_meaning.rs
++++ b/runtime/core/workloads/tests/lunch_poll_meaning.rs
+@@ -54,13 +54,21 @@ mod direct {
+         else {
+             unreachable!()
+         };
++        let time = match machine.world.context.get(&ContextValue::Time) {
++            Some(time) => match *time.value {
++                Value::Time(seconds) => seconds,
++                _ => unreachable!(),
++            },
++            // A view runs outside of any event.
++            None => 0,
++        };
+         let session = commonfabric_core_exec::cfc::Session::authenticated(
+             principal.clone(),
+             machine.labels.public(),
+             machine.clearance.clone(),
+             vec![],
+             vec![],
+-            0,
++            time,
+         );
+         commonfabric_core_exec::eval::Evaluator::new(
+             &verified,

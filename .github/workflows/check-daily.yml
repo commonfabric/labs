@@ -1,0 +1,30 @@
+# Measures what it costs to add a row to a list, with generated rows. Nothing is
+# deployed. The branch is deleted after the measurement.
+name: Measurement of an added row (not a release)
+
+on:
+  push:
+    branches: [claude/measure-daily]
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Build both programs
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          for side in base:before.patch new:; do
+            if [ -n "${side#*:}" ]; then git apply -R "${side#*:}"; else git checkout -- runtime/core; fi
+            (cd runtime/core && cargo build --locked --release -p commonfabric-core-cf --bin cf)
+            cp runtime/core/target/release/cf "$RUNNER_TEMP/out/cf-${side%%:*}"
+          done
+      - name: Measure
+        run: python3 measure/daily.py "$RUNNER_TEMP/out" "$RUNNER_TEMP/stores" 100000
