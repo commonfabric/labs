@@ -234,6 +234,9 @@ fn skip_payload(kind: u8, r: &mut Reader) -> Result<()> {
                     }
                 }
                 2 => {}
+                3 => {
+                    r.byte()?;
+                }
                 _ => return Err(Error::Encoding),
             }
         }

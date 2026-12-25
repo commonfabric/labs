@@ -78,6 +78,9 @@ export type EditorEnd =
 /** The most editors that a session can have open. */
 export const maxEditors = 1024;
 
+/** The most nested patterns around an editor that an address can have. */
+export const maxPath = 32;
+
 /** A half-open replacement in UTF-16 code units. */
 export interface Replacement {
   /** First replaced unit. */
@@ -183,7 +186,10 @@ function readOccurrence(r: FrameReader): EditorOccurrence {
   return {
     space: id(),
     instance: id(),
-    path: r.list(() => ({ template: r.u32(), row: id(), slot: r.u32() })),
+    path: r.list(
+      () => ({ template: r.u32(), row: id(), slot: r.u32() }),
+      maxPath,
+    ),
     planHash: id(),
     template: r.u32(),
     ...(r.bool() && { row: id() }),
@@ -198,6 +204,7 @@ function writeOccurrence(w: FrameWriter, at: EditorOccurrence) {
     }
     w.bytes(Uint8Array.fromHex(value));
   };
+  if (at.path.length > maxPath) throw new RangeError("Too many patterns");
   id(at.space);
   id(at.instance);
   w.list(at.path, (step) => {

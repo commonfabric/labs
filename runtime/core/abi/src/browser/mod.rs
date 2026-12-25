@@ -1044,6 +1044,11 @@ fn event_message(event: &Event) -> Result<Vec<u8>> {
 fn stated(page: &Provenance) -> Result<Vec<u8>> {
     let handle = |bytes: &[u8]| <[u8; 32]>::try_from(bytes).ok();
     let control = page.control.as_ref().and_then(|control| {
+        // A press on a control inside more patterns than that says nothing
+        // about its place.
+        if control.path.len() > place::MAX_PATH {
+            return None;
+        }
         let steps = control.path.iter().map(|step| place::Step {
             template: step.template.0,
             row: *step.row.as_bytes(),

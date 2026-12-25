@@ -27,7 +27,12 @@ import {
   outcomeTarget,
   withoutDelivery,
 } from "./codec.ts";
-import { decodeTextEdit, encodeTextEdit } from "./collaborative.ts";
+import {
+  decodeTextEdit,
+  editorField,
+  editorFields,
+  encodeTextEdit,
+} from "./collaborative.ts";
 import { readCoseRecord } from "@commonfabric/identity/cose";
 import {
   decodeMaterialMessage,
@@ -552,6 +557,26 @@ describe("codec", () => {
       .toThrow("Invalid editor address");
   });
 
+  it("reads at most 32 nested patterns around an editor", () => {
+    const [step] = at.path;
+    const place = (depth: number) => ({
+      subId: 3,
+      view: 2,
+      hole: 1,
+      at: { ...at, path: new Array<typeof step>(depth).fill(step) },
+    });
+    const [[tag, deepest]] = editorFields(place(32)) as [[number, Bytes]];
+    expect(editorField(tag, deepest)).toEqual({ at: place(32).at });
+    expect(() => editorFields(place(33))).toThrow("Too many patterns");
+
+    // The number of patterns comes after the space and the instance.
+    const deeper = new Uint8Array(deepest.length + 40);
+    deeper.set(deepest);
+    deeper.copyWithin(108, 68, deepest.length);
+    new DataView(deeper.buffer).setUint32(64, 33, true);
+    expect(() => editorField(tag, deeper)).toThrow("Invalid collection length");
+  });
+
   it("rejects sibling records after admission is lost", () => {
     const bytes = editorFrames().pairs[8]!.plain;
     bytes[30] = 0;
@@ -652,6 +677,18 @@ describe("codec", () => {
       expect(() =>
         decodeClientMessage(withFields(frame, 2, [...field, ...field]))
       ).toThrow();
+    });
+
+    it("skips an unknown field of a text stream with the tag of an editor's place", () => {
+      const message = {
+        kind: "stream",
+        seq: 1n,
+        subId: 1,
+        hole: Uint8Array.of(2),
+        text: "A",
+      } as const;
+      const frame = withFields(encodeMessage(message), 1, [1, 1, 0, 0, 0, 9]);
+      expect(decodeServerMessage(frame)).toEqual(message);
     });
 
     it("skips one opaque frame without interpreting its body", () => {

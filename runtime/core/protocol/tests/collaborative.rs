@@ -1,5 +1,5 @@
 use commonfabric_core_ir::collaborative::Change;
-use commonfabric_core_protocol::collaborative::*;
+use commonfabric_core_protocol::{collaborative::*, session::Routing};
 
 fn at() -> Occurrence {
     Occurrence {
@@ -80,6 +80,17 @@ fn updates() -> Vec<Update> {
     ]
 }
 
+/// The message as a second session on the connection sends or gets it.
+fn routed(bytes: Vec<u8>) -> Vec<u8> {
+    let route = Routing {
+        session: 7,
+        ..Default::default()
+    };
+    let bytes = route.attach(bytes).unwrap();
+    assert_eq!(Routing::decode(&bytes), Some(route));
+    bytes
+}
+
 /// The client reads the same file.
 #[test]
 fn shared_editor_vectors() {
@@ -94,7 +105,8 @@ fn shared_editor_vectors() {
             let request = Request { editor, action };
             let bytes = vectors.next().unwrap();
             assert_eq!(request.encode().unwrap(), bytes);
-            assert_eq!(Request::decode(&bytes), Some(request));
+            assert_eq!(Request::decode(&bytes), Some(request.clone()));
+            assert_eq!(Request::decode(&routed(bytes)), Some(request));
         }
         for update in updates()
             .into_iter()
@@ -107,7 +119,8 @@ fn shared_editor_vectors() {
             };
             let bytes = vectors.next().unwrap();
             assert_eq!(delivery.encode().unwrap(), bytes);
-            assert_eq!(Delivery::decode(&bytes), Some(delivery));
+            assert_eq!(Delivery::decode(&bytes), Some(delivery.clone()));
+            assert_eq!(Delivery::decode(&routed(bytes)), Some(delivery));
         }
     }
     for at in [None, Some(at())] {

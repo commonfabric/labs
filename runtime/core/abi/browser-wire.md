@@ -174,8 +174,9 @@ canonical envelopes.
   space and the instance as identifiers, a list of the nested patterns of the
   instance around the template (a u32 template, a 32-byte row and a u32 slot,
   from the outside), the 32-byte plan hash, the u32 view, the u32 template and
-  its optional 32-byte row. A template that is no longer painted has no entry.
-  An event of the template goes to the same instance. An editor in the template
+  its optional 32-byte row. The instance is empty in the entry of a subscription
+  that names no instance. A template that is no longer painted has no entry. An
+  event of the template goes to the same instance. An editor in the template
   uses the entry as its address.
 - `tick` accepts only the binary64 host time and replies with a render batch.
   When a future stored deadline exists, the earliest one follows the batch as

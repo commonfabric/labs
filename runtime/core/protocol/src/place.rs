@@ -3,8 +3,8 @@
 use crate::wire::{Reader, Writer};
 use crate::{Error, Result};
 
-/// The most nested patterns around a template.
-const MAX_PATH: usize = 32;
+/// The most nested patterns around a template that an address can have.
+pub const MAX_PATH: usize = 32;
 
 /// One painted template. The number of a hole or of an event binding means
 /// something only together with it, because each template counts its own from

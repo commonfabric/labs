@@ -208,9 +208,9 @@ evaluation of other instances inside a page's delivery.
      of its owner, so nobody learns of a row that they may not know. The save
      compares the declarations with the stored state in the same pull request.
      Depends on b and on the comparison of stored rows for created instances at
-     a save. The server then also serves the shared text of a sub-pattern:
-     `ExecSpaceCore::editor_stream` answers `End::Unsupported` for an address
-     with a path.
+     a save. This change also makes the server serve the shared text of a
+     sub-pattern. Until then `ExecSpaceCore::editor_stream` answers
+     `End::Unsupported` for an address with a path.
    - _d:_ the same in computed lists, and for a pattern that a value chooses.
      Its state also names that pattern, so another choice starts with the
      defaults, and the first one finds its state again. Depends on c.
