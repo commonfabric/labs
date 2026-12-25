@@ -1,7 +1,7 @@
 //! Counts the work of a change for the open pages. For the measuring branch only.
 
 use super::{refused_plans::Desk, *};
-use commonfabric_core_abi::collaborative::{Action, Editor, Request, Selection};
+use commonfabric_core_abi::collaborative::{Action, Delivery, Editor, Request, Selection, Update};
 use commonfabric_core_compiler::{CompileRequest, CompileResponse, LockMode, compile_in_process};
 use commonfabric_core_ir::plan::decode_hashed_executable;
 use commonfabric_core_store::measure;
@@ -260,6 +260,11 @@ async fn count_session_column() {
 
 const NOTE: Parts = &[
     ("STATE", "; body:Default<Text,\"abc\">"),
+    (
+        "HANDLERS",
+        "const type = handler<void,State>((_,s)=>{for(let n=0;n<10;n+=1) s.body.applyChanges([{from:0,to:0,insert:\"x\"}]);}); const typeMore = handler<void,State>((_,s)=>{for(let n=0;n<100;n+=1) s.body.applyChanges([{from:0,to:0,insert:\"x\"}]);});",
+    ),
+    ("VERBS", "type:type(s), typeMore:typeMore(s),"),
     ("CONTENT", "<cf-code-editor $value={s.body}/>"),
 ];
 
@@ -342,6 +347,38 @@ async fn count_calls_that_read_the_mark() {
     }
 }
 
+/// Counts a press on a page whose shared text has had many edits.
+#[tokio::test]
+async fn count_edits() {
+    if !alone() {
+        return;
+    }
+    for edits in [10, 100, 1000] {
+        let mut bench = Bench::new(&page(NOTE)).await;
+        bench.fill(10).await;
+        let (verb, times) = match edits {
+            10 => ("type", 1),
+            _ => ("typeMore", edits / 100),
+        };
+        for _ in 0..times {
+            bench.send(None, verb).await;
+            settle().await;
+        }
+        let mut tab = bench.tab(1).await;
+        settle().await;
+        for press in ["hit", "mark"] {
+            for _ in 0..2 {
+                measure::take();
+                bench.send(Some(&mut tab), press).await;
+                settle().await;
+            }
+            report("edits of a shared text", edits, "1 tabs", press);
+        }
+        drop(tab);
+        bench.desk.server.stop().await;
+    }
+}
+
 /// Counts one movement of a caret, with several editors open.
 #[tokio::test]
 async fn count_caret() {
@@ -379,12 +416,24 @@ async fn count_caret() {
             };
             let mut tabs = Vec::new();
             for n in 0..editors {
+                let writer = SpaceVerb::Grant(person(20 + n), Role::Writer);
+                let nonce = bench.desk.next();
+                commit(&mut bench.desk.owner, bench.desk.space, nonce, writer).await;
                 let mut tab = bench.tab(20 + n).await;
                 for action in [Action::Snapshot, Action::Join] {
                     let bytes = Request { editor, action }.encode().unwrap();
                     tab.send(Message::Binary(bytes.into())).await.unwrap();
                 }
                 settle().await;
+                loop {
+                    let bytes = receive(&mut tab).await;
+                    let update = Delivery::decode(&bytes).map(|delivery| delivery.update);
+                    if let Some(Update::Presence { admitted, .. }) = update {
+                        assert!(admitted);
+                        break;
+                    }
+                    assert!(!matches!(update, Some(Update::Closed)), "{update:?}");
+                }
                 tabs.push(tab);
             }
             for at in 1..=2 {
