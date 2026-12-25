@@ -240,6 +240,62 @@ fn refused_with(request: &CompileRequest, message: &str, case: &str) {
 }
 
 #[test]
+fn a_handler_adds_rows_through_a_name_that_it_takes_from_the_state() {
+    let source = |state: &str, body: &str| {
+        request(&format!(
+            r#"
+import {{handler,pattern,type Default,type PatternState}} from '@commonfabric/pattern-language';
+type State = {{ items: Default<{{ title: string }}[], []>; more: Default<{{ title: string }}[], []> }};
+const add = handler<{{ title: string }}, State>(({{ title }}, {state}) => {{ {body} }});
+export default pattern((s: PatternState<State>) => ({{ items: s.items.length, add: add(s) }}));"#
+        ))
+    };
+    // The site of the rows says which list gets them.
+    let sites = |state: &str, body: &str| {
+        let (_, plan) = accepted(&source(state, body));
+        let mut sites = std::collections::BTreeSet::new();
+        for function in &plan.functions {
+            function.body.operations(&mut |operation| {
+                if let Operation::RowCreate { site, .. } = operation {
+                    sites.insert(*site);
+                }
+            });
+        }
+        sites
+    };
+    let items = sites("s", "s.items.push({ title })");
+    let more = sites("s", "s.more.push({ title })");
+    assert_eq!((items.len(), more.len()), (1, 1));
+    assert_ne!(items, more);
+    for (state, body) in [
+        ("s", "(s.items).push({ title })"),
+        ("{ items }", "items.push({ title })"),
+        ("{ items: more }", "more.push({ title })"),
+        ("s", "const { items } = s; items.push({ title })"),
+        (
+            "s",
+            "const { items: more } = s; more.push({ title }); s.items.push({ title })",
+        ),
+    ] {
+        assert_eq!(sites(state, body), items, "{state} {body}");
+    }
+    for (state, body) in [
+        ("{ more }", "more.push({ title })"),
+        ("{ items, more }", "if (!items.length) more.push({ title })"),
+        (
+            "s",
+            "const { items, more } = s; if (!items.length) more.push({ title })",
+        ),
+    ] {
+        assert_eq!(sites(state, body), more, "{state} {body}");
+    }
+    for list in ["const items = s.items", "let { items } = s"] {
+        let source = source("s", &format!("{list}; items.push({{ title }})"));
+        refused_with(&source, "as in `s.items.push(...)`", "a constant");
+    }
+}
+
+#[test]
 fn a_private_text_is_shown_only_by_the_control_that_edits_it() {
     let source = |fields: &str, body: &str, view: &str| {
         request(&format!(
@@ -2981,8 +3037,8 @@ export const App=pattern((s:PatternState<State>)=>({[UI]:<svg><line onClick={add
         ("class={\"a\"}", "A drawing has no attribute `class`"),
         ("className=\"a\"", "A drawing has no attribute `class`"),
         (
-            "transform=\"scale(2)\"",
-            "A drawing has no attribute `transform`",
+            "transform=\"scale(2)deg\"",
+            "`transform` on `line` does not accept this value",
         ),
         (
             "style={{color:\"red\"}}",
@@ -3000,8 +3056,8 @@ export const App=pattern((s:PatternState<State>)=>({[UI]:<svg><line onClick={add
         ),
         ("class={`a${s.n}`}", "A drawing has no attribute `class`"),
         (
-            "transform={`rotate(${s.n})`}",
-            "A drawing has no attribute `transform`",
+            "fillRule={`${s.n}`}",
+            "A drawing has no attribute `fill-rule`",
         ),
         (
             "stroke={s.n > 1 ? \"red\" : \"url(#a)\"}",
@@ -3034,14 +3090,16 @@ fn svg_follows_data() {
             r#"import {{pattern,UI,type Default,type PatternState}} from '@commonfabric/pattern-language';
         interface Line {{ path:string; color:string; width?:number }}
         type State={{n:number;open:boolean;color?:string;none:string|null;dot?:{{x:number;y:number}};lines:Default<Line[],[]>}};
-        export const App=pattern((s:PatternState<State>)=>({{[UI]:<div>{content}</div>}}));"#,
+        const Badge=pattern((_:PatternState<{{}}>)=>({{[UI]:<b>new</b>}}));
+        export default pattern((s:PatternState<State>)=>({{[UI]:<div>{content}</div>}}));"#,
         ))
     };
     let (_, plan) = accepted(&view(
         r#"<svg viewBox={`0 0 ${s.n} 10`} aria-label={`Map of ${s.n}`} aria-hidden={s.open}>
             <ellipse cx={s.n} cy={s.lines.length} rx="4" ry={s.open ? 2 : 3} fillOpacity={s.n}/>
             <polyline points={`0,0 ${s.n},1`} fill={s.open ? "none" : "red"} stroke={s.color}/>
-            <polygon points="0 0 1 1" stroke-opacity="0.5" opacity={s.n}/></svg>"#,
+            <polygon points="0 0 1 1" stroke-opacity="0.5" opacity={s.n}/>
+            <g transform={`translate(${s.n} 4) rotate(-45)`}/></svg>"#,
     ));
     let sinks = plan
         .templates
@@ -3049,7 +3107,7 @@ fn svg_follows_data() {
         .flat_map(|t| t.holes.values())
         .map(|hole| hole.sink.clone())
         .collect::<Vec<_>>();
-    assert_eq!(sinks, vec![SinkClass::Attribute; 11]);
+    assert_eq!(sinks, vec![SinkClass::Attribute; 12]);
     let (_, plan) = accepted(&view(
         r#"<svg><g>{s.lines.map((line) => <path d={line.path} stroke={line.color} strokeWidth={line.width}/>)}</g>
             {s.dot && <circle cx={s.dot.x} cy={s.dot.y} r="9"/>}
@@ -3077,6 +3135,11 @@ fn svg_follows_data() {
         ("<svg>{s.n}</svg>", "A drawing holds only the shapes"),
         ("<svg><p/></svg>", "A drawing holds only the shapes"),
         ("<svg><cf-card/></svg>", "A drawing holds only the shapes"),
+        ("<svg><Badge/></svg>", "A drawing holds only the shapes"),
+        (
+            "<svg>{s.open && <Badge/>}</svg>",
+            "A drawing holds only the shapes",
+        ),
         (
             "<svg>{s.open && <p/>}</svg>",
             "A drawing holds only the shapes",
@@ -3093,7 +3156,7 @@ fn svg_follows_data() {
             diagnostic.message.starts_with(message),
             "{content}: {diagnostic:?}"
         );
-        assert_eq!(diagnostic.line, 4, "{content}");
+        assert_eq!(diagnostic.line, 5, "{content}");
     }
     for (content, message) in [
         ("<svg><path d={s.n}/></svg>", "is not assignable"),
@@ -11476,6 +11539,11 @@ export const App = pattern((s: PatternState<{{wide: Default<string, "1px">; tint
             "z-index:var(--cf-theme-spacing-unit)",
         ),
         (
+            r#"style="transform: rotateX(45deg)""#,
+            r#""transform"#,
+            "transform: rotateX(45deg)",
+        ),
+        (
             r##"style={{width: s.wide, color: s.wide === "1px" ? "red" : "var(--cf-theme-color-text, #333)"}}"##,
             r#""var"#,
             "color:var(--cf-theme-color-text, #333)",
@@ -11495,6 +11563,7 @@ export const App = pattern((s: PatternState<{{wide: Default<string, "1px">; tint
     for attribute in [
         r#"style={"color: var(--cf-theme-color-text)"}"#,
         "style={`color: red; width: ${s.wide}; height: calc(${s.wide} + 1px); top: 0`}",
+        "style={`transform: rotate(${s.wide}) scale(2); transition: transform 0.6s`}",
         r#"style={{width: s.wide, color: s.wide === "1px" ? "red" : "var(--cf-theme-color-text)"}}"#,
     ] {
         accepted(&request(&app(attribute)));
