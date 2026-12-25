@@ -13,7 +13,10 @@ use commonfabric_core_exec::space_instance::{
 use commonfabric_core_ir::plan::{
     Constant, ExecutablePlan, LineageId, Literal, PlanHash, decode_executable, executable_hash,
 };
-use commonfabric_core_server::source::other_compiler;
+use commonfabric_core_server::{
+    directory::system::{PROPOSALS, PROPOSALS_SOURCE},
+    source::other_compiler,
+};
 use commonfabric_core_store::{
     binding::{SourceFiles, SourcePlan, Store},
     history::HOST,
@@ -215,6 +218,16 @@ async fn a_refused_plan_is_replaced_by_what_a_later_compiler_gives() {
     let source = source.replace("neighbor m", "neighbor m, second");
     let app = save_with_older_compiler(&mut desk, app, &source).await;
     desk.works(&app, 1).await;
+    // The server applies rules of its own to this plan, and only to it.
+    let lock = PROPOSALS.compiled.updated_lock.to_json().unwrap();
+    let first = options(desk.next(), Condition::First);
+    let lock = Some(lock.into_bytes());
+    let (proposals, _) = save(&mut desk.owner, desk.space, PROPOSALS_SOURCE, lock, first).await;
+    let hash = PROPOSALS.hash().0;
+    assert!(
+        matches!(proposals, SaveResult::Accepted { plan_hash, .. } if plan_hash == hash),
+        "{proposals:?}"
+    );
 
     desk = desk.stricter(app.plan).await;
     desk.runs_again(&app).await;
