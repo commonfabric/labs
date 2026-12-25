@@ -213,40 +213,38 @@ pub(super) fn local_rows(
         available.insert(row.row.id, row);
     }
     let mut local: Vec<ConfirmedRow> = vec![];
-    let mut withheld = BTreeSet::new();
+    let mut withheld = vec![];
+    // The rows that refer to each row.
+    let mut referrers = BTreeMap::<[u8; 32], Vec<[u8; 32]>>::new();
     while let Some(id) = pending.pop_first() {
         let Some(row) = available.remove(&id) else {
             continue;
         };
         if !admits(row) {
-            withheld.insert(id);
+            withheld.push(id);
             continue;
         }
+        let mut targets = BTreeSet::new();
         for value in row.row.fields.values() {
-            references(value, &mut pending);
+            references(value, &mut targets);
         }
+        for &target in &targets {
+            referrers.entry(target).or_default().push(id);
+        }
+        pending.extend(targets);
         let mut row = row.clone();
         row.row.visibility.clear();
         local.push(row);
     }
     // The browser refuses a page with a reference to a row that it does not get.
-    loop {
-        let count = local.len();
-        local.retain(|entry| {
-            let mut ids = BTreeSet::new();
-            for value in entry.row.fields.values() {
-                references(value, &mut ids);
-            }
-            let complete = ids.is_disjoint(&withheld);
-            if !complete {
-                withheld.insert(entry.row.id);
-            }
-            complete
-        });
-        if local.len() == count {
-            return local;
+    let mut left_out = BTreeSet::new();
+    while let Some(id) = withheld.pop() {
+        if left_out.insert(id) {
+            withheld.extend(referrers.remove(&id).unwrap_or_default());
         }
     }
+    local.retain(|entry| !left_out.contains(&entry.row.id));
+    local
 }
 
 type Key = ([u8; 32], u64, [u8; 32], PlanHash);
@@ -2112,16 +2110,25 @@ export const Page = pattern((s: PatternState<State>) => ({count: s.items.length}
         policy
             .inputs
             .insert(InputId(1), FieldUse { relation, field });
-        // The last row refers to something that is no row, such as an instance.
-        let rows = [(1, 2), (2, 3), (3, 4), (4, 9)].map(|(id, target)| ConfirmedRow {
-            relation,
-            row: commonfabric_core_store::image::Row {
-                id: [id; 32],
-                fields: [(field.0, Value::Ref([target; 32]))].into(),
-                ..Default::default()
-            },
-        });
-        for (withheld, expected) in [(0, vec![1, 2, 3, 4]), (3, vec![4])] {
+        // Row 4 refers to something that is no row, such as an instance. Rows 5
+        // and 6 refer to each other and to row 3, and rows 7 and 8 only to each
+        // other.
+        let targets: [&[u8]; 8] = [&[2], &[3], &[4], &[9], &[6], &[5, 3], &[8], &[7]];
+        let rows: Vec<_> = (1..)
+            .zip(targets)
+            .map(|(id, targets)| {
+                let targets = targets.iter().map(|&id| Some(Value::Ref([id; 32])));
+                ConfirmedRow {
+                    relation,
+                    row: commonfabric_core_store::image::Row {
+                        id: [id; 32],
+                        fields: [(field.0, Value::Array(targets.collect()))].into(),
+                        ..Default::default()
+                    },
+                }
+            })
+            .collect();
+        for (withheld, expected) in [(0, (1..=8).collect()), (3, vec![4, 7, 8])] {
             let local = local_rows(&plan, &policy, &rows, |entry| entry.row.id[0] != withheld);
             let ids: Vec<_> = local.iter().map(|entry| entry.row.id[0]).collect();
             assert_eq!(ids, expected);
