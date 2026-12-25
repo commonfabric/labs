@@ -1353,7 +1353,7 @@ type Person<P> = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subj
 type State = {guest: Principal; items: ITEMS};
 const write = handler<{title: string}, State>(({title}, s) => { s.items.push({title}); });
 export const Page = pattern((s: PatternState<State>) => ({
-    write: write(s), items: s.items.map(i => ({title: i.title})), [UI]: <p>{s.items.length}</p>
+    write: write(s), [UI]: <p>{s.items.map(i => <b>{i.title}</b>)}</p>
 }));
 "#;
 
@@ -1520,8 +1520,9 @@ async fn a_linked_field_has_the_readers_that_its_pattern_declares() {
 async fn a_session_reads_a_linked_field_for_the_person_who_may_read_it() {
     let items = r#"Default<{title: Confidential<string, Person<"OWNER">>}[], []>"#;
     let mut test = linked_page(items, false).await;
-    let view = test.reader.views.active["entry#Page.[UI]"];
-    let list = test.page.views.active["entry#Page.items"];
+    let ui = "entry#Page.[UI]";
+    let view = test.reader.views.active[ui];
+    let list = test.page.views.active[ui];
     let grants = [
         (None, false),
         (Some(super::observations::read_grant(10, true)), false),
@@ -1556,6 +1557,9 @@ async fn loses(page: &mut Socket, value: &str) -> bool {
         let Some(Ok(Message::Binary(bytes))) = message else {
             return false;
         };
+        if let Some(Control::Closing { .. }) = Control::decode(&bytes) {
+            return false;
+        }
         if let ServerMessage::Refusal(_) = ServerMessage::decode(&bytes).unwrap() {
             return true;
         }
@@ -1891,21 +1895,18 @@ export const Page = pattern((s:PatternState<State>)=>({ note:note(s), [UI]: <p>{
     let mut sender = server.connect(2).await;
     let call = unit_event(&mut sender, app, "note", 8).await;
     let reply = invoke(&mut sender, call).await;
-    assert!(
-        matches!(&reply.outcomes[0].kind, Outcome::Refused { reason }
-            if reason.class() == ReasonClass::Policy),
-        "{reply:?}"
-    );
+    assert_wish_refused(&reply, "subtitle");
     server.stop().await;
 }
 
-/// Answers whether an optional wish for the root's `title` shows as absent.
+/// What the page shows for an optional wish for the root's `title`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Wished {
     Absent,
     Shared,
-    /// The page does not open, because a branch does not read the root.
-    Refused,
+    /// The page shows neither the title nor that there is none, because a
+    /// branch does not read the root.
+    Unavailable,
 }
 
 /// Opens the page of `SPACE_WISH` on the main line or on a branch.
@@ -1918,11 +1919,10 @@ async fn wished(server: &Server, app: Space, page: &PlanLock, branch: Option<u64
         ServerMessage::First(first) if contains_value(&first.rows, text("shared")) => {
             Wished::Shared
         }
-        reply @ ServerMessage::First(_) => {
-            shows(reply, "missing");
+        ServerMessage::First(first) if contains_value(&first.rows, text("missing")) => {
             Wished::Absent
         }
-        ServerMessage::Refusal(_) => Wished::Refused,
+        ServerMessage::First(_) => Wished::Unavailable,
         reply => panic!("{reply:?}"),
     }
 }
@@ -1953,7 +1953,7 @@ async fn wishing(server: &Server, source: &str) -> (Socket, Wishing) {
     let page = pattern(&mut owner, space, SPACE_WISH, 12).await;
     let app = instance(&mut owner, space, &page, 13, &[]).await;
     let branch = fork_now(&mut owner, space, 14).await;
-    // The branch has the instance, so only its wish can refuse the page.
+    // The branch has the instance, so its page opens.
     let instances = ids(&rows(&mut owner, space, 9, Some(branch)).await);
     assert!(instances.contains(&app.1));
     let wishing = Wishing {
@@ -2030,7 +2030,7 @@ async fn an_optional_wish_that_the_root_lacks_is_absent_on_a_branch() {
         let (_, saved) = save_message(&mut owner, update, edit).await;
         assert_eq!(saved.revision, Some(2));
         let (main, forked) = if upgrade_branch {
-            (Absent, Refused)
+            (Absent, Unavailable)
         } else {
             (Shared, Absent)
         };
@@ -2049,7 +2049,7 @@ async fn a_removed_root_leaves_an_optional_wish_absent_only_where_it_is_gone() {
         let server = Server::start(dir.path(), 99).await;
         let (mut owner, mut w) = wishing(&server, CARD).await;
         assert_eq!(w.on_main(&server).await, Shared);
-        assert_eq!(w.on_branch(&server).await, Refused);
+        assert_eq!(w.on_branch(&server).await, Unavailable);
 
         let remove = event(w.space, 15, SpaceVerbId::Remove, one(w.root), None);
         let scope = remove_on_branch.then_some(w.branch);
@@ -2060,13 +2060,17 @@ async fn a_removed_root_leaves_an_optional_wish_absent_only_where_it_is_gone() {
         let (main, forked) = if remove_on_branch {
             (Shared, Absent)
         } else {
-            (Absent, Refused)
+            (Absent, Unavailable)
         };
         assert_eq!(w.on_main(&server).await, main);
         assert_eq!(w.on_branch(&server).await, forked);
         // A new branch has what the main line has, also after a restart.
         w.branch = fork_now(&mut owner, w.space, 16).await;
-        let latest = if remove_on_branch { Refused } else { Absent };
+        let latest = if remove_on_branch {
+            Unavailable
+        } else {
+            Absent
+        };
         assert_eq!(w.on_branch(&server).await, latest);
         server.stop().await;
         let server = Server::start(dir.path(), 99).await;
@@ -2227,14 +2231,16 @@ export const Page = pattern((s:PatternState<{title:string}>):{title:Confidential
         };
         bytes = lock;
         let delta = direct_delta(&mut reader).await;
-        if rev == 1 && required {
-            assert_removed(&delta);
-            assert!(matches!(
-                open(&server, 1, app, &page).await,
-                ServerMessage::Refusal(_)
-            ));
-        } else if rev == 1 {
-            assert_value(&delta, text("missing"));
+        if rev == 1 {
+            // The page stays and its text is gone. An offer that the reader
+            // may not read is not the same as none (LANG-114).
+            assert!(!contains_value(&delta, text("missing")));
+            let ServerMessage::First(first) = open(&server, 1, app, &page).await else {
+                panic!("Expected the page without its wish")
+            };
+            for old in ["initial", "renamed", "missing"] {
+                assert!(!contains_value(&first.rows, text(old)), "{old}");
+            }
         } else {
             assert_value(&delta, text("renamed"));
         }
@@ -7323,21 +7329,21 @@ export const Page = pattern((s:PatternState<State>)=>({
     let mut sender = server.connect(2).await;
 
     let mut apps = Vec::new();
-    for (n, source, first, second) in [
+    for ((n, export), source, first, second) in [
         (
-            10,
+            (10, "title"),
             noting("name", "title", "s.name", "PerUser"),
             "first",
             "second",
         ),
         (
-            20,
+            (20, "title"),
             noting("name?", "title", MAYBE, "PerSpace"),
             "first",
             "second",
         ),
         (
-            30,
+            (30, "loud"),
             noting("name", "loud", "s.name", "PerUser"),
             "first!",
             "second!",
@@ -7351,11 +7357,7 @@ export const Page = pattern((s:PatternState<State>)=>({
         // Someone who may only send to the space cannot read its root this way.
         let call = unit_event(&mut owner, app, "note", n + 3).await;
         let reply = invoke(&mut sender, call).await;
-        assert!(
-            matches!(&reply.outcomes[0].kind, Outcome::Refused { reason }
-                if reason.class() == ReasonClass::Policy),
-            "{n} {reply:?}"
-        );
+        assert_wish_refused(&reply, export);
         apps.push((n, app, page, second));
     }
 

@@ -39,10 +39,39 @@ export const Shelf = pattern<State, Output>((s: PatternState<State>) => ({
 }));
 "#;
 
+/// A page that gives its list to an instance that it creates. A save moves the
+/// page to the new version, and the instance keeps the version that it has.
+const LENDER: &str = r#"
+import {
+    handler, pattern, UI, type Confidential, type Default, type InstanceRef, type JSX,
+    type PatternState, type Verb,
+} from '@commonfabric/pattern-language';
+type Owner = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER" }];
+type Words<T> = T;
+interface Bare {}
+interface Line { text: Words<string> }
+type LentState = { lines: Line[] };
+export const Lent = pattern((s: PatternState<LentState>) => ({
+    [UI]: <p>{s.lines.map(line => line.text).join("; ")}</p>,
+}));
+type State = { lines: Line[]; lent: Default<{ piece: InstanceRef<Bare> }[], []> };
+const add = handler<void, State>((_, s) => { s.lines.push({ text: "alpha" }); });
+const lend = handler<void, State>((_, s) => {
+    const piece: InstanceRef<Bare> = Lent({ lines: s.lines });
+    s.lent.push({ piece });
+});
+type Output = { add: Verb<void>; lend: Verb<void>; [UI]: JSX.Element };
+export const Shelf = pattern<State, Output>((s: PatternState<State>) => ({
+    add: add(s),
+    lend: lend(s),
+    [UI]: <main>{s.lines.map(line => <b>{line.text}</b>)}</main>,
+}));
+"#;
+
 /// A part of the state, and a place that shows it: an output of `Shelf`, what
 /// the page holds, and the text that a reader receives. A withheld value can
 /// close its whole page, so each way of reading has a page of its own.
-const PLACES: [(&str, &str, &str, &str); 7] = [
+const PLACES: [(&str, &str, &str, &str); 10] = [
     ("Title", "title", "", "alpha"),
     ("Body", "[UI]", "<cf-code-editor $value={s.body} />", "abc"),
     ("Words", "[UI]", LIST, "list alpha"),
@@ -60,6 +89,26 @@ const PLACES: [(&str, &str, &str, &str); 7] = [
         r#"{searchText(s.items, "alpha", { fields: item => [item.text] })
             .map(hit => <p>{"search " + hit.row.text}</p>)}"#,
         "search alpha",
+    ),
+    // These show no text, and each number or rank depends on one.
+    (
+        "Words",
+        "[UI]",
+        r#"<p>{`found ${searchText(s.items, "alpha", { fields: item => [item.text] }).length}`}</p>"#,
+        "found 2",
+    ),
+    (
+        "Words",
+        "[UI]",
+        r#"{searchText(s.items, "alpha", { fields: item => [item.text] })
+            .map(hit => <p>{`hit ${hit.row.rank}`}</p>)}"#,
+        "hit 1",
+    ),
+    (
+        "Words",
+        "[UI]",
+        r#"<p>{`sorted ${s.items.toSorted((a, b) => a.text < b.text ? -1 : 1).slice(0, 5).length}`}</p>"#,
+        "sorted 2",
     ),
     (
         "Words",
@@ -118,9 +167,12 @@ impl Shelf {
     }
 
     async fn install(page: &str, root: bool) -> Self {
+        Self::open(SHELF.replace("PAGE", page), root).await
+    }
+
+    async fn open(source: String, root: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), 99).await;
-        let source = SHELF.replace("PAGE", page);
         let (shelf, lock, space) = install(&server, 11, &source, root).await;
         let mut owner = server.connect(OWNER).await;
         invoke_unit(&mut owner, shelf, "add", 5).await;
@@ -155,28 +207,40 @@ impl Shelf {
         view: u32,
         text: &str,
     ) -> bool {
+        let page = self.page(reader, branch, target, view).await;
+        page.is_some_and(|bytes| holds(&bytes, text))
+    }
+
+    /// What a browser of person `reader` gets for `view`, if it opens.
+    async fn page(
+        &self,
+        reader: u8,
+        branch: Option<u64>,
+        target: Space,
+        view: u32,
+    ) -> Option<Vec<u8>> {
         let request = subscription(target.0, target.1, view);
         let request = ClientMessage::decode(&request).unwrap();
         let url = format!("ws://{}/ws", self.server.addr);
         let mut browser = socket::authenticate_url(url, reader).await;
         let bytes = exchange(&mut browser, request.encode_scoped(branch).unwrap()).await;
         match ServerMessage::decode(&bytes).unwrap() {
-            ServerMessage::First(_) => {}
+            ServerMessage::First(_) => Some(bytes.to_vec()),
             ServerMessage::Refusal(RefusalMessage {
                 reason: Refusal::NotFound | Refusal::Refused,
                 ..
-            }) => return false,
+            }) => None,
             other => panic!("{other:?}"),
         }
-        holds(&bytes, text)
     }
 
-    async fn fork(&mut self, n: u8) -> u64 {
-        let mut reader = self.server.connect(OTHER).await;
-        let position = subscribe(&mut reader, self.space, 9).await.positions;
+    /// Forks a branch. Only this person can open its pages.
+    async fn fork(&self, person: u8, n: u8) -> u64 {
+        let mut socket = self.server.connect(person).await;
+        let position = subscribe(&mut socket, self.space, 9).await.positions;
         let base = one(position.space.to_le_bytes());
         let fork = event(self.space, n, SpaceVerbId::Branch, base, None);
-        let frame = invoke(&mut self.other, fork).await;
+        let frame = invoke(&mut socket, fork).await;
         let Value::Bytes(id) = result(&frame) else {
             panic!("{frame:?}")
         };
@@ -280,22 +344,28 @@ impl Shelf {
 async fn a_stricter_label_closes_stored_rows() {
     for (part, view, page, text) in PLACES {
         let mut shelf = Shelf::start(page).await;
+        // A window over one item compares no texts.
+        invoke_unit(&mut shelf.owner, shelf.shelf, "add", 6).await;
         // Only an owner of the space forks a branch. The label still names the
         // first person alone.
         let promote = SpaceVerb::Grant(person(OTHER), Role::Owner);
         commit(&mut shelf.owner, shelf.space, 19, promote).await;
-        let earlier = shelf.fork(20).await;
-        for branch in [None, Some(earlier)] {
-            let open = shelf.shows(OTHER, branch, view, text).await;
-            assert!(open, "{text} before the save, branch {branch:?}");
+        let mut places = [(OWNER, vec![None]), (OTHER, vec![None])];
+        for (person, branches) in &mut places {
+            branches.push(Some(shelf.fork(*person, 20 + *person).await));
+            for &branch in &*branches {
+                let open = shelf.shows(*person, branch, view, text).await;
+                assert!(open, "{text} before the save, {person}, branch {branch:?}");
+            }
         }
         assert_eq!(shelf.restrict(&[part], &[]).await, [] as [&str; 0]);
-        let later = shelf.fork(21).await;
-        for branch in [None, Some(earlier), Some(later)] {
-            let open = shelf.shows(OTHER, branch, view, text).await;
-            assert!(!open, "{part}: {text} after the save, branch {branch:?}");
-            let open = shelf.shows(OWNER, branch, view, text).await;
-            assert!(open, "{part}: {text} for the owner, branch {branch:?}");
+        for (person, branches) in &mut places {
+            branches.push(Some(shelf.fork(*person, 22 + *person).await));
+            for &branch in &*branches {
+                let open = shelf.shows(*person, branch, view, text).await;
+                let case = format!("{part}: {text} after the save, {person}, branch {branch:?}");
+                assert_eq!(open, *person == OWNER, "{case}");
+            }
         }
         shelf.server.stop().await;
     }
@@ -349,6 +419,9 @@ async fn a_stricter_label_withdraws_the_value_from_open_pages() {
                 break;
             };
             assert!(!holds(&bytes, "alpha"), "view {view} after the save");
+            if let Some(Control::Closing { .. }) = Control::decode(&bytes) {
+                break;
+            }
             if let ServerMessage::Refusal(_) = ServerMessage::decode(&bytes).unwrap() {
                 break;
             }
@@ -358,6 +431,33 @@ async fn a_stricter_label_withdraws_the_value_from_open_pages() {
                 break;
             }
         }
+    }
+    shelf.server.stop().await;
+}
+
+/// An instance keeps the version that it was created with. The rows that it was
+/// given belong to the page, so it reads them with the label that the page's
+/// version declares now.
+#[tokio::test]
+async fn a_stricter_label_closes_the_rows_that_a_page_gave_to_an_instance() {
+    let mut shelf = Shelf::open(LENDER.into(), false).await;
+    let before = ids(&rows(&mut shelf.owner, shelf.space, 9, None).await);
+    invoke_unit(&mut shelf.owner, shelf.shelf, "lend", 6).await;
+    let after = ids(&rows(&mut shelf.owner, shelf.space, 9, None).await);
+    let created = after.into_iter().find(|id| !before.contains(id)).unwrap();
+    let lent = (shelf.space.0, created);
+    let view = shelf.lock.views.active["entry#Lent.[UI]"];
+    let places = [(shelf.shelf, shelf.view("[UI]")), (lent, view)];
+    for (target, view) in places {
+        let open = shelf.receives(OTHER, None, target, view, "alpha").await;
+        assert!(open, "view {view} before the save");
+    }
+    shelf.restrict(&["Words"], &[]).await;
+    for (target, view) in places {
+        let open = shelf.receives(OWNER, None, target, view, "alpha").await;
+        assert!(open, "view {view} for the owner after the save");
+        let open = shelf.receives(OTHER, None, target, view, "alpha").await;
+        assert!(!open, "view {view} after the save");
     }
     shelf.server.stop().await;
 }
@@ -376,10 +476,9 @@ async fn a_stricter_label_withholds_the_value_from_a_wish() {
     shelf.restrict(&["Title"], &[]).await;
     let open = shelf.receives(OWNER, None, page, view, "alpha").await;
     assert!(open, "the owner after the save");
-    let other = shelf.receives(OTHER, None, page, view, "missing").await;
-    assert!(other, "another person after the save");
-    let open = shelf.receives(OTHER, None, page, view, "alpha").await;
-    assert!(!open, "another person after the save");
+    // The page opens without the title.
+    let other = shelf.page(OTHER, None, page, view).await.unwrap();
+    assert!(!holds(&other, "alpha"), "another person after the save");
     shelf.server.stop().await;
 }
 

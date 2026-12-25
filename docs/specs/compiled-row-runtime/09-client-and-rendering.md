@@ -1164,7 +1164,12 @@ collaboration were compared against the real-time targets:
   ([CALL-14](20-invocation-and-outcomes.md))—identically whether other
   principals were idle or active before or after delivery (CALL-13,
   T-CALL-1)—so the shell refreshes the subscription's confirmed state at a
-  new `render_seq` and asks for a fresh gesture.
+  new `render_seq` and asks for a fresh gesture. Both times are the
+  server's. The `created_at_ms` that the evidence signs is the device's. It
+  is within the bounds of [CALL-6](20-invocation-and-outcomes.md), as for
+  every event, and is compared with neither of them. The shell that signs the
+  evidence names only a delivery that it has received, so the gesture came
+  after that delivery.
 - **CLIENT-69.** The digest of the signed gesture evidence is consumed in
   the transaction that commits the handler, in the monotone plane of
   LABEL-51 (LABEL-77). A redelivery of the same `(principal, target,
@@ -2022,7 +2027,10 @@ run in a native application in place of a browser.
   (both gestures commit) and after `render_validity_ms` (both gestures
   settle as `Refused` with class `stale-render`, after which refreshing the
   subscription at a new `render_seq` and confirming with a fresh gesture
-  commits).
+  commits). A gesture commits on a device whose clock is five minutes behind
+  the server's and on one whose clock is ahead by less than the bound of
+  CALL-6. On one that is further ahead it is `rejected` as `expired`, as any
+  event is.
 - **T-CLIENT-25. A principal in a view.** `cf-principal` bound to the
   viewer shows the identifier IDENT-1 gives and copies that text.
   `cf-principal-input` sends an event that carries a `Principal` for a
