@@ -1290,7 +1290,7 @@ mod tests {
             &self.identity
         }
 
-        fn materialize(&self, _: u64, labels: &mut LabelDictionary) -> Result<World, Refusal> {
+        fn materialize(&self, _: &Session, labels: &mut LabelDictionary) -> Result<World, Refusal> {
             self.reads.fetch_add(1, Ordering::Relaxed);
             Ok(public_world(&self.plan(), labels))
         }

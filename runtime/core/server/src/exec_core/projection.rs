@@ -80,6 +80,7 @@ pub(super) struct Read<'a> {
     pub policy: &'a BrowserPolicy,
     pub identity: &'a SpaceIdentity,
     pub revisions: &'a BTreeMap<RelationKey, u64>,
+    pub reshaped: &'a BTreeMap<RelationKey, u64>,
     pub store: &'a Store,
 }
 
@@ -278,10 +279,13 @@ impl Read<'_> {
 
     fn positions(&self, plan: &ExecutablePlan, demand: &Demand, view: ViewId) -> Positions {
         let pos = self.root.positions();
-        let written = |r| self.revisions.get(&key(plan, r)).copied().unwrap_or(0);
+        let last = |batches: &BTreeMap<_, u64>, r| batches.get(&key(plan, r)).copied();
         let revision = |r| {
             let named = demand.optional_targets.get(&r).into_iter().flatten();
-            named.map(|&r| written(r)).fold(written(r), u64::max)
+            // An optional reference depends on whether its row is there, and
+            // not on the fields of that row.
+            let named = named.filter_map(|&r| last(self.reshaped, r));
+            named.chain(last(self.revisions, r)).max().unwrap_or(0)
         };
         let inputs = demand::dependencies(plan, plan.views[&view].inputs.iter().cloned())
             .iter()
@@ -1355,6 +1359,7 @@ impl ExecSpaceCore {
             policy: &policy,
             identity: host.identity.as_ref().ok_or("Missing identity")?,
             revisions: &host.revisions,
+            reshaped: &host.reshaped,
             store: read.store(),
         };
         // An evaluation at the current time also hides the rows that expired

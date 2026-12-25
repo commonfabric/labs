@@ -1916,7 +1916,11 @@ impl Execution<'_> {
                 BTreeMap::new(),
             )
         } else {
-            let missing = client::MissingTarget::Gone(&|r| complete.contains(&r));
+            let (caller, _) = policy.session(&session, 0, labels).ok()?;
+            let missing = client::MissingTarget::Gone {
+                loaded: &|r| complete.contains(&r),
+                reader: caller.clearance(),
+            };
             let mut world =
                 client::materialize_with(&policy, plan, rows, labels, &classes, missing).ok()?;
             inputs::apply_references(plan, &references, &did(&actor.0), &mut world, labels)?;
@@ -1969,7 +1973,6 @@ impl Execution<'_> {
                 world.wishes.reset(id);
             }
             if plan.rules.keys().any(|&id| plan.reply(id).is_some()) {
-                let (caller, _) = policy.session(&session, 0, labels).ok()?;
                 let host = std::rc::Rc::new(Requests::new(
                     &installed.plan.verified(),
                     &policy,

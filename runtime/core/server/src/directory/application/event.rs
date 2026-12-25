@@ -435,6 +435,7 @@ impl Live {
         let delta = BatchReport {
             durable: report.durable.clone(),
             changed: report.changed.clone(),
+            reshaped: report.reshaped.clone(),
             ..Default::default()
         };
         let (queue, store, state, frame) = queue.committed(

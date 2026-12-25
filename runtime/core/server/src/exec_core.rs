@@ -250,6 +250,9 @@ pub struct BrowserBindings {
     peers: BTreeMap<SessionId, Peer>,
     retry: Option<Arc<RetrySubscriptions>>,
     revisions: BTreeMap<RelationKey, u64>,
+    /// The batch that last made or removed a row of a relation, or gave one
+    /// other readers or another expiry.
+    reshaped: BTreeMap<RelationKey, u64>,
     /// The batch at which the image was last loaded from the store.
     loaded: u64,
     sites: text::Sites,
@@ -497,6 +500,7 @@ impl BrowserBindings {
             peers: BTreeMap::new(),
             retry: None,
             revisions: BTreeMap::new(),
+            reshaped: BTreeMap::new(),
             loaded: 0,
             sites: Default::default(),
             columns: Default::default(),
@@ -1869,6 +1873,7 @@ impl BrowserBindings {
             policy: &policy,
             identity: self.identity.as_ref().ok_or("Missing identity")?,
             revisions: &self.revisions,
+            reshaped: &self.reshaped,
             store: read.sequencer.store(),
         };
         // First hydration can be the largest read of the subscription.
@@ -2261,6 +2266,7 @@ impl BrowserBindings {
                             policy: &policy,
                             identity: self.identity.as_ref().ok_or("Missing identity")?,
                             revisions: &self.revisions,
+                            reshaped: &self.reshaped,
                             store,
                         }
                         .project(&verified, demand, worlds)
@@ -3379,6 +3385,9 @@ impl BrowserBindings {
         self.publication.position = resources.labels.position();
         for &(key, _) in &report.changed {
             self.revisions.insert(key, report.durable.batch);
+        }
+        for &key in &report.reshaped {
+            self.reshaped.insert(key, report.durable.batch);
         }
         if self.root_required() {
             let root = root.clone();

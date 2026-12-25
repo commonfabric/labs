@@ -354,8 +354,13 @@ pub enum MissingTarget<'a> {
     /// The row can exist. A computation that needs it cannot run on this image.
     Unknown,
     /// The row is gone (DATA-15) if the image has every relation of its type.
-    /// The function tells whether a relation was loaded.
-    Gone(&'a dyn Fn(RelationId) -> bool),
+    Gone {
+        /// Tells whether a relation was loaded.
+        loaded: &'a dyn Fn(RelationId) -> bool,
+        /// The person whom the image is for. A row that this person may not
+        /// know of counts as missing.
+        reader: &'a commonfabric_core_kernel::Clearance,
+    },
 }
 
 /// Where an image finds the rows that its stored references name.
@@ -793,22 +798,32 @@ pub fn settle_rows(
     labels: &mut LabelDictionary,
     targets: Targets,
 ) -> Result<(), Refusal> {
-    let MissingTarget::Gone(loaded) = targets.missing else {
+    let MissingTarget::Gone { loaded, reader } = targets.missing else {
         return Ok(());
     };
     for key in unsettled {
         let definition = &plan.relations[&key.relation];
-        let mut row = world.rows.get(&key).ok_or(Refusal::Refused)?.clone();
+        let row = world.rows.get(&key).ok_or(Refusal::Refused)?;
         let mut references = References {
             plan,
             world,
             scope: definition.scope,
             held: &|key| targets.held.contains_key(key.id.as_bytes()),
             loaded: &|relation| loaded(relation).then_some(true).ok_or(Refusal::Refused),
-            reader: None,
+            reader,
+            shared: true,
             labels,
             gone: Gone::default(),
         };
+        // Most references lead to a row that the reader may know of.
+        let mut missing = false;
+        for value in row.fields.values() {
+            missing |= references.any_missing(value)?;
+        }
+        if !missing {
+            continue;
+        }
+        let mut row = row.clone();
         for (id, value) in row.fields.iter_mut() {
             references.settle(&definition.fields[id].ty, value)?;
         }
@@ -822,8 +837,9 @@ pub fn settle_rows(
 /// The rows that a reader does not find, each with the label of that read.
 pub type Gone = RowTable<TimedLabel>;
 
-/// Lets a read of these rows find nothing, under the label of each. Returns
-/// those that were not known to be gone.
+/// Lets a read of these rows find nothing, under the label of each, also where
+/// the world has a row that this reader may not know of. Returns those that were
+/// not known to be gone.
 fn bury(
     world: &mut World,
     plan: &ExecutablePlan,
@@ -832,11 +848,10 @@ fn bury(
 ) -> Vec<RowKey> {
     let mut buried = vec![];
     for (key, label) in gone {
-        // The image can have a row that this reader may not know of.
-        if world.rows.contains_key(key) || world.tombstones.contains_key(key) {
+        if world.tombstones.contains_key(key) {
             continue;
         }
-        if plan.relations[&key.relation].scope != Scope::PerSpace {
+        if plan.relations[&key.relation].scope != Scope::PerSpace && !world.rows.contains_key(key) {
             let partition = policy.partition.to_le_bytes().to_vec();
             world.partitions.insert(key.clone(), partition);
         }
@@ -867,7 +882,9 @@ impl Replaced {
     pub fn unbury(&self, world: &mut World) {
         for key in &self.buried {
             world.tombstones.remove(key);
-            world.partitions.remove(key);
+            if !world.rows.contains_key(key) {
+                world.partitions.remove(key);
+            }
         }
     }
 
@@ -901,7 +918,8 @@ impl SessionValue {
             scope: Scope::PerSession,
             held: &|_| false,
             loaded: &|relation| Ok(loaded(relation)),
-            reader: Some(reader),
+            reader,
+            shared: false,
             labels,
             gone: Gone::default(),
         };
@@ -1248,21 +1266,14 @@ pub fn optional_targets(
         .collect()
 }
 
-/// The parameters of the policies that say who may know of a row of the relation.
-fn membership_parameters<'a>(
-    plan: &'a ExecutablePlan,
-    def: &RelationDef,
-) -> impl Iterator<Item = &'a AtomParameter> {
+/// Whether the members of a role may know of a row of the relation.
+fn has_readers_by_role(plan: &ExecutablePlan, def: &RelationDef) -> bool {
     let policies = [def.policies.existence, def.policies.write_ceiling];
     let policies = policies.into_iter().flatten().map(|id| &plan.policies[&id]);
     let clauses = policies.flat_map(|policy| &policy.confidentiality.clauses);
     let atoms = clauses.flat_map(|clause| &clause.alternatives);
-    atoms.flat_map(|atom| &atom.parameters)
-}
-
-/// Whether each reader has other rows of the relation.
-fn has_rows_per_reader(plan: &ExecutablePlan, def: &RelationDef) -> bool {
-    membership_parameters(plan, def).any(|p| matches!(p, AtomParameter::Context { .. }))
+    let mut parameters = atoms.flat_map(|atom| &atom.parameters);
+    parameters.any(|parameter| matches!(parameter, AtomParameter::Input { .. }))
 }
 
 /// Applies DATA-15 to the references of a decoded value.
@@ -1271,11 +1282,14 @@ fn has_rows_per_reader(plan: &ExecutablePlan, def: &RelationDef) -> bool {
 /// taken for one of the first relation of its type, and a read that finds
 /// nothing has the label of all of them.
 ///
-/// A missing row can also be one that this reader may not know of. An optional
-/// field reads as absent only if whoever reads the reference may know of the
-/// rows in those relations. Otherwise the reference stays, and a read through it
-/// has the outcome of a read of a row that the reader may not know of. An image
-/// can have such a row, and it counts as missing.
+/// A row that this reader may not know of is treated in the same way, also if
+/// the image has it. So the reader does not learn that the row exists or that
+/// somebody removes it. The label of the row itself decides, because evidence
+/// can release a row to somebody who is not a reader of its relation.
+///
+/// An optional field reads as absent only if whoever reads the reference may know
+/// of the rows in those relations. Otherwise the reference stays, and a read
+/// through it fails.
 struct References<'a> {
     plan: &'a ExecutablePlan,
     world: &'a World,
@@ -1285,15 +1299,31 @@ struct References<'a> {
     held: &'a dyn Fn(&RowKey) -> bool,
     /// Whether the image has every row of a relation that the reader can have.
     loaded: &'a dyn Fn(RelationId) -> Result<bool, Refusal>,
-    /// The only reader of the value. Without one, the label of the reference
-    /// says who can read it.
-    reader: Option<&'a commonfabric_core_kernel::Clearance>,
+    reader: &'a commonfabric_core_kernel::Clearance,
+    /// Whether others can read the value too. The label of the reference says
+    /// who can.
+    shared: bool,
     labels: &'a mut LabelDictionary,
     /// The rows that a read does not find, each with the label of that read.
     gone: Gone,
 }
 
 impl References<'_> {
+    /// Whether the value names a row that this reader does not find.
+    fn any_missing(&mut self, value: &Datum) -> Result<bool, Refusal> {
+        if let Value::Reference(Reference::Row(key) | Reference::Field { row: key, .. }) =
+            &*value.value
+        {
+            return self.is_missing(key);
+        }
+        for value in value.children() {
+            if self.any_missing(value)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn settle(&mut self, ty: &FieldType, value: &mut Datum) -> Result<(), Refusal> {
         // An optional column can have a presence wrapper of its own.
         if ty.optional
@@ -1319,16 +1349,18 @@ impl References<'_> {
                 },
                 Value::Reference(Reference::Row(key) | Reference::Field { row: key, .. }),
             ) => {
-                let key = key.clone();
-                let Some((bound, known)) = self.missing(*row_type, &key, &label)? else {
+                let Some((home, bound, known)) = self.missing(*row_type, key, &label)? else {
                     return Ok(());
                 };
+                if key.relation != home {
+                    key.relation = home;
+                }
+                self.gone.insert(key.clone(), bound.clone());
                 if optional && known {
                     // Whoever wrote the reference did not write that the row is gone.
                     let label = crate::cfc::join(self.labels, &label, &bound)?;
                     *value = Datum::new(Value::Undefined, label);
                 }
-                self.gone.insert(key, bound);
             }
             (TypeDef::Optional { value: ty }, Value::Some(inner)) => {
                 self.visit(*ty, true, inner)?;
@@ -1363,54 +1395,49 @@ impl References<'_> {
         Ok(())
     }
 
-    /// The label of a read that finds nothing, and whether whoever reads the
-    /// reference may know that the row is gone. Nothing if the image has the row
-    /// or cannot tell.
+    /// The relation that a missing row is taken for, the label of a read that
+    /// finds nothing, and whether whoever reads the reference may know that the
+    /// row is gone. Nothing if the reader finds the row or the image cannot tell.
     fn missing(
         &mut self,
         row_type: TypeId,
         key: &RowKey,
         label: &TimedLabel,
-    ) -> Result<Option<(TimedLabel, bool)>, Refusal> {
-        let held = match self.world.rows.get(key) {
-            Some(row) => !self.hidden(key, row)?,
-            None => (self.held)(key),
-        };
-        if held {
+    ) -> Result<Option<(RelationId, TimedLabel, bool)>, Refusal> {
+        if !self.is_missing(key)? {
             return Ok(None);
         }
+        let mut home = None;
         let mut known = true;
         let mut bound = self.labels.public();
         for (relation, def) in homes(self.plan, row_type) {
             if !(self.loaded)(relation)? {
                 return Ok(None);
             }
+            home.get_or_insert(relation);
             // The image has no rows of other people, and their rows are not gone.
             known &= def.scope == Scope::PerSpace || self.scope != Scope::PerSpace;
             // A row keeps the readers of the time at which it was made, and the
             // members of a role can be others now.
-            known &= !membership_parameters(self.plan, def)
-                .any(|p| matches!(p, AtomParameter::Input { .. }));
+            known &= !has_readers_by_role(self.plan, def);
             let membership = crate::cfc::membership_bound(self.world, relation, self.labels)?;
             bound = crate::cfc::join(self.labels, &bound, &membership)?;
         }
-        known &= match self.reader {
-            Some(reader) => self.labels.can_access_id(reader, &bound),
-            None => self.labels.can_write_ids(&bound, label),
+        known &= match self.shared {
+            false => self.labels.can_access_id(self.reader, &bound),
+            true => self.labels.can_write_ids(&bound, label),
         }
         .map_err(|_| Refusal::Refused)?;
-        Ok(Some((bound, known)))
+        Ok(Some((home.unwrap_or(key.relation), bound, known)))
     }
 
-    /// Whether the image has the row, but this reader may not know of it. The
-    /// label of a relation with rows per reader is the one of this reader's rows.
-    fn hidden(&mut self, key: &RowKey, row: &Row) -> Result<bool, Refusal> {
-        if !has_rows_per_reader(self.plan, &self.plan.relations[&key.relation]) {
-            return Ok(false);
-        }
-        let bound = crate::cfc::membership_bound(self.world, key.relation, self.labels)?;
-        let own = self.labels.can_write_ids(&row.existence, &bound);
-        Ok(!own.map_err(|_| Refusal::Refused)?)
+    /// Whether the row does not exist, or this reader may not know of it.
+    fn is_missing(&mut self, key: &RowKey) -> Result<bool, Refusal> {
+        let Some(row) = self.world.rows.get(key) else {
+            return Ok(!(self.held)(key));
+        };
+        let known = self.labels.can_access_id(self.reader, &row.existence);
+        Ok(!known.map_err(|_| Refusal::Refused)?)
     }
 }
 
@@ -1419,16 +1446,12 @@ impl Decoder<'_> {
         let relation = match (self.targets.held.get(id), self.targets.missing) {
             (Some(&relation), _) => {
                 let def = self.plan.relations.get(&relation);
-                let def = def.filter(|def| def.row_type == row_type);
-                self.unsettled |= def.is_some_and(|def| has_rows_per_reader(self.plan, def));
-                def.map(|_| relation)
+                def.filter(|def| def.row_type == row_type).map(|_| relation)
             }
             (None, MissingTarget::Refused) => None,
-            (None, _) => {
-                self.unsettled = true;
-                homes(self.plan, row_type).map(|(id, _)| id).next()
-            }
+            (None, _) => homes(self.plan, row_type).map(|(id, _)| id).next(),
         };
+        self.unsettled = true;
         Ok(RowKey {
             relation: relation.ok_or(Refusal::Refused)?,
             id: parse_id(id),
