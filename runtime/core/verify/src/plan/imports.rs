@@ -1,5 +1,7 @@
 //! Checks the types of bindings across separately interned plan schemas.
 
+use std::collections::BTreeMap;
+
 use super::{
     reasons::*,
     schema::{contract, scan_work},
@@ -26,7 +28,14 @@ impl<'a> Schema<'a> {
         let (asked, given) = ((imported, asked), (self.plan, given));
         let named = !self.predecessor;
         require(
-            compatible_unless(&mut seen, self.budget, asked, given, named)?,
+            compatible_unless(
+                &mut seen,
+                References::Whole,
+                self.budget,
+                asked,
+                given,
+                named,
+            )?,
             InvalidBinding,
         )
     }
@@ -45,6 +54,7 @@ impl<'a> Schema<'a> {
         let mut seen = TypePairs::new();
         compatible_unless(
             &mut seen,
+            References::Whole,
             self.budget,
             (self.plan, local),
             (imported, remote),
@@ -170,7 +180,7 @@ impl<'a> Schema<'a> {
 /// pair is what one plan asks for, and the second is what the other one gives.
 struct Pairs<'a> {
     /// Applies to the pairs that are added as well.
-    contracts: Contracts,
+    references: References<'a>,
     /// Whether the names of record fields count.
     named: bool,
     asked: &'a mut Vec<(TypeId, TypeId)>,
@@ -189,18 +199,25 @@ fn compatible(
     remote: TypeId,
 ) -> Check<bool> {
     let mut seen = TypePairs::new();
-    compatible_unless(&mut seen, budget, (plan, local), (imported, remote), true)
+    let (local, remote) = ((plan, local), (imported, remote));
+    compatible_unless(&mut seen, References::Whole, budget, local, remote, true)
 }
 
-/// What a comparison does with the contracts of instance and pattern references.
-#[derive(Clone, Copy, PartialEq)]
-enum Contracts {
-    Compare,
+/// How a comparison treats references.
+#[derive(Clone, Copy)]
+pub(super) enum References<'a> {
+    /// Everything that a reference names is compared.
+    Whole,
     /// Compares what a pattern reference asks of whoever gets it. Each use of an
     /// instance checks what it needs of it.
     Patterns,
-    /// Each use of a stored reference checks what it needs of it (XSPACE-37).
-    CheckAtUse,
+    /// A stored field holds the reference. One to a stored row fits by the
+    /// relation of that row. Each use of an instance or a pattern checks what
+    /// it needs of it (XSPACE-37).
+    Stored(&'a RowOwners),
+    /// Another pattern can supply the types that a stored reference names, so
+    /// a row there is compared. Instances and patterns are checked at each use.
+    Supplied,
 }
 
 /// Compares two types, apart from the pairs in `accepted`. The pairs it
@@ -208,22 +225,11 @@ enum Contracts {
 /// of record fields count only if `named` is set.
 pub(super) fn compatible_unless(
     accepted: &mut TypePairs,
+    references: References<'_>,
     budget: &schema::Budget,
     (plan, local): (&ExecutablePlan, TypeId),
     (imported, remote): (&ExecutablePlan, TypeId),
     named: bool,
-) -> Check<bool> {
-    let (local, remote) = ((plan, local), (imported, remote));
-    alike(accepted, budget, local, remote, named, Contracts::Compare)
-}
-
-fn alike(
-    accepted: &mut TypePairs,
-    budget: &schema::Budget,
-    (plan, local): (&ExecutablePlan, TypeId),
-    (imported, remote): (&ExecutablePlan, TypeId),
-    named: bool,
-    contracts: Contracts,
 ) -> Check<bool> {
     let mut turned = TypePairs::new();
     let (mut asked, mut supplied) = (vec![(local, remote)], Vec::new());
@@ -231,7 +237,7 @@ fn alike(
         if let Some(pair) = asked.pop() {
             budget.charge(1)?;
             let pairs = Pairs {
-                contracts,
+                references,
                 named,
                 asked: &mut asked,
                 supplied: &mut supplied,
@@ -243,7 +249,7 @@ fn alike(
         } else if let Some(pair) = supplied.pop() {
             budget.charge(1)?;
             let pairs = Pairs {
-                contracts,
+                references,
                 named,
                 asked: &mut supplied,
                 supplied: &mut asked,
@@ -344,7 +350,7 @@ fn shape(
             TypeDef::Reference {
                 kind: RefKind::Instance { .. },
             },
-        ) if pairs.contracts != Contracts::Compare => {}
+        ) if !matches!(pairs.references, References::Whole) => {}
         (
             TypeDef::Reference {
                 kind: RefKind::PatternRef { .. },
@@ -352,9 +358,17 @@ fn shape(
             TypeDef::Reference {
                 kind: RefKind::PatternRef { .. },
             },
-        ) if pairs.contracts == Contracts::CheckAtUse => {}
+        ) if matches!(
+            pairs.references,
+            References::Stored(_) | References::Supplied
+        ) => {}
         (TypeDef::Reference { kind: l }, TypeDef::Reference { kind: r }) => {
-            return reference(budget, plan, l, imported, r, pairs);
+            return match pairs.references {
+                References::Stored(owners) => {
+                    stored_reference(owners, budget, plan, l, imported, r, pairs)
+                }
+                _ => reference(budget, plan, l, imported, r, pairs),
+            };
         }
         // Effect-vector provenance is local to the sink that produced it.
         (
@@ -383,6 +397,53 @@ fn fields<K: Ord>(
         pairs.asked.push((l.ty, r.ty));
     }
     true
+}
+
+/// Compares two references that a stored field can hold.
+///
+/// A reference designates a row (DATA-10) and holds nothing of it, so it stays
+/// good while it names rows of the same relations. What may change in those
+/// rows is decided where their relation is compared.
+fn stored_reference(
+    owners: &RowOwners,
+    budget: &schema::Budget,
+    plan: &ExecutablePlan,
+    local: &RefKind,
+    imported: &ExecutablePlan,
+    remote: &RefKind,
+    pairs: &mut Pairs<'_>,
+) -> Check<bool> {
+    if let (RefKind::RowRef { row_type: l }, RefKind::RowRef { row_type: r }) = (local, remote)
+        && let Some(same) = owners.same(*l, *r)
+    {
+        return Ok(same);
+    }
+    // It names its owner by a reference to that row.
+    if let RefKind::PerRowRef { .. } = local {
+        return reference(budget, plan, local, imported, remote, pairs);
+    }
+    // Another pattern can supply what any other reference names, and its types
+    // are not compared in this upgrade. So they have to be as before.
+    let (mut asked, mut supplied) = (Vec::new(), Vec::new());
+    let mut named = Pairs {
+        references: References::Supplied,
+        named: pairs.named,
+        asked: &mut asked,
+        supplied: &mut supplied,
+    };
+    if !reference(budget, plan, local, imported, remote, &mut named)? {
+        return Ok(false);
+    }
+    for (ours, theirs, pairs) in [(plan, imported, asked), (imported, plan, supplied)] {
+        let mut seen = TypePairs::new();
+        for (l, r) in pairs {
+            let (l, r) = ((ours, l), (theirs, r));
+            if !compatible_unless(&mut seen, References::Supplied, budget, l, r, true)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 fn reference(
@@ -941,30 +1002,88 @@ impl PlanSchema<'_> {
     /// instance can lack a field that this plan reads: the instance can give it all
     /// the same, and otherwise only that field is missing.
     pub fn accepts_argument(&self, local: TypeId, sender: &PlanSchema<'_>, remote: TypeId) -> bool {
-        self.compares(local, sender, remote, Contracts::Patterns)
+        compatible_unless(
+            &mut TypePairs::new(),
+            References::Patterns,
+            &schema::Budget::default(),
+            (self.plan, local),
+            (sender.plan, remote),
+            true,
+        )
+        .unwrap_or(false)
     }
 
     /// Checks that a stored value of the type `local` is one of the type `remote`
     /// of the next version. The contract of an instance or a pattern that the value
-    /// refers to can be another one.
+    /// refers to can be another one. A row that it refers to is compared.
     pub fn keeps_stored(&self, local: TypeId, next: &PlanSchema<'_>, remote: TypeId) -> bool {
-        self.compares(local, next, remote, Contracts::CheckAtUse)
-    }
-
-    fn compares(
-        &self,
-        local: TypeId,
-        other: &PlanSchema<'_>,
-        remote: TypeId,
-        contracts: Contracts,
-    ) -> bool {
-        alike(
+        compatible_unless(
             &mut TypePairs::new(),
+            References::Supplied,
             &schema::Budget::default(),
             (self.plan, local),
-            (other.plan, remote),
+            (next.plan, remote),
             true,
-            contracts,
+        )
+        .unwrap_or(false)
+    }
+}
+
+/// The relations that each row type of two versions of one pattern belongs to.
+///
+/// A relation keeps its number through a change of its name or its fields
+/// (LIFE-2). Only relations without fields can share a row type.
+pub(super) struct RowOwners {
+    old: BTreeMap<TypeId, Vec<RelationId>>,
+    new: BTreeMap<TypeId, Vec<RelationId>>,
+}
+
+impl RowOwners {
+    /// Reports whether both row types belong to the same relations. There is
+    /// no answer if neither belongs to one. The store compares a column of
+    /// references in the same way.
+    fn same(&self, before: TypeId, after: TypeId) -> Option<bool> {
+        match (self.old.get(&before), self.new.get(&after)) {
+            (None, None) => None,
+            (before, after) => Some(before == after),
+        }
+    }
+}
+
+/// Compares the types of stored fields between two versions of one pattern.
+pub(crate) struct StoredTypes<'a> {
+    old: &'a PlanSchema<'a>,
+    new: &'a PlanSchema<'a>,
+    owners: RowOwners,
+}
+
+impl<'a> StoredTypes<'a> {
+    pub fn new(old: &'a PlanSchema<'a>, new: &'a PlanSchema<'a>) -> Self {
+        let owners = |schema: &PlanSchema<'_>| {
+            let mut owners = BTreeMap::<TypeId, Vec<RelationId>>::new();
+            for (id, relation) in &schema.plan.relations {
+                owners.entry(relation.row_type).or_default().push(*id);
+            }
+            owners
+        };
+        let owners = RowOwners {
+            old: owners(old),
+            new: owners(new),
+        };
+        Self { old, new, owners }
+    }
+
+    /// Checks that a value stored in a field of type `before` can be read as `after`.
+    /// The contract of an instance or a pattern that the value refers to can be
+    /// another one.
+    pub fn accepts(&self, before: TypeId, after: TypeId) -> bool {
+        compatible_unless(
+            &mut TypePairs::new(),
+            References::Stored(&self.owners),
+            &schema::Budget::default(),
+            (self.old.plan, before),
+            (self.new.plan, after),
+            true,
         )
         .unwrap_or(false)
     }
