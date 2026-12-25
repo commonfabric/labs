@@ -23,15 +23,14 @@ const remove = handler<{text:string},Lines>(({text},s)=>{
     for (const line of s.lines) if (line.text===text) s.lines.remove(line);
 });
 interface Adds {own:Verb<{text:string}>}
-type Given = {lines:Line[];page:InstanceRef<Adds>};
-const pass = handler<{text:string},Given>(({text},s)=>{s.page.own({text});});
-const Card = pattern((s:PatternState<Given>)=>({
+const pass = handler<{text:string;page:InstanceRef<Adds>},Lines>(({text,page})=>{page.own({text});});
+const Card = pattern((s:PatternState<Lines>)=>({
     add:add(s), change:change(s), remove:remove(s), pass:pass(s),
     texts:s.lines.map(l=>({text:l.text})), [UI]:<ul>{s.lines.map(l=><li>{l.text}</li>)}</ul>
 }));
-type Inside = Given & {cards:Default<{card:InstanceRef<Shown>}[],[]>};
+type Inside = Lines & {cards:Default<{card:InstanceRef<Shown>}[],[]>};
 const nest = handler<void,Inside>((_,s)=>{
-    const card:InstanceRef<Shown> = Card({lines:s.lines,page:s.page});
+    const card:InstanceRef<Shown> = Card({lines:s.lines});
     s.cards.push({card});
 });
 const Folder = pattern((s:PatternState<Inside>)=>({
@@ -39,12 +38,12 @@ const Folder = pattern((s:PatternState<Inside>)=>({
 }));
 type State = {lines:LINES;cards:Default<{card:InstanceRef<Shown>}[],[]>;count:Default<number,0>};
 const own = handler<{text:string},State>(({text},s)=>{s.lines.push({text});});
-const make = handler<{page:InstanceRef<Adds>},State>(({page},s)=>{
-    const card:InstanceRef<Shown> = Card({lines:s.lines,page});
+const make = handler<void,State>((_,s)=>{
+    const card:InstanceRef<Shown> = Card({lines:s.lines});
     s.cards.push({card});
 });
-const fold = handler<{page:InstanceRef<Adds>},State>(({page},s)=>{
-    const card:InstanceRef<Shown> = Folder({lines:s.lines,page});
+const fold = handler<void,State>((_,s)=>{
+    const card:InstanceRef<Shown> = Folder({lines:s.lines});
     s.cards.push({card});
 });
 const tally = handler<{count:number},{count:number}>(({count},s)=>{s.count=count;});
@@ -142,12 +141,8 @@ impl Desk {
     /// instance.
     async fn make(&mut self, target: Space, verb: &str) -> Space {
         let before = self.made();
-        let mut arguments = vec![];
-        if verb != "nest" {
-            arguments.push(("page", Argument::Handle(self.page.1)));
-        }
         let n = self.next();
-        call(&mut self.owner, target, verb, n, arguments).await;
+        call(&mut self.owner, target, verb, n, vec![]).await;
         let made = self.made();
         let mut made = made.difference(&before);
         (self.page.0, *made.next().expect("a new instance"))
@@ -258,7 +253,12 @@ async fn a_card_cannot_write_where_the_page_names_its_own_handler() {
     let refusal = desk.press(1, card, "add", "Milk").await;
     assert_eq!(refusal, Some(ReasonClass::Policy));
     assert_eq!(desk.read(1, page, ["Milk"]).await, [0]);
-    assert_eq!(desk.press(1, card, "pass", "Bread").await, None);
+    let n = desk.next();
+    let passed = vec![
+        ("text", Argument::Text("Bread".into())),
+        ("page", Argument::Handle(page.1)),
+    ];
+    call(&mut desk.owner, card, "pass", n, passed).await;
     assert_eq!(desk.press(1, page, "own", "Salt").await, None);
     for target in [page, card] {
         assert_eq!(desk.read(1, target, ["Bread", "Salt"]).await, [1, 1]);
