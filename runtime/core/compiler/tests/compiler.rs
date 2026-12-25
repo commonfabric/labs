@@ -1006,9 +1006,10 @@ fn an_author_can_change_the_type_of_an_instance_without_a_decision() {
     next.lock = Some(one.clone());
     next.lock_mode = LockMode::Check;
     let error = rejected(&next);
+    // The addition is the entry of the new field in the input (`member:`).
     assert_eq!(
         error.message,
-        "lock differs by 0 additions, 0 retirements and 1 renames"
+        "lock differs by 1 additions, 0 retirements and 1 renames"
     );
     next.lock_mode = LockMode::Update;
     assert_eq!(numbers(&lock(&next)), numbers(&one));
