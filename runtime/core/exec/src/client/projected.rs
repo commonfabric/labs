@@ -774,12 +774,14 @@ impl Windows {
                 .get(&place.template)
                 .ok_or(Refusal::Missing)?;
             let slots = sites(&definition.root);
-            let Some(TemplateNode::MemberView { member: hole, .. }) =
-                slots.get(place.slot as usize)
-            else {
-                return Err(Refusal::InvalidInput);
+            // A part has no reference that a pending gesture can clear.
+            let reference = match slots.get(place.slot as usize) {
+                Some(TemplateNode::MemberView { member: hole, .. }) => {
+                    Some(definition.holes[hole].field)
+                }
+                Some(_) => None,
+                None => return Err(Refusal::InvalidInput),
             };
-            let field = definition.holes[hole].field;
             let owner = self.addresses.iter().find(|(p, addr)| {
                 let node = if parent == 0 {
                     nodes.get(addr).copied()
@@ -792,10 +794,11 @@ impl Windows {
                     && node.is_some_and(|node| {
                         node.template == place.template
                             && node.row.as_ref().is_some_and(|row| {
-                                // A pending gesture can have cleared the reference.
                                 row.id == place.row
-                                    && row.fields().is_ok_and(|fields| {
-                                        fields.get(&field.0).and_then(member).is_some()
+                                    && reference.is_none_or(|field| {
+                                        row.fields().is_ok_and(|fields| {
+                                            fields.get(&field.0).and_then(member).is_some()
+                                        })
                                     })
                             })
                     })
