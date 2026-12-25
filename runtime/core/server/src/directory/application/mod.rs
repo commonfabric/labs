@@ -988,6 +988,13 @@ impl Execution<'_> {
                 Some((_, installed)) => installed,
                 None => plan,
             };
+            // All instances share this image, so it has the table's fields.
+            let def = &plan.relations[&key.relation];
+            let table = layout::installed_plan(&self.application.plans, snapshot, key, def)?;
+            let table: &ExecutablePlan = match &table {
+                Some((_, installed)) => installed,
+                None => plan,
+            };
             let (root, work) = live
                 .with_space_engine(|engine| {
                     engine.directory_root(live.core.store(), table, key.relation, &head)
