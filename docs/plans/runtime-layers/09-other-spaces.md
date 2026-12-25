@@ -50,8 +50,8 @@ _Build_: infrastructure is missing. _Remove_: no label requires the restriction.
 | What | Where | Today | Kind |
 | --- | --- | --- | --- |
 | Two calls, or a call and a write | `calls.rs:423` | Refused | build |
-| Call from a rule, a response or a branch | `calls.rs:453` | `policy` | build |
-| Argument with a reference, file or vector | `portable`, `calls.rs:326` | `policy` | build |
+| Call from a rule, a response or a branch | `calls.rs:453` | `unsupported` | build |
+| Argument with a reference, file or vector | `portable`, `calls.rs:326` | `unsupported` | build |
 | Call of an agent or a device after a restart | `limited`, `calls.rs:1197` | `unavailable` | build |
 | Run of an agent that waits in its own space after the tab was closed | `RuleWriter`, `directory/routing.rs:1141` | Refused | remove, build |
 | Call to a verb that asks for a signed act | `calls.rs:1240` | `evidence` | build |

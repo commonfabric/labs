@@ -498,6 +498,13 @@ fn rule_outcomes(
     outcomes.into_iter().map(|(sent, _)| sent).collect()
 }
 
+/// How many events a rule sent, and the closed space that it read from.
+#[cfg(not(target_arch = "wasm32"))]
+type RuleOutcome = (
+    Result<usize, commonfabric_core_exec::issues::Failure>,
+    Option<[u8; 32]>,
+);
+
 /// As [`rule_outcomes`], with a space that each of `offers` prepares, and with
 /// the closed space that the rule read from.
 #[cfg(not(target_arch = "wasm32"))]
@@ -505,10 +512,7 @@ fn outcomes<F: FnOnce(&mut commonfabric_core_exec::wish::Sources, [u8; 32])>(
     wishes: &str,
     sent: &str,
     offers: impl IntoIterator<Item = F>,
-) -> Vec<(
-    Result<usize, commonfabric_core_exec::issues::Failure>,
-    Option<[u8; 32]>,
-)> {
+) -> Vec<RuleOutcome> {
     use commonfabric_core_compiler::{
         CompileRequest, CompileResponse, LockMode, compile_in_process,
     };
@@ -577,26 +581,21 @@ fn a_rule_waits_for_a_wish_from_a_space_that_cannot_be_opened() {
     assert_eq!(outcomes, [(Err(Failure::Waiting), Some(HOLDER))]);
 }
 
-/// A rule can ask whether a list is ready, and then gets an answer. The host
-/// learns of the closed space in this case too, and evaluates the rule again.
+/// A rule has to ask whether a list is ready, and then gets an answer. The host
+/// learns of the closed space all the same, and evaluates the rule again.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_rule_that_reads_a_list_names_the_space_that_cannot_be_opened() {
     use commonfabric_core_exec::wish::Sources;
 
-    let read = |note: &str| {
+    for some in ["\"some\"", "`${s.offers.length}`"] {
         let outcomes = outcomes(
             r#"offers: Wish<{ name: string }[], "space", "offers">"#,
-            &format!("once(send, {{ note: {note} }}).pending"),
+            &format!(r#"once(send, {{ note: isReady(s.offers) ? {some} : "none" }}).pending"#),
             [|sources: &mut Sources, space| sources.close(space, HOLDER)],
         );
-        <[_; 1]>::try_from(outcomes).unwrap()
-    };
-    let [asked] = read(r#"isReady(s.offers) ? "some" : "none""#);
-    assert_eq!(asked, (Ok(1), Some(HOLDER)));
-    let [(sent, space)] = read("`${s.offers.length}`");
-    assert!(sent.is_err());
-    assert_eq!(space, Some(HOLDER));
+        assert_eq!(outcomes, [(Ok(1), Some(HOLDER))], "{some}");
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

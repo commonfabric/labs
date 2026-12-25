@@ -1739,6 +1739,19 @@ impl Host {
         Ok(std::fs::create_dir(file)?)
     }
 
+    /// Waits until the server has tried `times` more times to open `space`.
+    async fn retries(&self, space: SpaceId, times: usize) -> HostResult<()> {
+        let tried = async {
+            let mut seen = std::collections::BTreeSet::new();
+            while seen.len() <= times {
+                // Each attempt that fails sets the time of the next one.
+                seen.extend(self.directory.shared.reopens_at(space));
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        Ok(tokio::time::timeout(Duration::from_secs(60), tried).await?)
+    }
+
     fn repair(&self, space: SpaceId) -> HostResult<()> {
         let file = self.database(space)?;
         std::fs::remove_dir(&file)?;
@@ -1843,13 +1856,12 @@ async fn an_automatic_event_waits_for_a_home_that_cannot_open() -> HostResult<()
     let mut client = host.connect();
     let write = host.event("write", Argument::Text("figs".into()), 2);
     committed(host.settle(&mut client, write).await?);
-    // The server tries the Home again, more than once.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    host.retries(home.home, 2).await?;
     // Nobody has the page open while the Home is closed, and the server closes
     // the files of its space.
     drop(client);
     host.park(host.home).await?;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    host.retries(home.home, 1).await?;
     let mut client = host.connect();
     assert!(host.subscribe(&mut client, "kept").await?.is_empty());
     drop(client);
@@ -1907,7 +1919,7 @@ async fn commits_that_wait_for_a_home_leave_one_scan_that_costs_nothing() -> Hos
     let first = host.waiting().await?;
     assert_eq!(first.len(), 1);
     let evaluated = stored(&first)?;
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    host.retries(home.home, 2).await?;
     assert_eq!(host.waiting().await?, first);
     assert_eq!(stored(&first)?, evaluated);
 
@@ -1918,8 +1930,6 @@ async fn commits_that_wait_for_a_home_leave_one_scan_that_costs_nothing() -> Hos
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_later_change_can_take_an_event_that_waits_for_a_home() -> HostResult<()> {
-    use crate::directory::catalog::EdgeKind;
-
     let mut host = Host::with(FOLLOW, RemoteLookup::Refused).await?;
     let mut client = host.connect();
     let home = host.beside_home(&mut client).await?;
@@ -1931,16 +1941,24 @@ async fn a_later_change_can_take_an_event_that_waits_for_a_home() -> HostResult<
     host.obstruct(home.home).await?;
 
     let mut client = host.connect();
-    let friend_space = friend.home;
     let follower = std::mem::replace(&mut host.place, friend);
-    let watches = [(friend_space, EdgeKind::RuleTrigger)].into();
+    let mut tried_to = 0;
     for (name, id) in [("Ben", 3), ("Cleo", 4)] {
         let shared = &host.directory.shared;
-        shared.catalog.replace_views(follower.home, &watches)?;
         let rename = host.event("rename", Argument::Text(name.into()), id);
         host.commit(&mut client, rename).await?;
-        // The rule runs for this change before the next one.
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // The server tries the rule for this change before the next one.
+        let tried = async {
+            loop {
+                let rules = shared.catalog.pending_rules(None)?;
+                let last = rules.last().map_or(0, |rule| rule.id);
+                if last > tried_to && shared.waves.lock().unwrap().tried.contains(&last) {
+                    return HostResult::Ok(last);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tried_to = tokio::time::timeout(Duration::from_secs(60), tried).await??;
     }
     // Only the later change goes on waiting.
     let one = async {

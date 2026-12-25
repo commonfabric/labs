@@ -35,6 +35,7 @@ import { bindSigningSocket } from "../../client/src/host/transport.ts";
 import {
   decodeDelegation,
   descriptionStatement,
+  DeviceKey,
   parseDid,
   SigningKey,
   verifyChain,
@@ -63,10 +64,12 @@ import {
 import {
   describeRunnable,
   empty,
-  loadingNotice,
+  type LoadingNotice,
   registrationStatus,
+  whileLoading,
 } from "../src/row/panels.ts";
 import { previewExport } from "../src/row/pattern-history.ts";
+import { appearanceControl } from "../src/row/theme.ts";
 import { proposalEvent } from "../src/row/proposals.ts";
 import { deviceLogin, openEnrolledConnection } from "../src/row/sign-in.ts";
 import { installGlobals } from "./browser-globals.ts";
@@ -396,13 +399,13 @@ async function linked(now = () => BigInt(Date.now())) {
     get prompts() {
       return prompts;
     },
-    seed: (await savedDevice(storage)).deviceSeed.toHex(),
+    key: DeviceKey.restore((await savedDevice(storage)).deviceKey),
   };
 }
 
 /** A directory lease with a fixed reserved instance and observable signed requests. */
 function directory(identity: Awaited<ReturnType<typeof linked>>) {
-  const key = new SigningKey(Uint8Array.fromHex(identity.seed));
+  const { key } = identity;
   const owner = new SigningKey();
   const digest = parseDid(owner.did)!;
   const instance = new Uint8Array(32).fill(3);
@@ -841,7 +844,56 @@ describe("empty()", () => {
   });
 });
 
-describe("loadingNotice()", () => {
+describe("appearanceControl()", () => {
+  it("applies and saves a choice, and follows the device again on System", () => {
+    const saved = new Map([["cf-theme-preference", "dark"]]);
+    const told: string[] = [];
+    let blocked = false;
+    const store = (write: () => void) => {
+      if (blocked) throw new Error("Storage is blocked");
+      write();
+    };
+    const root = { dataset: { theme: "dark" } as { theme?: string } };
+    const restore = installGlobals({
+      localStorage: {
+        setItem: (key: string, value: string) =>
+          store(() => saved.set(key, value)),
+        removeItem: (key: string) => store(() => saved.delete(key)),
+      },
+      document: {
+        documentElement: root,
+        createElement: () => {
+          const children: unknown[] = [];
+          return { children, append: (node: unknown) => children.push(node) };
+        },
+        dispatchEvent: (event: CustomEvent) => told.push(event.detail),
+      },
+    });
+    try {
+      const select = appearanceControl().children[0] as HTMLSelectElement;
+      const choose = (value: string) => {
+        select.value = value;
+        select.onchange!(new Event("change"));
+      };
+      expect(select.value).toBe("dark");
+      choose("light");
+      expect(root.dataset.theme).toBe("light");
+      expect([...saved.values()]).toEqual(["light"]);
+      choose("auto");
+      expect(root.dataset).toEqual({});
+      expect([...saved]).toEqual([]);
+      // Without storage a choice still applies to this page.
+      blocked = true;
+      choose("dark");
+      expect(root.dataset.theme).toBe("dark");
+      expect(told).toEqual(["light", "auto", "dark"]);
+    } finally {
+      restore();
+    }
+  });
+});
+
+describe("LoadingNotice", () => {
   /** An empty page whose status lines the test can read. */
   function emptyPage() {
     const lines = new Set<{ textContent: string; role?: string }>();
@@ -888,35 +940,46 @@ describe("loadingNotice()", () => {
     };
   }
 
-  it("says that a page is loading until its first content", () => {
+  /** Opens a page, runs `during` while it opens, and then ends opening it. */
+  const opening = (
+    app: HTMLElement,
+    during: (notice: LoadingNotice) => void,
+  ) =>
+    whileLoading(async (notice) => {
+      notice.show(app);
+      await during(notice);
+    });
+
+  it("says that a page is loading until its first content", async () => {
     using time = new FakeTime();
     using page = emptyPage();
-    using _notice = loadingNotice(page.app);
-    time.tick(499);
-    expect(page.status()).toEqual(["status: "]);
-    time.tick(1);
-    expect(page.status()).toEqual(["status: Loading…"]);
-    page.draw();
-    expect(page.status()).toEqual([]);
+    await opening(page.app, () => {
+      time.tick(499);
+      expect(page.status()).toEqual(["status: "]);
+      time.tick(1);
+      expect(page.status()).toEqual(["status: Loading…"]);
+      page.draw();
+      expect(page.status()).toEqual([]);
+    });
   });
 
-  it("says nothing on a page that shows its content at once", () => {
+  it("says nothing on a page that shows its content at once", async () => {
     using time = new FakeTime();
     using page = emptyPage();
-    using _notice = loadingNotice(page.app);
-    page.draw();
-    time.tick(1000);
-    expect(page.status()).toEqual([]);
+    await opening(page.app, () => {
+      page.draw();
+      time.tick(1000);
+      expect(page.status()).toEqual([]);
+    });
   });
 
-  it("stays while the mounted pattern has drawn nothing", () => {
+  it("stays while the mounted pattern has drawn nothing", async () => {
     using time = new FakeTime();
     using page = emptyPage();
-    {
-      using notice = loadingNotice(page.app);
+    await opening(page.app, (notice) => {
       page.addTheme();
       notice.keepUntil(new Promise(() => {}));
-    }
+    });
     time.tick(500);
     expect(page.status()).toEqual(["status: Loading…"]);
     page.draw();
@@ -926,30 +989,30 @@ describe("loadingNotice()", () => {
   it("goes away when a pattern settles without content or closes", async () => {
     using _time = new FakeTime();
     using page = emptyPage();
-    for (const settled of [Promise.resolve(), Promise.reject(new Error())]) {
-      {
-        using notice = loadingNotice(page.app);
-        notice.keepUntil(settled);
-      }
+    for (const fails of [false, true]) {
+      const settled = Promise.withResolvers<void>();
+      await opening(page.app, (notice) => notice.keepUntil(settled.promise));
       expect(page.status()).toHaveLength(1);
-      await settled.catch(() => {});
+      if (fails) settled.reject(new Error());
+      else settled.resolve();
+      await settled.promise.catch(() => {});
       await Promise.resolve();
       expect(page.status()).toEqual([]);
     }
   });
 
-  it("goes away when opening the page ends without content", () => {
+  it("goes away when opening the page ends without content or fails", async () => {
     using time = new FakeTime();
     using page = emptyPage();
-    {
-      using _shown = loadingNotice(page.app);
+    await opening(page.app, () => {
       time.tick(500);
       expect(page.status()).toHaveLength(1);
-    }
+    });
     expect(page.status()).toEqual([]);
-    {
-      using _early = loadingNotice(page.app);
-    }
+    const failed = opening(page.app, () => {
+      throw new Error("No connection");
+    });
+    await expect(failed).rejects.toThrow("No connection");
     time.tick(1000);
     expect(page.status()).toEqual([]);
   });
@@ -1447,7 +1510,6 @@ describe("Row shell browser", () => {
       kind: "delegation",
       statement: identity.records[1],
     });
-    expect(reply.statement.toHex().includes(identity.seed)).toBe(false);
     expect(reply.statement.toHex().includes("43".repeat(32))).toBe(false);
     const link = decodeDelegation(reply.statement);
     expect(link.issuer).toBe(identity.device.principal);

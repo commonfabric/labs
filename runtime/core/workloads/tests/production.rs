@@ -548,11 +548,13 @@ async fn mixed_scope_uses_only_the_authenticated_sessions_supplied_field() {
     let mut event = m.add(2, "ignored");
     event
         .session_values
+        .fields
         .insert((m.session_row(1), draft), text("from draft"));
     actor.commit(event).await;
     let mut wrong = m.add(3, "ignored");
     wrong
         .session_values
+        .fields
         .insert((m.session_row(2), draft), text("foreign"));
     assert_eq!(
         actor.outcome(wrong).await,

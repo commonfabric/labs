@@ -787,7 +787,12 @@ impl Live {
                 {
                     return Ok((self.before_admission(peer, class), previous));
                 }
-                if branch.is_some() || matches!(class, ReasonClass::Invalid | ReasonClass::NotFound)
+                // A client sends a delegation again if it lost the answer, so
+                // the refusal of one that is already here needs no record.
+                let repeated = verb == SpaceVerbId::RecordDelegation && class == ReasonClass::Guard;
+                if branch.is_some()
+                    || repeated
+                    || matches!(class, ReasonClass::Invalid | ReasonClass::NotFound)
                 {
                     return Ok((rejected(class), previous));
                 }
@@ -845,7 +850,7 @@ impl Live {
         let time = now() as i64;
         peer.verified
             .live(time as u64)
-            .map_err(|_| ReasonClass::Policy)?;
+            .map_err(|_| ReasonClass::ENDED)?;
         let invalid = ReasonClass::Invalid;
         let key = &m.client_event_id;
         match m.handler {
@@ -932,15 +937,23 @@ impl Live {
                 let Some(Value::Bytes(bytes)) = args.get(&1).filter(|_| args.len() == 1) else {
                     return Err(invalid.into());
                 };
-                if session.acts_for || actor.0 != self.core.space_id() || !peer.active() {
-                    return Err(ReasonClass::Policy.into());
+                if !peer.active() {
+                    return Err(ReasonClass::ENDED.into());
+                }
+                if session.acts_for {
+                    return Err(ReasonClass::SCOPE.into());
+                }
+                if actor.0 != self.core.space_id() {
+                    return Err(invalid.into());
                 }
                 if m.handler == SpaceVerbId::RecordDelegation as u32 {
                     let link = Delegation::decode(bytes).map_err(|_| invalid)?;
-                    if link.issuer.digest() != actor.0
-                        || !peer.verified.accepts(&link)
-                        || link.verify(time as u64).is_err()
-                    {
+                    if link.issuer.digest() != actor.0 || link.verify(time as u64).is_err() {
+                        return Err(invalid.into());
+                    }
+                    // The lifetime has no reason of its own yet (change 1.1b in
+                    // docs/plans/runtime-layers/01-reasons.md).
+                    if !peer.verified.accepts(&link) {
                         return Err(ReasonClass::Policy.into());
                     }
                     if self.core.store().delegation_recorded(actor, link.id)? {
@@ -958,7 +971,7 @@ impl Live {
                     if proof.issuer.digest() != actor.0
                         || proof.verify(chain, time as u64, |_| false).is_err()
                     {
-                        return Err(ReasonClass::Policy.into());
+                        return Err(invalid.into());
                     }
                     Ok(self.core.change_delegation(
                         session,

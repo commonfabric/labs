@@ -165,10 +165,10 @@ pub(super) fn arguments(
             }
         };
         // The verifier admits an optional expression for a sparse field.
-        // CLIENT-67 gives reviewed captures to the server to reconstruct.
         if matches!(
             binding.target,
             EventBindingTarget::Handler { .. }
+                | EventBindingTarget::Reviewed { .. }
                 | EventBindingTarget::VerbRef {
                     reference: Binding::Verb { .. }
                 }
@@ -451,9 +451,10 @@ impl Pending {
         let event_session = replay.session.at_event_time(self.time);
         let bindings = PlanTable::new();
         let authority = PlanTable::new();
+        let stated = tab_lists::as_stated(world, &self.lists, &event_session, labels);
         let mut evaluator = Evaluator::new(
             replay.plan,
-            world,
+            &stated,
             &event_session,
             replay.identity,
             &bindings,
@@ -461,6 +462,7 @@ impl Pending {
         );
         evaluator.origin = EventOrigin::Session;
         // Replay the session inputs the server received, even after another edit.
+        // The lists are in `stated`.
         evaluator.session_inputs = Some(&self.session_values);
         let Ok(mut run) =
             evaluator.run_handler(handler, self.args.clone(), self.ordinal, labels, BUDGET)

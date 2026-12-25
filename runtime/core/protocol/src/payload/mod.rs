@@ -312,6 +312,9 @@ pub fn read_edits<F: From<Field>>(input: &mut Reader) -> Result<Changes<F>> {
             if tag == 3 {
                 return Ok(Edit::Existence(label(r)?));
             }
+            if tag == 5 {
+                return Ok(Edit::Reason(optional(r, reason)?));
+            }
             let id = id_from_bytes(&r.fixed()?);
             Ok(match tag {
                 0 => Edit::Remove(id),

@@ -39,6 +39,12 @@ export { RowDisconnected, sessionSocket };
 /** When to send an action again after an answer that names no delay. */
 const RETRY_MS = 1000;
 
+/** The browser core's name in a build's manifest. */
+const CORE = "commonfabric_core_wasm.wasm";
+/** Shown if a page has a plan that its build cannot read, and stays open. */
+const UNREADABLE = "This page needs another version of Common Fabric, " +
+  "which could not be loaded. Reload the page to try again.";
+
 /** Verified assets, including the worker and core. */
 export type VerifiedBuild = Awaited<ReturnType<typeof newestBuild>>;
 
@@ -210,6 +216,8 @@ export class RowSession {
   readonly #principal: string;
   readonly #peer: RecoveryPeer;
   readonly #store: PendingEventsStore;
+  /** Where the page keeps which builds it has loaded to read a plan. */
+  readonly #tried: string;
   readonly #receipts = new Map<string, PromiseWithResolvers<EventOutcome>>();
   readonly #recovered = new Set<Recovered>();
   readonly #watchers = new Set<() => void>();
@@ -236,6 +244,7 @@ export class RowSession {
     this.#deployment = deployment;
     this.#principal = principal;
     this.#peer = peer;
+    this.#tried = "cf.row.core." + tab;
     this.#store = new PendingEventsStore(
       deployment.identity,
       principal,
@@ -522,6 +531,66 @@ export class RowSession {
       for (const outcome of message.outcomes) await this.settle(outcome);
     }
     return true;
+  }
+
+  /**
+   * Handles the errors of a page that runs the browser core at `core`. A server
+   * can send a plan that only a newer core can read. The page then loads the
+   * newest build with the `update` of its connection (CONN-21). `report` gets
+   * every other error, and a message if no build can help. A page that has closed
+   * or lost its connection gets neither the build nor the message. A lost page is
+   * drawn again on its next connection, and then asks again.
+   */
+  errors(
+    core: string,
+    connection: () =>
+      | { socket: WebSocket; update: () => Promise<void> }
+      | undefined,
+    report: (error: unknown) => void,
+  ) {
+    const open = () => {
+      const current = connection();
+      if (current?.socket.readyState === WebSocket.OPEN) return current;
+    };
+    return async (error: unknown) => {
+      if (!(error instanceof Error && error.cause === "invalid_plan")) {
+        return report(error);
+      }
+      try {
+        const build = await this.#newerBuild(core);
+        const current = open();
+        if (!current) return;
+        if (!build) return report(new Error(UNREADABLE));
+        // A plan that no build can read must not reload the page forever.
+        sessionStorage.setItem(
+          this.#tried,
+          [...this.#builds(), build].join(" "),
+        );
+        await current.update();
+      } catch (cause) {
+        if (open()) report(new Error(UNREADABLE, { cause }));
+      }
+    };
+  }
+
+  /** The newest build, if it has another browser core and was not tried yet. */
+  async #newerBuild(core: string) {
+    const { manifest } = await verifiedBuild(
+      this.#deployment,
+      this.#peer.buildScope,
+    );
+    const { pathname } = new URL(core, this.#deployment.base);
+    const same = manifest.files.some((f) =>
+      f.name === CORE && f.path === pathname
+    );
+    if (!same && !this.#builds().includes(manifest.identifier)) {
+      return manifest.identifier;
+    }
+  }
+
+  /** The builds that this page has loaded to read a plan. */
+  #builds() {
+    return sessionStorage.getItem(this.#tried)?.split(" ") ?? [];
   }
 
   /** Freezes submissions until replacement or a failed verification. */
