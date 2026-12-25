@@ -1,0 +1,91 @@
+//! What an event on a branch stores when its label is new to the space.
+
+use super::{
+    cross_space_verbs::holds,
+    instance_bindings::{fork_now, instance, pattern, text},
+    *,
+};
+use commonfabric_core_protocol::{
+    argument::{Argument, encode_arguments},
+    describe::Type,
+};
+
+const NOTES: &str = r#"
+import {handler, pattern, type Confidential, type Default, type PatternState, type Principal,
+    type UserRole} from "@commonfabric/pattern-language";
+type State = {
+    everybody: Principal[];
+    team: Principal[];
+    notes: Confidential<Default<{text: string}[], []>, readonly [UserRole<"team">]>;
+};
+type Added = {text: Confidential<string, readonly [UserRole<"everybody">]>};
+const add = handler<Added, State>(({text}, s) => { s.notes.push({text}); });
+export const Page = pattern((s: PatternState<State>) => ({
+    add: add(s), shown: s.notes.map(note => note.text).join(" ")
+}));
+"#;
+
+/// Persons 1 to 3 may read the text of the event, and 1 and 2 the list. No row
+/// of the space has the label of the text before.
+#[tokio::test]
+async fn an_event_on_a_branch_stores_a_value_whose_label_is_new() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    for member in [2, 3] {
+        let grant = SpaceVerb::Grant(person(member), Role::Writer);
+        commit(&mut owner, space, 10 + member, grant).await;
+    }
+    let page = pattern(&mut owner, space, NOTES, 1).await;
+    let people = |who: &[u8]| {
+        let person = |&n: &u8| Some(text(&did(&id(n))));
+        Value::Array(who.iter().map(person).collect())
+    };
+    let given = [("everybody", people(&[1, 2, 3])), ("team", people(&[1, 2]))];
+    let app = instance(&mut owner, space, &page, 2, &given).await;
+    let shown = page.views.active["entry#Page.shown"];
+    let branch = fork_now(&mut owner, space, 3).await;
+
+    let mut request = unit_event(&mut owner, app, "add", 4).await;
+    let describe = Describe {
+        space: app.0,
+        instance: app.1,
+        request_id: 1,
+    };
+    let described = exchange(&mut owner, describe.encode().unwrap()).await;
+    let exports = Described::decode(&described).unwrap().exports;
+    let add = exports.iter().find(|export| export.name == "add").unwrap();
+    let Some(Type::Record(fields)) = &add.event else {
+        panic!("{add:?}")
+    };
+    let note = Argument::Text("a new note".into());
+    request.arguments = encode_arguments(&[(fields[0].id, note)].into()).unwrap();
+    let request = ClientMessage::Event(request).encode_scoped(Some(branch));
+    let reply = exchange(&mut owner, request.unwrap()).await;
+    let reply = FrameMessage::decode_batch(&reply).unwrap().0;
+    assert_eq!(result(&reply), &Value::Unit);
+
+    for restart in [false, true] {
+        if restart {
+            drop(owner);
+            server.stop().await;
+            server = Server::start(dir.path(), 99).await;
+            owner = server.connect(1).await;
+        }
+        for (scope, shows) in [(Some(branch), true), (None, false)] {
+            let rows = read_bytes(&mut owner, app, shown, vec![], scope).await;
+            assert_eq!(holds(&rows, "a new note"), shows, "{restart} {scope:?}");
+        }
+    }
+
+    let branch = one(branch.to_le_bytes());
+    let merge = event(space, 5, SpaceVerbId::Merge, branch, None);
+    invoke(&mut owner, merge).await;
+    for (reader, reads) in [(1, true), (2, true), (3, false)] {
+        let mut socket = server.connect(reader).await;
+        let rows = read_bytes(&mut socket, app, shown, vec![], None).await;
+        assert_eq!(holds(&rows, "a new note"), reads, "person {reader}");
+    }
+    drop(owner);
+    server.stop().await;
+}
