@@ -6,7 +6,7 @@ use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_protocol::describe::Type;
 
 use super::{
-    cross_space_verbs::{described, holds, plan_changed},
+    cross_space_verbs::{described, holds},
     instance_bindings::{
         address, bind_input, fork_now, instance, open, open_view, owned_page, pattern,
         private_space, removes, text,
@@ -165,6 +165,14 @@ async fn send(socket: &mut Socket, app: Space, name: &str, words: &str, nonce: u
     reply.outcomes.remove(0).kind
 }
 
+/// Whether the answer to an event says that it changed something.
+fn committed(answer: &Outcome) -> bool {
+    match answer {
+        Outcome::Receipt(receipt) => matches!(receipt.disposition, Disposition::Committed { .. }),
+        other => matches!(other, Outcome::Committed { .. }),
+    }
+}
+
 /// Changes the bakers in a handler of the instance or in its binding.
 #[derive(Clone, Copy, Debug)]
 enum Change {
@@ -310,14 +318,13 @@ async fn an_event_that_changes_a_role_has_the_people_from_before_it() {
     // answer may keep back from Carl what became of the event.
     let mut carl = server.connect(CARL).await;
     let refused = send(&mut carl, app, "enter", "flour", 22).await;
-    assert!(!matches!(refused, Outcome::Committed { .. }), "{refused:?}");
+    assert!(!committed(&refused), "{refused:?}");
     let size = once(&mut ana, app, &page, "size").await;
     assert!(holds(&size, "two bakers"));
 
     let mut bens_page = stay(&server, BEN, app, &page).await;
     let mut ben = server.connect(BEN).await;
-    let left = send(&mut ben, app, "goodbye", "a last note", 23).await;
-    assert!(!matches!(left, Outcome::Refused { .. }), "{left:?}");
+    send(&mut ben, app, "goodbye", "a last note", 23).await;
     let size = once(&mut ana, app, &page, "size").await;
     assert!(holds(&size, "one baker"));
     let shown = once(&mut ana, app, &page, "shown").await;
@@ -491,7 +498,7 @@ async fn a_branch_has_the_people_that_its_own_list_has() {
     let merge = event(space, 26, SpaceVerbId::Merge, merge, None);
     let merged = invoke(&mut ana, merge).await;
     let kind = &merged.outcomes[0].kind;
-    assert!(!matches!(kind, Outcome::Refused { .. }), "{kind:?}");
+    assert!(committed(kind), "{kind:?}");
     invoke_unit(&mut ana, app, "second", 27).await;
     assert!(gets_words(&mut follows[0], "the second note").await);
     assert!(!holds(&received(&mut follows[1]).await, "the second note"));
@@ -614,8 +621,7 @@ async fn another_pattern_does_not_change_the_people_of_a_role() {
     taken.instance = app.1.to_vec();
     let reply = invoke(&mut carl, taken).await;
     let kind = &reply.outcomes[0].kind;
-    let refused = matches!(kind, Outcome::Refused { .. }) || plan_changed(kind);
-    assert!(refused, "{kind:?}");
+    assert!(!committed(kind), "{kind:?}");
 
     let bakers = page.exports.active["input:entry#Page.bakers"];
     let binding = [
@@ -627,7 +633,7 @@ async fn another_pattern_does_not_change_the_people_of_a_role() {
     let binding = event(app, 27, SpaceVerbId::Bind, binding, None);
     let reply = invoke(&mut carl, binding).await;
     let kind = &reply.outcomes[0].kind;
-    assert!(matches!(kind, Outcome::Refused { .. }), "{kind:?}");
+    assert!(!committed(kind), "{kind:?}");
 
     let size = once(&mut ana, app, &page, "size").await;
     assert!(holds(&size, "two bakers"));

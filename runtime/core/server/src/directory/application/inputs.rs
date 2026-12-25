@@ -1807,7 +1807,9 @@ mod tests {
         let role = InputId(1);
         let person = |n: u8| did(&[n; 32]);
         let list = |people: &[u8]| {
-            let people = people.iter().map(|&n| Some(Value::text(&person(n))));
+            let people = people
+                .iter()
+                .map(|&n| Some(Value::Text(person(n).into_bytes())));
             Value::Array(people.collect())
         };
         let bound = |people: &[u8]| {
