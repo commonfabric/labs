@@ -3,10 +3,10 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         mpsc::{self, Receiver, Sender, SyncSender, TryRecvError},
     },
     thread,
@@ -25,6 +25,7 @@ const WORKERS: usize = 2;
 
 struct Connection {
     db: Database,
+    /// Why the last passive checkpoint failed, until the store reads it.
     error: Option<Error>,
 }
 
@@ -89,7 +90,9 @@ fn pool() -> Result<Sender<Job>> {
                     );
                     let result = checkpoint(&job.connection.db, "PRAGMA wal_checkpoint(PASSIVE)");
                     let copied = matches!(result, Ok(left) if left < CHECKPOINT_PAGES as i32);
-                    job.connection.error = result.err();
+                    job.connection.error = result
+                        .err()
+                        .filter(|error| !matches!(error, Error::CheckpointBusy));
                     let waiting = job.waiting.lock().expect("checkpoint waiters").take();
                     let _ = job.reply.send(job.connection);
                     for ended in waiting.into_iter().flatten() {
@@ -110,6 +113,7 @@ enum State {
 pub(super) struct Checkpointer {
     queue: Sender<Job>,
     state: RefCell<State>,
+    failed: Cell<bool>,
     #[cfg(feature = "test-support")]
     hold: Arc<Hold>,
 }
@@ -125,9 +129,35 @@ impl Checkpointer {
         Ok(Self {
             queue: pool()?,
             state: RefCell::new(State::Ready(Box::new(Connection { db, error: None }))),
+            failed: Cell::new(false),
             #[cfg(feature = "test-support")]
             hold: Default::default(),
         })
+    }
+
+    /// Fails once a checkpoint has failed, and from then on (STORE-93). The
+    /// store's connections can then keep outdated pages in memory, and a write
+    /// would save them.
+    pub(super) fn check(&self) -> Result<()> {
+        if self.failed.get() {
+            return Err(Error::CheckpointClosed);
+        }
+        let mut state = self.state.borrow_mut();
+        if let State::Running(receiver, _) = &*state {
+            match receiver.try_recv() {
+                Ok(connection) => *state = State::Ready(connection),
+                Err(TryRecvError::Empty) => return Ok(()),
+                Err(TryRecvError::Disconnected) => return Err(Error::CheckpointClosed),
+            }
+        }
+        let State::Ready(connection) = &mut *state else {
+            unreachable!()
+        };
+        let Some(error) = connection.error.take() else {
+            return Ok(());
+        };
+        self.failed.set(true);
+        Err(error)
     }
 
     /// Coalesces requests while the connection is queued or in use.
@@ -138,6 +168,9 @@ impl Checkpointer {
                 Ok(connection) => *state = State::Ready(connection),
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => return,
             }
+        }
+        if matches!(&*state, State::Ready(connection) if connection.error.is_some()) {
+            return;
         }
         let (reply, receiver) = mpsc::sync_channel(1);
         let waiting = Arc::new(Mutex::new(Some(vec![])));
@@ -211,12 +244,17 @@ impl Checkpointer {
     }
 
     fn reset(&self, sql: &str) -> Result<()> {
-        self.with_connection(|connection| {
-            match (checkpoint(&connection.db, sql), connection.error.take()) {
-                (Err(Error::CheckpointBusy), Some(error)) => Err(error),
-                (result, _) => result.map(drop),
-            }
-        })
+        if self.failed.get() {
+            return Err(Error::CheckpointClosed);
+        }
+        let result = self.with_connection(|connection| match connection.error.take() {
+            Some(error) => Err(error),
+            None => checkpoint(&connection.db, sql).map(drop),
+        });
+        if !matches!(result, Ok(()) | Err(Error::CheckpointBusy)) {
+            self.failed.set(true);
+        }
+        result
     }
 }
 
@@ -232,7 +270,13 @@ impl Drop for Checkpointer {
 fn checkpoint(db: &Database, sql: &str) -> Result<i32> {
     #[cfg(all(test, unix))]
     let _io = crate::crash_tests::io::Trace::checkpoint(&db.db);
-    let results = db.query(sql, [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+    let results = db.query(sql, [], |row| {
+        Ok((
+            row.get::<_, i32>(0)?,
+            row.get::<_, i32>(1)?,
+            row.get::<_, i32>(2)?,
+        ))
+    })?;
     match results.as_slice() {
         &[(0, frames, copied)] => Ok(frames - copied),
         [(1, ..)] => Err(Error::CheckpointBusy),

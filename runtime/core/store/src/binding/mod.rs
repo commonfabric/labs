@@ -1691,6 +1691,13 @@ impl Store {
         self.checkpointer()?.truncate()
     }
 
+    /// Fails if a copy of the log has failed since the store opened (STORE-93).
+    fn check_copies(&self) -> Result<()> {
+        self.checkpointer
+            .as_ref()
+            .map_or(Ok(()), Checkpointer::check)
+    }
+
     fn checkpointer(&self) -> Result<&Checkpointer> {
         self.checkpointer.as_ref().ok_or(Error::CheckpointClosed)
     }
@@ -1873,6 +1880,7 @@ impl Store {
         f: impl FnOnce(&Database, &Catalog) -> Result<T>,
     ) -> Result<T> {
         self.ensure_writable_connection()?;
+        self.check_copies()?;
         if self.wal_bytes()? >= wal_high_water_bytes(self.page_size, HIGH_WATER_PAGES) {
             self.reset_wal()?;
         }
@@ -3366,6 +3374,8 @@ mod tests {
         })
         .unwrap();
         refused(&mut || store.checkpointer().unwrap().backfill());
+        drop(store);
+        let store = scattered(&path);
         store.checkpointer().unwrap().backfill().unwrap();
         drop(store);
         let store = without_log(&path);
@@ -3446,17 +3456,30 @@ mod tests {
                 reader.read(rows).unwrap()
             };
             assert_eq!(count(&mut before), [0, 50, 50], "{failure:?}");
+            store.db.batch("PRAGMA shrink_memory").unwrap();
+            assert_eq!(filled(&store.db, b'z'), 50);
 
             let copy = |store: &Store| store.checkpointer().unwrap().backfill();
             let refused = probe::with_failed_fullfsync(failure, || copy(&store));
             assert!(matches!(refused, Err(Error::Sqlite(_))), "{refused:?}");
+            // Its connection still has the lost pages in memory.
+            assert_eq!(filled(&store.db, b'z'), 50);
+            let refused = fill(&mut store, 100, 100, b'c');
+            assert!(
+                matches!(refused, Err(Error::CheckpointClosed)),
+                "{refused:?}"
+            );
+            assert!(copy(&store).is_err());
+            drop(store);
+
+            // The first reader still has the index of the log open.
+            let mut store = scattered(&path);
             assert_eq!(
                 count(&mut store.reader().unwrap()),
                 [50, 50, 0],
                 "{failure:?}"
             );
             fill(&mut store, 100, 100, b'c').unwrap();
-            // The reader still has the index of the log open.
             copy(&store).unwrap();
             drop((before, store));
             let store = without_log(&path);

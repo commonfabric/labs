@@ -726,13 +726,15 @@ A _position_ is a point in a space's order of commits.
   fails the copy or the commit. Writing in portions makes nothing durable and
   replaces no sync. It needs `sync_file_range()`. On systems other than Linux
   the disk gets a large write all at once.
-- **STORE-93.** After an error in a copy of the log into the database file,
-  every new read transaction and the next copy use the whole log again, as after
-  a recovery. The space stays open, and commits go on until the log is full
-  (STORE-52). The system reports a page that the disk did not take only once,
-  and possibly to a later copy than the one that wrote the page. Until a copy
-  hears of the loss, a read can find the page's old content, and a commit that
-  changes the page then keeps that content.
+- **STORE-93.** After an error in a copy of the log into the database file, the
+  next copy and every read transaction that starts use the whole log again, as
+  after a recovery. The store refuses every later write with an error, so the
+  server closes the space and opens it again
+  ([SERVER-64](11-server-host.md)), without the pages and rows that it kept in
+  memory. The system reports a page that the disk did not take only once, and
+  possibly to a later copy than the one that wrote the page. Until a copy hears
+  of the loss, a read can find the page's old content. A commit that starts
+  before then and changes the page keeps that content.
 - **STORE-94.** A transaction starts while the log has less than 24,576 pages.
   Only one that finds more waits in its turn for the copy. A large event, of
   more than 32 KiB, such as a batch of an import, starts only while the log has
@@ -740,12 +742,12 @@ A _position_ is a point in a space's order of commits.
   log is copied, so that the events of other sessions go on. Later events of its
   own session wait behind it and keep their order, within the bounds that
   [XSPACE-66](12-across-spaces-and-servers.md) sets for events that wait. The
-  event waits until a copy has left almost nothing, and
-  for three copies at most: one that was already running, one of the rest, and
-  one of what others wrote meanwhile. Then it copies what is left in its turn.
-  The log never has more than 36,864 pages, because the largest commit of
-  STORE-83 adds 12,288. This holds for the events in a space's queue. Rules,
-  merges and events on a branch have room up to the first number.
+  event waits until a copy has left almost nothing, and for three copies at
+  most: one that was already running, one of the rest, and one of what others
+  wrote meanwhile. Then it copies what is left in its turn. The log never has
+  more than 36,864 pages, because the largest commit of STORE-83 adds 12,288.
+  This holds for the events in a space's queue. Rules, merges and events on a
+  branch have room up to the first number.
 - **STORE-53.** Every connection sets a busy timeout. A read transaction
   lasts for one request, so no reader holds the log back indefinitely.
 - **STORE-54.** The binding counts rows read, rows written, pages read,
@@ -1154,10 +1156,11 @@ after the database is closed and reopened.
   portions of several copies do not overlap, and each looks for commits after
   the one before it has ended.
 - **T-STORE-33. A lost page.** A copy that a reader's snapshot ends early
-  loses its pages, and the next copy hears of it, once by a sync and once by a
-  portion that the disk refuses. A read then finds every row again, and a commit
-  succeeds. After one more copy the database file alone holds all rows. A
-  connection keeps the index of the log open throughout.
+  loses its pages, and the store reads them. The next copy hears of it, once by a
+  sync and, on Linux, once by a portion that the disk refuses. The store then
+  refuses a commit and a copy. While a connection keeps the index of the log
+  open, the store closes and opens again. A read finds every row, and a commit
+  succeeds. After one more copy the database file alone holds all rows.
 - **T-STORE-34. A copy of the log beside saves.** While the log is full and its
   copy is held, a small transaction commits. One session sends a large event and
   a small one, and another session sends a small one. The other session's event
