@@ -3771,6 +3771,7 @@ impl ExecSpaceCore {
         let peer = self.bindings.peers.get(&id);
         let demands = peer.into_iter().flat_map(|peer| peer.demand.values());
         demands
+            .filter(|demand| demand.withdrawn.is_none())
             .flat_map(|demand| &demand.missing_requests)
             .any(|missing| responses.contains(&missing.response))
     }

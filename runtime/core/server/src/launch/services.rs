@@ -210,7 +210,10 @@ fn add_headers(headers: &mut HeaderMap, given: BTreeMap<String, String>) -> Host
             return Err(format!("The header {name:?} in \"headers\" is invalid").into());
         };
         let secret = ["authoriz", "cookie", "key", "secret", "token"];
-        if secret.iter().any(|part| header.as_str().contains(part)) {
+        let mut words = header.as_str().split(['-', '_']);
+        if secret.iter().any(|part| header.as_str().contains(part))
+            || words.any(|word| word == "auth")
+        {
             return Err(format!(
                 "The header {name:?} is for a secret, which belongs in \"credential_file\""
             )
@@ -287,9 +290,8 @@ impl Service {
             .map(|method| method.parse())
             .collect::<Result<Vec<Method>, _>>()
             .map_err(|_| "A name in \"methods\" is not an HTTP method")?;
-        let response_headers = self.response_headers.unwrap_or_default();
-        let lower = response_headers
-            .iter()
+        let response_headers = self.response_headers;
+        let lower = (response_headers.iter().flatten())
             .map(|name| name.to_ascii_lowercase())
             .collect::<BTreeSet<_>>();
         // A page can only read, and reading twice is the same as reading once.
@@ -353,8 +355,8 @@ impl Service {
                     "The address must be an origin such as \"https://example.org/\", and the \
                      limits must not be 0"
                 })?;
-                if !response_headers.is_empty() {
-                    http = http.with_response_headers(response_headers)?;
+                if let Some(names) = response_headers {
+                    http = http.with_response_headers(names)?;
                 }
                 registry.register(name, lifetime, spec, http)
             }
@@ -383,8 +385,8 @@ impl Service {
                     header.map_err(|_| "The field \"model_header\" is not the name of a header")?;
                 let model = ModelConnector::new(config, self.models.unwrap_or_default(), header)
                     .map_err(|_| {
-                        "\"models\" needs at least one name, or the address or a limit is \
-                             invalid"
+                        "\"models\" needs at least one name, or a name, the address or a limit \
+                             is invalid"
                     })?;
                 registry.register(name, lifetime, spec, model)
             }
@@ -561,6 +563,7 @@ mod tests {
                 json!({ "X-Api-Key": "one" }),
                 "belongs in \"credential_file\"",
             ),
+            (json!({ "X-Auth": "one" }), "belongs in \"credential_file\""),
             (json!({ "content-type": "text/plain" }), "is set twice"),
             (json!({ "X-Caller": "a", "x-caller": "b" }), "is set twice"),
             (json!({ "x caller": "a" }), "is invalid"),
@@ -585,6 +588,11 @@ mod tests {
         );
         refused(
             json!({ "kind": "model", "address": "https://example.org/" }),
+            "\"models\" needs at least one name",
+        );
+        refused(
+            json!({ "kind": "model", "address": "https://example.org/",
+                "models": ["a", "b\nc"], "model_header": "x-model" }),
             "\"models\" needs at least one name",
         );
         let error = load(json!({ AGENTS: http("limits", json!({})) }))

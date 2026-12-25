@@ -158,7 +158,8 @@ made the request and includes the time it waits in the server. A request waits
 behind those that were made before it, so `request_ms` must be longer than the
 longest such wait. Hundreds of requests can wait where a pattern makes one for
 each row of a long list. A request that passes its `request_ms` unsent fails as
-`Expired`, and one whose answer is too late as `Timeout`.
+`Expired`, or as `Canceled` if the server no longer has its service. One whose
+answer is too late fails as `Timeout`.
 
 A server that stops in the middle of an attempt sends the request again after
 its next start only if a repetition changes nothing: for a `model`, for an
