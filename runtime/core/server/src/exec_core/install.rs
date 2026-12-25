@@ -1283,9 +1283,6 @@ pub(crate) fn initial_state(
         let Source::Value(value) = &binding.source else {
             return Err("Expected scalar input".into());
         };
-        if value.label != 0 {
-            return Err("Expected public root binding".into());
-        }
         let ty = &plan.types[plan.inputs[id].ty.0 as usize];
         let (is_principal, encoded) = match ty {
             TypeDef::Principal => {
@@ -1322,6 +1319,7 @@ pub(crate) fn initial_state(
         .map(serde_json::from_slice)
         .transpose()?
         .unwrap_or_default();
+    let mut collections = BTreeSet::new();
     for (relation, field, value) in text {
         let def = plan
             .relations
@@ -1334,6 +1332,7 @@ pub(crate) fn initial_state(
         {
             return Err("Expected a space collection".into());
         }
+        collections.insert(RelationId(relation));
         seed.rows.push(SeedRow {
             relation,
             subject: None,
@@ -1345,7 +1344,7 @@ pub(crate) fn initial_state(
     let mut host = BrowserBindings::new(assets.clone(), vec![actor], seed);
     host.installations = host.prepare(store)?;
     host.identity = Some(identity);
-    let labels = host.prepare_labels(store)?;
+    let mut labels = host.prepare_labels(store)?;
     let mut state = std::mem::take(&mut host.installations)
         .into_values()
         .find(|s| s.lineage == instance.lineage)
@@ -1357,7 +1356,44 @@ pub(crate) fn initial_state(
         let key = key(plan, relation);
         host.indexes.insert(key, store.indexes(key)?);
     }
-    let rows = host.initial_rows(plan, &state, &labels)?;
+    let mut rows = host.initial_rows(plan, &state, &labels)?;
+    for (id, binding) in bindings {
+        let (Some(place), Source::Value(value)) = (policy.inputs.get(id), &binding.source) else {
+            continue;
+        };
+        let mut rows = rows.iter_mut();
+        if value.label != 0
+            && let Some((_, row)) = rows.find(|((key, _), _)| key.relation == place.relation)
+        {
+            row.field_labels.insert(place.field.0, value.label);
+            index_classes(row, &plan.relations[&place.relation], &labels)?;
+        }
+    }
+    // The actor also stores the text rows. Only the key of the space may give
+    // some, so it names the space here.
+    let mut stored = |labels: &mut LabelStore, relation, field| -> HostResult<Option<u32>> {
+        let roles = || inputs::roles(plan, bindings, Some(&*labels));
+        let readers = inputs::stored_readers(plan, Some(actor.0), relation, field, actor, roles)
+            .map_err(|_| "Unbound readers of a text row")?;
+        if readers.confidentiality.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(labels.write(store, |tx| tx.intern_class(readers))?))
+    };
+    for ((key, _), row) in &mut rows {
+        if !collections.contains(&key.relation) {
+            continue;
+        }
+        if let Some(class) = stored(&mut labels, key.relation, None)? {
+            row.labels.existence = class;
+        }
+        for &field in row.fields.keys() {
+            if let Some(class) = stored(&mut labels, key.relation, Some(FieldId(field)))? {
+                row.field_labels.insert(field, class);
+            }
+        }
+        index_classes(row, &plan.relations[&key.relation], &labels)?;
+    }
     Ok(commonfabric_core_exec::space_instance::InitialState {
         external: Vec::new(),
         members: descriptor.members.keys().copied().map(InputId).collect(),

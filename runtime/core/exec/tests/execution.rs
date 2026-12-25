@@ -8481,3 +8481,6 @@ mod row_events;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/row_labels.rs"]
 mod row_labels;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/stored_readers.rs"]
+mod stored_readers;

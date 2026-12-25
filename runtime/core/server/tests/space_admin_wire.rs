@@ -6288,6 +6288,8 @@ mod cross_space_verbs;
 
 #[path = "support/instance_bindings.rs"]
 mod instance_bindings;
+#[path = "support/named_readers.rs"]
+mod named_readers;
 #[path = "support/part_lookups.rs"]
 mod part_lookups;
 #[path = "support/plan_loads.rs"]
@@ -6300,6 +6302,8 @@ mod refused_plans;
 mod removed_instances;
 #[path = "support/root_upgrades.rs"]
 mod root_upgrades;
+#[path = "support/stored_readers.rs"]
+mod stored_readers;
 #[path = "support/undone_rows.rs"]
 mod undone_rows;
 #[path = "support/wished_instances.rs"]

@@ -706,10 +706,27 @@ impl Machine<'_, '_, '_> {
         }
         let attempted = self.operation_label()?;
         // Prior field labels bound the observation of atomic admission.
+        let mut replaced = vec![];
         for entry in &changes {
             if let Change::Set(key, field, _) = &entry.change
                 && let Some(previous) = previous_field_label(world, key, *field)
             {
+                if self.plan.replaces_unseen(key.relation, *field) {
+                    replaced.push((&world.rows[key].existence, previous));
+                } else {
+                    self.operand(previous)?;
+                }
+            }
+        }
+        // Whoever stored a replaced value finds it gone. That may tell them
+        // only what everybody who knows the row may know.
+        let decided = self.operation_label()?;
+        let mut told = true;
+        for (existence, _) in &replaced {
+            told &= self.labels.can_write_ids(&decided, existence)?;
+        }
+        if !told {
+            for (_, previous) in replaced {
                 self.operand(previous)?;
             }
         }
@@ -741,12 +758,13 @@ impl Machine<'_, '_, '_> {
                 if !has_integrity_floor && !self.preserves_field_integrity(key, *field, &label)? {
                     return Err(RunFault::WriteRefused(entry.site.clone()).into());
                 }
-                value.label = label;
+                value.label = self.keep_readers(key.relation, Some(*field), label)?;
             } else {
                 self.admit(&entry.destination, &entry.label, &entry.site)?;
             }
             if let Change::Create(key, row) = &mut entry.change {
-                row.existence = self.joined(admission.as_ref(), &row.existence)?;
+                let existence = self.joined(admission.as_ref(), &row.existence)?;
+                row.existence = self.keep_readers(key.relation, None, existence)?;
                 for (field, value) in &mut row.fields {
                     let label = self.joined(admission.as_ref(), &value.label)?;
                     value.label = self.attest(key, *field, value, label, true)?;
@@ -756,6 +774,8 @@ impl Machine<'_, '_, '_> {
                         &value.label,
                         &entry.site,
                     )?;
+                    let label = value.label.clone();
+                    value.label = self.keep_readers(key.relation, Some(*field), label)?;
                 }
             }
         }
@@ -792,6 +812,26 @@ impl Machine<'_, '_, '_> {
             observed.exchange_units().to_vec(),
         )?;
         Ok(self.labels.intern(label)?)
+    }
+
+    /// Adds the readers that the place declares through the acting person
+    /// (LABEL-130). Admission comes first, so they do not limit the event's
+    /// other writes.
+    fn keep_readers(
+        &mut self,
+        relation: RelationId,
+        field: Option<FieldId>,
+        mut label: TimedLabel,
+    ) -> Step<TimedLabel> {
+        let world = self.environment.world;
+        for policy in self.plan.stored_readers(relation, field) {
+            let readers = world
+                .policies
+                .get(&policy)
+                .ok_or(RunFault::PolicyUnavailable)?;
+            label = self.labels.declare(&label, readers)?;
+        }
+        Ok(label)
     }
 
     /// Checks the evidence that readers of the pre-commit snapshot can require.

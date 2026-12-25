@@ -15,8 +15,8 @@ statements 2, 3 and 11 of the guide and its row "Engine and compiler".
 - Without a declaration, the place of a list says "Not shown to you" (plan 1).
   One word on the collection leaves rows out, and every message asks the author
   to add it.
-- Home is private by convention, so rows that a Home stored before change 1 need
-  no new label.
+- Home is private by convention, so rows that a Home stored without their
+  owner's label need no new one.
 
 ## Today
 
@@ -37,27 +37,23 @@ needed for safety, with two exceptions.
 | "incompatible collection policy or shape", "unsupported event policy" and about 15 more | `lower/schema.rs:372`, `lower/function.rs:759` | no, but a plan cannot express them | New text (2) |
 | A static flow or derived label that does not fit | `verify/src/plan/flows.rs:29`, `derivations.rs:148` | a claim of integrity: **yes**; the rest: no | Stays for plans from elsewhere; for a compiled pattern it is a fault of the compiler and says so (2) |
 
-**A private list does not make its rows private.** `CurrentPrincipal` in a
-declaration means the person who reads (`membership_bound`,
-`exec/src/cfc/mod.rs`), so everybody satisfies it. `create_row` stores only the
-labels that the values bring, and typed text brings none. If only the list is
-declared `Confidential<Review[], Own>`, and not the event's fields, every member
-reads every review. These patterns rely on such a declaration in a collection of
-the space: Home, with 13 lists in `patterns/system/home/model.ts:112-152` and 2
-in `home/inbox.ts:57-58`; `memberships` in
-`patterns/system/fabrichat/directory.tsx:36`; and `reviews` in
-`patterns/examples/bakery-reviews/main.tsx:45`, safe because its event has the
-labels too. `home/main.tsx:139-155` gives out two of Home's lists, as
-`agentNotices` and `agentRuns`, without asking who reads.
+**Who has a private row.** What a person stores in a place whose readers name
+`CurrentPrincipal` belongs to that person (LABEL-130). Rows stored before a
+server had this rule keep the labels that their values brought, often none.
+Among them are 15 lists of a Home (`patterns/system/home/model.ts` and
+`home/inbox.ts`). Only the owner can read a Home, also through their devices and
+agents: `SpaceInstance::check` (`exec/src/space_instance/verbs.rs:269`) lets
+nobody else read or write, a Home has no invitations (`invitations.rs:77`), and
+a sender reads only the answers to their own events. Plan 10 removes this test.
+By convention a Home gets no second reader. An owner who invites one all the
+same is told that this person can read everything already there, and that
+includes older rows of these lists.
 
-Only the owner can read a Home today, also through their devices and agents.
-`SpaceInstance::check` (`exec/src/space_instance/verbs.rs:269`) lets nobody else
-read or write, a Home has no invitations (`invitations.rs:77`), and a sender
-reads only the answers to their own events. So Home leaks nothing now. Plan 10
-removes this test, and change 1 has to land before it does. By convention a Home
-gets no second reader. An owner who invites one all the same is told that this
-person can read everything already there, and that includes older rows of these
-lists.
+A role in such a declaration is stored with the members that it has at the
+write. A new baker does not read reviews from before, and a former baker still
+does. Other declarations are joined at each read and follow the role. _Later:_
+an atom for the role in that instance, looked up when somebody reads, like
+`Space(S)` of plan 2 (statement 4 of the guide).
 
 **`cf test`** can act as several people, but 56 of 140 test files use one. At
 the end `check_styles` (`workloads/src/pattern_test/controls.rs:628`) renders
@@ -76,8 +72,6 @@ An ordinary pattern needs only these declarations:
 | One list, rows for some | `AllowListingSkip<Confidential<Row[], Readers>>` | the rows for them |
 | A field for some | `Confidential<T, Readers>` | "Not shown to you" in its place |
 
-- What a person stores in a place whose readers name `CurrentPrincipal` belongs
-  to the person who stores it.
 - A declaration of readers on a collection says that its rows may be hidden, and
   adding a row is never refused because of it. Without one, plan 2 refuses a row
   whose adding depends on something that some reader may not read.
@@ -85,42 +79,6 @@ An ordinary pattern needs only these declarations:
   "Not shown to you" there.
 
 ## Changes
-
-1. **A stored value has the readers of its place, bound to who stored it**, if
-   the declaration of its readers (`Confidential`) has an atom of
-   `ContextValue::Principal`. `MaxConfidentiality` is no such declaration. It
-   only limits what may be written, and lies in `write_ceiling`, while the
-   readers lie in `existence`, `declared_floor` and `floor`. So the owner of a
-   Home still reads the offers that others send. `create_row` joins the resolved
-   policy of the collection into the row's existence, and that of the collection
-   and the field into each field; `write_field` does the latter. They take it
-   from `world.policies`, not from `world.existence`, where the server also
-   joins labels of rows that this person may not know
-   (`application/mod.rs:1913`). The same goes into
-   `reference/src/plan_exec/machine/state.rs` and the initial rows
-   (`server/src/exec_core/seed.rs`, `workloads/src/pattern_test/setup.rs`).
-   - _The person_ is `Machine::principal()`, whose session it is: Ada for their
-     own event, for an agent of Ada and for the answer to Ada's request, and
-     whoever installs for initial rows. A write without a person is refused, as
-     `readers` (`exec/src/cfc/mod.rs:585`) already does.
-   - _A clause that also names a role_ is stored with the members that the role
-     has at the write, as labeled events are today. A known limit: a new baker
-     does not read reviews from before, and a former baker still does. Other
-     declarations are joined at each read and follow the role. _Later:_ an atom
-     for the role in that instance, looked up when somebody reads, like
-     `Space(S)` of plan 2 (statement 4 of the guide).
-   - _Patterns:_ `NewReview` of the bakery loses its labels. The outputs of Home
-     and `directory.tsx` ask who reads before they read (`viewer ===
-     state.owner`), so a visitor gets an empty list.
-
-   _Tests:_ `a_listing_leaves_out_the_rows_a_member_may_not_see`
-   (`workloads/tests/pattern_test.rs`) without labels in `Added`: Ada reads two
-   reviews, Ben his own; again after change 5 of plan 2, which takes the
-   existence label before the fields. `server/tests/gesture_delivery.rs`: the
-   baker reads all; an agent of Ada adds one that Ben does not see.
-   `home/home.test.tsx`: a visitor gets no `agentRuns`, and the owner reads an
-   offer that a stranger sent. _Person:_ a private review is private. +190 −40.
-   Depends on nothing.
 
 2. **One text for each refusal.** A new `compiler/src/advice.rs` takes the
    place, the source of the value and the kernel's answer, and returns the
@@ -148,7 +106,7 @@ An ordinary pattern needs only these declarations:
    shown to you' instead of the list. Add `AllowListingSkip` to leave such rows
    out." _Tests:_ `workloads/tests/pattern_test.rs`: the five ways to write a
    list. _Person:_ a second customer sees their reviews. +120 −160. After change
-   1 and change 6 of plan 1.
+   6 of plan 1.
 4. _Later, after a ruling on CFC §8.17.1:_ a total over the rows that each
    person can read, for this person only. Until then such a total is not shown.
 5. **`cf test` looks as a second person.** `check_styles` becomes `look_around`.
@@ -178,12 +136,13 @@ An ordinary pattern needs only these declarations:
    become its parts. A place that does not work yet is listed with its plan, and
    the test fails once it works. +420 −150.
 7. **The documents.** `docs/common/patterns/compiled.md` gets the four
-   declarations and loses the advice to label values where they enter.
+   declarations and loses the advice to label values where they enter. The
+   bakery example loses the labels on its event.
    `pattern-tests.md`, `skills/pattern-dev`, `skills/pattern-schema` and
    `pattern-critique-guide.md` point to the notes of `cf test`. `docs/why.md:42`
-   says "does not get the data out", not "does not compile". +90 −120. After 1
-   and 3: until 1 is deployed, a pattern without those labels shows every member
-   every row.
+   says "does not get the data out", not "does not compile". +90 −120. After 3,
+   and after LABEL-130 is deployed: before that, a pattern without those labels
+   shows every member every row.
 8. **The compiler says what it can see.** `cf check` gives the first kind of
    note of change 5 without a test, where the declarations alone decide. The
    explanation of the compiler (`explanation.rs`) follows writes today. It also
@@ -214,15 +173,14 @@ An ordinary pattern needs only these declarations:
 
 ## Stored data and running clients
 
-Rows stored before change 1 keep their labels, since nothing tells who typed
-them. An update writes no declaration into stored rows. Declarations that do not
+Rows without the label of LABEL-130 keep what they have, since nothing tells who
+typed them. An update writes no declaration into stored rows. Declarations that do not
 name the acting person are joined at each read. The plan format and the wire
 stay.
 
 ## Cost
 
-Change 1 joins one interned label for each written row or field. With change 5,
-`cf test patterns/` may take 10% longer.
+With change 5, `cf test patterns/` may take 10% longer.
 
 ## Risks
 
@@ -232,5 +190,4 @@ Change 1 joins one interned label for each written row or field. With change 5,
 ## Specification
 
 LABEL-40: the declaration on the collection is also the request to leave rows
-out. LABEL-44 is withdrawn; nothing implements it. LABEL-91 stays. New, also in
-CFC: a declaration that names `CurrentPrincipal` is bound at the write.
+out. LABEL-44 is withdrawn; nothing implements it. LABEL-91 stays.

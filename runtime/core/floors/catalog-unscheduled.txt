@@ -110,3 +110,6 @@ T-CLIENT-40
 # How large writes let commits pass.
 T-STORE-32
 T-STORE-33
+
+# Who has a value that somebody stored in a private place.
+T-LABEL-46

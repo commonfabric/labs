@@ -1504,8 +1504,9 @@ impl Live {
             projection
         } else {
             let labels = &mut LabelDictionary::new();
-            live.execution()
-                .composed(peer, &target, true, labels, &trail)?
+            let mut execution = live.execution();
+            execution.capture = Some(Capture::Member);
+            execution.composed(peer, &target, true, labels, &trail)?
         };
         let frame = nested.frame(target.hash)?;
         let members = if external.is_some() && reader.reads_space_members() {
@@ -2196,6 +2197,7 @@ impl Live {
             let provider = Program::load(self, &target)?;
             let pd = provider.declaration();
             let mut execution = self.execution();
+            execution.capture = Some(Capture::Member);
             execution.render_positions = current.historical.as_ref().map(|render| render.positions);
             let nested = trail.enter(*id.as_bytes()).and_then(|trail| {
                 execution.composed(peer, &target, true, &mut current.labels, &trail)
@@ -2637,6 +2639,8 @@ pub struct Child {
     rows: BTreeMap<RelationId, Vec<BTreeMap<u32, commonfabric_core_store::schema::Value>>>,
     /// The path of each relation in the source, for the log.
     paths: BTreeMap<RelationId, String>,
+    /// The place of each bound value that keeps readers (LABEL-130).
+    places: BTreeMap<InputId, FieldUse>,
 }
 
 impl Effects {
@@ -2779,6 +2783,25 @@ fn paths(declaration: &Declaration) -> BTreeMap<RelationId, String> {
         .collect()
 }
 
+/// The places of the bound values that belong to whoever stores them.
+fn places(
+    declaration: &Declaration,
+    bindings: &BTreeMap<InputId, Binding>,
+) -> HostResult<BTreeMap<InputId, FieldUse>> {
+    let plan = declaration.plan.executable();
+    let mut policies = plan.policies.values();
+    if !policies.any(|policy| policy.confidentiality.names_actor()) {
+        return Ok(BTreeMap::new());
+    }
+    let mut places =
+        super::input_columns(plan, declaration.lock, bindings).ok_or("Unknown child input")?;
+    places.retain(|input, place| {
+        let mut readers = plan.stored_readers(place.relation, Some(place.field));
+        bindings.contains_key(input) && readers.next().is_some()
+    });
+    Ok(places)
+}
+
 impl Child {
     /// Checks a static creation and builds its durable bindings and initial state.
     #[allow(clippy::too_many_arguments)]
@@ -2898,6 +2921,7 @@ impl Child {
                     plan: hash,
                 },
                 plan: provider.plan.executable().clone(),
+                places: places(provider, &inputs)?,
                 bindings: inputs,
                 rows,
                 paths: paths(provider),
@@ -2994,7 +3018,7 @@ impl Child {
     /// so that the event's limits, history and indexes cover them, or why the
     /// instance cannot have these inputs.
     pub fn prepare(
-        &self,
+        &mut self,
         store: &mut Store,
         actor: PrincipalId,
     ) -> binding::Result<Result<Vec<(RelationKey, binding::Row)>, crate::protocol::ReasonClass>>
@@ -3009,13 +3033,37 @@ impl Child {
             store.write(|writer| writer.install_child(&self.plan))?;
         }
         use commonfabric_core_exec::space_instance::AdminError;
-        let inputs = inputs::Inputs::owned(self.bindings.clone(), self.rows.clone());
-        match inputs.prepare(store, self.instance, &self.plan, actor) {
+        let prepared =
+            inputs::keep_readers(store, &self.plan, &self.places, &mut self.bindings, actor)
+                .and_then(|()| {
+                    let inputs = inputs::Inputs::owned(self.bindings.clone(), self.rows.clone());
+                    inputs.prepare(store, self.instance, &self.plan, actor)
+                });
+        match prepared {
             Ok(state) => Ok(Ok(state.rows)),
             Err(AdminError::Refused(class)) => Ok(Err(class)),
             Err(AdminError::Store(error)) => Err(error),
             Err(_) => Err(binding::Error::Format("Child labels")),
         }
+    }
+
+    /// Gives `state`, the new instance, the labels that `prepare` stored with
+    /// its bound values.
+    pub fn labeled(
+        &self,
+        state: crate::exec_core::composition::State,
+        classes: &commonfabric_core_store::labels::LabelStore,
+        labels: &mut LabelDictionary,
+    ) -> HostResult<crate::exec_core::composition::State> {
+        let mut stored = BTreeMap::new();
+        for &input in self.places.keys() {
+            if let Source::Value(value) = &self.bindings[&input].source {
+                let shape = classes.class_shape(value.label);
+                let label = labels.intern(shape.ok_or("Unknown child label")?.clone())?;
+                stored.insert(input, label);
+            }
+        }
+        Ok(state.with_stored_labels(stored))
     }
 
     /// Whether the creation writes rows that the whole space can read.
@@ -3106,6 +3154,7 @@ pub(super) fn capture(
         label: class(&entry.label)?,
         plan: child.plan.executable().clone(),
         instance: captured.instance,
+        places: places(&child, &captured.inputs)?,
         bindings: captured.inputs,
         rows: Default::default(),
         paths: paths(&child),
@@ -3182,6 +3231,7 @@ export const Note = pattern((s: PatternState<State>) => ({{
             plan,
             bindings: Default::default(),
             rows: Default::default(),
+            places: Default::default(),
         };
         let mut reported = Default::default();
         crate::auth::LOGGED.with_borrow_mut(Vec::clear);

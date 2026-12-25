@@ -275,7 +275,7 @@ pub(super) fn owner(instance: [u8; 32], principal: [u8; 32], scope: Scope) -> [u
 }
 
 /// Reads a principal or roster from the bound singleton field.
-fn role_members(value: &Stored) -> Result<Vec<String>> {
+pub(super) fn role_members(value: &Stored) -> Result<Vec<String>> {
     fn principal(value: &Stored) -> Result<String> {
         let (Stored::Text(bytes) | Stored::Opaque(bytes)) = value else {
             return Err("expected a principal".into());
@@ -292,8 +292,56 @@ fn role_members(value: &Stored) -> Result<Vec<String>> {
     }
 }
 
-/// Resolves dynamic clauses as a whole so static alternatives keep their
-/// disjunctive meaning. The executor binds independent module and static clauses.
+/// The readers that a policy names through the acting person or a role. Such a
+/// clause is resolved as a whole, so that its static alternatives keep their
+/// disjunctive meaning.
+pub(super) fn dynamic_readers(
+    policy: &PolicyDef,
+    viewer: &str,
+    mut role: impl FnMut(InputId) -> Result<Vec<String>>,
+) -> Result<Option<Label>> {
+    let mut roles = Map::new();
+    let mut clauses = PlanKeys::new();
+    for clause in &policy.confidentiality.clauses {
+        let mut dynamic = false;
+        let mut alternatives = PlanKeys::new();
+        for mut atom in clause.alternatives.iter().cloned() {
+            match atom.parameters.as_mut_slice() {
+                [AtomParameter::Input { input }] => {
+                    roles.insert(*input, role(*input)?);
+                    dynamic = true;
+                }
+                [
+                    parameter @ AtomParameter::Context {
+                        value: ContextValue::Principal,
+                    },
+                ] => {
+                    // The viewer also binds Service and DisplayableToUser.
+                    *parameter = AtomParameter::Principal {
+                        value: viewer.into(),
+                    };
+                    dynamic = true;
+                }
+                _ => {}
+            }
+            alternatives.insert(atom);
+        }
+        if dynamic {
+            clauses.insert(PolicyClause { alternatives });
+        }
+    }
+    if clauses.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Label {
+        confidentiality: resolve_readers(&Confidentiality { clauses }, viewer, &roles)
+            .map_err(debug)?,
+        ..Default::default()
+    }))
+}
+
+/// Binds the clauses that depend on the viewer. The executor binds independent
+/// module and static clauses.
 fn principal_bindings(
     plan: &ExecutablePlan,
     viewer: &str,
@@ -303,49 +351,17 @@ fn principal_bindings(
     classes: &mut Map<u32, TimedLabel>,
 ) -> Result<Map<PolicyId, u32>> {
     let mut bindings = Map::new();
-    let mut roles = Map::new();
     for (&id, policy) in &plan.policies {
-        let mut clauses = PlanKeys::new();
-        for clause in &policy.confidentiality.clauses {
-            let mut dynamic = false;
-            let mut alternatives = PlanKeys::new();
-            for mut atom in clause.alternatives.iter().cloned() {
-                match atom.parameters.as_mut_slice() {
-                    [AtomParameter::Input { input }] => {
-                        let binding = inputs.get(input).ok_or("missing role input")?;
-                        let value = rows
-                            .iter()
-                            .find(|row| row.relation == binding.relation)
-                            .and_then(|row| row.row.fields.get(&binding.field.0))
-                            .ok_or("missing role value")?;
-                        roles.insert(*input, role_members(value)?);
-                        dynamic = true;
-                    }
-                    [
-                        parameter @ AtomParameter::Context {
-                            value: ContextValue::Principal,
-                        },
-                    ] => {
-                        // The viewer also binds Service and DisplayableToUser.
-                        *parameter = AtomParameter::Principal {
-                            value: viewer.into(),
-                        };
-                        dynamic = true;
-                    }
-                    _ => {}
-                }
-                alternatives.insert(atom);
-            }
-            if dynamic {
-                clauses.insert(PolicyClause { alternatives });
-            }
-        }
-        if !clauses.is_empty() {
-            let label = Label {
-                confidentiality: resolve_readers(&Confidentiality { clauses }, viewer, &roles)
-                    .map_err(debug)?,
-                ..Default::default()
-            };
+        let readers = dynamic_readers(policy, viewer, |input| {
+            let binding = inputs.get(&input).ok_or("missing role input")?;
+            let value = rows
+                .iter()
+                .find(|row| row.relation == binding.relation)
+                .and_then(|row| row.row.fields.get(&binding.field.0))
+                .ok_or("missing role value")?;
+            role_members(value)
+        })?;
+        if let Some(label) = readers {
             // Reserve a snapshot-local class above the durable classes in use.
             let class = classes
                 .keys()
@@ -671,16 +687,17 @@ impl Runner<'_> {
             .map_err(debug)?;
         let durable = LabelStore::open(&self.store).map_err(debug)?;
         let mut classes = Map::new();
-        for r in &rows {
-            for &id in r
-                .row
-                .field_labels
-                .values()
-                .chain([&r.row.labels.existence, &r.row.labels.derived])
-            {
-                let shape = durable.class_shape(id).ok_or("unknown durable label")?;
-                classes.insert(id, self.labels.intern(shape.clone()).map_err(debug)?);
-            }
+        let stored = rows.iter().flat_map(|r| {
+            let labels = [&r.row.labels.existence, &r.row.labels.derived];
+            r.row.field_labels.values().chain(labels).copied()
+        });
+        let given = inputs.values().filter_map(|binding| match &binding.source {
+            Source::Value(value) => Some(value.label),
+            _ => None,
+        });
+        for id in stored.chain(given) {
+            let shape = durable.class_shape(id).ok_or("unknown durable label")?;
+            classes.insert(id, self.labels.intern(shape.clone()).map_err(debug)?);
         }
         let browser = client::BrowserSession {
             id: (actor as u64).to_le_bytes().to_vec(),
@@ -756,9 +773,6 @@ impl Runner<'_> {
                 if let Some(binding) = inputs.get(&input) {
                     match &binding.source {
                         Source::Value(v) => {
-                            if v.label != self.public {
-                                return Err("input not available".into());
-                            }
                             row.fields.insert(col, v.value.clone());
                             row.field_labels.insert(col, v.label);
                         }
@@ -1819,11 +1833,14 @@ impl Runner<'_> {
             // none for a rule's event.
             if firing.is_none()
                 && creations.next().is_none()
-                && let Ok((pending, state)) =
+                && let Ok((mut pending, state)) =
                     instance.stage_child(staged, &snap.world, &self.labels, &self.store)
             {
                 match pending.prepare(&mut self.store, principal).map_err(debug)? {
                     Ok(rows) => {
+                        let labels = &mut self.labels;
+                        let state =
+                            children::Children::labeled(state, &pending, labels, &self.store)?;
                         first = rows;
                         Some((pending, state))
                     }

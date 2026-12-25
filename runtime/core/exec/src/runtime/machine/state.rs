@@ -1114,6 +1114,7 @@ impl Machine<'_, '_, '_> {
         }
         let attempted = self.operation_label()?;
         // Prior field labels bound the observation of atomic admission.
+        let mut replaced = vec![];
         for entry in &changes {
             if let Change::Set(key, field, _) = &entry.change
                 && let Some(previous) = previous_field_label(self.snapshot, key, *field)
@@ -1127,7 +1128,27 @@ impl Machine<'_, '_, '_> {
                             .map(|v| v.label.clone())
                     })
             {
-                self.operand(&previous)?;
+                let row = self.snapshot.rows.get(key);
+                if let Some(row) = row.or_else(|| self.overlay.fetched.get(key))
+                    && self.plan.replaces_unseen(key.relation, *field)
+                {
+                    replaced.push((row.existence.clone(), previous));
+                } else {
+                    self.operand(&previous)?;
+                }
+            }
+        }
+        // Whoever stored a replaced value finds it gone. That may tell them
+        // only what everybody who knows the row may know.
+        // RULING-PENDING(LABEL-131)
+        let decided = self.operation_label()?;
+        let mut told = true;
+        for (existence, _) in &replaced {
+            told &= self.labels.can_write_ids(&decided, existence)?;
+        }
+        if !told {
+            for (_, previous) in &replaced {
+                self.operand(previous)?;
             }
         }
         self.branch_on()?;
@@ -1195,11 +1216,13 @@ impl Machine<'_, '_, '_> {
                 if !self.labels.can_write_ids(&entry.label, &readable_at)? {
                     return Err(Failure::write_refused(&entry.site));
                 }
+                self.keep_readers(key.relation, Some(*field), &mut value.label)?;
             } else {
                 self.admit(&entry.destination, &entry.label, &entry.site)?;
             }
             if let Change::Create(key, row) = &mut entry.change {
                 Self::join_into(self.labels, admission.as_ref(), &mut row.existence)?;
+                self.keep_readers(key.relation, None, &mut row.existence)?;
                 for (field, value) in row.fields.iter_mut() {
                     self.join_write(self.branch.clone().as_ref(), value)?;
                     self.stamp_field(&entry.site, value)?;
@@ -1210,6 +1233,7 @@ impl Machine<'_, '_, '_> {
                         &value.label,
                         &entry.site,
                     )?;
+                    self.keep_readers(key.relation, Some(*field), &mut value.label)?;
                 }
             }
         }
@@ -1224,6 +1248,29 @@ impl Machine<'_, '_, '_> {
             }
         }
         self.overlay.staged = changes;
+        Ok(())
+    }
+
+    /// Adds the readers that the place declares through the acting person
+    /// (LABEL-130). Admission comes first, so they do not limit the event's
+    /// other writes.
+    // RULING-PENDING(LABEL-130)
+    // SPEC-PENDING https://github.com/commonfabric/specs/pull/173
+    fn keep_readers(
+        &mut self,
+        relation: RelationId,
+        field: Option<FieldId>,
+        label: &mut TimedLabel,
+    ) -> Step<()> {
+        for policy in self.plan.stored_readers(relation, field) {
+            let readers = self
+                .environment
+                .world
+                .policies
+                .get(&policy)
+                .ok_or_else(Failure::policy_unavailable)?;
+            *label = self.labels.declare(label, readers)?;
+        }
         Ok(())
     }
 
