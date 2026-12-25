@@ -2,7 +2,7 @@
   "counter": {
     "load": {
       "bytes": 67173,
-      "rows": 312,
+      "rows": 322,
       "syncs": 0,
       "transactions": 0
     },
@@ -25,15 +25,15 @@
   },
   "habit-tracker": {
     "load": {
-      "bytes": 106636,
-      "rows": 316,
+      "bytes": 92344,
+      "rows": 326,
       "syncs": 0,
       "transactions": 0
     },
     "presses": {
       "Toggle Read": {
         "local": false,
-        "bytes": 6233,
+        "bytes": 6258,
         "rows": 23,
         "syncs": 1,
         "transactions": 1
@@ -42,8 +42,8 @@
   },
   "topics": {
     "load": {
-      "bytes": 131066,
-      "rows": 323,
+      "bytes": 131420,
+      "rows": 333,
       "syncs": 0,
       "transactions": 0
     },
@@ -73,6 +73,161 @@
         "local": false,
         "bytes": 6862,
         "rows": 28,
+        "syncs": 1,
+        "transactions": 1
+      }
+    }
+  },
+  "lunch-poll": {
+    "load": {
+      "bytes": 132066,
+      "rows": 460,
+      "syncs": 0,
+      "transactions": 0
+    },
+    "presses": {
+      "green": {
+        "local": true,
+        "bytes": 6482,
+        "rows": 308,
+        "syncs": 1,
+        "transactions": 1
+      },
+      "Clear vote": {
+        "local": true,
+        "bytes": 6399,
+        "rows": 311,
+        "syncs": 1,
+        "transactions": 1
+      },
+      "green, 10 visitors": {
+        "local": true,
+        "bytes": 6482,
+        "rows": 1728,
+        "syncs": 1,
+        "transactions": 1
+      },
+      "Clear vote, 10 visitors": {
+        "local": true,
+        "bytes": 6399,
+        "rows": 1731,
+        "syncs": 1,
+        "transactions": 1
+      }
+    }
+  },
+  "shared-note": {
+    "load": {
+      "bytes": 143049,
+      "rows": 391,
+      "syncs": 0,
+      "transactions": 0
+    },
+    "presses": {
+      "Preview": {
+        "local": true,
+        "bytes": 6097,
+        "rows": 85,
+        "syncs": 1,
+        "transactions": 1
+      },
+      "Hide preview": {
+        "local": true,
+        "bytes": 6097,
+        "rows": 85,
+        "syncs": 1,
+        "transactions": 1
+      },
+      "Resolve": {
+        "local": false,
+        "bytes": 6201,
+        "rows": 90,
+        "syncs": 1,
+        "transactions": 1
+      },
+      "Reopen": {
+        "local": false,
+        "bytes": 6201,
+        "rows": 90,
+        "syncs": 1,
+        "transactions": 1
+      }
+    }
+  },
+  "budget-tracker": {
+    "load": {
+      "bytes": 128405,
+      "rows": 416,
+      "syncs": 0,
+      "transactions": 0
+    },
+    "presses": {
+      "Add Expense": {
+        "local": false,
+        "bytes": 7789,
+        "rows": 21,
+        "syncs": 1,
+        "transactions": 1
+      },
+      "Remove expense 41": {
+        "local": false,
+        "bytes": 6273,
+        "rows": 35,
+        "syncs": 1,
+        "transactions": 1
+      }
+    }
+  },
+  "project-list": {
+    "load": {
+      "bytes": 114927,
+      "rows": 322,
+      "syncs": 0,
+      "transactions": 0
+    },
+    "presses": {
+      "Complete Project 3": {
+        "local": true,
+        "bytes": 5910,
+        "rows": 23,
+        "syncs": 1,
+        "transactions": 1
+      },
+      "Reopen Project 3": {
+        "local": true,
+        "bytes": 5914,
+        "rows": 23,
+        "syncs": 1,
+        "transactions": 1
+      }
+    }
+  },
+  "battleship": {
+    "load": {
+      "bytes": 192971,
+      "rows": 322,
+      "syncs": 0,
+      "transactions": 0
+    },
+    "presses": {
+      "A1": {
+        "local": false,
+        "bytes": 12357,
+        "rows": 25,
+        "syncs": 1,
+        "transactions": 1
+      },
+      "Reset Game": {
+        "local": false,
+        "bytes": 14359,
+        "rows": 223,
+        "syncs": 1,
+        "transactions": 1
+      },
+      "I'm Player 1 - Ready!": {
+        "local": false,
+        "bytes": 96998,
+        "rows": 23,
         "syncs": 1,
         "transactions": 1
       }
