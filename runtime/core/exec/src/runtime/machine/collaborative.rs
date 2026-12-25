@@ -35,6 +35,13 @@ impl Machine<'_, '_, '_> {
         );
     }
 
+    /// Whether each person or session has its own value of a field in a shared
+    /// row.
+    fn scoped(&self, relation: RelationId, field: FieldId) -> bool {
+        let column = FieldUse { relation, field };
+        self.plan.interface.field_scopes.contains_key(&column)
+    }
+
     /// Keeps a position on an exact copy rebuilt to strip nested evidence.
     pub(super) fn copy_position(&mut self, original: &Rc<Value>, copy: &Rc<Value>) {
         if let Some(TextBinding {
@@ -125,7 +132,8 @@ impl Machine<'_, '_, '_> {
             }
             return self.immutable_result(Value::Map(values));
         }
-        let len = text.length(&mut self.fuel).map_err(numeric::fault)? as u32;
+        text.charge(&mut self.fuel).map_err(numeric::fault)?;
+        let len = text.units() as u32;
         let (value, write) = if op == LibraryOpId::TEXT_APPLY {
             let Value::Array(items) = &*rest[0].value else {
                 return Err(Failure::invalid_value());
@@ -225,6 +233,11 @@ impl Machine<'_, '_, '_> {
         stored: bool,
         previous: Option<&Datum>,
     ) -> Step<Option<TextWrite>> {
+        // Edits and positions belong to the row that everyone reads. The value
+        // of a scoped field is stored apart, for one person or one session.
+        if self.scoped(address.0.relation, address.1) {
+            return Ok(None);
+        }
         let value = if let Value::Some(inner) = &*value.value {
             inner
         } else {
@@ -268,7 +281,8 @@ impl Machine<'_, '_, '_> {
         let Value::Text(next) = &*value.value else {
             return Err(Failure::invalid_value());
         };
-        let len = old.length(&mut self.fuel).map_err(numeric::fault)? as u32;
+        old.charge(&mut self.fuel).map_err(numeric::fault)?;
+        let len = old.units() as u32;
         self.charge(next.index_key().len() as u64)?;
         let edit = Edit::new(
             len,
@@ -390,7 +404,7 @@ impl Machine<'_, '_, '_> {
                 && matches!(self.plan.types[column.ty.ty.0 as usize], TypeDef::Bool)
                 && matches!(self.plan.types[self.plan.inputs[&input].ty.0 as usize],TypeDef::Reference{kind:RefKind::Writable{field:f,row_type}} if f==*field && row_type==relation.row_type)
         } else {
-            column.storage == StorageClass::CollaborativeText
+            column.storage == StorageClass::CollaborativeText && !self.scoped(row.relation, *field)
         };
         if !compatible
             || relation.scope == Scope::PerSession

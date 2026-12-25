@@ -453,6 +453,7 @@ impl Subscription {
         background: Option<&std::sync::Arc<Peer>>,
     ) -> Option<Released> {
         let _display = live.application.display(peer);
+        let _read = super::compose::ViewRead::new(&live.application);
         self.limit = None;
         self.missing_requests.clear();
         self.deferred = false;
@@ -493,7 +494,7 @@ impl Subscription {
                 self.instance,
             )?);
         }
-        let assets = if installed.branch.is_none() && !plan.sub_plans.is_empty() {
+        let assets = if !plan.sub_plans.is_empty() {
             Some(
                 live.application
                     .assets(live.core.store(), installed.hash)
@@ -524,6 +525,10 @@ impl Subscription {
             .iter()
             .flat_map(super::cursor::Named::window_relations)
             .collect();
+        // The policy under which the values of an event can go to the tab with
+        // its outcome, before the rows. A new window waits for its rows.
+        let results = fanout.is_some() && self.browser.as_ref().is_some_and(|b| b.has_results());
+        let current = std::cell::RefCell::new(None);
         let compute = |named| {
             let mut failure = None;
             let mut dependencies = BTreeSet::new();
@@ -546,6 +551,9 @@ impl Subscription {
                 )?;
                 if scan.is_some() {
                     projection.search = scan.take();
+                }
+                if results {
+                    *current.borrow_mut() = Some(projection.policy.clone());
                 }
                 dependencies = std::mem::take(&mut projection.dependencies);
                 if delta && !dependencies.is_disjoint(&live.application.busy_sources.borrow()) {
@@ -602,7 +610,13 @@ impl Subscription {
                 (Some(image.clone()), None, deps.clone())
             } else {
                 let result = evaluate()?;
-                if let Some(image) = &result.0 {
+                // An image that lacks a source is not kept, because its next
+                // viewer would not learn that something is missing. The
+                // dependencies do not name each such source: those of an
+                // instance that fails are not among them.
+                if let Some(image) = &result.0
+                    && live.application.busy_sources.borrow().is_empty()
+                {
                     cache.images.insert(key, (image.clone(), result.2.clone()));
                 }
                 result
@@ -610,8 +624,27 @@ impl Subscription {
         } else {
             evaluate()?
         };
+        let session = BrowserSession {
+            principal: did(&peer.session.principal.0),
+            id: peer.id.to_vec(),
+        };
         if self.defer(live, delta, &dependencies) {
-            return None;
+            let policy = current.take()?;
+            let release = Release {
+                plan: &verified,
+                session: &session,
+                policy: &policy,
+            };
+            let bytes = self.browser.as_ref()?.release_results(
+                sub,
+                peer,
+                tables,
+                &mut self.window.recipient,
+                release,
+                self.positions,
+            )?;
+            self.unchanged = false;
+            return Some(Released::Ready(bytes));
         }
         self.limit = failure.and_then(|(error, visible)| {
             if visible && error.cause == commonfabric_core_exec::Refusal::Limit {
@@ -670,10 +703,6 @@ impl Subscription {
             Ok(())
         })
         .ok()?;
-        let session = BrowserSession {
-            principal: did(&peer.session.principal.0),
-            id: peer.id.to_vec(),
-        };
         // Once all reads and mount decisions have finished, the recipient
         // check and encoding need no access to the store or other peers.
         if let Some(peer) = background
@@ -960,7 +989,7 @@ impl Preview {
         let mut needs_address = false;
         views::release_links(
             plan,
-            views::LinkAudience::new(live.core.store().members()),
+            &crate::auth::did(&peer.session.principal.0),
             &mut image,
             |_| {
                 needs_address = true;

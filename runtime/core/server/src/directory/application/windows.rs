@@ -22,7 +22,7 @@ pub(super) struct Windows {
     /// The position in the space at which the page is read.
     pub position: u64,
     assets: BTreeMap<PlanHash, std::sync::Arc<PlanAssets>>,
-    pub mounts: Vec<views::Mount>,
+    pub places: mounts::Places,
     pub reads_membership: bool,
     pub plans: BTreeMap<PlanHash, Vec<u8>>,
     pub dependencies: std::collections::BTreeSet<[u8; 32]>,
@@ -57,7 +57,7 @@ impl Windows {
         Some(assets)
     }
     #[allow(clippy::too_many_arguments)]
-    pub fn collect<'a>(
+    pub fn collect(
         &mut self,
         live: &Live,
         peer: &Peer,
@@ -66,29 +66,14 @@ impl Windows {
         display: &Clearance,
         image: &views::Image,
         labels: &mut LabelDictionary,
-        parent: u32,
-        depth: usize,
-        audience: views::LinkAudience,
-        with_members: &impl Fn(&LabelDictionary) -> Option<&'a commonfabric_core_exec::cfc::Session>,
+        roster: &mounts::Roster,
     ) -> Option<()> {
         let mut host = DirectoryWindows {
             live,
             peer,
             windows: self,
         };
-        mounts::collect(
-            &mut host,
-            eval,
-            request,
-            display,
-            image,
-            labels,
-            parent,
-            depth,
-            audience,
-            with_members,
-            &mut Default::default(),
-        )
+        mounts::collect(&mut host, eval, request, display, image, labels, roster)
     }
 }
 struct DirectoryWindows<'a> {
@@ -156,7 +141,7 @@ impl mounts::Source for DirectoryWindows<'_> {
         &mut self,
         id: Id,
         labels: &mut LabelDictionary,
-        depth: usize,
+        trail: &Trail,
     ) -> Option<mounts::Member> {
         let (live, peer) = (self.live, self.peer);
         // The instance's row decides which plan it runs. The set at hand can
@@ -176,15 +161,9 @@ impl mounts::Source for DirectoryWindows<'_> {
         )?);
         let mut execution = live.execution();
         execution.member_asset = Some(asset);
-        let projection = execution.composed(
-            peer,
-            *id.as_bytes(),
-            &installed,
-            true,
-            std::mem::take(labels),
-            depth + 1,
-        )?;
-        self.windows.dependencies.insert(*id.as_bytes());
+        // Its values are those of its own page, whichever page draws it.
+        let trail = trail.restart(*id.as_bytes());
+        let projection = execution.composed(peer, &installed, true, labels, &trail)?;
         self.windows.dependencies.extend(projection.dependencies);
         self.windows.expiry.include(projection.provider_expiry);
 
@@ -223,7 +202,6 @@ impl mounts::Source for DirectoryWindows<'_> {
             principal: did(&actor.0),
             id: peer.id.to_vec(),
         };
-        mounts::set_floors(part, open, &session.principal, page.session, world).ok()?;
         world.wishes.reset(live.core.space_id());
         let homes = &live.application.homes;
         let home = homes.attach(actor, Some(&peer.verified), part, &[], world);
@@ -236,7 +214,7 @@ impl mounts::Source for DirectoryWindows<'_> {
         self.windows.expiry.include(expiry);
         self.look_up_in_space(part, open, world)?;
         let supplied = home
-            .supply(part, world, page.session, page.identity, labels, open)
+            .bind_selected(part, world, page.session, page.identity, labels, Some(open))
             .ok()?;
         let mut handles = Handles::new();
         {
@@ -272,6 +250,8 @@ impl mounts::Source for DirectoryWindows<'_> {
             handles,
             labels,
             &mut self.windows.dependencies,
+            // A part can show the page that it is on.
+            &Trail::outside(),
         );
         *world = frame.world;
         self.windows.expiry.include(projected?);
@@ -290,22 +270,9 @@ impl mounts::Source for DirectoryWindows<'_> {
     fn membership(&mut self) {
         self.windows.reads_membership = true;
     }
-    fn release(
-        &mut self,
-        plan: &ExecutablePlan,
-        audience: views::LinkAudience,
-        image: &mut views::Image,
-    ) {
-        views::release_links(
-            plan,
-            audience,
-            image,
-            |id| {
-                self.live
-                    .link_address(self.peer, id, &mut self.windows.dependencies)
-            },
-            outside_url,
-        );
+    fn release(&mut self, plan: &ExecutablePlan, image: &mut views::Image) {
+        self.live
+            .release_links(self.peer, plan, image, &mut self.windows.dependencies);
     }
     fn deliver(
         &mut self,
@@ -326,8 +293,8 @@ impl mounts::Source for DirectoryWindows<'_> {
 
         Some(())
     }
-    fn mounts(&mut self) -> &mut Vec<views::Mount> {
-        &mut self.windows.mounts
+    fn places(&mut self) -> &mut mounts::Places {
+        &mut self.windows.places
     }
 }
 
@@ -363,7 +330,7 @@ fn review_roots(plan: &ExecutablePlan, delivered: Option<ViewId>) -> impl Iterat
 }
 
 /// Returns the unique window and all views that can select its template.
-pub(crate) fn review_path(
+fn review_path(
     plan: &ExecutablePlan,
     root: ViewId,
     target: TemplateId,
@@ -518,8 +485,9 @@ impl Live {
     ) -> Option<Action> {
         let mut execution = self.execution();
         execution.render_positions = Some(action.positions);
+        let labels = &mut LabelDictionary::new();
         let mut original =
-            execution.composed(peer, instance, installed, true, LabelDictionary::new(), 0)?;
+            execution.composed(peer, installed, true, labels, &Trail::new(instance))?;
         self.review_action(
             peer,
             instance,
@@ -565,14 +533,10 @@ impl Live {
         let mut fresh;
         let (projection, dictionary) = match source {
             Review::Fresh(dictionary) => {
-                fresh = self.execution().composed(
-                    peer,
-                    instance,
-                    &installed,
-                    true,
-                    std::mem::take(dictionary),
-                    0,
-                )?;
+                let trail = Trail::new(instance);
+                fresh = self
+                    .execution()
+                    .composed(peer, &installed, true, dictionary, &trail)?;
                 (&mut fresh, Some(dictionary))
             }
             Review::Shared(hash, projection) => {

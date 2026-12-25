@@ -30,7 +30,7 @@ pub use query::postings;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use query::{LookupCache, Slices};
 pub(crate) mod types;
-pub use types::with_presence;
+pub use types::{event as event_fields, with_presence};
 
 pub use query::{OutputRow, QueryOutput};
 
@@ -343,7 +343,7 @@ impl<'a> Evaluator<'a> {
     }
 
     /// Reads the query of a view, where each expression fails by itself.
-    pub(crate) fn as_view(&self) -> Self {
+    pub fn as_view(&self) -> Self {
         Self {
             isolated: true,
             ..*self

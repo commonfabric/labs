@@ -105,7 +105,8 @@ pub struct ExportImage {
     /// The viewer's role in the space. A consumer grants at most
     /// [`Role::Reader`] through an image.
     pub role: Role,
-    /// The label of everyone who can read the space.
+    /// The label of everyone who can read the space, joined with that of the
+    /// inputs through which the instance passes on the exports.
     pub audience: Label,
     /// The label on the instance's existence.
     pub existence: Label,
@@ -167,7 +168,7 @@ impl ExportImage {
         reader: &VerifiedPlan,
         world: &mut World,
         session: &Session,
-        (handle, interface, label): (Id, InterfaceId, &mut TimedLabel),
+        (handle, interface, known): (Id, InterfaceId, &mut TimedLabel),
         labels: &mut LabelDictionary,
     ) -> Option<()> {
         if !peer.active() || peer.verified.live(crate::lifecycle::now()).is_err() {
@@ -182,7 +183,7 @@ impl ExportImage {
             return None;
         }
         let audience = labels.intern(self.audience.clone()).ok()?;
-        *label = labels.observe(label, &audience).ok()?;
+        *known = audience.clone();
         let plan = self.plan.verified();
         Frame::project_exports(
             reader,
@@ -190,8 +191,8 @@ impl ExportImage {
                 selected: None,
                 handle,
                 interface,
-                label: label.clone(),
                 audience: audience.clone(),
+                path: Label::default(),
                 role: Role::Reader,
             },
             &plan,
@@ -274,7 +275,7 @@ pub trait RemoteView: Send + Sync + 'static {
     }
 
     /// Whether any remote space can be read. A directory whose view returns
-    /// `false` treats every space it does not host as busy.
+    /// `false` reads only the spaces it hosts.
     fn connected(&self) -> bool {
         true
     }
@@ -609,26 +610,34 @@ impl Shared {
     /// Whether nothing shows that `id` exists. A space that never existed
     /// reads as one that refuses the viewer (XSPACE-56).
     fn unlocated(&self, id: SpaceId) -> bool {
-        let gate = self.gate.as_ref();
-        gate.is_some_and(|gate| {
+        self.unserved(id)
+            && self.space_location(id) == SpaceLocation::Unknown
+            && !self.has_departed(id)
+    }
+
+    /// Whether `id` can only be read through the remote view.
+    pub(super) fn elsewhere(&self, id: SpaceId) -> bool {
+        self.remote.connected() && self.unserved(id)
+    }
+
+    /// Whether `id` can become readable here again without the remote view.
+    pub(super) fn returns(&self, id: SpaceId) -> bool {
+        !self.unserved(id)
+            || matches!(
+                self.space_location(id),
+                SpaceLocation::Here | SpaceLocation::Parked
+            )
+    }
+
+    /// Whether the gate has no view of `id`. A space this host has sealed is
+    /// still its own.
+    fn unserved(&self, id: SpaceId) -> bool {
+        self.gate.as_ref().is_some_and(|gate| {
             matches!(
                 gate.check(&did(&id), 0),
                 Err(GateRefusal::GateClosed { current: None })
             )
-        }) && self.space_location(id) == SpaceLocation::Unknown
-            && !self.has_departed(id)
-    }
-
-    /// Whether `id` can only be read through the remote view. A space this
-    /// host has sealed is still its own.
-    pub(super) fn elsewhere(&self, id: SpaceId) -> bool {
-        self.remote.connected()
-            && self.gate.as_ref().is_some_and(|gate| {
-                matches!(
-                    gate.check(&did(&id), 0),
-                    Err(GateRefusal::GateClosed { current: None })
-                )
-            })
+        })
     }
 
     /// Refreshes the views that read `space` after each change of the gate's

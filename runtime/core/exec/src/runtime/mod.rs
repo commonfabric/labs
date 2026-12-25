@@ -51,6 +51,7 @@ pub use world::*;
 use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_kernel::TimedLabel;
 pub use commonfabric_core_store::schema::outcome::Limit;
+use commonfabric_core_store::schema::projection::Creation;
 
 /// Base instruction budget for an ordinary verb. A host can pass a tighter
 /// budget for a rule or a bounded subrun.
@@ -69,7 +70,7 @@ pub struct Observations {
     pub fields: PlanTable<(RowKey, FieldId), Datum>,
     pub ranges: Vec<KeyRange>,
     pub scans: PlanKeys<RelationId>,
-    pub allocations: PlanTable<Id, (SiteId, u64)>,
+    pub allocations: PlanTable<Id, Creation>,
     /// The instances whose exports the run read. The value says whether none
     /// of these exports had a confidentiality of its own where it is declared.
     pub members: PlanTable<Id, bool>,
@@ -109,7 +110,7 @@ struct Overlay {
 impl Observations {
     /// Merges reads from a nested evaluation without adopting its allocations.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
-    pub(crate) fn extend_reads(&mut self, other: Self) -> PlanTable<Id, (SiteId, u64)> {
+    pub(crate) fn extend_reads(&mut self, other: Self) -> PlanTable<Id, Creation> {
         self.rows.extend(other.rows);
         self.fields.extend(other.fields);
         self.ranges.extend(other.ranges);

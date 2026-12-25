@@ -10,6 +10,7 @@ use commonfabric_core_kernel::{
     FactoredLabel, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, TimedLabel,
     decisions::authorize_write, integrity_satisfies_floor, ref_writes::Writer,
 };
+use commonfabric_core_store::schema::projection::{Creation, Place};
 
 use super::{Datum, Failure, Frame, Machine, RunFault, Slot, Step, Value};
 use crate::{
@@ -852,10 +853,11 @@ impl Machine<'_, '_, '_> {
         self.add_evidence(datum, evidence)
     }
 
-    /// The authorship that a firing passes on with a value it stores (LABEL-108).
-    /// A person's own event writes under its own name instead. An optional field,
+    /// The claims about one value that a firing passes on with a value it stores
+    /// (LABEL-108): who wrote it, and who gave it by a press (LABEL-129). A
+    /// person's own event writes under its own name instead. An optional field,
     /// or one of several types, wraps the value that a person wrote.
-    fn passed_authorship(&self, mut value: &Datum) -> Step<Vec<IntegrityAtom>> {
+    fn passed_claims(&self, mut value: &Datum) -> Step<Vec<IntegrityAtom>> {
         if self.environment.origin != EventOrigin::Engine {
             return Ok(vec![]);
         }
@@ -865,7 +867,7 @@ impl Machine<'_, '_, '_> {
         Ok(Self::resolve(self.labels, &value.label)?
             .integrity()
             .iter()
-            .filter(|atom| atom.is_authorship())
+            .filter(|atom| atom.is_of_one_value())
             .cloned()
             .collect())
     }
@@ -1109,7 +1111,7 @@ impl Machine<'_, '_, '_> {
                 .is_some_and(|h| self.plan.handlers[&h].function == site.function)
             && let Some(operation) = self.verified_operation(site.function)?
         {
-            let passed = self.passed_authorship(value)?;
+            let passed = self.passed_claims(value)?;
             value.label = self.labels.stamp(&value.label, inputs, &operation)?;
             self.add_evidence(value, passed)?;
         }
@@ -1359,7 +1361,7 @@ impl Machine<'_, '_, '_> {
     // Admission observes the whole batch. Preserve the local copy marker and
     // the value's authors across that join. Policy claims must pass through attest().
     fn join_write(&mut self, observation: Option<&TimedLabel>, value: &mut Datum) -> Step<()> {
-        let mut kept = self.passed_authorship(value)?;
+        let mut kept = self.passed_claims(value)?;
         kept.extend(
             Self::resolve(self.labels, &value.label)?
                 .integrity()
@@ -1515,7 +1517,7 @@ impl Machine<'_, '_, '_> {
         if *value.value == Value::Undefined && !field_info.ty.optional {
             return Err(Failure::invalid_value());
         }
-        let mut kept = self.passed_authorship(&value)?;
+        let mut kept = self.passed_claims(&value)?;
         kept.extend(marker);
         value.label = self.operation_label()?;
         self.add_evidence(&mut value, kept)?;
@@ -1600,7 +1602,7 @@ impl Machine<'_, '_, '_> {
             }
             Self::storable(&value)?;
             let marker = self.direct_author(frame, *field, &value, branched)?;
-            let mut kept = self.passed_authorship(&value)?;
+            let mut kept = self.passed_claims(&value)?;
             kept.extend(marker);
             Self::join_into(self.labels, Some(&existence), &mut value.label)?;
             self.add_evidence(&mut value, kept)?;
@@ -1688,7 +1690,12 @@ impl Machine<'_, '_, '_> {
             return Err(Failure::invalid_plan());
         }
         let (id, ordinal) = self.next_id(site)?;
-        self.overlay.reads.allocations.insert(id, (site, ordinal));
+        let created = Creation {
+            site,
+            ordinal,
+            place: self.place.take().map(Place::new),
+        };
+        self.overlay.reads.allocations.insert(id, created);
         Ok(id)
     }
 

@@ -216,7 +216,7 @@ async fn t_call_15() {
     server.stop().await;
 }
 
-fn created(frame: &FrameMessage) -> [u8; 32] {
+pub(super) fn created(frame: &FrameMessage) -> [u8; 32] {
     let Value::Bytes(bytes) = result(frame) else {
         panic!()
     };
