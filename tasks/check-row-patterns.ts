@@ -205,9 +205,7 @@ export async function checkRowPatterns(
 
 if (import.meta.main) {
   const { out } = parseArgs(Deno.args, { string: ["out"] });
-  const entries = await checkRowPatterns(
-    REPO_ROOT,
-    out === undefined ? undefined : resolve(out),
-  );
+  if (out === "") throw new Error("--out needs a directory");
+  const entries = await checkRowPatterns(REPO_ROOT, out && resolve(out));
   console.log(`Checked ${entries.length} compiled-row entries.`);
 }

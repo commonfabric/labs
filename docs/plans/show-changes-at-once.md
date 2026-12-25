@@ -265,8 +265,9 @@ a handler can read, and from the stored labels. It never follows from a value
 that the person may not read: not from its kind, a `null`, its length, or the
 branch that the handler would take. Then a person learns only that there is
 something that they may not read. The owner accepted that on December 25, 2026
-([Decisions](#decisions)). The CFC specification does not state it yet. Step 5
-still needs its own design with measurements.
+([Decisions](#decisions)). The CFC specification does not state it yet, so step 5
+needs a specs pull request that does, before its code. It also needs its own
+design with measurements.
 
 Steps 1 and 5 each get a test with two states that differ only in the hidden
 value. The person's page receives the same bytes in both, and the same controls

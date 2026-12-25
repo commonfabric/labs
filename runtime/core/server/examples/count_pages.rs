@@ -1,7 +1,13 @@
 //! Counts how the pages of compiled patterns are delivered, and what their
 //! controls need before a result can show without an answer. Each argument is
 //! a directory that the compiler wrote with `--out-dir`. The output is one JSON
-//! object with a line for each entry and the totals.
+//! object with the entries and the totals. For all entries in `patterns/`:
+//!
+//! ```sh
+//! deno task check-row-patterns --out "$DIR"
+//! find "$DIR" -name manifest.json -print0 | xargs -0 -n1 dirname | xargs \
+//!   cargo run -p commonfabric-core-server --example count_pages
+//! ```
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
@@ -34,14 +40,6 @@ mod native {
         lock: String,
     }
 
-    fn hash(hex: &str) -> HostResult<PlanHash> {
-        let mut bytes = [0; 32];
-        for (byte, digits) in bytes.iter_mut().zip(hex.as_bytes().chunks(2)) {
-            *byte = u8::from_str_radix(std::str::from_utf8(digits)?, 16)?;
-        }
-        Ok(PlanHash(bytes))
-    }
-
     /// Reads the page of the entry in `dir`, or `None` if it draws none.
     fn read(dir: &Path) -> HostResult<Option<Page>> {
         let manifest: Manifest =
@@ -53,13 +51,9 @@ mod native {
         let assets = PlanAssets::with_libraries(&[dir.join(&manifest.root.plan)], &links)?;
         let lock = PlanLock::parse(&std::fs::read_to_string(dir.join(&manifest.lock))?)
             .map_err(|error| format!("{error:?}"))?;
-        page(
-            &assets,
-            hash(&manifest.root.plan_hash)?,
-            &lock,
-            ViewId(view),
-        )
-        .map(Some)
+        let mut hash = PlanHash([0; 32]);
+        hex::decode_to_slice(&manifest.root.plan_hash, &mut hash.0)?;
+        page(&assets, hash, &lock, ViewId(view)).map(Some)
     }
 
     type Counts = BTreeMap<String, usize>;
@@ -69,17 +63,15 @@ mod native {
     }
 
     fn line(name: &str, page: &Page) -> Value {
-        let rows = page
-            .views
-            .values()
-            .filter(|v| v.follows_from_rows())
-            .count();
+        let follows = page.views.values().filter(|v| v.follows_from_rows());
+        let rows = follows.clone().filter(|v| v.reads_rows).count();
         json!({
             "entry": name,
             "finished": page.finished.iter().map(|r| format!("{r:?}")).collect::<Vec<_>>(),
             "joined": page.joined,
             "views": page.views.len(),
-            "viewsFromRows": rows,
+            "viewsWithoutTheServer": follows.count(),
+            "ofTheseViewsWithRows": rows,
             "lists": page.lists.len(),
             "controls": page.controls.len(),
         })
@@ -127,7 +119,7 @@ mod native {
             for control in &page.controls {
                 add(&mut steps, control.step);
                 add(&mut shown, (control.step, control.shown));
-                if control.shown != Shown::Unread {
+                if !matches!(control.shown, Shown::Unread | Shown::Unknown) {
                     add(&mut held, &control.held_by);
                 }
                 if control.tab {

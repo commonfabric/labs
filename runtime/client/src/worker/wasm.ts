@@ -57,7 +57,7 @@ function timedFrame(nowMs: number, buffer?: Bytes, prepare = false): Bytes {
   return writer.finish();
 }
 
-const trial = new BroadcastChannel("trial");
+let trial: BroadcastChannel | undefined;
 
 /** Adapts one WASM instance's linear-memory transport to the CoreBridge. */
 export function bindWasmCore(exports: WebAssembly.Exports): CoreBridge & {
@@ -80,7 +80,9 @@ export function bindWasmCore(exports: WebAssembly.Exports): CoreBridge & {
     const before = steps();
     const began = performance.now();
     const packed = entry(address, length);
-    trial.postMessage({
+    // An open channel would keep the Deno process that builds the shell alive.
+    if (!("Deno" in globalThis)) trial ??= new BroadcastChannel("trial");
+    trial?.postMessage({
       call: Object.keys(exports).find((name) => exports[name] === entry),
       ms: performance.now() - began,
       steps: steps() - before,

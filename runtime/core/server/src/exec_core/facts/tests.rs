@@ -3,12 +3,12 @@
 use super::*;
 use commonfabric_core_compiler::{CompileRequest, CompileResponse, LockMode, compile_in_process};
 
-/// Returns the page of a pattern with a list `s.items` and three handlers.
+/// Returns the page of a pattern with a list `s.items` and some handlers.
 /// `body` is what it draws.
 fn page_of(body: &str) -> Page {
     let source = r#"
-import {type Default, handler, pattern, type PatternState, type PerSession, UI} from "@commonfabric/pattern-language";
-interface Item { title: string; done: Default<boolean, false>; }
+import {type Default, type BlobRef, handler, type InstanceRef, pattern, type PatternState, type PerSession, UI} from "@commonfabric/pattern-language";
+interface Item { title: string; done: Default<boolean, false>; counter?: InstanceRef<{ value: number }>; }
 interface State {
   items: Default<Item[], []>;
   address: Default<string, "">;
@@ -20,9 +20,15 @@ const toggle = handler<{ item: Item }, State>(({ item }, s) => {
 const clear = handler<void, State>((_, s) => {
   for (const item of s.items.filter((item) => item.done)) s.items.remove(item);
 });
+const name = handler<{ title: string }, State>(({ title }, s) => {
+  if (!s.items.some((item) => item.title === title)) s.address = title;
+});
+const stamp = handler<void, State>((_, s, context) => { s.address = `${context.time}`; });
+const attach = handler<{ files: { file: BlobRef; name: string }[] }, State>((_, s) => { s.address = "file"; });
 const draft = handler<{ value: string }, State>((e, s) => { s.draft = e.value; });
 export const Entry = pattern((s: PatternState<State>) => {
   const press = toggle(s);
+  const find = name(s);
   return { [UI]: <main>BODY</main> };
 });"#
         .replace("BODY", body);
@@ -64,9 +70,20 @@ fn a_page_with_rows_of_the_space_needs_no_finished_view() {
 }
 
 #[test]
-fn a_slice_bounds_a_list() {
-    let page = page_of("{s.items.slice(0, 3).map((item) => <p>{item.title}</p>)}");
-    assert_eq!(page.lists[0].bound, Some(3));
+fn only_slices_with_literals_bound_a_list() {
+    for (list, bound) in [
+        ("s.items.slice(0, 3)", Some(3)),
+        ("s.items.slice(10, 15)", Some(5)),
+        ("s.items.slice(0, 9).slice(2, 4)", Some(2)),
+        ("s.items.slice(4)", None),
+        ("[...s.items.slice(0, 3), ...s.items]", None),
+        ("[...s.items.slice(0, 3), ...s.items.slice(0, 2)]", Some(5)),
+    ] {
+        let page = page_of(&format!(
+            "{{({list}).map((item) => <p>{{item.title}}</p>)}}"
+        ));
+        assert_eq!(page.lists[0].bound, bound, "{list}");
+    }
 }
 
 #[test]
@@ -103,24 +120,38 @@ fn a_stored_text_in_a_text_field_follows_from_the_row() {
 }
 
 #[test]
+fn a_value_of_another_instance_does_not_follow_from_the_row_that_names_it() {
+    let page = page_of("{s.items.map((item) => <p>{item.counter?.value ?? 0}</p>)}");
+    let list = &page.views[&page.lists[0].view];
+    assert_eq!(list.needs, [Need::Instances].into());
+    assert!(!list.follows_from_rows());
+}
+
+#[test]
 fn a_control_belongs_to_the_step_that_its_handler_needs() {
     let page = page_of(
         r#"<input value={s.draft} onChange={draft(s)} />
         <button onClick={clear(s)}>Clear</button>
+        <button onClick={stamp(s)}>Stamp</button>
+        <cf-file oncf-files={attach(s)} />
+        <button onClick={() => find({ title: "Milk" })}>Name</button>
         {s.items.map((item) => <button onClick={() => press({ item })}>{`${item.done}`}</button>)}"#,
     );
-    let found: BTreeSet<_> = page
+    let mut found: Vec<_> = page
         .controls
         .iter()
         .map(|control| (control.step, control.shown, control.tab))
         .collect();
+    found.sort_unstable();
     assert_eq!(
         found,
         [
             (Step::Predicted, Shown::All, true),
             (Step::Rows, Shown::All, false),
+            (Step::Time, Shown::Unread, false),
+            (Step::Lookup, Shown::Unread, false),
             (Step::WholeList, Shown::All, false),
+            (Step::Server, Shown::Unread, false),
         ]
-        .into()
     );
 }
