@@ -1503,7 +1503,7 @@ fn expired_list_owner_still_requires_the_application_plan() {
 #[test]
 fn expired_list_owner_must_be_inside_the_list_window() {
     let mut first = nested_delivery(Selection::RegionList);
-    let changes = &mut first.policy.mounts.as_mut().unwrap()[0].changes;
+    let changes = std::sync::Arc::make_mut(&mut first.policy.mounts.as_mut().unwrap()[0].changes);
     // The second subscription row falls outside the one-item list.
     let extra = changes.remove(&(VIEW, 1)).unwrap();
     let rows = changes.get_mut(&(VIEW, 0)).unwrap();
@@ -1611,7 +1611,7 @@ fn visible_explicit_window_respects_the_second_caller_argument() {
 #[test]
 fn expired_list_owner_is_refused_in_an_oversized_explicit_window() {
     let mut first = nested_delivery(Selection::RegionList);
-    let changes = &mut first.policy.mounts.as_mut().unwrap()[0].changes;
+    let changes = std::sync::Arc::make_mut(&mut first.policy.mounts.as_mut().unwrap()[0].changes);
     // Placing row 3 first pushes the nested owner, row 5, past the limit.
     let subscription = changes[&(VIEW, 0)].clone();
     changes.get_mut(&(VIEW, 1)).unwrap().extend(subscription);
