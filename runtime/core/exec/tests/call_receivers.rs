@@ -2,7 +2,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use commonfabric_core_compiler::{CompileRequest, CompileResponse, LockMode, compile_in_process};
-use commonfabric_core_exec::receiver::{Source, receivers};
+use commonfabric_core_exec::across::receiver::{Source, receivers};
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_verify::InstalledPlan;
 

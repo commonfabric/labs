@@ -413,7 +413,7 @@ impl Module {
             target: None,
             causes: Default::default(),
             session_values: Default::default(),
-            spare_values: vec![],
+            spare_values: Default::default(),
             created_at: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()

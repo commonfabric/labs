@@ -117,11 +117,12 @@ named features.
   and labels. Indices increase strictly. A first delivery establishes a new
   baseline and carries no references. A receipt replay without its delta
   discards the policy table.
-  With `called-values`, an event carries the values per tab of the instances
-  that its handler calls, and its outcome comes with those that the called
-  verbs wrote (CLIENT-53, CLIENT-54). Without it the call runs all the same,
-  and the tab keeps the values of the called instance that it has. The server
-  of a client that comes through a router does not learn the feature.
+  With `called-values`, an event whose handler calls other instances names the
+  values per tab that the tab has changed in them, and its outcome comes with
+  those that the called verbs wrote (CLIENT-53, CLIENT-54). Without it the call
+  runs all the same, and the tab keeps the values of the called instance that
+  it has. The server of a client that comes through a router does not learn the
+  feature.
   With `list-reason`, a page can receive why a list has no rows (VIEW-79). A
   page that does not list it receives the refusal of the whole view instead,
   because a list without rows would look empty. A server that opens a view of

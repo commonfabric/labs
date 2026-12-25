@@ -15,7 +15,7 @@ use std::{
 
 use commonfabric_core_ir::plan::*;
 
-use crate::receiver::{Source, references, used_inputs, written_field};
+use super::receiver::{Source, references, used_inputs, written_field};
 
 /// The most values that the analysis follows inside one record or array. A
 /// larger one counts as a whole.

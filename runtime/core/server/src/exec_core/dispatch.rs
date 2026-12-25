@@ -747,8 +747,11 @@ impl Transaction<'_, '_> {
             fuel = fuel
                 .checked_sub(next.fuel_used.max(1))
                 .ok_or("Member fuel exhausted")?;
-            // The value of a field that the browser holds comes with the event.
-            let held = host.browser_holds(actor.id, destination.0, plan);
+            // An event names each field that the tab has changed, unless the
+            // browser is of an earlier build.
+            let sessions = &host.roots.sessions;
+            let named = sessions.get(&actor.id).is_some_and(|s| s.called_values);
+            let held = !named && host.browser_holds(actor.id, destination.0, plan);
             if supplied.lacks(definition, &next, held) {
                 return Ok(Err(refused(ReasonClass::Unavailable)));
             }

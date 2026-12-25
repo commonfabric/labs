@@ -1,8 +1,8 @@
 //! Finds where a handler takes the references to the instances it calls.
 
-use commonfabric_core_ir::plan::*;
+use std::collections::BTreeSet;
 
-use crate::{Datum, Reference, RowKey, Value, World};
+use commonfabric_core_ir::plan::*;
 
 /// A place that a handler can take an instance reference from.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -17,16 +17,16 @@ pub enum Source {
 
 /// Returns every place that `handler` can take the instance it calls from.
 /// The set is empty if the handler calls none.
-pub fn receivers(plan: &ExecutablePlan, handler: HandlerId) -> PlanKeys<Source> {
+pub fn receivers(plan: &ExecutablePlan, handler: HandlerId) -> BTreeSet<Source> {
     let handler = plan.handlers.get(&handler).filter(|def| {
         let mut sends = def.effects.sends.iter();
         sends.any(|send| matches!(send, EventTarget::Member { .. }))
     });
-    handler.map_or_else(PlanKeys::new, |def| references(plan, def))
+    handler.map_or_else(BTreeSet::new, |def| references(plan, def))
 }
 
 /// The places that a handler can take an instance reference from.
-pub(crate) fn references(plan: &ExecutablePlan, def: &HandlerDef) -> PlanKeys<Source> {
+pub(super) fn references(plan: &ExecutablePlan, def: &HandlerDef) -> BTreeSet<Source> {
     let reads = &def.effects.reads;
     let events = match plan.types.get(def.argument_row_type.0 as usize) {
         Some(TypeDef::Row { fields }) => Some(fields),
@@ -69,95 +69,8 @@ pub(crate) fn references(plan: &ExecutablePlan, def: &HandlerDef) -> PlanKeys<So
     events.chain(inputs).chain(columns).chain(fields).collect()
 }
 
-/// The instances that `handler` can call with the event and the captured values
-/// in `args`. Returns nothing if `world` does not show all of them, or if the
-/// handler can take a reference from a list, from a row that the event does not
-/// name, or from another instance.
-pub(crate) fn callable(
-    plan: &ExecutablePlan,
-    handler: HandlerId,
-    args: &[Datum],
-    world: &World,
-) -> Option<Vec<[u8; 32]>> {
-    let def = &plan.handlers[&handler];
-    let reads = &def.effects.reads;
-    let used = used_inputs(plan, def)?;
-    let lists = |input: &InputId| {
-        let listed = |kind: &RefKind| {
-            !matches!(
-                kind,
-                RefKind::Instance { .. } | RefKind::Writable { .. } | RefKind::Verb { .. }
-            )
-        };
-        holds(plan, plan.inputs[input].ty, &listed)
-    };
-    if !reads.relations.is_empty()
-        || !reads.queries.is_empty()
-        || used.iter().any(lists)
-        || exports_instance(plan, def)
-    {
-        return None;
-    }
-    let mut found: Vec<_> = args.iter().flat_map(Datum::instances).collect();
-    let mut rows = vec![];
-    args.iter().for_each(|value| named_rows(value, &mut rows));
-    let mut add = |row: &RowKey, field: &FieldId| {
-        let named = world.rows.get(row)?.fields.get(field)?.instances();
-        let known = !named.is_empty();
-        found.extend(named);
-        known.then_some(())
-    };
-    for source in references(plan, def) {
-        match source {
-            Source::Event(_) => {}
-            Source::Input(input) => {
-                let (row, field) = world.inputs.get(&input)?;
-                add(row, field)?;
-            }
-            Source::Field(field) => {
-                // Only the event names a row whose fields the handler reads.
-                let mut named = rows.iter().filter(|row| row.relation == field.relation);
-                add(named.next()?, &field.field)?;
-                named.try_for_each(|row| add(row, &field.field))?;
-            }
-        }
-    }
-    Some(found.into_iter().map(|id| *id.as_bytes()).collect())
-}
-
-/// Whether the handler can read an instance reference from an export of an
-/// instance.
-fn exports_instance(plan: &ExecutablePlan, def: &HandlerDef) -> bool {
-    let body = &plan.functions[def.function.0 as usize].body;
-    body.contains_op(|operation| {
-        let Operation::Library { op, .. } = operation else {
-            return false;
-        };
-        let Some((_, receiver, export)) = op.member_parts() else {
-            return false;
-        };
-        let contract = match plan.types.get(receiver.0 as usize) {
-            Some(TypeDef::Reference {
-                kind: RefKind::Instance { interface },
-            }) => plan.interface.requires.get(interface),
-            _ => None,
-        };
-        // A result that is not a declared output counts as one that can.
-        let output = contract.and_then(|contract| contract.outputs.get(&export));
-        output.is_none_or(|output| is_instance(plan, output.ty.ty))
-    })
-}
-
-/// The rows that a value names, at any depth.
-fn named_rows(value: &Datum, rows: &mut Vec<RowKey>) {
-    if let Value::Reference(Reference::Row(row)) = &*value.value {
-        rows.push(row.clone());
-    }
-    value.children().for_each(|child| named_rows(child, rows));
-}
-
 /// The field that an input names a writable reference to.
-pub(crate) fn written_field(plan: &ExecutablePlan, input: InputId) -> Option<FieldUse> {
+pub(super) fn written_field(plan: &ExecutablePlan, input: InputId) -> Option<FieldUse> {
     let ty = plan.inputs.get(&input)?.ty;
     let TypeDef::Reference {
         kind: RefKind::Writable { row_type, field },
@@ -180,19 +93,16 @@ fn holds_instance(relation: &RelationDef, field: FieldId, plan: &ExecutablePlan)
 
 /// Whether a value of this type can hold an instance reference.
 fn is_instance(plan: &ExecutablePlan, ty: TypeId) -> bool {
-    holds(plan, ty, &|kind| matches!(kind, RefKind::Instance { .. }))
-}
-
-/// Whether a value of this type can hold a reference that meets `test`.
-fn holds(plan: &ExecutablePlan, ty: TypeId, test: &dyn Fn(&RefKind) -> bool) -> bool {
     let mut pending = vec![ty];
-    let mut seen = PlanKeys::new();
+    let mut seen = BTreeSet::new();
     while let Some(ty) = pending.pop() {
         if !seen.insert(ty) {
             continue;
         }
         match plan.types.get(ty.0 as usize) {
-            Some(TypeDef::Reference { kind }) if test(kind) => return true,
+            Some(TypeDef::Reference {
+                kind: RefKind::Instance { .. },
+            }) => return true,
             Some(
                 TypeDef::Optional { value }
                 | TypeDef::Available { value }
@@ -209,7 +119,7 @@ fn holds(plan: &ExecutablePlan, ty: TypeId, test: &dyn Fn(&RefKind) -> bool) -> 
 }
 
 /// The state inputs whose values the handler's body uses.
-pub(crate) fn used_inputs(plan: &ExecutablePlan, def: &HandlerDef) -> Option<Vec<InputId>> {
+pub(super) fn used_inputs(plan: &ExecutablePlan, def: &HandlerDef) -> Option<Vec<InputId>> {
     let function = plan.functions.get(def.function.0 as usize)?;
     let used = function.body.used_values();
     Some(

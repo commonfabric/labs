@@ -7,7 +7,7 @@ use commonfabric_core_exec::{
     client::{
         Allocation, BrowserPolicy, BrowserSession, BrowserSubscription, ConfirmedDelta,
         ConfirmedRow, Event, First, Frame, Gesture, GestureMode, Outcome, PlanBytes, RowEdit,
-        SessionFields, Settlement, SpareValue,
+        SessionFields, Settlement,
     },
     subs::ViewWindow,
 };
@@ -1041,24 +1041,31 @@ fn event_message(event: &Event) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Encodes the session fields of an event, with as many of those that it can
-/// leave out as fit.
+/// Encodes the session fields of an event. It names all of those in
+/// `spare_values`, and has as many of their values as fit. The handler's own
+/// values come first.
 fn event_values(event: &Event) -> Result<Vec<u8>> {
     let mut kept = event.session_values.clone();
     let mut room = MAX_SESSION_VALUES;
     room = room.saturating_sub(session_values(&kept, &event.causes)?.len());
-    let mut add = |spare: &SpareValue, value, always| {
-        let slot = (spare.row.clone(), spare.field);
-        fit(&mut kept, &mut room, slot, value, &event.causes, always)
-    };
-    // The server can hold an older value for an instance that the page does not
-    // draw. The event says so if it lacks the value.
-    for spare in event.spare_values.iter().filter(|spare| !spare.drawn) {
-        let reason = Value::Reason(UnavailableReason::Refused);
-        add(spare, Datum::new(reason, spare.value.label.clone()), true)?;
-    }
-    for spare in &event.spare_values {
-        add(spare, spare.value.clone(), false)?;
+    for named in [true, false] {
+        for (slot, value) in &event.spare_values {
+            if event.session_values.contains_key(slot) {
+                continue;
+            }
+            let mut value = value.clone();
+            if named {
+                value.value = Value::Reason(UnavailableReason::Refused).into();
+            }
+            fit(
+                &mut kept,
+                &mut room,
+                slot.clone(),
+                value,
+                &event.causes,
+                named,
+            )?;
+        }
     }
     session_values(&kept, &event.causes)
 }
@@ -1764,19 +1771,27 @@ mod tests {
     }
 
     #[test]
-    fn an_event_leaves_out_spare_values_that_do_not_fit() {
+    fn an_event_names_spare_values_that_do_not_fit() {
         use commonfabric_core_exec::RowKey;
         let label = commonfabric_core_kernel::LabelDictionary::new().public();
         let text = Value::Text("d".repeat(1024).as_str().into());
-        let spare_values = (0..100).map(|n| SpareValue {
-            row: RowKey {
+        let spare_values = (0..100).map(|n| {
+            let row = RowKey {
                 relation: RelationId(1),
                 id: id_from_bytes(&[n; 32]),
-            },
-            field: FieldId(2),
-            value: Datum::new(text.clone(), label.clone()),
-            drawn: n % 2 == 0,
+            };
+            let value = Datum::new(text.clone(), label.clone());
+            ((row, FieldId(2)), value)
         });
+        // The handler's own value stays, also if it is among the others.
+        let slot = (
+            RowKey {
+                relation: RelationId(1),
+                id: id_from_bytes(&[99; 32]),
+            },
+            FieldId(2),
+        );
+        let own = (slot, Datum::new(Value::Bool(true), label.clone()));
         let event = Event {
             subscription: 1,
             id: vec![1],
@@ -1786,7 +1801,7 @@ mod tests {
             handler: HandlerId(4),
             target: None,
             causes: Default::default(),
-            session_values: Default::default(),
+            session_values: SessionFields::from([own.clone()]),
             spare_values: spare_values.collect(),
             created_at: 0.0,
             owning_row: None,
@@ -1798,15 +1813,11 @@ mod tests {
         let sent = Core::session_inputs(&bytes, &label, &Default::default()).unwrap();
         let whole = sent.values().filter(|value| *value.value == text).count();
         assert!((25..50).contains(&whole), "{whole}");
-        for (n, spare) in event.spare_values.iter().enumerate() {
-            let value = sent.get(&(spare.row.clone(), spare.field));
-            let value = value.map(|value| &*value.value);
-            let expected = match n {
-                _ if n < whole => Some(&text),
-                _ if spare.drawn => None,
-                _ => Some(&Value::Reason(UnavailableReason::Refused)),
-            };
-            assert_eq!(value, expected, "{n}");
+        let refused = Value::Reason(UnavailableReason::Refused);
+        assert_eq!(*sent[&own.0].value, Value::Bool(true));
+        for (n, slot) in event.spare_values.keys().enumerate().take(99) {
+            let expected = if n < whole { &text } else { &refused };
+            assert_eq!(*sent[slot].value, *expected, "{n}");
         }
     }
 
@@ -1851,7 +1862,7 @@ mod tests {
             target: None,
             causes: Default::default(),
             session_values: Default::default(),
-            spare_values: vec![],
+            spare_values: Default::default(),
             created_at: 123.5,
             owning_row: None,
             arguments: PlanTable::new(),
@@ -1974,7 +1985,7 @@ mod tests {
             target: None,
             causes: [(id, cause)].into(),
             session_values: Default::default(),
-            spare_values: vec![],
+            spare_values: Default::default(),
             created_at: 1.,
             owning_row: Some(provisional),
             arguments: [(0, nested)].into(),

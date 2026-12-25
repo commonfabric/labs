@@ -331,7 +331,8 @@ impl Supplied {
     }
 
     /// Whether `run` read a session field whose value only the browser knows.
-    /// `held` says that the browser holds every session field of the instance.
+    /// `held` says that the browser holds the instance's session fields, and does
+    /// not name in the event those that it has changed.
     pub fn lacks(
         &self,
         plan: &ExecutablePlan,

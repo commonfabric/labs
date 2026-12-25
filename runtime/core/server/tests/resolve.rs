@@ -614,7 +614,7 @@ fn t_addr_6_event_text_is_inert_and_declared_references_check_readability() {
             target: None,
             causes: Default::default(),
             session_values: Default::default(),
-            spare_values: vec![],
+            spare_values: Default::default(),
             created_at: 0.,
             owning_row: None,
             arguments,

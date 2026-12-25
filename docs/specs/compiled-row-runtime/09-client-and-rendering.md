@@ -874,36 +874,39 @@ server's durable store (DATA-24).
   commit. The plan lists the session-scope fields the handler reads, and the
   `event` message carries the values that they had before the handler ran. On
   the server they are inputs of the event, with the label of a value the acting
-  principal supplied. The same
-  holds for a verb of another instance that the handler calls: a call runs
-  in the session of the event that causes it, so the verb reads the
-  session-scope values that its instance has in that tab. The message
-  carries those that a called verb of the instance can read, also when a
-  value is the default. The browser finds the instance in the event, or in
-  the input or row that the handler takes the reference from. It cannot do
-  so if the handler takes the reference from a list or an export, or if the
-  called instance can pass the call on to another one. Then the message
-  carries the values of the other instances too that the browser holds, as
-  far as they fit into the limit of 65,536 bytes for all these values, and
-  those that the person changed come first. If the browser draws an instance
-  and the message lacks a value that a called verb of that instance reads,
-  the server refuses the event as unavailable. It does not read the default
-  instead, since the tab holds another value, and a new press can bring it.
-  The server keeps the values with the event in its log. If
-  the browser holds a value that it may not send, because the server could
-  not restore its confidentiality from the declaration of the field, the
-  message names the field without the value. The server refuses the event as
-  unavailable if a called verb reads that field, and reads no other value
-  for it. The same holds after the tab continues with a new session (CLIENT-7)
-  for a value that a called verb left in an instance that the page has not
-  shown: the browser cannot send it before it has the plan of that instance.
+  principal supplied. The same holds for a verb of another instance that the
+  handler calls: a call runs in the session of the event that causes it, so the
+  verb reads the session-scope values that its instance has in that tab.
+  The message names the session-scope fields that the tab has changed in other
+  instances and that an exported verb of their instance can read. A field that
+  it does not name has the value that the server holds for the tab, or its
+  default. To find the called instances, the browser runs the handler itself.
+  The message has the values of the instances that this run called. It has the
+  changed values of all other instances if the browser cannot run the handler,
+  if the run read a value that the space stores, which the browser can lack, or
+  if a called instance can pass the call on to another one. The limit for all
+  these values is 65,536 bytes. The server keeps them with the event in its log.
+  The message names a field without its value in these cases:
+  - The value does not fit.
+  - The server could not restore its confidentiality from the declaration of
+    the field.
+  - The browser's run did not call the instance. The server's run can still
+    do so, for example if somebody has changed the reference.
+  - The tab continues with a new session (CLIENT-7), and a called verb had left
+    the value in an instance that the page has not shown. The browser cannot
+    send it before it has the plan of that instance.
+
+  If a called verb reads such a field, the server refuses the event as
+  unavailable. It does not read another value instead, since the tab holds one
+  that it does not know.
   An event with no tab behind it, such as one from a rule or from `cf call`,
   reads the defaults, and what it writes to session-scope rows ends with it. A
   press that calls a verb in another space belongs to its tab in the same way,
   but the values of the tab do not travel with that call yet. The message
   carries values of other instances than its own only if the server offers
-  `called-values` (CONN-5). Without them, a verb that needs one is refused if
-  the browser draws its instance, as above.
+  `called-values` (CONN-5). In a session without this feature, the server cannot
+  know what the tab has changed. It then refuses the event as unavailable if a
+  called verb reads a field of an instance that the browser draws.
   An event that waits for its answer is sent again with the same bytes. If the
   tab then reaches a server that does not offer the feature, that server
   refuses an event with such values as invalid. The change does not happen,
@@ -2078,8 +2081,8 @@ run in a native application in place of a browser.
   calls a verb of another instance changes that instance's session-scope
   value in its own tab only, whether or not the page shows the instance. The
   next call reads that value, and so does a page of the instance that opens
-  later in the tab. The server refuses a call whose event lacks a value that
-  the browser holds and the verb reads.
+  later in the tab. The server refuses a call whose verb reads a field that
+  the event names without its value.
 - **T-CLIENT-14. The session's principal.** An event whose body names another
   principal, sent from the browser host and from each page that ships with
   the runtime, runs as the session's principal or is refused.

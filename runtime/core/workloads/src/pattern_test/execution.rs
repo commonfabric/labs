@@ -1657,7 +1657,7 @@ impl Runner<'_> {
                 target: None,
                 causes: Default::default(),
                 session_values: Default::default(),
-                spare_values: vec![],
+                spare_values: Default::default(),
                 created_at: self.time as f64,
                 owning_row: None,
                 arguments: fields.clone(),

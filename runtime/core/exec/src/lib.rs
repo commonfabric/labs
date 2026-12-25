@@ -23,7 +23,6 @@ pub mod label_test;
 pub mod members;
 #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
 pub mod pattern_refs;
-pub mod receiver;
 pub mod render;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod requests;

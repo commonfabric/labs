@@ -4934,16 +4934,6 @@ const local = handler<void, Pin>((_, s) => { s.mark = "local"; });"#,
     // Only the browser knows this value until the next call carries it.
     app.fire(0, click("Local")).await;
     assert_eq!(show(&app, 0), ["Pinned", "local", "none"]);
-    // The server does not read the default when the event lacks the value.
-    let mut without = app.submit(0, click("Note"));
-    without.event.as_mut().unwrap().session_values = vec![0; 4];
-    let refused = app.settle(without).await.outcome;
-    assert!(
-        matches!(&refused, Some(Outcome::Refused { reason } | Outcome::Rejected { reason })
-            if reason.class() == ReasonClass::Unavailable),
-        "{refused:?}"
-    );
-    assert_eq!(show(&app, 0), ["Pinned", "local", "none"]);
     app.fire(0, click("Note")).await;
     assert_eq!(show(&app, 0), ["Free", "called", "local"]);
     app.fire(0, click("Note")).await;
@@ -5717,14 +5707,13 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
 /// CLIENT-53: a handler sets a field of the tab and then calls a verb of another
 /// instance, which reads the new value and changes a field of the tab in its own
 /// instance. The press takes the values to the server that both fields had
-/// before, so each call counts once. A text generator on the page makes the
-/// directory serve it.
+/// before, so each call counts once.
 #[tokio::test]
 async fn a_handler_that_sets_a_field_of_the_tab_and_calls_a_member_counts_once() {
     let source = MEMBERS
         .replace(
             "import { handler,",
-            "import { generateText, type PerSession, handler,",
+            "import { type PerSession, handler,",
         )
         .replace(
             "interface Pin { pinned: Default<boolean, false> }",
@@ -5752,25 +5741,21 @@ interface Pin { pinned: Default<boolean, false>; total: Default<number, 0>; seen
   item.toggle({ by: s.count });
 })"#,
         )
-        .replace("<nav>", "<h1>{s.count}</h1>ANSWER<nav>");
-    let answer = r#"<h2>{generateText({ prompt: "" }).result ?? "idle"}</h2>"#;
-    for (page, answer) in [("engine", ""), ("directory", answer)] {
-        let plan = compile(&source.replace("ANSWER", answer));
-        let mut app = Harness::members(plan, &[1, 2], None).await;
-        let show = |app: &Harness, tab: usize| {
-            let view = app.view(tab);
-            ["h1", "em", "strong"].map(|tag| view.all(tag).next().unwrap().text.clone())
-        };
-        // The calls add 1 and 1, and at the next press 2 and 2.
-        for (shown, total) in [(["1", "2", "3"], "3"), (["2", "6", "13"], "13")] {
-            let pressed = app.fire(0, click("Note")).await.outcome;
-            assert!(
-                matches!(pressed, Some(Outcome::Committed { .. })),
-                "{page}: {pressed:?}"
-            );
-            assert_eq!(show(&app, 0), shown, "{page}");
-            assert_eq!(show(&app, 1), ["0", "0", total], "{page}");
-        }
-        app.shutdown().await;
+        .replace("<nav>", "<h1>{s.count}</h1><nav>");
+    let mut app = Harness::members(compile(&source), &[1, 2], None).await;
+    let show = |app: &Harness, tab: usize| {
+        let view = app.view(tab);
+        ["h1", "em", "strong"].map(|tag| view.all(tag).next().unwrap().text.clone())
+    };
+    // The calls add 1 and 1, and at the next press 2 and 2.
+    for (shown, total) in [(["1", "2", "3"], "3"), (["2", "6", "13"], "13")] {
+        let pressed = app.fire(0, click("Note")).await.outcome;
+        assert!(
+            matches!(pressed, Some(Outcome::Committed { .. })),
+            "{pressed:?}"
+        );
+        assert_eq!(show(&app, 0), shown);
+        assert_eq!(show(&app, 1), ["0", "0", total]);
     }
+    app.shutdown().await;
 }

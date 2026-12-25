@@ -10,7 +10,6 @@ use crate::{
     Datum, InstalledPlan, Refusal, Value, World,
     cfc::Session,
     eval::{EvalCounters, Evaluator, EventOrigin, OutputRow},
-    receiver::callable,
     render::{self, Change, InstanceRef, RenderBatch},
     subs::{BrowserMounts, Subscription, ViewWindow},
 };
@@ -207,23 +206,13 @@ pub struct Event {
     pub target: Option<Target>,
     pub causes: PlanTable<Id, AllocationCause>,
     pub session_values: PlanTable<(crate::RowKey, FieldId), Datum>,
-    /// More of them, in the order of their importance. The browser does not know
-    /// whether the called verb reads them, and the message can be too small.
-    pub spare_values: Vec<SpareValue>,
+    /// Those of other instances. The event only has to name these fields if the
+    /// message is too small for the values.
+    pub spare_values: SessionFields,
     pub created_at: f64,
     pub owning_row: Option<[u8; 32]>,
     pub arguments: PlanTable<u32, Datum>,
     pub dependencies: Vec<Vec<u8>>,
-}
-
-/// A session field that an event can leave out.
-pub struct SpareValue {
-    pub row: crate::RowKey,
-    pub field: FieldId,
-    pub value: Datum,
-    /// The page draws the instance. The server then knows that the browser holds
-    /// the value, so an event without it need not say so.
-    pub drawn: bool,
 }
 
 // A sparse field stores absence separately from its declared type. Preserve
@@ -759,7 +748,7 @@ impl BrowserCore {
             snapshot.awaiting_resume = true;
         }
         for unshown in &mut self.unshown {
-            unshown.reconnect();
+            unshown.lost = true;
         }
     }
 
@@ -1105,7 +1094,7 @@ impl BrowserCore {
                             own = Some(result);
                         } else {
                             // The handler called a verb of this instance.
-                            finalized.extend(self.called_session(index, &plans, result.clone()));
+                            self.called_session(index, result.clone());
                         }
                     }
                     if let Some(result) = own {
@@ -1868,7 +1857,7 @@ impl BrowserCore {
                 dependencies: vec![],
                 causes: Default::default(),
                 session_values: values,
-                spare_values: vec![],
+                spare_values: Default::default(),
             });
             self.session_local.push(SessionOverlay {
                 ordinal,
@@ -1912,31 +1901,30 @@ impl BrowserCore {
                     Some(target),
                 ),
             };
-            let mut payload = session_payload(
+            let payload = session_payload(
                 verified.executable(),
                 session_values.clone(),
                 &mut self.labels,
             )?;
-            let mut spare_values = vec![];
-            if let Some(handler) = running.filter(|_| self.called_values) {
-                // A part can show a button for a handler of the page's plan.
-                let page;
-                let (plan, world) = match route {
-                    None => (plan, &world),
-                    Some(plan) => {
-                        page = self.page_world(id)?;
-                        (plan, &page)
-                    }
-                };
-                let source = self.plans[&plan].clone();
-                let source = source.verified();
-                if calls_member(source.executable(), handler) {
-                    let called = callable(source.executable(), handler, &args, world);
-                    let (needed, spare) =
-                        self.called_fields(&request.space, &policy, plan, handler, called)?;
-                    payload.extend(needed);
-                    spare_values = spare;
-                }
+            let mut spare_values = SessionFields::new();
+            // A part can show a button for a handler of the page's plan.
+            let source = self.plans[&route.unwrap_or(plan)].verified();
+            if let Some(handler) = running
+                && self.called_values
+                && calls_member(source.executable(), handler)
+            {
+                let run = (remote, route) == (None, None);
+                let run = run.then(|| {
+                    evaluator.predict_handler(
+                        handler,
+                        args.clone(),
+                        ordinal,
+                        &mut self.labels,
+                        BUDGET,
+                    )
+                });
+                let run = run.and_then(Result::ok);
+                spare_values = self.called_fields(&request.space, &policy, run)?;
             }
             if !preview {
                 self.pending.push(Pending {

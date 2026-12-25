@@ -2189,7 +2189,7 @@ fn resolved_input_bytes_match_the_browser_record() {
         target: None,
         causes: Default::default(),
         session_values: Default::default(),
-        spare_values: vec![],
+        spare_values: Default::default(),
         created_at: 1.,
         owning_row: None,
         dependencies: vec![],
@@ -3705,8 +3705,10 @@ impl Execution<'_> {
             if changes.any(|entry| matches!(entry.change, Change::SendMember(..))) {
                 return Err(ReasonClass::Policy);
             }
-            // The value of a field that the browser holds comes with the event.
-            let held = from_tab && live.has_page(peer, id, forwarded.hash);
+            // An event names each field that the tab has changed, unless the
+            // browser is of an earlier build.
+            let named = peer.verified.called_values;
+            let held = from_tab && !named && live.has_page(peer, id, forwarded.hash);
             if supplied.lacks(&forwarded.plan, &run, held) {
                 // The same event would lack it again, so the client gets this
                 // refusal and not `busy`.
