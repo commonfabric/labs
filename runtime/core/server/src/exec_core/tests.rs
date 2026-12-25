@@ -297,17 +297,23 @@ import {pattern,handler,UI,type Default,type InstanceRef,type PatternState,type 
 interface Shown {title:string}
 interface Marks {marks:Default<number,0>;WISH}
 const Form = pattern((s:PatternState<{text:PerSession<Default<string,"">>}>)=>({[UI]:<i>{s.text}</i>}));
-export const Note = pattern((s:PatternState<Marks>)=>({title:"Note",[UI]:<p>{s.marks}INNER</p>}));
+export const Extra = pattern((s:PatternState<{more:Default<number,0>}>)=>({title:"Extra",[UI]:<p>{s.more}</p>}));
+const copy = handler<void,{marks:number}>(()=>{const extra:InstanceRef<Shown>=Extra({});});
+export const Note = pattern((s:PatternState<Marks>)=>({title:"Note",COPY[UI]:<p>{s.marks}INNER</p>}));
 interface State {title:Default<string,"Notes">;notes:Default<{note:InstanceRef<Shown>}[],[]>}
 const make = handler<void,State>((_,s)=>{const note:InstanceRef<Shown>=Note({});s.notes.push({note});});
 const begin = handler<void,{title:string}>(()=>{const note:InstanceRef<Shown>=Note({});});
 const Maker = pattern((s:PatternState<{title:string}>)=>({[UI]:<button onClick={begin(s)}>{s.title}</button>}));
-const Page = pattern((s:PatternState<State>)=>({make:make(s),[UI]:<div>OUTER{s.notes.map(({note})=><section>{note}</section>)}</div>}));
+const Page = pattern((s:PatternState<State>)=>({MAKE[UI]:<div>OUTER{s.notes.map(({note})=><section>{note}</section>)}</div>}));
 export default Page;
 "#;
-    let composed = |outer: &str, inner: &str, wish: &str| {
-        let source = PAGE.replace("OUTER", outer).replace("INNER", inner);
-        let compiled = compile(&source.replace("WISH", wish));
+    let composed = |parts: &[(&str, &str)]| {
+        let mut source = PAGE.to_owned();
+        for name in ["OUTER", "INNER", "WISH", "MAKE", "COPY"] {
+            let part = parts.iter().find(|(n, _)| *n == name);
+            source = source.replace(name, part.map_or("", |(_, code)| code));
+        }
+        let compiled = compile(&source);
         let dir = tempfile::tempdir().unwrap();
         for link in &compiled.links {
             write(dir.path(), &decode_executable(&link.plan_bytes).unwrap());
@@ -330,14 +336,23 @@ export default Page;
         assert!(asset.parts.lookups.is_empty());
         (demand.project_children, asset.wishes().count())
     };
-    assert_eq!(composed("", "", ""), (true, 0));
-    // The page has a part that makes them, and they have a part with a field.
-    let maker = "<Maker title={s.title}/>";
-    assert_eq!(composed(maker, "<Form/>", ""), (true, 0));
-    let wish = r#"name?:Wish<string,"space","name">"#;
-    assert_eq!(composed("", "", wish), (true, 1));
+    // The handler that makes them is in the page, in a part of the page, or in
+    // an instance that the page shows.
+    let page = ("MAKE", "make:make(s),");
+    let part = ("OUTER", "<Maker title={s.title}/>");
+    let shown = ("COPY", "copy:copy(s),");
+    for parts in [&[page][..], &[part], &[shown], &[page, part, shown]] {
+        assert_eq!(composed(parts), (true, 0), "{parts:?}");
+    }
+    // What they show can have a part with a field, and they can have a wish.
+    let form = ("INNER", "<Form/>");
+    let wish = ("WISH", r#"name?:Wish<string,"space","name">"#);
+    for made_in in [page, part] {
+        assert_eq!(composed(&[made_in, form]), (true, 0), "{made_in:?}");
+        assert_eq!(composed(&[made_in, wish]), (true, 1), "{made_in:?}");
+    }
     // Only the browser has what a part of the page keeps.
-    assert_eq!(composed("<Form/>", "", ""), (false, 0));
+    assert_eq!(composed(&[page, ("OUTER", "<Form/>")]), (false, 0));
 }
 
 #[test]
