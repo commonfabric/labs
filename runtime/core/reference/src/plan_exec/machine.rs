@@ -243,13 +243,9 @@ impl<'p> Machine<'p, '_, '_> {
         left: Option<&TimedLabel>,
         right: &TimedLabel,
     ) -> Result<TimedLabel, PolicyError> {
-        Ok(match left {
-            Some(left) => self.labels.join_ids(left, right)?,
-            None => {
-                self.labels.resolve(right)?;
-                right.clone()
-            }
-        })
+        // The join of a single input with itself takes away the claims about that
+        // input alone.
+        self.labels.join_ids(left.unwrap_or(right), right)
     }
 
     fn observe(&mut self, label: &TimedLabel) -> Result<(), PolicyError> {

@@ -23,9 +23,11 @@ the guide.
   it. It drops an author even when both labels are equal.
 - `observe` joins readers and keeps the integrity of the value. `declare` is the
   same for a label that comes from the plan. They differ for `TransformedBy`.
+- `depend`, `computed` and `passed_on` are the operations of [Target](#target).
+  The machine and the queries collect what led to a result with them.
 
-All take and return `TimedLabel`, so each call site decides again whether it
-passes a value on. Paths below are in `runtime/core/`; "keeps" and "drops" refer
+The first three take and return `TimedLabel`, so each other call site decides
+again whether it passes a value on. Paths below are in `runtime/core/`; "keeps" and "drops" refer
 to who wrote the value.
 
 | Where | Function | Integrity | Should be |

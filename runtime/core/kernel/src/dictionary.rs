@@ -361,10 +361,13 @@ impl LabelDictionary {
 
     /// Adds an input to what a result depends on.
     pub fn depend(&mut self, on: &mut Observed, input: &TimedLabel) -> Result<(), KernelFault> {
-        // The join of a single input with itself takes away the claims about
-        // that input alone, such as who wrote it.
-        let before = on.0.as_ref().unwrap_or(input);
-        on.0 = Some(self.join_ids(before, input)?);
+        on.0 = Some(match &on.0 {
+            Some(before) => self.join_ids(before, input)?,
+            None if self.resolve(input)?.integrity().is_empty() => input.clone(),
+            // The join of a single input with itself takes away the claims about
+            // that input alone, such as who wrote it.
+            None => self.join_ids(input, input)?,
+        });
         Ok(())
     }
 
@@ -425,13 +428,17 @@ impl LabelDictionary {
     }
 
     /// Adds the limits of `other` to a value and keeps its evidence as `step`
-    /// says. A label with a deadline is not remembered, as in `join_ids`.
+    /// says. A label with a deadline is not remembered, as in `join_ids`. Without
+    /// evidence of its own, the value gets the plain join, which has a memo.
     fn pass(
         &mut self,
         value: &TimedLabel,
         other: &TimedLabel,
         step: Passing,
     ) -> Result<TimedLabel, KernelFault> {
+        if step != Passing::Together && self.resolve(value)?.integrity().is_empty() {
+            return self.join_ids(value, other);
+        }
         let key = (value.class_id, other.class_id, step);
         let timed = value.resolved.is_some() || other.resolved.is_some();
         if !timed && let Some(&class_id) = self.passed.get(&key) {
@@ -952,6 +959,7 @@ mod tests {
     fn passing_on_and_computing_give_the_labels_of_the_joins_that_they_replace() {
         let mut labels = LabelDictionary::new();
         let all = every_label(&mut labels);
+        let nothing = Observed::default();
         // The second round takes the results that the first one kept.
         for _ in 0..2 {
             for value in &all {
@@ -975,6 +983,12 @@ mod tests {
                     let normal = labels.join_ids(value, value).unwrap();
                     let kept = labels.shared_integrity(&normal, other);
                     assert_eq!(Ok(labels.computed(&container)), kept);
+
+                    // The memo gives the same result again.
+                    let both = [value, other];
+                    let together = labels.passed_on(&both, LedBy::Data(&nothing));
+                    let again = labels.passed_on(&both, LedBy::Data(&nothing));
+                    assert_eq!(together, again);
                 }
             }
         }
