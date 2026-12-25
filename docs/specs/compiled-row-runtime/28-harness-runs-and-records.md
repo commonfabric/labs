@@ -151,9 +151,9 @@ agent's work
   and an event that holds neither has none of its own and is tested by the
   conversation's label. A caller that follows may state a ceiling of its own,
   and an event whose label is above it is sent with its content withheld. The
-  model wrote the input of a tool call from the conversation, so where the
-  conversation's label is above the ceiling and the label of the call's outcome
-  is not, the outcome is sent with an empty summary of the input. An
+  outcome of a tool call is also withheld where the conversation's label is
+  above the ceiling, because the event names the tool and the input that the
+  model chose from the conversation. An
   event of a decision says what was decided and not what it was decided on
   (AGENT-34). A terminal report as a caller is sent it names each resource of
   TOOL-6 by its kind, how long it is kept, and how it is removed, and not how it
