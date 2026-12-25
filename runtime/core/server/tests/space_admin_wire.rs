@@ -1991,8 +1991,8 @@ export const Profile = pattern((s: PatternState<State>) => ({
             let answer = |bytes: &[u8]| {
                 let mut message = ServerMessage::decode(bytes).unwrap();
                 match &mut message {
-                    ServerMessage::First(first) => first.seq = 0,
-                    ServerMessage::Refusal(refusal) => refusal.seq = 0,
+                    ServerMessage::First(first) => first.seq = 1,
+                    ServerMessage::Refusal(refusal) => refusal.seq = 1,
                     _ => panic!("{message:?}"),
                 }
                 message.encode().unwrap()

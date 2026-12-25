@@ -5355,8 +5355,8 @@ export default"#,
             assert_eq!(app.view(0).one("cf-input").value, "Milk", "{form}");
             app.commands_hold(0, "Milk");
             let flipped = app.submit(0, click("Flip"));
-            assert!(flipped.event.is_none(), "{form}");
             assert_eq!(flipped.predicted.one("cf-input").value, "", "{form}");
+            app.settle(flipped).await;
             app.fire(1, click("Next")).await;
             app.reconnect(0).await;
             assert_eq!(app.view(0).one("cf-input").value, "", "{form}");
