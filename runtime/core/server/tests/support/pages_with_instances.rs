@@ -339,3 +339,71 @@ export const Page = pattern((s:PatternState<State>)=>({
     }
     world.server.stop().await;
 }
+
+static COMPUTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Counts the open pages that the server computes for one press. It is not a
+/// check: it prints the counts. Eleven people have the same page open, which is
+/// not the main page of the space.
+#[tokio::test]
+#[ignore = "a measurement and not a check"]
+async fn count_computed_pages() {
+    use commonfabric_core_server::directory::measurement::{OBSERVER, Observation};
+    use std::sync::atomic::Ordering::SeqCst;
+    const SHARED: &str = r#"
+import {pattern,handler,listWithSkip,UI,type AllowListingSkip,type Confidential,type Default,type PatternState,type PerSpace,type PerUser} from "@commonfabric/pattern-language";
+type Owner = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER" }];
+type State = {
+    lines:PerSpace<Default<{text:string}[],[]>>; unseen:PerSpace<Default<number,0>>;
+    mine:PerUser<Default<number,0>>; own:PerUser<Default<{text:string}[],[]>>;
+    secret:AllowListingSkip<Confidential<Default<{text:string}[],[]>,Owner>>;
+};
+const shared = handler<void,State>((_,s)=>{s.lines.push({text:"line"});});
+const unseen = handler<void,State>((_,s)=>{s.unseen += 1;});
+const mine = handler<void,State>((_,s)=>{s.mine += 1;});
+const own = handler<void,State>((_,s)=>{s.own.push({text:"own"});});
+const secret = handler<void,State>((_,s)=>{s.secret.push({text:"secret"});});
+export const Page = pattern((s:PatternState<State>)=>({
+    shared:shared(s), unseen:unseen(s), mine:mine(s), own:own(s), secret:secret(s),
+    [UI]:<main><b>{`${s.lines.length} lines`}</b><i>{s.mine}</i>
+        <ul>{s.lines.map(l=><li>{l.text}</li>)}</ul><ul>{s.own.map(l=><li>{l.text}</li>)}</ul>
+        <ul>{listWithSkip(s.secret).map(l=><li>{l.text}</li>)}</ul></main>
+}));
+"#;
+    let set = OBSERVER.set(|event| {
+        if let Observation::Refresh(_) = event {
+            COMPUTED.fetch_add(1, SeqCst);
+        }
+    });
+    assert!(set.is_ok(), "Run it alone");
+    let source = SHARED.replace("OWNER", &did(&person(1).0));
+    let mut world = World::new().await;
+    let space = world.space;
+    for member in 3..=12 {
+        let grant = SpaceVerb::Grant(person(member), Role::Writer);
+        commit(&mut world.owner, space, 100 + member, grant).await;
+    }
+    let n = world.next();
+    let lock = pattern(&mut world.owner, space, &source, n).await;
+    let n = world.next();
+    let app = instance(&mut world.owner, space, &lock, n, &[]).await;
+    let mut pages = Vec::new();
+    for person in std::iter::once(1).chain(3..=12) {
+        let mut page = Page::open(&world.server, person, app, &lock);
+        page.shows("0 lines").await;
+        pages.push(page);
+    }
+    // The presses come from a connection without a page.
+    for (nonce, name) in ["shared", "unseen", "mine", "own", "secret"]
+        .iter()
+        .enumerate()
+    {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let before = COMPUTED.load(SeqCst);
+        invoke_unit(&mut world.owner, app, name, 200 + nonce as u8).await;
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let computed = COMPUTED.load(SeqCst) - before;
+        println!("RESULT {name}: {computed} of {} open pages", pages.len());
+    }
+    world.server.stop().await;
+}
