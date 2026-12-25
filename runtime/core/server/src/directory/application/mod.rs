@@ -181,10 +181,13 @@ struct Sequencing {
     misfits: std::collections::BTreeSet<PlanHash>,
 }
 
-/// The owner and the position of each row that a commit replaces or adds, and
-/// nothing for a row that it removes or whose text it edits.
+/// The owner of a row, and its position if it has one.
+type Place = ([u8; 32], Option<u64>);
+
+/// The place of each row that a commit replaces or adds, and nothing for a row
+/// that it removes or whose text it edits.
 #[derive(Default)]
-struct Written(BTreeMap<RowKey, Option<([u8; 32], Option<u64>)>>);
+struct Written(BTreeMap<RowKey, Option<Place>>);
 
 impl Written {
     fn add(&mut self, overlay: &EventOverlay) {

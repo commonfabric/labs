@@ -31,6 +31,24 @@ export const List = pattern((s:PatternState<State>)=>({
 }));
 "#;
 
+/// The titles of the list's rows, in the order in which a reader gets them.
+async fn titles(s: &mut Socket, app: &Inbox) -> Vec<String> {
+    let bytes = rows(s, app.app, app.export("items"), None).await;
+    // Texts are in UTF-16.
+    let texts: String = bytes
+        .into_iter()
+        .filter(|&b| b != 0)
+        .map(char::from)
+        .collect();
+    let numbers = texts.split("item ").skip(1).map(|text| {
+        let end = text
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(text.len());
+        format!("item {}", &text[..end])
+    });
+    numbers.collect()
+}
+
 /// The positions of the list's rows, in order.
 fn positions(dir: &Path, space: [u8; 32]) -> Vec<u64> {
     let path = sharded_path(&dir.join("spaces/data"), space).join("space.sqlite");
@@ -121,14 +139,13 @@ async fn an_added_row_comes_last_after_changes_removals_and_restarts() {
         assert_eq!((result(&one), result(&two)), (&Value::Unit, &Value::Unit));
         expected.extend([item(), item()]);
 
-        let titles: Vec<&str> = expected.iter().map(String::as_str).collect();
-        app.assert_items(&mut owner, None, &titles).await;
+        assert_eq!(titles(&mut owner, &app).await, expected);
         drop(server);
         let stored = positions(dir.path(), target.0);
         assert_eq!(stored.len(), expected.len());
         assert!(stored.is_sorted_by(|a, b| a < b), "{stored:?}");
         server = Binary::launch(dir.path(), serde_json::json!({}));
         owner = server.socket(1).await;
-        app.assert_items(&mut owner, None, &titles).await;
+        assert_eq!(titles(&mut owner, &app).await, expected);
     }
 }
