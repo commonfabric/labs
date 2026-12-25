@@ -157,9 +157,10 @@ servers. If a format has no place for the label, add the place.
 - *Text that a person types* is written by that person and has no limit of its
   own. It takes the limit of the field that stores it. If that limit names "the
   person who stores it", the person is fixed at that moment, and does not become
-  whoever reads. In a list with such a limit, a row and everything that is
-  written into it later belong to whoever added the row. A text that a click
-  passes along keeps its author, and so does a copy.
+  whoever reads. In a list with such a limit, the row keeps the readers that it
+  got when it was added. What is written into it later has the same readers, and
+  a field can limit them further. A text that a click passes along keeps its
+  author, and so does a copy.
 
 **3. A value is withheld by itself, and nothing else is.** When a person may not
 read one value, or one value is unavailable, the page says so in its place. The

@@ -9,8 +9,8 @@ statements 2, 3 and 11 of the guide and its row "Engine and compiler".
 **Decided by the owner:**
 
 - In a list or field whose readers name `CurrentPrincipal`, a row belongs to
-  whoever added it, with everything that others write into it later. A single
-  field that everybody shares belongs to whoever wrote it last.
+  whoever added it. A single field that everybody shares belongs to whoever
+  wrote it last.
 - Such a place accepts anything that this person stores, and the value keeps its
   own limits too. The same press may also change something shared, such as a
   counter, unless something private decided the press.
@@ -88,10 +88,15 @@ An ordinary pattern needs only these declarations:
 - `CurrentPrincipal` is the current user: at a write whoever writes, and at a
   read whoever reads. So what a person stores in a place whose readers name
   `CurrentPrincipal` belongs to that person. A declaration on a collection is
-  about its rows, so the write that counts is the one that adds the row. What
-  somebody writes into the row later belongs to whoever added it. Example: Ana
-  adds a review for herself and the baker, and can read the reply that the baker
-  writes into it.
+  about its rows, so the write that counts is the one that adds the row.
+- The declarations also say who reads what somebody writes into the row later. A
+  field without a declaration has the readers of the row. Example: Ana adds a
+  review for herself and the baker, the baker writes a reply into it, and both
+  can read the reply. A field can limit its readers further, also to somebody
+  else than the writer: with `UserRole<"customer">` the baker writes what only
+  the customer reads. This names a person who is an input of the instance. A
+  field cannot name a person who is in another field of the row, such as its
+  `author`.
 - In a field that declares its readers, only a value that somebody stored has
   that limit. A default comes from the source of the pattern, so whoever may
   know the row may read it, and may know whether there is a value. So nothing
@@ -123,12 +128,12 @@ An ordinary pattern needs only these declarations:
      own event, for an agent of Ada and for the answer to Ada's request, and
      whoever installs for initial rows. A write without a person is refused, as
      `readers` (`exec/src/cfc/mod.rs:585`) already does.
-   - _A row that is there already_ belongs to whoever added it. So `write_field`
-     reads the clause of the collection in the existence label of the stored
-     row, and does not bind the policy of the collection again to whoever
-     writes. A read of the row adds no clause for whoever reads it. Otherwise
-     the reply that the baker writes into Ada's review gets a label for the
-     baker alone, as it does today.
+   - _A row that is there already_ keeps its readers. So `write_field` reads the
+     clause of the collection in the existence label of the stored row, and does
+     not bind the policy of the collection again to whoever writes. A read of
+     the row adds no clause for whoever reads it. Otherwise the reply that the
+     baker writes into Ada's review gets a label for the baker alone, as it does
+     today, although the declaration names Ada and the baker.
    - _A clause that also names a role_ is stored with the members that the role
      has at the write, as labeled events are today. A known limit: a new baker
      does not read reviews from before, and a former baker still does. Other
@@ -144,7 +149,7 @@ An ordinary pattern needs only these declarations:
    reviews, Ben his own; again after change 5 of plan 2, which takes the
    existence label before the fields. `server/tests/gesture_delivery.rs`: the
    baker reads all; an agent of Ada adds one that Ben does not see; the baker
-   writes a reply into Ada's review, and Ada reads it.
+   writes a reply into Ada's review, and both read it.
    `home/home.test.tsx`: a visitor gets no `agentRuns`, and the owner reads an
    offer that a stranger sent. _Person:_ a private review is private. +190 −40.
    Depends on nothing.
