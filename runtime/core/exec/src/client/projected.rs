@@ -513,7 +513,7 @@ impl Windows {
         }
         // Parent ordinals index the delivered mounts, including omitted subtrees
         // and scalar slots. Only rendered views have an entry for gesture routing.
-        let mut owner_images = PlanTable::new();
+        let mut owner_images = PlanTable::<u32, Rc<views::Delivered>>::new();
         let confirmed_rows = OnceCell::new();
         let by_row = || {
             let mut rows = Confirmed::new();
