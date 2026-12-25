@@ -12,13 +12,13 @@ use commonfabric_core_ir::plan::{
     QueryDef, QueryEdge, QueryId, QueryNode, RelationDef, RelationId, RelationSource, RowKind,
     RowSetMode, Scope, StorageClass, Text, TypeDef, TypeId, ViewInput, atom_kind, executable_hash,
 };
-use commonfabric_core_kernel::{Atom, IntegrityAtom, Label};
+use commonfabric_core_kernel::{Atom, IntegrityAtom, IntegrityPattern, KernelFault, Label};
 use commonfabric_core_store::{
     binding::{self, Row, RowLabels, SenderLimits, Store, Writer},
     events::{AdmissionConfig, EventAdmission, IngressReservations, PrincipalId},
     history::{
-        Branch, Error, HOST, Input, Location, RewindReport, SkipReason, UndoReport, merge_branch,
-        recover, rewind_to_timestamp_ms, undo,
+        Branch, Error, FloorFailure, HOST, Input, Location, RecoveryRefusalReport, RewindReport,
+        SkipReason, UndoReport, merge_branch, recover, rewind_to_timestamp_ms, undo,
     },
     instances::Instance,
     labels::{ConsumedClaim, Grant, LabelStore, PolicyKey},
@@ -2391,4 +2391,78 @@ fn rewound_store_passes_format_upgrade_replay_plan_check() {
     }
     let s = Store::open(&path).unwrap();
     assert_eq!(ids(&s), [1, 2, 9]);
+}
+
+/// A server logs these texts. They say where an error is by the number of a
+/// relation, field, policy or batch, and name no row, person or required claim.
+#[test]
+fn the_text_of_an_error_names_places_by_number_only() {
+    const PERSON: PrincipalId = PrincipalId([0xab; 32]);
+    const DID: &str = "did:key:zSomebody";
+    let row = Location {
+        relation: RelationKey {
+            lineage: LineageId([0xcd; 32]),
+            relation: RelationId(41),
+        },
+        id: [0xef; 32],
+        field: None,
+    };
+    let field = Location {
+        field: Some(42),
+        ..row
+    };
+    let policy = (row.relation.lineage, PolicyId(43));
+    let failures = |location| {
+        vec![FloorFailure {
+            location,
+            policy,
+            required: IntegrityPattern::AuthoredBy {
+                sender: Some(DID.into()),
+                message_id: None,
+            },
+        }]
+    };
+    let recovery = |failures| {
+        Error::RecoveryRefused(RecoveryRefusalReport {
+            target: 47,
+            failures,
+        })
+    };
+    let outside = Error::OutsideHistory {
+        target: 44,
+        floor: 45,
+        head: 46,
+    };
+    let errors: [(Error, &[u32]); 18] = [
+        (binding::Error::WalBudgetExceeded.into(), &[]),
+        (KernelFault::LabelIdsExhausted.into(), &[]),
+        (Error::Unauthorized(PERSON), &[]),
+        (outside, &[44, 45, 46]),
+        (Error::NoEventAtGenesis, &[]),
+        (Error::PolicyUnavailable(policy), &[43]),
+        (Error::PolicyLoosening(policy), &[43]),
+        (Error::AmbiguousPlan(row.relation), &[41]),
+        (Error::Undecoded(row.relation.lineage), &[]),
+        (Error::WriteDenied(row), &[41]),
+        (Error::WriteDenied(field), &[41, 42]),
+        (Error::Undeclared(field), &[41, 42]),
+        (Error::Floors(failures(row)), &[41]),
+        (Error::Floors(vec![]), &[]),
+        (recovery(failures(field)), &[41, 42]),
+        (recovery(vec![]), &[]),
+        (Error::StaleBranch, &[]),
+        (Error::InvalidBranch, &[]),
+    ];
+    for (error, numbers) in errors {
+        let text = error.to_string();
+        let named: Vec<u32> = text
+            .split(|c: char| !c.is_ascii_digit())
+            .filter_map(|digits| digits.parse().ok())
+            .collect();
+        assert_eq!(named, numbers, "{text}");
+        for hidden in [DID, "abab", "cdcd", "efef", "171", "205", "239"] {
+            assert!(!text.contains(hidden), "{text}");
+        }
+        assert!(text.contains(' '), "{text}");
+    }
 }
