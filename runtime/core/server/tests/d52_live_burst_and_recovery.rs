@@ -2142,7 +2142,7 @@ async fn t_client_24_a_press_is_judged_by_what_is_true_when_it_commits() {
     let returned = after(&[Meanwhile::Title("Hall"), Meanwhile::Title("Room")]).await;
     assert_committed(&returned.unwrap());
     let reader = after(&[Meanwhile::Role(Role::Reader)]).await;
-    assert_refused(&reader.unwrap(), ReasonClass::NotFound);
+    assert_refused(&reader.unwrap(), ReasonClass::Role(Role::Writer));
 }
 
 #[tokio::test]
@@ -2164,11 +2164,11 @@ async fn t_client_24_an_old_delivery_is_not_rebuilt_for_the_record_of_a_refusal(
             dir.path(),
             Press {
                 validity_ms,
-                meanwhile: &[Meanwhile::Role(Role::Reader)],
+                sends: "changed",
                 ..Default::default()
             },
         );
-        assert_refused(&reply.await.unwrap(), ReasonClass::NotFound);
+        assert_refused(&reply.await.unwrap(), ReasonClass::Evidence);
         let state = recorded_state(dir.path());
         assert_eq!(!state.is_empty(), rebuilt, "{validity_ms}");
         assert_eq!(state.windows(4).any(|part| part == b"Room"), rebuilt);
@@ -2189,7 +2189,7 @@ fn recorded_state(dir: &Path) -> Vec<u8> {
             |row| row.get(0),
         )
         .unwrap();
-    let mut store = Store::open(&file).unwrap();
+    let store = Store::open(&file).unwrap();
     let record = store
         .read(|s| read_batch(s, s.image_positions()?.generation, batch))
         .unwrap()
@@ -2218,6 +2218,9 @@ struct Press {
     /// How long a press can name a replaced delivery.
     validity_ms: u64,
 
+    /// The text that the event sends. The person entered "committed".
+    sends: &'static str,
+
     /// What happens before the press. The page still shows what it showed.
     meanwhile: &'static [Meanwhile],
 }
@@ -2227,6 +2230,7 @@ impl Default for Press {
         Self {
             clock_ms: 0,
             validity_ms: 60_000,
+            sends: "committed",
             meanwhile: &[],
         }
     }
@@ -2455,7 +2459,7 @@ export default pattern((s: PatternState<State>) => ({
         discloses_digest: discloses_digest(&shown, sha256).unwrap(),
         inputs_digest: discloses_digest(&inputs, sha256).unwrap(),
     };
-    let detail = Value::Record([(0, Value::text(&"committed".into()))].into());
+    let detail = Value::Record([(0, Value::text(&press.sends.into()))].into());
     let mut signed = wire::Signed {
         request_id: 43,
         session_slot: 0,
