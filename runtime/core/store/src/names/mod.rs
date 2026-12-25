@@ -161,7 +161,7 @@ impl Snapshot<'_> {
         )
     }
 
-    fn has_table(&self, table: &str) -> Result<bool> {
+    pub(crate) fn has_table(&self, table: &str) -> Result<bool> {
         Ok(!self
             .db()
             .query(
