@@ -3323,6 +3323,17 @@ impl Execution<'_> {
                 input, installed, instance, handler, event, registry, true, prefix,
             );
         }
+        // The labels of a call into another space can depend on every row.
+        if !full
+            && let [entry] = run.changes.as_slice()
+            && let Change::SendMember(target, ..) = &entry.change
+            && let Some(handle) = target.instance()
+            && self.foreign_instance(&external, handle).is_some()
+        {
+            return self.prepare(
+                input, installed, instance, handler, event, registry, true, prefix,
+            );
+        }
         if let Some(request) = &self.request
             && run
                 .changes

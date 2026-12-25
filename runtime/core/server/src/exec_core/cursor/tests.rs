@@ -172,6 +172,18 @@ fn a_sent_event_can_read_other_relations() {
 }
 
 #[test]
+fn calling_an_instance_reads_no_other_relation() {
+    let mut plan = fixture();
+    let before = verb(&plan).unwrap().relations;
+    let sends = &mut plan.handlers.get_mut(&HANDLER).unwrap().effects.sends;
+    sends.insert(EventTarget::Member {
+        interface: InterfaceId(0),
+        verb: VerbId(0),
+    });
+    assert_eq!(verb(&plan).unwrap().relations, before);
+}
+
+#[test]
 fn creating_an_instance_reads_no_other_relation() {
     let mut plan = fixture();
     let before = verb(&plan).unwrap().relations;

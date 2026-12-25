@@ -550,8 +550,9 @@ pub(crate) fn prediction_windows(plan: &ExecutablePlan, root: ViewId) -> BTreeSe
 
 /// The relations an event of `handler` names: those of its effect summary,
 /// and those of the rows its argument and state inputs can reference. A
-/// handler that sends an event is not bounded. The instance that a handler
-/// creates gets its arguments from what the handler read.
+/// handler that sends an event to another handler of the plan is not bounded.
+/// What a handler creates or calls gets its arguments from what the handler
+/// read.
 pub(crate) fn handler(
     plan: &ExecutablePlan,
     handler: HandlerId,
@@ -560,7 +561,8 @@ pub(crate) fn handler(
     let reviewed = plan.interface.reviewed_writers.contains(&handler);
     let handler = plan.handlers.get(&handler)?;
     let effects = &handler.effects;
-    if !effects.sends.is_empty() {
+    let calls = |target: &_| matches!(target, EventTarget::Member { .. });
+    if !effects.sends.iter().all(calls) {
         return None;
     }
     let mut relations = effects
