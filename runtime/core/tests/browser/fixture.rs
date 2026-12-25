@@ -396,6 +396,11 @@ pub fn filter_plan(text: &str) -> ExecutablePlan {
     let mut predicate = plan.functions[0].clone();
     predicate.signature = signature;
     predicate.body.parameters = vec![REF];
+    predicate.effects.reads.relations.insert(REL);
+    predicate.effects.reads.fields.insert(FieldUse {
+        relation: REL,
+        field: KEY,
+    });
     predicate.body.instructions = vec![
         instruction(
             Some(REF),
