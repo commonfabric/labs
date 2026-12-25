@@ -15,7 +15,7 @@ use commonfabric_core_compiler::{
     CompileRequest, CompileResponse, CompiledPlan, LockMode, compile_in_process,
 };
 use commonfabric_core_exec::{Datum, Value};
-use commonfabric_core_ir::plan::{PlanHash, TypeDef, ViewId};
+use commonfabric_core_ir::plan::{HandlerId, PlanHash, TypeDef, ViewId};
 use commonfabric_core_kernel::Atom;
 use commonfabric_core_protocol::{
     argument::{Argument, encode_arguments},
@@ -1815,5 +1815,71 @@ async fn a_press_can_depend_on_an_earlier_one_beside_other_servers() -> HostResu
             assert!(saved(&outcome), "alone: {alone}, {outcome:?}");
         }
     }
+    Ok(())
+}
+
+/// Three handlers whose events the directory runs on every server: `make`
+/// creates an instance, `ask` starts a request, and `call` sends an event to an
+/// instance that the state names.
+const STUDIO: &str = r#"
+import {pattern, handler, fetchText, UI, type PatternState, type InstanceRef, type Default,
+    type Verb} from "@commonfabric/pattern-language";
+interface Counter {n:number; put:Verb<{by:number}>}
+type CountState = {n:Default<number,0>};
+const put = handler<{by:number},CountState>(({by},s)=>{s.n=s.n+by;});
+export const Count = pattern<CountState,Counter>((s:PatternState<CountState>)=>({
+    n:s.n, put:put(s), [UI]:<p>{s.n}</p>
+}));
+type State = {presses:Default<number,0>; path?:string; counter?:InstanceRef<Counter>};
+const count = handler<void,State>((_,s)=>{s.presses+=1;});
+const make = handler<void,State>((_,s)=>{
+    const counter: InstanceRef<Counter> = Count({n:0});
+    s.counter=counter;
+});
+const ask = handler<void,State>((_,s)=>{s.path="https://example.org/";});
+const call = handler<void,State>((_,{counter})=>{
+    if (counter===undefined) throw new Error("Not made.");
+    counter.put({by:1});
+});
+export default pattern((s:PatternState<State>)=>{
+    const page = fetchText({url:s.path});
+    return {presses:s.presses,
+        [UI]:<main><button onClick={count(s)}>Count</button>
+            <button onClick={make(s)}>Make</button><button onClick={ask(s)}>Ask</button>
+            <button onClick={call(s)}>Call</button><p>{s.presses}{page.result}</p></main>};
+});
+"#;
+
+/// The directory runs the events of some handlers. They too can depend on an
+/// earlier press.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_press_of_every_handler_can_depend_on_an_earlier_one() -> HostResult<()> {
+    let host = Host::with(STUDIO, RemoteLookup::Refused).await?;
+    host.peers.alone.store(true, Ordering::Relaxed);
+    let mut browser = host.open_page().await?;
+    let mut id = 0;
+    let mut next = |name: &str| {
+        id += 1;
+        host.action(name, id)
+    };
+    let mut refused = vec![];
+    for name in ["make", "ask", "call"] {
+        let handler = host.handlers[&format!("entry#{name}")];
+        let effects = &host.plan.verified().executable().handlers[&HandlerId(handler)].effects;
+        println!("{name}: {effects:?}");
+        let alone = next(name);
+        let outcome = host.settle(&mut browser, alone).await?;
+        assert!(saved(&outcome), "{name} alone: {outcome:?}");
+        let first = next("count");
+        let mut second = next(name);
+        second.dependencies = vec![first.client_event_id.clone()];
+        let outcome = host.settle(&mut browser, first).await?;
+        assert!(saved(&outcome), "{outcome:?}");
+        let outcome = host.settle(&mut browser, second).await?;
+        if !saved(&outcome) {
+            refused.push((name, outcome));
+        }
+    }
+    assert!(refused.is_empty(), "{refused:?}");
     Ok(())
 }
