@@ -1,18 +1,11 @@
 [
     {
         "pulls": [
-            "11176-with-11200"
+            "11208"
         ],
-        "commit": "f7af032fa7a755b9b4f9c9efb0ff9d707120362e",
+        "commit": "0a24ae76ac21d4828e8182b1fc425db0bfa5bb23",
         "kinds": [
-            "previous deployment",
-            "rust 1/2",
-            "rust 2/2",
-            "servers",
-            "clippy"
-        ],
-        "previous": [
-            "48d16f9016"
+            "servers"
         ]
     }
 ]
