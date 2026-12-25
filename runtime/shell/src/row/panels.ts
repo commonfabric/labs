@@ -794,6 +794,7 @@ export async function displayPanels(
         "p",
         "Connection interrupted. Reconnecting…",
       );
+      interruption.className = "row-interruption";
       interruption.setAttribute("role", "status");
       return {
         frame: {

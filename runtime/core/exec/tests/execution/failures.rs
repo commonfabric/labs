@@ -481,6 +481,7 @@ const joined = (left: string, right: string): string => {
 export const Reader = pattern((s: PatternState<{ left: Note; right: Note }>) => ({
   both: s.left.title + s.right.title,
   called: joined(s.left.title, s.right.title),
+  mapped: new Map([[s.left.title, s.right.title]]).get("title") ?? "",
   written: JSON.stringify({ left: s.left.title, right: s.right.title }),
 }));
 "#,
@@ -488,7 +489,7 @@ export const Reader = pattern((s: PatternState<{ left: Note; right: Note }>) => 
     let plan = commonfabric_core_ir::plan::decode_executable(&compiled.plan_bytes).unwrap();
     let plan = verify_plan(&plan).unwrap();
     let queries: Vec<_> = plan.views.values().map(|view| view.query).collect();
-    assert_eq!(queries.len(), 3);
+    assert_eq!(queries.len(), 4);
     let exports = &compiled.updated_lock.exports.active;
     let titles = ["left", "right"]
         .map(|name| InputId(exports[&format!("member:{}.{name}.title", compiled.root)]));
