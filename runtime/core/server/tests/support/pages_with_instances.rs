@@ -376,7 +376,7 @@ export const Page = pattern((s:PatternState<State>)=>({
         }
     });
     assert!(set.is_ok(), "Run it alone");
-    let source = SHARED.replace("OWNER", &did(&person(1).0));
+    let source = SHARED.replace("OWNER", key(1).did().as_ref());
     let mut world = World::new().await;
     let space = world.space;
     for member in 3..=12 {
