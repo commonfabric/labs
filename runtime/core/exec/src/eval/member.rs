@@ -471,9 +471,18 @@ fn named_rows(value: &Datum, keys: &mut Vec<RowKey>) {
 
 /// Gives the rows of another space identities of their own for one reader. An
 /// identity from that space could otherwise name a row that the reader has, for
-/// example if one space is a copy of the other.
+/// example if one space is a copy of the other. That holds too for a row that is
+/// not among `rows`, which the reader then does not find.
 pub fn rename(value: &mut Datum, rows: &mut Rows, identity: &SpaceIdentity, handle: Id) {
-    if rows.is_empty() {
+    let mut keys = Vec::new();
+    named_rows(value, &mut keys);
+    for (key, row) in rows.iter() {
+        keys.push(key.clone());
+        for field in row.fields.values() {
+            named_rows(field, &mut keys);
+        }
+    }
+    if keys.is_empty() {
         return;
     }
     let of = |collection, ingress, ordinal| {
@@ -493,17 +502,12 @@ pub fn rename(value: &mut Datum, rows: &mut Rows, identity: &SpaceIdentity, hand
         u64::from_be_bytes(bytes)
     };
     let (ingress, ordinal) = (part(0), part(8));
-    let names: BTreeMap<_, _> = rows
-        .keys()
+    let names: BTreeMap<_, _> = keys
+        .into_iter()
         .map(|key| {
             let id = of(key.id, ingress, ordinal);
-            (
-                key.clone(),
-                RowKey {
-                    relation: key.relation,
-                    id,
-                },
-            )
+            let relation = key.relation;
+            (key, RowKey { relation, id })
         })
         .collect();
     refer(value, &names);
@@ -2163,6 +2167,11 @@ export const Reader=pattern((s: PatternState<{store:Store}>)=>({first:s.store.al
             named_rows(&rows[name].fields[&FieldId(0)], &mut named);
             assert_eq!(rows[&named[1]], row(text("given")));
             assert!(!rows.contains_key(&key(1)) && !rows.contains_key(&key(2)));
+
+            // A row that did not come with the value could be one of the reader's.
+            let mut value = link(key(3));
+            rename(&mut value, &mut Rows::new(), &identity, handle);
+            assert_ne!(value, link(key(3)));
             named
         });
         assert!(first.iter().all(|name| !second.contains(name)));
