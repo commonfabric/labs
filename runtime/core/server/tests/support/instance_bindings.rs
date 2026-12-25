@@ -273,7 +273,7 @@ fn alice() -> Label {
 }
 
 /// Creates a space whose root is an instance of `CARD`.
-async fn space_for_root(owner: &mut Socket) -> Space {
+pub(super) async fn space_for_root(owner: &mut Socket) -> Space {
     let mut space = genesis(10, 1, 7);
     space.genesis.root = Some(commonfabric_core_ir::plan::LineageId([42; 32]));
     space.genesis.sign(&key(10)).unwrap();

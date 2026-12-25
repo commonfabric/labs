@@ -1,7 +1,7 @@
 //! Pages whose view needs more than one evaluation may use (READ-20).
 
 use super::{
-    instance_bindings::{designate, instance, open_view, pattern, save_with},
+    instance_bindings::{designate, instance, open_view, pattern, save_with, space_for_root},
     part_lookups::call,
     *,
 };
@@ -39,7 +39,8 @@ async fn answer(server: &Server, viewer: u8, app: Space, lock: &PlanLock) -> Ser
 async fn a_page_that_needs_too_much_names_the_limit_that_it_reached() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
-    let (mut owner, space) = setup(&server).await;
+    let mut owner = server.connect(1).await;
+    let space = space_for_root(&mut owner).await;
     let grant = SpaceVerb::Grant(person(2), Role::Reader);
     commit(&mut owner, space, 10, grant).await;
     let source = PAGE.replace("OWNER", &did(&id(1)));
