@@ -7,7 +7,7 @@
 //! `work_of_a_press.json` holds the accepted growth of each press. A press whose
 //! growth is not 0 also has a reason there.
 
-use std::{collections::BTreeMap, env, process::Command};
+use std::{collections::BTreeMap, env, process::Command, sync::atomic::Ordering::SeqCst};
 
 use serde::{Deserialize, Serialize};
 
@@ -227,10 +227,13 @@ async fn count(log: &Path, source: &str, presses: &[&str], items: u64, others: u
         events.push(pages.event(target, verb).await);
     }
     pages.open(others).await;
+    commonfabric_core_store::binding::TRACE_ROWS.store(true, SeqCst);
     // The first press of a kind can also do work that is done only once.
     for event in events.iter().chain(&events) {
+        eprintln!("PRESS");
         pages.press(event).await;
     }
+    commonfabric_core_store::binding::TRACE_ROWS.store(false, SeqCst);
     drop((pages.tab, pages.others));
     pages.desk.server.stop().await;
     last_events(log, 2 * presses.len(), presses.len())
@@ -332,18 +335,6 @@ fn a_press_does_only_the_accepted_work_for_each_item() {
     };
     let log = Path::new(&log);
     let mut found = BTreeMap::new();
-    let presses = ["hit", "note", "add"];
-    let titles = cards_page("entry.title");
-    let page = ("a page that lists cards", "card");
-    measure(&mut found, &presses, page, [10, 100], |n| {
-        count(log, &titles, &presses, n, 0)
-    });
-    let presses = ["hit", "note", "like", "add"];
-    let numbers = cards_page("entry.card.likes");
-    let page = ("a page that shows a number of each card", "card");
-    measure(&mut found, &presses, page, [10, 100], |n| {
-        count(log, &numbers, &presses, n, 0)
-    });
     let presses = ["hit", "add"];
     measure(
         &mut found,

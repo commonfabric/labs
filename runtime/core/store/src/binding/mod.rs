@@ -76,7 +76,7 @@ use self::{
 };
 
 pub use backfill::Backfill;
-pub use connection::Work;
+pub use connection::{TRACE_ROWS, Work};
 pub(crate) use connection::{Database, DatabaseIdentity, ReadOnlyDb};
 pub(crate) use retention::retire_blob;
 pub use retention::{Retention, RetentionProgress};

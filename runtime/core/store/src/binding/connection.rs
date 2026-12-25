@@ -347,9 +347,11 @@ impl Database {
     ) -> Result<()> {
         statement.reset_status(StatementStatus::VmStep);
         statement.reset_status(StatementStatus::Sort);
+        let mut seen = 0;
         let result = (|| {
             let mut rows = statement.query(params)?;
             while let Some(row) = rows.next()? {
+                seen += 1;
                 self.update(|work| work.rows_read += 1);
                 if !visit(row)? {
                     break;
@@ -361,6 +363,26 @@ impl Database {
             work.read_steps += statement.get_status(StatementStatus::VmStep) as u32 as u64;
             work.read_sorts += statement.get_status(StatementStatus::Sort) as u32 as u64;
         });
+        if seen >= 50 && TRACE_ROWS.load(std::sync::atomic::Ordering::SeqCst) {
+            let trace = std::backtrace::Backtrace::force_capture().to_string();
+            let names: Vec<_> = trace
+                .lines()
+                .filter(|line| {
+                    line.contains("commonfabric") && !line.trim_start().starts_with("at ")
+                })
+                .take(24)
+                .map(|line| line.trim().to_owned())
+                .collect();
+            let sql = statement.expanded_sql().unwrap_or_default();
+            let sql: String = sql
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(400)
+                .collect();
+            eprintln!("TRACE {seen} rows: {sql}\n    {}", names.join("\n    "));
+        }
         result
     }
 
@@ -462,3 +484,6 @@ mod tests {
         );
     }
 }
+
+/// Trial only: whether a read of many rows prints where it comes from.
+pub static TRACE_ROWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
