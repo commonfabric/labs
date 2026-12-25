@@ -49,7 +49,9 @@ fn whisper(
         .unwrap();
     let mut dest = space.read(d, lunch, "Ada");
     let (handler, event) = dest
-        .receive(source, d, delivery, &mut space.labels)
+        .receive(source, d, delivery, &mut space.labels, |site, _, _| {
+            named(source, site)
+        })
         .unwrap();
     dest.protect_occurrence(
         d,
@@ -792,7 +794,7 @@ pub(super) fn mixed_labels(enabled: bool) {
                         },
                         |id| {
                             let (provider, value) = &projections[&id];
-                            Ok((provider, value))
+                            Ok(Some((*provider, value)))
                         },
                     );
                     let refuse = if line {

@@ -59,6 +59,17 @@ fn row(key: &RowKey) -> Value {
     Value::Reference(Reference::Row(key.clone()))
 }
 
+/// The number and the name of a pattern reference that `sender` made.
+fn named(
+    sender: &Declaration,
+    site: SubPlanUseId,
+) -> Option<(SubPlanUseId, (LineageId, PlanHash))> {
+    let SubPlanTarget::Plan { hash } = sender.plan.sub_plans.get(&site)?.target else {
+        return None;
+    };
+    Some((site, (sender.plan.header.lineage, hash)))
+}
+
 fn record_instance(name: &str, id: Id) {
     println!(
         "{}",
@@ -425,7 +436,13 @@ fn planner_posts_one_poll_twice() {
                 .unwrap();
             let mut f = space.read(&d, &lunch, "Ada");
             let (handler, event) = f
-                .receive(&p, &d, &posted.changes[0], &mut space.labels)
+                .receive(
+                    &p,
+                    &d,
+                    &posted.changes[0],
+                    &mut space.labels,
+                    |site, _, _| named(&p, site),
+                )
                 .unwrap();
             let append = f
                 .run(
@@ -790,7 +807,9 @@ fn installer_binds_before_open() {
             .unwrap();
         let mut f = space.read(&d, &lunch, actor);
         let (handler, event) = f
-            .receive(&p, &d, &sent.changes[0], &mut space.labels)
+            .receive(&p, &d, &sent.changes[0], &mut space.labels, |site, _, _| {
+                named(&p, site)
+            })
             .unwrap();
         let result = f.run(
             &d,
@@ -895,8 +914,8 @@ fn installer_binds_before_open() {
             .unwrap();
         let f = space.read(&d, &lunch, "Ada");
         let capture = f
-            .capture(&d, &p, &offer, op, &registry, |label| {
-                let shape = space.labels.resolve(label)?;
+            .capture(&d, &offer, op, &registry, &space.labels, |value| {
+                let shape = space.labels.resolve(&value.label)?;
                 Ok(labels.write(&mut store, |tx| tx.intern_class_shape(shape))?)
             })
             .unwrap();

@@ -5,7 +5,7 @@ use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
     Datum, Reference, Row as LiveRow, RowKey, VerifiedPlan, World,
     cfc::Session,
-    eval::{EvalCounters, EventOrigin, QueryOutput},
+    eval::{EvalCounters, EventOrigin, QueryOutput, event_fields},
     runtime::{Destination, Run, WritePolicy, collaborative::TextState},
 };
 use commonfabric_core_kernel::{LabelDictionary, MemoPosition};
@@ -28,6 +28,32 @@ impl Declaration<'_> {
         let id = InputId(*self.lock.exports.active.get(&key).ok_or("Missing input")?);
         self.plan.inputs.get(&id).ok_or("Uninstalled input")?;
         Ok(id)
+    }
+
+    /// Finds an input by the number that it has in a contract of the pattern.
+    pub fn contract_input(&self, id: ExportFieldId) -> HostResult<InputId> {
+        let input = self.lock.contract_input(self.name, id);
+        Ok(input
+            .filter(|input| self.plan.inputs.contains_key(input))
+            .ok_or("Missing input")?)
+    }
+
+    /// Whether the pattern has a field that needs a value from its creator and that
+    /// `bound` does not supply. `State::new` has the same rule.
+    fn lacks_input<T>(&self, bound: &PlanTable<InputId, T>) -> bool {
+        self.plan.relations.iter().any(|(id, relation)| {
+            let path = format!("{}/{}", self.name, relation.scope_name());
+            let state = self.lock.relations.active.get(&path) == Some(&id.0);
+            state
+                && self.lock.fields[&id.0].active.iter().any(|(name, &field)| {
+                    let column = relation.fields.get(&FieldId(field));
+                    let input = self.input(name);
+                    column.is_none_or(|c| c.default.is_none() && !c.ty.optional)
+                        && input.is_ok_and(|id| {
+                            self.plan.inputs[&id].wish.is_none() && !bound.contains_key(&id)
+                        })
+                })
+        })
     }
 
     pub fn relation(&self, name: &str) -> HostResult<RelationId> {
@@ -578,7 +604,7 @@ pub struct Frame {
     revision: u64,
     hidden: Vec<RowKey>,
     actor: BrowserSession,
-    instance: Id,
+    pub instance: Id,
     hash: PlanHash,
 }
 
@@ -910,12 +936,19 @@ impl State {
 
 impl Frame {
     /// Resolves the recipient's own handler ID by the name in the sender contract.
+    /// `number` gives each pattern reference of the event the number by which the
+    /// recipient's world knows it, and the pattern's source and plan.
     pub fn receive(
         &mut self,
         source: &Declaration,
         provider: &Declaration,
         entry: &commonfabric_core_exec::runtime::Staged,
         labels: &mut LabelDictionary,
+        mut number: impl FnMut(
+            SubPlanUseId,
+            &BTreeMap<InputId, Datum>,
+            &LabelDictionary,
+        ) -> Option<(SubPlanUseId, (LineageId, PlanHash))>,
     ) -> HostResult<(HandlerId, Datum)> {
         let Change::SendMember(target, interface, verb, event) = &entry.change else {
             return Err("Expected member send".into());
@@ -939,12 +972,16 @@ impl Frame {
         let mut event =
             commonfabric_core_exec::members::member_argument(&provider.plan, sent, received, event)
                 .map_err(|_| "Invalid verb argument")?;
+        // The sender can hold the value of an optional field as `Some`.
+        event_fields(&provider.plan, export.argument_row_type, &mut event, labels)
+            .map_err(|_| "Invalid verb argument")?;
         let (TypeDef::Row { fields }, Value::Record(values)) = (
             &provider.plan.types[export.argument_row_type.0 as usize],
             &*event.value,
         ) else {
             return Err("Invalid verb argument".into());
         };
+        let mut numbered = BTreeMap::new();
         for (field, ty) in fields {
             if let TypeDef::Reference {
                 kind: RefKind::PatternRef { interface },
@@ -954,20 +991,24 @@ impl Frame {
                 if ty.optional && matches!(*value.value, Value::Undefined) {
                     continue;
                 }
-                let Value::Reference(Reference::Pattern { use_id, .. }) = &*value.value else {
+                let Value::Reference(Reference::Pattern { use_id, bindings }) = &*value.value
+                else {
                     return Err("Expected pattern".into());
                 };
-                if !matches!(
-                    source.plan.sub_plans.get(use_id).map(|s| &s.target),
-                    Some(SubPlanTarget::Plan { .. })
-                ) || provider.plan.sub_plans.contains_key(use_id)
-                {
-                    return Err("Unknown pattern import".into());
-                }
-                self.world
-                    .configured
-                    .insert((interface, *use_id), value.clone());
+                let (use_id, name) = number(*use_id, bindings, labels).ok_or("Unknown pattern")?;
+                self.world.patterns.insert(use_id, name);
+                let bindings = bindings.clone();
+                let reference = Value::Reference(Reference::Pattern { use_id, bindings });
+                let value = Datum::new(reference, value.label.clone());
+                let configured = &mut self.world.configured;
+                configured.insert((interface, use_id), value.clone());
+                numbered.insert(field.0, value);
             }
+        }
+        if !numbered.is_empty() {
+            let mut values = values.clone();
+            values.extend(numbered);
+            event = Datum::new(Value::Record(values), event.label.clone());
         }
         let selection = labels.join_ids(&entry.label, &target.label)?;
         event.label = labels.join_ids(&event.label, &selection)?;
@@ -1035,35 +1076,9 @@ impl Declaration<'_> {
             &self.plan,
             local,
             |field, other| {
-                if field.requires_integrity.is_some() || other.requires_integrity.is_some() {
-                    return false;
-                }
-                match (
-                    &self.plan.types[field.ty.0 as usize],
-                    &source.plan.types[other.ty.0 as usize],
-                ) {
-                    (
-                        TypeDef::Reference {
-                            kind: RefKind::Instance { interface: a },
-                        },
-                        TypeDef::Reference {
-                            kind: RefKind::Instance { interface: b },
-                        },
-                    )
-                    | (
-                        TypeDef::Reference {
-                            kind: RefKind::PatternRef { interface: a },
-                        },
-                        TypeDef::Reference {
-                            kind: RefKind::PatternRef { interface: b },
-                        },
-                    ) => self.lock.exports.active.iter().any(|(path, &i)| {
-                        path.starts_with("interface:")
-                            && i == a.0
-                            && source.lock.exports.active.get(path) == Some(&b.0)
-                    }),
-                    _ => self.plan.accepts_export(field.ty, &source.plan, other.ty),
-                }
+                field.requires_integrity.is_none()
+                    && other.requires_integrity.is_none()
+                    && self.plan.accepts_argument(field.ty, &source.plan, other.ty)
             },
         )
     }

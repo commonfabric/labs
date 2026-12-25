@@ -18,7 +18,9 @@ use std::collections::BTreeSet;
 #[derive(Default)]
 pub(super) struct Windows {
     branch: Option<u64>,
-    pub origins: BTreeMap<SubPlanUseId, pattern::Origin>,
+    /// The stored pattern references of each instance on the page.
+    origins: BTreeMap<[u8; 32], pattern::Origins>,
+    patterns: pattern::Patterns,
     /// The position in the space at which the page is read.
     pub position: u64,
     assets: BTreeMap<PlanHash, std::sync::Arc<PlanAssets>>,
@@ -35,11 +37,17 @@ pub(super) struct Windows {
 
 impl Windows {
     pub(super) fn new(installed: &InstancePlan, time: u64) -> Self {
+        let branch = installed.branch.as_ref().map(|(view, _)| view.branch_id);
         Self {
             time,
-            branch: installed.branch.as_ref().map(|(view, _)| view.branch_id),
+            branch,
+            patterns: pattern::Patterns::on(branch),
             ..Default::default()
         }
+    }
+
+    pub(super) fn add_origins(&mut self, id: [u8; 32], origins: pattern::Origins) {
+        self.origins.insert(id, origins);
     }
 
     pub(super) fn assets(
@@ -166,6 +174,7 @@ impl mounts::Source for DirectoryWindows<'_> {
         let projection = execution.composed(peer, &installed, true, labels, &trail)?;
         self.windows.dependencies.extend(projection.dependencies);
         self.windows.expiry.include(projection.provider_expiry);
+        self.windows.add_origins(*id.as_bytes(), projection.origins);
 
         *labels = projection.labels;
         Some(mounts::Member {
@@ -175,26 +184,36 @@ impl mounts::Source for DirectoryWindows<'_> {
         })
     }
 
-    fn program(&mut self, id: [u8; 32], site: SubPlanUseId) -> Option<([u8; 32], Program)> {
-        let origin = self
-            .windows
-            .origins
-            .get(&site)
-            .map(|o| *o.id.as_bytes())
-            .unwrap_or(id);
+    fn program(&mut self, id: [u8; 32], number: SubPlanUseId) -> Option<Arc<Program>> {
+        let origins = self.windows.origins.get(&id);
+        if let Some(origin) = origins.and_then(|o| o.get(number)) {
+            // The page is read again when one of these changes, also while the
+            // reference cannot be used.
+            self.windows.dependencies.extend(origin.instances());
+            let program = self.windows.patterns.find(self.live, self.peer, origin)?;
+            // The store has no plan that was saved on a branch only.
+            for (hash, assets) in program.plans() {
+                let known = self.windows.assets.entry(hash);
+                known.or_insert_with(|| assets.clone());
+            }
+            return Some(program);
+        }
+        self.windows.dependencies.insert(id);
         let source = self
             .live
-            .instance_plan(self.peer, origin, self.windows.branch)?;
-        Some((origin, Program::load(self.live, &source)?))
+            .instance_plan(self.peer, id, self.windows.branch)?;
+        Some(Program::load(self.live, &source)?.part(number)?.into())
     }
 
     fn look_up(
         &mut self,
         part: &VerifiedPlan,
         open: &BTreeSet<InputId>,
+        instances: &Handles,
         page: &Evaluator,
         world: &mut World,
         labels: &mut LabelDictionary,
+        trail: &Trail,
     ) -> Option<()> {
         let (live, peer) = (self.live, self.peer);
         let actor = peer.session.principal;
@@ -216,7 +235,7 @@ impl mounts::Source for DirectoryWindows<'_> {
         let supplied = home
             .bind_selected(part, world, page.session, page.identity, labels, Some(open))
             .ok()?;
-        let mut handles = Handles::new();
+        let mut handles = instances.clone();
         {
             let bindings = BTreeMap::new();
             let authority = BTreeMap::new();
@@ -250,8 +269,7 @@ impl mounts::Source for DirectoryWindows<'_> {
             handles,
             labels,
             &mut self.windows.dependencies,
-            // A part can show the page that it is on.
-            &Trail::outside(),
+            trail,
         );
         *world = frame.world;
         self.windows.expiry.include(projected?);

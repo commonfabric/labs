@@ -146,7 +146,7 @@ const SHOWN: [&str; 12] = [
     "counted",
 ];
 
-/// Sends an event with named arguments to an exported verb.
+/// Sends an event with named arguments to an exported verb, which accepts it.
 pub(super) async fn call(
     caller: &mut Socket,
     target: Space,
@@ -154,6 +154,31 @@ pub(super) async fn call(
     n: u8,
     arguments: Vec<(&str, Argument)>,
 ) {
+    let refusal = send(caller, target, verb, n, arguments).await;
+    assert_eq!(refusal, None, "{verb}");
+}
+
+/// Sends an event with named arguments to an exported verb. Returns the class of
+/// the refusal, if there is one.
+pub(super) async fn send(
+    caller: &mut Socket,
+    target: Space,
+    verb: &str,
+    n: u8,
+    arguments: Vec<(&str, Argument)>,
+) -> Option<ReasonClass> {
+    send_on(caller, target, verb, n, arguments, None).await
+}
+
+/// Sends an event to the instance as a branch has it, or as the space has it.
+pub(super) async fn send_on(
+    caller: &mut Socket,
+    target: Space,
+    verb: &str,
+    n: u8,
+    arguments: Vec<(&str, Argument)>,
+    branch: Option<u64>,
+) -> Option<ReasonClass> {
     let describe = Describe {
         request_id: 1,
         space: target.0,
@@ -173,12 +198,18 @@ pub(super) async fn call(
     message.handler = verb.id;
     message.plan = Some(described.plan_hash.0);
     loop {
-        let reply = invoke(caller, message.clone()).await;
-        match reply.outcomes[0].kind {
+        let request = ClientMessage::Event(message.clone());
+        let reply = exchange(caller, request.encode_scoped(branch).unwrap()).await;
+        let reply = FrameMessage::decode_batch(&reply).unwrap().0;
+        // A reply about a branch has no outcome for the space.
+        let outcome = reply.outcomes.first().or(reply.replies.first());
+        match &outcome.unwrap().kind {
             Outcome::Busy { retry_after_ms } => {
-                tokio::time::sleep(std::time::Duration::from_millis(retry_after_ms.into())).await;
+                let time = std::time::Duration::from_millis((*retry_after_ms).into());
+                tokio::time::sleep(time).await;
             }
-            Outcome::Committed { .. } => return,
+            Outcome::Committed { .. } => return None,
+            Outcome::Refused { reason } => return Some(reason.class()),
             _ => panic!("{reply:?}"),
         }
     }
@@ -393,12 +424,25 @@ impl Tab {
         app: Space,
         lock: &PlanLock,
     ) -> (Self, Vec<u8>) {
+        Self::show_on(socket, page, app, lock, None).await
+    }
+
+    /// Opens a page as a branch has it, or as the space has it.
+    pub(super) async fn show_on(
+        socket: Socket,
+        page: &str,
+        app: Space,
+        lock: &PlanLock,
+        branch: Option<u64>,
+    ) -> (Self, Vec<u8>) {
         let mut tab = Self {
             socket,
             browser: Default::default(),
         };
         let view = lock.views.active["entry#Page.[UI]"];
-        let reply = open_view(&mut tab.socket, subscription(app.0, app.1, view)).await;
+        let request = ClientMessage::decode(&subscription(app.0, app.1, view)).unwrap();
+        let request = request.encode_scoped(branch).unwrap();
+        let reply = open_view(&mut tab.socket, request).await;
         assert!(
             matches!(reply, ServerMessage::First(_)),
             "{page}: {reply:?}"

@@ -547,7 +547,7 @@ struct Projection {
     search: Option<TextRead>,
     seeks: BTreeMap<(RelationId, SearchIndexId), Vec<u32>>,
     configured: bool,
-    origins: BTreeMap<SubPlanUseId, pattern::Origin>,
+    origins: pattern::Origins,
     borrowed: std::collections::BTreeSet<RelationId>,
     external_fields: std::collections::BTreeSet<FieldUse>,
     member_branch: Option<commonfabric_core_store::history::Branch>,
@@ -588,6 +588,7 @@ struct Execution<'a> {
     request: Option<crate::connectors::RequestWrite>,
     live: Option<&'a Live>,
     core: Option<&'a commonfabric_core_exec::space_instance::SpaceInstance>,
+    store: &'a Store,
     reader: &'a std::cell::RefCell<commonfabric_core_store::binding::Reader>,
     application: &'a Worker,
     generation: u64,
@@ -710,6 +711,7 @@ impl Live {
             request: None,
             live: Some(self),
             core: Some(&self.core),
+            store: self.core.store(),
             reader: &self.reader,
             application: &self.application,
             generation: self.generation,
@@ -1818,13 +1820,9 @@ impl Execution<'_> {
                 }
             }
         }
-        let patterns = if let Some(live) = self.live
-            && installed.branch.is_none()
-        {
-            pattern::extract(live.core.store(), &live.application.plans, plan, &mut rows)?
-        } else {
-            vec![]
-        };
+        // A branch keeps the references that its rows had, but makes no others. So
+        // the store of the space has each of them.
+        let patterns = pattern::extract(&mut reader, plan, &mut rows)?;
         // A projection that reads fields after ranking still needs its
         // source rows. It can use the same postings as a mounted template
         // when the stored collection is complete and unmodified. Live postings
@@ -1952,7 +1950,7 @@ impl Execution<'_> {
                     classes: std::mem::take(&mut classes),
                 }),
                 World::default(),
-                BTreeMap::new(),
+                Default::default(),
                 BTreeMap::new(),
             )
         } else {
@@ -1976,9 +1974,9 @@ impl Execution<'_> {
             }
             *world.omitted = withheld.into_iter().collect();
             world.append_positions = append_positions.into_iter().collect();
-            let mut origins = BTreeMap::new();
+            let mut origins = pattern::Origins::default();
             for item in patterns {
-                item.restore(self.live?, &mut world, &mut origins, &store, labels)?;
+                item.restore(plan, &mut world, &mut origins, &store, labels)?;
             }
             inputs::attach(plan, &policy, &mut world)?;
             if installed.branch.is_none() {

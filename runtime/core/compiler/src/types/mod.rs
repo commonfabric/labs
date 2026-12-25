@@ -291,9 +291,9 @@ impl Ty {
             _ => false,
         }
     }
-    /// The type of `value` in `value ?? fallback` where the fallback is not
-    /// used. LANG-96 replaces absence only, so a `null` stays. JavaScript
-    /// replaces both.
+    /// The type of a value that is there. In `value ?? fallback` it is the type
+    /// of `value` where the fallback is not used. LANG-96 replaces absence only,
+    /// so a `null` stays. JavaScript replaces both.
     pub(crate) fn without_absence(&self) -> Self {
         match self {
             Self::Optional(x) => (**x).clone(),
