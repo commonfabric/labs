@@ -939,6 +939,7 @@ for (const restart of [false, true]) {
       `,
             );
             const source = await install(file, "root", "{}", restart);
+            const title = input("title");
             const [a, b, c] =
               (await Promise.all([recipient(), recipient(), recipient()])).map((
                 person,
@@ -955,9 +956,7 @@ for (const restart of [false, true]) {
         export default pattern((s: PatternState<List>) => ({
           created: created(s),
           [UI]: <div>
-            <cf-space-act act="create" root="${source}" verb="created" bindings={[{id:${
-                input("title")
-              },value:"Design club"}]} subjects={[{role:"writer",subject:s.a},{role:"reader",subject:s.b},{role:"writer",subject:s.c}]}/>
+            <cf-space-act act="create" root="${source}" verb="created" bindings={[{id:${title},value:"Design club"}]} subjects={[{role:"writer",subject:s.a},{role:"reader",subject:s.b},{role:"writer",subject:s.c}]}/>
             <span>{myRole()}</span><strong>{s.address}</strong><em>{s.given}</em>
           </div>
         }));
@@ -1025,7 +1024,7 @@ for (const restart of [false, true]) {
             const result = page.locator("strong").filter({ hasText: "cf://" });
             await result.waitFor({ timeout: 10000 });
             const room = await result.innerText();
-            await page.getByText(`${input("title")}=Design club`, {
+            await page.getByText(`${title}=Design club`, {
               exact: true,
             }).waitFor();
             expect(preflights).toBe(0);
