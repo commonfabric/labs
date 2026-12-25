@@ -1860,6 +1860,7 @@ impl SpaceSlot {
                     .read(commonfabric_core_store::events::pending_internal)?
                     .is_empty();
             application.sweep_journal(&dispatcher, policy);
+            super::restore::forget_unused_causes(dispatcher.outbox())?;
             store = dispatcher.into_store();
         }
         application.restore_calls(&mut reader)?;

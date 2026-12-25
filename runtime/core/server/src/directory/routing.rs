@@ -6814,7 +6814,7 @@ pub(super) mod tests {
                 | AuthorityCase::Revoked
         );
         let owner = SigningKey::from_seed(&[seed; 32]);
-        let device = matches!(case, AuthorityCase::Device);
+        let device = matches!(case, AuthorityCase::Device | AuthorityCase::DeviceWithin(_));
         let signer = SigningKey::from_seed(&[if delegated || device { 4 } else { seed }; 32]);
         let session = Session {
             principal: PrincipalId(owner.did().digest()),
@@ -6861,7 +6861,14 @@ pub(super) mod tests {
                 Some(start + 60000),
             )
             .unwrap();
-            (vec![link], None)
+            let scope = match case {
+                AuthorityCase::DeviceWithin(space) => Some(Scope {
+                    spaces: Covered::Only(vec![crate::auth::did(&space).parse().unwrap()]),
+                    ..Scope::ALL
+                }),
+                _ => None,
+            };
+            (vec![link], scope.map(|scope| scope.encode().unwrap()))
         } else if let AuthorityCase::Verb(lineage, verb) = case {
             let scope = Scope {
                 verbs: Covered::Only(vec![(lineage, verb.into())]),
@@ -19810,7 +19817,7 @@ export const Reader=pattern((s:PatternState<State>)=>{
  saved:once(send,kind?{kind}:undefined,s.text??"").pending,
  run:agent<string>(s.kind?{prompt:s.kind}:undefined).pending};
 });"#;
-        use AuthorityCase::{DelegateWriter, Device, Direct, ReadsFor, Within};
+        use AuthorityCase::{DelegateWriter, Device, DeviceWithin, Direct, ReadsFor, Within};
         let here = SigningKey::from_seed(&[3; 32]).did().digest();
         for (limits, meanwhile, limited) in [
             (Direct, BeforeAnswer::Nothing, false),
@@ -19820,6 +19827,8 @@ export const Reader=pattern((s:PatternState<State>)=>{
             (Device, BeforeAnswer::Ended, false),
             (Device, BeforeAnswer::TakenBack, false),
             (Device, BeforeAnswer::Unknown, false),
+            (DeviceWithin(here), BeforeAnswer::TakenBack, true),
+            (DeviceWithin(here), BeforeAnswer::Unknown, true),
             // To read as another person too is not a limit.
             (ReadsFor(5, [9; 32]), BeforeAnswer::Ended, false),
             (Within(here), BeforeAnswer::Nothing, true),
@@ -19882,10 +19891,11 @@ export const Reader=pattern((s:PatternState<State>)=>{
             directory.shared.deliver(turn);
             rules_have_run(&directory.shared).await?;
             assert_eq!(*asked.lock().unwrap(), [7], "{case}");
-            let starts = !(limited && matches!(meanwhile, BeforeAnswer::TakenBack));
+            let delegate = peer.session.acts_for;
+            let starts = !(delegate && matches!(meanwhile, BeforeAnswer::TakenBack));
             let sent = [1, usize::from(starts)];
             assert_eq!(space.sent_as(dir.path())?, sent, "{case}");
-            let waited = limited && matches!(meanwhile, BeforeAnswer::Unknown);
+            let waited = delegate && matches!(meanwhile, BeforeAnswer::Unknown);
             assert_eq!(later.asked() > Later::UNKNOWN, waited, "{case}");
             // The server forgets who waited, and their limits.
             let mut turn = directory.shared.turn(space.id).await.unwrap();
@@ -20247,6 +20257,97 @@ export const Page=pattern((s:PatternState<State>)=>({
         later[0] += 1;
         assert!(SessionLimits::read(limits.name, later).is_none());
         assert_eq!(RuleWriter::ended(actor).began(), NOBODY);
+        Ok(())
+    }
+
+    /// The link of a person's own device ends by itself after a time, and what it
+    /// began goes on. A delegate's work ends with the delegation (IDENT-20).
+    #[tokio::test]
+    async fn work_ends_with_the_delegation_and_not_with_the_link_of_a_device() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let dir = tempfile::tempdir()?;
+        let directory = open_watched(dir.path())?;
+        let now = crate::lifecycle::now();
+        let later = now + 365 * 86_400_000;
+        let (_lease, device, _output) = connect_as(&host, AuthorityCase::Device, 2);
+        assert!(device.verified.live(later).is_err());
+        assert!(device.verified.limits().is_none());
+        for (case, goes_on) in [
+            (AuthorityCase::DeviceWithin([3; 32]), true),
+            (AuthorityCase::DelegateWriter, false),
+        ] {
+            let (_lease, peer, _output) = connect_as(&host, case, 2);
+            assert!(peer.verified.live(later).is_err());
+            let kept = Peer::limited(peer.verified.limits().unwrap(), Some(&directory.shared))?;
+            assert!(kept.verified.live(now).is_ok(), "{case:?}");
+            assert_eq!(kept.verified.live(later).is_ok(), goes_on, "{case:?}");
+            assert!(!kept.verified.undecided(later), "{case:?}");
+        }
+        Ok(())
+    }
+
+    /// The server stops after an answer or during a failed commit, and leaves a
+    /// record of who waited. It goes when the space opens. The record of a request
+    /// that still waits for its answer stays.
+    #[tokio::test]
+    async fn opening_a_space_forgets_who_waited_for_an_answer() -> HostResult<()> {
+        let code = r#"
+import {pattern,handler,fetch,type PatternState} from "@commonfabric/pattern-language";
+interface State {n?:number}
+const ask=handler<void,State>((_,s)=>{s.n=1;fetch({method:"POST",url:"/ask",body:"ask",sink:"save"});});
+export const Work=pattern((s:PatternState<State>)=>({ask:ask(s),n:s.n}));"#;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, person, _output) = connect(&host);
+        let (_open, delegate, _replies) = connect_writer(&host, AuthorityCase::DelegateWriter);
+        let (_other, elsewhere, _replies) = connect_writer(&host, AuthorityCase::Within([9; 32]));
+        let dir = tempfile::tempdir()?;
+        let directory = open_watched(dir.path())?;
+        let space = RuleSpace::install(&directory, &person, code, |_| {}).await?;
+        let asked = Arc::new(Mutex::new(vec![]));
+        let mut turn = directory.shared.turn(space.id).await.unwrap();
+        turn.slot.wake(&directory.shared, space.id)?;
+        space.connect_sinks(
+            &directory.shared,
+            &mut turn,
+            &person,
+            &[(8, "save")],
+            &asked,
+        )?;
+        space.submit(&directory.shared, &mut turn, 1, &delegate, "ask")?;
+        let writer = |peer: &Arc<Peer>| RuleWriter::new(peer.session.principal, Some(peer));
+        let [waits, unused] = [&delegate, &elsewhere].map(writer);
+        let people = [&waits, &unused].map(RuleWriter::began);
+        let leave = |live: &Live| {
+            let left = (unused.began(), unused.limits.as_deref());
+            super::super::restore::record_causes(live.core.store(), &[[7; 32]].into(), left)
+        };
+        let services = turn.slot.live.as_ref().unwrap().application.effects.clone();
+        leave(turn.slot.live.as_ref().unwrap())?;
+        assert_eq!(space.waiting(&turn)?, people);
+        // As when the space opens, but nothing can answer the request meanwhile.
+        turn.slot.update(|mut live| {
+            use crate::connectors::OutboxDispatcher;
+            let store = live.core.into_store()?;
+            let dispatcher = OutboxDispatcher::reopen(store, services.specs().clone())?;
+            super::super::restore::forget_unused_causes(dispatcher.outbox())?;
+            let policy = &directory.shared.policy;
+            live.core = SpaceInstance::open(dispatcher.into_store(), policy.sender_role)?;
+            policy.configure(&mut live.core);
+            Ok(live)
+        })?;
+        assert_eq!(space.waiting(&turn)?, people[..1]);
+        let store = turn.slot.live.as_ref().unwrap().core.store();
+        assert!(store.cause_limits(&people[0].0)?.is_some());
+        assert!(store.cause_limits(&people[1].0)?.is_none());
+
+        leave(turn.slot.live.as_ref().unwrap())?;
+        drop(turn);
+        directory.shutdown().await;
+        drop(directory);
+        let directory = open_with_services(dir.path(), services)?;
+        let mut turn = directory.shared.turn(space.id).await.unwrap();
+        turn.slot.wake(&directory.shared, space.id)?;
+        assert!(!space.waiting(&turn)?.contains(&people[1]));
         Ok(())
     }
 
@@ -22391,6 +22492,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Direct,
         /// A device of the person, as a browser is.
         Device,
+        /// The same, for one space.
+        DeviceWithin(SpaceId),
         Agent,
         ReadsFor(u8, SpaceId),
         Delegate,

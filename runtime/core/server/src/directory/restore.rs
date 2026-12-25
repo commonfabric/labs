@@ -1633,20 +1633,68 @@ pub(super) fn forget_causes(
         Some(act) if !tx.query_row(waits, [batch], |r| r.get::<_, bool>(0))? => Some(act),
         _ => None,
     };
-    for request in row.into_iter().chain(act) {
-        let people = tx
-            .prepare("DELETE FROM request_causes WHERE request=? RETURNING person")?
+    delete_causes(&tx, row.into_iter().chain(act))?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// As [`forget_causes`], when a space opens. A commit that failed, or a server that
+/// stopped after an answer, leaves records that no request needs.
+pub(crate) fn forget_unused_causes(outbox: &Outbox) -> HostResult<()> {
+    use commonfabric_core_store::{events::pending_internal, log::read_batch};
+    let store = outbox.store();
+    let mut db = space_writer(store.path())?;
+    let mut requests = db
+        .prepare("SELECT DISTINCT request FROM request_causes")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<BTreeSet<[u8; 32]>, _>>()?;
+    if requests.is_empty() {
+        return Ok(());
+    }
+    let mut waiting = outbox.ready()?;
+    let mut reader = store.reader()?;
+    for entry in reader.read(pending_internal)? {
+        let answer = outbox.response_for_ingress(entry.event.ingress())?;
+        waiting.extend(answer.map(|answer| answer.request_id));
+    }
+    for id in waiting {
+        let Some(request) = outbox.request(id)? else {
+            continue;
+        };
+        if let Some(row) = &request.binding.owning_row {
+            requests.remove(row);
+        }
+        let batch = reader.read(|s| {
+            let generation = s.image_positions()?.generation;
+            read_batch(s, generation, request.batch)
+        })?;
+        for act in batch.into_iter().flat_map(|batch| batch.events) {
+            requests.remove(&act.random_seed);
+        }
+    }
+    let tx = db.transaction()?;
+    delete_causes(&tx, requests)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn delete_causes(
+    tx: &rusqlite::Transaction<'_>,
+    requests: impl IntoIterator<Item = [u8; 32]>,
+) -> HostResult<()> {
+    let mut delete = tx.prepare("DELETE FROM request_causes WHERE request=? RETURNING person")?;
+    let mut limits = tx.prepare(
+        "DELETE FROM cause_limits WHERE name=?1
+         AND NOT EXISTS(SELECT 1 FROM request_causes WHERE person=?1)",
+    )?;
+    for request in requests {
+        let people = delete
             .query_map([request], |r| r.get(0))?
             .collect::<Result<Vec<[u8; 32]>, _>>()?;
         for name in people {
-            tx.execute(
-                "DELETE FROM cause_limits WHERE name=?1
-                 AND NOT EXISTS(SELECT 1 FROM request_causes WHERE person=?1)",
-                [name],
-            )?;
+            limits.execute([name])?;
         }
     }
-    tx.commit()?;
     Ok(())
 }
 

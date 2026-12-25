@@ -803,12 +803,12 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   event of an `agent` call that the budget held back (VIEW-69) then reads as an
   error: `role` where the person may no longer write to the space, `policy`
   where they may no longer read the instance, and `session` where they still
-  have access and only the delegation of the session that caused it has expired
-  or was revoked (IDENT-20), or its limits are not known. The error has the
-  label of the event, so it tells this to those who may see the event. An event
-  of a user-scope call is not refused then. The next act or read of the same
-  person sends it, but not while an open session whose read caused it waits to
-  send it. A page that reads the call meanwhile evaluates it again when the
+  have access and only an `acts-for` link of the session that caused it has
+  expired or was revoked (IDENT-20), or its limits are not known. The error has
+  the label of the event, so it tells this to those who may see the event. An
+  event of a user-scope call is not refused then. The next act or read of the
+  same person sends it, but not while an open session whose read caused it waits
+  to send it. A page that reads the call meanwhile evaluates it again when the
   budget renews, so it sends the event if the other session has ended by then.
   Where the instance's creator may no longer write to the space or read the
   instance, an event that would run as the creator is refused at the next
@@ -831,9 +831,9 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   because it may do as much as they do (IDENT-10). The server stores the limits
   of the session, and which delegations it had, but no key and no signature.
   They hold for a retry, after the session has ended, and after a restart, until
-  a delegation of its chain has expired or was revoked. The person's own access
-  is checked when the firing runs. A server that cannot read the stored limits
-  sends nothing for that session.
+  an `acts-for` link of its chain has expired or was revoked. The person's own
+  access is checked when the firing runs. A server that cannot read the stored
+  limits sends nothing for that session.
 - **VIEW-75.** A rule's handler is a handler. It reads through indexes and
   the memory image as any handler does, and every row it writes or removes
   passes the commit check, the write admission, and the fuel bound that an

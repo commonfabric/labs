@@ -194,10 +194,10 @@ Tests are in `server/tests/`. Sizes are estimates. 1 and 10 can start now, and
    - _A tab on the person's own device_ has no limits, so nothing about it is
      stored. The event needs only the person's access when it runs, as a call
      into another space does (XSPACE-70). It also runs if the person has
-     unlinked the device since. Still missing is an event whose rule reads the
-     exports of another instance after the tab has closed. The server has to run
-     it in a session of its own, like the one that it has for the creator of an
-     instance.
+     unlinked the device since, or if its link has expired. Still missing is an
+     event whose rule reads the exports of another instance after the tab has
+     closed. The server has to run it in a session of its own, like the one that
+     it has for the creator of an instance.
 
    An act of an agent also keeps the request that its run carries out, so the
    count of steps (VIEW-70) goes on from there and does not start again. Agents

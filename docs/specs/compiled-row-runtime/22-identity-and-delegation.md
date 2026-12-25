@@ -533,12 +533,12 @@ to enter on a device, and IDENT-10 alone would let them link none.
   `session` and the case `ended`. Work that a committed event left waiting, such
   as a run of an agent, belongs to the person, and does not need the session. If
   the event came from a person's own device, the work starts later with the
-  access that the person has then, also if the device was removed in between. If
-  it came from a delegate, the work also starts after the session has ended,
-  with the access that the person has then and within the limits that the chain
-  had (VIEW-90). It is refused once a delegation of that chain has expired or
-  was revoked, with class `session` and the case `ended`. While the server
-  cannot tell whether one was revoked, the work waits.
+  access that the person has then, also if the device was removed or its link
+  has expired in between. If it came from a delegate, the work also starts after
+  the session has ended, with the access that the person has then and within the
+  limits that the chain had (VIEW-90). It is refused once an `acts-for` link of
+  that chain has expired or was revoked, with class `session` and the case
+  `ended`. While the server cannot tell whether one was revoked, the work waits.
 - **IDENT-21.** A server that does not hold the issuer's home space reads
   its revocations through a mirror under a lease
   ([XSPACE-17](12-across-spaces-and-servers.md)). A revocation takes

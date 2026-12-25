@@ -198,6 +198,8 @@ struct StoredLink {
     id: DelegationId,
     issuer: PrincipalId,
     delegate: PrincipalId,
+    /// Whether the delegate is somebody else, and not a device of the person.
+    acts_for: bool,
     expires: Option<u64>,
 }
 
@@ -251,11 +253,12 @@ impl SessionLimits {
         name
     }
 
-    /// Whether a delegation of the session has ended or was revoked. None if
-    /// nobody can say.
+    /// Whether a delegation to somebody else has ended or was revoked. None if
+    /// nobody can say. What a device of the person began goes on without the
+    /// device.
     fn withdrawn(&self, policy: Option<&Policy>, time: u64) -> Option<bool> {
         let mut known = true;
-        for link in &self.stored.links {
+        for link in self.stored.links.iter().filter(|link| link.acts_for) {
             let [issuer, delegate] =
                 [link.issuer, link.delegate].map(|id| MlDsa65Did::from_digest(id.0));
             let revoked = |p: &Policy| p.revocations.revoked(&issuer, link.id, &delegate);
@@ -850,6 +853,7 @@ impl Verified {
                     id: link.id,
                     issuer: digest(&link.issuer),
                     delegate: digest(&link.delegate),
+                    acts_for: link.kind == Kind::ActsFor,
                     expires: link.expires,
                 })),
                 read_grant: self.read.as_ref().map(|(grant, _)| grant.id),
