@@ -7,9 +7,9 @@ fn null() -> Json {
     json!({ "\0null": null })
 }
 
-/// Gives a value, and all that it holds, one label. The label of the arguments
-/// of a person's event names that person and limits nobody, also for a value
-/// that the page showed under another label.
+/// Gives a value, and all that it holds, one label. The arguments of an event
+/// of a person limit nobody, also for a value that the page showed under
+/// another label.
 pub(super) fn relabel(datum: &mut Datum, label: &TimedLabel) {
     let each = |child: &mut Datum| relabel(child, label);
     match std::rc::Rc::make_mut(&mut datum.value) {

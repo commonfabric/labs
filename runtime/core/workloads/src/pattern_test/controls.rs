@@ -809,7 +809,7 @@ impl Runner<'_> {
             }
             let mut outcome = None;
             for (handler, arg) in gestures {
-                let disposition = self.send(actor, index, handler, arg, None)?;
+                let disposition = self.send(actor, index, handler, arg, execution::Cause::Page)?;
                 let committed = matches!(disposition, Disposition::Committed { .. });
                 outcome = Some(disposition);
                 if !committed {
@@ -952,7 +952,13 @@ impl Runner<'_> {
         }
         let mut outcome = None;
         for (handler, argument, review) in gestures {
-            let disposition = self.send(actor, index, handler, argument, review)?;
+            let disposition = self.send(
+                actor,
+                index,
+                handler,
+                argument,
+                review.map_or(execution::Cause::Page, execution::Cause::Reviewed),
+            )?;
             let committed = matches!(disposition, Disposition::Committed { .. });
             outcome = Some(disposition);
             if !committed {

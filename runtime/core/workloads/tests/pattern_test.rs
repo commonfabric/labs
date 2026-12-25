@@ -1257,22 +1257,22 @@ export const posts = test("posts", t => {
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
-/// Ada wrote the note. Ben sends its text on, from a button and in an event, and
-/// the server knows only that Ben sent it.
+/// Ada wrote the note. Ben sends its text on with a button, and the server knows
+/// only that Ben sent it.
 #[test]
 fn a_text_that_a_person_sends_on_names_that_person() {
     let main = r##"import {handler, pattern, principalOf, UI, type Principal, type AuthoredByCurrentUser, type Default, type PatternState, type WriteAuthorizedBy} from "@commonfabric/pattern-language";
 interface Note { text: AuthoredByCurrentUser<WriteAuthorizedBy<string, typeof add>> }
 type State = { notes: Default<Note[], []> };
 const add = handler<{ text: string }, State>(({ text }, s) => { s.notes.push({ text }); });
-export const App = pattern((s: PatternState<State>) => {
+export const App = pattern((s: PatternState<State>, ctx) => {
   const send = add(s);
   const first = s.notes.at(0)?.text ?? "";
   const same = (a?: Principal, b?: Principal) => a !== undefined && a === b;
   return {
     add: send,
     first,
-    alike: s.notes.map((note) => same(principalOf(note.text, "authored-by"), principalOf(first, "authored-by"))),
+    own: s.notes.map((note) => same(principalOf(note.text, "authored-by"), ctx.viewer)),
     [UI]: <button onClick={() => send({ text: first })}>Repeat</button>,
   };
 });"##;
@@ -1285,8 +1285,8 @@ export const repeats = test("repeats", t => {
     ada.sends(app.add, { text: "plum" }),
     ada.presses(button("Repeat")),
     ben.presses(button("Repeat")),
-    ben.sends(app.add, { text: "plum" }),
-    ada.sees(app.alike, [true, true, false, false]),
+    ada.sees(app.own, [true, true, false]),
+    ben.sees(app.own, [false, false, true]),
   ];
 });"##;
     let report = list_test(main, tests);

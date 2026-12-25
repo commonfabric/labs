@@ -91,8 +91,12 @@ fn refused_style(
 
 /// Whose event `execute` runs.
 pub(super) enum Cause<'a> {
-    /// A session's own, with the surface it was reviewed on, if any.
-    Session(Option<gesture::Surface<'a>>),
+    /// A press or an edit on a page that a session shows.
+    Page,
+    /// An action that a session reviewed on this surface.
+    Reviewed(gesture::Surface<'a>),
+    /// A session's call of an exported verb, as from the command line.
+    Verb,
     Rule(&'a rules::Firing),
 }
 
@@ -1455,9 +1459,9 @@ impl Runner<'_> {
         index: usize,
         handler: HandlerId,
         arg: Datum,
-        review: Option<gesture::Surface>,
+        cause: Cause<'_>,
     ) -> Result<Disposition> {
-        let disposition = self.execute(actor, index, handler, arg, Cause::Session(review))?;
+        let disposition = self.execute(actor, index, handler, arg, cause)?;
         if !matches!(
             disposition,
             Disposition::Refused { .. } | Disposition::Fault
@@ -1467,7 +1471,8 @@ impl Runner<'_> {
         Ok(disposition)
     }
 
-    /// The label that the server gives to everything that a person sends.
+    /// The label that the server gives to everything that a page sends for a
+    /// person.
     pub(super) fn supplier(&mut self, actor: usize) -> Result<TimedLabel> {
         let person = &self.actors[self.session_principals[actor]].key;
         let label = client::supplied_label(person.did().to_string());
@@ -1484,8 +1489,18 @@ impl Runner<'_> {
         mut arg: Datum,
         cause: Cause<'_>,
     ) -> Result<Disposition> {
+        // The server gives all arguments of an event one label. It names the
+        // person for an event of a page, and nobody for a call of a verb. What a
+        // reviewed action shows comes from the view again and keeps its labels,
+        // and a rule sends what it read.
+        let supplied = match cause {
+            Cause::Page => Some(self.supplier(actor)?),
+            Cause::Verb => Some(self.labels.public()),
+            Cause::Reviewed(_) | Cause::Rule(_) => None,
+        };
         let (review, firing) = match cause {
-            Cause::Session(review) => (review, None),
+            Cause::Page | Cause::Verb => (None, None),
+            Cause::Reviewed(review) => (Some(review), None),
             Cause::Rule(firing) => (None, Some(firing)),
         };
         let Some(role) = self.role(actor) else {
@@ -1507,10 +1522,8 @@ impl Runner<'_> {
         if arg.reason().is_some() {
             return Ok(refused(ReasonClass::Invalid));
         }
-        // The server reads what a reviewed action shows from the view again, so
-        // it keeps its labels. A rule sends what it read.
-        if firing.is_none() && review.is_none() {
-            value::relabel(&mut arg, &self.supplier(actor)?);
+        if let Some(label) = &supplied {
+            value::relabel(&mut arg, label);
         }
         let mut snap = self.snapshot(actor, index)?;
         let plan = self.instances[index].plan.verified();
