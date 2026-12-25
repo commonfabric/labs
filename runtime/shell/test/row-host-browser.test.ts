@@ -783,7 +783,9 @@ describe("row-host-browser", () => {
               await saved.pressSequentially(more);
               // A browser can end a hidden page without another event.
               const kept = await page.evaluate(() => {
-                document.dispatchEvent(new Event("visibilitychange"));
+                document.dispatchEvent(
+                  new Event("visibilitychange", { bubbles: true }),
+                );
                 return sessionStorage.getItem("cf.row.unsaved.1");
               });
               expect(kept).not.toBe(null);
@@ -811,7 +813,9 @@ describe("row-host-browser", () => {
               await saved.press("End");
               await saved.pressSequentially(lost[0]);
               const part = await page.evaluate(() => {
-                document.dispatchEvent(new Event("visibilitychange"));
+                document.dispatchEvent(
+                  new Event("visibilitychange", { bubbles: true }),
+                );
                 const part = sessionStorage.getItem("cf.row.unsaved.1");
                 const { setItem } = Storage.prototype;
                 Storage.prototype.setItem = function (key, value) {
@@ -821,7 +825,9 @@ describe("row-host-browser", () => {
                 return part;
               });
               expect(part).not.toBe(null);
-              await saved.pressSequentially(lost[1]);
+              // The editor still waits for the server.
+              await page.locator("#second cf-code-editor textarea")
+                .pressSequentially(lost[1]);
               await page.evaluate(() => host.close("second"));
               const report = page.locator("body > div").filter({
                 hasText: "This text may not have been saved:",

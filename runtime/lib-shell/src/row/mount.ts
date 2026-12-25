@@ -667,14 +667,14 @@ export async function mountAddress(
   // can go without another event.
   const keepTexts = () => void pattern?.keepTexts();
   globalThis.addEventListener("pagehide", keepTexts);
-  document.addEventListener("visibilitychange", keepTexts);
+  globalThis.addEventListener("visibilitychange", keepTexts);
 
   function finish(end: MountEnd) {
     if (done) return;
     if (closing) end = { kind: "closed" };
     done = true;
     globalThis.removeEventListener("pagehide", keepTexts);
-    document.removeEventListener("visibilitychange", keepTexts);
+    globalThis.removeEventListener("visibilitychange", keepTexts);
     stopRenewals();
     session.close();
     const released = release();
