@@ -3014,6 +3014,24 @@ impl Effects {
                 .as_ref()
                 .map(|(id, plan)| (*id, plan.hash))
         };
+        if crate::exec_core::cursor::check_loads() {
+            eprintln!(
+                "PARTS removed {} labels {} columns {} child {} edits {} patterns {} flags {} call {}",
+                self.removed_owners == other.removed_owners,
+                self.staged_labels == other.staged_labels,
+                self.session_columns == other.session_columns,
+                self.child == other.child,
+                self.edits == other.edits,
+                self.patterns == other.patterns,
+                self.flags == other.flags,
+                self.call == other.call,
+            );
+            for ((_, one, a), (_, two, b)) in self.edits.iter().zip(&other.edits) {
+                if one != two || a != b {
+                    eprintln!("PARTS selected {a} {one:?}\nPARTS whole {b} {two:?}");
+                }
+            }
+        }
         self.removed_owners == other.removed_owners
             && self.staged_labels == other.staged_labels
             && self.session_columns == other.session_columns
