@@ -150,7 +150,9 @@ cross-space queries (D51).
      past `watermark.source_batch`).
   3. If `durable_row_changed` holds and `watermark.source_batch <
      source.history_floor` (STORE-64, STORE-67, checked independently of
-     `upstream_transient_dirty`), if an upstream `TransientExportDelta`
+     `upstream_transient_dirty`), if `durable_row_changed` holds and a bound
+     index was named only after the watermark or not at all (STORE-95), if an
+     upstream `TransientExportDelta`
      carries a full export refresh, or if `clock_changed` crosses a date- or
      time-bucket boundary (VIEW-31) that the `expiry` index alone does not
      enumerate, refresh the export from the source's complete current wave

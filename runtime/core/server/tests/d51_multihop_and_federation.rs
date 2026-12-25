@@ -462,6 +462,7 @@ fn t_xspace_17_once_overlays_fifty_indexed_changes_then_promotes_only_consumers(
         let path = dir.path().join(i.to_string());
         let mut store = Store::open(&path).unwrap();
         store.install_plan(&plan()).unwrap();
+        store.name_index(REL, INDEX).unwrap();
         let mut inputs = vec![];
         if i > 0 {
             let source = [C, B][i - 1];
@@ -709,6 +710,7 @@ fn cold_seek_reads_only_the_bound_group() {
         let path = root.path().join(space[0].to_string());
         let mut store = Store::open(&path).unwrap();
         store.install_plan(&plan()).unwrap();
+        store.name_index(REL, INDEX).unwrap();
         let mut inputs = vec![];
         if space == C {
             let mut source = Space::open(C, store, 0, |_| Ok(())).unwrap();

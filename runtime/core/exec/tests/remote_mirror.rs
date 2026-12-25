@@ -244,7 +244,7 @@ fn fixture_with_expiry(count: u32, private: bool, expiry: Option<i64>) -> (Files
     let files = Files(path);
     let mut store = Store::open(files.0.join("source")).unwrap();
     store.install_plan(&plan()).unwrap();
-    store.write(|w| w.name_index(REL, INDEX)).unwrap();
+    store.name_index(REL, INDEX).unwrap();
     LabelStore::open(&store)
         .unwrap()
         .write(&mut store, |w| {

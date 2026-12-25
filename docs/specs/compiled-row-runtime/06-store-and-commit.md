@@ -627,7 +627,9 @@ A _position_ is a point in a space's order of commits.
   The key of a row in another index is recorded only from the time when a
   reader names that index, because each such entry costs every later write of
   the relation. For an index that nobody has named, and for a position before
-  it was named, the change index does not reach back (VIEW-59).
+  it was named, the change index does not reach back (VIEW-59). An index that a
+  later plan defines differently has to be named again. The server itself names
+  none yet: undo and the groups of a list read by the owner.
 - **STORE-70.** A space has a _generation_, stored in `meta`. It is raised
   when the space's file is restored from a backup
   ([Server host](11-server-host.md), SERVER-46). A position means something

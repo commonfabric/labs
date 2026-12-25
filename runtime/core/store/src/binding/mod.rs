@@ -331,6 +331,11 @@ impl Catalog {
             if self.aggregates.contains_key(&key) {
                 return Err(Error::Format("Aggregate source changes require a rebuild"));
             }
+            for (name, access) in prior.iter().flat_map(|prior| &prior.indexes) {
+                if schema.indexes.get(name) != Some(access) {
+                    crate::sequencer::forget_index(db, key, name)?;
+                }
+            }
             match prior {
                 None => {
                     db.batch(&schema.create_table(&table))?;

@@ -155,13 +155,9 @@ fn plan() -> ExecutablePlan {
 fn installed(path: &Path) -> Store {
     let mut store = Store::open(path).unwrap();
     store.install_plan(&plan()).unwrap();
-    store
-        .write(|w| {
-            [ORDERED, INVERSE]
-                .into_iter()
-                .try_for_each(|i| w.name_index(RELATION, i))
-        })
-        .unwrap();
+    for index in [ORDERED, INVERSE] {
+        store.name_index(RELATION, index).unwrap();
+    }
     // Drain any passive checkpoint scheduled by plan DDL so tests measuring
     // writer syncs do not race an asynchronous WAL reset.
     store.park().unwrap();
@@ -2580,7 +2576,8 @@ fn bounds_and_duplicate_ingress_reject_the_whole_submission_before_running() {
 #[test]
 fn a_write_has_one_change_entry_until_a_reader_names_another_index() {
     let dir = tempfile::tempdir().unwrap();
-    let mut store = Store::open(dir.path().join("one entry")).unwrap();
+    let path = dir.path().join("one entry");
+    let mut store = Store::open(&path).unwrap();
     store.install_plan(&plan()).unwrap();
     let submit = |store: &mut Store, number, overlay: EventOverlay| {
         let mut sequencer = Sequencer::open(store, BatchLimits::default()).unwrap();
@@ -2616,13 +2613,13 @@ fn a_write_has_one_change_entry_until_a_reader_names_another_index() {
         })
     ));
 
-    let unknown = store.write(|w| w.name_index(RELATION, Index::Declared(99)));
+    let unknown = store.name_index(RELATION, Index::Declared(99));
     assert!(matches!(
         unknown,
         Err(Error::Format("Unknown change index"))
     ));
     for _ in 0..2 {
-        store.write(|w| w.name_index(RELATION, ORDERED)).unwrap();
+        store.name_index(RELATION, ORDERED).unwrap();
     }
     assert_eq!(submit(&mut store, 3, put(row(2, 0, 3))), 2);
     let refused = changes(&store, 1);
@@ -2631,6 +2628,32 @@ fn a_write_has_one_change_entry_until_a_reader_names_another_index() {
         Err(Error::BelowChangeFloor { floor: 2, .. })
     ));
     assert_eq!(changes(&store, 2).unwrap(), 1);
+
+    // The name outlives the process.
+    drop(store);
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(submit(&mut store, 4, put(row(3, 0, 4))), 2);
+    assert_eq!(changes(&store, 2).unwrap(), 2);
+
+    // Another definition gives other keys, which nobody has named.
+    let mut later = plan();
+    let relation = later.relations.get_mut(&RELATION.relation).unwrap();
+    let ordered = relation.indexes.get_mut(&SearchIndexId(17));
+    let Some(IndexDef::Ordered { keys }) = ordered else {
+        panic!("another index")
+    };
+    keys[0].direction = match keys[0].direction {
+        Direction::Ascending => Direction::Descending,
+        Direction::Descending => Direction::Ascending,
+    };
+    store.install_plan(&later).unwrap();
+    assert!(matches!(
+        changes(&store, 4),
+        Err(Error::BelowChangeFloor {
+            floor: u64::MAX,
+            ..
+        })
+    ));
 }
 
 /// The entries under an owner name every row of that owner which changed, also
@@ -2700,9 +2723,7 @@ fn change_index_seeks_shared_prefixes_with_bounded_small_field_writes() {
     );
     let mut store = Store::open(&path).unwrap();
     store.install_plan(&plan).unwrap();
-    store
-        .write(|w| w.name_index(RELATION, Index::Declared(24)))
-        .unwrap();
+    store.name_index(RELATION, Index::Declared(24)).unwrap();
     let large_key = |number: u64| {
         let size = match number {
             2 => 16 * 1024,
@@ -3023,6 +3044,7 @@ fn opening_a_legacy_space_rebuilds_large_files_and_retains_index_blob_ownership(
         },
     );
     store.install_plan(&plan).unwrap();
+    store.name_index(RELATION, Index::Declared(17)).unwrap();
     use commonfabric_core_ir::identity::{Cause, SiteId, mint};
     let cause = Cause::Created {
         ingress: 1,

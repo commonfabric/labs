@@ -111,6 +111,9 @@ T-CLIENT-40
 T-STORE-32
 T-STORE-33
 
+# The entries of the change index. Run by `cargo test -p commonfabric-core-store`.
+T-STORE-34
+
 # Tool providers: the sources that a run read (TOOL-6). Run by
 # harness/loop/tests/turn.rs, harness/records/tests/schemas.rs,
 # harness/skills/src/lib.rs and harness/cf-harness/tests/fabric.rs.

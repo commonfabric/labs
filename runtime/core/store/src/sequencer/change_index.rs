@@ -15,8 +15,8 @@ use rusqlite::params;
 use crate::{
     LabelClassId,
     binding::{
-        BLOB_THRESHOLD, BlobCache, Database, Error, Result, Row, Snapshot, Writer, column_hash,
-        column_key, external_hash, load_column, retain_blob, retire_blob,
+        BLOB_THRESHOLD, BlobCache, Database, Error, Result, Row, Snapshot, Store, Writer,
+        column_hash, column_key, external_hash, load_column, retain_blob, retire_blob,
     },
     log::{encode_index, sql_position},
     schema::{Access, Column, Index, RelationKey, Schema, Value, index_id, index_name, key},
@@ -194,14 +194,20 @@ fn read_range(
 
 impl Snapshot<'_> {
     /// The rows of one owner that changed after a position in the space
-    /// partition, in any visibility class. The caller has checked that
-    /// `change_floor` is not above the position.
+    /// partition, in any visibility class.
     pub fn changed_rows(
         &self,
         relation: RelationKey,
         owner: &RowId,
         after: u64,
     ) -> Result<BTreeSet<RowId>> {
+        let floor = change_floor(self, 0)?;
+        if after < floor {
+            return Err(Error::BelowChangeFloor {
+                partition: 0,
+                floor,
+            });
+        }
         let schema = self.change_schema(relation)?;
         let access = schema
             .indexes
@@ -380,13 +386,20 @@ pub(super) struct Keys(BTreeMap<Entry, BTreeMap<[u8; 32], Vec<u8>>>);
 pub(super) struct NamedIndexes(BTreeMap<String, BTreeMap<u32, u64>>);
 
 /// The key in `meta` of an index that a reader has named.
-fn named(relation: RelationKey, index: Index) -> String {
+fn named(relation: RelationKey, name: &str) -> String {
     let mut key = String::from("changes/");
     for byte in relation.lineage.0 {
         write!(key, "{byte:02x}").expect("writing to a String");
     }
-    write!(key, "/{}/{}", relation.relation.0, index_name(index)).expect("writing to a String");
+    write!(key, "/{}/{}", relation.relation.0, name).expect("writing to a String");
     key
+}
+
+/// Ends the record of an index whose keys are no longer the ones that it has
+/// entries for. A reader names the new index again.
+pub(crate) fn forget_index(db: &Database, relation: RelationKey, name: &str) -> Result<()> {
+    db.execute("DELETE FROM meta WHERE k = ?", [named(relation, name)])?;
+    Ok(())
 }
 
 impl NamedIndexes {
@@ -408,15 +421,19 @@ impl NamedIndexes {
     }
 
     fn contains(&self, relation: RelationKey, index: Index) -> bool {
-        index == Index::Owner || !self.0.is_empty() && self.0.contains_key(&named(relation, index))
+        index == Index::Owner
+            || !self.0.is_empty() && self.0.contains_key(&named(relation, &index_name(index)))
     }
 }
 
-impl Writer<'_> {
+impl Store {
     /// Records the changes of an index from now on, for a reader that catches
-    /// up by its keys. The entries under the owner need no such call.
-    pub fn name_index(&self, relation: RelationKey, index: Index) -> Result<()> {
-        self.write_op(|db| {
+    /// up by its keys. The entries under the owner need no such call. This is a
+    /// transaction of its own: within a commit, the position would say that the
+    /// commit's own changes are recorded, and they are not.
+    pub fn name_index(&mut self, relation: RelationKey, index: Index) -> Result<()> {
+        self.write(|writer| {
+            let db = writer.db();
             if NamedIndexes::load(db)?.contains(relation, index) {
                 return Ok(());
             }
@@ -431,7 +448,7 @@ impl Writer<'_> {
                 .map_err(|_| Error::Format("Invalid positions of a named index"))?;
             db.execute(
                 "INSERT INTO meta VALUES (?, ?)",
-                params![named(relation, index), bytes],
+                params![named(relation, &index_name(index)), bytes],
             )?;
             Ok(())
         })
@@ -590,7 +607,7 @@ pub fn index_change_floor(
         return Ok(floor);
     }
     let read = NamedIndexes::load(snapshot.db())?;
-    let Some(positions) = read.0.get(&named(relation, index)) else {
+    let Some(positions) = read.0.get(&named(relation, &index_name(index))) else {
         return Ok(u64::MAX);
     };
     Ok(floor.max(positions.get(&partition).copied().unwrap_or(0)))
