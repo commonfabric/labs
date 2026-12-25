@@ -4143,10 +4143,15 @@ impl Execution<'_> {
                     stored.fields.insert(field.0, original);
                     continue;
                 }
+                // An optional field holds what the handler wrote as `Some`.
+                let content = match &*v.value {
+                    Value::Some(content) => content,
+                    _ => v,
+                };
                 if let Value::Reference(commonfabric_core_exec::Reference::Pattern {
                     use_id,
                     bindings,
-                }) = &*v.value
+                }) = &*content.value
                 {
                     let written = run.changes.iter().any(|entry| {
                         matches!(&entry.change, Change::Set(row, f, _) if *row == k && *f == field)

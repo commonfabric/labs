@@ -732,6 +732,67 @@ async fn an_own_reference_equals_its_stored_copy() {
     assert_eq!(room.page(&["one", "two", "again"]).await, [1, 0, 1]);
 }
 
+/// An optional field stores a reference that an event brings, and a copy of one
+/// that the pattern bound itself.
+#[tokio::test]
+async fn an_optional_field_stores_a_reference() {
+    let mut room = Room::new().await;
+    let shown = "[UI]:<ul>{s.latest===undefined ? null : <s.latest/>}{s.entries.map(e=><li>{e.name}</li>)}</ul>";
+    let list = "[UI]:<ul>{s.entries.map(e=><li>{e.name}<e.kind/></li>)}</ul>";
+    let chat = changed(
+        CHAT,
+        &[
+            ("type State = {", "type State = {latest?:Kind;"),
+            (
+                "    if (name===\"now\") {",
+                "    s.latest = kind;\n    if (name===\"now\") {",
+            ),
+            (
+                "    const entry = s.entries.find(e=>e.name===name);\n    if (entry===undefined)",
+                "    if (name===\"none\") { s.latest = undefined; return; }\n    const entry = s.entries.find(e=>e.name===name);\n    if (entry===undefined)",
+            ),
+            (list, shown),
+        ],
+    );
+    let n = room.next();
+    let lock = pattern(&mut room.owner, room.space, &format!("{TYPES}{chat}"), n).await;
+    let n = room.next();
+    let chat = instance(&mut room.owner, room.space, &lock, n, &[]).await;
+    room.chat = (chat, lock);
+    let installer = room.installer(room.teams).await;
+    room.offer(installer, "one", false).await;
+    assert_eq!(room.page(&["Reds", "Blues"]).await, [1, 0]);
+    // An event that writes something else keeps the reference.
+    room.rename(chat, "one", "first").await;
+    assert_eq!(room.page(&["first", "Reds"]).await, [1, 1]);
+    room.offer(installer, "two", true).await;
+    let mut room = room.restart().await;
+    assert_eq!(room.page(&["Reds", "Blues"]).await, [0, 1]);
+    room.open("none").await;
+    assert_eq!(room.page(&["first", "Reds", "Blues"]).await, [1, 0, 0]);
+
+    let keeper = changed(
+        KEEPER,
+        &[
+            ("type State = {", "type State = {latest?:Kind;"),
+            (
+                "const open = handler<{name:string},State>(({name},s)=>{",
+                "const open = handler<{name:string},State>(({name},s)=>{\n    if (name===\"own\") { s.latest = s.entries.at(-1)?.kind; return; }",
+            ),
+            (list, shown),
+        ],
+    );
+    let n = room.next();
+    let lock = pattern(&mut room.owner, room.space, &format!("{TYPES}{keeper}"), n).await;
+    let n = room.next();
+    let team = [("team", Value::Ref(room.teams[0].1))];
+    let keeper = instance(&mut room.owner, room.space, &lock, n, &team).await;
+    room.chat = (keeper, lock);
+    room.name(keeper, "add", "one").await;
+    room.open("own").await;
+    assert_eq!(room.page(&["Reds"]).await, [1]);
+}
+
 /// An instance cannot store a reference that it reads from another instance. The
 /// number of that reference must not give it a pattern of its own.
 #[tokio::test]
