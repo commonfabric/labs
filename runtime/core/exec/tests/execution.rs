@@ -7457,7 +7457,7 @@ fn an_export_needs_an_independent_endorsement_for_this_exact_plan_and_slot() {
     let viewer = session(&labels, "reader", 0);
     let world = world(&labels);
     let identity = SpaceIdentity::new(&[42; 32]);
-    let run =
+    let tally =
         |installed: &InstalledPlan, input: &kernel::TimedLabel, labels: &mut LabelDictionary| {
             let verified = installed.verified();
             let run = Evaluator::new(
@@ -7499,7 +7499,7 @@ fn an_export_needs_an_independent_endorsement_for_this_exact_plan_and_slot() {
             labels.can_write_ids(&result.label, &labels.public()),
             Ok(false)
         );
-        let result = run(installed, &private, &mut labels);
+        let result = tally(installed, &private, &mut labels);
         assert_eq!(
             labels.can_write_ids(&result.label, &labels.public()),
             Ok(allowed)
@@ -7533,7 +7533,7 @@ fn an_export_needs_an_independent_endorsement_for_this_exact_plan_and_slot() {
         &[],
         kernel::MemoPosition::default(),
     );
-    let result = run(&installed, &shared, &mut labels);
+    let result = tally(&installed, &shared, &mut labels);
     for label in [&shared, &result.label] {
         assert_eq!(labels.can_access_id(&bob, label), Ok(true));
     }
