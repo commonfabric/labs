@@ -393,23 +393,37 @@ async fn a_refusal_on_a_branch_does_not_tell_what_the_handler_read() {
         )
         .replace("/*verbs*/", &verbs)
         .replace("/*exports*/", "writes:writes(s), skips:skips(s), ");
-    let version = save_on(&mut desk, &app, source, branch).await;
+    let version = save_on(&mut desk, &app, source.clone(), branch).await;
     let mut answers = Vec::new();
     for name in ["writes", "skips"] {
         let event = verb_of(&mut desk, &app, &version, name).await;
         for _ in 0..2 {
-            let mut reply = answered(&mut desk, &event, branch).await;
-            let Outcome::Receipt(mut answer) = reply.replies.remove(0).kind else {
-                panic!("{name}: {reply:?}")
-            };
-            assert_eq!(answer.event.take(), Some(event.client_event_id.clone()));
-            assert_eq!(answer.disposition, Disposition::Undisclosed, "{name}");
-            answers.push((answer, reply.outcomes.remove(0).kind));
+            let reply = answered(&mut desk, &event, branch).await;
+            // The reply states each answer twice, with the event that it belongs to.
+            for answer in [&reply.replies, &reply.outcomes] {
+                let Outcome::Receipt(answer) = &answer[0].kind else {
+                    panic!("{name}: {reply:?}")
+                };
+                let mut answer = answer.clone();
+                assert_eq!(answer.event.take(), Some(event.client_event_id.clone()));
+                assert_eq!(answer.disposition, Disposition::Undisclosed, "{name}");
+                answers.push(answer);
+            }
         }
     }
     for answer in &answers[1..] {
         assert_eq!(*answer, answers[0]);
     }
+    // The person who may read the text sees that only one of them was refused.
+    desk.owner = desk.server.connect(1).await;
+    let branch = desk.branch().await;
+    let version = save_on(&mut desk, &app, source, branch).await;
+    let writes = verb_of(&mut desk, &app, &version, "writes").await;
+    let reply = answered(&mut desk, &writes, branch).await;
+    assert_eq!(refused(&reply), ReasonClass::Unavailable);
+    let skips = verb_of(&mut desk, &app, &version, "skips").await;
+    let reply = answered(&mut desk, &skips, branch).await;
+    assert_eq!(result(&reply), &Value::Unit);
     desk.server.stop().await;
 }
 
