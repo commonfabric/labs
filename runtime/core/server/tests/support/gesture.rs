@@ -299,7 +299,7 @@ impl Viewer {
         let (count, hashes) = success(&reply)[8..].split_first_chunk().unwrap();
         if matches!(message, ServerMessage::First(_)) {
             let count = u32::from_le_bytes(*count) as usize;
-            self.held = hashes.as_chunks().0[..count].to_vec();
+            self.held = hashes.as_chunks::<32>().0[..count].to_vec();
         }
         let batch = self.core.tick(&timed(b"CRAB\x01".to_vec()));
         assert!(self.paint(b'T', batch).is_none());
