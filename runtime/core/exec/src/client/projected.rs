@@ -5,7 +5,10 @@
 use std::cell::OnceCell;
 
 use super::*;
-use crate::render::{ChildKey, Command, Parent, SlotRef, replaced};
+use crate::{
+    cfc,
+    render::{ChildKey, Command, Parent, SlotRef, replaced},
+};
 
 #[cfg(not(target_arch = "wasm32"))]
 fn scalar(value: &Datum) -> bool {
@@ -471,6 +474,7 @@ impl Windows {
             rows
         };
         let mut rendered: Vec<Option<usize>> = vec![None; mounts.len()];
+        let mut policies = PlanTable::new();
         'mount: for (index, m) in mounts.iter().enumerate() {
             let host_plan = if m.parent == 0 {
                 root.plan
@@ -662,7 +666,12 @@ impl Windows {
             let mut image = views::Image::new();
             views::apply(&mut image, &m.changes)?;
             let delivered = views::restore(&child, &image, labels)?;
-            let world = World::default();
+            // The delivery does not name the space of a member of another space.
+            let own = policies
+                .entry(m.plan)
+                .or_insert_with(|| cfc::PartPolicies::new(&child, &root.session, None, labels));
+            let mut world = World::default();
+            own.enter(&mut world);
             let bindings = Default::default();
             let authority = Default::default();
             let mut eval = Evaluator::new(
