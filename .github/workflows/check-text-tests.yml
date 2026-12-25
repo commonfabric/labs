@@ -1,0 +1,30 @@
+# Tests of a branch. Nothing is deployed. The branch is deleted afterwards.
+name: Check of the text index (tests only, not a release)
+
+on:
+  push:
+    branches: [claude/check-lost-pages]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-lost-pages
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test
+        working-directory: runtime/core
+        run: |
+          set +e; failed=0
+          (git fetch -q --depth 1 origin 2ac144284152b1b5c2c8e90b229cb72cc335016e && git show 2ac144284152b1b5c2c8e90b229cb72cc335016e:runtime/core/store/src/binding/mod.rs > store/src/binding/mod.rs && perl -0pi -e 's/(            \/\/ Its connection still has the lost pages in memory.\n)/            scattered(\&dir.path().join("other")).db.batch("PRAGMA shrink_memory").unwrap();\n$1/' store/src/binding/mod.rs && git diff 2ac144284152b1b5c2c8e90b229cb72cc335016e -- store/src/binding/mod.rs; cargo test --locked -p commonfabric-core-store --features test-support --lib binding::tests::t_store_33_after_a_failed_copy_the_whole_log_counts_again 2>&1 | tee old.txt; git checkout -q HEAD -- store/src/binding/mod.rs; grep -q 'right: 50' old.txt) || failed=1
+          for i in 1 2 3 4; do cargo test --locked -p commonfabric-core-store --features test-support --lib --no-fail-fast || exit 1; done || failed=1
+          cargo clippy --locked -p commonfabric-core-store --all-targets --features test-support -- -D warnings || failed=1
+          exit $failed
