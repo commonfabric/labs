@@ -119,9 +119,14 @@ cross-space queries (D51).
   updated without $B_2$.
 - **XSPACE-59.** Multi-hop derived reads across spaces are bounded by
   `MAX_DERIVATION_HOPS`, fixed at `16`. Adding or retargeting a derived
-  dependency edge that creates a cycle or exceeds `16` hops marks that
-  foreign input `Unavailable` with reason `Error` (VIEW-79, VIEW-80) at
-  once, without recursion or waiting. The same number limits how many
+  dependency edge that creates a cycle of instances or exceeds `16` hops
+  marks that foreign input `Unavailable` with reason `Error` (VIEW-79,
+  VIEW-80) at once, without recursion or waiting. An edge back into a space
+  that waits for the read, to an instance that is not on the path, is no
+  cycle: it reads the rows that the space has open, also those of its running
+  event. No result of such a read is kept for another reader. An edge back
+  that comes from another server (XSPACE-62), or that starts from a page with
+  a collaborative text editor, still ends like a cycle. The same number limits how many
   instances and sub-patterns one read has open inside each other, below its
   page or below an instance that its event names. Each of them counts as one,
   whether the read draws it or takes a value from it, and whether it is in the
