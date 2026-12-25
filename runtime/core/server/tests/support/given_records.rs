@@ -96,8 +96,7 @@ async fn a_part_follows_a_wished_record_that_its_viewer_may_read() {
         let view = lock.views.active["entry#Page.[UI]"];
         let sent = open_view(&mut socket, subscription(app.0, app.1, view)).await;
         let sent = sent.encode().unwrap();
-        let sends = sent.windows(7).any(|bytes| bytes == b"private");
-        assert_eq!(sends, reads, "{signer}");
+        assert_eq!(paints(&sent, "private"), reads, "{signer}");
 
         let socket = socket::authenticate_url(url, signer).await;
         let (tab, shown) = Tab::show(socket, "Page", app, &lock).await;
