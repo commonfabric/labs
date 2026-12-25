@@ -55,7 +55,8 @@ pub struct Worlds {
 
 // Keep only decoded storage rows. Every read still seeks the live prefix,
 // checks visibility and references, and builds a disposable execution world.
-// These relations are in inspected, so edits rebuild the owning projection.
+// These relations are in inspected, so edits rebuild the owning projection. One
+// that has since loaded such a relation as a whole no longer reads these rows.
 #[derive(Default)]
 pub(super) struct PageRows {
     rows: BTreeMap<StoredKey, image::Row>,
