@@ -921,10 +921,14 @@ impl Read<'_> {
                         })
                 })
             {
-                let wish = counters
+                // Another wish of the view can be the one that waits. What the
+                // view lacks is known only once every home can be read.
+                let waits = counters
                     .refused_wish
-                    .and_then(|id| plan.inputs.get(&id)?.wish.as_ref());
-                let waits = wish.is_some_and(|wish| world.wishes.waits(wish, &session));
+                    .iter()
+                    .chain(&demand.wishes)
+                    .filter_map(|id| plan.inputs.get(id)?.wish.as_ref())
+                    .any(|wish| world.wishes.waits(wish, &session));
                 return Err(Box::new(roots::WishRefused { waits }));
             }
             if matches!(

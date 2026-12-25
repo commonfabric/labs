@@ -1817,7 +1817,14 @@ impl Live {
                 let receipt = self
                     .core
                     .branch_receipt(actor, id, target, &m.client_event_id);
-                receipt.is_ok_and(|receipt| receipt.is_some())
+                match receipt {
+                    Ok(receipt) => receipt.is_some(),
+                    Err(AdminError::Store(e) | AdminError::History(HistoryError::Store(e))) => {
+                        return Err(e.into());
+                    }
+                    // A branch that this person cannot use holds no outcome.
+                    Err(_) => false,
+                }
             }
             None => {
                 let store = self.core.store();
