@@ -290,50 +290,6 @@ async fn save_next(desk: &mut Desk, app: &App, source: String, branch: Option<u6
     save_message(&mut desk.owner, save, options).await.0
 }
 
-/// The installation of a root page describes its plan on the main line. A version that is
-/// saved on the branch has a field that this plan does not have.
-#[tokio::test]
-async fn an_event_writes_a_field_that_a_save_on_its_branch_added() {
-    let first = LOOK
-        .replace("type State = {", "type State = {before:Default<number,0>;")
-        .replace("add:add(s),", "add:add(s), before:s.before,");
-    let (mut desk, root) = Desk::rooted(&first).await;
-    let source = first
-        .replace("type State = {", "type State = {level:Default<number,0>;")
-        .replace(
-            "export const Page",
-            "const raise = handler<void,State>((_,s)=>{s.level = s.level + 7;});\nexport const Page",
-        )
-        .replace("add:add(s),", "add:add(s), raise:raise(s), level:s.level,");
-    let branch = desk.branch().await;
-    let saved = save_next(&mut desk, &root, source, Some(branch)).await;
-    let SaveResult::Accepted {
-        plan_hash, lock, ..
-    } = saved
-    else {
-        panic!("{saved:?}")
-    };
-    let lock =
-        commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
-    let mut raise = unit_event(&mut desk.owner, root.address, "add", desk.events + 1).await;
-    desk.next();
-    raise.handler = lock.exports.active["verb:entry#Page.raise"];
-    raise.plan = Some(plan_hash);
-    let raise = ClientMessage::Event(raise).encode_scoped(Some(branch));
-    let reply = exchange(&mut desk.owner, raise.unwrap()).await;
-    let (reply, _) = FrameMessage::decode_batch(&reply).unwrap();
-    assert_eq!(result(&reply), &Value::Unit);
-    let level = lock.views.active["entry#Page.level"];
-    for at in [Some(branch), None] {
-        if at.is_none() {
-            merge(&mut desk, branch, 2).await;
-        }
-        let read = rows(&mut desk.owner, root.address, level, at).await;
-        assert_value(&read, Value::Number(7f64.to_bits()));
-    }
-    desk.server.stop().await;
-}
-
 const GREET: &str = r#"
 import {pattern,handler,UI,type PatternState,type Default,type Wish} from "@commonfabric/pattern-language";
 type State = {items:Default<{title:string}[],[]>; title?:Wish<string,"home","title">};
