@@ -509,7 +509,11 @@ to enter on a device, and IDENT-10 alone would let them link none.
   The space instance of a home space has a verb `record-delegation` and a
   view `delegations`, readable by the person, and a client this repository
   ships records each delegation it issues, so a person can list devices
-  and agents and revoke one.
+  and agents and revoke one. The verb answers `rejected` with class `guard`
+  if the home already records a delegation with that identifier, and leaves no
+  record ([CALL-14](20-invocation-and-outcomes.md)). A client that lost the
+  answer to this verb looks for the delegation in the view before it sends it
+  again.
 - **IDENT-20.** The server checks a chain when a session opens and at each
   use of what it conveys (SERVER-15): when an event is admitted, when it
   commits, and when a read or a subscription is evaluated. A use after
@@ -519,7 +523,11 @@ to enter on a device, and IDENT-10 alone would let them link none.
   holds receives `closing`
   ([CONN-17](17-connection-and-compatibility.md#ending-a-session)) with
   the reason `authority`, and its events in the queue are refused with
-  class `policy`.
+  class `policy`. This ends what the session sends, and not what the server
+  has accepted from it. Work that a committed event of a person's own device
+  left waiting, such as a run of an agent, belongs to the person. It starts
+  later with the access that the person has then, also if the device was
+  removed in between.
 - **IDENT-21.** A server that does not hold the issuer's home space reads
   its revocations through a mirror under a lease
   ([XSPACE-17](12-across-spaces-and-servers.md)). A revocation takes
