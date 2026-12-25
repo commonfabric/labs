@@ -54,24 +54,6 @@
   },
   {
     "pulls": [
-      11186,
-      11223
-    ],
-    "kinds": [
-      "previous deployment",
-      "rust 1/3",
-      "rust 2/3",
-      "rust 3/3",
-      "clippy",
-      "counter-check"
-    ],
-    "previous": [
-      "1ffe924d56"
-    ],
-    "counter": "later_check.sh"
-  },
-  {
-    "pulls": [
       11188
     ],
     "kinds": [
@@ -82,6 +64,16 @@
     "previous": [
       "57846c0882",
       "89ba795313"
+    ]
+  },
+  {
+    "pulls": [
+      11223
+    ],
+    "kinds": [
+      "rust 1/2",
+      "rust 2/2",
+      "clippy"
     ]
   },
   {

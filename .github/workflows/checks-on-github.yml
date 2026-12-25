@@ -197,6 +197,20 @@ jobs:
           exec deno run -A --no-check --unstable-lazy-dynamic-imports \
             --config deno.jsonc "$CHECKS/tests.ts" typescript "$MAIN" 2400
 
+      # A tree that does not compile gives its place to the next one.
+      - name: 🏗️ Compile every crate
+        if: startsWith(matrix.entry.kind, 'rust ') || matrix.entry.kind == 'counter-check'
+        timeout-minutes: *build-timeout
+        working-directory: runtime/core
+        run: |
+          cargo check --locked --workspace --all-targets 2>&1 | tee "$RUNNER_TEMP/compile.log"
+          if grep -qE '^error\[E' "$RUNNER_TEMP/compile.log"; then
+            { echo "**Nothing ran: this tree does not compile.**"; echo '```text'
+              grep -E -A6 '^error' "$RUNNER_TEMP/compile.log" | head -60; echo '```'; } |
+              tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
       - name: 🧪 Run the Rust tests of the changed crates and their users
         id: rust
         if: startsWith(matrix.entry.kind, 'rust ')
