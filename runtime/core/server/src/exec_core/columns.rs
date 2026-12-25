@@ -120,14 +120,13 @@ const ABSENT: Stored = Stored::Union(u32::MAX, None);
 
 /// Encodes a value that a person or a session gives to a scoped field.
 pub(crate) fn encode(plan: &ExecutablePlan, field: &FieldDef, value: &Datum) -> Encoded<Stored> {
-    // Every presence field is optional. No room shows the one of a row to other
-    // sessions, so without a default nobody can give it a value.
-    let optional = field.ty.optional && field.storage != StorageClass::Presence;
-    // Others could read neither a value nor the absence of one.
-    if field.default.is_none() && !optional {
+    // No room shows the presence field of a row to other sessions, so without a
+    // default nobody can give it a value.
+    let presence = field.storage == StorageClass::Presence;
+    if presence && field.default.is_none() {
         return Err(commonfabric_core_exec::Refusal::Refused);
     }
-    if optional && matches!(*value.value, Value::Undefined) {
+    if !presence && field.ty.optional && matches!(*value.value, Value::Undefined) {
         return Ok(ABSENT);
     }
     client::encode_field(plan, field.ty.ty, value)
@@ -163,16 +162,17 @@ pub(crate) fn put(
     labels.insert(field.0, label);
 }
 
-/// Writes the default of a scoped field into the shared row. A stored plan can
-/// require a value and declare no default. The row then keeps the value that it
-/// has, with its label. No reader receives that value.
+/// Writes the default of a scoped field into the shared row. If the field requires
+/// a value and declares no default, a row keeps the value that it got before the
+/// field had this scope. No reader receives that value.
 pub(crate) fn share(
     (field, def): (FieldId, &FieldDef),
     (fields, labels): (&mut BTreeMap<u32, Stored>, &mut BTreeMap<u32, u32>),
     default: Stored,
     existence: u32,
 ) {
-    if default != ABSENT || def.ty.optional {
+    let kept = default == ABSENT && !def.ty.optional && fields.contains_key(&field.0);
+    if !kept {
         put(fields, labels, field, default, existence);
     }
 }

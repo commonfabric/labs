@@ -81,12 +81,12 @@ export const Page = pattern((s:PatternState<State>)=>({
 }));
 "#;
 
-/// No field with a scope has a default, so the shared row holds none of them. The
-/// person and the session remove one value each.
+/// No field with a scope has a default, so the shared row holds none of them, not
+/// even the required ones. The person and the session remove one value each.
 const OPTIONAL: &str = r#"
 import {pattern,handler,type PatternState,type Default,type PerUser,type PerSession,UI} from "@commonfabric/pattern-language";
 type Item = {name:string;selected?:PerUser<boolean>;open?:PerSession<boolean>;
-  note?:PerUser<string>;draft?:PerSession<string>;old?:PerUser<string>;gone?:PerSession<string>};
+  note:PerUser<string>;draft:PerSession<string>;old?:PerUser<string>;gone?:PerSession<string>};
 type State = {title:string;items:Default<Item[],[]>};
 const change = handler<{},State>((_,s)=>{
   s.items.push({name:"item",note:"private",draft:"private",old:"private",gone:"private"});
@@ -114,7 +114,8 @@ async fn a_new_row_keeps_the_scoped_fields_that_its_creator_gave() -> HostResult
 }
 
 #[tokio::test]
-async fn an_optional_scoped_field_of_a_row_is_stored_without_a_shared_value() -> HostResult<()> {
+async fn a_scoped_field_of_a_row_without_a_default_is_stored_without_a_shared_value()
+-> HostResult<()> {
     exercise(OPTIONAL, false).await
 }
 

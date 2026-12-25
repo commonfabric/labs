@@ -526,7 +526,7 @@ pub(crate) fn build(
                 .insert(key.clone(), HandlerId(l.lock.handlers.active[name]));
         }
         let declared = Span::new(origin.1, origin.1);
-        l.schema(&root, rows)
+        l.schema(&root, &origin, rows)
             .map_err(|error| l.locate(&origin.0, declared, error))?;
         if let Some(attr) = l.graph.facts.record_policies.get(&origin).cloned() {
             if !handlers.is_empty() {

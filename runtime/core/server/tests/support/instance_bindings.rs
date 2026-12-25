@@ -1588,11 +1588,11 @@ export const Page = pattern((s:PatternState<State>)=>({
     server.stop().await;
 }
 
-/// The compiler refuses a required personal field without a default, but a stored
-/// plan can have one. Its page opens with rows, and an event is refused only if
-/// it gives the field a value.
+/// Each person has their own value of a required field. A person without one sees
+/// the rest of the row, whether the field never had a default or lost it in an
+/// update.
 #[tokio::test]
-async fn an_installed_plan_with_no_default_for_a_required_scoped_field_still_runs() {
+async fn a_required_scoped_field_of_a_row_needs_no_default() {
     // Today a child shows nothing while one of its required inputs is unavailable.
     let parts = [
         ("{s.items.map(item=><p>{item.title}{item.tag}</p>)}", 1),
@@ -1602,79 +1602,76 @@ async fn an_installed_plan_with_no_default_for_a_required_scoped_field_still_run
         ),
     ];
     for (part, titles) in parts {
-        installed_without_a_default(part, titles).await;
+        for had_default in [false, true] {
+            required_without_a_default(part, titles, had_default).await;
+        }
     }
 }
 
-/// `titles` counts the titles that a person without a value sees.
-async fn installed_without_a_default(part: &str, titles: usize) {
-    use commonfabric_core_server::source::other_compiler;
+/// `titles` counts the titles of a row that a person without a value sees.
+async fn required_without_a_default(part: &str, titles: usize, had_default: bool) {
     let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(dir.path(), 99).await;
+    let mut server = Server::start(dir.path(), 99).await;
     let (mut owner, target) = setup(&server).await;
-    let grant = SpaceVerb::Grant(person(2), Role::Reader);
+    let grant = SpaceVerb::Grant(person(2), Role::Writer);
     commit(&mut owner, target, 10, grant).await;
-    let source = &r#"
+    let source = r#"
 import {pattern,handler,type PatternState,type Default,type PerUser,UI} from "@commonfabric/pattern-language";
-type Item = {title:string;tag:PerUser<Default<string,"none">>};
+type Item = {title:string;tag:PerUser<string>};
 type State = {items:Default<Item[],[]>};
 const add = handler<void,State>((_,s)=>{s.items.push({title:"first",tag:"given"});});
 const mark = handler<void,State>((_,s)=>{for(const item of s.items) item.tag="changed";});
 const rename = handler<void,State>((_,s)=>{for(const item of s.items) item.title="second";});
+const copy = handler<void,State>((_,s)=>{for(const item of s.items) item.title=item.tag;});
 const Line = pattern((s:PatternState<{title:string;tag:string}>)=>({[UI]:<p>{s.title}{s.tag}</p>}));
 export const Page = pattern((s:PatternState<State>)=>({
-    add:add(s), mark:mark(s), rename:rename(s), items:s.items,
+    add:add(s), mark:mark(s), rename:rename(s), copy:copy(s), items:s.items,
     [UI]: <div>PART</div>
 }));
-export default Page;
 "#
     .replace("PART", part);
-    let lineage = [43; 32];
-    let page = save_lineage(&mut owner, target, source, 1, Some(lineage)).await;
+    let first = if had_default {
+        source.replace("PerUser<string>", r#"PerUser<Default<string,"none">>"#)
+    } else {
+        source.clone()
+    };
+    let mut page = pattern(&mut owner, target, &first, 1).await;
     let app = instance(&mut owner, target, &page, 2, &[]).await;
     invoke_unit(&mut owner, app, "add", 3).await;
+    if had_default {
+        let saved = upgrade(&mut owner, target, &source, &page, 4, 1).await;
+        let SaveResult::Accepted { lock, .. } = saved else {
+            panic!("{saved:?}")
+        };
+        page = PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+    }
 
-    let name = hex::encode(lineage);
-    other_compiler::select(&name, "earlier", |plan| {
-        let columns: Vec<_> = plan.interface.field_scopes.keys().cloned().collect();
-        assert_eq!(columns.len(), 1);
-        for column in columns {
-            let relation = plan.relations.get_mut(&column.relation).unwrap();
-            let field = relation.fields.get_mut(&column.field).unwrap();
-            assert!(field.default.take().is_some());
-        }
-    });
-    let update = SourceMessage::SavePattern {
-        request_id: 4,
-        space: target.0.to_vec(),
-        expected_plan_hash: None,
-        lock_mode: LockMode::Update,
-        bundle: SourceBundle {
-            entry: "main.tsx".into(),
-            modules: [("main.tsx".into(), source.into())].into(),
-            lock: Some(page.to_json().unwrap().into_bytes()),
-        },
-    };
-    let expected = options(4, Condition::ExpectedRevision(1));
-    let (saved, _) = save_message(&mut owner, update, expected).await;
-    assert!(matches!(saved, SaveResult::Accepted { .. }), "{saved:?}");
-    other_compiler::clear(&name);
-
-    let paint = async |viewer| {
+    let paint = async |server: &Server, viewer| {
         let tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), viewer).await;
         let (_, render) = Tab::show(tab, part, app, &page).await;
-        ["first", "second", "given", "none"].map(|text| times(&render, text))
+        ["first", "second", "given", "changed", "none"].map(|text| times(&render, text))
     };
-    assert_eq!(paint(1).await, [1, 0, 1, 0]);
-    assert_eq!(paint(2).await, [titles, 0, 0, 0], "{part}");
-    for (name, nonce) in [("add", 5), ("mark", 6)] {
-        let event = unit_event(&mut owner, app, name, nonce).await;
-        let reply = invoke(&mut owner, event).await;
-        let policy = Some(ReasonClass::Policy);
-        assert_eq!(refused(&reply.replies[0].kind), policy, "{name}");
+    assert_eq!(paint(&server, 1).await, [1, 0, 1, 0, 0]);
+    assert_eq!(paint(&server, 2).await, [titles, 0, 0, 0, 0], "{part}");
+    for (name, nonce) in [("add", 5), ("mark", 6), ("rename", 7)] {
+        invoke_unit(&mut owner, app, name, nonce).await;
     }
-    invoke_unit(&mut owner, app, "rename", 7).await;
-    assert_eq!(paint(1).await, [0, 1, 1, 0]);
+    assert_eq!(paint(&server, 1).await, [0, 2, 0, 2, 0]);
+    assert_eq!(paint(&server, 2).await, [0, 2 * titles, 0, 0, 0], "{part}");
+
+    server.stop().await;
+    server = Server::start(dir.path(), 99).await;
+    assert_eq!(paint(&server, 1).await, [0, 2, 0, 2, 0]);
+    assert_eq!(paint(&server, 2).await, [0, 2 * titles, 0, 0, 0], "{part}");
+    // An event that reads the value of a person who has none has nothing to store.
+    let mut other = server.connect(2).await;
+    let event = unit_event(&mut other, app, "copy", 8).await;
+    let reply = invoke(&mut other, event).await;
+    assert!(refused(&reply.replies[0].kind).is_some(), "{reply:?}");
+    invoke_unit(&mut other, app, "mark", 9).await;
+    assert_eq!(paint(&server, 2).await, [0, 2, 0, 2, 0]);
+    invoke_unit(&mut other, app, "copy", 10).await;
+    assert_eq!(paint(&server, 1).await, [0, 0, 0, 4, 0]);
     server.stop().await;
 }
 
