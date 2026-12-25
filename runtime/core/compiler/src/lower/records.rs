@@ -240,6 +240,8 @@ impl<'a> Lower<'a, '_> {
                 .ok_or_else(|| f.fail("expected a record"))?;
             let hidden = self.hidden_fields(source.ty, given);
             self.spread(f, &mut fields, (&source, given, &hidden), ty, c.span)?;
+            self.copies(f, source.ty, ty, |_| true)
+                .map_err(|error| self.locate(&f.file, c.span, error))?;
         }
         self.record_of(f, ty, fields)
     }

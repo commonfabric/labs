@@ -104,6 +104,22 @@ fn a_call_can_leave_out_the_last_arguments_that_admit_undefined() {
             "const row: Row = { size: 1, note: t }; const list: { size: number }[] = []; \
              list.push({ ...row }); s.size = list.length;",
         ),
+        // A helper returns more than its type says, and nothing reads it later.
+        (
+            "type Row = { size: number; note?: string }; \
+             const strip = (r: { size: number }) => ({ ...r, up: r.size + 1 });",
+            "const row: Row = { size: 1, note: t }; const box = { best: strip(row) }; \
+             const out: { size: number; up: number }[] = []; out.push(strip(row)); \
+             let best = strip({ size: 0 }); best = strip(row); \
+             const top = [row].map((r) => strip(r)).reduce((m, x) => x.up > m.up ? x : m, { size: 0, up: 0 }); \
+             s.size = box.best.up + out.length + best.up + top.up; s.text = JSON.stringify(strip(row));",
+        ),
+        // The later field decides, whatever the first record has lost.
+        (
+            "type Row = { size: number; note?: string }; const note = (row: Row) => row.note ?? \"\";",
+            "const row: Row = { size: 1, note: t }; const list: { size: number }[] = []; \
+             list.push({ ...row }); s.text = list.map((a) => note({ ...a, note: \"z\" })).join();",
+        ),
         // A guard leaves one case of a tagged union.
         (
             "type Round = { kind: \"round\"; r: number }; type Named = { kind: \"named\"; name: string }; \
@@ -253,9 +269,54 @@ fn a_call_or_a_default_that_cannot_work_says_why() {
             "const list = [{ size: 1 }]; s.text = notes(list);",
             "made without the field `note`",
         ),
+        (
+            "const name = (t: string, size: number | undefined, unit?: string) => `${t}${size ?? 0}${unit ?? \"\"}`;",
+            "s.text = name(t);",
+            "no `?` and no default",
+        ),
     ] {
         let found = problem(declarations, body);
         assert!(found.message.contains(reason), "{body}: {found:?}");
+    }
+    // A list whose records have lost a field, read through copies of them.
+    for read in [
+        "list.map((a) => ({ ...a, done: true })).map(note)",
+        "list.map(tint)",
+        "list.map((a) => { const b = { ...a }; return { ...b, n: 1 }; }).map(note)",
+        "list.map((a) => note({ note: \"z\", ...a }))",
+    ] {
+        let declarations = "type Row = { size: number; note?: string }; \
+             const note = (row: Row) => row.note ?? \"none\"; \
+             const tint = (b: { size: number; color?: string }) => note(b);";
+        let start = "const row: Row = { size: 1, note: t }; const list: { size: number }[] = [];";
+        for (first, last) in [
+            ("list.push({ ...row });", ""),
+            ("", "list.push({ ...row });"),
+        ] {
+            let body = format!("{start} {first} s.text = {read}.join(); {last}");
+            let found = problem(declarations, &body);
+            assert!(
+                found.message.contains("the field `note`"),
+                "{body}: {found:?}"
+            );
+        }
+    }
+    // TypeScript names no field that one of the two records leaves out.
+    for joined in [
+        "[{ a: plain }, { a: row }].map((x) => x.a.note)",
+        "[{ a: row }, { a: plain }].map((x) => x.a.note)",
+        "[(i > 1 ? { a: plain } : { a: row }).a.note]",
+        "[pick(i > 1).a.note]",
+    ] {
+        let declarations = "type Row = { size: number; note?: string }; \
+             const pick = (first: boolean) => { \
+               const row: Row = { size: 1, note: \"n\" }; const plain = { size: 2 }; \
+               if (first) return { a: plain }; return { a: row }; };";
+        let body = format!(
+            "const row: Row = {{ size: 1, note: t }}; const plain = {{ size: 2 }}; \
+             s.text = {joined}.map((x) => x ?? \"\").join();"
+        );
+        problem(declarations, &body);
     }
     for (parameters, reason) in [
         (

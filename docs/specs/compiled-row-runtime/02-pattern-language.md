@@ -550,9 +550,8 @@ ends.
   covers the rest of the pass, the passes after it, and the statements after
   the loop. A handler returns a value only in its last statement. A parameter
   of a helper can be optional, as in `note?: string`, or have a default value,
-  as in `width = 3`. A call can leave out the last arguments whose types admit
-  `undefined`. That includes a parameter `note: string | undefined`, for which
-  TypeScript asks for an argument. A default value stands for `undefined` and
+  as in `width = 3`. A call can leave out the last arguments whose
+  parameters have a `?` or a default value. A default value stands for `undefined` and
   not for `null`. It is computed at each call that leaves the argument out or
   passes `undefined`. It can use the parameters before it, and what it reads,
   writes and calls belongs to the function. A record can leave out the
@@ -561,11 +560,13 @@ ends.
   value can also have fields that its type lacks. An argument keeps them, and
   so do a constant, the result of a function, and the values of `?:`, `??`,
   `||` and a list literal whose type is not declared. A spread and a rest
-  pattern copy them. Where a declared type has no place for such a field, the
-  compiler refuses the record. A spread into such a type is accepted as long
-  as the module reads no record of this type through one that has the field,
-  since the value would seem to lack it. `Object.keys`, `Object.values` and
-  `Object.entries` give only the fields that the type names. A field that a
+  pattern copy them. Where a declared type has no place for a field
+  that the type of the value names, the compiler refuses the record. In a
+  spread, or where neither type names the field, the copy leaves it out. The
+  compiler then refuses to read the copy, or any copy of the copy, through a
+  type that names the field, since the value would seem to lack it.
+  `Object.keys`, `Object.values`, `Object.entries` and `JSON.stringify` give
+  only the fields that the type names. A field that a
   handler takes from its event, or that a callback takes from a row, can have
   a default value too, as in `({ title, size = 1 }) => ...`. A default for the
   whole event is refused, because a handler always gets one. A default for a

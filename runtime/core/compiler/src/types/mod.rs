@@ -1095,6 +1095,27 @@ pub(crate) fn check<'a>(
     }
     Ok(c.facts)
 }
+/// Whether `all` names a field, at any depth, that `some` leaves out. One of the
+/// two types is assignable to the other.
+fn leaves_out(some: &Ty, all: &Ty) -> bool {
+    let (some, all) = (some.present(), all.present());
+    match (&some, &all) {
+        (T::Row(..), T::Row(..)) => false,
+        (T::Array(some, _), T::Array(all, _)) => leaves_out(some, all),
+        (T::Tuple(some), T::Tuple(all)) => some
+            .iter()
+            .zip(all.iter())
+            .any(|(some, all)| leaves_out(some, all)),
+        (T::Record(some) | T::Row(_, some), T::Record(all) | T::Row(_, all)) => {
+            all.iter().any(|(name, field)| {
+                some.get(name)
+                    .is_none_or(|own| leaves_out(&own.ty, &field.ty))
+            })
+        }
+        _ => false,
+    }
+}
+
 /// Whether `e` writes a record.
 fn is_literal(e: &Expression) -> bool {
     matches!(e.get_inner_expression(), Expression::ObjectExpression(_))
@@ -1497,10 +1518,18 @@ impl<'a> Checker<'a, '_> {
                 return Ok(if absent { ty.optional() } else { ty });
             }
         }
-        if self.assignable(&a, &b)? {
+        // TypeScript reads no field through the joined type that one of the two
+        // leaves out.
+        let given = |some: &Ty, all: &Ty, written: bool| {
+            written
+                && matches!((some, all), (T::Record(some), T::Record(all)) if all.iter().all(|(name, field)| {
+                    some.get(name).is_none_or(|own| !leaves_out(&own.ty, &field.ty))
+                }))
+        };
+        if self.assignable(&a, &b)? && (!leaves_out(&a, &b) || given(&x, &y, wrote_a)) {
             return Ok(b);
         }
-        if self.assignable(&b, &a)? {
+        if self.assignable(&b, &a)? && (!leaves_out(&b, &a) || given(&y, &x, wrote_b)) {
             return Ok(a);
         }
         if a == T::Undefined {

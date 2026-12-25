@@ -158,9 +158,17 @@ export default pattern((state: PatternState<State>) => ({
 }));
 ```
 
-A default stands for `undefined` and not for `null`. A field of the state has
-its default in the state type, as in `Default<number, 0>`. A default for a whole
-event or for a whole value in a `toSorted` comparator is refused.
+A default stands for `undefined` and not for `null`. It can use the parameters
+before it, as in `(width: number, height = width)`. A parameter without `?` and
+without a default always needs an argument. A field of the state has its default
+in the state type, as in `Default<number, 0>`. A default for a whole event or
+for a whole value in a `toSorted` comparator is refused.
+
+A record can leave out the optional fields of the type that a function reads:
+`{ title: "Flour" }` is an `Item`. If a record has a field that the expected type
+does not name, the compiler may say that it "also has the field". Add that field
+to the type with a `?`, as in `size?: number`, or write a record with only the
+fields of the type, as in `{ title: item.title }`.
 
 ## Write a loop
 

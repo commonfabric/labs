@@ -456,10 +456,14 @@ impl<'a> Lower<'a, '_> {
         self.graph
             .budget
             .charge(&f.file, wanted.len() * (64 + held.len()))?;
-        if let Some(name) = held.iter().find(|name| !wanted.contains(name)) {
-            return Err(f.fail(&extra_field(name)));
-        }
         let given = checked.and_then(Ty::fields).cloned();
+        for name in held.iter().filter(|name| !wanted.contains(name)) {
+            // The author's type for `v` does not say that it has the field.
+            if given.as_ref().is_none_or(|given| given.contains_key(name)) {
+                return Err(f.fail(&extra_field(name)));
+            }
+            self.lose(f, ty, name)?;
+        }
         let mut values = vec![];
         for (index, name) in (0..).zip(&wanted) {
             let want = self.read_type(&fields[&index]);
@@ -467,11 +471,6 @@ impl<'a> Lower<'a, '_> {
                 if !matches!(self.plan.types[want.0 as usize], TypeDef::Optional { .. }) {
                     return Ok(None);
                 }
-                let field = (v.ty, name.clone());
-                if self.dropped.contains(&field) {
-                    return Err(f.fail(&lost_field(name)));
-                }
-                self.filled.insert(field);
                 continue;
             }
             let value = self.member(f, v.clone(), name, Span::default())?;
@@ -482,11 +481,71 @@ impl<'a> Lower<'a, '_> {
                 self.convert_checked_value(f, value, want, checked.as_ref())?,
             ));
         }
+        self.copies(f, v.ty, ty, |_| true)?;
         // What decided that `v` exists also decides that its copy does, which
         // can have no field of `v`.
         let mut record = self.record_of(f, ty, values)?;
         record.trace.extend(v.trace.iter().cloned());
         Ok(Some(record))
+    }
+
+    /// Notes that a value of the record type `from` was copied into the type
+    /// `to`, which can name more fields. Refuses such a field if a value of
+    /// `from` can have lost it. `stays` says which fields the copy decides.
+    pub(super) fn copies(
+        &mut self,
+        f: &Frame,
+        from: TypeId,
+        to: TypeId,
+        stays: impl Fn(&String) -> bool,
+    ) -> Result<()> {
+        let from = self.payload(from);
+        if from == to || self.built_in(from) {
+            return Ok(());
+        }
+        let (Some(held), Some(wanted)) = (self.names.get(&from), self.names.get(&to)) else {
+            return Ok(());
+        };
+        self.graph
+            .budget
+            .charge(&f.file, wanted.len() * (64 + held.len()))?;
+        let absent = wanted.iter().filter(|name| !held.contains(name));
+        let absent: Vec<_> = absent.filter(|name| stays(name)).cloned().collect();
+        for name in absent {
+            let field = (from, name);
+            if self.dropped.contains(&field) {
+                return Err(f.fail(&lost_field(&field.1)));
+            }
+            self.filled.insert(field);
+        }
+        if self.copied_into.entry(from).or_default().insert(to) {
+            let lost = self.dropped.range((from, String::new())..);
+            let lost = lost.take_while(|(ty, _)| *ty == from);
+            let lost: Vec<_> = lost.map(|(_, name)| name.clone()).collect();
+            for name in lost {
+                self.lose(f, to, &name)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Notes that a value of the record type `ty`, which does not name the field
+    /// `name`, has lost it, and so has each copy of the value.
+    fn lose(&mut self, f: &Frame, ty: TypeId, name: &str) -> Result<()> {
+        let mut types = vec![ty];
+        while let Some(ty) = types.pop() {
+            self.graph.budget.charge(&f.file, 64)?;
+            let field = (ty, name.to_owned());
+            if self.names[&ty].contains(&field.1) || self.dropped.contains(&field) {
+                continue;
+            }
+            if self.filled.contains(&field) {
+                return Err(f.fail(&extra_field(name)));
+            }
+            self.dropped.insert(field);
+            types.extend(self.copied_into.get(&ty).into_iter().flatten());
+        }
+        Ok(())
     }
 
     /// The case of the tagged union `ty` that a record of type `checked` is.
@@ -1595,6 +1654,8 @@ impl<'a> Lower<'a, '_> {
                 let ty = self.with_fields(&f.file, ty, v.ty, &taken)?;
                 let mut fields = vec![];
                 self.spread(f, &mut fields, (&v, given, &hidden), ty, rest.span)?;
+                self.copies(f, v.ty, ty, |name| !taken.contains(name))
+                    .map_err(|error| self.locate(&f.file, rest.span, error))?;
                 let rest_of = self.record_of(f, ty, fields)?;
                 self.bind_value(f, &rest.argument, rest_of)
             }
@@ -1696,11 +1757,8 @@ impl<'a> Lower<'a, '_> {
             if names.contains(name) {
                 continue;
             }
-            let field = (ty, name.clone());
-            if self.filled.contains(&field) {
-                return Err(self.locate(&f.file, span, f.fail(&extra_field(name))));
-            }
-            self.dropped.insert(field);
+            self.lose(f, ty, name)
+                .map_err(|error| self.locate(&f.file, span, error))?;
         }
         for (index, name) in names.iter().enumerate() {
             let checked = given.get(name).map(|field| &field.ty);
@@ -1933,8 +1991,10 @@ impl<'a> Lower<'a, '_> {
                             let mut hidden = self.hidden_fields(source.ty, &given);
                             hidden.retain(stays);
                             given.retain(|name, _| stays(name));
-                            let source = (&source, &given, hidden.as_slice());
-                            self.spread(f, &mut values, source, ty, spread.span)?;
+                            let fields = (&source, &given, hidden.as_slice());
+                            self.spread(f, &mut values, fields, ty, spread.span)?;
+                            self.copies(f, source.ty, ty, stays)
+                                .map_err(|error| self.locate(&f.file, spread.span, error))?;
                             continue;
                         }
                     };

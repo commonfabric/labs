@@ -369,6 +369,7 @@ impl<'a> Checker<'a, '_> {
                     .get(args.len()..)
                     .is_some_and(|rest| rest.iter().all(|p| matches!(p, T::Optional(_)))) =>
             {
+                self.leaves_out_optional(call, args.len(), s)?;
                 for (p, x) in ps.iter().zip(args) {
                     self.checked(x, p)?;
                 }
@@ -435,6 +436,41 @@ impl<'a> Checker<'a, '_> {
             _ => Err(self.error(s, "the target of the call is not callable")),
         }
     }
+    /// Refuses a call that leaves out a parameter without `?` and without a
+    /// default, also if its type admits `undefined`, as TypeScript does.
+    fn leaves_out_optional(
+        &self,
+        call: &'a CallExpression<'a>,
+        given: usize,
+        s: Span,
+    ) -> Result<()> {
+        let Expression::Identifier(id) = call.callee.get_inner_expression() else {
+            return Ok(());
+        };
+        let Some(Origin::Local(file, symbol)) = self.origin(id) else {
+            return Ok(());
+        };
+        let parameters = match self.sources[file.as_str()].decls.get(&symbol) {
+            Some(AstKind::Function(function)) => &function.params,
+            // The annotation of a variable declares the parameters instead.
+            Some(AstKind::VariableDeclarator(v)) if v.type_annotation.is_none() => {
+                match v.init.as_ref().map(Expression::get_inner_expression) {
+                    Some(Expression::ArrowFunctionExpression(function)) => &function.params,
+                    Some(Expression::FunctionExpression(function)) => &function.params,
+                    _ => return Ok(()),
+                }
+            }
+            _ => return Ok(()),
+        };
+        let mut left_out = parameters.items.iter().skip(given);
+        if left_out.all(|p| p.optional || p.initializer.is_some()) {
+            return Ok(());
+        }
+        let message = "the call leaves out an argument whose parameter has no `?` and no default. \
+                       Write `?` after the name of the parameter, or pass `undefined`";
+        Err(self.error(s, message))
+    }
+
     fn pattern_input(&mut self, cb: &'a Expression<'a>) -> Result<Ty> {
         let missing = || {
             self.bad(

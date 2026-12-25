@@ -96,6 +96,9 @@ struct Lower<'a, 'b> {
     /// The fields that a spread left out of a record type that does not name
     /// them. JavaScript keeps them.
     dropped: Set<(TypeId, String)>,
+    /// The record types into which values of a record type were copied. What one
+    /// has lost, the other lacks too.
+    copied_into: Map<TypeId, Set<TypeId>>,
     /// The optional fields that a conversion took to be absent from a record type
     /// that does not name them.
     filled: Set<(TypeId, String)>,
@@ -492,6 +495,7 @@ pub(crate) fn build(
             state: Map::new(),
             names: Map::new(),
             dropped: Set::new(),
+            copied_into: Map::new(),
             filled: Set::new(),
             variants: Map::new(),
             matches: Map::new(),
