@@ -188,7 +188,7 @@ type Extend = fn(&mut InterfaceDef);
 
 /// Each optional part of the interface in wire order, with its bytes and the
 /// number of empty tables that spell it out without any entry.
-fn interface_extensions() -> [(Vec<u8>, Extend, usize); 15] {
+fn interface_extensions() -> [(Vec<u8>, Extend, usize); 16] {
     let site = [5; 32];
     [
         (
