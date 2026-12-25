@@ -931,8 +931,11 @@ export class RowClientHost {
         if (!open) return;
         open = false;
         confirmed = gesture;
-        // The line moves on after each job.
-        this.#enqueue(() => {});
+        // The gesture enters in this job, the first after a prepared preview,
+        // which another job would make invalid.
+        this.#enqueue(() => {
+          if (this.#takeWaiting()) return this.#queue.shift()!.run();
+        });
       },
     };
   }
@@ -2834,14 +2837,18 @@ export class RowClientHost {
     this.#checkSettlement();
   }
 
-  /** Takes the gestures that waited, before those that came after them. */
-  #takeWaiting(): void {
+  /**
+   * Takes the gestures that waited, before those that came after them. Returns
+   * whether there were any.
+   */
+  #takeWaiting(): boolean {
     const ready = this.#line.release().map(({ run }) => ({
       run,
       connectionScoped: false,
       deliveryBytes: 0,
     }));
     if (ready.length) this.#queue = [...ready, ...this.#queue];
+    return ready.length > 0;
   }
 
   /**

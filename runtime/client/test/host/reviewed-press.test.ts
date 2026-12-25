@@ -202,6 +202,9 @@ interface PageOptions {
    */
   readonly withForm?: boolean;
 
+  /** The core works out the event of a press while its dialog is open. */
+  readonly prepares?: boolean;
+
   /** The page also has a list, whose rows have two reviewed buttons. */
   readonly withList?: boolean;
 
@@ -239,6 +242,7 @@ async function page(
     inWorker,
     confirmed,
     withForm,
+    prepares,
     withList,
     elsewhere,
     withName,
@@ -420,6 +424,9 @@ async function page(
   const predictions: Change[][] = [];
   let events = 0;
 
+  /** Keeps the core's replies to gestures back. */
+  let replies: Promise<void> | undefined;
+
   /** The gestures that the core has taken, in order. */
   const taken: unknown[] = [];
 
@@ -493,22 +500,29 @@ async function page(
         );
         return drawn ? worker.promise.then(() => taken) : taken;
       },
-      submit: (_bytes, createdAtMs) =>
-        reply({
+      canPrepare: () => !!prepares,
+      submit(_bytes, createdAtMs, mode, dispatched) {
+        const event: EventMessage = {
+          kind: "event",
+          clientEventId: eventId(events + 1),
+          space: elsewhere ? row : plan,
+          instance: row,
+          handler: 1,
+          arguments: none,
+          sessionValues: none,
+          createdAtMs,
+          dependencies: [],
+        };
+        if (mode === "prepare") return reply({ subId: 1, event, changes: [] });
+        events++;
+        if (prepares) dispatched?.();
+        const made = reply({
           subId: 1,
-          event: {
-            kind: "event",
-            clientEventId: eventId(++events),
-            space: elsewhere ? row : plan,
-            instance: row,
-            handler: 1,
-            arguments: none,
-            sessionValues: none,
-            createdAtMs,
-            dependencies: [],
-          },
+          event,
           changes: [...take().changes, ...predictions.shift() ?? []],
-        }),
+        });
+        return replies ? replies.then(() => made) : made;
+      },
       tick: () => reply(take()),
       unsubscribe: () => reply({ changes: [] }),
     },
@@ -784,6 +798,16 @@ async function page(
       meanwhile();
       pointer("click", target);
       await settled();
+    },
+
+    /** Keeps the core's replies to gestures back until the result is called. */
+    holdReplies() {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      replies = promise;
+      return () => {
+        replies = undefined;
+        resolve();
+      };
     },
 
     /** Submits the reviewed form, as its button or Enter in a field does. */
@@ -1692,6 +1716,27 @@ describe("a press on a reviewed control", () => {
         expect(f.field.value).toBe("B");
       });
     }
+
+    it("sends what the core prepared during the dialog without waiting for its reply", async () => {
+      await using f = await page([1], "input", {
+        drawn: "$10",
+        prepares: true,
+        ...inDialog,
+      });
+      await f.submitForm();
+      f.type("B");
+      await f.render();
+      const release = f.holdReplies();
+      f.dialogs[0].confirm();
+      await f.settled();
+      expect(f.sent).toHaveLength(1);
+      f.expectSigned(f.sent[0], { 1: "$10" });
+      release();
+      await f.settled();
+      expect(f.taken.at(-1)).toBe("B");
+      expect(f.sent).toHaveLength(2);
+      expect(f.refusals).toEqual([]);
+    });
 
     it("lets the later text through when the person cancels the dialog", async () => {
       await using f = await typed(inDialog);
