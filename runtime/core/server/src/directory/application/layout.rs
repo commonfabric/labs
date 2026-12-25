@@ -54,19 +54,20 @@ pub(super) struct Layout {
 
 struct Later {
     plan: Declared,
+    /// The version of the table and that of the writer.
+    versions: [PlanHash; 2],
     /// The defaults of the fields that the writer lacks, with their labels.
     defaults: Vec<(u32, Option<Value>, FactoredLabel)>,
     /// The other fields that the writer lacks and that a new row needs a value
-    /// for, with their names.
-    unset: Vec<(FieldId, String)>,
-    /// The writer's fields that the table does not have, with their names and
-    /// the default that the writer reads there.
-    gone: Vec<(FieldId, String, Option<Value>)>,
+    /// for.
+    unset: Vec<FieldId>,
+    /// The writer's fields that the table does not have, with the default that
+    /// the writer reads there.
+    gone: Vec<(FieldId, Option<Value>)>,
 }
 
 impl Later {
     fn load(
-        s: &Snapshot<'_>,
         relation: RelationId,
         (hash, plan): (PlanHash, Declared),
         (writer, own): (&ExecutablePlan, PlanHash),
@@ -86,21 +87,19 @@ impl Later {
             let set = field.default.is_none() && field.ty.optional
                 || defaults.iter().any(|(given, ..)| *given == id.0);
             if !known(id.0) && !set {
-                let lock = s.source_lock(hash)?;
-                unset.push((id, field_name(lock.as_deref(), relation, id)));
+                unset.push(id);
             }
         }
         let kept = |id| table.fields.contains_key(&FieldId(id));
         let mut own_defaults = missing_defaults(writer, relation, kept).map_err(invalid)?;
         let mut gone = vec![];
         for &id in def.fields.keys().filter(|id| !kept(id.0)) {
-            let lock = s.source_lock(own)?;
-            let name = field_name(lock.as_deref(), relation, id);
             let default = own_defaults.iter_mut().find(|given| given.field == id.0);
-            gone.push((id, name, default.and_then(|given| given.value.take())));
+            gone.push((id, default.and_then(|given| given.value.take())));
         }
         Ok(Self {
             plan,
+            versions: [hash, own],
             defaults,
             unset,
             gone,
@@ -129,7 +128,7 @@ impl Layout {
                     indexes: s.indexes(relation)?,
                     relation,
                     later: installed
-                        .map(|installed| Later::load(s, id, installed, writer))
+                        .map(|installed| Later::load(id, installed, writer))
                         .transpose()?,
                 })
             })
@@ -140,22 +139,28 @@ impl Layout {
     /// definition that the table follows. The row keeps the other fields that
     /// it has. Those that it lacks take their default with the confidentiality
     /// of the field, for which `class` gives the number. A value for a field
-    /// that the table no longer has is dropped, and the operator is told once.
+    /// that the table no longer has is dropped. The log names such a field once,
+    /// from the lock that `lock` finds for a version.
     pub fn fit<'a>(
         &'a self,
         def: &'a RelationDef,
         row: &mut Row,
         class: impl Fn(&FactoredLabel) -> std::result::Result<u32, ReasonClass>,
+        lock: impl Fn(PlanHash) -> Option<Vec<u8>>,
         reported: &RefCell<BTreeSet<(RelationKey, FieldId)>>,
     ) -> std::result::Result<&'a RelationDef, ReasonClass> {
         let Some(later) = &self.later else {
             return Ok(def);
         };
         let first = |id: FieldId| reported.borrow_mut().insert((self.relation, id));
-        let table = &later.plan.relations[&self.relation.relation];
-        for (id, name, default) in &later.gone {
+        let relation = self.relation.relation;
+        let name = |version, id| field_name(lock(version).as_deref(), relation, id);
+        let [present, own] = later.versions;
+        let table = &later.plan.relations[&relation];
+        for (id, default) in &later.gone {
             let written = row.fields.get(&id.0);
             if written.is_some_and(|value| default.as_ref() != Some(value)) && first(*id) {
+                let name = name(own, *id);
                 crate::auth::log_error(
                     "Dropped a value",
                     format!(
@@ -179,8 +184,9 @@ impl Layout {
                 row.fields.insert(*id, value.clone());
             }
         }
-        if let Some((id, name)) = later.unset.iter().find(|(id, _)| !has(row, &id.0)) {
+        if let Some(id) = later.unset.iter().find(|id| !has(row, &id.0)) {
             if first(*id) {
+                let name = name(present, *id);
                 crate::auth::log_error(
                     "Refused event",
                     format!(
@@ -300,11 +306,15 @@ mod tests {
         let reported = RefCell::default();
         crate::auth::LOGGED.with_borrow_mut(Vec::clear);
         let mut row = empty([1; 32], [2; 32], 0, &layout.indexes);
-        layout.fit(def, &mut row, class, &reported).unwrap();
+        layout
+            .fit(def, &mut row, class, |_| None, &reported)
+            .unwrap();
         assert!(crate::auth::LOGGED.with_borrow(Vec::is_empty));
         for _ in 0..2 {
             row.fields.insert(OTHER.0, Value::Int(7));
-            layout.fit(def, &mut row, class, &reported).unwrap();
+            layout
+                .fit(def, &mut row, class, |_| None, &reported)
+                .unwrap();
             assert!(!row.fields.contains_key(&OTHER.0));
         }
         // The log names the field once, however often a client writes to it.
@@ -323,14 +333,14 @@ mod tests {
         let mut converted = row.clone();
         converted.fields.insert(OTHER.0, Value::Int(7));
         let reported = RefCell::default();
-        let table = layout.fit(def, &mut converted, class, &reported);
+        let table = layout.fit(def, &mut converted, class, |_| None, &reported);
         let table = table.unwrap();
         assert!(table.fields.contains_key(&OTHER));
         assert_eq!(converted.fields[&OTHER.0], Value::Int(7));
 
         crate::auth::LOGGED.with_borrow_mut(Vec::clear);
         for _ in 0..2 {
-            let refused = layout.fit(def, &mut row, class, &reported);
+            let refused = layout.fit(def, &mut row, class, |_| None, &reported);
             assert_eq!(refused.unwrap_err(), ReasonClass::Unavailable);
         }
         // The log names the field once, however often a client tries.

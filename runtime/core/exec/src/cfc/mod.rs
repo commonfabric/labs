@@ -390,9 +390,16 @@ pub(crate) fn project_field(
 }
 
 /// Whether a row lacks a value that this plan requires. A later save can have
-/// removed the field. Only what a view does with it then fails (VIEW-79).
-pub(crate) fn lost(plan: &ir::ExecutablePlan, ty: &ir::FieldType, stored: Option<&Datum>) -> bool {
-    stored.is_none_or(|value| matches!(*value.value, Value::Undefined))
+/// removed the field. Only what a view does with it then fails (VIEW-79). A
+/// field that each person has a value of can be without one.
+pub(crate) fn lost(
+    plan: &ir::ExecutablePlan,
+    column: ir::FieldUse,
+    stored: Option<&Datum>,
+) -> bool {
+    let ty = &plan.relations[&column.relation].fields[&column.field].ty;
+    !plan.interface.field_scopes.contains_key(&column)
+        && stored.is_none_or(|value| matches!(*value.value, Value::Undefined))
         && !ty.optional
         && !matches!(
             plan.types[ty.ty.0 as usize],

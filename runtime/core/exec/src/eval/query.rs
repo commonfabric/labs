@@ -2288,10 +2288,18 @@ impl Read<'_, '_> {
         for (field, column) in &definition.fields {
             self.charge(1)?;
             let stored = row.fields.get(field);
-            if self.evaluator.isolated && cfc::lost(self.evaluator.plan(), &column.ty, stored) {
+            let place = FieldUse {
+                relation: key.relation,
+                field: *field,
+            };
+            if self.evaluator.isolated && cfc::lost(self.evaluator.plan(), place, stored) {
                 let slot = (key.relation, *field);
                 let label = self.evaluator.world.field_labels.get(&slot);
-                let label = label.ok_or(Refusal::Refused)?.clone();
+                let mut label = label.ok_or(Refusal::Refused)?.clone();
+                if let Some(absence) = stored {
+                    let joined = self.labels.join_ids(&label, &absence.label);
+                    label = joined.map_err(|_| Refusal::Refused)?;
+                }
                 fields.insert(
                     field.0,
                     Datum::new(Value::Reason(UnavailableReason::Error), label),
