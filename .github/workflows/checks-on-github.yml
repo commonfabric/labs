@@ -149,17 +149,17 @@ jobs:
 
       # As a lane of deno.yml.
       - name: 🔍 Install the dependencies
-        if: contains(fromJSON('["tests", "counter-check"]'), matrix.entry.kind)
+        if: contains(fromJSON('["tests", "suites", "counter-check"]'), matrix.entry.kind)
         timeout-minutes: *install-timeout
         uses: ./.github/actions/deno-install
 
       - name: 🔧 Prepare the runner for every kind of test
-        if: contains(fromJSON('["tests", "counter-check"]'), matrix.entry.kind)
+        if: contains(fromJSON('["tests", "suites", "counter-check"]'), matrix.entry.kind)
         timeout-minutes: *build-timeout
         run: deno run -A --no-check --config deno.jsonc "$CHECKS/runner.ts"
 
       - name: ♻️ Restore the runtime's Rust dependencies
-        if: contains(fromJSON('["tests", "counter-check"]'), matrix.entry.kind)
+        if: contains(fromJSON('["tests", "suites", "counter-check"]'), matrix.entry.kind)
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: runtime/core
@@ -177,6 +177,11 @@ jobs:
         run: |
           exec deno run -A --no-check --unstable-lazy-dynamic-imports \
             --config deno.jsonc "$CHECKS/tests.ts" "$MAIN" "$SECONDS_OF_TESTS"
+
+      - name: 🧪 Run the complete Rust suites
+        if: matrix.entry.kind == 'suites'
+        timeout-minutes: *work-timeout
+        run: '"$CHECKS/suites.sh"'
 
       # A test has to fail without the part of the code that it is for.
       - name: 🧪 Run the counter-check
