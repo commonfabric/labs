@@ -343,9 +343,13 @@ impl Datum {
     }
 
     /// Whether a child that receives this value as an input shows nothing
-    /// (LANG-92). It goes on without a value that is withheld (VIEW-83).
+    /// (LANG-92). It goes on without a value that is withheld, and without a
+    /// withheld part of a value (VIEW-83).
     pub fn empties_child(&self) -> bool {
-        !self.withheld() && self.reason().is_some()
+        match *self.value {
+            Value::Reason(reason) => reason != UnavailableReason::Refused,
+            _ => self.children().any(Self::empties_child),
+        }
     }
 
     /// Whether this value or one that it holds is failed or withheld.

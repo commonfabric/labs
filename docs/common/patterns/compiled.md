@@ -633,9 +633,9 @@ changes to both the page and the board. Each viewer reads with their own
 access to the board. To display a fallback to viewers who cannot read it, check
 `isRefused(myRole(state.board)) || myRole(state.board) === "sender"` before
 reading from it. A viewer with no role cannot read the query, and the role is
-then refused. A comparison with a refused value has no answer, so without
-`isRefused` the page shows nothing at that place. In the `filter` of a list, a
-comparison without an answer makes the whole view unavailable.
+then refused. A comparison with a refused value is withheld too, so without
+`isRefused` a condition shows neither of its sides. In the `filter` of a list,
+such a comparison makes the whole view unavailable.
 
 A field that a viewer may not read withholds only itself. The row and its other
 fields stay. In text the page says "Not shown to you". An attribute or a
@@ -648,14 +648,18 @@ To show other words, ask for the field first:
 of a list needs the field, the whole view is unavailable. A list that the
 pattern passes to `listWithSkip` leaves out that row instead.
 
+Two cases still leave the whole page unread. One is a shared field whose type
+names no readers, but which holds a value that the viewer may not read. The
+other is a value linked from another instance whose row has expired.
+
 A control whose `value` or `checked` is withheld is disabled, and the page says
 "Not shown to you" beside it. This holds for `input`, `textarea`, `select`,
-`cf-input`, `cf-textarea`, `cf-message-input` and `cf-checkbox`. Otherwise it
-would look empty, and the person would replace a text without seeing it. The
-control takes input again as soon as the person may have the value. The page
-does not have to be loaded again. An empty text that the person may read leaves
-the control as it is. To let a person write a field that they may not read, give
-the control no `value`:
+`cf-input`, `cf-textarea`, `cf-message-input`, `cf-submit-input`, `cf-select`
+and `cf-checkbox`. Otherwise it would look empty, and the person would replace a
+text without seeing it. The control takes input again as soon as the person may
+have the value. The page does not have to be loaded again. An empty text that
+the person may read leaves the control as it is. To let a person write a field
+that they may not read, give the control no `value`:
 `<cf-textarea aria-label="New note" oncf-change={write(state)} />`.
 In `cf test`, `fills` on such a disabled control does nothing.
 

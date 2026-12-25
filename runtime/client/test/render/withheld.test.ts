@@ -8,6 +8,7 @@ import {
   type RenderEvent,
   type TemplateNode,
 } from "../../src/mod.ts";
+import type { ValueShape } from "../../src/render/ir.ts";
 import { UnavailableValue } from "../../src/render/sinks.ts";
 import {
   binding,
@@ -66,6 +67,7 @@ function control(
   const [main] = root.elements("main");
   const [node] = main.elements(tag);
   return {
+    renderer,
     main,
     node,
     events,
@@ -214,6 +216,68 @@ describe("a control with a withheld value", () => {
     expect(field.events).toEqual([]);
     field.set("Fig");
     expect(Reflect.get(field.node, "value")).toBe("Fig");
+  });
+
+  it("stays closed if the control refuses the next value", () => {
+    const { root, renderer } = fixture();
+    const choice: ValueShape = {
+      kind: "literal",
+      name: "",
+      fields: [{ kind: "string", name: "pear", fields: [] }],
+    };
+    renderer.registerTemplate(
+      key(1),
+      template(
+        element("input", [], [
+          ["value", { kind: "Hole", hole: 0, shape: choice }],
+        ]),
+        [property("value")],
+      ),
+    );
+    renderer.apply([mount(1, 1), setHole(1, 0, withheld)]);
+    expect(renderer.apply([setHole(1, 0, 7)]))
+      .toMatchObject([{ kind: "sink-violation" }]);
+    expect(root.elements("span").length).toBe(1);
+    expect(renderer.apply([setHole(1, 0, 0)])).toEqual([]);
+    expect(root.elements("span").length).toBe(0);
+  });
+
+  it("applies the rest of an update after a withheld record", () => {
+    const { root, renderer } = fixture({ components: componentBindings });
+    renderer.registerTemplate(
+      key(1),
+      template(
+        element("main", [
+          {
+            kind: "Component",
+            component: "cf-theme",
+            properties: new Map([["theme", {
+              kind: "Hole",
+              hole: 0,
+              shape: {
+                kind: "record",
+                name: "",
+                fields: [{ kind: "string", name: "accentColor", fields: [] }],
+              },
+            }]]),
+            events: new Map(),
+            children: [],
+          },
+          element("p", [], [["title", { kind: "Hole", hole: 1 }]]),
+        ]),
+        [property("theme"), { kind: "Attribute" }],
+      ),
+    );
+    const show = (theme: unknown, title: string) =>
+      renderer.apply([setHole(1, 0, theme), setHole(1, 1, title)]);
+    expect(renderer.apply([mount(1, 1)])).toEqual([]);
+    const [main] = root.elements("main");
+    const [theme] = main.elements("cf-theme");
+    expect(show({ 0: "red" }, "Pear")).toEqual([]);
+    expect(Reflect.get(theme, "theme")).toEqual({ accentColor: "red" });
+    expect(show(withheld, "Plum")).toEqual([]);
+    expect(Reflect.get(theme, "theme")).toBeUndefined();
+    expect(main.elements("p")[0].getAttribute("title")).toBe("Plum");
   });
 
   it("takes its words along when its row moves or goes", () => {

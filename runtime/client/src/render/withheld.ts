@@ -100,7 +100,7 @@ export function withholding(
       return write(undefined);
     }
     const accepted = write(value);
-    if (entered) open(element, property);
+    if (entered && accepted) open(element, property);
     return accepted;
   };
 }

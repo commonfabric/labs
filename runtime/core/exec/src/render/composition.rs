@@ -382,7 +382,7 @@ impl Frame<'_> {
                         {
                             return Err(Refusal::Refused);
                         }
-                        if reference.reason().is_some() {
+                        if reference.withheld() || reference.empties_child() {
                             self.clear(&address, old);
                             return Ok(());
                         }

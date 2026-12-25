@@ -941,11 +941,7 @@ export class Renderer {
         holes.set(hole, [...holes.get(hole) ?? [], {
           node: element,
           editingValue: false,
-          write: (value) =>
-            guest.write(
-              hole,
-              value instanceof UnavailableValue ? undefined : value,
-            ),
+          write: (value) => guest.write(hole, value),
         }]);
       }
     }
@@ -1317,7 +1313,9 @@ export class Renderer {
     if (!accepted) report({ ...issue, ...naming(declaration) });
     // A review discloses the name that the component received.
     const shape = writers.find((writer) => writer.shape)?.shape;
-    const shown = accepted && shape ? restoreNames(shape, value) : value;
+    const shown = accepted && shape && !(value instanceof UnavailableValue)
+      ? restoreNames(shape, value)
+      : value;
     if (
       accepted &&
       (typeof shown === "boolean" || typeof shown === "string" ||

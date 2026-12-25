@@ -600,8 +600,11 @@ impl Windows {
                 return Err(Refusal::Missing);
             };
             let fields = row.fields()?;
-            // A withheld reference leaves its slot empty.
-            let shown = |field: FieldId| fields.get(&field.0).filter(|value| !value.withheld());
+            // A reference that is withheld or unavailable leaves its slot empty.
+            let shown = |field: FieldId| {
+                let value = fields.get(&field.0)?;
+                (!value.withheld() && !value.empties_child()).then_some(value)
+            };
             let mut parent_slot = SlotRef {
                 instance: owner.clone(),
                 slot: m.slot,

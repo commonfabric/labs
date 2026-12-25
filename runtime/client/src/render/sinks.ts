@@ -1,4 +1,5 @@
 import { isPlainObject } from "@commonfabric/js-values/types";
+import type { GuestUnavailable } from "@commonfabric/pattern-language/guest";
 
 import { refusedDeclaration, writeStyle } from "./css.ts";
 import type { DomElement, DomNode } from "./dom.ts";
@@ -39,15 +40,15 @@ export const WITHHELD_TEXT = "Not shown to you";
  * string, so that a text that reads "refused" stays a text.
  */
 export class UnavailableValue {
-  readonly #reason: string;
+  readonly #reason: GuestUnavailable;
 
   /** Constructs an instance from the reason that the core sent. */
-  constructor(reason: string) {
+  constructor(reason: GuestUnavailable) {
     this.#reason = reason;
   }
 
   /** Why the value is unavailable. */
-  get reason(): string {
+  get reason(): GuestUnavailable {
     return this.#reason;
   }
 }

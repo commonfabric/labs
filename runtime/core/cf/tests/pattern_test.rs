@@ -1982,6 +1982,49 @@ export const status = test("staff editor", t => {
     }
 }
 
+/// A person cannot fill a control whose value they may not see, whatever role the
+/// control has. The staff can.
+#[test]
+fn a_private_control_takes_input_only_from_who_may_read_it() {
+    let dir = scenario(
+        r#"import {
+  type Confidential, type Default, handler, pattern, type PatternState, type Principal, UI,
+  type UserRole,
+} from "@commonfabric/pattern-language";
+type Staff = readonly [UserRole<"staff">];
+interface State {
+  staff: Principal[];
+  fruit: Confidential<Default<string, "pear">, Staff>;
+  tries: Default<number, 0>;
+}
+const pick = handler<{ value: string }, State>((_, s) => { s.tries += 1; });
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <p role="group" aria-label="Tries">{s.tries}</p>
+    <select value={s.fruit} onChange={pick(s)}><option value="pear">Pear</option><option value="plum">Plum</option></select>
+    <input role="searchbox" aria-label="Fruit" value={s.fruit} onInput={pick(s)} />
+  </main>,
+}));"#,
+        r#"import { control, test } from "@commonfabric/pattern-language/test";
+import Board from "./main.tsx";
+export const closed = test("only the staff fills a private control", (t) => {
+  const owner = t.owner("Owner");
+  const sam = t.writer("Sam");
+  const lin = t.writer("Lin");
+  const board = Board({ staff: [sam] });
+  return [
+    lin.fills(control("select", ""), "plum"),
+    lin.fills(control("searchbox", "Fruit"), "fig"),
+    lin.sees(control("group", "Tries").textContent, "0"),
+    sam.fills(control("select", ""), "plum"),
+    sam.fills(control("searchbox", "Fruit"), "fig"),
+    sam.sees(control("group", "Tries").textContent, "2"),
+  ];
+});"#,
+    );
+    run(dir.path(), &["main.test.ts"], 0);
+}
+
 #[test]
 fn user_roles_limit_reads_to_the_bound_principal_or_roster() {
     let dir = scenario(

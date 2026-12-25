@@ -729,7 +729,6 @@ impl Runner<'_> {
             tag,
             template,
             attributes,
-            role,
             events,
             row,
             name,
@@ -773,6 +772,29 @@ impl Runner<'_> {
             };
             if !matches!(*disabled.value, Value::Bool(false) | Value::Undefined) {
                 return Ok(Some(execution::refused(ReasonClass::Evidence)));
+            }
+        }
+        // A control whose value its viewer may not see takes no input (VIEW-83). The
+        // browser closes the same controls (`runtime/client/src/render/withheld.ts`).
+        let entered = matches!(
+            tag.as_str(),
+            "cf-checkbox"
+                | "cf-input"
+                | "cf-message-input"
+                | "cf-select"
+                | "cf-submit-input"
+                | "cf-textarea"
+                | "input"
+                | "select"
+                | "textarea"
+        );
+        for property in ["checked", "initialValue", "value"] {
+            if entered
+                && attributes.contains_key(&Text::from(property))
+                && *tree.attribute(hit, property)?.1.value
+                    == Value::Reason(commonfabric_core_ir::plan::UnavailableReason::Refused)
+            {
+                return Ok(None);
             }
         }
         if let (Activation::Press, Some(presses), None) = (action, presses, review) {
@@ -836,17 +858,6 @@ impl Runner<'_> {
                 }
             }
             return Ok(outcome);
-        }
-        // A control whose value its viewer may not see takes no input (VIEW-83).
-        let entered = matches!(role.as_str(), "textbox" | "combobox") || tag == "cf-checkbox";
-        for property in ["value", "checked"] {
-            if entered
-                && attributes.contains_key(&Text::from(property))
-                && *tree.attribute(hit, property)?.1.value
-                    == Value::Reason(commonfabric_core_ir::plan::UnavailableReason::Refused)
-            {
-                return Ok(None);
-            }
         }
         let send = tag == "cf-message-input" && events.contains_key(&Text::from("cf-send"));
         let draft = if send {

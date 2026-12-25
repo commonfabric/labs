@@ -555,6 +555,9 @@ const Label = pattern((s: PatternState<{ item: Item }>) => ({
 const Note = pattern((s: PatternState<{ text: string; TAKES }>) => ({
   [UI]: <h4>Note: {s.text}</h4>,
 }));
+const Tag = pattern((s: PatternState<{ fruit: { name: string; price: string }; TAKES }>) => ({
+  [UI]: <h5>{s.fruit.name}: {s.fruit.price}</h5>,
+}));
 export default pattern((s: PatternState<State>) => ({
   [UI]: <main>
     <button onClick={add(s)}>Add</button>
@@ -567,6 +570,7 @@ export default pattern((s: PatternState<State>) => ({
       {isRefused(item.price) && <strong>Ask the owner</strong>}
       <Card name={`Dear ${item.name}`} price={item.price} GIVES />
       <Label item={item} />
+      <Tag fruit={{ name: item.name, price: item.price }} GIVES />
     </li>)}</ul>
   </main>,
 }));"#
@@ -586,7 +590,9 @@ export default pattern((s: PatternState<State>) => ({
                 assert_eq!(view.one("span").text, "Pear", "{takes}");
                 assert_eq!(view.one("em").text, "Dear Pear", "{takes}");
                 assert_eq!(texts(view, "b"), [size], "{takes}");
-                assert_eq!(view.one("h3").text, format!("Pear: {shown}"), "{takes}");
+                for tag in ["h3", "h5"] {
+                    assert_eq!(view.one(tag).text, format!("Pear: {shown}"), "{takes}");
+                }
                 assert_eq!(view.one("h4").text, format!("Note: {shown}"), "{takes}");
                 for tag in ["p", "code", "i"] {
                     let place = view.one(tag);

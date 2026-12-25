@@ -1,5 +1,7 @@
 /** Adapts the browser CRAB payloads to the client host and renderer. */
 
+import type { GuestUnavailable } from "@commonfabric/pattern-language/guest";
+
 import { readBlobRef, UploadedFile } from "../../client/src/protocol/blob.ts";
 import { deliveryFragment } from "../../client/src/protocol/binary.ts";
 import {
@@ -153,8 +155,8 @@ function value(read: FrameReader, depth = 0): unknown {
     case 19:
       return new TrustedValue(read.u32(), read.text());
     case 18: {
-      const reason =
-        ["pending", "syncing", "refused", "error", "obsolete"][read.u8()];
+      const reasons = ["pending", "syncing", "refused", "error", "obsolete"];
+      const reason = (reasons as GuestUnavailable[]).at(read.u8());
       if (reason === undefined) throw new TypeError("Invalid reason tag");
       return new UnavailableValue(reason);
     }
