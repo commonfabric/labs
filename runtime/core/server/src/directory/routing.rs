@@ -1729,8 +1729,8 @@ impl Drop for StageGuard {
     }
 }
 
-/// Keeps a delegation from being withdrawn while a session uses it.
-type Fence<'a> = std::sync::RwLockReadGuard<'a, ()>;
+/// Keeps every delegation from being withdrawn while a session uses its own.
+type AuthorityUse<'a> = std::sync::RwLockReadGuard<'a, ()>;
 
 fn undo_subscribe(live: &mut Live, peer: &Peer, id: SpaceId, sub_id: u32) {
     peer.subs
@@ -2653,7 +2653,7 @@ impl Shared {
         let revoke = matches!(&request,Request::View(ClientMessage::Event(m),_) if m.handler==SpaceVerbId::RevokeDelegation as u32 && slot.live.as_ref().is_some_and(|l|m.instance==l.instance));
         // Order cross-space uses with the commit and publication of a revocation.
         let _exclusive = revoke.then(|| self.authority.write().expect("revocation turn"));
-        let mut fence = (!revoke
+        let mut authority = (!revoke
             && (!peer.verified.chain().is_empty() || peer.verified.has_read_grant()))
         .then(|| self.authority.read().expect("authority turn"));
         let instance = match &request {
@@ -2737,7 +2737,7 @@ impl Shared {
             compiled,
             admission,
             &mut write,
-            &mut fence,
+            &mut authority,
         );
         if let Some(live) = slot.live.as_mut() {
             live.application.writer = Weak::new();
@@ -4371,21 +4371,21 @@ impl Shared {
         )
     }
 
-    /// Evaluates a view without the fence that the withdrawal of a delegation
+    /// Evaluates a view without the lock that the withdrawal of a delegation
     /// waits for, because that can take long and a withdrawal in any space would
-    /// wait. Then holds the fence again, so that nothing is sent after one.
+    /// wait. Then takes the lock again, so that nothing is sent after one.
     /// Returns `None` if the session has lost its authority meanwhile.
-    fn unfenced<'a, T>(
+    fn beside_withdrawals<'a, T>(
         &'a self,
         peer: &Peer,
-        fence: &mut Option<Fence<'a>>,
+        authority: &mut Option<AuthorityUse<'a>>,
         read: impl FnOnce() -> T,
     ) -> Option<T> {
-        if fence.take().is_none() {
+        if authority.take().is_none() {
             return Some(read());
         }
         let value = read();
-        *fence = Some(self.authority.read().expect("authority turn"));
+        *authority = Some(self.authority.read().expect("authority turn"));
         peer.registry.principal(&peer.token).map(|_| value)
     }
 
@@ -4400,7 +4400,7 @@ impl Shared {
         compiled: super::source::Compilations,
         admission: Admission,
         write: &mut bool,
-        fence: &mut Option<Fence<'a>>,
+        authority: &mut Option<AuthorityUse<'a>>,
     ) -> HostResult<()> {
         let presented = admission.presented;
         let Some(live) = slot.live.as_mut() else {
@@ -4977,7 +4977,7 @@ impl Shared {
                     let rows = demand.release(live, peer, m.sub_id, &mut dictionaries, false);
                     Some((demand, rows))
                 };
-                let evaluated = self.unfenced(peer, fence, || {
+                let evaluated = self.beside_withdrawals(peer, authority, || {
                     Left::during(left.filter(|_| available), evaluate)
                 });
                 let Some(evaluated) = evaluated else {
@@ -5156,7 +5156,8 @@ impl Shared {
                     let old = std::mem::replace(&mut d.window, m.window.clone());
                     let was_deferred = d.application.as_ref().is_some_and(|read| read.deferred);
                     let release = || d.release(live, peer, m.sub_id, &mut batch.dictionaries, true);
-                    let bytes = self.unfenced(peer, fence, || Left::during(left, release));
+                    let bytes =
+                        self.beside_withdrawals(peer, authority, || Left::during(left, release));
                     withdrawn = bytes.is_none();
                     ended = withdrawn || left.is_some_and(Left::is_set);
                     if ended {
@@ -5177,7 +5178,7 @@ impl Shared {
                 let bound = subscriber.demands.get(&m.sub_id).and_then(Demand::limit);
                 if ended {
                     // The view has taken over a part of the new window, and its
-                    // session is about to end the subscription.
+                    // session has ended or is about to end the subscription.
                     live.subscribers.insert(peer.id, subscriber);
                     undo_subscribe(live, peer, id, m.sub_id);
                     if withdrawn {

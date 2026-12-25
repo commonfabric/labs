@@ -524,11 +524,13 @@ to enter on a device, and IDENT-10 alone would let them link none.
   again.
 - **IDENT-20.** The server checks a chain when a session opens and at each
   use of what it conveys (SERVER-15): when an event is admitted, when it
-  commits, and when a read or a subscription is evaluated. An evaluation can
-  take long and a revocation does not wait for it, so the server checks the
-  chain again after it and before it sends the result. A use after
-  the expiry, or after a revocation the server holds, is refused. A host
-  that takes over the files of a home space holds the revocations recorded
+  commits, and when a read or a subscription is evaluated. The evaluation of
+  a view can take long. A revocation does not wait for one of another space, so
+  the server checks the chain again after it and before it sends the result. In
+  the issuer's home space a revocation waits for its turn as every event does,
+  and in all spaces for the evaluation of a page that the space's queue delivers.
+  A use after the expiry, or after a revocation the server holds, is refused. A
+  host that takes over the files of a home space holds the revocations recorded
   in them from then on, without a restart. A session whose chain no longer
   holds receives `closing`
   ([CONN-17](17-connection-and-compatibility.md#ending-a-session)) with
@@ -674,9 +676,10 @@ social space, and a profile exists so that it does not.
   there ends. A new session is refused, also if the first host was stopped
   when the home space returned.
   A delegation that expires while its session is open stops at the first use
-  after the expiry, by the event's time. A revocation takes effect while a
-  session reads a view, and while it scrolls one. It does not wait for the
-  evaluation, and the session gets a refusal and no row.
+  after the expiry, by the event's time. A revocation is recorded and
+  answered while the server evaluates a view of another space for the session,
+  both when the view opens and when it scrolls. The session gets a refusal and no
+  row, also not after a later change, and it opens no view again.
 - **T-IDENT-7. A profile.** A person opens a session as a profile through
   a device. The profile's rows are written and read, and the person's
   user-scope rows and home space are not readable from that session. In

@@ -35,13 +35,6 @@ impl Left {
 
     pub(crate) fn is_set(&self) -> bool {
         #[cfg(test)]
-        {
-            let act = self.0.meanwhile.lock().unwrap().take();
-            if let Some(act) = act {
-                act();
-            }
-        }
-        #[cfg(test)]
         if let Some(patience) = &self.0.patience
             && patience
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
@@ -64,7 +57,17 @@ impl Left {
         let Some(left) = left.cloned() else {
             return read();
         };
-        commonfabric_core_store::binding::read_unless(move || left.is_set(), read)
+        let ends = move || {
+            #[cfg(test)]
+            {
+                let act = left.0.meanwhile.lock().unwrap().take();
+                if let Some(act) = act {
+                    act();
+                }
+            }
+            left.is_set()
+        };
+        commonfabric_core_store::binding::read_unless(ends, read)
     }
 
     /// Leaves when the read asks for the time after `questions`.
