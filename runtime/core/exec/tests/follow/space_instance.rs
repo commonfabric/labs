@@ -357,13 +357,13 @@ fn standing_follow_scope_replacement_installer_transfer_and_restart() {
     refused(
         s.follow(event(writer, &[1; 16]), select(), f.settings)
             .unwrap(),
-        ReasonClass::Policy,
+        ReasonClass::Role(Role::Owner),
     );
     let mut denied = agent(&mut s, &[2; 16]);
     denied.permitted = false;
     refused(
         s.follow(denied, select(), f.settings).unwrap(),
-        ReasonClass::Policy,
+        ReasonClass::SCOPE,
     );
     let e = agent(&mut s, &[3; 16]);
     let receipt = s
