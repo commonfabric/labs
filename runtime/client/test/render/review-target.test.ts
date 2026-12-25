@@ -104,6 +104,7 @@ function draft(tag: string, eventType: string, inList = false) {
 
   return {
     renderer,
+    field,
     editor,
 
     /** Changes what the field shows, without a report. */
@@ -159,6 +160,62 @@ function draft(tag: string, eventType: string, inList = false) {
     compose: () =>
       field.dispatch(new Event("compositionstart", { bubbles: true })),
   };
+}
+
+/**
+ * Mounts a field that is itself the reviewed control of its value. A handler
+ * receives its edits too if it is `reported`.
+ */
+function ownText(reported: boolean) {
+  let target: ReviewTarget | undefined;
+  const { root, renderer } = fixture({
+    components: componentBindings,
+    onReview(next) {
+      target = next;
+      return undefined;
+    },
+  });
+  renderer.registerTemplate(
+    key(1),
+    template(
+      {
+        kind: "Component",
+        component: "cf-input",
+        properties: new Map([
+          ["value", { kind: "Hole", hole: 0 }],
+          ["data-ui-pattern", { kind: "Constant", value: 0 }],
+          ["data-ui-event-integrity", { kind: "Constant", value: 0 }],
+          ["data-ui-action", { kind: "Constant", value: 1 }],
+        ]),
+        events: new Map([
+          ["cf-submit", {
+            ...binding(),
+            target: {
+              kind: "Reviewed",
+              handler: 1,
+              node: 1,
+              templateHash: "review",
+              discloses: [0],
+            },
+          }],
+          ...reported ? [["cf-input", binding()] as const] : [],
+        ]),
+        children: [],
+      },
+      [{ kind: "ComponentProperty", property: "value" }],
+    ),
+    new Map([[0, "Letter"], [1, "Rename"]]),
+  );
+  expect(renderer.apply([mount(1, 1), setHole(1, 0, "Old title")])).toEqual([]);
+  const [field] = root.elements("cf-input");
+  const editor = { value: "New title" };
+  Object.assign(field, { shadowRoot: { querySelector: () => editor } });
+  const input = new Event("input");
+  input.composedPath = () => [new EventTarget()];
+  field.dispatch(input);
+  field.dispatch(new Event("focusin"));
+  if (!target) throw new Error("The control has no target");
+  return { target, editor };
 }
 
 const fields = [
@@ -230,10 +287,69 @@ describe("ReviewTarget", () => {
       });
     }
 
+    it("forgets the text of a field that is gone", () => {
+      const { type, renderer, field } = draft("input", "input");
+      type("Hello");
+      expect(renderer.pendingEdits.entered(field)).toBe(true);
+      renderer.apply([{ kind: "Unmount", instance: 1 }]);
+      expect(renderer.pendingEdits.entered(field)).toBe(false);
+    });
+
     it("is the text that a field shows without having reported it", () => {
       const { enter, press } = draft("input", "change");
       enter("Do not pay");
       expect(press().disclosed).toEqual({ 0: "Do not pay" });
+    });
+  });
+
+  describe("of a field that submits its own text", () => {
+    it("discloses the value that the text replaces", () => {
+      const { target, editor } = ownText(false);
+      expect(target.disclosed).toEqual({ 0: "Old title" });
+      expect(target.settled()).toBe(false);
+      target.showCurrent();
+      expect(editor.value).toBe("New title");
+    });
+
+    it("discloses the text if a handler receives the edits too", () => {
+      const { target } = ownText(true);
+      expect(target.disclosed).toEqual({ 0: "New title" });
+    });
+  });
+
+  describe("beside a field without a handler", () => {
+    it("cannot be confirmed until it shows the core's value", () => {
+      const { show, enter, press, editor } = draft("input", "none");
+      show("Pay 10");
+      enter("Do not pay");
+      const target = press();
+      expect(target.disclosed).toEqual({ 0: "Do not pay" });
+      expect(target.settled()).toBe(true);
+      target.showCurrent();
+      expect(editor.value).toBe("Pay 10");
+      expect(press().disclosed).toEqual({ 0: "Pay 10" });
+      expect(press().settled()).toBe(false);
+    });
+  });
+
+  describe(".settled()", () => {
+    for (const [tag, eventType] of fields) {
+      it(`tells when the edits of a \`${tag}\` have their answers`, () => {
+        const { type, show, answer, press } = draft(tag, eventType);
+        expect(press().settled()).toBe(false);
+        const { id } = type("Hello");
+        expect(press().settled()).toBe(false);
+        answer(id);
+        expect(press().settled()).toBe(true);
+        show("Hello, all");
+        expect(press().settled()).toBe(false);
+      });
+    }
+
+    it("is false while the field has yet to report its text", () => {
+      const { enter, press } = draft("input", "change");
+      enter("Hello");
+      expect(press().settled()).toBe(false);
     });
   });
 

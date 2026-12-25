@@ -310,6 +310,12 @@ export interface ReviewTarget {
   form: boolean;
 
   /**
+   * Whether a disclosed field shows what a person entered, and no answer can
+   * still confirm it.
+   */
+  settled: () => boolean;
+
+  /**
    * Writes the core's value into each disclosed field that still shows what a
    * person entered, although the core has made something else of it. A press
    * that such a field had refused can then succeed.
@@ -941,7 +947,7 @@ export class Renderer {
           const hole = definition.holes.get(id)!;
           columns.set(String(id), hole.field);
           if (hole.cases) cases.set(String(id), hole.cases);
-          const value = this.#displayed(mounted, id);
+          const value = this.#displayed(mounted, id, element);
           if (value === undefined) return;
           disclosed[id] = String(value);
         }
@@ -958,7 +964,13 @@ export class Renderer {
           view,
           columns,
           cases,
-          showCurrent: () => this.#showCurrent(mounted, review.discloses),
+          settled: () =>
+            this.#entries(mounted, review.discloses, element)
+              .some(({ node }) => this.#pendingEdits.settled(node)),
+          showCurrent: () =>
+            this.#showCurrent(
+              this.#entries(mounted, review.discloses, element),
+            ),
         };
       };
       const focus = (focusEvent?: Event) => {
@@ -1246,13 +1258,27 @@ export class Renderer {
     } else mounted.shown.delete(hole);
   }
 
-  /** Returns the value that the page shows for a hole. */
-  #displayed(mounted: Mounted, hole: HoleId): unknown {
-    const edited = mounted.holes.get(hole)?.find((writer) =>
+  /**
+   * Returns the fields that show something else than the core's value for one
+   * of the holes. The text of the pressed control itself is its input, unless
+   * a handler also receives its edits.
+   */
+  #entries(
+    mounted: Mounted,
+    holes: readonly HoleId[],
+    pressed: DomNode,
+  ): HoleWriter[] {
+    const edits = this.#pendingEdits;
+    return holes.flatMap((id) => mounted.holes.get(id) ?? []).filter((writer) =>
       writer.editingValue &&
-      (this.#pendingEdits.entered(writer.node) ||
-        this.#deferredWrites.has(writer))
+      (edits.entered(writer.node) || this.#deferredWrites.has(writer)) &&
+      (writer.node !== pressed || edits.reported(pressed))
     );
+  }
+
+  /** Returns the value that the page shows for a hole at a press. */
+  #displayed(mounted: Mounted, hole: HoleId, pressed: DomNode): unknown {
+    const [edited] = this.#entries(mounted, [hole], pressed);
     if (!edited) return mounted.shown.get(hole);
     const { node } = edited;
     return this.#options.components?.readText?.(node as DomElement) ??
@@ -1260,8 +1286,8 @@ export class Renderer {
   }
 
   /** Writes the core's value into each control that shows a superseded one. */
-  #showCurrent(mounted: Mounted, holes: readonly HoleId[]): void {
-    for (const writer of holes.flatMap((id) => mounted.holes.get(id) ?? [])) {
+  #showCurrent(writers: readonly HoleWriter[]): void {
+    for (const writer of writers) {
       const { node, latest } = writer;
       if (!this.#pendingEdits.superseded(node) || this.#isComposing(writer)) {
         continue;

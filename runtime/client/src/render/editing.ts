@@ -95,14 +95,28 @@ export class PendingEdits {
     return this.#entered.has(node);
   }
 
+  /** Whether a handler receives the edits of a control. */
+  reported(node: DomNode): boolean {
+    return this.#controls.has(node);
+  }
+
+  /**
+   * Whether a followed control shows what a person entered, and no answer can
+   * still confirm it.
+   */
+  settled(node: DomNode): boolean {
+    if (!this.#entered.has(node)) return false;
+    const control = this.#controls.get(node);
+    if (!control) return true;
+    return this.#entered.get(node)?.id !== undefined && !control.open.size;
+  }
+
   /**
    * Whether a followed control still shows what a person entered, although the
    * core has made something else of it.
    */
   superseded(node: DomNode): boolean {
-    const gesture = this.#entered.get(node);
-    return gesture?.id !== undefined && !gesture.failed &&
-      !this.#controls.get(node)?.open.size;
+    return this.settled(node) && !this.#entered.get(node)?.failed;
   }
 
   /** Follows a control that reports its edits as `eventType`. */
