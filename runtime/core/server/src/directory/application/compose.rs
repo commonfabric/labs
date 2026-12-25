@@ -11,7 +11,9 @@ use crate::{
 use commonfabric_core_exec::{Reference, Value};
 
 use crate::directory::remote::{ExportImage, ImageKey, RemoteLookup, SourceCut};
-use crate::exec_core::{Handles, PublishedSpaceHead, columns::flag_key, wished_handles};
+use crate::exec_core::{
+    Handles, PublishedSpaceHead, columns::flag_key, readable_field, wished_handles,
+};
 use commonfabric_core_kernel::Label;
 use std::sync::Weak;
 
@@ -28,7 +30,7 @@ pub(in crate::directory) struct Blocked {
     pub obstacles: std::collections::BTreeSet<Space>,
 }
 
-/// The spaces that the reads of a turn asked for.
+/// The spaces that the reads of a turn, or of one view in it, asked for.
 #[derive(Default)]
 pub(in crate::directory) struct Attempt {
     pub asked: std::collections::BTreeSet<Space>,
@@ -38,7 +40,7 @@ pub(in crate::directory) struct Attempt {
 }
 
 impl Attempt {
-    /// Exchanges this with what the current turn of `worker` has recorded.
+    /// Exchanges this with what `worker` currently records.
     pub fn swap(&mut self, worker: &Worker) {
         std::mem::swap(
             &mut self.asked,
@@ -73,7 +75,7 @@ impl Attempt {
         }
         let found = self.busy.contains(&provider) && !self.blocked.contains_key(&provider);
         let blocked = self.blocked.entry(provider).or_default();
-        // An earlier read of this turn could not use the provider itself.
+        // An earlier read could not use the provider itself.
         if found {
             blocked.obstacles.insert(provider);
         }
@@ -84,6 +86,60 @@ impl Attempt {
         self.busy.insert(provider);
         self.busy.extend(&self.blocked[&provider].obstacles);
         true
+    }
+
+    /// Adds what another view of the same turn recorded.
+    fn merge(&mut self, mut other: Attempt) {
+        // One view could not use a provider itself, and the other found it
+        // blocked by a space behind it.
+        for space in &other.busy {
+            if !other.blocked.contains_key(space)
+                && let Some(blocked) = self.blocked.get_mut(space)
+            {
+                blocked.obstacles.insert(*space);
+            }
+        }
+        for (provider, read) in other.blocked {
+            let unread = self.busy.contains(&provider) && !self.blocked.contains_key(&provider);
+            let blocked = self.blocked.entry(provider).or_default();
+            if unread {
+                blocked.obstacles.insert(provider);
+            }
+            blocked.asked.extend(read.asked);
+            blocked.obstacles.extend(read.obstacles);
+        }
+        self.asked.append(&mut other.asked);
+        self.busy.extend(other.busy);
+    }
+}
+
+/// Keeps the obstacles that one view meets apart from those of the views before
+/// it in the same turn. A provider can be blocked for one viewer alone, for
+/// example by the space of the viewer's profile.
+pub(super) struct ViewRead<'a> {
+    worker: &'a Worker,
+    earlier: Attempt,
+}
+
+impl<'a> ViewRead<'a> {
+    pub fn new(worker: &'a Worker) -> Self {
+        let mut earlier = Attempt::default();
+        earlier.swap(worker);
+        // A view can use what an earlier one has read, and depends on it too.
+        worker
+            .remote_dependencies
+            .replace(std::mem::take(&mut earlier.asked));
+        Self { worker, earlier }
+    }
+}
+
+impl Drop for ViewRead<'_> {
+    fn drop(&mut self) {
+        let mut turn = std::mem::take(&mut self.earlier);
+        let mut read = Attempt::default();
+        read.swap(self.worker);
+        turn.merge(read);
+        turn.swap(self.worker);
     }
 }
 
@@ -592,7 +648,6 @@ impl Program {
         let reader = self.declaration();
         let id = site.handle;
         let interface = site.interface;
-        let audience = site.audience.clone();
         frame.project_reference(
             &reader.plan,
             site,
@@ -600,7 +655,7 @@ impl Program {
             || provider.query_plan(None),
             identity,
             labels,
-            source.map(|d| (d, audience)),
+            source,
             world,
             session,
         )?;
@@ -734,7 +789,7 @@ impl Live {
                 // silently reading it as absent and committing wrong state.
                 Err(_) => {
                     worker.busy_sources.borrow_mut().insert(space);
-                    // An earlier read of this turn could still use it.
+                    // An earlier read could still use it.
                     if let Some(blocked) = worker.blocked.borrow_mut().get_mut(&space) {
                         blocked.obstacles.insert(space);
                     }
@@ -850,6 +905,7 @@ impl Live {
                     handle,
                     interface,
                     audience: audience.clone(),
+                    path: Label::default(),
                     role,
                 };
                 if let Some(exports) = &source.exports {
@@ -893,7 +949,7 @@ impl Live {
                         || source.program.query_plan(Some(&source.identity)),
                         &source.identity,
                         labels,
-                        Some((&mut dictionary, audience.clone())),
+                        Some(&mut dictionary),
                         &mut host.world,
                         &host.session,
                     ) {
@@ -1116,6 +1172,7 @@ impl Live {
         trail: &Trail,
     ) -> Option<HostResult<ProviderExpiry>> {
         let contract = reader.interface.requires.get(&site.interface)?;
+        let person = self.path_reader(peer, None);
         world.member_queries.remove(&(site.handle, site.interface));
         let mut owners = BTreeMap::new();
         for (&query, required) in &contract.queries {
@@ -1126,9 +1183,10 @@ impl Live {
                 continue;
             }
             // A missing entry refuses only the calls to this query.
-            let Some((owner, installed)) =
-                self.member_owner(peer, instance, &required.name).ok()?
-            else {
+            let passed = self
+                .member_owner(peer, &person, instance, &required.name)
+                .ok()?;
+            let Some((owner, installed)) = passed.owner else {
                 continue;
             };
             if owner != instance && installed.existence != Default::default() {
@@ -1136,20 +1194,22 @@ impl Live {
             }
             owners
                 .entry(owner)
-                .or_insert_with(|| (installed, MemberSelection::default()))
-                .1
+                .or_insert_with(|| (installed, passed.label, MemberSelection::default()))
+                .2
                 .queries
                 .insert(query);
         }
         for (&field, required) in &contract.outputs {
-            let Some((owner, installed)) =
-                self.member_owner(peer, instance, &required.name).ok()?
-            else {
+            let passed = self
+                .member_owner(peer, &person, instance, &required.name)
+                .ok()?;
+            let Some((owner, installed)) = passed.owner else {
                 let slot = (site.handle, site.interface, Some(field));
+                let audience = passed_on(labels, &site.audience, passed.label).ok()?;
                 world.member_values.remove(&slot);
                 world.member_unavailable.insert(
                     slot,
-                    commonfabric_core_exec::Datum::new(Value::Bool(true), site.audience.clone()),
+                    commonfabric_core_exec::Datum::new(Value::Bool(true), audience),
                 );
                 continue;
             };
@@ -1158,13 +1218,18 @@ impl Live {
             }
             owners
                 .entry(owner)
-                .or_insert_with(|| (installed, MemberSelection::default()))
-                .1
+                .or_insert_with(|| (installed, passed.label, MemberSelection::default()))
+                .2
                 .fields
                 .insert(field);
         }
+        // The role does not depend on the inputs that lead to the fields.
+        let viewer = did(&peer.session.principal.0).as_str().into();
+        world
+            .instance_roles
+            .insert(site.handle, (viewer, site.role, site.audience.clone()));
         let mut expiry = ProviderExpiry(None);
-        for (owner, (installed, fields)) in owners {
+        for (owner, (installed, path, fields)) in owners {
             wrapper.2.insert(owner);
             let program = Program::load(self, &installed)?;
             let mut nested;
@@ -1190,12 +1255,13 @@ impl Live {
                     interface: site.interface,
                     role: site.role,
                     audience: site.audience.clone(),
+                    path,
                 },
                 &program.declaration(),
                 || program.query_plan(Some(&self.application.identity)),
                 &self.application.identity,
                 labels,
-                Some((source, site.audience.clone())),
+                Some(source),
                 world,
                 session,
             ) {
@@ -1206,12 +1272,13 @@ impl Live {
             current: "[UI]".into(),
             former: Default::default(),
         };
-        let view = self
-            .member_owner(peer, instance, &name)
-            .ok()?
+        let passed = self.member_owner(peer, &person, instance, &name).ok()?;
+        let view = passed
+            .owner
             .filter(|(owner, p)| *owner == instance || p.existence == Default::default())
             .map(|(_, p)| crate::http::web_view(&p.plan).is_some());
-        Frame::project_view(world, site.handle, site.interface, &site.audience, view);
+        let audience = passed_on(labels, &site.audience, passed.label).ok()?;
+        Frame::project_view(world, site.handle, site.interface, &audience, view);
         Some(Ok(expiry))
     }
 
@@ -1273,6 +1340,7 @@ impl Live {
             handle,
             interface,
             audience: audience.clone(),
+            path: Label::default(),
             role,
         };
         let mut expiry = nested.provider_expiry;
@@ -1298,7 +1366,7 @@ impl Live {
             || provider.query_plan(Some(&self.application.identity)),
             &self.application.identity,
             labels,
-            Some((&mut nested.labels, audience.clone())),
+            Some(&mut nested.labels),
             world,
             session,
         ) {
@@ -1466,6 +1534,7 @@ impl Live {
             handle,
             interface,
             audience: audience.clone(),
+            path: Label::default(),
             role,
         };
         if spread && external.is_none() {
@@ -1620,7 +1689,7 @@ impl Live {
                 || provider.query_plan(Some(&identity)),
                 &identity,
                 labels,
-                Some((&mut nested.labels, audience)),
+                Some(&mut nested.labels),
                 &mut host.world,
                 &host.session,
             )
@@ -1809,6 +1878,17 @@ fn a_trail_starts_outside_and_counts_on_in_another_space() {
     assert!(away.leave([3; 32]).is_none());
 }
 
+/// Adds the label of the inputs that led to an instance to the label that its
+/// values carry on a page.
+pub(crate) fn passed_on(
+    labels: &mut LabelDictionary,
+    audience: &commonfabric_core_kernel::TimedLabel,
+    path: Label,
+) -> Result<commonfabric_core_kernel::TimedLabel, commonfabric_core_kernel::KernelFault> {
+    let path = labels.intern(path)?;
+    labels.observe(audience, &path)
+}
+
 pub(crate) fn unavailable_instance(
     world: &mut World,
     plan: &ExecutablePlan,
@@ -1984,6 +2064,7 @@ impl Live {
         }
         let program = Program::load(self, installed)?;
         let d = program.declaration();
+        let person = self.path_reader(peer, None);
         let mut host = current.frame(installed.hash)?;
         let mut wished = Handles::new();
         if has_wishes {
@@ -2019,6 +2100,20 @@ impl Live {
         let mut providers = BTreeMap::new();
         let mut exports = BTreeMap::new();
         for (id, edges) in targets {
+            // Nothing on the page may tell where a reference leads that this
+            // person may not read. The page is as if the reference were empty.
+            let mut followed = Vec::with_capacity(edges.len());
+            for edge in edges {
+                let (row, field, _) = &edge;
+                let clearance = host.session.clearance();
+                if readable_field(&host.world, row, *field, clearance, &mut current.labels).ok()? {
+                    followed.push(edge);
+                }
+            }
+            let edges = followed;
+            if edges.is_empty() {
+                continue;
+            }
             current.dependencies.insert(*id.as_bytes());
             let external = self
                 .reader
@@ -2146,38 +2241,41 @@ impl Live {
                         ) {
                             continue;
                         }
-                        if let Some((owner, installed)) = self
-                            .member_owner(peer, *id.as_bytes(), &required.name)
-                            .ok()?
-                        {
+                        let passed = self
+                            .member_owner(peer, &person, *id.as_bytes(), &required.name)
+                            .ok()?;
+                        if let Some((owner, installed)) = passed.owner {
                             groups
                                 .entry(owner)
-                                .or_insert_with(|| (installed, MemberSelection::default()))
-                                .1
+                                .or_insert_with(|| {
+                                    (installed, passed.label, MemberSelection::default())
+                                })
+                                .2
                                 .queries
                                 .insert(query);
                         }
                     }
                     for (&export, required) in &contract.outputs {
-                        let Some((owner, installed)) = self
-                            .member_owner(peer, *id.as_bytes(), &required.name)
-                            .ok()?
-                        else {
+                        let passed = self
+                            .member_owner(peer, &person, *id.as_bytes(), &required.name)
+                            .ok()?;
+                        let Some((owner, installed)) = passed.owner else {
                             let slot = (id, interface, Some(export));
+                            let labels = &mut current.labels;
+                            let audience = passed_on(labels, &existence, passed.label).ok()?;
                             host.world.member_values.remove(&slot);
                             host.world.member_unavailable.insert(
                                 slot,
-                                commonfabric_core_exec::Datum::new(
-                                    Value::Bool(true),
-                                    existence.clone(),
-                                ),
+                                commonfabric_core_exec::Datum::new(Value::Bool(true), audience),
                             );
                             continue;
                         };
                         groups
                             .entry(owner)
-                            .or_insert_with(|| (installed, MemberSelection::default()))
-                            .1
+                            .or_insert_with(|| {
+                                (installed, passed.label, MemberSelection::default())
+                            })
+                            .2
                             .fields
                             .insert(export);
                     }
@@ -2185,15 +2283,19 @@ impl Live {
                         current: "[UI]".into(),
                         former: Default::default(),
                     };
-                    let available = self.member_owner(peer, *id.as_bytes(), &view).ok()?.map(
-                        |(owner, installed)| {
-                            current.dependencies.insert(owner);
-                            crate::http::web_view(&installed.plan).is_some()
-                        },
-                    );
-                    Frame::project_view(&mut host.world, id, interface, &existence, available);
-                    for (owner, (installed, fields)) in groups {
+                    let passed = self
+                        .member_owner(peer, &person, *id.as_bytes(), &view)
+                        .ok()?;
+                    let available = passed.owner.map(|(owner, installed)| {
                         current.dependencies.insert(owner);
+                        crate::http::web_view(&installed.plan).is_some()
+                    });
+                    let audience = passed_on(&mut current.labels, &existence, passed.label).ok()?;
+                    Frame::project_view(&mut host.world, id, interface, &audience, available);
+                    for (owner, (installed, path, fields)) in groups {
+                        current.dependencies.insert(owner);
+                        let audience =
+                            passed_on(&mut current.labels, &existence, path.clone()).ok()?;
                         let selected = Program::load(self, &installed)?;
                         let declaration = selected.declaration();
                         let extra;
@@ -2207,7 +2309,7 @@ impl Live {
                             let Some(mut projection) = projection else {
                                 let reason = UnavailableReason::Error;
                                 let world = &mut host.world;
-                                let known = existence.clone();
+                                let known = audience.clone();
                                 unavailable_instance(world, &d.plan, id, interface, known, reason);
                                 let labels = &mut current.labels;
                                 program
@@ -2251,7 +2353,7 @@ impl Live {
                                 {
                                     value.occurrence = id;
                                     let label = &mut value.datum.label;
-                                    *label = current.labels.observe(label, &existence).ok()?;
+                                    *label = current.labels.observe(label, &audience).ok()?;
                                     exports.insert((id, interface, export), value);
                                 }
                             }
@@ -2264,6 +2366,7 @@ impl Live {
                                     handle: id,
                                     interface,
                                     audience: existence.clone(),
+                                    path,
                                     role: peer.access(self)?,
                                 },
                                 &declaration,
@@ -2310,6 +2413,7 @@ impl Live {
                         handle: id,
                         interface,
                         audience: existence.clone(),
+                        path: Label::default(),
                         role: peer.access(self)?,
                     };
                     frame
@@ -2343,6 +2447,7 @@ impl Live {
                                     handle: id,
                                     interface,
                                     audience: existence.clone(),
+                                    path: Label::default(),
                                     role: current.policy.viewer_role?,
                                 },
                                 &provider,
@@ -3485,6 +3590,25 @@ fn a_blocked_provider_names_only_the_spaces_that_could_not_be_read() {
     assert!(turn.add(page, provider, &unread(leaf)));
     assert_eq!(turn.blocked[&provider].obstacles, [provider, leaf].into());
 
+    // Two views of a turn can meet different obstacles.
+    let behind = || {
+        let mut view = read(provider);
+        assert!(view.add(page, provider, &unread(leaf)));
+        view
+    };
+    // The refused read of a rule leaves only the blocked provider.
+    let mut rule = behind();
+    rule.busy.clear();
+    for [mut turn, view] in [
+        [unread(provider), behind()],
+        [behind(), unread(provider)],
+        [rule, unread(provider)],
+    ] {
+        turn.merge(view);
+        assert!(turn.busy.contains(&provider));
+        assert_eq!(turn.blocked[&provider].obstacles, [provider, leaf].into());
+    }
+
     // The page never waits for itself.
     let mut turn = read(provider);
     assert!(turn.add(page, provider, &unread(page)));
@@ -3552,6 +3676,9 @@ enum Check {
     Home {
         verb: &'static str,
     },
+    /// Two people see an instance that shows each of them the name in their own
+    /// profile, and the space of one profile moves away.
+    Profiles,
     /// A press while the space of the title is in use, or one that makes a rule
     /// of the page run.
     Press {
@@ -3610,6 +3737,12 @@ async fn a_home_in_use_defers_the_page_and_its_events() -> HostResult<()> {
 async fn a_home_in_use_defers_an_event_that_requires_its_value() -> HostResult<()> {
     let page = include_str!("../../../tests/fixtures/home-title.tsx");
     foreign_windows(page, Check::Home { verb: "sign" }).await
+}
+
+#[tokio::test]
+async fn a_profile_that_cannot_be_read_puts_off_only_the_view_of_its_person() -> HostResult<()> {
+    let instance = include_str!("../../../tests/fixtures/profile-title.tsx");
+    foreign_windows(instance, Check::Profiles).await
 }
 
 #[tokio::test]
@@ -3677,6 +3810,7 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
         Address, BusyRetry, Client, Condition, Credentials, Entity, Journal, Save, SourceBundle,
         at, parse_lenient, space,
     };
+    use commonfabric_core_exec::space_instance::{ReviewSurface, Role};
     use futures_util::SinkExt;
     use serde_json::json;
     use socket::key;
@@ -3714,6 +3848,71 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
         assert_eq!(saved["status"], "committed", "{saved}");
         let verb = at(&base, Entity::SpaceInstance, vec!["instantiate".into()])?;
         Ok((verb, saved))
+    }
+
+    /// Makes the person's home, which offers a profile that gives them a name.
+    async fn install_profile(client: &mut Client, n: u8, name: &str) -> HostResult<Space> {
+        const OFFER: &str = r#"
+import {pattern, handler, type PatternState, type InstanceRef} from "@commonfabric/pattern-language";
+type Card = InstanceRef<{title:string}>;
+interface State {card?:Card}
+const choose=handler<{card:Card},State>(({card},s)=>{s.card=card;});
+export const Home=pattern((s:PatternState<State>)=>({choose:choose(s),profile:s.card}));
+"#;
+        const PROFILE: &str = r#"
+import {pattern, type PatternState, type Default} from "@commonfabric/pattern-language";
+export const Profile=pattern((s:PatternState<{title:Default<string,"NAME">}>)=>({title:s.title}));
+"#;
+        let profile = install(client, n, &PROFILE.replace("NAME", name)).await?;
+        let (create, saved) = save_source(client, true, n + 5, OFFER).await?;
+        let args = json!({"lineage":saved["lineage"], "bindings":{}, "root":true});
+        let made = client
+            .call(&create, args, [n + 7; 32], &mut |_| Ok(false))
+            .await?;
+        assert_eq!(made["status"], "committed", "{made}");
+        let choose = format!("{}/choose", made["instance"].as_str().unwrap());
+        let choose = parse_lenient(&choose, None)?;
+        let args = json!({"card":profile.to_string()});
+        let chosen = client
+            .call(&choose, args, [n + 8; 32], &mut |_| Ok(false))
+            .await?;
+        assert_eq!(chosen["status"], "committed", "{chosen}");
+        space(&profile)
+    }
+
+    /// Gives the second person a role in the space of `base`.
+    async fn admit(client: &mut Client, base: &Address, role: Role, n: u8) -> HostResult<()> {
+        let grant = at(base, Entity::SpaceInstance, vec!["grant".into()])?;
+        let subject = hex::encode(key(2).did().digest());
+        let args = json!({"subject":subject, "role":role as u8});
+        let reply = client
+            .call_reviewed(&grant, args, [n; 32], ReviewSurface::Native, &mut |_| {
+                Ok(true)
+            })
+            .await?;
+        assert_eq!(reply.json["status"], "committed", "{}", reply.json);
+        Ok(())
+    }
+
+    /// Installs a page that is bound to `card`.
+    async fn install_bound(
+        client: &mut Client,
+        n: u8,
+        text: &str,
+        card: &Address,
+    ) -> HostResult<(Address, PlanLock)> {
+        let (create, saved) = save_source(client, false, n, text).await?;
+        let lock = PlanLock::parse(saved["lock"].as_str().unwrap()).unwrap();
+        let input = lock.exports.active["input:entry#Page.card"].to_string();
+        let args = json!({
+            "lineage": saved["lineage"], "bindings": {(input): card.to_string()}, "root": false
+        });
+        let reply = client
+            .call(&create, args, [n + 2; 32], &mut |_| Ok(false))
+            .await?;
+        assert_eq!(reply["status"], "committed", "{reply}");
+        let instance = parse_lenient(reply["instance"].as_str().unwrap(), None)?;
+        Ok((instance, lock))
     }
 
     async fn install_with_bindings(
@@ -3754,7 +3953,8 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
     }
 
     let root = tempfile::tempdir()?;
-    let gate = matches!(check, Check::Diamond).then(|| Arc::new(Served::default()));
+    let gate =
+        matches!(check, Check::Diamond | Check::Profiles).then(|| Arc::new(Served::default()));
     let directory = Directory::gated(
         root.path(),
         CreationPolicy {
@@ -3913,6 +4113,107 @@ export const Home=pattern((s:PatternState<{title:Default<string,"Ada">}>)=>({tit
         assert_eq!(known(), found);
         settle(&mut socket, &call("measure", 36)).await;
         assert_eq!(known(), found);
+        stop.cancel();
+        server.await??;
+        return Ok(());
+    }
+    if matches!(check, Check::Profiles) {
+        const PAGE: &str = r#"
+import {pattern, type PatternState, type InstanceRef} from "@commonfabric/pattern-language";
+interface State {card?:InstanceRef<{title:string}>}
+export const Page=pattern((s:PatternState<State>)=>({shown:s.card?.title ?? "None"}));
+"#;
+        let ada = install_profile(&mut client, 20, "Ada").await?;
+        let mut other = connect(2, "other").await?;
+        install_profile(&mut other, 30, "Grace").await?;
+        let (page, _) = install_bound(&mut client, 40, PAGE, &note).await?;
+        for (n, base) in [(50, &note), (51, &page)] {
+            admit(&mut client, base, Role::Writer, n).await?;
+        }
+        let desc = client.describe_labeled(&note).await?;
+        let Some(Entity::Row(id)) = note.entity() else {
+            panic!()
+        };
+        let add = desc.exports.iter().find(|e| e.name == "add").unwrap().id;
+        let press = ClientMessage::Event(event(space(&note)?, *id, add, desc.plan_hash, 33));
+        let desc = client.describe_labeled(&page).await?;
+        let Some(Entity::Row(id)) = page.entity() else {
+            panic!()
+        };
+        let subscribe = SubscribeMessage {
+            sub_id: 1,
+            request_id: 41,
+            space: space(&page)?.to_vec(),
+            instance: id.to_vec(),
+            view: desc.exports.iter().find(|e| e.name == "shown").unwrap().id,
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 1,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
+            session_values: vec![],
+        }
+        .encode_read(&ReadOptions::default())
+        .unwrap();
+        // The views are computed in the order of their session identifiers, which
+        // are random. One of Ada's has to come before one of Grace's.
+        let mut viewers = vec![];
+        loop {
+            for (person, name) in [(1, "Ada"), (2, "Grace")] {
+                let opened = socket::open_kind(format!("{endpoint}/ws"), person, ClientKind::Row);
+                let mut socket = opened.await.0;
+                let first = exchange(&mut socket, subscribe.clone()).await;
+                assert_eq!(titles(first), [format!("{name} 0")]);
+                viewers.push((name, socket));
+            }
+            let turn = shared.turn(space(&page)?).await?;
+            let subscribers = turn.slot.live.as_ref().unwrap().subscribers.values();
+            let people: Vec<_> = subscribers
+                .filter_map(|s| Some(s.peer.upgrade()?.session.principal.0))
+                .collect();
+            let is = |n| move |person: &Space| *person == key(n).did().digest();
+            if people.iter().position(is(1)) < people.iter().rposition(is(2)) {
+                break;
+            }
+        }
+        /// Waits until a viewer sees `text`.
+        async fn sees(socket: &mut socket::Socket, text: &str) {
+            let wait = async {
+                loop {
+                    let ServerMessage::Frame(frame) = socket::receive(socket).await else {
+                        panic!("Expected a frame")
+                    };
+                    if frame.deltas.iter().any(|d| has_text(&d.delta, true, text)) {
+                        break;
+                    }
+                }
+            };
+            let limit = std::time::Duration::from_secs(20);
+            let seen = tokio::time::timeout(limit, wait).await;
+            seen.unwrap_or_else(|_| panic!("{text} was not shown"));
+        }
+
+        // Ada's profile moves to another server. Then the instance changes, and
+        // the page has to read it again for both people.
+        let gate = gate.as_ref().unwrap();
+        gate.table.seal(&did(&ada));
+        shared.evict(ada).await?;
+        let frame = settle(&mut viewers[1].1, &press).await;
+        assert!(
+            matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
+            "{frame:?}"
+        );
+        for (_, socket) in viewers.iter_mut().filter(|(name, _)| *name == "Grace") {
+            sees(socket, "Grace 1").await;
+        }
+
+        gate.table.open(&did(&ada), 2);
+        for (_, socket) in viewers.iter_mut().filter(|(name, _)| *name == "Ada") {
+            sees(socket, "Ada 1").await;
+        }
         stop.cancel();
         server.await??;
         return Ok(());
@@ -4121,7 +4422,6 @@ export const Home=pattern((s:PatternState<{title:Default<string,"Ada">}>)=>({tit
     }
     if matches!(check, Check::Sender) {
         use commonfabric_core_client::Edit;
-        use commonfabric_core_exec::space_instance::{ReviewSurface, Role};
         use commonfabric_core_kernel::Atom;
         use commonfabric_core_store::schema::Value as Stored;
 
@@ -4152,17 +4452,7 @@ export const Rooms = pattern((s:PatternState<State>)=>{
             .await?;
         assert_eq!(reply["status"], "committed", "{reply}");
         for (base, role) in [(&book, Role::Writer), (&note, Role::Sender)] {
-            let grant = at(base, Entity::SpaceInstance, vec!["grant".into()])?;
-            let reply = client
-                .call_reviewed(
-                    &grant,
-                    json!({"subject":hex::encode(key(2).did().digest()), "role":role as u8}),
-                    [31 + role as u8; 32],
-                    ReviewSurface::Native,
-                    &mut |_| Ok(true),
-                )
-                .await?;
-            assert_eq!(reply.json["status"], "committed", "{}", reply.json);
+            admit(&mut client, base, role, 31 + role as u8).await?;
         }
         let mut viewer = connect(2, "viewer").await?;
         for (name, expected) in [
@@ -4196,26 +4486,6 @@ export const Rooms = pattern((s:PatternState<State>)=>{
         return Ok(());
     }
     if matches!(check, Check::Between | Check::Press { .. }) {
-        async fn install_bound(
-            client: &mut Client,
-            n: u8,
-            text: &str,
-            card: &Address,
-        ) -> HostResult<(Address, PlanLock)> {
-            let (create, saved) = save_source(client, false, n, text).await?;
-            let lock = PlanLock::parse(saved["lock"].as_str().unwrap()).unwrap();
-            let input = lock.exports.active["input:entry#Page.card"].to_string();
-            let args = json!({
-                "lineage": saved["lineage"], "bindings": {(input): card.to_string()}, "root": false
-            });
-            let reply = client
-                .call(&create, args, [n + 2; 32], &mut |_| Ok(false))
-                .await?;
-            assert_eq!(reply["status"], "committed", "{reply}");
-            let instance = parse_lenient(reply["instance"].as_str().unwrap(), None)?;
-            Ok((instance, lock))
-        }
-
         if let Check::Press { rule } = check {
             use commonfabric_core_exec::{Datum, client as browser};
             use commonfabric_core_kernel::LabelDictionary;

@@ -76,7 +76,7 @@ dedicated worker.
   ended without the client knowing which value it left. If it leaves out a
   value, or sends one, the `subscribe` names no positions, because changes
   alone would not correct a view that shows it. The server
-  drops all values of the message if the client does not hold the plan, or if
+  drops all values of the message if it does not name the plan, or if
   one of them is not a value that an edit in that plan could have sent. The
   fields of an embedded pattern are not carried. A view of a branch does not
   continue, because its branch ends with the connection. A client that keeps
@@ -109,32 +109,44 @@ dedicated worker.
   carries evidence, because the evidence names a delivery that the page no
   longer shows (CLIENT-65).
 - **CLIENT-11.** A text field's editing state stays in its component. A handle
-  carries the field's value in and out under the component's debounce. A
-  value that arrives from the core does not replace text a person is
-  composing. It does not replace newer text with older text either. The
-  server's answer to an edit shows the field as that edit left it, and the
-  person may have typed more. While an edit is unanswered, or a later
+  carries the field's value in and out under the component's debounce. A value
+  that arrives from the core does not replace text a person is composing. It
+  also does not replace text that the field has not reported yet, whoever
+  caused the value: another person, a button, or the server's answer to an
+  earlier edit. This holds for `cf-input`, `cf-textarea`, `textarea`, and an
+  `input` in which people type. The value waits until the field reports the
+  text or the person leaves it. There are two exceptions. A refused press can
+  put the value into the field (CLIENT-65). And if only a reviewed
+  `cf-submit` reports the text, no value waits, because the press discloses
+  the value that the text replaces, and the person has to see it. A native field with only `onChange` reports
+  its text when the person leaves it, and an `input` also on Enter. A submit
+  reports the text of a component too. If the person leaves a field that has
+  nothing to report, for example because they restored the text, the field
+  shows the value. A browser also sends a `change` when the person leaves a
+  field whose text the core replaced after their last edit. The client does
+  not report that text, because the person did not enter it. In these fields
+  and in a `select`, a value does not replace newer text with older text
+  either. The server's answer to an edit shows the field as that edit left it,
+  and the person may have typed more. While an edit is unanswered, or a later
   gesture whose immediate result wrote to the field, a value that comes from
-  the server waits. When the last of these answers is applied, the field
-  shows the latest value. The core's immediate result for the last edit, or
-  for a gesture after it, does not wait (CLIENT-10). While an edit is
-  unanswered, what the core received before a gesture is painted before that
-  gesture is submitted, because the reply contains both. When a view waits
-  for a new baseline, that paint is not possible, and the text field values in
-  the reply wait too. The same holds for a native `input`, `select` or
-  `textarea`. One that reports only `change` tells the core of its text when
-  the person leaves it, and a value that arrives before that replaces the text.
-  A composition counts as an edit when it starts and when
-  it ends. A value that waited for it is applied after the field has reported
-  the composed text, so the value cannot replace that text first.
-  The binding of a text field is required to do three things,
-  and where a kept component does not, the component is changed. It
-  neither submits nor replaces text while an input-method composition is in
-  progress. It shows a value that arrives from the core, a reset to the
-  empty string included, when the component's property already holds that
-  value and only the inner field differs. It delivers one event for one
-  gesture, for a component that today sends both its own event and a native
-  one.
+  the server waits. When the last of these answers is applied, the field shows
+  the latest value. The core's immediate result for the last edit, or for a
+  gesture after it, does not wait once the field has reported its text
+  (CLIENT-10). While an edit is unanswered, what the core received before a
+  gesture is painted before that gesture is submitted, because the reply
+  contains both. When a view waits for a new baseline, that paint is not
+  possible, and the text field values in the reply wait too. A composition
+  counts as an edit when it starts and when it ends. A value that waited for
+  it is applied after the field has reported the composed text, so the value
+  cannot replace that text first. Not every browser sends an event for the
+  text that a composition leaves in an element with `onInput`, so the client
+  reports that text itself. The binding of a text field is required to do
+  three things, and where a kept component does not, the component is changed.
+  It neither submits nor replaces text while an input-method composition is in
+  progress. It shows a value that arrives from the core, a reset to the empty
+  string included, when the component's property already holds that value and
+  only the inner field differs. It delivers one event for one gesture, for a
+  component that today sends both its own event and a native one.
 - **CLIENT-12.** The first screen has a combined budget of 470,000 gzip
   bytes for WebAssembly and client JavaScript (CORE-17). Gzip each executable
   separately and sum the sizes. JavaScript includes the shell, browser host,
@@ -263,7 +275,7 @@ that a reader can skip
 
 | Message | Direction | Carries |
 | --- | --- | --- |
-| `subscribe` | Client to server | A subscription number, the instance and the exported view, the view's parameters, a window (a cursor and a count), and the hashes of the plans the client already holds; from a view that continues on a new session, also the tab's session-scope values (CLIENT-7) |
+| `subscribe` | Client to server | A subscription number, the instance and the exported view, the view's parameters, a window (a cursor and a count), and the hashes of the plans the client already holds (for a view that continues, SERVER-18); from a view that continues on a new session, also the tab's session-scope values (CLIENT-7) |
 | `window` | Client to server | A subscription number and a new cursor and count |
 | `unsubscribe` | Client to server | A subscription number |
 | `event` | Client to server | A client event identifier, the instance and the handler, which is an exported verb or a bound handler, or the instance and an input that holds a verb reference (CORE-108), the owning row where the handler belongs to a sub-pattern applied per row, the arguments, the session-scope values the handler reads, the client event identifiers it depends on, an optional `sealed_burst` descriptor when sealing or replaying an open micro-frame burst (CLIENT-115, CALL-2), the session's `session_slot` and per-space `event_seq`, and the event's inline ML-DSA-65 signature (or signed gesture evidence where the action is trusted, CLIENT-65, CLIENT-112) |
@@ -676,6 +688,24 @@ the only source of confirmed state.
   predicted and which holes of the template the prediction covers.
 - **CLIENT-51.** A view inside a trusted surface is drawn from confirmed rows
   only.
+
+### The sign on a pressed control
+
+The host marks the control of a gesture that has no answer 150 ms after the
+person made it. That includes a gesture that waits in the page, for the answer
+to typed text (CLIENT-65) or behind another gesture, and has no event yet. The
+control pulses, or fades under the reduced motion preference, and gets
+`aria-busy`. A form's gesture marks the button or the field that submitted it.
+The control gets no mark if the core's reply to the gesture contained a change
+of the page, if the control supplies a pending display value, if its template
+sets `aria-busy`, or if the component already shows the change, as a text field
+and a set of tabs do. The mark ends with a reply of the core that changes the
+page, the outcome of the event, the end of a gesture that made no event, a
+refusal by the page or the core, or the end of the view. A busy reply and a lost
+connection keep the mark of an event, because it is still open. A reviewed
+control gets it only from its own event, after a separate confirmation if it
+needs one. The mark says that a gesture has no answer yet and nothing about its
+result, so CLIENT-51 holds.
 
 ### Pending display values
 
