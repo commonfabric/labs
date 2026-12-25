@@ -142,8 +142,18 @@ person expects. It installs each pattern in `runtime/client/bench/pages.json`
 from its source on a new local server, signs in through the web shell in Chrome,
 opens the page several times and presses the listed controls. The network has no
 delay. A `!` in its table marks an opening that takes longer than 300 ms, and a
-press whose first change takes longer than 50 ms. To add a page, add it to the
-list with the steps that fill it with data.
+press whose first change takes longer than 50 ms.
+
+To add a page, add it to the list. `calls` names the exported verbs that fill it
+with data before its first opening. A call can repeat (`times`, with `$n` for
+its number), run once for each row of an exported list (`rows`, with `$row` for
+the row), or be made by each visitor (`"by": "visitors"`). `sources` makes an
+instance of a second entry in each of `spaces` new spaces, fills it with `calls`
+of its own, and a call of the page with `"rows": "$sources"` gives the page each
+address as `$row`. The page `many-spaces` lists 20 counters this way. `setup`
+holds steps on the page itself, after its first opening. `presses` holds one
+round, which must lead back to where it began. A round can fill in fields. That
+is not timed.
 
 - "Shown" is the drawing with nine tenths of the finished page's text. For a
   press, it is the drawing of the first change. A mark that a control is waiting,
@@ -153,14 +163,46 @@ list with the steps that fill it with data.
 - "Answer" is the server's first message after the press.
 - The line "first" is the first opening after the server started.
 
+`"visitors": 10` repeats the rounds while ten other people have the page open.
+Each has a key made for the run and may write to the space. They connect without
+a browser, but the server treats the connections as those of browsers and
+computes the page for each of them. A visitor holds only the subscription to the
+page, not the shell's own ones, and costs the server about as much as an open
+tab. The table lists these presses again, with the number of visitors.
+"Visitors" is the time from the click until the last visitor received the
+change. Compare "server" and "rows" with those of the same press without
+visitors: they show what a change costs the server for each open page. The page
+`long-list` shows 20 of 2,000 rows. Its press "Count for me" changes nothing on
+the pages of the visitors, and they receive no update. The server still computes
+each visitor's page again to find that out, so this press costs more with
+visitors than without them. The difference is the cost of pages that do not
+change.
+
+"Server" and "rows" come from the server's `CF_WORK_LOG`. The line of an event
+covers the time and the store reads from the start of the request until the
+server has computed and queued the change for every subscriber of that space,
+not only for the person who pressed. It leaves out the wait for the space's
+turn, the sending over the network, the work in other spaces, and calls to
+outside services that the event starts. The line of an opening covers the time
+that the server takes to open and read other spaces, but not the rows that it
+reads there. So the line "first" of `many-spaces` shows the cost of opening 20
+spaces in its times only, and `--check`, which compares counts, does not notice
+when that cost grows. For a press that changes a source, "server" and "rows" are
+those of the source's space. Only "shown" and "finished" include the change of
+the page's own view. Rows count only what is read from the store, so a page that
+is computed again from rows in memory adds to the time and not to the rows.
+
 `--output` also writes counts that are the same on a slow or busy machine: the
 bytes on the socket, the rows that the server read, its transactions and syncs,
-and whether the page showed the effect of a press before the answer.
+and whether the page showed the effect of a press before the answer. Only the
+bytes of an opening differ between runs, by about 0.1%, in the message with the
+page's first view.
 `runtime/client/bench/pages.work.json` holds the accepted counts. `--check` fails
 when bytes or rows grow by more than 10%, when a page or press needs another
 transaction or sync, or when a press that did not wait for the server now does.
 After an intended change, or after a gain, write the new counts with `--accept`
-and commit the file.
+and commit the file. A page without accepted counts also fails the check, which
+prints the page's counts.
 
 `--pages FILE` times patterns outside the repository. The accepted counts are
 then in `FILE` with `.work.json` in place of `.json`.

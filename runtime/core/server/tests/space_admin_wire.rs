@@ -227,6 +227,33 @@ fn result(f: &FrameMessage) -> &Value {
     v
 }
 
+/// Reads at most `count` rows of a view after the row `after`.
+async fn page(
+    s: &mut Socket,
+    target: Space,
+    view: u32,
+    after: Option<[u8; 32]>,
+    count: u32,
+) -> Result<FirstMessage, Refusal> {
+    let ClientMessage::Subscribe(mut m) =
+        ClientMessage::decode(&subscription(target.0, target.1, view)).unwrap()
+    else {
+        panic!()
+    };
+    let cursor = after.map(Vec::from).unwrap_or_default();
+    m.window = ViewWindow { cursor, count };
+    let options = ReadOptions {
+        once: true,
+        ..Default::default()
+    };
+    let bytes = m.encode_scoped(&options, None).unwrap();
+    match ServerMessage::decode(&exchange(s, bytes).await).unwrap() {
+        ServerMessage::First(first) => Ok(first),
+        ServerMessage::Refusal(refused) => Err(refused.reason),
+        other => panic!("{other:?}"),
+    }
+}
+
 async fn read(
     s: &mut Socket,
     target: Space,
@@ -735,6 +762,47 @@ async fn reviewed_invitation_preview_redemption_withdrawal_and_revocation() {
     server.stop().await;
 }
 
+/// READ-21. A page begins after the last row of the page before it. If that row
+/// was removed since, the server refuses the page, and does not answer that the
+/// list has ended. The reader goes on after an earlier row.
+#[tokio::test]
+async fn a_page_after_a_removed_row_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    for n in 2..6 {
+        let grant = SpaceVerb::Grant(person(n), Role::Reader);
+        commit(&mut owner, target, 40 + n, grant).await;
+    }
+    // Reads one member at a time, and notes who it is.
+    let who = |rows: &[u8]| {
+        let mut people = 1..6;
+        people.find(|&n| contains_value(rows, Value::Bytes(id(n).to_vec())))
+    };
+    let mut listed: Vec<([u8; 32], u8)> = vec![];
+    loop {
+        let after = listed.last().map(|(row, _)| *row);
+        let first = page(&mut owner, target, 3, after, 1).await.unwrap();
+        listed.push((ids(&first.rows)[0], who(&first.rows).unwrap()));
+        if first.dictionaries.identifiers.last() == Some(&0) {
+            break;
+        }
+    }
+    assert_eq!(listed.len(), 5);
+
+    // A member other than the owner leaves after the page with their row.
+    let at = (1..4).find(|&at| listed[at].1 != 1).unwrap();
+    let revoke = SpaceVerb::Revoke(person(listed[at].1));
+    commit(&mut owner, target, 50, revoke).await;
+    let refused = page(&mut owner, target, 3, Some(listed[at].0), 9).await;
+    assert_eq!(refused.unwrap_err(), Refusal::NotFound);
+    let rest = page(&mut owner, target, 3, Some(listed[at - 1].0), 9).await;
+    let mut expected: Vec<_> = listed[at + 1..].iter().map(|(row, _)| *row).collect();
+    expected.sort();
+    assert_eq!(ids(&rest.unwrap().rows), expected);
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn administration_branch_and_reviewed_recovery() {
     let dir = tempfile::tempdir().unwrap();
@@ -982,13 +1050,12 @@ async fn authority_is_rechecked_for_every_directory_request() {
             .scoped(1, vec![], Some(scope.encode().unwrap()))
             .await;
         assert!(matches!(control, Control::Welcome { .. }));
-        subscribe(&mut s, target, 1).await;
         if scope.reads.is_some() {
-            assert!(matches!(
-                read(&mut s, target, 3, vec![], None).await,
-                ServerMessage::Refusal(_)
-            ));
+            for view in 1..=3 {
+                assert_hidden(&mut s, target, view).await;
+            }
         } else {
+            subscribe(&mut s, target, 1).await;
             subscribe(&mut s, target, 3).await;
         }
         assert!(matches!(
@@ -1129,6 +1196,22 @@ export const List = pattern((s:PatternState<State>)=>({
         .scoped(1, vec![], Some(scope.encode().unwrap()))
         .await;
     assert!(matches!(control, Control::Welcome { .. }));
+    // The space has no `everyone` entry, so a public bound is sent none of it.
+    assert!(Described::decode(&exchange(&mut limited, describe.clone()).await).is_none());
+    assert_hidden(&mut limited, app, export("count").id).await;
+    assert!(!matches!(
+        invoke(&mut limited, call(6, "edit")).await.outcomes[0].kind,
+        Outcome::Committed { .. }
+    ));
+    // A bound that names the owner is sent the interface, under its own role.
+    let scope = Scope {
+        reads: Some(vec![key(1).did().clone()]),
+        ..scope
+    };
+    let (mut limited, control) = server
+        .scoped(1, vec![], Some(scope.encode().unwrap()))
+        .await;
+    assert!(matches!(control, Control::Welcome { .. }));
     let limited_desc = Described::decode(&exchange(&mut limited, describe).await).unwrap();
     assert!(
         limited_desc
@@ -1142,7 +1225,7 @@ export const List = pattern((s:PatternState<State>)=>({
         ServerMessage::First(_)
     ));
     assert!(matches!(
-        invoke(&mut limited, call(6, "edit")).await.outcomes[0].kind,
+        invoke(&mut limited, call(10, "edit")).await.outcomes[0].kind,
         Outcome::Refused { .. }
     ));
     let refused = invoke(&mut sender, call(4, "edit")).await;
@@ -1155,10 +1238,12 @@ export const List = pattern((s:PatternState<State>)=>({
         matches!(accepted.outcomes[0].kind, Outcome::Committed { .. }),
         "{accepted:?}"
     );
-    assert!(matches!(
-        read(&mut owner, app, export("count").id, vec![], None).await,
-        ServerMessage::First(_)
-    ));
+    // Only `manage` by the owner and `add` by the sender took effect. The
+    // outcome of an edit under the public bound does not say so itself.
+    assert_value(
+        &rows(&mut owner, app, export("count").id, None).await,
+        Value::Number(2f64.to_bits()),
+    );
     server.stop().await;
 }
 
@@ -5935,6 +6020,15 @@ async fn instance_exports_protect_private_reads_and_public_writes() {
         SpaceVerb::Grant(Subject::Everyone, Role::Reader),
     )
     .await;
+    // The view is data of its own space too, which has no `everyone` entry.
+    assert_hidden(&mut limited, book.app, titles).await;
+    commit(
+        &mut owner,
+        book.target,
+        9,
+        SpaceVerb::Grant(Subject::Everyone, Role::Reader),
+    )
+    .await;
     assert_value(
         &rows(&mut limited, book.app, titles, None).await,
         Value::text(&"Note".into()),
@@ -6288,6 +6382,8 @@ mod configured_references;
 #[path = "support/cross_space_verbs.rs"]
 mod cross_space_verbs;
 
+#[path = "support/editor_page_instances.rs"]
+mod editor_page_instances;
 #[path = "support/instance_bindings.rs"]
 mod instance_bindings;
 #[path = "support/interface_changes.rs"]
@@ -6308,6 +6404,8 @@ mod prediction_rows;
 mod refused_plans;
 #[path = "support/removed_instances.rs"]
 mod removed_instances;
+#[path = "support/removed_patterns.rs"]
+mod removed_patterns;
 #[path = "support/root_upgrades.rs"]
 mod root_upgrades;
 #[path = "support/saved_types.rs"]

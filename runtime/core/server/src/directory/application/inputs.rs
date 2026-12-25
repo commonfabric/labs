@@ -1187,7 +1187,7 @@ fn readable_target(live: &Live, peer: &Peer, instance: [u8; 32]) -> Result<Insta
     let target = live
         .instance_plan(peer, instance, None)
         .ok_or(ReasonClass::NotFound)?;
-    if !peer.access(live).is_some_and(|r| r.can_read())
+    if !peer.direct_read(live).is_some_and(|r| r.can_read())
         || live
             .core
             .store()
