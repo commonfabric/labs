@@ -1,6 +1,7 @@
 //! What a loop over a text computes, and what it costs.
 
 use super::{json::App, *};
+use commonfabric_core_exec::runtime::HANDLER_BASE_FUEL;
 
 fn app(body: &str) -> App {
     App::new(&format!(
@@ -88,6 +89,44 @@ fn a_loop_over_a_text_costs_its_length() {
         };
         let (short, long) = (fuel(200), fuel(2_000));
         assert!(long < 10.5 * short, "{body}: {short} {long}");
+    }
+}
+
+/// Both executors search the text. They must agree on the parts of each match
+/// and on their labels. A named group can have the name of the searched text.
+#[test]
+fn a_handler_searches_a_long_text() {
+    let mut app = app(r#"let sum = 0;
+        for (const m of text.matchAll(/^> (?<input>\w+)/gm)) {
+          sum += m.input.length + (m.groups?.input ?? "").length;
+        }
+        const last = text.match(/(?<none>x)?(?<input>[^\n]+)$/);
+        const same = last?.input === text ? "same" : "other";
+        s.written = `${JSON.stringify(sum)} ${same} ${last?.groups?.input ?? ""} ${last?.groups?.none ?? "none"}`;"#);
+    let mail = "> quoted line\nA line of the answer.\n".repeat(1_000) + "The end";
+    let run = app.load_as_reference(&mail, 10_000_000);
+    let sum = 1_000 * (mail.len() + "quoted".len());
+    let expected = format!("{sum} same The end none");
+    assert_eq!(app.written(&run, "written"), json::text(&expected));
+}
+
+/// The fuel of one event is enough to search 100,000 characters of a mail.
+#[test]
+fn an_event_searches_a_hundred_thousand_characters() {
+    let mail = format!(
+        "{}On 12 May 2026, Ada <ada@example.org> wrote:\r\n",
+        "A line of a mail that somebody wrote on some day.\r\n".repeat(30)
+    );
+    let mail = mail.repeat(100_000 / mail.len());
+    for search in [r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g", "^On (.*) wrote:$/gm"] {
+        let mut app = app(&format!(
+            "let found = 0;
+             for (const m of text.matchAll(/{search})) if (m[0] !== \"\") found += 1;
+             s.written = JSON.stringify(found);"
+        ));
+        let run = app.load_as_reference(&mail, HANDLER_BASE_FUEL);
+        let found = mail.matches("Ada").count().to_string();
+        assert_eq!(app.written(&run, "written"), json::text(&found), "{search}");
     }
 }
 

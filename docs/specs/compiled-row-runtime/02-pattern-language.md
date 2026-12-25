@@ -712,12 +712,14 @@ ends.
   `map` over the collection of groups, as
   `messages.filter((m) => m.conversation === conversation).toSorted(newest)[0]`,
   and is absent for a group with no row (LANG-153 has the case of a group of
-  `NaN`). The engine reads it from an index and sorts nothing. Where the groups
-  are the distinct values of that field (LANG-127), a `toSorted` of the result
-  by the same comparator followed by a `slice` is a window whose work is its
-  count ([VIEW-89](07-queries-views-and-rules.md#aggregates)): the newest
-  message of each of the 50 most recent conversations reads about 50
-  messages, whatever the collection holds.
+  `NaN`). In a view, over a stored list grouped by a required field that cannot
+  be null, this is a _group query_: the engine reads the row from an index and
+  sorts nothing. Where the groups are the distinct values of that field
+  (LANG-127), a `toSorted` of the result by the same comparator followed by a
+  `slice` is a window whose work is its count
+  ([VIEW-89](07-queries-views-and-rules.md#aggregates)): the newest message of
+  each of the 50 most recent conversations reads about 50 messages, whatever
+  the collection holds.
 
   ```ts
   // Shown for illustration only.
@@ -1124,7 +1126,9 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   (LABEL-92): a handler is not run, a derived value is unavailable, and a
   row falls under the read's row mode, so a list typed
   `RequiresIntegrity<Kind, Reviewed>[]` under `skip` holds the reviewed
-  kinds only. `hasIntegrity<R>(value)` is the guard for a reader that
+  kinds only. A pattern that a view applies shows nothing at its position
+  where the view gives its input a value without `R`, and the rest of the
+  view is shown. `hasIntegrity<R>(value)` is the guard for a reader that
   wants both cases: it is true when the value carries `R`, and where it is
   true the value's type is `Integrity<T, R>`. Its spelling is a
   placeholder. This requirement is proposed with LABEL-92.
@@ -1816,9 +1820,14 @@ declarations. Compiling a pattern requires no TypeScript type check.
     `new RegExp("a", "g")` with constant texts. In JavaScript such an
     expression with the flag `g` keeps a position from one call of `test` or
     `exec` to the next, so these calls are compile errors.
-  - A regular expression reads a text of at most 4,096 UTF-16 code units. A
-    longer one ends the event with a `Range` fault. `matchAll` puts a copy of
-    the text into each match as `m.input`, and is charged for it.
+  - A regular expression reads a text of any length that a text can have
+    (CORE-112). Its cost grows with the length of the text and not faster
+    (CORE-71). The fuel of a handler is enough to search about 100,000
+    characters once, and a few thousand with a class of whole texts such as
+    `\p{RGI_Emoji}`. The text `m.input` is the text that was searched, and costs
+    nothing. A result has at most 4,096 matches, as an array has at most 4,096
+    elements. A search for more ends the event with a `Range` fault, so a
+    handler first takes a part of the text.
 - **LANG-153.** `list[i]` has the type `T | undefined`, as `list.at(i)` has. A
   position without an element gives `undefined`, which includes a negative or
   fractional one.

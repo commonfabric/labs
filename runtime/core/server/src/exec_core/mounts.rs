@@ -8,7 +8,10 @@ use crate::{
     http::web_view,
 };
 use commonfabric_core_exec::{
-    Datum, Reference, VerifiedPlan, World, cfc::Session, client::projected, eval::OutputRow,
+    Datum, Reference, VerifiedPlan, World,
+    cfc::{PartPolicies, Session, meets_requirements},
+    client::projected,
+    eval::OutputRow,
 };
 use commonfabric_core_kernel::{Clearance, LabelDictionary};
 use std::{
@@ -178,6 +181,7 @@ impl Places {
 #[derive(Default)]
 pub(crate) struct SharedParts {
     parts: BTreeMap<(PlanHash, BTreeSet<InputId>), SharedPart>,
+    policies: BTreeMap<PlanHash, PartPolicies>,
     /// How many contexts the page keeps, including those of the parts of its
     /// parts.
     contexts: Rc<Cell<usize>>,
@@ -505,7 +509,17 @@ fn mount(
                 return None;
             };
             // A position whose child has a failed input shows nothing (LANG-92).
-            if values.values().any(|value| value.reason().is_some()) {
+            // A value below what the child requires is one (LABEL-92).
+            let own = match parts.policies.entry(hash) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let space = request.space.as_slice().try_into().ok();
+                    entry.insert(PartPolicies::new(&child, eval.session, space, labels))
+                }
+            };
+            if values.values().any(|value| value.reason().is_some())
+                || !meets_requirements(&child, own.floors(), &values, labels)
+            {
                 return Some(());
             }
             next = trail.application();
@@ -531,6 +545,7 @@ fn mount(
                         Found::Nothing
                     } else {
                         let mut world = captured_world(eval.world, &Default::default());
+                        own.enter(&mut world);
                         match source.look_up(&child, open, eval, &mut world, labels, next.as_ref()?)
                         {
                             None => Found::Failed,
@@ -548,8 +563,8 @@ fn mount(
                     let contexts = parts.contexts.clone();
                     let part = SharedPart {
                         parts: SharedParts {
-                            parts: Default::default(),
                             contexts: contexts.clone(),
+                            ..Default::default()
                         },
                         found,
                     };
@@ -566,7 +581,7 @@ fn mount(
             };
             looks_up = !matches!(part.found, Found::Nothing);
             let captured = (values, relations);
-            let world = application(eval, &part.found, &child, row.id, captured, labels);
+            let world = application(eval, (&part.found, own), &child, row.id, captured, labels);
             let Some(world) = world else {
                 if matches!(site.target, SubPlanTarget::Reference { .. }) {
                     return Some(());
@@ -768,26 +783,6 @@ fn read_lookups(
     world.query_parameters.extend(parameters);
 }
 
-/// Holds each open wish of a part to the floor that the part's own plan
-/// requires.
-pub(crate) fn set_floors(
-    part: &ExecutablePlan,
-    open: &BTreeSet<InputId>,
-    viewer: &str,
-    session: &commonfabric_core_exec::cfc::Session,
-    world: &mut World,
-) -> HostResult<()> {
-    for id in open {
-        if let Some(policy) = part.inputs[id].requires_integrity {
-            let floor = integrity_floor(&part.policies[&policy].integrity, viewer)?;
-            world
-                .integrity
-                .insert(policy, session.clearance().requiring(&floor));
-        }
-    }
-    Ok(())
-}
-
 fn window(
     eval: &Evaluator,
     sub: &BrowserSubscription,
@@ -895,7 +890,7 @@ fn captured(
 /// up has the context of its page.
 fn application(
     eval: &Evaluator,
-    found: &Found,
+    (found, own): (&Found, &PartPolicies),
     child: &VerifiedPlan,
     row: Id,
     (mut values, mut relations): Captured,
@@ -968,7 +963,11 @@ fn application(
             capture_rows(eval.world, &relations, &mut world);
             world
         }
-        Found::Nothing | Found::Failed => captured_world(eval.world, &relations),
+        Found::Nothing | Found::Failed => {
+            let mut world = captured_world(eval.world, &relations);
+            own.enter(&mut world);
+            world
+        }
     };
     world.query_parameters.extend(parameters);
     world.member_arrays.extend(arrays);
@@ -985,8 +984,8 @@ fn application(
     Some(world)
 }
 
-/// A mounted child inherits the authenticated context of `parent`, but of its
-/// rows only those of `relations`.
+/// A mounted child inherits the authenticated context of `parent`, but none of
+/// its policies, and of its rows only those of `relations`.
 pub(crate) fn captured_world(
     parent: &World,
     relations: &std::collections::BTreeSet<RelationId>,
@@ -1019,7 +1018,7 @@ pub(crate) fn captured_world(
         inputs: Default::default(),
         embeddings: parent.embeddings.clone(),
         partitions: parent.partitions.clone(),
-        policies: parent.policies.clone(),
+        policies: Default::default(),
         rows: Default::default(),
         tombstones: parent.tombstones.clone(),
         existence: parent.existence.clone(),
@@ -1033,7 +1032,7 @@ pub(crate) fn captured_world(
         context: parent.context.clone(),
         reasons: parent.reasons.clone(),
         destinations: parent.destinations.clone(),
-        integrity: parent.integrity.clone(),
+        integrity: Default::default(),
     };
     capture_rows(parent, relations, &mut world);
     world
@@ -1200,8 +1199,6 @@ impl Source for Windows<'_, '_> {
         trail: &Trail,
     ) -> Option<()> {
         let read = self.read;
-        let viewer = subject(read.actor.principal);
-        set_floors(part, open, &viewer, page.session, world).ok()?;
         let supplied = read
             .roots
             .look_up(
