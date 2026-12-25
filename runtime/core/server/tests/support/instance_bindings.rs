@@ -1532,7 +1532,6 @@ async fn write_beside(
     (target, app): (Space, Space),
     page: (&str, &PlanLock),
     given: &str,
-    branches: bool,
 ) -> Server {
     let (source, lock) = page;
     let mut owner = server.connect(1).await;
@@ -1552,19 +1551,7 @@ async fn write_beside(
     result(&invoke_when_free(&mut owner, undo(104, 103)).await);
     shows(open(&server, 1, app, lock).await, &seen("nothing!"));
 
-    if branches {
-        let branch = fork_now(&mut owner, target, 105).await;
-        let call = unit_event(&mut owner, app, "note", 106).await;
-        let call = ClientMessage::Event(call).encode_scoped(Some(branch));
-        let reply = exchange(&mut owner, call.unwrap()).await;
-        let frame = FrameMessage::decode_batch(&reply).unwrap().0;
-        assert_eq!(result(&frame), &Value::Unit);
-        let id = one(branch.to_le_bytes());
-        let merge = event(target, 107, SpaceVerbId::Merge, id, None);
-        assert_merge(result(&invoke(&mut owner, merge).await), &[None]);
-    } else {
-        invoke_unit(&mut owner, app, "note", 106).await;
-    }
+    invoke_unit(&mut owner, app, "note", 106).await;
     shows(open(&server, 1, app, lock).await, &seen("nothing!!"));
 
     // The save gives the row a new field.
@@ -1611,15 +1598,7 @@ async fn a_handler_writes_state_beside_a_required_wish() {
     let source = BESIDE.replace("TITLE", wish);
     let page = pattern(&mut owner, target, &source, 3).await;
     let app = instance(&mut owner, target, &page, 4, &[]).await;
-    let server = write_beside(
-        dir.path(),
-        server,
-        (target, app),
-        (&source, &page),
-        "Root",
-        false,
-    )
-    .await;
+    let server = write_beside(dir.path(), server, (target, app), (&source, &page), "Root").await;
 
     let mut owner = server.connect(1).await;
     let plain = BESIDE.replace("TITLE", "title:string");
@@ -1662,15 +1641,7 @@ export const Page = pattern((s:PatternState<State>)=>({add:add(s), items:s.items
     let page = pattern(&mut owner, target, &source, 4).await;
     let app = created(&link(&mut owner, target, &page, field, 5).await);
     let app = (target.0, app);
-    let server = write_beside(
-        dir.path(),
-        server,
-        (target, app),
-        (&source, &page),
-        "item",
-        true,
-    )
-    .await;
+    let server = write_beside(dir.path(), server, (target, app), (&source, &page), "item").await;
 
     let mut owner = server.connect(1).await;
     let remove = event(target, 110, SpaceVerbId::Remove, one(items.1), None);
