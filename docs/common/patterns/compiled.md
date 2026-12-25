@@ -210,11 +210,18 @@ of its changes are saved.
 
 The first instance of a pattern gives the space the tables for all its later
 instances. If you then add, change or remove a field in the created pattern, an
-event that creates an instance is refused with `unavailable`. The same happens
-when its view starts to need another index, for example for the first five rows
-of a list in another order. The server's log names the pattern or the list whose
-fields or indexes changed. Creation works again when you save the earlier
-version. A new list is no problem, because it gets a table of its own.
+event that creates an instance is refused with `unavailable`. The instances that
+exist keep their version of the pattern and go on working. A row that one of
+them adds has the default of each field that its version lacks. What a person
+enters there for a field that you removed is not kept. Two things can fail in
+them. They cannot add a row if a field that their version lacks has no default,
+or one whose readers depend on the person. A value that they show from a field
+that you removed is not available if that field had no such default. Creation is
+also refused when its view starts to need another index, for example for the
+first five rows of a list in another order. The server's log names the pattern
+or the list whose fields or indexes changed. Creation works again when you save
+the earlier version. A new list is no problem, because it gets a table of its
+own.
 
 ```tsx
 // Shown as a compiled pattern.
@@ -391,6 +398,20 @@ pass through 16 spaces. An instance beyond that, or one that lies in a space
 the chain already passed through, is unavailable to its reader. For example,
 when two pages in different spaces read each other, each page shows the
 other's own fields, and what the other reads back from it is unavailable.
+
+The root of a space and a page with a text editor cannot read an instance of
+another pattern from their own source, such as one that their handler made. The
+same holds for any instance of the space that a handler made of a pattern other
+than the first one in its source, or that stays on an earlier version. Its members
+are unavailable there, while an ordinary page shows them. Save such a pattern as a
+lineage of its own to read it from a root.
+
+When the instances on such a page read further instances, the server makes at
+most 2,048 of these further reads for one update of the page. It follows a chain
+of such instances for at most 12 of them. A value beyond either limit is
+unavailable, and so is one that leads back to the page or to an instance on the
+way to it. What shows the value stays empty, the rest of the page stays, and only
+the server's log names a limit.
 
 ## Choose with a switch
 

@@ -380,8 +380,9 @@ impl Read<'_> {
             self.root,
             None,
         )?;
-        demand.begin(self.policy.time);
+        demand.begin(self.policy.instance, self.policy.time);
         if self.host.has_instances(self.policy.instance) {
+            let read = demand.shows_exports.then_some(self);
             demand.cache.park();
             self.host.compose_inputs(
                 &mut projection,
@@ -393,6 +394,7 @@ impl Read<'_> {
                 &|id| crate::describe::visible(self.store, self.actor.principal, self.labels, id),
                 Some(demand),
                 0,
+                read,
             )?;
         }
         if mode != ProjectionMode::Historical && !demand.deferred.is_empty() {
@@ -431,7 +433,7 @@ impl Read<'_> {
         worlds: &mut Worlds,
     ) -> HostResult<world::Output> {
         self.check_existence()?;
-        demand.begin(self.policy.time);
+        demand.begin(self.policy.instance, self.policy.time);
         self.evaluate_at(
             verified,
             demand,
@@ -550,21 +552,17 @@ impl Read<'_> {
             // reads an instance. Any other page here needs only the instances
             // that its own views look up.
             let has_editor = !plan.interface.text_editors.is_empty();
-            let externals = provider::resolve_external_handles(
+            let wishes = demand.wishes.clone();
+            let externals = self.resolve_handles(
                 verified,
                 &supplied,
                 world,
                 &session,
-                self.identity,
                 dictionary,
-                &self.roots.homes,
-                self.host
-                    .directory_links
-                    .get(&self.actor.id)
-                    .map(Arc::as_ref),
-                &|id| Ok(self.store.read(|s| s.external_instance(id))?),
-                &|wish| has_editor || demand.wishes.contains(&wish),
-                Some((&mut demand.targets_read, &mut demand.expiry)),
+                worlds,
+                demand,
+                &|wish| has_editor || wishes.contains(&wish),
+                0,
             )?;
             if !externals.is_empty() || demand.targets_read.len() > before_handles {
                 demand.cache.park();
@@ -593,6 +591,10 @@ impl Read<'_> {
                 let stored_collection = |relation| {
                     !projection.expired.contains(&relation)
                         && !self.policy.inputs.values().any(|f| f.relation == relation)
+                };
+                // An older instance can declare an index that the table lacks.
+                let has_indexes = |relation| {
+                    snapshot.has_indexes(key(plan, relation), &plan.relations[&relation])
                 };
                 // SQLite indexes describe the head. Rewound projections read
                 // their materialized relations in the private image.
@@ -717,7 +719,9 @@ impl Read<'_> {
                             && plan.relations[&relation].scope == Scope::PerSpace
                             && !self.host.has_instances(self.policy.instance)
                         {
-                            scoped = if plan.interface.index_reads.contains_key(&view.query) {
+                            scoped = if plan.interface.index_reads.contains_key(&view.query)
+                                && has_indexes(relation)
+                            {
                                 evaluator.with_instance_prefix(
                                     view.query,
                                     snapshot,
@@ -736,7 +740,8 @@ impl Read<'_> {
                                         ((projection.loaded.contains(&r)
                                             || projection.activated.contains(&r)
                                             || missing_inputs.contains(&r))
-                                            && stored_collection(r))
+                                            && stored_collection(r)
+                                            && has_indexes(r))
                                         .then(|| directory.collection_instance(r))
                                     },
                                 )
@@ -779,7 +784,7 @@ impl Read<'_> {
                             reader = &bounded;
                         }
                         let source = source
-                            .filter(|_| !restrict_index)
+                            .filter(|&relation| !restrict_index && has_indexes(relation))
                             .map(|relation| indexed::Source::Sqlite(snapshot, key(plan, relation)));
                         let access = source.map(|s| indexed::Access {
                             source: s,
@@ -917,7 +922,7 @@ impl Read<'_> {
             if matches!(
                 walk,
                 Err(Refusal::Refused | Refusal::InvalidInput | Refusal::Missing)
-            ) && (self.host.has_instances(self.policy.instance)
+            ) && ((self.host.has_instances(self.policy.instance) || demand.reads_members)
                 && world
                     .member_unavailable
                     .values()
@@ -1310,6 +1315,7 @@ impl ExecSpaceCore {
         // reader sees the difference and may have no access to the input.
         if collaborative::enabled(plan)
             || provider::declares_instances(plan)
+            || demand.reads_members
             || plan.reads_membership()
             || demand.project_children
             || demand.join_responses
