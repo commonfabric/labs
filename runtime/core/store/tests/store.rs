@@ -1650,6 +1650,14 @@ fn public_column_defaults_leave_prior_rows_and_writer_evidence_untouched() {
         store.write(|tx| tx.upsert(RELATION, &first)),
         Err(Error::Format("Row is missing a required top-level field"))
     ));
+    // The label states that the value is absent, as in the shared row of a
+    // scoped field without a default.
+    let mut absent = row(3, GRANTED);
+    absent.field_labels = [(80, GRANTED)].into();
+    store.write(|tx| tx.upsert(RELATION, &absent)).unwrap();
+    let written = store.read(|r| r.get(RELATION, &absent.id)).unwrap();
+    assert_eq!(written, Some(absent.clone()));
+    store.write(|tx| tx.delete(RELATION, &absent.id)).unwrap();
     store.park().unwrap();
     let copy = dir.path().join("copy");
     std::fs::copy(&path, &copy).unwrap();

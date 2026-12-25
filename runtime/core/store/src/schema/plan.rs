@@ -437,9 +437,13 @@ impl Schema {
     }
 
     /// Validates the logical values and moves named paths into their own slots.
+    /// A field with a label and no value is stored as absent. The shared row of a
+    /// scoped field without a default has no value to give (DATA-23), whether or
+    /// not the field requires one.
     pub(crate) fn normalize_values(
         &self,
         fields: &mut std::borrow::Cow<'_, BTreeMap<u32, Value>>,
+        labels: &BTreeMap<u32, u32>,
     ) -> Result<(), &'static str> {
         let mut paths = self
             .fields
@@ -450,7 +454,7 @@ impl Schema {
             })
             .collect::<Vec<_>>();
         if paths.is_empty() {
-            return self.validate_values(fields);
+            return self.validate_values(fields, labels);
         }
 
         // Restore parent slots first so newly selected children can be moved
@@ -464,7 +468,7 @@ impl Schema {
                 restore_nested(fields.get_mut(&root).expect("present root"), path, value)?;
             }
         }
-        self.validate_values(fields)?;
+        self.validate_values(fields, labels)?;
         for (id, root, path) in paths.into_iter().rev() {
             if let Some(value) = fields
                 .get_mut(&root)
@@ -476,7 +480,11 @@ impl Schema {
         Ok(())
     }
 
-    fn validate_values(&self, fields: &BTreeMap<u32, Value>) -> Result<(), &'static str> {
+    fn validate_values(
+        &self,
+        fields: &BTreeMap<u32, Value>,
+        labels: &BTreeMap<u32, u32>,
+    ) -> Result<(), &'static str> {
         for (&id, field) in &self.fields {
             let value = fields.get(&id).or_else(|| {
                 let (root, path) = field.path.as_ref()?;
@@ -485,7 +493,8 @@ impl Schema {
             if value.is_some_and(|value| !field.accepts(value)) {
                 return Err("Row value differs from its stored semantic type");
             }
-            if value.is_none() && field.requires_top_level_value() {
+            let absent = value.is_none() && !labels.contains_key(&id);
+            if absent && field.requires_top_level_value() {
                 return Err("Row is missing a required top-level field");
             }
         }
