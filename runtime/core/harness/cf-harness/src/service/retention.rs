@@ -1,7 +1,14 @@
 //! Apply the configured age to the close event. A failed export keeps all
-//! records for a later attempt. No timer is needed for an open session.
+//! records for a later attempt, and the other sessions are removed as usual.
+//! No timer is needed for an open session.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    fs,
+    os::unix::fs::DirBuilderExt,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use harness_loop::Clock;
 use harness_records::{EventBody, SessionId, SessionRemoval, SessionStatus, Stamp};
@@ -10,7 +17,9 @@ use super::{Service, SystemClock};
 use crate::{export, private};
 
 impl Service {
-    /// Catch up after downtime before serving requests (RUN-20).
+    /// Catch up after downtime before serving requests (RUN-20). A session that
+    /// cannot be removed is named and stays. An unusable export root concerns
+    /// every session that is due, so the harness does not start with it.
     pub(crate) async fn retain(self: &Arc<Self>) -> Result<(), String> {
         let retained = self.retain_sessions().await;
         self.sweep_skills();
@@ -28,35 +37,36 @@ impl Service {
             }
             let id = listed.id;
             self.sent.remove(&id);
-            let held = self
-                .store
-                .session(&id)
-                .map_err(|e| e.to_string())?
-                .ok_or("Missing closed session")?;
-            let last = self
-                .store
-                .events(&id, held.next_position.saturating_sub(1), 1)
-                .map_err(|e| e.to_string())?;
-            let Some(closed) = last
-                .first()
-                .filter(|e| matches!(e.body, EventBody::SessionClosed(_)))
-            else {
-                return Err("Closed session has no close event.".into());
-            };
-            let left = closed
-                .time
-                .0
-                .saturating_add(policy.age_ms)
-                .saturating_sub(now);
-            if left == 0 {
-                let slot = self.slot(&id);
-                let _lock = slot.lifecycle.lock().await;
-                self.remove_locked(&id).await?;
-            } else {
-                self.expire_after(id, left);
+            match self.closed_at(&id) {
+                Ok(closed) => {
+                    let left = closed.saturating_add(policy.age_ms).saturating_sub(now);
+                    if left == 0 {
+                        self.archive_root()?;
+                        self.remove(&id).await;
+                    } else {
+                        self.expire_after(id, left);
+                    }
+                }
+                Err(problem) => stays(&id, &problem),
             }
         }
         Ok(())
+    }
+
+    fn closed_at(&self, id: &SessionId) -> Result<u64, String> {
+        let held = self
+            .store
+            .session(id)
+            .map_err(|e| e.to_string())?
+            .ok_or("Missing closed session")?;
+        let last = self
+            .store
+            .events(id, held.next_position.saturating_sub(1), 1)
+            .map_err(|e| e.to_string())?;
+        last.first()
+            .filter(|e| matches!(e.body, EventBody::SessionClosed(_)))
+            .map(|closed| closed.time.0)
+            .ok_or_else(|| "Closed session has no close event.".into())
     }
 
     /// Removes acquired skills that no session of the store still names. A
@@ -78,18 +88,55 @@ impl Service {
         let service = Arc::downgrade(self);
         self.spawn(async move {
             tokio::time::sleep(Duration::from_millis(ms)).await;
-            if let Some(service) = service.upgrade()
-                && let Err(error) = service.expire(id).await
-            {
-                eprintln!("cf-harness: session removal failed: {error}");
+            if let Some(service) = service.upgrade() {
+                service.remove(&id).await;
+                service.sweep_skills();
             }
         });
     }
 
-    async fn expire(&self, id: SessionId) -> Result<(), String> {
-        let slot = self.slot(&id);
+    async fn remove(&self, id: &SessionId) {
+        let slot = self.slot(id);
         let _lock = slot.lifecycle.lock().await;
-        self.expire_locked(&id).await
+        if let Err(problem) = self.remove_locked(id).await {
+            stays(id, &problem);
+        }
+    }
+
+    /// The directory for archives, which exists outside the store. `None` where
+    /// sessions are removed without one.
+    fn archive_root(&self) -> Result<Option<PathBuf>, String> {
+        let Some(root) = self.retention.as_ref().and_then(|r| r.export_root.as_ref()) else {
+            return Ok(None);
+        };
+        let failed = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
+        let store = self.store.root();
+        let store = store.canonicalize().map_err(|e| failed(store, e))?;
+        let root = root.canonicalize().map_err(|e| failed(root, e))?;
+        let shown = root.display();
+        if !root.is_dir() {
+            return Err(format!("The export root {shown} is not a directory."));
+        }
+        if root.starts_with(store) {
+            return Err(format!("The export root {shown} is inside the store."));
+        }
+        Ok(Some(root))
+    }
+
+    /// Writes the archive of a session at `path` and audits it.
+    fn archive(&self, id: &SessionId, path: &Path) -> Result<String, String> {
+        let session = self
+            .store
+            .session(id)
+            .map_err(|e| e.to_string())?
+            .ok_or("Missing closed session")?;
+        let signer = export::signing_key(&session.salt).did().to_string();
+        export::write(&self.store, id, path)?;
+        let archive = harness_audit::audit(path, Some(&signer)).map_err(str::to_owned)?;
+        if archive.session != *id {
+            return Err("Archive names another session.".into());
+        }
+        Ok(path.to_str().ok_or("Export path is not text")?.to_owned())
     }
 
     pub(super) async fn expire_locked(&self, id: &SessionId) -> Result<(), String> {
@@ -99,33 +146,24 @@ impl Service {
     }
 
     async fn remove_locked(&self, id: &SessionId) -> Result<(), String> {
-        let exported_to =
-            if let Some(root) = self.retention.as_ref().and_then(|r| r.export_root.as_ref()) {
-                let root = root.canonicalize().map_err(|e| e.to_string())?;
-                if root.starts_with(
-                    self.store
-                        .root()
-                        .canonicalize()
-                        .map_err(|e| e.to_string())?,
-                ) {
-                    return Err("Retention exports must be outside the store.".into());
-                }
-                let path = root.join(format!("{id}-{}", private::random_hexadecimal::<8>()?));
-                let session = self
-                    .store
-                    .session(id)
-                    .map_err(|e| e.to_string())?
-                    .ok_or("Missing closed session")?;
-                let signer = export::signing_key(&session.salt).did().to_string();
-                export::write(&self.store, id, &path)?;
-                let archive = harness_audit::audit(&path, Some(&signer)).map_err(str::to_owned)?;
-                if archive.session != *id {
-                    return Err("Archive names another session.".into());
-                }
-                Some(path.to_str().ok_or("Export path is not text")?.to_owned())
-            } else {
-                None
-            };
+        let exported_to = if let Some(root) = self.archive_root()? {
+            let path = root.join(format!("{id}-{}", private::random_hexadecimal::<8>()?));
+            // This fails where the name is taken, so a failed archive that is
+            // removed below is always the one written here.
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&path)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let written =
+                self.archive(id, &path)
+                    .map_err(|problem| match fs::remove_dir_all(&path) {
+                        Ok(()) => problem,
+                        Err(e) => format!("{problem} {} is left over: {e}", path.display()),
+                    });
+            Some(written?)
+        } else {
+            None
+        };
         self.store
             .remove_closed(SessionRemoval {
                 schema: Stamp::current(),
@@ -139,4 +177,8 @@ impl Service {
         super::lock(&self.sessions).remove(id);
         Ok(())
     }
+}
+
+fn stays(id: &SessionId, problem: &str) {
+    eprintln!("cf-harness: The closed session {id} stays in the store: {problem}");
 }
