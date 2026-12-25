@@ -1115,6 +1115,53 @@ export const fill = test("a fill sends both events", (t) => {
     }
 }
 
+/// LABEL-103. A page names the handler that may write its title. A part of the page has
+/// handlers of its own, and only a write to the title is refused to them.
+#[test]
+fn a_part_has_its_own_handlers_beside_a_field_with_a_named_writer() {
+    let dir = scenario(
+        r#"
+        import {handler,pattern,UI,type Default,type PatternState,type WriteAuthorizedBy} from "@commonfabric/pattern-language";
+        type Both = {title:string;n:number};
+        const add = handler<{},{n:number}>((_,s)=>{s.n = s.n + 1;});
+        const write = handler<{},{title:string}>((_,s)=>{s.title = "part";});
+        const Shows = pattern((s:PatternState<Both>)=>({
+            [UI]:<section><cf-button onClick={add(s)}>Add here</cf-button><cf-button onClick={write(s)}>Write here</cf-button>{s.title}</section>
+        }));
+        const Counts = pattern((s:PatternState<{n:number}>)=>({
+            [UI]:<section><cf-button onClick={add(s)}>Add there</cf-button></section>
+        }));
+        type State = {n:Default<number,0>;title:WriteAuthorizedBy<Default<string,"">,typeof save>};
+        const save = handler<{},Pick<State,"title">>((_,s)=>{s.title = "saved";});
+        export default pattern((s:PatternState<State>)=>({
+            title:s.title, n:s.n,
+            [UI]:<div><cf-button onClick={save(s)}>Save</cf-button><Shows title={s.title} n={s.n}/><Counts n={s.n}/></div>
+        }));
+        "#,
+        r#"
+        import {button,test} from "@commonfabric/pattern-language/test";
+        import Page from "./main.tsx";
+        export const presses = test("each part keeps its handlers",t=>{
+            const ada = t.owner("Ada");
+            const page = Page({});
+            return [
+                ada.presses(button("Add here")),
+                ada.presses(button("Add there")),
+                ada.sees(page.n,2),
+                ada.presses(button("Write here")).refused("policy"),
+                ada.sees(page.title,""),
+                ada.presses(button("Save")),
+                ada.sees(page.title,"saved"),
+            ];
+        });
+        "#,
+    );
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS each part keeps its handlers\n"
+    );
+}
+
 #[test]
 fn a_press_submits_the_paired_input_and_its_current_text() {
     let app = r#"import {pattern,handler,type PatternState,type TrustedActionWrite,type Default,UI} from "@commonfabric/pattern-language";
