@@ -733,10 +733,11 @@ async fn signed_directory_recovers_one_logical_delivery_and_releases_the_receive
         let spaces = root.join("spaces");
         let untouched = dormant::neighbors(&spaces);
         // A restart without the service must leave delivery recoverable.
-        drop(
+        let without =
             commonfabric_core_server::directory::Directory::open(&spaces, Default::default())
-                .unwrap(),
-        );
+                .unwrap();
+        without.shutdown().await;
+        drop(without);
 
         let (child, addr) = binary(root).await;
         let retry = sink.accept().await;
