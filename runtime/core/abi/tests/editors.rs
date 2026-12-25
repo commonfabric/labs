@@ -122,14 +122,18 @@ fn a_painted_row_has_a_place_and_an_unknown_one_has_none() {
 }
 
 #[test]
-fn a_nested_pattern_is_reached_through_the_instance_that_a_list_shows() {
+fn every_instance_that_a_list_shows_has_a_place() {
     let (plan, first) = list::list();
     let mut core = painted(&plan, &first);
     // The core numbers the instances that slots show from here on.
     let places = locate(&mut core, 1 << 31..(1 << 31) + 8);
-    let shown: Vec<_> = (places.iter().flatten())
-        .map(|place| (place.instance[0], place.steps))
-        .collect();
-    // The list shows the instances 11 and 12. The first one applies a pattern.
-    assert_eq!(shown, [(11, 0), (11, 1), (12, 0)]);
+    let shown: Vec<_> = places.iter().flatten().collect();
+    // The list shows the instances 11 and 12. The first one applies a pattern
+    // with an instance of its own.
+    let [first, applied, second] = shown[..] else {
+        panic!("three patterns are painted")
+    };
+    assert_eq!([first, second].map(|place| place.instance[0]), [11, 12]);
+    assert_ne!(applied.instance, first.instance);
+    assert!(shown.iter().all(|place| place.steps == 0));
 }

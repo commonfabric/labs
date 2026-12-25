@@ -379,6 +379,7 @@ export const Topics = pattern((state: PatternState<Board>) => {
                         </button>
                         <button
                           type="button"
+                          disabled={state.body === ""}
                           onClick={() =>
                             update({
                               topic,
