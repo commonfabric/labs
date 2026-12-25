@@ -2256,12 +2256,15 @@ impl BrowserBindings {
                     let named = self.names_removed(peer.actor);
                     let mut moved = moved || named && demand.chosen != demand.chosen(plan);
                     // What the person may read can change without a change of a row.
-                    if named && !moved && !demand.chosen.is_empty() {
+                    if named && !moved {
                         let shown = peer.recipient.policy(sub).ok_or("Missing policy")?;
-                        let knows = self.knows(peer.actor, &peer.session, &policy, labels)?;
-                        for id in &demand.chosen {
-                            let gone = shown.removed.contains(&Id::from_bytes(*id));
-                            moved |= gone == demand.finds(root, plan, &viewer, &knows, id)?;
+                        let gone: BTreeSet<_> = shown.removed.iter().map(Id::as_bytes).collect();
+                        if !gone.is_empty() || !demand.chosen.is_empty() {
+                            let knows = self.knows(peer.actor, &peer.session, &policy, labels)?;
+                            for id in demand.chosen.iter().chain(gone.iter().copied()) {
+                                let found = demand.finds(root, plan, &viewer, &knows, id)?;
+                                moved |= found == gone.contains(id);
+                            }
                         }
                     }
                     if !demand.targets.is_empty() && !moved {
