@@ -94,6 +94,13 @@ function ended(
 const binaryOf = (unit: string) =>
   `/target/debug/deps/${unit.replaceAll("/", "_")}`;
 
+/** The programs that the scripted machine builds beside its test binaries. */
+const PROGRAMS = ["build-script", "helper", "other-server", "server"];
+
+/** Where the scripted `machine` builds the program `name`. */
+const programOf = (machine: Machine, name: string) =>
+  path.join(machine.work, "bin", name);
+
 /** The dependencies of a driver running on the scripted `machine`. */
 function scripted(machine: Machine, signal?: (stop: () => void) => void) {
   const started: Started[] = [];
@@ -204,7 +211,7 @@ function cargo(machine: Machine, args: readonly string[]): DriverProcess {
       0,
       JSON.stringify({
         reason: "compiler-artifact",
-        executable: "/bin/helper",
+        executable: programOf(machine, "helper"),
         manifest_path: `${machine.root}/core/tools/Cargo.toml`,
         target: {
           kind: ["bin"],
@@ -255,7 +262,7 @@ function cargo(machine: Machine, args: readonly string[]): DriverProcess {
   lines.push(JSON.stringify({ reason: "compiler-artifact", executable: null }));
   lines.push(JSON.stringify({
     reason: "compiler-artifact",
-    executable: "/bin/build-script",
+    executable: programOf(machine, "build-script"),
     manifest_path: `${machine.root}/core/sums/Cargo.toml`,
     target: {
       kind: ["custom-build"],
@@ -274,7 +281,7 @@ function cargo(machine: Machine, args: readonly string[]): DriverProcess {
 
   lines.push(JSON.stringify({
     reason: "compiler-artifact",
-    executable: "/bin/server",
+    executable: programOf(machine, "server"),
     manifest_path: `${machine.root}/core/sums/Cargo.toml`,
     target: {
       kind: ["bin"],
@@ -286,7 +293,7 @@ function cargo(machine: Machine, args: readonly string[]): DriverProcess {
   if (packages.includes("other")) {
     lines.push(JSON.stringify({
       reason: "compiler-artifact",
-      executable: "/bin/other-server",
+      executable: programOf(machine, "other-server"),
       manifest_path: `${machine.root}/core/other/Cargo.toml`,
       target: {
         kind: ["bin"],
@@ -385,7 +392,12 @@ describe("run", () => {
         "",
       );
     }
-    return { root: `${work}/repository`, work, ...machine };
+    const full = { root: `${work}/repository`, work, ...machine };
+    await Deno.mkdir(path.join(work, "bin"));
+    for (const name of PROGRAMS) {
+      await Deno.writeTextFile(programOf(full, name), name);
+    }
+    return full;
   }
 
   afterEach(async () => {
@@ -580,11 +592,21 @@ describe("run", () => {
         machine.work,
         "cargo-run/profiles/core__sums__src__lib.rs",
       );
+      const reported: string[] = [];
       deps.spawn = ((spawn) => (command, options) => {
-        // An instrumented test binary writes its profile as it runs.
+        // An instrumented test binary writes its profile as it runs. This one
+        // also builds a program again, as Cargo does it.
         if (command === binaryOf(LIB) && options.args?.[0] === "adds") {
           Deno.mkdirSync(profiles, { recursive: true });
           Deno.writeTextFileSync(path.join(profiles, "1.profraw"), "");
+          Deno.removeSync(programOf(machine, "server"));
+          Deno.writeTextFileSync(programOf(machine, "server"), "server again");
+        }
+        if (command.endsWith("llvm-cov")) {
+          for (const arg of options.args?.slice(-7) ?? []) {
+            const program = arg.startsWith(machine.work);
+            reported.push(program ? Deno.readTextFileSync(arg) : arg);
+          }
         }
         return spawn(command, options);
       })(deps.spawn);
@@ -642,18 +664,17 @@ describe("run", () => {
         started.find(({ args }) => args[0] === "test")?.env
           .RUSTC_WORKSPACE_WRAPPER,
       ).toBe(wrapper);
-      const report = started.find(({ command }) =>
-        command.endsWith("llvm-cov")
-      )!;
-      expect(report.args.slice(-5)).toEqual([
+      // The program from before a test built it again ran the other tests.
+      // Another package's binary compiles the same code apart.
+      expect(reported).toEqual([
         binaryOf(LIB),
         "-object",
-        "/bin/server",
+        "server",
         "-object",
-        "/bin/helper",
+        "server again",
+        "-object",
+        "helper",
       ]);
-      // Another package's binary compiles the same code apart.
-      expect(report.args).not.toContain("/bin/other-server");
       const reports = [...Deno.readDirSync(directory)];
       expect(reports.length).toBe(1);
       // The scripted report names only a file outside the checkout.

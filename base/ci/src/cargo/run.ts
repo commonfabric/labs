@@ -164,7 +164,19 @@ interface Build {
    * the units it may serve: those of its own package, or those a build step
    * was run for.
    */
-  started: { executable: string; serves: ReadonlySet<string> }[];
+  started: Program[];
+}
+
+/** A binary that a build wrote to run as itself. */
+interface Program {
+  executable: string;
+  serves: ReadonlySet<string>;
+
+  /**
+   * The binary as the build left it. A later build that a test runs, or
+   * another step of the plan, can put a different one at `executable`.
+   */
+  kept?: string;
 }
 
 /** One test a batch accounts for. */
@@ -543,7 +555,7 @@ class Batch {
       ...features.length === 0 ? [] : ["--features", features.join(",")],
       ...this.#plan.cargoArgs,
     ];
-    const started: Build["started"] = [];
+    const started: Program[] = [];
     // The binaries a build step makes are started by the tests, so the
     // native libraries their build scripts named are searched for too.
     const linked: string[] = [];
@@ -563,7 +575,13 @@ class Batch {
       for (const directory of messages.linked) linked.push(directory);
       const serves = new Set(step.units);
       for (const { executable } of messages.artifacts) {
-        started.push({ executable, serves });
+        started.push({
+          executable,
+          serves,
+          ...wrapper === undefined
+            ? {}
+            : { kept: await this.#keep(executable) },
+        });
       }
     }
     // Each kind and name once: two targets of one name in two packages are
@@ -582,8 +600,7 @@ class Batch {
     }
     const build = builtFrom(this.#plan.targets, messages, exited, {
       CARGO: cargo,
-      // A test that builds a program itself then finds the measured one. An
-      // uninstrumented build would put another program in its place.
+      // A program that a test builds itself is measured too.
       ...instrumented(wrapper),
       ...rustupToolchain(toolchain.sysroot),
       ...this.#searchPath(
@@ -591,8 +608,30 @@ class Batch {
         toolchain,
       ),
     });
+    if (wrapper !== undefined) {
+      for (const program of build.started) {
+        program.kept = await this.#keep(program.executable);
+      }
+    }
     for (const step of started) build.started.push(step);
     return build;
+  }
+
+  /**
+   * Keeps `executable` for the coverage report as it is now, and returns where.
+   * Cargo replaces a binary by removing it, so a link goes on naming the one it
+   * was made of.
+   */
+  async #keep(executable: string): Promise<string> {
+    const kept = path.join(this.#scratch, "programs", crypto.randomUUID());
+    await Deno.mkdir(path.dirname(kept), { recursive: true });
+    try {
+      await Deno.link(executable, kept);
+    } catch {
+      // The scratch directory may be on another file system.
+      await Deno.copyFile(executable, kept);
+    }
+    return kept;
   }
 
   /**
@@ -794,8 +833,12 @@ class Batch {
         if (units.includes(target.unit)) objects.add(executable);
       }
       if (objects.size === 0) continue;
-      for (const { executable, serves } of build.started) {
-        if (units.some((unit) => serves.has(unit))) objects.add(executable);
+      for (const { executable, serves, kept } of build.started) {
+        if (!units.some((unit) => serves.has(unit))) continue;
+        if (kept !== undefined) objects.add(kept);
+        if (kept === undefined || !await sameFile(executable, kept)) {
+          objects.add(executable);
+        }
       }
       const written: string[] = [];
       for (const unit of units) {
@@ -841,6 +884,12 @@ function rustupToolchain(sysroot: string): Record<string, string> {
   return path.basename(path.dirname(sysroot)) === "toolchains"
     ? { RUSTUP_TOOLCHAIN: path.basename(sysroot) }
     : {};
+}
+
+/** Whether two paths name one file. */
+async function sameFile(a: string, b: string): Promise<boolean> {
+  const [one, other] = await Promise.all([Deno.stat(a), Deno.stat(b)]);
+  return one.ino === other.ino && one.dev === other.dev;
 }
 
 /** What makes Cargo instrument the workspace's crates, where there is a wrapper. */

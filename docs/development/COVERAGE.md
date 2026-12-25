@@ -242,10 +242,10 @@ feature, such as the harness's fault tests, counts towards no crate: the ignored
 runtime's checks, the suites of `tasks/test-topology/native.ts`, the
 repository gates and the binary build collect no coverage.
 
-A Rust test that runs `cargo build` or `cargo run` gets the measured programs,
-because the driver gives each test the setting that instruments the workspace's
-crates. A test that changes how Cargo builds, such as with other features, puts
-another program in the target directory. The report then leaves out what the
-replaced program ran in every test of the same lane. A test that needs a plan
-compiles it in its own process, as `compile()` in
-`runtime/core/exec/tests/support/compiler.rs` does.
+A Rust test that runs `cargo build` or `cargo run` can replace a program in the
+target directory that other tests of the lane start, because Cargo resolves
+features for each command. The driver gives every test the setting that
+instruments the workspace's crates, and it keeps each program as the lane built
+it, so the report covers the program from before and the one from after. Such a
+build takes time in the lane, so a test that needs a plan compiles it in its own
+process, as `compile()` in `runtime/core/exec/tests/support/compiler.rs` does.
