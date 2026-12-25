@@ -773,7 +773,7 @@ impl Turn<'_, '_> {
         Ok(dest.expires_at_ms > self.event.admitted_at_ms
             && sink.sink_id == dest.sink
             && (!external || !sink.repeatable)
-            && !sink.integrity.iter().any(IntegrityAtom::is_authorship)
+            && !sink.integrity.iter().any(IntegrityAtom::is_of_one_value)
             && sink.fits(&label)
             && super::authorized(
                 &SpaceRoles::new(self.outbox.store().members()),

@@ -193,7 +193,6 @@ built as proposed and marked.
 | Invitations by a secret | An invitation redeemed by a secret | SHARE-4 | `invitation_by_secret` |
 | Administration | An owner reads the bundle of a lineage with no instance. An owner reads the times of a space's positions | LIFE-68, LIFE-72 | None |
 | Following | Ruled by the owner: the acting principal of an upgrade under a follow, a follow whose issuer is no longer an owner, what a release may add, who records a follow, and the installer of a rule a release adds. Open: what a follow conveys, who reads a publication, and what a follower's read tells the source | LABEL-99, FOLLOW-7, FOLLOW-10, FOLLOW-12, FOLLOW-27, FOLLOW-28, FOLLOW-32 to FOLLOW-34, FOLLOW-43 | None |
-| Links | The exchange rules that release a composed URL to its destination, their guards, and the release ceiling. The owner has ruled that a link's URL leaves by such a release and that no surface of the host reviews it | LABEL-109, CLIENT-110 | None |
 | Trust in a successor | A release statement as a succession statement, a follow as naming who states successions for its owners' statements, and a replacement map as the one statement that joins two lineages | LABEL-97, FOLLOW-37, FOLLOW-58 | `successor_trust`, which the owner ruled is removed when the row is ruled |
 
 The specification has no model of identity or of one principal acting
