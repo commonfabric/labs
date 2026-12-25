@@ -305,7 +305,7 @@ impl Connection {
             if own.contains(&session) {
                 return true;
             }
-            looked_at = self.service.parent(&session);
+            looked_at = self.service.parent(&session).ok().flatten();
         }
         false
     }
@@ -317,7 +317,7 @@ impl Connection {
     fn drives(&self, session: &SessionId) -> Result<(), ProtocolError> {
         self.visible(session)?;
         self.not_worker(session)?;
-        match self.service.parent(session) {
+        match self.service.parent(session)? {
             None => Ok(()),
             Some(_) => Err(child_session()),
         }
@@ -405,7 +405,8 @@ impl Connection {
                 out.respond(id, opened).await;
             }
             Call::SessionList(_) => {
-                let sessions = self.service.list(|session| self.sees(session));
+                let own = (!grant.sees_all).then(|| self.lock().clone());
+                let sessions = self.service.list(own);
                 out.respond(id, sessions.map(|sessions| SessionListResult { sessions }))
                     .await;
             }

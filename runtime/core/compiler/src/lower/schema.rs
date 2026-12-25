@@ -1156,6 +1156,16 @@ impl Lower<'_, '_> {
         Ok((self.ty(TypeDef::Row { fields }), names))
     }
 
+    /// The type of a list that an expression makes. For a list of instances,
+    /// [`Self::scalar`] gives the type of a stored list of members.
+    pub(super) fn made(&mut self, t: &Ty) -> Result<TypeId> {
+        let Ty::Array(item, _) = t else {
+            return self.scalar(t);
+        };
+        let element = self.made(item)?;
+        Ok(self.ty(TypeDef::Array { element }))
+    }
+
     pub(super) fn scalar(&mut self, t: &Ty) -> Result<TypeId> {
         t.check_collection_key(|id| self.row_types.contains_key(id))
             .map_err(|msg| Error::error("", "PLAN-14", msg))?;

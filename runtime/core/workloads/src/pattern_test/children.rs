@@ -3,7 +3,7 @@
 
 use super::*;
 use commonfabric_core_exec::{
-    Reference,
+    Reference, VerifiedPlan,
     runtime::{Change, Destination, Staged},
 };
 use commonfabric_core_ir::identity::Id;
@@ -52,6 +52,21 @@ impl Children {
 }
 
 impl Instance<'_> {
+    /// Returns the name and the plan of a pattern that this one applies or
+    /// creates.
+    pub(super) fn linked(&self, hash: PlanHash) -> Option<(String, VerifiedPlan<'_>)> {
+        let mut imports = self.children.imports.iter();
+        let place = imports.position(|plan| plan.verified().hash() == hash)?;
+        let root = &self.source.plans[place].root;
+        // A default export has no name of its own.
+        let name = match root.rsplit_once('#') {
+            Some((module, "default")) => module,
+            Some((_, name)) => name,
+            None => root,
+        };
+        Some((name.into(), self.children.imports[place].verified()))
+    }
+
     pub(super) fn declaration(&self, index: usize) -> Result<Declaration<'_>> {
         Ok(Declaration {
             plan: self

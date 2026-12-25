@@ -654,7 +654,11 @@ impl<'a> Lower<'a, '_> {
             self.event_prediction(handler, h)
         };
         let argument_row_type = h.argument_row_type;
-        let mut session_reads = Set::new();
+        // The rows of a list have fields of their own.
+        let mut session_reads: Set<_> = (h.effects.reads.fields.iter())
+            .filter(|field| self.plan.relations[&field.relation].scope == Scope::PerSession)
+            .cloned()
+            .collect();
         for (param, fields) in &h.effects.reads.through_parameters {
             for slot in self.state.values() {
                 if slot.writable.as_ref() == h.state.get(param)
@@ -1122,7 +1126,7 @@ impl<'a> Lower<'a, '_> {
                     .map(|path| TemplateId(self.lock.templates.active[path]));
                 self.region(f, p, e, ids)
             }
-            Some(e) if matches!(self.graph.checked(&f.file, e.span())?, Ty::Instance(_)) => {
+            Some(e) if self.graph.checked(&f.file, e.span())?.shows_instance() => {
                 let v = self.expr(f, e)?;
                 self.mount(f, p, v)
             }
@@ -1193,21 +1197,37 @@ impl<'a> Lower<'a, '_> {
         e: &'a Expression<'a>,
         ids: [TemplateId; 2],
     ) -> Result<TemplateNode> {
-        let (test, branches) = match e {
+        // The value before `??` or `||` is the test and stands in one arm.
+        let (test, absence, branches) = match e {
             Expression::ConditionalExpression(c) => {
-                (&c.test, [Some(&c.alternate), Some(&c.consequent)])
+                (&c.test, false, [Some(&c.alternate), Some(&c.consequent)])
             }
-            Expression::LogicalExpression(l) if l.operator.as_str() == "&&" => {
-                (&l.left, [None, Some(&l.right)])
-            }
+            Expression::LogicalExpression(l) => match l.operator.as_str() {
+                "&&" => (&l.left, false, [None, Some(&l.right)]),
+                operator => (&l.left, operator == "??", [Some(&l.right), Some(&l.left)]),
+            },
             _ => return Err(f.fail("expected a conditional JSX child")),
         };
         let start = p.values.len();
-        let region = self.branch_template(f, p, test, ids, |this, inner, arm, i| {
-            let child = branches[i]
-                .filter(|e| !matches!(e.without_parentheses(), Expression::NullLiteral(_)));
-            this.template_root(inner, arm, child)
-        })?;
+        let region =
+            self.branch_template(f, p, (test, absence), ids, |this, inner, arm, i, value| {
+                let Some(child) = branches[i] else {
+                    return this.template_root(inner, arm, None);
+                };
+                let place = child.get_inner_expression().span();
+                let ty = this.graph.checked(&inner.file, place)?.clone();
+                if matches!(ty, Ty::Null | Ty::Undefined) || crate::types::jsx::empty_list(child) {
+                    this.template_root(inner, arm, None)
+                } else if std::ptr::eq(child, test) {
+                    // It is no element, so a drawing cannot hold it.
+                    if this.drawing {
+                        return Err(this.only_shapes(inner, place));
+                    }
+                    this.shown_value(inner, arm, value.clone(), &ty)
+                } else {
+                    this.shown(inner, arm, child)
+                }
+            })?;
         if branches[0].is_none()
             && p.values.len() == start + 1
             && let TemplateNode::Region { selector, arms, .. } = &region
@@ -1307,16 +1327,36 @@ impl<'a> Lower<'a, '_> {
         })
     }
 
+    /// Builds one template for each side of `test`, or of whether its value is
+    /// there at all if `absence` is set. `build` gets the value of `test`, which
+    /// runs once.
     fn branch_template(
         &mut self,
         f: &mut Frame,
         p: &mut Projection,
-        test: &'a Expression<'a>,
+        (test, absence): (&'a Expression<'a>, bool),
         mut ids: [TemplateId; 2],
-        mut build: impl FnMut(&mut Self, &mut Frame, &mut Projection, usize) -> Result<TemplateNode>,
+        mut build: impl FnMut(
+            &mut Self,
+            &mut Frame,
+            &mut Projection,
+            usize,
+            &Value,
+        ) -> Result<TemplateNode>,
     ) -> Result<TemplateNode> {
-        let condition = self.expr(f, test)?;
-        let condition = self.truthy(f, condition)?;
+        let value = self.expr(f, test)?;
+        let condition = value.clone();
+        let condition = match self.plan.types[condition.ty.0 as usize] {
+            TypeDef::Optional { .. } if absence => f.push(
+                self.ty(TypeDef::Bool),
+                Operation::OptionalIsSome {
+                    value: condition.id,
+                },
+                condition.trace,
+            ),
+            _ if absence => self.literal(f, TypeDef::Bool, Literal::Bool { value: true }),
+            _ => self.truthy(f, condition)?,
+        };
         p.nodes += 1;
         let selector = p.hole(condition.clone(), SinkClass::Text);
         for (index, id) in ids.iter_mut().enumerate() {
@@ -1328,7 +1368,7 @@ impl<'a> Lower<'a, '_> {
             let mut inner = self.branch_frame(f, (1 - index) as u32)?;
             inner.branch.extend(condition.trace.iter().cloned());
             self.narrow_wish(&mut inner, test, index == 1)?;
-            let root = build(self, &mut inner, &mut arm, index)?;
+            let root = build(self, &mut inner, &mut arm, index, &value)?;
             f.merge_bindings(&inner, self.graph.budget)?;
             self.install_template(Some(&inner), *id, root, &mut arm)?;
             // The renderer refreshes the active arm through its selector,
@@ -1437,41 +1477,7 @@ impl<'a> Lower<'a, '_> {
                 }
                 JSXChild::ExpressionContainer(c) => {
                     if let Some(e) = c.expression.as_expression() {
-                        let inner = e.get_inner_expression();
-                        let site = (f.file.clone(), inner.span().start);
-                        if self.drawing
-                            && !self.regions.contains_key(&site)
-                            && !self.lists.contains_key(&site)
-                            && !matches!(
-                                inner,
-                                Expression::JSXElement(_) | Expression::JSXFragment(_)
-                            )
-                        {
-                            return Err(self.only_shapes(f, inner.span()));
-                        }
-                        if let Expression::StaticMemberExpression(m) = inner
-                            && let Some(output) = self.slot_output(f, p, m)?
-                        {
-                            nodes.push(output);
-                            continue;
-                        }
-                        if matches!(
-                            self.graph.checked(&f.file, inner.span())?,
-                            Ty::View | Ty::Instance(_)
-                        ) || self.regions.contains_key(&site)
-                            || self.lists.contains_key(&site)
-                        {
-                            nodes.push(self.template_root(f, p, Some(inner))?);
-                            continue;
-                        }
-                        let mut v = self.expr(f, e)?;
-                        if self.admits_null(v.ty) {
-                            v = self.absent_if_null(f, v)?;
-                        }
-                        p.nodes += 1;
-                        nodes.push(TemplateNode::Hole {
-                            hole: p.hole(v, SinkClass::Text),
-                        });
+                        nodes.push(self.shown(f, p, e)?);
                     }
                 }
                 _ => return Err(f.fail("unsupported JSX child")),
@@ -1480,16 +1486,90 @@ impl<'a> Lower<'a, '_> {
         Ok(nodes)
     }
 
-    fn mount(&mut self, f: &mut Frame, p: &mut Projection, v: Value) -> Result<TemplateNode> {
-        let (member, interface) = self.instance(f, v)?;
+    /// Shows an expression in the place of a child.
+    fn shown(
+        &mut self,
+        f: &mut Frame,
+        p: &mut Projection,
+        e: &'a Expression<'a>,
+    ) -> Result<TemplateNode> {
+        let inner = e.get_inner_expression();
+        let ty = self.graph.checked(&f.file, inner.span())?.clone();
+        let site = (f.file.clone(), inner.span().start);
+        let list = self.lists.contains_key(&site) && ty.placed_list();
+        if self.drawing
+            && !self.regions.contains_key(&site)
+            && !list
+            && !matches!(
+                inner,
+                Expression::JSXElement(_) | Expression::JSXFragment(_)
+            )
+        {
+            return Err(self.only_shapes(f, inner.span()));
+        }
+        if let Expression::StaticMemberExpression(m) = inner
+            && let Some(output) = self.slot_output(f, p, m)?
+        {
+            return Ok(output);
+        }
+        if ty.placed() || self.regions.contains_key(&site) || list {
+            return self.template_root(f, p, Some(inner));
+        }
+        let v = self.expr(f, e)?;
+        self.shown_value(f, p, v, &ty)
+    }
+
+    /// Shows an instance or a text. Nothing stands in the place of a value that
+    /// is absent or `null`.
+    fn shown_value(
+        &mut self,
+        f: &mut Frame,
+        p: &mut Projection,
+        mut v: Value,
+        ty: &Ty,
+    ) -> Result<TemplateNode> {
+        if ty.shows_instance() {
+            return self.mount(f, p, v);
+        }
+        if self.admits_null(v.ty) {
+            v = self.absent_if_null(f, v)?;
+        }
+        if let Ty::Array(item, _) = ty.present() {
+            v = self.map_optional(f, v, |this, f, v| this.run_together(f, v, &item))?;
+        }
         p.nodes += 1;
+        Ok(TemplateNode::Hole {
+            hole: p.hole(v, SinkClass::Text),
+        })
+    }
+
+    /// Shows an instance. Nothing stands in the place of one that is absent or
+    /// `null`.
+    fn mount(&mut self, f: &mut Frame, p: &mut Projection, v: Value) -> Result<TemplateNode> {
+        let v = match self.admits_null(v.ty) {
+            true => self.absent_if_null(f, v)?,
+            false => v,
+        };
+        let mut shown = None;
+        let member = self.map_optional(f, v, |this, f, v| {
+            let (member, interface) = this.instance(f, v)?;
+            shown = Some((member.ty, interface));
+            Ok(member)
+        })?;
+        let (ty, interface) = shown.ok_or_else(|| f.fail("expected an instance"))?;
+        p.nodes += 1;
+        let member = p.hole(
+            member,
+            SinkClass::ComponentProperty {
+                property: "member".into(),
+            },
+        );
+        // The column can be empty, and the hole names what it holds otherwise.
+        if let Some(hole) = p.holes.get_mut(&member) {
+            hole.ty = ty;
+        }
         Ok(TemplateNode::MemberView {
-            member: p.hole(
-                member,
-                SinkClass::ComponentProperty {
-                    property: "member".into(),
-                },
-            ),
+            member,
             interface,
             view: ViewId(interface.0),
         })
@@ -1673,10 +1753,12 @@ impl<'a> Lower<'a, '_> {
         {
             let pair = ids.next().ok_or_else(|| f.fail("missing event region"))?;
             let original = choices.pending[index].1;
-            let region = self.branch_template(f, p, &c.test, pair, |this, inner, arm, i| {
-                choices.pending[index].1 = [&c.alternate, &c.consequent][i].get_inner_expression();
-                this.event_tree(inner, arm, ids, shared, node, choices)
-            })?;
+            let region =
+                self.branch_template(f, p, (&c.test, false), pair, |this, inner, arm, i, _| {
+                    choices.pending[index].1 =
+                        [&c.alternate, &c.consequent][i].get_inner_expression();
+                    this.event_tree(inner, arm, ids, shared, node, choices)
+                })?;
             choices.pending[index].1 = original;
             return Ok(region);
         }
