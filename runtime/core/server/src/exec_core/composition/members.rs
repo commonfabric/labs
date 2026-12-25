@@ -1,11 +1,11 @@
 //! Resolves projections, restricted delivery and ordered append operations.
 
 use super::*;
-use crate::exec_core::diagnostics;
+use crate::{directory::application::passed_on, exec_core::diagnostics};
 use commonfabric_core_exec::availability::Reason;
 use commonfabric_core_exec::eval::member::FailedRead;
 use commonfabric_core_exec::runtime::{ListingOmission, Staged, WithheldSource};
-use commonfabric_core_kernel::TimedLabel;
+use commonfabric_core_kernel::{Label, TimedLabel};
 use commonfabric_core_verify::MemberResult;
 
 /// An export resolved at the same policy position as its reader.
@@ -104,6 +104,9 @@ pub struct ReferenceSite {
     /// The readers of the instance's space, or the label of its existence in the
     /// reader's own space. It guards availability even when an export is absent.
     pub audience: TimedLabel,
+    /// The label of the inputs through which the instance passes on the selected
+    /// fields. The reader's role in the space does not depend on them.
+    pub path: Label,
 }
 
 impl ReferenceSite {
@@ -315,7 +318,7 @@ impl Frame {
         source_plan: impl FnOnce() -> std::rc::Rc<dyn commonfabric_core_exec::eval::member::SourcePlan>,
         identity: &SpaceIdentity,
         labels: &mut LabelDictionary,
-        source_labels: Option<(&mut LabelDictionary, TimedLabel)>,
+        mut source_labels: Option<&mut LabelDictionary>,
         world: &mut World,
         session: &Session,
     ) -> HostResult<()> {
@@ -340,10 +343,8 @@ impl Frame {
             }
             queries.push(Member::Window(id));
         }
-        let audience = source_labels
-            .as_ref()
-            .map_or_else(|| site.audience.clone(), |(_, audience)| audience.clone());
-        let mut source_labels = source_labels;
+        let direct = site.path == Label::default();
+        let audience = passed_on(labels, &site.audience, site.path.clone())?;
         let mut counters = EvalCounters::default();
         Self::project_exports(
             reader,
@@ -355,10 +356,10 @@ impl Frame {
             world,
             session,
             |name, _, shape, labels| {
-                if let Some((source, audience)) = source_labels.as_mut() {
+                if let Some(source) = source_labels.as_mut() {
                     let export =
                         self.export_member(provider, identity, source, name, shape, &mut counters)?;
-                    transfer_export(export, source, labels, audience)
+                    transfer_export(export, source, labels, &audience)
                 } else {
                     Ok(self
                         .export_member(provider, identity, labels, name, shape, &mut counters)?
@@ -378,8 +379,9 @@ impl Frame {
                 plan,
                 self.world.clone(),
                 self.session.clone(),
-                source_labels.map(|(source, _)| std::mem::take(source)),
+                source_labels.map(std::mem::take),
                 audience,
+                direct,
             ));
             let sources = world.member_queries.entry(key).or_default();
             for id in queries {
@@ -415,8 +417,11 @@ impl Frame {
             handle,
             interface,
             access,
-            audience,
+            audience: known,
+            path,
         } = site;
+        let direct = path == Label::default();
+        let audience = passed_on(labels, &known, path)?;
         if selected.is_none() && !reader.accepts_slot(interface, provider) {
             return Err("Mismatched instance".into());
         }
@@ -446,7 +451,7 @@ impl Frame {
                               labels: &mut LabelDictionary|
              -> HostResult<MemberOutcome<Datum>> {
                 Ok(lookup(name, ty, shape, labels)?.map(|export| {
-                    plain = export.plain;
+                    plain = export.plain && direct;
                     export.value
                 }))
             };
@@ -545,7 +550,7 @@ impl Frame {
         // fields have been checked.
         world
             .instance_roles
-            .insert(handle, (principal.into(), access.role(), audience.clone()));
+            .insert(handle, (principal.into(), access.role(), known));
         if selected.is_none() {
             Self::project_view(
                 world,
@@ -899,7 +904,7 @@ impl Frame {
             labels,
         )?;
         let slot = (projected.occurrence, interface, Some(field));
-        let value = Some(&projected.datum).filter(|_| readable);
+        let value = readable.then_some(&projected.datum);
         let status = unavailable(value, &labels.public(), labels)?;
         self.world.member_unavailable.insert(slot, status);
         if readable {

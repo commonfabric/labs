@@ -110,7 +110,8 @@ pub struct ExportImage {
     /// The viewer's role in the space. A consumer grants at most
     /// [`Role::Reader`] through an image.
     pub role: Role,
-    /// The label of everyone who can read the space.
+    /// The label of everyone who can read the space, joined with that of the
+    /// inputs through which the instance passes on the exports.
     pub audience: Label,
     /// The label on the instance's existence.
     pub existence: Label,
@@ -196,6 +197,7 @@ impl ExportImage {
                 handle,
                 interface,
                 audience: audience.clone(),
+                path: Label::default(),
                 access: SpaceAccess::new(Some(Role::Reader), false)?,
             },
             &plan,

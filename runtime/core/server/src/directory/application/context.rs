@@ -1,6 +1,6 @@
 //! Some declarations depend on the current principal or invoking handler.
 //! The verified machine checks these at invocation. The store's generic
-//! history policy evaluator accepts only self-contained declarations, so
+//! history policy evaluator knows no invocation and cannot check them, so
 //! carry those row changes with the directory's branch event. Merge always
 //! replays the input and never imports these projections into main.
 
@@ -228,7 +228,8 @@ pub(super) fn resolve(
 
 /// A fresh fork has no shadowed rows. Check the retained declarations once
 /// per relation so enumerating a public window does not decode every plan
-/// once per row. Any label, declaration or overlay uses checked point reads.
+/// once per row. Any label, declaration or overlay uses checked point reads,
+/// and so does a row whose lineage has a plan that does not decode.
 pub(super) fn public_base(
     branch: &Branch,
     store: &Store,
@@ -241,6 +242,10 @@ pub(super) fn public_base(
     }
     let retained = store.retained_declarations().ok()?;
     for (&key, rows) in base {
+        if !retained.complete(key.lineage) {
+            continue;
+        }
+        let retained = &retained.plans;
         let def = &plan.relations[&key.relation];
         let p = &def.policies;
         if p.declared_floor.is_some()

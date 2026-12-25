@@ -14,7 +14,9 @@ use crate::directory::{
     remote::{ExportImage, ImageKey, RemoteLookup, SourceCut},
     wave::MAX_DERIVATION_HOPS,
 };
-use crate::exec_core::{Handles, PublishedSpaceHead, columns::flag_key, wished_handles};
+use crate::exec_core::{
+    Handles, PublishedSpaceHead, columns::flag_key, readable_field, wished_handles,
+};
 use commonfabric_core_kernel::Label;
 use std::sync::Weak;
 
@@ -585,7 +587,6 @@ impl Program {
         let reader = self.declaration();
         let id = site.handle;
         let interface = site.interface;
-        let audience = site.audience.clone();
         frame.project_reference(
             &reader.plan,
             site,
@@ -593,7 +594,7 @@ impl Program {
             || provider.query_plan(None),
             identity,
             labels,
-            source.map(|d| (d, audience)),
+            source,
             world,
             session,
         )?;
@@ -860,6 +861,7 @@ impl Live {
                     handle,
                     interface,
                     audience: audience.clone(),
+                    path: Label::default(),
                     access,
                 };
                 if let Some(exports) = &source.exports {
@@ -903,7 +905,7 @@ impl Live {
                         || source.program.query_plan(Some(&source.identity)),
                         &source.identity,
                         labels,
-                        Some((&mut dictionary, audience.clone())),
+                        Some(&mut dictionary),
                         &mut host.world,
                         &host.session,
                     ) {
@@ -1121,6 +1123,7 @@ impl Live {
         trail: &Trail,
     ) -> Option<HostResult<ProviderExpiry>> {
         let contract = reader.interface.requires.get(&site.interface)?;
+        let person = self.path_reader(peer, None);
         world.member_queries.remove(&(site.handle, site.interface));
         let mut owners = BTreeMap::new();
         for (&query, required) in &contract.queries {
@@ -1131,9 +1134,10 @@ impl Live {
                 continue;
             }
             // A missing entry refuses only the calls to this query.
-            let Some((owner, installed)) =
-                self.member_owner(peer, instance, &required.name).ok()?
-            else {
+            let passed = self
+                .member_owner(peer, &person, instance, &required.name)
+                .ok()?;
+            let Some((owner, installed)) = passed.owner else {
                 continue;
             };
             if owner != instance && installed.existence != Default::default() {
@@ -1141,20 +1145,22 @@ impl Live {
             }
             owners
                 .entry(owner)
-                .or_insert_with(|| (installed, MemberSelection::default()))
-                .1
+                .or_insert_with(|| (installed, passed.label, MemberSelection::default()))
+                .2
                 .queries
                 .insert(query);
         }
         for (&field, required) in &contract.outputs {
-            let Some((owner, installed)) =
-                self.member_owner(peer, instance, &required.name).ok()?
-            else {
+            let passed = self
+                .member_owner(peer, &person, instance, &required.name)
+                .ok()?;
+            let Some((owner, installed)) = passed.owner else {
                 let slot = (site.handle, site.interface, Some(field));
+                let audience = passed_on(labels, &site.audience, passed.label).ok()?;
                 world.member_values.remove(&slot);
                 world.member_unavailable.insert(
                     slot,
-                    commonfabric_core_exec::Datum::new(Value::Bool(true), site.audience.clone()),
+                    commonfabric_core_exec::Datum::new(Value::Bool(true), audience),
                 );
                 continue;
             };
@@ -1163,13 +1169,19 @@ impl Live {
             }
             owners
                 .entry(owner)
-                .or_insert_with(|| (installed, MemberSelection::default()))
-                .1
+                .or_insert_with(|| (installed, passed.label, MemberSelection::default()))
+                .2
                 .fields
                 .insert(field);
         }
+        // The role does not depend on the inputs that lead to the fields.
+        let viewer = did(&peer.session.principal.0).as_str().into();
+        world.instance_roles.insert(
+            site.handle,
+            (viewer, site.access.role(), site.audience.clone()),
+        );
         let mut expiry = ProviderExpiry(None);
-        for (owner, (installed, fields)) in owners {
+        for (owner, (installed, path, fields)) in owners {
             wrapper.2.insert(owner);
             let program = Program::load(self, &installed)?;
             let mut nested;
@@ -1177,12 +1189,13 @@ impl Live {
             let (frame, source) = if owner == instance {
                 (wrapper.0, &mut *wrapper.1)
             } else {
-                let labels = &mut LabelDictionary::new();
                 let Some(trail) = trail.enter(owner) else {
                     let reference = (site.handle, site.interface);
-                    unavailable_fields(world, reference, &fields, &site.audience);
+                    let audience = passed_on(labels, &site.audience, path).ok()?;
+                    unavailable_fields(world, reference, &fields, &audience);
                     continue;
                 };
+                let labels = &mut LabelDictionary::new();
                 nested = self
                     .execution()
                     .composed(peer, &installed, true, labels, &trail)?;
@@ -1199,12 +1212,13 @@ impl Live {
                     interface: site.interface,
                     access: site.access,
                     audience: site.audience.clone(),
+                    path,
                 },
                 &program.declaration(),
                 || program.query_plan(Some(&self.application.identity)),
                 &self.application.identity,
                 labels,
-                Some((source, site.audience.clone())),
+                Some(source),
                 world,
                 session,
             ) {
@@ -1215,12 +1229,13 @@ impl Live {
             current: "[UI]".into(),
             former: Default::default(),
         };
-        let view = self
-            .member_owner(peer, instance, &name)
-            .ok()?
+        let passed = self.member_owner(peer, &person, instance, &name).ok()?;
+        let view = passed
+            .owner
             .filter(|(owner, p)| *owner == instance || p.existence == Default::default())
             .map(|(_, p)| crate::http::web_view(&p.plan).is_some());
-        Frame::project_view(world, site.handle, site.interface, &site.audience, view);
+        let audience = passed_on(labels, &site.audience, passed.label).ok()?;
+        Frame::project_view(world, site.handle, site.interface, &audience, view);
         Some(Ok(expiry))
     }
 
@@ -1283,6 +1298,7 @@ impl Live {
             handle,
             interface,
             audience: audience.clone(),
+            path: Label::default(),
             access,
         };
         let mut expiry = nested.provider_expiry;
@@ -1308,7 +1324,7 @@ impl Live {
             || provider.query_plan(Some(&self.application.identity)),
             &self.application.identity,
             labels,
-            Some((&mut nested.labels, audience.clone())),
+            Some(&mut nested.labels),
             world,
             session,
         ) {
@@ -1474,6 +1490,7 @@ impl Live {
             handle,
             interface,
             audience: audience.clone(),
+            path: Label::default(),
             access,
         };
         if spread && external.is_none() {
@@ -1625,7 +1642,7 @@ impl Live {
                 || provider.query_plan(Some(&identity)),
                 &identity,
                 labels,
-                Some((&mut nested.labels, audience)),
+                Some(&mut nested.labels),
                 &mut host.world,
                 &host.session,
             )
@@ -1989,6 +2006,17 @@ fn unavailable_fields(
     }
 }
 
+/// Adds the label of the inputs that led to an instance to the label that its
+/// values carry on a page.
+pub(crate) fn passed_on(
+    labels: &mut LabelDictionary,
+    audience: &commonfabric_core_kernel::TimedLabel,
+    path: Label,
+) -> Result<commonfabric_core_kernel::TimedLabel, commonfabric_core_kernel::KernelFault> {
+    let path = labels.intern(path)?;
+    labels.observe(audience, &path)
+}
+
 pub(crate) fn unavailable_instance(
     world: &mut World,
     plan: &ExecutablePlan,
@@ -2184,6 +2212,7 @@ impl Live {
         }
         let program = Program::load(self, installed)?;
         let d = program.declaration();
+        let person = self.path_reader(peer, None);
         let mut host = current.frame(installed.hash)?;
         let mut wished = Handles::new();
         if has_wishes {
@@ -2219,6 +2248,20 @@ impl Live {
         let mut providers = BTreeMap::new();
         let mut exports = BTreeMap::new();
         for (id, edges) in targets {
+            // Nothing on the page may tell where a reference leads that this
+            // person may not read. The page is as if the reference were empty.
+            let mut followed = Vec::with_capacity(edges.len());
+            for edge in edges {
+                let (row, field, _) = &edge;
+                let clearance = host.session.clearance();
+                if readable_field(&host.world, row, *field, clearance, &mut current.labels).ok()? {
+                    followed.push(edge);
+                }
+            }
+            let edges = followed;
+            if edges.is_empty() {
+                continue;
+            }
             current.dependencies.insert(*id.as_bytes());
             let external = self
                 .reader
@@ -2340,38 +2383,41 @@ impl Live {
                         ) {
                             continue;
                         }
-                        if let Some((owner, installed)) = self
-                            .member_owner(peer, *id.as_bytes(), &required.name)
-                            .ok()?
-                        {
+                        let passed = self
+                            .member_owner(peer, &person, *id.as_bytes(), &required.name)
+                            .ok()?;
+                        if let Some((owner, installed)) = passed.owner {
                             groups
                                 .entry(owner)
-                                .or_insert_with(|| (installed, MemberSelection::default()))
-                                .1
+                                .or_insert_with(|| {
+                                    (installed, passed.label, MemberSelection::default())
+                                })
+                                .2
                                 .queries
                                 .insert(query);
                         }
                     }
                     for (&export, required) in &contract.outputs {
-                        let Some((owner, installed)) = self
-                            .member_owner(peer, *id.as_bytes(), &required.name)
-                            .ok()?
-                        else {
+                        let passed = self
+                            .member_owner(peer, &person, *id.as_bytes(), &required.name)
+                            .ok()?;
+                        let Some((owner, installed)) = passed.owner else {
                             let slot = (id, interface, Some(export));
+                            let labels = &mut current.labels;
+                            let audience = passed_on(labels, &existence, passed.label).ok()?;
                             host.world.member_values.remove(&slot);
                             host.world.member_unavailable.insert(
                                 slot,
-                                commonfabric_core_exec::Datum::new(
-                                    Value::Bool(true),
-                                    existence.clone(),
-                                ),
+                                commonfabric_core_exec::Datum::new(Value::Bool(true), audience),
                             );
                             continue;
                         };
                         groups
                             .entry(owner)
-                            .or_insert_with(|| (installed, MemberSelection::default()))
-                            .1
+                            .or_insert_with(|| {
+                                (installed, passed.label, MemberSelection::default())
+                            })
+                            .2
                             .fields
                             .insert(export);
                     }
@@ -2379,15 +2425,19 @@ impl Live {
                         current: "[UI]".into(),
                         former: Default::default(),
                     };
-                    let available = self.member_owner(peer, *id.as_bytes(), &view).ok()?.map(
-                        |(owner, installed)| {
-                            current.dependencies.insert(owner);
-                            crate::http::web_view(&installed.plan).is_some()
-                        },
-                    );
-                    Frame::project_view(&mut host.world, id, interface, &existence, available);
-                    for (owner, (installed, fields)) in groups {
+                    let passed = self
+                        .member_owner(peer, &person, *id.as_bytes(), &view)
+                        .ok()?;
+                    let available = passed.owner.map(|(owner, installed)| {
                         current.dependencies.insert(owner);
+                        crate::http::web_view(&installed.plan).is_some()
+                    });
+                    let audience = passed_on(&mut current.labels, &existence, passed.label).ok()?;
+                    Frame::project_view(&mut host.world, id, interface, &audience, available);
+                    for (owner, (installed, path, fields)) in groups {
+                        current.dependencies.insert(owner);
+                        let audience =
+                            passed_on(&mut current.labels, &existence, path.clone()).ok()?;
                         let selected = Program::load(self, &installed)?;
                         let declaration = selected.declaration();
                         let extra;
@@ -2400,7 +2450,7 @@ impl Live {
                             });
                             let Some(mut projection) = projection else {
                                 let reference = (id, interface);
-                                unavailable_fields(&mut host.world, reference, &fields, &existence);
+                                unavailable_fields(&mut host.world, reference, &fields, &audience);
                                 continue;
                             };
                             extra = projection.frame(installed.hash)?;
@@ -2439,7 +2489,7 @@ impl Live {
                                 {
                                     value.occurrence = id;
                                     let label = &mut value.datum.label;
-                                    *label = current.labels.observe(label, &existence).ok()?;
+                                    *label = current.labels.observe(label, &audience).ok()?;
                                     exports.insert((id, interface, export), value);
                                 }
                             }
@@ -2452,6 +2502,7 @@ impl Live {
                                     handle: id,
                                     interface,
                                     audience: existence.clone(),
+                                    path,
                                     access: peer.space_access(self)?,
                                 },
                                 &declaration,
@@ -2498,6 +2549,7 @@ impl Live {
                         handle: id,
                         interface,
                         audience: existence.clone(),
+                        path: Label::default(),
                         access: peer.space_access(self)?,
                     };
                     frame
@@ -2531,6 +2583,7 @@ impl Live {
                                     handle: id,
                                     interface,
                                     audience: existence.clone(),
+                                    path: Label::default(),
                                     access: SpaceAccess::new(
                                         current.policy.viewer_role,
                                         peer.reader(self).is_some(),
@@ -2687,7 +2740,7 @@ pub(super) struct Effects {
     /// Only the durable request binding may name this private response row.
     pub progress: Option<(RelationKey, commonfabric_core_store::binding::Row)>,
     pub issue_result: Option<(
-        commonfabric_core_store::schema::Value,
+        Option<commonfabric_core_store::schema::Value>,
         commonfabric_core_kernel::FactoredLabel,
     )>,
     pub issue_failure: Option<commonfabric_core_store::schema::outcome::ReasonClass>,
@@ -3739,7 +3792,10 @@ enum Check {
     Diamond,
     Triangle,
     Between,
-    Home,
+    /// Presses `verb` while another request uses the person's home.
+    Home {
+        verb: &'static str,
+    },
     /// A press while the space of the title is in use, or one that makes a rule
     /// of the page run.
     Press {
@@ -3790,7 +3846,14 @@ async fn a_rule_does_not_separate_what_a_press_left_in_the_tab_from_its_outcome(
 #[tokio::test]
 async fn a_home_in_use_defers_the_page_and_its_events() -> HostResult<()> {
     let page = include_str!("../../../tests/fixtures/home-title.tsx");
-    foreign_windows(page, Check::Home).await
+    foreign_windows(page, Check::Home { verb: "add" }).await
+}
+
+// The wish has no value while the home is in use. This does not refuse the event.
+#[tokio::test]
+async fn a_home_in_use_defers_an_event_that_requires_its_value() -> HostResult<()> {
+    let page = include_str!("../../../tests/fixtures/home-title.tsx");
+    foreign_windows(page, Check::Home { verb: "sign" }).await
 }
 
 #[tokio::test]
@@ -3978,7 +4041,7 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
     let mut client = connect(1, "journal").await?;
     let intersecting = matches!(check, Check::Intersecting);
     let mut note = install_with_bindings(&mut client, 10, provider, intersecting).await?;
-    if matches!(check, Check::Home) {
+    if let Check::Home { verb } = check {
         let desc = client.describe_labeled(&note).await?;
         let Some(Entity::Row(id)) = note.entity() else {
             panic!()
@@ -4000,12 +4063,19 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
             positions: None,
             include_changes: false,
             session_values: vec![],
+        };
+        let sized = SubscribeMessage {
+            sub_id: 2,
+            view: export("size"),
+            ..subscribe.clone()
         }
         .encode_read(&ReadOptions::default())
         .unwrap();
-        let press = |nonce| {
-            ClientMessage::Event(event(consumer, *id, export("add"), desc.plan_hash, nonce))
+        let subscribe = subscribe.encode_read(&ReadOptions::default()).unwrap();
+        let call = |verb, nonce| {
+            ClientMessage::Event(event(consumer, *id, export(verb), desc.plan_hash, nonce))
         };
+        let press = |nonce| call(verb, nonce);
         let batch = || shared.heads.get(consumer).unwrap().root.positions().batch;
         let before = batch();
         let mut socket = socket::open_kind(format!("{endpoint}/ws"), 1, ClientKind::Row)
@@ -4069,6 +4139,24 @@ export const Home=pattern((s:PatternState<{title:Default<string,"Ada">}>)=>({tit
             );
             assert_eq!(batch(), before + commits);
         }
+
+        // The home's title is no number. The log names that wish once for an
+        // event and a page, and not again for the next event (VIEW-79).
+        let known = || shared.homes.misfits.lock().unwrap().clone();
+        shared.homes.misfits.lock().unwrap().clear();
+        let refused = settle(&mut socket, &call("measure", 35)).await;
+        assert!(
+            matches!(refused.outcomes[0].kind, Outcome::Refused { .. }),
+            "{refused:?}"
+        );
+        let found = known();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found.first().unwrap().plan, desc.plan_hash);
+        shared.homes.misfits.lock().unwrap().clear();
+        assert_eq!(titles(exchange(&mut socket, sized).await), ["Unknown"]);
+        assert_eq!(known(), found);
+        settle(&mut socket, &call("measure", 36)).await;
+        assert_eq!(known(), found);
         stop.cancel();
         server.await??;
         return Ok(());

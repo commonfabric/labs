@@ -132,6 +132,19 @@ impl DirectoryInputs {
         self.references.is_some()
     }
 
+    /// The members of the roles that `policies` use, unless a role has expired. They
+    /// are empty while the references of this instance cannot be resolved.
+    pub(super) fn members(
+        &self,
+        policies: &[&PolicyDef],
+        time: u64,
+    ) -> Option<&BTreeMap<InputId, Vec<String>>> {
+        self.references
+            .iter()
+            .all(|references| inputs::current(policies, references, time))
+            .then_some(&self.roles)
+    }
+
     /// Whether a reader, whose labels `admits` holds, may have every input.
     pub fn readable(
         &self,
@@ -308,7 +321,7 @@ pub(crate) fn installed(
 /// Reads the lock that the installed plan runs under. A release and a save
 /// can install one plan. The locks of a lineage extend each other (LIFE-2),
 /// so the later one is the one that extends the other.
-fn installed_lock(store: &Store, plan: PlanHash) -> HostResult<Option<PlanLock>> {
+pub(crate) fn installed_lock(store: &Store, plan: PlanHash) -> HostResult<Option<PlanLock>> {
     let parse = |bytes: &[u8]| -> HostResult<PlanLock> {
         PlanLock::parse(std::str::from_utf8(bytes)?).map_err(|_| "Invalid installed lock".into())
     };
@@ -569,6 +582,9 @@ impl BrowserBindings {
             {
                 continue;
             }
+            if self.assets.refused.contains_key(&instance.plan) {
+                continue;
+            }
             let plan = self
                 .assets
                 .root(instance.plan)
@@ -762,6 +778,7 @@ impl BrowserBindings {
             .into_iter()
             .map(|r| r.lineage)
             .filter(|lineage| !installations.values().any(|s| s.lineage == *lineage))
+            .filter(|lineage| !self.assets.refused.values().any(|l| l == lineage))
             .collect::<BTreeSet<_>>();
         for lineage in omitted {
             // A configured installation always needs its own descriptor in the
