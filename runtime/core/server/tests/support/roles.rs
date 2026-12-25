@@ -192,8 +192,33 @@ export const Page = pattern((s: PatternState<State>) => ({
 }));
 "#;
 
+/// A session of an agent that may only read for `person`. It is sent private
+/// values, or only what everyone may read.
+async fn agent(server: &Server, person: u8, private: bool) -> Socket {
+    let start = now() / 1000 * 1000;
+    let scope = Scope {
+        role: Ceiling::Reader,
+        reads: (!private).then(Vec::new),
+        ..Scope::ALL
+    };
+    let link = Delegation::issue(
+        &key(person),
+        key(7).did().clone(),
+        Some(key(99).did().clone()),
+        Kind::ActsFor,
+        scope,
+        start,
+        Some(start + 55_000),
+    );
+    let chain = vec![link.unwrap().encode().unwrap()];
+    let (socket, control) = server.open(7, chain).await;
+    assert!(matches!(control, Control::Welcome { .. }), "{control:?}");
+    socket
+}
+
 /// A row that an instance gets when it is made keeps its creator among its
-/// readers. Another member does not take their place.
+/// readers. Another member does not take their place. An agent reads what its
+/// person reads, within its grant.
 #[tokio::test]
 async fn a_row_from_the_creation_keeps_the_person_who_created_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -219,13 +244,23 @@ async fn a_row_from_the_creation_keeps_the_person_who_created_it() {
             ("both", row("both")),
         ];
         let app = instance(&mut ana, space, &page, n, &given).await;
-        for who in [ANA, BEN, CARL] {
-            let mut reader = server.connect(who).await;
+        let readers = [
+            (ANA, true, server.connect(ANA).await),
+            (BEN, true, server.connect(BEN).await),
+            (CARL, true, server.connect(CARL).await),
+            (ANA, true, agent(&server, ANA, true).await),
+            (BEN, true, agent(&server, BEN, true).await),
+            (CARL, true, agent(&server, CARL, true).await),
+            (ANA, false, agent(&server, ANA, false).await),
+            (BEN, false, agent(&server, BEN, false).await),
+        ];
+        for (n, (who, private, mut reader)) in readers.into_iter().enumerate() {
             for (list, allowed) in [("either", either), ("both", both)] {
                 let view = page.views.active[&format!("entry#Page.{list}")];
                 let shown = read_bytes(&mut reader, app, view, vec![], None).await;
                 let read = holds(&shown, "given name");
-                assert_eq!(read, allowed.contains(&who), "{role:?} {who} {list}");
+                let expected = private && allowed.contains(&who);
+                assert_eq!(read, expected, "{role:?} reader {n} {list}");
             }
         }
     }
