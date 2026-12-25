@@ -102,6 +102,17 @@ export function installBuild(entry: string) {
   };
 }
 
+/** What a test does with the directory after its first run. */
+interface NextRun {
+  space: string;
+
+  /** Changes the files while no server uses them. */
+  stopped?: () => Promise<void>;
+
+  /** Uses the directory, which has the same address again. */
+  visit: () => Promise<void>;
+}
+
 /** Installs the conformance root on a stopped directory and instantiates it as owner. */
 export async function withDirectory(
   owner: SigningKey,
@@ -110,7 +121,7 @@ export async function withDirectory(
     deployment: Installed,
     manifest: ReturnType<typeof buildManifest>,
     assets: string,
-  ) => Promise<void | { space: string; visit: () => Promise<void> }>,
+  ) => Promise<void | NextRun>,
   install: (
     dir: string,
     identity: string,
@@ -176,7 +187,7 @@ export async function withDirectory(
       stderr: "inherit",
     }).output();
     expect(installed.success).toBe(true);
-    let next: { listen: string; visit: () => Promise<void> } | undefined;
+    let next: NextRun & { listen: string } | undefined;
     const { space, instance } = target;
     await start(async (url) => {
       const driver = await RowDriver.connectDirectory(
@@ -197,7 +208,10 @@ export async function withDirectory(
       );
       if (result) next = { ...result, listen: new URL(url).host };
     });
-    if (next) await start(next.visit, next.listen);
+    if (next) {
+      await next.stopped?.();
+      await start(next.visit, next.listen);
+    }
   } finally {
     await Deno.remove(dir, { recursive: true });
   }

@@ -24,6 +24,7 @@ import {
 } from "../../client/integration/directory.ts";
 import { RowDriver } from "../../client/src/driver/mod.ts";
 import { commitGesture } from "../../client/scripts/browser-transfers.ts";
+import { spaceDatabase } from "../../client/scripts/space-path.ts";
 import { decodeDelegation, SigningKey } from "../../client/src/identity/mod.ts";
 import { rowLocation } from "../src/row/mod.ts";
 import {
@@ -199,6 +200,75 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
   });
 });
 
+/** An owner whose page takes the seed from a file. */
+function ownerWithSeed() {
+  const seed = crypto.getRandomValues(new Uint8Array(32));
+  return { seed, key: new SigningKey(seed) };
+}
+
+/**
+ * Saves a pattern, makes an instance of it, and writes the owner's key to a
+ * file in `dir`. Returns the instance's page.
+ */
+async function placeInstance(
+  source: URL,
+  { url, identity, space: installed }: Parameters<
+    Parameters<typeof withDirectory>[2]
+  >[0],
+  dir: string,
+  owner: ReturnType<typeof ownerWithSeed>,
+  standalone = false,
+  imports: readonly string[] = [],
+) {
+  const space = standalone
+    ? (await createSpace(url, identity, owner.key)).space
+    : installed;
+  const file = join(dir, "owner.key");
+  await Deno.writeFile(file, owner.seed, { mode: 0o600 });
+  const driver = await RowDriver.connectDirectory(
+    url,
+    owner.key,
+    identity,
+    space,
+  );
+  try {
+    const entry = "main.tsx";
+    const { result } = await driver.save(
+      {
+        entry,
+        modules: new Map([
+          [entry, await Deno.readFile(source)],
+          ...await Promise.all(
+            imports.map(async (name) =>
+              [name, await Deno.readFile(new URL(name, source))] as const
+            ),
+          ),
+        ]),
+      },
+      "init",
+      undefined,
+      {
+        condition: { kind: "first" },
+        clientEventId: crypto.getRandomValues(new Uint8Array(32)).toHex(),
+      },
+    );
+    if (
+      result.kind !== "accepted" || result.outcome.kind !== "committed"
+    ) throw new Error("Save failed");
+    const { lineage } = JSON.parse(new TextDecoder().decode(result.lock));
+    const instance = await instantiate(driver, lineage, false);
+    const base = new URL(url);
+    const did = didFromDigest(Uint8Array.fromHex(space));
+    const route = rowLocation(base, {
+      address: `cf://${base.host}/${did}/cfrow1:${instance}`,
+      embed: false,
+    });
+    return { route, file, space };
+  } finally {
+    await driver.close();
+  }
+}
+
 /** Saves source with its imported siblings and opens a new instance in a fresh space or beside the installed root. */
 async function exerciseInstance(
   source: URL,
@@ -206,79 +276,40 @@ async function exerciseInstance(
   standalone = false,
   imports: readonly string[] = [],
 ) {
-  const seed = crypto.getRandomValues(new Uint8Array(32));
-  const owner = new SigningKey(seed);
+  const owner = ownerWithSeed();
   await withDirectory(
-    owner,
-    owner.did,
-    async ({ url, identity, space: installed }, _, dir) => {
-      const space = standalone
-        ? (await createSpace(url, identity, owner)).space
-        : installed;
-      const key = join(dirname(dir), "owner.key");
-      await Deno.writeFile(key, seed, { mode: 0o600 });
-      const driver = await RowDriver.connectDirectory(
-        url,
+    owner.key,
+    owner.key.did,
+    async (deployment, _, assets) => {
+      const { route, file } = await placeInstance(
+        source,
+        deployment,
+        dirname(assets),
         owner,
-        identity,
-        space,
+        standalone,
+        imports,
       );
-      try {
-        const entry = "main.tsx";
-        const { result } = await driver.save(
-          {
-            entry,
-            modules: new Map([
-              [entry, await Deno.readFile(source)],
-              ...await Promise.all(
-                imports.map(async (name) =>
-                  [name, await Deno.readFile(new URL(name, source))] as const
-                ),
-              ),
-            ]),
-          },
-          "init",
-          undefined,
-          {
-            condition: { kind: "first" },
-            clientEventId: crypto.getRandomValues(new Uint8Array(32)).toHex(),
-          },
-        );
-        if (
-          result.kind !== "accepted" || result.outcome.kind !== "committed"
-        ) throw new Error("Save failed");
-        const { lineage } = JSON.parse(new TextDecoder().decode(result.lock));
-        const instance = await instantiate(driver, lineage, false);
-        const base = new URL(url);
-        const did = didFromDigest(Uint8Array.fromHex(space));
-        const route = rowLocation(base, {
-          address: `cf://${base.host}/${did}/cfrow1:${instance}`,
-          embed: false,
-        });
-        await chrome(async (page) => {
-          const closed: number[] = [];
-          let admitted = false;
-          page.on("websocket", (socket) => {
-            socket.on("framereceived", ({ payload }) => {
-              if (typeof payload === "string") return;
-              const message = decodeServerMessage(new Uint8Array(payload));
-              if (message.kind === "presence" && message.admitted) {
-                admitted = true;
-              }
-              if (message.kind === "editorClosed") closed.push(message.subId);
-            });
+      await chrome(async (page) => {
+        const closed: number[] = [];
+        let admitted = false;
+        page.on("websocket", (socket) => {
+          socket.on("framereceived", ({ payload }) => {
+            if (typeof payload === "string") return;
+            const message = decodeServerMessage(new Uint8Array(payload));
+            if (message.kind === "presence" && message.admitted) {
+              admitted = true;
+            }
+            if (message.kind === "editorClosed") closed.push(message.subId);
           });
-          await page.goto(route.href);
-          await page.getByLabel("Identity key file").setInputFiles(key);
-          await visit(page);
-          expect(closed).toEqual([]);
-          if (await page.locator("cf-code-editor").count()) {
-            expect(admitted).toBe(true);
-          }
         });
-      } finally {
-        await driver.close();
-      }
+        await page.goto(route.href);
+        await page.getByLabel("Identity key file").setInputFiles(file);
+        await visit(page);
+        expect(closed).toEqual([]);
+        if (await page.locator("cf-code-editor").count()) {
+          expect(admitted).toBe(true);
+        }
+      });
     },
     installBuild("../shell/src/row/start.ts"),
     false,
@@ -430,6 +461,70 @@ describe("directory instances", { ignore: unavailable }, () => {
         await page.reload();
         await page.locator('p:text-is("Bread")').waitFor();
       },
+    );
+  });
+  it("keeps a change while its space cannot be opened, and asks before it is lost", async () => {
+    const owner = ownerWithSeed();
+    await chrome((page) =>
+      withDirectory(
+        owner.key,
+        owner.key.did,
+        async (deployment, _, assets) => {
+          const dir = dirname(assets);
+          const { route, file, space } = await placeInstance(
+            new URL("./optional-draft.fixture.tsx", import.meta.url),
+            deployment,
+            dir,
+            owner,
+          );
+          let questions = 0;
+          page.on("dialog", async (dialog) => {
+            expect(dialog.type()).toBe("beforeunload");
+            questions++;
+            await dialog.dismiss();
+          });
+          await page.goto(route.href);
+          await page.getByLabel("Identity key file").setInputFiles(file);
+          await page.locator("cf-input input").pressSequentially("Milk");
+          await page.locator('span:text-is("Milk")').waitFor();
+
+          const database = spaceDatabase(dir, space);
+          return {
+            space,
+            async stopped() {
+              await Deno.rename(database, database + ".aside");
+              await Deno.mkdir(database);
+            },
+            async visit() {
+              await page.getByRole("button", { name: "Save draft" }).click();
+              const notice = page.getByText(
+                /cannot be opened now\. .+ not saved yet\./,
+              );
+              // The page says so after ten seconds.
+              await notice.waitFor({ timeout: 60_000 });
+              const asked = page.waitForEvent("dialog");
+              await page.close({ runBeforeUnload: true });
+              await asked;
+              await notice.waitFor();
+
+              await Deno.remove(database);
+              await Deno.rename(database + ".aside", database);
+              // The server waits up to 30 seconds before it tries again.
+              const saved = page.locator('p:text-is("Milk")');
+              await saved.waitFor({ timeout: 60_000 });
+              await notice.waitFor({ state: "detached" });
+              await page.reload();
+              await saved.waitFor();
+              expect(questions).toBe(1);
+            },
+          };
+        },
+        installBuild("../shell/src/row/start.ts"),
+        false,
+        {},
+        "commonfabric-row-server",
+        2,
+      )
     );
   });
   it("keeps every letter that a person types before the server answers", async () => {
