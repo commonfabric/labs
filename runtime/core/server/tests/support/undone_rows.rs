@@ -164,13 +164,13 @@ async fn a_merge_keeps_what_was_done_on_a_page_with_parts_and_cards() {
     shows(&mut desk, page, "count", None, 1).await;
     // The new process has not loaded the plan yet.
     let mut desk = desk.restart().await;
-    merged(&mut desk, branch, 1).await;
+    merge(&mut desk, branch, 1).await;
     shows(&mut desk, page, "count", None, 2).await;
     desk.server.stop().await;
 }
 
 /// Merges a branch of which every event commits.
-async fn merged(desk: &mut Desk, branch: u64, events: usize) {
+async fn merge(desk: &mut Desk, branch: u64, events: usize) {
     let n = desk.next();
     let id = one(branch.to_le_bytes());
     let merge = event(desk.space, n, SpaceVerbId::Merge, id, None);
@@ -213,7 +213,7 @@ async fn a_merge_reads_what_the_press_on_a_root_page_read() {
     }
     for at in [Some(branch), None] {
         if at.is_none() {
-            merged(&mut desk, branch, 3).await;
+            merge(&mut desk, branch, 3).await;
         }
         shows(&mut desk, page, "count", at, 3).await;
         shows(&mut desk, page, "mine", at, 2).await;
@@ -256,7 +256,7 @@ async fn a_merge_knows_the_creator_of_an_instance() {
             matches!(reply.outcomes[0].kind, Outcome::Committed { .. }),
             "{reply:?}"
         );
-        merged(&mut desk, branch, 1).await;
+        merge(&mut desk, branch, 1).await;
         assert!(gets(&mut desk, app.address, "kept", None, "for the creator").await);
     }
     desk.server.stop().await;
@@ -269,7 +269,7 @@ async fn a_merge_resolves_a_lookup_that_finds_nothing() {
     let app = desk.install(LOOKUP).await;
     let branch = desk.branch().await;
     press_on_branch(&mut desk, app.address, "add", branch).await;
-    merged(&mut desk, branch, 1).await;
+    merge(&mut desk, branch, 1).await;
     assert!(gets(&mut desk, app.address, "titles", None, "nothing").await);
     desk.server.stop().await;
 }
@@ -297,7 +297,7 @@ async fn an_undo_and_a_branch_work_on_the_cards_that_a_page_creates() {
             press_on_branch(&mut desk, card, verb, branch).await;
             shows(&mut desk, card, name, Some(branch), merged + 1).await;
             shows(&mut desk, card, name, None, merged).await;
-            merged(&mut desk, branch, 1).await;
+            merge(&mut desk, branch, 1).await;
             shows(&mut desk, card, name, None, merged + 1).await;
         }
     }

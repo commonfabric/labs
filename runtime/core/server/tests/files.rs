@@ -483,8 +483,13 @@ impl Page {
     async fn deliver(socket: &mut Socket, bytes: Vec<u8>, id: &[u8]) -> FrameMessage {
         socket.send(Message::Binary(bytes.into())).await.unwrap();
         loop {
-            let ServerMessage::Frame(frame) = socket::receive(socket).await else {
-                panic!()
+            let Message::Binary(bytes) = socket.next().await.unwrap().unwrap() else {
+                panic!("Expected binary reply")
+            };
+            let frame = match ServerMessage::decode(&bytes) {
+                Ok(ServerMessage::Frame(frame)) => frame,
+                // A reply about a branch has another form.
+                _ => FrameMessage::decode_batch(&bytes).unwrap().0,
             };
             if frame.outcomes.iter().any(|o| o.client_event_id == id) {
                 return frame;
