@@ -110,9 +110,9 @@ pub enum Unsupported {
     /// A change that a rehearsal branch cannot hold (changes 4a and 9 of plan
     /// 5).
     Branch = 0,
-    /// A call to another instance from a rule, a response, an agent or a called
-    /// handler, or together with other changes (change 4a of plan 5, and
-    /// changes 2 and 3 of plan 9 across spaces).
+    /// A call to another instance from a rule, a response or a called handler, or
+    /// together with other changes (change 4a of plan 5, and changes 2 and 3 of
+    /// plan 9 across spaces).
     Call = 1,
     /// An argument of a call that is a reference, a file or a vector, or that has
     /// declared readers (change 4a of plan 5, and changes 4 and 5 of plan 9).

@@ -2458,6 +2458,14 @@ impl Execution<'_> {
             };
             Ok((EventOverlay::new(outcome), vec![], Effects::default()))
         };
+        // A call without the limits of a session has the access that its person
+        // has now.
+        let unlimited = match input {
+            Input::Call(call) if call.session.is_none() => {
+                Some(Peer::detached(actor).map_err(|_| ReasonClass::Unavailable)?)
+            }
+            _ => None,
+        };
         let (peer, definition, required) = match input {
             Input::Verb(peer, m, required, _) => {
                 let definition = verified
@@ -2479,7 +2487,7 @@ impl Execution<'_> {
                 verb_role(plan, handler).max(Role::Writer),
             ),
             Input::Call(call) => (
-                call.session,
+                call.session.or(unlimited.as_deref()),
                 plan.handlers.get(&handler).ok_or(ReasonClass::NotFound)?,
                 verb_role(plan, handler),
             ),
@@ -3440,9 +3448,8 @@ impl Execution<'_> {
             let (Some(live), Some(peer)) = (self.live, peer) else {
                 return Err(ReasonClass::Unsupported(Unsupported::Call));
             };
-            if installed.branch.is_some() || peer.session.acts_for || !peer.verified.unrestricted()
-            {
-                return Err(ReasonClass::Unsupported(Unsupported::Call));
+            if installed.branch.is_some() {
+                return Err(ReasonClass::Unsupported(Unsupported::Branch));
             }
             let Value::Reference(commonfabric_core_exec::Reference::Handle(id)) = *target.value
             else {
@@ -3505,7 +3512,9 @@ impl Execution<'_> {
                 .composed(peer, forwarded, false, &mut labels, &Trail::new(id))
                 .ok_or(ReasonClass::Policy)?;
             let mut frame = recipient.frame(forwarded.hash).ok_or(ReasonClass::Policy)?;
-            if peer.detached {
+            if let Input::Call(call) = input {
+                frame.session.bind_session_key(call.session_key.into());
+            } else if peer.detached {
                 frame.session.clear_session_key();
             } else {
                 let signer = peer.verified.signer();
