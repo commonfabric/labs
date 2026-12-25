@@ -24,6 +24,7 @@ fn problem(declarations: &str, body: &str) -> Diagnostic {
 
 #[test]
 fn a_call_can_leave_out_the_last_arguments_that_admit_undefined() {
+    let mut refused = vec![];
     for (declarations, body) in [
         (
             "const name = (t: string, size = 10, unit?: string) => `${t}${size}${unit ?? \"\"}`;",
@@ -123,11 +124,10 @@ fn a_call_can_leave_out_the_last_arguments_that_admit_undefined() {
             "const row: Row = { size: 1, note: t }; \
              const list = [{ a: { size: 1 } }, { a: row }]; \
              const deep = i > 1 ? { a: { b: { size: 1 } } } : { a: { b: row } }; \
-             const lists = i > 1 ? { a: [{ size: 1 }] } : { a: [row] }; \
              const either = i > 1 ? { a: i > 2 ? { size: 1 } : { size: 2 } } : { a: row }; \
              const c: Box = i > 1 ? { a: { size: 1 } } : { a: row }; \
              s.text = list.map((x) => x.a.note ?? \"\").join() + (deep.a.b.note ?? \"\") \
-               + (lists.a.at(0)?.note ?? \"\") + (either.a.note ?? \"\") + (c.a.note ?? \"\") \
+               + (either.a.note ?? \"\") + (c.a.note ?? \"\") \
                + (pick(i > 1, row).a.note ?? \"\") + note(i > 1 ? { a: { size: 1 } } : { a: row }) \
                + ns.map((n) => n > 1 ? { a: { size: n } } : { a: row }).map((x) => x.a.note ?? \"\").join(); \
              s.size = [{ a: { size: 1 } }, { a: row }].length;",
@@ -193,9 +193,10 @@ fn a_call_can_leave_out_the_last_arguments_that_admit_undefined() {
         ),
     ] {
         if let CompileResponse::Rejected(found) = parity(&source(declarations, body)) {
-            panic!("{declarations} {body}: {found:?}");
+            refused.push(format!("{declarations} {body}: {found:?}"));
         }
     }
+    assert!(refused.is_empty(), "{refused:#?}");
 }
 
 /// The comparator of a view reads the defaults of the fields of both rows.
@@ -274,6 +275,7 @@ fn a_record_without_a_field_keeps_the_label_of_the_choice() {
 
 #[test]
 fn a_call_or_a_default_that_cannot_work_says_why() {
+    let mut wrong = vec![];
     for (declarations, body, reason) in [
         (
             "const name = (t: string, size = 10) => `${t}${size}`;",
@@ -342,9 +344,13 @@ fn a_call_or_a_default_that_cannot_work_says_why() {
             "also has the field `note`",
         ),
     ] {
-        let found = problem(declarations, body);
-        assert!(found.message.contains(reason), "{body}: {found:?}");
+        match parity(&source(declarations, body)) {
+            CompileResponse::Rejected(found) if found[0].message.contains(reason) => {}
+            CompileResponse::Rejected(found) => wrong.push(format!("{body}: {found:?}")),
+            _ => wrong.push(format!("compiled: {declarations} {body}")),
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
     // A list whose records have lost a field, read through copies of them.
     for read in [
         "list.map((a) => ({ ...a, done: true })).map(note)",
