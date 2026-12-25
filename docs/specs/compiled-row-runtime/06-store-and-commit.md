@@ -302,7 +302,8 @@ runs.
   is compared only with keys of the same principal and the same target. An
   event whose principal, target, and retry key match a recorded event is a
   redelivery: the handler does not run, and the sender receives the recorded
-  outcome. The same key from another principal or for another target is a
+  outcome. Its reason can be less exact than that of the first answer
+  (CALL-14). The same key from another principal or for another target is a
   new action.
 - **STORE-16.** An event with no matching record is a new action, whatever
   its content. Two events with identical arguments are two actions.
@@ -371,7 +372,7 @@ bounded (CORE-111), so the time one batch can take is bounded.
   allocator row, outbox entries, and rule firings. A refused or faulted
   event contributes none of them. It writes its outcome and nothing else.
   An event with a row that its table cannot hold is refused with
-  `unavailable`. Such a row lacks a required field, or has a value of another
+  `unsupported`. Such a row lacks a required field, or has a value of another
   type, a field that the table does not have, or not one visibility class for
   each index. An input whose value comes from a wish or from another instance
   has a label and no value in the row, which does not lack that field. If a
@@ -891,9 +892,9 @@ Every table that only grows has a rule that shortens it.
 - **STORE-64.** The space has a _history floor_: the oldest batch whose
   record is kept. A trim advances the floor by age on SERVER-16's clock
   (never by batch count alone, and never past any batch $B > B_{\text{render}}$
-  needed under STORE-31 by an open session's still-valid `render_seq`
-  delivery within `render_validity_ms`, CLIENT-68, so another principal's
-  private writes cannot shorten a confirmed render's lifetime, and never past
+  needed under STORE-31 by an open session's `render_seq` delivery no older
+  than `render_validity_ms`, CLIENT-68, so another principal's private writes
+  cannot take away the state that the record of a refusal holds, and never past
   the oldest batch that sent a request which has not expired and whose answer
   is not applied, since the answer runs in the plan that this batch records)
   and removes,
@@ -911,12 +912,12 @@ Every table that only grows has a rule that shortens it.
   removed row, an earlier value of a field and the rows of a removed instance
   leave the space's file when the window has passed. An open branch keeps the
   history that it began from, and the owner's list of branches says so.
-- **STORE-65.** Both the retry window and the reviewed-render validity
-  window `render_validity_ms` ([CLIENT-68](09-client-and-rendering.md)) are
+- **STORE-65.** Both the retry window and `render_validity_ms`
+  ([CLIENT-68](09-client-and-rendering.md)) are
   no longer than the history window, so an outcome is kept for as long as
-  STORE-17 lets its event arrive and the historical render state needed by
-  CLIENT-72 is kept throughout `render_validity_ms` independent of private
-  activity in other partitions.
+  STORE-17 lets its event arrive, and the state that a delivery showed is kept
+  for the record of a refusal (CLIENT-72) throughout `render_validity_ms`,
+  independent of private activity in other partitions.
 - **STORE-66.** An integrity record is removed from the dictionary when no
   stored row and no retained log record refers to it. Confidentiality
   classes are kept.

@@ -21,7 +21,7 @@ export const others =
         room.select,
         ({ read }) => ({ target: read(room.messages)[0], mode: "edit" }),
       ).refused("handler"),
-      ben.sends(room.write, "Changed"),
+      ben.sends(room.revise, "Changed"),
       ben.presses(button("Save", room)).refused("handler"),
       ben.sends(
         room.select,
@@ -37,7 +37,7 @@ export const others =
         room.select,
         ({ read }) => ({ target: read(room.messages)[0], mode: "edit" }),
       ),
-      ada.sends(room.write, "Hello, all"),
+      ada.sends(room.revise, "Hello, all"),
       ada.presses(button("Save", room)),
       ben.sees(room.messages, [{
         body: { name: "Ada", text: "Hello, all" },
