@@ -46,6 +46,9 @@ of public text until they are repaired; the rows say which.
 3. May the session that protects the device key download WebKit build 2413 from
    Playwright's server (size unknown) and install it on the owner's machine? The
    device-key test of #11468 needs it. If not, #11468 stays open.
+4. May #11407 merge once its complete run has passed? With it, a page loads only
+   from its own server (change 14.2). Its session reports that the owner's
+   general yes to the permissions did not cover this change.
 
 Later the owner has to type one line in the session "Removing an instance can
 lock its whole space", once #11200 is on `main`: "Yes, run the complete server
@@ -124,7 +127,7 @@ the final version once #11176 and #11200 have merged." (#11176 is closed, becaus
 | #11448 | 709f864b76 | `main` merged in, complete run with `CF_CHECK_LOADS=1`, Clippy for `store` and `server`, the way back to 31261e72ff, one thread to resolve. |
 | #11409, #11367 | 45cdf7717d, 12c32f3a87 | Out of draft, green CI, complete run. |
 | #11490 | read at eb2b73bed4 | The head is now 757ef02439: read the difference. Out of draft, CI, complete run, figures for 100 and 10,000 rows. |
-| #11407 | 1c3020fa96 | Clippy, complete run, `row-entry` and `controls.browser`. |
+| #11407 | 1c3020fa96 | The owner's yes (question 4), complete run, `row-entry` and `controls.browser`. |
 | #11294 | read at a38a65236b | The head is now 2bb5383d53: read the difference. Complete run with `CF_CHECK_LOADS=1`. |
 
 ### Not ready
