@@ -57,7 +57,7 @@ pub(super) fn settle(live: &mut Live, peer: &Peer, message: &EventMessage) -> Ho
     }
     // Those who may read the space have the view and its verbs. A session that
     // acts for the person needs this verb in its delegation.
-    let member = peer.direct_read(live).is_some_and(|role| role.can_read());
+    let member = peer.access(live).is_some_and(|role| role.can_read());
     if !member || !peer.verified.permits(views::LINEAGE.0, name) {
         return Ok(rejected(ReasonClass::NotFound));
     }
@@ -159,7 +159,7 @@ pub(super) fn observed(
     let Some(id) = told(outcome) else {
         return Ok(Some(Label::default()));
     };
-    if !peer.direct_read(live).is_some_and(|role| role.can_read()) {
+    if !peer.access(live).is_some_and(|role| role.can_read()) {
         return Ok(None);
     }
     let Some(entry) = live.core.person_request(peer.session.principal, id)? else {

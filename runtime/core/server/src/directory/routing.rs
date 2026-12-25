@@ -4269,7 +4269,23 @@ impl Shared {
         let id = live.core.space_id();
 
         let branch = extensions.branch;
+        // A session whose bound hides the space still has the person's own
+        // requests there. Their view and verbs belong to the space itself.
+        let of_requests = branch.is_none()
+            && match &request {
+                Request::Describe(m) => m.instance == live.instance,
+                Request::Resolve(_, Some(address)) => {
+                    address.entity() == Some(&commonfabric_core_address::Entity::SpaceInstance)
+                        && address.tokens().len() <= 1
+                }
+                Request::View(ClientMessage::Subscribe(m), _) => {
+                    m.instance == live.instance
+                        && m.view == commonfabric_core_exec::space_instance::requests::VIEW.0
+                }
+                _ => false,
+            };
         let membership = match &request {
+            _ if of_requests => peer.read_access(live).or(peer.access(live)),
             Request::Describe(_)
             | Request::Resolve(..)
             | Request::View(

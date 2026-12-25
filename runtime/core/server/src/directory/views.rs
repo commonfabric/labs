@@ -362,8 +362,9 @@ pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer, live: &L
         e.rows = Some(fields(cols));
         exports.push(e);
     }
-    if direct && role.can_read() {
-        // Everybody has their own requests here, and only those.
+    if peer.access(live).is_some_and(Role::can_read) {
+        // Everybody has their own requests here, and only those. Each value of a
+        // request has its own label, so a session with any limit has the view.
         let (id, name, cols) = requests::VIEW;
         let mut view = export(id, name, ExportKind::View);
         view.rows = Some(fields(cols));
@@ -1212,6 +1213,8 @@ impl Demand {
         let actor = peer.session.principal;
         let access = if self.row.is_some() {
             peer.read_access(live)
+        } else if self.view == requests::VIEW.0 {
+            peer.access(live)
         } else {
             peer.direct_read(live)
         };
