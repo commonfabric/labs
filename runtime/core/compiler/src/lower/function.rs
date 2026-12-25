@@ -90,8 +90,9 @@ impl Binding {
 const NO_VALUE: &str = "This function ends with a change and gives no value here. Return the \
                         value in a statement after the change, as in \
                         `(s) => { s.count = 3; return s.count; }`";
-const VALUE_IN_BRANCH: &str = "A handler returns a value only in its last statement. Keep the \
-                               value in a `let` and return it there, or write `return;`";
+const VALUE_AND_STOP: &str = "A handler that gives a value can only return in its last statement. \
+                              A function can return in several places: move the statements into \
+                              one at module scope, and end the handler with `return` and its call";
 
 #[derive(Clone)]
 pub(super) struct Frame {
@@ -1000,7 +1001,13 @@ impl<'a> Lower<'a, '_> {
             self.plan.interface.opened_handlers.insert(id);
         }
         let result = match self.body(&mut f, body)? {
-            Some(value) => value.ty,
+            Some(value) => {
+                let stop = self.stops.iter().find(|(function, _)| *function == f.id);
+                if let Some(&(_, at)) = stop {
+                    return Err(self.plan_error(file, at, VALUE_AND_STOP));
+                }
+                value.ty
+            }
             None => self.ty(TypeDef::Unit),
         };
         let returned = if let Some(expr) = body.last_returned()
@@ -3271,18 +3278,14 @@ impl<'a> Lower<'a, '_> {
             Statement::VariableDeclaration(v) => self.variables(f, v),
             Statement::ExpressionStatement(st) => self.action(f, &st.expression),
             Statement::BlockStatement(b) => self.statements(f, &b.body),
-            Statement::ReturnStatement(r) if r.argument.is_none() && !f.path.is_empty() => {
-                f.block.exit = Exit::Return { value: None };
-                Ok(())
-            }
-            Statement::ReturnStatement(r)
-                if !f.path.is_empty()
-                    && let Some(e) = &r.argument =>
-            {
-                if !self.only_acts(f, e)? {
-                    return Err(self.plan_error(&f.file, r.span, VALUE_IN_BRANCH));
+            Statement::ReturnStatement(r) if !f.path.is_empty() => {
+                if let Some(e) = &r.argument {
+                    if !self.only_acts(f, e)? {
+                        return Err(self.plan_error(&f.file, r.span, VALUE_AND_STOP));
+                    }
+                    self.action(f, e)?;
                 }
-                self.action(f, e)?;
+                self.stops.push((f.id, r.span));
                 f.block.exit = Exit::Return { value: None };
                 Ok(())
             }

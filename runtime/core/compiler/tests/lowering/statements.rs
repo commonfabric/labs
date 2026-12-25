@@ -360,8 +360,22 @@ fn a_function_can_end_with_a_change() {
     let set = format!("const set = ({state}) => s.visible = 3;");
     let d = refused(&handler_with(&set, "s.visible = set(s);"), "PLAN-61");
     assert!(d.message.contains("gives no value here"), "{d:?}");
-    let d = refused(&handler("if (s.gate) return 3;\nreturn 4;"), "PLAN-61");
-    assert!(d.message.contains("only in its last statement"), "{d:?}");
+}
+
+/// The answer of a verb comes from one place. A function has no such limit.
+#[test]
+fn a_handler_that_gives_a_value_returns_once() {
+    for body in [
+        "if (s.gate)\nreturn 3;\nreturn 4;",
+        "if (s.gate)\nreturn;\nreturn s.visible;",
+    ] {
+        let d = refused(&handler(body), "PLAN-61");
+        assert_eq!(d.line, 6, "{body} {d:?}");
+        assert!(d.message.contains("move the statements"), "{body} {d:?}");
+    }
+    let work = "function work(s: PatternState<State>): number | undefined { if (s.gate) return; s.visible = 1; return s.visible; }";
+    accepted(&handler_with(work, "return work(s);"));
+    accepted(&handler("if (s.gate) return;\ns.visible = 1;"));
 }
 
 /// Each body runs for a row of the collection that it can remove.
