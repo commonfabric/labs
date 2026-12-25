@@ -1731,7 +1731,7 @@ pub(super) struct Neighbors<'a, 'r> {
 impl<'a, 'r> Neighbors<'a, 'r> {
     /// Instances that one projection reads for the instances that it shows.
     /// References can lead to the same instance on many paths.
-    const NESTED: usize = 4096;
+    const NESTED: usize = 2048;
 
     /// `depth` counts the instances between the page and this reader.
     pub fn new(

@@ -398,7 +398,7 @@ members are unavailable there, while an ordinary page shows them. Save such a
 pattern as a lineage of its own to read it from a root.
 
 When the instances on such a page read further instances, the server makes at
-most 4,096 of these further reads for one update of the page. It follows a chain
+most 2,048 of these further reads for one update of the page. It follows a chain
 of such instances for at most 12 of them. A value beyond either limit is
 unavailable, and only the server's log says why.
 

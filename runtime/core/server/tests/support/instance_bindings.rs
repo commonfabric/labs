@@ -8181,7 +8181,7 @@ fn front_page(editing: bool) -> String {
 }
 
 /// Waits until an open page shows `expected`.
-async fn follows(reader: &mut Socket, expected: &str) {
+async fn page_shows(reader: &mut Socket, expected: &str) {
     let shown = async {
         loop {
             let ServerMessage::Frame(frame) = socket::receive(reader).await else {
@@ -8221,13 +8221,13 @@ async fn reads_and_follows(source: String, rooted: bool, elsewhere: bool) {
     let mut front = Front::new(dir.path(), &source, NOTE, rooted, elsewhere).await;
     let (mut early, _) = front.read(2).await;
     front.show_note(20).await;
-    follows(&mut early, "first").await;
+    page_shows(&mut early, "first").await;
     shows(front.open(1).await, "first");
     let (mut reader, first) = front.read(2).await;
     assert_value(&first.rows, text("first"));
     front.rename("second", 21).await;
-    follows(&mut early, "second").await;
-    follows(&mut reader, "second").await;
+    page_shows(&mut early, "second").await;
+    page_shows(&mut reader, "second").await;
     drop((early, reader));
     let [page] = front.restarted(dir.path(), [2]).await;
     shows(page, "second");
@@ -8284,7 +8284,7 @@ export const Page = pattern((s:PatternState<State>)=>({
                 if n == 8 {
                     assert_value(&first.rows, text("none"));
                     call_connect(&server, dir.path(), near, app, shown).await;
-                    follows(&mut tab, "first").await;
+                    page_shows(&mut tab, "first").await;
                     seen = true;
                 }
                 let again = open(&server, 1, app, &page).await;
@@ -8461,13 +8461,13 @@ async fn a_root_shows_what_changed_while_its_reader_was_away() {
         let (mut reader, reply) = front.resumed(2, first.positions).await;
         let back = shows(reply, "second");
         front.show(front.app, other, 22).await;
-        follows(&mut reader, "other").await;
+        page_shows(&mut reader, "other").await;
         drop(reader);
         front.show_note(23).await;
         let (mut reader, reply) = front.resumed(2, back.positions).await;
         shows(reply, "second");
         front.rename("third", 24).await;
-        follows(&mut reader, "third").await;
+        page_shows(&mut reader, "third").await;
     })
     .await;
 }
@@ -8580,7 +8580,7 @@ async fn a_root_shows_an_instance_that_a_private_field_names_too() {
                 }
                 let (mut reader, _) = front.read(2).await;
                 front.rename("second", 21).await;
-                follows(&mut reader, "second").await;
+                page_shows(&mut reader, "second").await;
             }
         })
         .await;
@@ -8602,18 +8602,18 @@ async fn a_root_keeps_its_page_when_the_instance_that_it_reads_is_gone() {
         let place = front.spaces[1];
         if elsewhere {
             commit(&mut owner, place, 30, SpaceVerb::Revoke(person(2))).await;
-            follows(&mut reader, "gone").await;
+            page_shows(&mut reader, "gone").await;
             let page = shows(front.open(2).await, "gone");
             assert_value(&page.rows, text("mine"));
             withheld = Some((page.rows, page.support_rows));
             shows(front.open(1).await, "first");
             let grant = SpaceVerb::Grant(person(2), Role::Reader);
             commit(&mut owner, place, 31, grant).await;
-            follows(&mut reader, "first").await;
+            page_shows(&mut reader, "first").await;
         }
         let remove = event(place, 32, SpaceVerbId::Remove, one(front.note.1), None);
         assert_eq!(result(&invoke(&mut owner, remove).await), &Value::Unit);
-        follows(&mut reader, "gone").await;
+        page_shows(&mut reader, "gone").await;
         drop((owner, reader));
         for viewer in [1, 2] {
             let page = shows(front.open(viewer).await, "gone");
@@ -8652,9 +8652,9 @@ async fn a_root_reads_through_another_instance() {
         let (mut reader, first) = front.read(2).await;
         assert_value(&first.rows, text("none"));
         front.show(middle, front.note, 21).await;
-        follows(&mut reader, "first").await;
+        page_shows(&mut reader, "first").await;
         front.rename("second", 22).await;
-        follows(&mut reader, "second").await;
+        page_shows(&mut reader, "second").await;
     })
     .await;
 }
@@ -8688,7 +8688,7 @@ export const Page = pattern((s:PatternState<State>)=>({
         let (mut reader, first) = front.read(2).await;
         assert_value(&first.rows, text("first"));
         front.rename("second", 21).await;
-        follows(&mut reader, "second item").await;
+        page_shows(&mut reader, "second item").await;
         let page = shows(front.open(2).await, "second");
         for expected in ["second!", "second item"] {
             assert_value(&page.rows, text(expected));
@@ -8721,7 +8721,7 @@ async fn a_root_reads_the_root_of_another_space() {
         assert_value(&first.rows, text("first"));
         let args = serde_json::json!({ "title": "second" });
         front.call(root, "rename", args, 21).await;
-        follows(&mut reader, "second").await;
+        page_shows(&mut reader, "second").await;
     })
     .await;
 }
@@ -8802,7 +8802,7 @@ export const Page"#,
             .call(front.app, "make", serde_json::json!({ "title": "made" }), 20)
             .await;
         let expected = if rooted || editing { "gone" } else { "made" };
-        follows(&mut reader, expected).await;
+        page_shows(&mut reader, expected).await;
         drop(reader);
         for page in front.restarted(dir.path(), [1, 2]).await {
             assert_value(&shows(page, "mine").rows, text(expected));
@@ -8843,7 +8843,7 @@ export const Page"#,
         let (mut reader, first) = front.read(1).await;
         assert_value(&first.rows, text("tagged one marked"));
         front.call(twin, "tag", args("two"), 32).await;
-        follows(&mut reader, "tagged one marked,two marked").await;
+        page_shows(&mut reader, "tagged one marked,two marked").await;
         drop(reader);
         let [mine, theirs] = front.restarted(dir.path(), [1, 2]).await;
         shows(mine, "tagged one marked,two marked");
@@ -8889,7 +8889,7 @@ export const Page = pattern((s:PatternState<State>)=>({
         }
         let input = lock.exports.active["input:entry#Page.card"];
         bind_input(&mut owner, place, bound.1, input, 35, Value::Ref(next.1)).await;
-        follows(&mut reader, "next kept").await;
+        page_shows(&mut reader, "next kept").await;
     })
     .await;
 }
@@ -9001,7 +9001,7 @@ async fn a_root_reads_a_bound_field_after_a_restart() {
         let (mut reader, first) = front.read(2).await;
         assert_value(&first.rows, text("first"));
         front.rename("second", 21).await;
-        follows(&mut reader, "second").await;
+        page_shows(&mut reader, "second").await;
         drop(reader);
         for page in front.restarted(dir.path(), [1, 2]).await {
             shows(page, "second");
@@ -9032,7 +9032,7 @@ async fn a_root_reads_what_an_instance_passes_on() {
         let (mut reader, first) = front.read(2).await;
         assert_value(&first.rows, text("first"));
         front.rename("second", 21).await;
-        follows(&mut reader, "second").await;
+        page_shows(&mut reader, "second").await;
         drop((owner, reader));
         let [page] = front.restarted(dir.path(), [2]).await;
         shows(page, "second");
