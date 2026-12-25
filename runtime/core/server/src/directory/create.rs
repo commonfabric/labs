@@ -1860,7 +1860,10 @@ impl SpaceSlot {
                     .read(commonfabric_core_store::events::pending_internal)?
                     .is_empty();
             application.sweep_journal(&dispatcher, policy);
-            super::restore::forget_unused_causes(dispatcher.outbox())?;
+            // The next opening tries again.
+            if let Err(error) = super::restore::forget_unused_causes(dispatcher.outbox()) {
+                crate::auth::log_error("Cannot delete records of answered requests", error);
+            }
             store = dispatcher.into_store();
         }
         application.restore_calls(&mut reader)?;

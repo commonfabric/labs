@@ -1643,11 +1643,7 @@ pub(super) fn forget_causes(
 pub(crate) fn forget_unused_causes(outbox: &Outbox) -> HostResult<()> {
     use commonfabric_core_store::{events::pending_internal, log::read_batch};
     let store = outbox.store();
-    let mut db = space_writer(store.path())?;
-    let mut requests = db
-        .prepare("SELECT DISTINCT request FROM request_causes")?
-        .query_map([], |r| r.get(0))?
-        .collect::<Result<BTreeSet<[u8; 32]>, _>>()?;
+    let mut requests = store.awaited_requests()?;
     if requests.is_empty() {
         return Ok(());
     }
@@ -1657,12 +1653,16 @@ pub(crate) fn forget_unused_causes(outbox: &Outbox) -> HostResult<()> {
         let answer = outbox.response_for_ingress(entry.event.ingress())?;
         waiting.extend(answer.map(|answer| answer.request_id));
     }
+    let mut batches = BTreeSet::new();
     for id in waiting {
         let Some(request) = outbox.request(id)? else {
             continue;
         };
         if let Some(row) = &request.binding.owning_row {
             requests.remove(row);
+        }
+        if !batches.insert(request.batch) {
+            continue;
         }
         let batch = reader.read(|s| {
             let generation = s.image_positions()?.generation;
@@ -1672,6 +1672,10 @@ pub(crate) fn forget_unused_causes(outbox: &Outbox) -> HostResult<()> {
             requests.remove(&act.random_seed);
         }
     }
+    if requests.is_empty() {
+        return Ok(());
+    }
+    let mut db = space_writer(store.path())?;
     let tx = db.transaction()?;
     delete_causes(&tx, requests)?;
     tx.commit()?;

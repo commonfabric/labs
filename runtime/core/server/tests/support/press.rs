@@ -42,6 +42,8 @@ pub struct Press<'a> {
     pub shown: &'a [&'a str],
     /// The text that the person typed, as `detail.value`.
     pub typed: Option<&'a str>,
+    /// The text that the event sends as `detail.value`.
+    pub sends: Option<&'a str>,
     /// The number of this event in its session.
     pub sequence: u64,
 }
@@ -72,6 +74,7 @@ impl SignedPage {
             node,
             shown,
             typed,
+            sends,
             sequence,
         } = press;
         let first = &self.first;
@@ -187,7 +190,7 @@ impl SignedPage {
             discloses_digest: discloses_digest(&shown, sha256).unwrap(),
             inputs_digest: discloses_digest(&inputs, sha256).unwrap(),
         };
-        let supplied = typed
+        let supplied = sends
             .map(|text| (0, Value::Record([(0, Value::text(&text.into()))].into())))
             .into_iter()
             .collect();

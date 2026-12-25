@@ -350,24 +350,17 @@ impl Live {
             };
             let limits = limits.and_then(|(name, bytes)| SessionLimits::read(name, bytes));
             let kept;
+            let open = peer.filter(|p| !p.keeps_limits());
             let peer = match &limits {
-                Some(limits) if RuleWriter::new(actor, peer).session != Some(limits.name) => {
+                Some(limits) if RuleWriter::new(actor, open).session == Some(limits.name) => open,
+                Some(limits) => {
                     kept = Peer::limited(limits, self.directory().as_deref())?;
                     Some(&*kept)
                 }
                 None if target.handler == RESTRICTED_SCAN => None,
                 // Such a scan has no limits, so those of the caller do not apply.
-                _ => peer.filter(|p| p.verified.limits().is_none()),
+                None => peer.filter(|p| p.verified.limits().is_none()),
             };
-            if peer.is_some_and(|p| p.verified.undecided(now())) {
-                let retry = now() + UNDECIDED_MS;
-                self.application.issue_deadlines.insert(ingress, retry);
-                if let Some(directory) = self.directory() {
-                    let held = HeldBy::Commit(ingress);
-                    directory.schedule_issue(self.core.space_id(), held, retry, Weak::new());
-                }
-                continue;
-            }
             let writer = RuleWriter::new(actor, peer);
             // A retry keeps the limits of the session that caused the scan.
             let cause = retained.as_ref().map(|scan| RuleWriter {
@@ -403,6 +396,40 @@ impl Live {
                 Delayed::Refused => continue,
                 Delayed::Gone => None,
             };
+            if peer.is_some_and(|p| p.verified.undecided(now())) {
+                // The stored scan stays as it is. The events of the instance's
+                // creator do not depend on the session (VIEW-90).
+                let mut own = LocalScan {
+                    retained: None,
+                    unseen: Default::default(),
+                    failed: Default::default(),
+                    ..scan
+                };
+                let mut retry = now() + UNDECIDED_MS;
+                if let Some(installed) = &installed
+                    && runs(&installed.plan, false, |_| true)
+                {
+                    let (fired, deferred);
+                    (self, fired, deferred) = self.evaluate_issues(
+                        (own.writer.began(), None),
+                        (target.instance, installed),
+                        None,
+                        (Some(&mut own), None),
+                        settings,
+                    )?;
+                    if fired {
+                        changed = true;
+                        self.publish_for(&own.writer, [target.instance])?;
+                    }
+                    retry = deferred.map_or(retry, |at| at.min(retry));
+                }
+                self.application.issue_deadlines.insert(ingress, retry);
+                if let Some(directory) = self.directory() {
+                    let held = HeldBy::Commit(ingress);
+                    directory.schedule_issue(self.core.space_id(), held, retry, Weak::new());
+                }
+                continue;
+            }
             let readable = self.reads_instance(key, actor)?;
             // The events of a person need that person's access. The other
             // events of the instance run as its creator.
@@ -677,6 +704,22 @@ impl Live {
             .map(RuleRetry::At)
             .or(reopened.then_some(RuleRetry::Reopened));
         Ok((self, retry, busy))
+    }
+
+    /// As [`Self::fire_space_issues`], while nobody can say whether the delegation
+    /// of the session that made the change was revoked. The events of a person wait
+    /// and are not refused. Those of the creators do not depend on that session.
+    pub(in crate::directory) fn fire_creator_issues(
+        self,
+        cause: &PendingRule,
+        current: bool,
+        held: &BTreeSet<SpaceId>,
+        settings: &CreationPolicy,
+    ) -> HostResult<(Self, Option<RuleRetry>, BTreeSet<SpaceId>)> {
+        let (live, evaluated) = self.evaluate_cause(cause, None, current, held, settings)?;
+        let later = now() + UNDECIDED_MS;
+        let retry = evaluated.retry.map_or(later, |at| at.min(later));
+        Ok((live, Some(RuleRetry::At(retry)), evaluated.busy))
     }
 
     /// Sends the events that `cause` made due, as far as the allowances of their

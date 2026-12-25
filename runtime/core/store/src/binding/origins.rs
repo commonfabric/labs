@@ -121,6 +121,13 @@ impl Store {
         Ok(self.db.query(limits, [name], |r| r.get(0))?.pop())
     }
 
+    /// The requests that [`Self::request_causes`] knows.
+    pub fn awaited_requests(&self) -> Result<std::collections::BTreeSet<[u8; 32]>> {
+        let requests = "SELECT DISTINCT request FROM request_causes";
+        let requests = self.db.query(requests, [], |r| r.get(0))?;
+        Ok(requests.into_iter().collect())
+    }
+
     /// The people whose chains wait for the answer to a request, in the order in
     /// which they came to it. A person whose session had limits is named by these
     /// limits. `request` is the identifier of the stored response,
