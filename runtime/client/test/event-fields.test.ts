@@ -367,6 +367,23 @@ describe("event fields", () => {
     });
   }
 
+  it("send the fields of a selection to a handler that takes it whole", () => {
+    const selection = {
+      from: 0,
+      to: 3,
+      version: 1,
+      hasUnconfirmedBefore: false,
+    };
+    const type = "cf-selection-change";
+    for (const taken of [["detail"], Object.keys(selection)]) {
+      expect(payloads(
+        component("cf-code-editor", type, taken),
+        "cf-code-editor",
+        send(type, { ...selection, text: secret, value: secret }),
+      )).toEqual([selection]);
+    }
+  });
+
   it("read only own data properties of approved detail", () => {
     for (
       const detail of [Object.create({ value: secret }), {
