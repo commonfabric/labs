@@ -534,37 +534,3 @@ fn consecutive_bulk_throughput() {
     eprintln!("last/first {:.3}", last / first);
     assert!(all >= 400. && last >= first / 2.);
 }
-
-/// A detail can say what the handler read. Without a label for it, the receipt
-/// names only the class.
-#[test]
-fn a_refusal_has_a_detail_only_with_a_label() {
-    use commonfabric_core_store::schema::outcome::{Detail, Disposition, Outcome, Reason};
-    let detailed = Reason::detailed(Detail::Position(7));
-    for (label, expected) in [
-        (Some(Default::default()), detailed.clone()),
-        (None, Reason::new(ReasonClass::Invalid)),
-    ] {
-        let mut decision = EventOutcome::Invocation {
-            applied: true,
-            receipt: Box::new(Outcome {
-                generation: 0,
-                request: None,
-                event: None,
-                observation: None,
-                disposition: Disposition::PlanChanged,
-            }),
-        };
-        decision.record_observation(label.clone());
-        decision.refuse(RefusalReason::Denied(detailed.clone()));
-        let EventOutcome::Invocation { receipt, applied } = decision else {
-            panic!()
-        };
-        assert!(!applied);
-        assert_eq!(
-            receipt.disposition,
-            Disposition::Refused { reason: expected }
-        );
-        assert_eq!(receipt.observation.is_some(), label.is_some());
-    }
-}

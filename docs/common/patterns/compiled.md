@@ -1325,19 +1325,14 @@ Each listed principal can satisfy that clause. Everyone must be able to read who
 is listed, but it does not matter who chose the names. Use `AnyOf` for
 alternatives across several inputs. In a composed instance a committed change to
 the bound `participants: Principal[]` field changes the audience on the next
-snapshot. The input of an instance can also link to a field of another instance
-in the same space, such as the list of people in one row. The audience then
-follows that field: a person who comes into the list later reads what was
-written before, and a person who leaves it reads nothing any more. If the row is
-removed, nobody reads the value. Restrict who can edit that field. When the
-instance is made, everyone must be able to read the list. If they cannot,
-`cf instantiate` names the input. To manage access to a whole room, use a
-separate space and change its membership.
+snapshot. Restrict who can edit that field. A list inside an unrelated row
+cannot supply this binding. To manage access to a whole room, use a separate
+space and change its membership.
 
-A list with nobody in it, given directly or through a link, means that nobody
-reads the value yet. The rest of the instance works as usual. A person who may
-write the field can also write it then, although they cannot read it afterward.
-Whoever comes into the list later reads what was written before.
+A list with nobody in it means that nobody reads the value yet. The rest of the
+instance works as usual. A person who may write the field can also write it
+then, although they cannot read it afterward. Whoever comes into the list later
+reads what was written before.
 Test removal from the audience as well as admission. A view filter alone
 cannot enforce confidentiality.
 

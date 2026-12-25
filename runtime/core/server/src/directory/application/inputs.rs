@@ -2,12 +2,7 @@
 //! its compiler lock. Collection occurrences are minted inside the writer turn.
 
 use super::*;
-use crate::{
-    exec_core,
-    plans::verified::{Declared, declared},
-    protocol::ReasonClass,
-    resolve::Passed,
-};
+use crate::{exec_core, plans::verified::Declared, protocol::ReasonClass, resolve::Passed};
 use commonfabric_core_exec::space_instance::{
     AdminError, InitialState, PrincipalId, initial_occurrence, stored_value,
 };
@@ -507,18 +502,16 @@ impl Inputs {
     ) -> Result<InitialState> {
         let identity = store.space_identity()?;
         let mut classes = LabelStore::open(store).map_err(refusal(ReasonClass::Invalid))?;
-        let policies = Vec::from_iter(plan.policies.values());
-        let roles = store
-            .read(|snapshot| {
-                let source = |hash| {
-                    let bytes = snapshot.plan_bytes(hash)?;
-                    Ok(bytes.and_then(|bytes| declared(hash, &bytes)))
-                };
-                policy_roles(snapshot, &mut classes, &policies, &self.bindings, source)
-            })?
-            .into_iter()
-            .map(|(role, people)| Ok((role, people.ok_or(AdminError::Input(role.0))?)))
-            .collect::<Result<BTreeMap<_, _>>>()?;
+        let known = resolve_roles(
+            parameters(plan),
+            &self.bindings,
+            &References::new(),
+            Some(&classes),
+        );
+        if known.values().any(Option::is_none) {
+            return Err(invalid());
+        }
+        let roles = people(known);
         // Compare authenticated role assignments after resolving all
         // arguments, independent of their order on the wire.
         for (&input, binding) in &self.bindings {
@@ -702,6 +695,19 @@ pub(crate) fn people(roles: Roles) -> BTreeMap<InputId, Vec<String>> {
 /// expired, or if not everyone may read who has it.
 pub(crate) type Roles = BTreeMap<InputId, Option<Vec<String>>>;
 
+/// Whether everyone may read who has each role in two instances of a pattern, and
+/// the roles have the same people in both.
+fn same_roles(
+    plan: &ExecutablePlan,
+    first: &BTreeMap<InputId, Binding>,
+    second: &BTreeMap<InputId, Binding>,
+    labels: Option<&LabelStore>,
+) -> bool {
+    let roles = |bindings| resolve_roles(parameters(plan), bindings, &References::new(), labels);
+    let first = roles(first);
+    first.values().all(Option::is_some) && first == roles(second)
+}
+
 /// The policies that a plan declares for the values of one of its inputs: for
 /// the existence of the row, for all of its fields and for this one.
 pub(crate) fn policies<'a>(
@@ -759,45 +765,21 @@ pub(crate) fn policy_roles(
     plan: impl Fn(PlanHash) -> commonfabric_core_store::binding::Result<Option<Declared>>,
 ) -> commonfabric_core_store::binding::Result<Roles> {
     let used = || policy_parameters(policies.iter().copied());
+    let mut references = References::new();
+    for parameter in used() {
+        let AtomParameter::Input { input } = parameter else {
+            continue;
+        };
+        if let Some(binding) = bindings.get(input)
+            && let Some(role) = reference(snapshot, labels, binding, &plan, |_| true)?
+        {
+            references.insert(*input, role);
+        }
+    }
     let now = (crate::lifecycle::now() / 1000) as i64;
-    let mut lookup = Lookup {
-        plan: &plan,
-        live: &|_| true,
-        links: MAX_LINKS,
-    };
-    let mut references = linked_roles(&mut lookup, snapshot, labels, used(), bindings)?;
     references.retain(|_, role| role.expiry.is_none_or(|end| end >= now));
     let labels = Some(&*labels);
     Ok(resolve_roles(used(), bindings, &references, labels))
-}
-
-/// Whether each role has the same people in two instances of a pattern, now and
-/// after a change of the lists. Two links do if they lead to the same field.
-fn same_roles(
-    plan: &ExecutablePlan,
-    first: &BTreeMap<InputId, Binding>,
-    second: &BTreeMap<InputId, Binding>,
-    labels: Option<&LabelStore>,
-) -> bool {
-    let field =
-        |bindings: &BTreeMap<InputId, Binding>, input: &InputId| match &bindings.get(input)?.source
-        {
-            Source::Reference(link) => Some((link.instance, link.relation, link.row, link.field)),
-            _ => None,
-        };
-    let unlinked = |parameter: &&AtomParameter| {
-        let AtomParameter::Input { input } = parameter else {
-            return true;
-        };
-        let linked = field(first, input);
-        linked.is_none() || linked != field(second, input)
-    };
-    let people = |bindings| {
-        let parameters = parameters(plan).filter(unlinked);
-        resolve_roles(parameters, bindings, &References::new(), labels)
-    };
-    let first = people(first);
-    first.values().all(Option::is_some) && first == people(second)
 }
 
 fn resolve_roles<'a>(
@@ -856,9 +838,6 @@ pub(crate) struct Reference {
     position: MemoPosition,
 
     pub expiry: Option<i64>,
-
-    /// The instances of the field and of the roles that decide who may read it.
-    pub sources: BTreeSet<[u8; 32]>,
 }
 
 impl Reference {
@@ -919,64 +898,12 @@ pub(crate) fn reference(
     plan: impl Fn(PlanHash) -> commonfabric_core_store::binding::Result<Option<Declared>>,
     live: impl Fn(Id) -> bool,
 ) -> commonfabric_core_store::binding::Result<Option<Reference>> {
-    let mut lookup = Lookup {
-        plan: &plan,
-        live: &live,
-        links: MAX_LINKS,
-    };
-    linked_field(&mut lookup, snapshot, labels, binding)
-}
-
-/// The people who may read a linked field can come from another linked field. A
-/// lookup follows this many links, so it ends if they lead in a circle.
-const MAX_LINKS: usize = 64;
-
-struct Lookup<'a> {
-    plan: &'a dyn Fn(PlanHash) -> commonfabric_core_store::binding::Result<Option<Declared>>,
-    live: &'a dyn Fn(Id) -> bool,
-
-    /// How many more links this lookup follows.
-    links: usize,
-}
-
-/// The linked values of the roles that `parameters` name.
-fn linked_roles<'a>(
-    lookup: &mut Lookup<'_>,
-    snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
-    labels: &mut LabelStore,
-    parameters: impl Iterator<Item = &'a AtomParameter>,
-    bindings: &BTreeMap<InputId, Binding>,
-) -> commonfabric_core_store::binding::Result<References> {
-    let mut references = References::new();
-    for parameter in parameters {
-        if let AtomParameter::Input { input } = parameter
-            && !references.contains_key(input)
-            && let Some(binding) = bindings.get(input)
-            && let Some(role) = linked_field(lookup, snapshot, labels, binding)?
-        {
-            references.insert(*input, role);
-        }
-    }
-    Ok(references)
-}
-
-fn linked_field(
-    lookup: &mut Lookup<'_>,
-    snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
-    labels: &mut LabelStore,
-    binding: &Binding,
-) -> commonfabric_core_store::binding::Result<Option<Reference>> {
     use commonfabric_core_store::labels::LabelPosition;
     let Source::Reference(edge) = &binding.source else {
         return Ok(None);
     };
-    let Some(links) = lookup.links.checked_sub(1) else {
-        return Ok(None);
-    };
-    lookup.links = links;
     let source = Id::from_bytes(edge.instance);
-    if edge.writable || !(lookup.live)(source) || binding.fields.values().any(|f| *f != edge.field)
-    {
+    if edge.writable || !live(source) || binding.fields.values().any(|f| *f != edge.field) {
         return Ok(None);
     }
     let Some(src) = snapshot.instance(source)? else {
@@ -1001,7 +928,7 @@ fn linked_field(
         relation: key.relation,
         field: FieldId(edge.field),
     };
-    let Some(plan) = (lookup.plan)(src.plan)? else {
+    let Some(plan) = plan(src.plan)? else {
         return Ok(None);
     };
     if plan.interface.field_scopes.contains_key(&column) {
@@ -1016,19 +943,6 @@ fn linked_field(
     } else {
         BTreeMap::new()
     };
-    let references = linked_roles(
-        lookup,
-        snapshot,
-        labels,
-        policy_parameters(rules.iter()),
-        &bindings,
-    )?;
-    let mut sources = BTreeSet::from([edge.instance]);
-    let mut expiry = stored.expiry.map(|t| t.0);
-    for role in references.values() {
-        sources.extend(&role.sources);
-        expiry = expiry.into_iter().chain(role.expiry).min();
-    }
     let instance = snapshot.instance_label(source)?.unwrap_or(0);
     Ok((|| {
         let value = stored.fields.get(&edge.field)?;
@@ -1073,15 +987,14 @@ fn linked_field(
             roles: people(resolve_roles(
                 policy_parameters(rules.iter()),
                 &bindings,
-                &references,
+                &References::new(),
                 Some(labels),
             )),
             rules,
             required,
             evidence: evidence.try_into().ok()?,
             position: labels.position(),
-            expiry,
-            sources,
+            expiry: stored.expiry.map(|t| t.0),
         })
     })())
 }
@@ -1625,7 +1538,6 @@ mod tests {
             evidence: Default::default(),
             position: Default::default(),
             expiry: Some(100),
-            sources: BTreeSet::new(),
         };
         let references = References::from([(role, ends)]);
         for (input, time, expected) in [(role, 100, true), (role, 101, false), (other, 101, true)] {

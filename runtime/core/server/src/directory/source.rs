@@ -1812,7 +1812,6 @@ impl Live {
             Ok(core::SaveResult::Saved(_)) => Ok(()),
             Err(AdminError::Save(reason)) => Err(SystemRefusal::save(reason).into()),
             Err(AdminError::Refused(class)) => Err(SystemRefusal::class(class).into()),
-            Err(AdminError::Input(_)) => Err(SystemRefusal::class(ReasonClass::Invalid).into()),
             Err(AdminError::Store(binding::Error::WalBudgetExceeded)) => {
                 Err(SystemRefusal::save(SaveRefusal::TooLarge).into())
             }

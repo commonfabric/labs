@@ -7,46 +7,6 @@ use commonfabric_core_compiler::{
 };
 use serde_json::{Value as Json, json};
 
-/// The name of an input in the installed lock, or its number if the space has no
-/// saved source.
-pub async fn input_name(
-    client: &mut Client,
-    base: &Address,
-    lineage: Id,
-    input: u32,
-) -> Result<String> {
-    let lock = installed_lock(client, base, lineage).await?;
-    let name = lock.as_ref().and_then(|lock| {
-        let (path, _) = lock
-            .exports
-            .active
-            .iter()
-            .find(|(path, id)| **id == input && path.starts_with("input:entry#"))?;
-        Some(format!("\"{}\"", path.split_once('.')?.1))
-    });
-    Ok(name.unwrap_or_else(|| input.to_string()))
-}
-
-/// The lock of the installed pattern, or `None` if its source was not saved.
-async fn installed_lock(
-    client: &mut Client,
-    base: &Address,
-    lineage: Id,
-) -> Result<Option<PlanLock>> {
-    let row = client
-        .catalog_row(base, "lineages", lineage)
-        .await?
-        .ok_or_else(|| usage("Unknown lineage"))?;
-    if row["4"] != true {
-        return Ok(None);
-    }
-    let hash = fixed(row["2"].as_str().ok_or("Missing plan hash")?)?;
-    let source = client.source(base, hash).await?;
-    let lock = PlanLock::parse(source["lock"].as_str().ok_or("Missing installed lock")?)
-        .map_err(|_| "Invalid installed lock")?;
-    Ok(Some(lock))
-}
-
 /// Resolves entry input names to their permanent IDs in the installed lock.
 pub async fn instance_bindings(
     client: &mut Client,
@@ -63,13 +23,21 @@ pub async fn instance_bindings(
     if !home && numeric {
         return Ok(bindings);
     }
-    let Some(lock) = installed_lock(client, base, lineage).await? else {
+    let row = client
+        .catalog_row(base, "lineages", lineage)
+        .await?
+        .ok_or_else(|| usage("Unknown lineage"))?;
+    if row["4"] != true {
         return if numeric {
             Ok(bindings)
         } else {
             Err(usage("No saved source for input names. Use numeric IDs.").into())
         };
-    };
+    }
+    let hash = fixed(row["2"].as_str().ok_or("Missing plan hash")?)?;
+    let source = client.source(base, hash).await?;
+    let lock = PlanLock::parse(source["lock"].as_str().ok_or("Missing installed lock")?)
+        .map_err(|_| "Invalid installed lock")?;
     let mut resolved = serde_json::Map::new();
     for (key, value) in map {
         let id = if let Ok(id) = key.parse::<u32>() {

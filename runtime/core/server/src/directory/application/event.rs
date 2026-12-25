@@ -5209,9 +5209,7 @@ fn commit_batch(
         record_classes(store, &effects.staged_labels)?;
         match child.prepare(store, actor)? {
             Ok(rows) => overlay.upserts.extend(rows),
-            Err(reason) => overlay
-                .commit_decision
-                .refuse(RefusalReason::Denied(reason)),
+            Err(class) => overlay.commit_decision.refuse(RefusalReason::class(class)),
         }
     }
     let claims = match overlay.plane_records.as_slice() {

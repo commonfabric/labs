@@ -745,10 +745,6 @@ impl Live {
             {
                 return Err(e.into());
             }
-            Err(AdminError::Input(input)) => {
-                let reason = call::Reason::detailed(call::Detail::Position(input));
-                return Ok((Outcome::Rejected { reason }, previous));
-            }
             Err(e) => {
                 let class = match e {
                     // Nothing of the commit remains (STORE-83).

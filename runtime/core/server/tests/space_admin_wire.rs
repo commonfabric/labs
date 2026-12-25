@@ -6288,8 +6288,6 @@ mod cross_space_verbs;
 
 #[path = "support/instance_bindings.rs"]
 mod instance_bindings;
-#[path = "support/linked_roles.rs"]
-mod linked_roles;
 #[path = "support/named_readers.rs"]
 mod named_readers;
 #[path = "support/part_lookups.rs"]
@@ -6304,6 +6302,8 @@ mod prediction_rows;
 mod refused_plans;
 #[path = "support/removed_instances.rs"]
 mod removed_instances;
+#[path = "support/roles.rs"]
+mod roles;
 #[path = "support/root_upgrades.rs"]
 mod root_upgrades;
 #[path = "support/undone_rows.rs"]

@@ -72,10 +72,6 @@ export function refusalMessage(reason: Reason): string {
   if (reason.class === "evidence") {
     return "The page changed before this action arrived. Check the page and try again.";
   }
-  if (reason.class === "invalid" && reason.detail !== undefined) {
-    return "The action creates an instance, and not everybody may read who its input " +
-      reason.detail + " names.";
-  }
   return "The action could not be completed (" + reason.class + ").";
 }
 
