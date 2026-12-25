@@ -143,6 +143,23 @@ impl Lower<'_, '_> {
         self.row_relation(value.ty).is_some()
     }
 
+    /// Says why two values of these types cannot be compared or added.
+    pub(super) fn unlike(&self, a: TypeId, b: TypeId) -> &'static str {
+        let row_or_copy = |ty: TypeId| {
+            let present = match self.plan.types[ty.0 as usize] {
+                TypeDef::Optional { value } => value,
+                _ => ty,
+            };
+            self.row_relation(ty).is_some()
+                || matches!(self.plan.types[present.0 as usize], TypeDef::Record { .. })
+        };
+        if row_or_copy(a) && row_or_copy(b) {
+            function::NEVER_ONE_ROW
+        } else {
+            "mixed numeric operands"
+        }
+    }
+
     /// Finds the relation of a row, or of a row that can be absent.
     fn row_relation(&self, ty: TypeId) -> Option<RelationId> {
         let ty = match self.plan.types[ty.0 as usize] {

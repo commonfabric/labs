@@ -13149,6 +13149,79 @@ fn collection_flow_helper_writes_reach_caller_aliases() {
     }
 }
 
+/// Every way that the messages name has to compile.
+#[test]
+fn the_message_about_a_list_of_the_state_names_what_compiles() {
+    let source = |helper: &str, body: &str| {
+        request(&format!(
+            r#"import {{handler, pattern, type Default, type PatternState}} from '@commonfabric/pattern-language';
+type Row = {{ title: string }};
+type State = {{ rows: Default<Row[], []>; tags: Default<string[], []> }};
+{helper}
+const add = handler<{{ title: string }}, State>(({{ title }}, s) => {{ {body} }});
+export default pattern((s: PatternState<State>) => ({{ add: add(s) }}));"#
+        ))
+    };
+    let refusal = |helper: &str, body: &str| refused(&source(helper, body), "PLAN-61").message;
+    let grow = "const grow = (tags: string[], tag: string) => { tags.push(tag); };";
+    let message = refusal(grow, "grow(s.tags, title);");
+    for part in [
+        "`s.rows.push(row)` in the handler or in a function declared in the handler",
+        "`s.tags = [...s.tags, tag]`",
+        "`const copy = xs.slice()`",
+    ] {
+        assert!(message.contains(part), "{message}");
+    }
+    let add = "const put = (s: PatternState<State>, title: string) => { s.rows.push({ title }); };";
+    let message = refusal(add, "put(s, title);");
+    assert!(
+        message.contains("Declare the function in the handler"),
+        "{message}"
+    );
+
+    let replace =
+        "const put = (s: PatternState<State>, tag: string) => { s.tags = [...s.tags, tag]; };";
+    let copy = "const longest = (xs: string[]) => { const copy = xs.slice(); copy.push('a'); return copy.length; };";
+    let row = "const row = (title: string): Row => ({ title: title.trim() });";
+    for (helper, body) in [
+        ("", "s.rows.push({ title });"),
+        (
+            "",
+            "const put = (title: string) => { s.rows.push({ title }); }; put(title);",
+        ),
+        (row, "s.rows.push(row(title));"),
+        (replace, "put(s, title);"),
+        (copy, "if (longest(s.tags) > 3) throw new Error('full');"),
+    ] {
+        accepted(&source(helper, body));
+    }
+}
+
+/// A row type that two lists share names neither of them, so a field of the type
+/// holds a copy.
+#[test]
+fn a_comparison_with_a_copy_of_a_row_says_how_to_hold_the_row() {
+    let source = |other: &str, link: &str, body: &str| {
+        request(&format!(
+            r#"import {{handler, isUnavailable, pattern, type Default, type PatternState}} from '@commonfabric/pattern-language';
+interface Task {{ title: string }}
+interface Chore {{ title: string; hours: number }}
+interface Link {{ task: {link} }}
+type State = {{ tasks: Default<Task[], []>; others: Default<{other}[], []>; links: Default<Link[], []>; found: Default<number, 0> }};
+const find = handler<void, State>((_, s) => {{ for (const link of s.links) {{ {body} }} }});
+export default pattern((s: PatternState<State>) => ({{ find: find(s) }}));"#
+        ))
+    };
+    let compare = "if (s.tasks.find((t) => t === link.task)) s.found += 1;";
+    accepted(&source("Chore", "Task", compare));
+    let d = refused(&source("Task", "Task", compare), "PLAN-61");
+    assert!(d.message.contains("an interface of its own"), "{d:?}");
+    let missing = "if (isUnavailable(link.task.title)) s.found += 1;";
+    accepted(&source("Chore", "Task", missing));
+    let d = refused(&source("Task", "Task", missing), "PLAN-14");
+    assert!(d.message.contains("the type of one list only"), "{d:?}");
+}
+
 #[test]
 fn helper_early_return_of_state_array_rejects_push() {
     let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';

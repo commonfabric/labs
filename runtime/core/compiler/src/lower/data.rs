@@ -109,7 +109,8 @@ impl<'a> Lower<'a, '_> {
         Err(Error::error(
             "",
             "PLAN-14",
-            "expected a stored row reference",
+            "expected a reference to a stored row. A field holds one if its type is the type of \
+             one list only, and a copy of the row otherwise",
         ))
     }
 
