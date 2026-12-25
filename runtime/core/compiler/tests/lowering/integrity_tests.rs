@@ -9,7 +9,7 @@ fn comparisons(plan: &ExecutablePlan) -> usize {
     fn count(block: &Block) -> usize {
         let each = |instruction: &Instruction| match &instruction.operation {
             Operation::LabelMeets { .. } => 1,
-            Operation::If { yes, no, .. } => count(yes) + count(no),
+            Operation::If { yes, no, .. } => count(&yes.body) + count(&no.body),
             _ => 0,
         };
         block.instructions.iter().map(each).sum()
