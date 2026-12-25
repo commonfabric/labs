@@ -1111,7 +1111,8 @@ collaboration were compared against the real-time targets:
   A disclosed text field, text area or native `select` shows what the person
   entered, so that is part of the slice, also while the server has yet to
   confirm it. The text of the activated control itself is an input of the
-  action, and not part of the slice unless a handler also receives its edits.
+  action, and not part of the slice unless an unreviewed handler also receives
+  its edits.
   An activation discloses the slice that the page showed at that moment,
   whatever the person types next. If the newest delivery holds other values,
   the activation waits in the browser while an event of the page is unanswered,
@@ -1127,10 +1128,11 @@ collaboration were compared against the real-time targets:
   field then shows what the core made of the person's entry, so that another
   activation can succeed. It keeps a text that the server refused. If an event
   committed at positions that the view has not reached, its rows can still
-  come, and the field keeps the text at the first refusal. The message of a
-  refusal stays until something that the person did after it commits. A repeated
-  activation ends without a message if the control is gone after that answer
-  or discloses something else.
+  come, and the field keeps the text at the first refusal, unless the core gave
+  the field an older text before. The message of a refusal stays until something
+  that the person did after it commits. A repeated activation ends without a
+  message if that answer commits or refuses the first one, and the control is
+  then gone or discloses something else. After any other answer it is refused.
   The evidence is signed
   in zero extra round trips with the session's signing key
   (`"cf-gesture-v2\0"`). The signature covers every field of CLIENT-112

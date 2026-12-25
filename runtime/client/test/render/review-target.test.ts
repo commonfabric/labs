@@ -188,6 +188,7 @@ function ownText(reported: boolean, submits = "cf-submit") {
           ["data-ui-action", { kind: "Constant", value: 1 }],
         ]),
         events: new Map([
+          ...reported ? [["cf-input", binding()] as const] : [],
           [submits, {
             ...binding(),
             target: {
@@ -198,7 +199,6 @@ function ownText(reported: boolean, submits = "cf-submit") {
               discloses: [0],
             },
           }],
-          ...reported ? [["cf-input", binding()] as const] : [],
         ]),
         children: [],
       },
@@ -311,12 +311,12 @@ describe("ReviewTarget", () => {
         target.showCurrent();
         expect(editor.value).toBe("New title");
       });
-    }
 
-    it("discloses the text if a handler receives the edits too", () => {
-      const { target } = ownText(true);
-      expect(target.disclosed).toEqual({ 0: "New title" });
-    });
+      it(`discloses the text of \`${submits}\` if a handler receives the edits too`, () => {
+        const { target } = ownText(true, submits);
+        expect(target.disclosed).toEqual({ 0: "New title" });
+      });
+    }
   });
 
   describe("beside a field without a handler", () => {

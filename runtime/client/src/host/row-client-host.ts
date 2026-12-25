@@ -232,6 +232,9 @@ interface EnteredPress {
 
   /** Identifier of the event that the core made for it. */
   id?: string;
+
+  /** Whether the person learns from its answer what became of it. */
+  told?: boolean;
 }
 
 /** Whether a view at `held` contains what an event committed at `needed`. */
@@ -959,9 +962,7 @@ export class RowClientHost {
         const again = first?.id !== undefined && !this.#awaits(first);
         if (!evidence || (again && !mounted?.())) {
           edits.finish(event);
-          // The first press did what the person asked for, or its refusal
-          // has a message of its own.
-          if (first && again) {
+          if (again && first?.told) {
             first.last = order;
             return;
           }
@@ -1326,7 +1327,6 @@ export class RowClientHost {
       this.#cancelRequest(sub, true);
     }
     this.#awaitingRecoveryAnchor = this.#recoveringSubs.size > 0;
-    // Each view starts again from a whole delivery.
     if (!connected) {
       for (const editor of this.#editors) editor.disconnect();
       this.#cancelSources("Row session disconnected", true);
@@ -2138,6 +2138,12 @@ export class RowClientHost {
         this.#clearInactiveDisplays();
         this.#reloadPlans(reloads);
         for (const reply of message.outcomes) {
+          if (this.#pressed?.id === reply.clientEventId) {
+            // A committed press did what the person asked for. A refusal has a
+            // message of its own.
+            this.#pressed.told = reply.kind === "committed" ||
+              reply.kind === "refused" || reply.kind === "rejected";
+          }
           const origin = this.#activations.get(reply.clientEventId);
           this.#activations.delete(reply.clientEventId);
           if (
