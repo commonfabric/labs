@@ -2500,7 +2500,11 @@ export const Note = pattern((s: PatternState<Shared>) => ({
         for text in expected {
             assert!(contains(&first.rows, text), "{text}: {first:?}");
         }
-        let entries = first.rows.windows(6).filter(|part| part == b"entry ");
+        let entry: Vec<_> = "entry ".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let entries = first
+            .rows
+            .windows(entry.len())
+            .filter(|part| *part == entry);
         let all = expected.iter().filter(|text| text.starts_with("entry "));
         assert_eq!(entries.count(), all.count(), "{first:?}");
     };
