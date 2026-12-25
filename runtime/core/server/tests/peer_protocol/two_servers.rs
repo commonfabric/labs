@@ -355,7 +355,7 @@ impl Pair {
     /// Presses the button of [`LOOKING`] that does not read the profile, which works,
     /// and then the one that reads it, which can be pressed again later.
     async fn press_without_the_profile(&self, session: &mut Session, n: u8) {
-        let written = Argument::Text(format!("written {n}").into());
+        let written = Argument::Text(format!("written {n}").as_str().into());
         self.call(session, "write", written, n).await;
         session.committed().await;
         self.call(session, "copy", Argument::Text("copied ".into()), n + 1)
