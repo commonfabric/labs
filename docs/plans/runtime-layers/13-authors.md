@@ -109,7 +109,8 @@ An ordinary pattern needs only these declarations:
    readers lie in `existence`, `declared_floor` and `floor`. So the owner of a
    Home still reads the offers that others send. `create_row` joins the resolved
    policy of the collection into the row's existence, and that of the collection
-   and the field into each field; `write_field` does the latter. They take it
+   and the field into each field. `write_field` joins that of the field, and for
+   the collection the clause that is stored with the row. Both take a policy
    from `world.policies`, not from `world.existence`, where the server also
    joins labels of rows that this person may not know
    (`application/mod.rs:1913`). The same goes into
@@ -119,11 +120,12 @@ An ordinary pattern needs only these declarations:
      own event, for an agent of Ada and for the answer to Ada's request, and
      whoever installs for initial rows. A write without a person is refused, as
      `readers` (`exec/src/cfc/mod.rs:585`) already does.
-   - _A row that is there already:_ `write_field` takes the clause of the
-     collection from the stored existence label of the row, and only a clause of
-     the field itself from the acting person. A read of the row adds no clause
-     for whoever reads it. Otherwise the reply that the baker writes into Ada's
-     review gets a label for the baker alone, as it does today.
+   - _A row that is there already_ belongs to whoever added it. So `write_field`
+     reads the clause of the collection in the existence label of the stored
+     row, and does not bind the policy of the collection again to whoever
+     writes. A read of the row adds no clause for whoever reads it. Otherwise
+     the reply that the baker writes into Ada's review gets a label for the
+     baker alone, as it does today.
    - _A clause that also names a role_ is stored with the members that the role
      has at the write, as labeled events are today. A known limit: a new baker
      does not read reviews from before, and a former baker still does. Other
