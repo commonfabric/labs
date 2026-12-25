@@ -18,8 +18,7 @@ jobs:
       fail-fast: false
       matrix:
         version:
-          - { name: branch, ref: 347d297f2a20bb87bfbddc9b029c0057d33cea54 }
-          - { name: main, ref: fb994df656ef14f12d4c3ebea4b081169282990b }
+          - { name: main, ref: 6f1d18c79068b23c738f237d2121e687dcaf989c }
     steps:
       - name: 📥 Check out the commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
