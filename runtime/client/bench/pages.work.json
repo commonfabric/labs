@@ -25,7 +25,7 @@
   },
   "habit-tracker": {
     "load": {
-      "bytes": 92344,
+      "bytes": 106662,
       "rows": 326,
       "syncs": 0,
       "transactions": 0
@@ -80,7 +80,7 @@
   },
   "lunch-poll": {
     "load": {
-      "bytes": 132066,
+      "bytes": 146364,
       "rows": 460,
       "syncs": 0,
       "transactions": 0
@@ -156,7 +156,7 @@
   },
   "budget-tracker": {
     "load": {
-      "bytes": 128405,
+      "bytes": 158354,
       "rows": 416,
       "syncs": 0,
       "transactions": 0
@@ -180,7 +180,7 @@
   },
   "project-list": {
     "load": {
-      "bytes": 114927,
+      "bytes": 144313,
       "rows": 322,
       "syncs": 0,
       "transactions": 0
@@ -204,7 +204,7 @@
   },
   "battleship": {
     "load": {
-      "bytes": 192971,
+      "bytes": 288841,
       "rows": 322,
       "syncs": 0,
       "transactions": 0
