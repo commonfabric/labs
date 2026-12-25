@@ -527,10 +527,7 @@ pub struct World {
     /// the projected result, never a provider's private execution frame. A query
     /// that the provider does not have gives the reason instead.
     #[cfg(not(target_arch = "wasm32"))]
-    pub member_queries: PlanTable<
-        (Id, InterfaceId),
-        PlanTable<crate::eval::member::Member, Result<Rc<crate::eval::member::QuerySource>, Datum>>,
-    >,
+    pub member_queries: PlanTable<(Id, InterfaceId), crate::eval::member::QuerySources>,
     /// Bind a list input to the same projected value as a direct field read.
     #[cfg(not(target_arch = "wasm32"))]
     pub member_arrays: PlanTable<InputId, ArraySource>,

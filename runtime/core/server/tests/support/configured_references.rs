@@ -7,7 +7,9 @@ use super::{
     *,
 };
 use commonfabric_core_compiler::PlanLock;
+use commonfabric_core_ir::{identity::Id, plan::RelationId};
 use commonfabric_core_protocol::argument::Argument;
+use commonfabric_core_store::{binding::Store, schema::RelationKey};
 
 const TYPES: &str = r#"
 import {handler,pattern,UI,type Default,type InstanceRef,type JSX,type PatternRef,type PatternState,type Verb} from "@commonfabric/pattern-language";
@@ -487,9 +489,13 @@ struct OwnOffer {
 
 impl OwnOffer {
     async fn new() -> Self {
+        Self::of(CHAT).await
+    }
+
+    async fn of(chat: &str) -> Self {
         let mut room = Room::new().await;
         let source = changed(
-            &format!("{TYPES}{CHAT}"),
+            &format!("{TYPES}{chat}"),
             &[
                 (
                     "type State = {",
@@ -578,4 +584,91 @@ async fn an_offer_of_a_pattern_that_the_source_no_longer_has_gives_nothing() {
     own.save(&without).await;
     assert_eq!(own.room.page(&["one", "Reds"]).await, [1, 0]);
     assert_eq!(own.room.try_open("one").await, Some(ReasonClass::Policy));
+}
+
+/// A chat on an earlier plan changes a row that has a field from the installed one,
+/// and an offer that no longer gives a pattern. It keeps both.
+#[tokio::test]
+async fn an_older_chat_keeps_an_offer_and_a_later_field_that_it_does_not_write() {
+    // A list that refers to the entries would stop the save, which adds a field to them.
+    let parts = [
+        (";opened:", "};\nconst install"),
+        ("    if (name===\"now\")", "});\nconst done"),
+        ("const done =", "const rename"),
+        ("const open =", "export const Page"),
+        (" open:open(s),", "\n    names:"),
+        ("    titles:", "    [UI]:"),
+    ];
+    let chat = parts.iter().fold(CHAT.to_owned(), |text, (from, to)| {
+        let start = text.find(from).unwrap();
+        let end = start + text[start..].find(to).unwrap();
+        [&text[..start], &text[end..]].concat()
+    });
+    let mut own = OwnOffer::of(&chat).await;
+    let n = own.room.next();
+    let copy = vec![("name", Argument::Text("copy".into()))];
+    call(&mut own.room.owner, own.sender, "send", n, copy).await;
+
+    // A save leaves the instances that a handler made on their plan. The chat becomes
+    // one of them here, because no handler can make an instance that shares a list
+    // with its page and has offers in it.
+    let chat = Id::from_bytes(own.room.chat.0.1);
+    own.room.server.stop().await;
+    let path = sharded_path(
+        &own.room.dir.path().join("directory/data"),
+        own.room.space.0,
+    );
+    let path = path.join("space.sqlite");
+    let made = rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "INSERT INTO linked_instances(id) VALUES(?)",
+            [chat.as_bytes()],
+        )
+        .unwrap();
+    assert_eq!(made, 1);
+    own.room.server = Server::start(own.room.dir.path(), 99).await;
+    own.room.owner = own.room.server.connect(1).await;
+
+    let next = changed(
+        &own.source,
+        &[
+            (OWN_OFFERS, NO_OFFERS),
+            (
+                "used:Default<number,0>}",
+                r#"used:Default<number,0>;color:Default<string,"red">}"#,
+            ),
+        ],
+    );
+    own.save(&next).await;
+    own.room.rename(own.room.chat.0, "one", "former").await;
+    assert_eq!(own.room.export("names", &["former", "copy"]).await, [1, 1]);
+
+    own.room.server.stop().await;
+    let store = Store::open(path).unwrap();
+    let relation = own.lock.relations.active["entry#Page.entries"];
+    let heads = [chat, Id::from_bytes(own.sender.1)]
+        .map(|id| store.read(|s| s.instance(id)).unwrap().unwrap());
+    assert_ne!(heads[0].plan, heads[1].plan);
+    let key = RelationKey {
+        lineage: heads[0].lineage,
+        relation: RelationId(relation),
+    };
+    let rows = store.read(|s| s.scan_relation(key)).unwrap();
+    let fields = &own.lock.fields[&relation].active;
+    let row = |name: &str| {
+        let name = Value::text(&name.into());
+        rows.iter()
+            .find(|row| row.fields.get(&fields["name"]) == Some(&name))
+            .unwrap()
+    };
+    let (written, other) = (row("former"), row("copy"));
+    let red = Value::text(&"red".into());
+    assert_eq!(written.fields[&fields["color"]], red);
+    for name in ["kind", "form", "color"] {
+        let field = &fields[name];
+        assert_eq!(written.fields[field], other.fields[field], "{name}");
+        let labels = [written, other].map(|row| row.field_labels.get(field));
+        assert_eq!(labels[0], labels[1], "{name}");
+    }
 }
