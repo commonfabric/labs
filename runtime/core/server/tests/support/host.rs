@@ -340,7 +340,8 @@ impl Host {
         made.await.0
     }
 
-    /// Returns the lock of the instance's plan too.
+    /// Creates an instance whose inputs `bindings` have the values given by
+    /// name. Returns the lock of the instance's plan too.
     pub async fn instance_with(
         &self,
         client: &mut Client,
@@ -350,13 +351,17 @@ impl Host {
         bindings: Json,
     ) -> (Installed, Json) {
         let saved = self.save(client, base, n, source).await;
-        let args = json!({"lineage": saved["lineage"], "bindings": bindings, "root": false});
+        let lock: Json = serde_json::from_str(saved["lock"].as_str().unwrap()).unwrap();
+        let mut inputs = serde_json::Map::new();
+        for (name, value) in bindings.as_object().unwrap() {
+            inputs.insert(input(&lock, name).to_string(), value.clone());
+        }
+        let args = json!({"lineage": saved["lineage"], "bindings": inputs, "root": false});
         let reply = call(client, &format!("{base}/instantiate"), args, n + 1).await;
         let installed = Installed {
             instance: parse_lenient(reply["instance"].as_str().unwrap(), None).unwrap(),
             base: base.clone(),
         };
-        let lock = serde_json::from_str(saved["lock"].as_str().unwrap()).unwrap();
         (installed, lock)
     }
 
@@ -438,6 +443,16 @@ pub async fn administer(client: &mut Client, verb: &str, args: Json, n: u8) {
         .unwrap()
         .json;
     assert_eq!(reply["status"], "committed", "{reply}");
+}
+
+/// The number of the input `name` of the pattern that `lock` belongs to.
+pub fn input(lock: &Json, name: &str) -> u64 {
+    let exports = lock["exports"]["active"].as_object().unwrap();
+    let mut inputs = exports
+        .iter()
+        .filter(|(path, _)| path.starts_with("input:entry#"));
+    let found = inputs.find(|(path, _)| path.rsplit('.').next() == Some(name));
+    found.unwrap().1.as_u64().unwrap()
 }
 
 /// Gives `person` a role in the space of `installed`.

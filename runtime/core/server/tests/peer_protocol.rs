@@ -1091,7 +1091,7 @@ async fn a_value_of_a_role_appears_once_the_list_has_the_viewer() {
 
     let args = json!({
         "instance": hex::encode(party.row()),
-        "input": lock["exports"]["active"]["input:entry#Party.helpers"],
+        "input": input(&lock, "helpers"),
         "binding": [did(&id(READER))],
     });
     call(&mut owner, &format!("{}/bind", party.base), args, 22).await;
