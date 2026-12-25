@@ -126,4 +126,51 @@ describe("session", () => {
       );
     });
   });
+
+  describe("the held plans of an `open`", () => {
+    const hashes = [1, 2].map((value) => new Uint8Array(32).fill(value));
+    const open = {
+      ...decodeOpen(vectors.valid),
+      clientKind: "engine" as const,
+      core: { formats: [1], profiles: ["ab".repeat(32)] },
+    };
+
+    it("are the same after encoding and decoding", () => {
+      const decoded = decodeControl(encodeControl({
+        ...open,
+        firstView: "cf://server.invalid/did",
+        heldPlans: hashes,
+      }));
+
+      if (decoded.kind !== "open") throw new Error("Expected open");
+      expect(decoded.heldPlans).toEqual(hashes);
+      expect(decoded.firstView).toBe("cf://server.invalid/did");
+    });
+
+    it("have no field when there are none", () => {
+      const bytes = encodeControl({ ...open, heldPlans: [] });
+
+      expect(bytes).toEqual(encodeControl(open));
+    });
+
+    it("are distinct hashes in increasing order, at most 64", () => {
+      const many = Array.from(
+        { length: 65 },
+        (_, value) => new Uint8Array(32).fill(value),
+      );
+
+      for (
+        const heldPlans of [
+          hashes.toReversed(),
+          [hashes[0], hashes[0]],
+          [new Uint8Array(31)],
+          many,
+        ]
+      ) {
+        expect(() => encodeControl({ ...open, heldPlans })).toThrow(TypeError);
+      }
+      expect(() => encodeControl({ ...open, heldPlans: many.slice(1) })).not
+        .toThrow();
+    });
+  });
 });

@@ -309,6 +309,28 @@ export function readEnvelope(bytes: Bytes) {
   return { kind, body };
 }
 
+/**
+ * Returns a copy of `frame` with other contents in one of its byte fields.
+ *
+ * @param field The field's contents, as the view of `frame` that a
+ *   `FrameReader` returned.
+ */
+export function replaceField(frame: Bytes, field: Bytes, value: Bytes): Bytes {
+  const start = field.byteOffset - frame.byteOffset;
+  const writer = new FrameWriter("payload");
+  writer.bytes(frame.subarray(0, start - 4));
+  writer.blob(value);
+  writer.bytes(frame.subarray(start + field.length));
+  const bytes = writer.finish();
+  const bodyStart = header.length + 5;
+  new DataView(bytes.buffer).setUint32(
+    header.length + 1,
+    bytes.length - bodyStart,
+    true,
+  );
+  return bytes;
+}
+
 /** Local delivery metadata. Only the transport can mark a received baseline. */
 export const baselineMode = new WeakMap<Uint8Array, "live" | "discard">();
 

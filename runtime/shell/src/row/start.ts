@@ -19,7 +19,7 @@ import {
 } from "@commonfabric/lib-shell/row";
 
 import { consumeDeviceLinkFragment } from "../lib/device-link.ts";
-import { startRowShell } from "./entry.ts";
+import { openingSpace, startRowShell } from "./entry.ts";
 
 export {
   DeviceIdentity,
@@ -64,6 +64,7 @@ if (script?.src === import.meta.url) {
       new URL(location.origin),
       { worker, wasm },
       link.kind === "absent",
+      openingSpace(new URL(location.href)),
     );
   }
   await startRowShell(

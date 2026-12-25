@@ -18,6 +18,7 @@ import {
   type SubscribeMessage,
   viewRefusalMessage,
 } from "../protocol/mod.ts";
+import { replaceField } from "../protocol/binary.ts";
 import type { Delivery } from "./connection.ts";
 
 // A busy receipt waits for the worker just like a terminal one. Once the
@@ -52,9 +53,28 @@ interface OpeningView {
   callbacks: { settle?: (outcome: EventOutcome) => void };
 }
 
+/** The plans that the `open` of a session named. */
+export interface NamedPlans {
+  /** Returns the table with the bytes of each plan that it only names. */
+  fill(table: Bytes): Bytes;
+
+  /**
+   * Called when the server refuses a mounted view, except for a bound. Without
+   * `space`, the view is one that moved here from an earlier session.
+   */
+  refused(space?: string): void;
+}
+
+/** Whether the person may not read the view, or it is not there to read. */
+function withdraws(message: Delivery) {
+  return message.kind === "refusal" && message.reason === "refused" &&
+    message.code !== "budget";
+}
+
 /** Routes the ordered wire stream before a view or directory consumes it. */
 export class EngineSession {
   readonly #socket: WebSocket;
+  readonly #kept?: NamedPlans;
   readonly #views = new Map<number, EngineView>();
   readonly #detached = new Map<string, (outcome: EventOutcome) => void>();
   #subscription = firstMount;
@@ -62,8 +82,10 @@ export class EngineSession {
   #request = 0;
   #opening?: OpeningView;
 
-  constructor(socket: WebSocket) {
+  /** Constructs an instance on a socket whose `open` named the kept plans. */
+  constructor(socket: WebSocket, kept?: NamedPlans) {
     this.#socket = socket;
+    this.#kept = kept;
     onSigningLookup(socket, (seq) => this.#advance(seq));
     socket.addEventListener("close", () => {
       for (const view of this.#views.values()) view.close();
@@ -206,12 +228,21 @@ export class EngineSession {
   /** Checks the wire sequence once. Only directory deliveries enter its history. */
   receive(message: Delivery, bytes: Bytes): Delivery | undefined {
     this.#advance(message.seq);
+    if (message.kind === "first" && this.#kept) {
+      // Every later reader finds the plans as if the server had sent them.
+      const plans = this.#kept.fill(message.plans);
+      if (plans !== message.plans) {
+        bytes = replaceField(bytes, message.plans, plans);
+        message = { ...message, plans };
+      }
+    }
     if (message.kind === "interaction-failure") {
       if (this.#settleDetached(rejection(message))) return;
     }
     if (message.kind === "frame") {
       const deltas = message.deltas.filter((d) => !this.#mounted(d.subId));
       const refusals = message.refusals?.filter((r) => !this.#mounted(r.subId));
+      for (const { subId } of message.refusals ?? []) this.#refused(subId);
       const outcomes = message.outcomes.filter((o) =>
         !this.#settleDetached(o) && !this.#owned(o.clientEventId)
       );
@@ -220,6 +251,7 @@ export class EngineSession {
       return { ...message, deltas, refusals, outcomes };
     }
     if ("subId" in message && message.subId && this.#mounted(message.subId)) {
+      if (withdraws(message)) this.#refused(message.subId);
       this.#views.get(message.subId)?.receive(message, bytes);
       return;
     }
@@ -251,6 +283,12 @@ export class EngineSession {
     this.#detached.delete(outcome.clientEventId);
     settle(outcome);
     return true;
+  }
+
+  #refused(subId: number) {
+    if (this.#mounted(subId)) {
+      this.#kept?.refused(this.#views.get(subId)?.space);
+    }
   }
 
   #owned(id: string) {
@@ -286,6 +324,7 @@ export class EngineView {
 
   /** The opening subscription, encoded so that it can be sent again. */
   #subscribe?: Bytes;
+  #space?: string;
 
   /** The server's delay is over, and the subscription is not sent again yet. */
   #repeatDue = false;
@@ -308,6 +347,11 @@ export class EngineView {
   /** The same subscription number appears in the core and on the wire. */
   get subId() {
     return this.#id;
+  }
+
+  /** The space of the opening subscription, if this session sent it. */
+  get space() {
+    return this.#space;
   }
 
   /** Buffers ordered deliveries until the worker takes ownership of the baseline. */
@@ -334,6 +378,7 @@ export class EngineView {
 
   /** Names the subscription to send again while the server is too busy for it. */
   repeatWith(sub: Omit<SubscribeMessage, "kind">) {
+    this.#space = sub.space;
     this.#subscribe = encodeMessage({
       ...sub,
       kind: "subscribe",

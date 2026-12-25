@@ -263,6 +263,16 @@ export function identityConnections<
   return { connect, retire };
 }
 
+/** Returns the space that a page's URL names. The personal page names none. */
+export function openingSpace(url: URL) {
+  try {
+    return isPersonal(url) ? undefined : localSpace(readLocation(url).address);
+  } catch {
+    // The page reports an invalid address when it opens it.
+    return undefined;
+  }
+}
+
 /** Only a direct pattern route can run ahead of Home on this identity. */
 export function openingAddress(
   route: ReturnType<typeof readLocation> | "personal" | undefined,

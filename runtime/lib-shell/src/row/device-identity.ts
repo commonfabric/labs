@@ -1,6 +1,13 @@
 /** Device credentials and the signing operations available to a row shell. */
 
-import { binaryRecords, recordBytes } from "@commonfabric/client/host";
+import {
+  binaryRecords,
+  forgetPlans,
+  KeptPlans,
+  preparePlans,
+  recordBytes,
+  updatePlanOwner,
+} from "@commonfabric/client/host";
 import { isPlainObject } from "@commonfabric/js-values/types";
 import {
   type Bytes,
@@ -204,23 +211,52 @@ function placeholder() {
 }
 
 /** Returns the stored device of the records under `deviceKeys`. */
-function storedDevice([record, held]: unknown[]) {
+function storedDevice([record, held]: readonly unknown[]) {
   return isPlainObject(record) && record.held === true ? held : record;
 }
 
-/** Changes the stored device, wherever it is, while no other tab can. */
+/** Returns the delegation in a stored device record, or nothing in any other. */
+function storedLink(record: unknown) {
+  if (!isPlainObject(record)) return;
+  const { chain } = record;
+  if (!Array.isArray(chain) || !recordBytes(chain[0])) return;
+  return decodeDelegation(chain[0]);
+}
+
+/** Returns the identifier of the key that a stored device's link names. */
+function linkedKey(record: unknown) {
+  try {
+    return storedLink(record)?.delegate;
+  } catch {
+    // A build with another statement format saved this link.
+    return undefined;
+  }
+}
+
+/**
+ * Changes the stored device, wherever it is, while no other tab can. The plans
+ * that the device kept stay only where its link names the same key before and
+ * after. An older build that signs a person in or out keeps no plans and
+ * leaves the record under `heldKey`, so that record has to name the key too.
+ */
 async function updateDevice(
   storage: StoragePort,
   change: (device: unknown) => unknown,
 ) {
-  await binaryRecords(storage).updateAll(deviceKeys, (records) => {
+  await updatePlanOwner(storage, deviceKeys, (records) => {
     const device = storedDevice(records);
     const next = change(device);
-    if (next === undefined) return [];
-    if (next === device) return records;
-    return isPlainObject(next) && "deviceKey" in next
+    if (next === undefined) return { link: [], plansStay: false };
+    const did = linkedKey(next);
+    const plansStay = did !== undefined &&
+      linkedKey(device) === did &&
+      (records[1] === undefined || linkedKey(records[1]) === did);
+    const link = next === device
+      ? records
+      : isPlainObject(next) && "deviceKey" in next
       ? [placeholder(), next]
       : [next, undefined];
+    return { link, plansStay };
   });
 }
 
@@ -256,9 +292,7 @@ function namesKey(
   device: unknown,
   did: string,
 ): device is Record<string, unknown> {
-  return isPlainObject(device) && Array.isArray(device.chain) &&
-    recordBytes(device.chain[0]) &&
-    decodeDelegation(device.chain[0]).delegate === did;
+  return isPlainObject(device) && storedLink(device)?.delegate === did;
 }
 
 /** Erases the seed of a key that has been stored. */
@@ -543,10 +577,9 @@ export class DeviceIdentity {
     }
     // Of two renewals in flight, the one that expires later is kept.
     const did = this.#key.did;
-    const earlier = ({ chain }: Record<string, unknown>) => {
-      if (!Array.isArray(chain) || !recordBytes(chain[0])) return false;
-      const saved = decodeDelegation(chain[0]);
-      return saved.delegate === did && saved.expires !== undefined &&
+    const earlier = (record: unknown) => {
+      const saved = storedLink(record);
+      return saved?.delegate === did && saved.expires !== undefined &&
         saved.expires < expires;
     };
     if (this.#storage) {
@@ -630,6 +663,34 @@ export class DeviceIdentity {
           further: false,
         },
       }));
+    });
+  }
+
+  /**
+   * Starts to read the plans that this device kept for the pages of `space`.
+   * They are all removed with the link, with its replacement by another device
+   * key, and when `restore()` finds that it has expired.
+   *
+   * @returns The plans, or `undefined` for a device that is not stored.
+   */
+  keptPlans(space: string): KeptPlans | undefined {
+    if (!this.#storage) return;
+    const { server, principal, did } = this;
+    return new KeptPlans(this.#storage, { server, principal, space }, {
+      keys: deviceKeys,
+      holds: (records) => storedLink(storedDevice(records))?.delegate === did,
+    });
+  }
+
+  /**
+   * Starts to read the plans that the device in `storage` kept for the pages
+   * of `space`, or of the person's own space without one. `keptPlans()` of the
+   * restored device then has them sooner.
+   */
+  static prepareKeptPlans(storage: object, space?: string): Promise<void> {
+    return preparePlans(storage, deviceKeys, (records) => {
+      const person = storedLink(storedDevice(records))?.issuer;
+      return person && (space ?? spaceDigest(person));
     });
   }
 
@@ -1013,7 +1074,10 @@ export class DeviceIdentity {
     }
   }
 
-  /** Forgets every copy so a future restore cannot recreate the link. */
+  /**
+   * Forgets every copy so a future restore cannot recreate the link, and every
+   * plan that the device kept.
+   */
   static async unlink(storage: StoragePort) {
     storage.removeItem(seedKey);
     await updateDevice(storage, () => undefined);
@@ -1031,7 +1095,8 @@ export class DeviceIdentity {
    * @returns The device, or `undefined` where no link is saved, the saved
    *   link has expired or is for another server than `server`, or its
    *   statement is not one a server takes. The last is forgotten, so the host
-   *   starts again with a new key.
+   *   starts again with a new key. The plans that an expired link kept are
+   *   removed.
    */
   static async restore(
     storage: StoragePort,
@@ -1090,6 +1155,12 @@ export class DeviceIdentity {
         if (text !== null) storage.removeItem(seedKey);
         // An older build cannot read a held key, even one with an expired link.
         if (saved === records[0] && "deviceKey" in data) await move();
+        try {
+          await forgetPlans(storage);
+        } catch (error) {
+          // The next opening finds the expired link again.
+          console.error("Could not remove the kept plans", error);
+        }
         return;
       }
       const device = new DeviceIdentity(

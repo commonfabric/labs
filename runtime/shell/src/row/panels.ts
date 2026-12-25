@@ -11,6 +11,7 @@ import {
   type RowDriver,
   type RowSession,
   RowUnavailable,
+  spaceDigest,
 } from "@commonfabric/lib-shell/row";
 import type { ViewSubscription } from "@commonfabric/client";
 import { parseAddressStrict } from "@commonfabric/client/address";
@@ -317,6 +318,27 @@ function watchInlineSpaces(
       await Promise.all([...active.keys()].map((host) => teardown(host)));
     },
   };
+}
+
+/**
+ * Returns the permanent instance of a space, for a page whose address the
+ * server does not find. The server does not find a space either that the
+ * person may not read. The browser then removes the plans that it kept for the
+ * space (`REPLICA-59`), and this returns nothing.
+ */
+export async function reservedInstance(
+  { driver, forgetPlans }: Pick<DeviceConnection, "forgetPlans"> & {
+    driver: Pick<RowDriver, "resolve">;
+  },
+  did: string,
+) {
+  const reserved = await resolveSettled(
+    driver,
+    `cf://${location.host}/${did}/~space`,
+  );
+  if (reserved.kind === "unavailable") throw new Error("Server unavailable");
+  if (reserved.kind === "found") return reserved.entity;
+  forgetPlans(spaceDigest(did));
 }
 
 /** Keeps the page of a pattern across a lost connection. */
@@ -771,13 +793,9 @@ async function drawPanels(
     : await resolveSettled(driver, address);
   if (result.kind === "unavailable") throw new Error("Server unavailable");
   if (result.kind === "notFound") {
-    const reserved = await resolveSettled(
-      driver,
-      root(did).replace(/~root$/, "~space"),
-    );
-    if (reserved.kind === "unavailable") throw new Error("Server unavailable");
-    if (reserved.kind === "found" && address === root(did)) {
-      await empty(app, driver, reserved.entity);
+    const reserved = await reservedInstance(connection, did);
+    if (reserved && address === root(did)) {
+      await empty(app, driver, reserved);
     } else app.append(element("h2", "Address not found"));
     return;
   }

@@ -13,8 +13,10 @@ import {
   hostChannel,
   hostProofBytes,
   RowDisconnected,
+  type RowDriver,
   RowSession,
   RowUnavailable,
+  spaceDigest,
 } from "@commonfabric/lib-shell/row";
 import { interaction, type SignedDescription } from "@commonfabric/client";
 import { binaryRecords } from "@commonfabric/client/host";
@@ -49,6 +51,7 @@ import {
   identityConnections,
   matchesDelegation,
   openingAddress,
+  openingSpace,
   sendRowAction,
   startRowShell,
 } from "../src/row/entry.ts";
@@ -70,6 +73,7 @@ import {
   empty,
   type LoadingNotice,
   registrationStatus,
+  reservedInstance,
   whileLoading,
 } from "../src/row/panels.ts";
 import { previewExport } from "../src/row/pattern-history.ts";
@@ -1188,6 +1192,74 @@ describe("startSession()", () => {
     page.location.href = next;
     globalThis.dispatchEvent(new Event("pagehide"));
     expect(page.location.href).toBe(next);
+  });
+});
+
+describe("openingSpace()", () => {
+  it("returns the space of a pattern's page and of a panel", () => {
+    const restore = installGlobals({
+      location: new URL("https://shell.invalid/"),
+    });
+    try {
+      const base = new URL("https://shell.invalid/");
+      const { did } = new SigningKey();
+      const address = `cf://shell.invalid/${did}/~root`;
+      for (const panel of [undefined, "members"] as const) {
+        const url = rowLocation(base, { address, embed: false, panel });
+        expect(openingSpace(url)).toBe(did);
+      }
+    } finally {
+      restore();
+    }
+  });
+
+  it("returns nothing for the personal page and an invalid address", () => {
+    for (const path of ["", "index.html", "not-a-space?panel=other"]) {
+      expect(openingSpace(new URL("https://shell.invalid/" + path)))
+        .toBeUndefined();
+    }
+  });
+});
+
+describe("reservedInstance()", () => {
+  const did = new SigningKey().did;
+
+  /** Asks for the space where the server gives `answer`. */
+  async function ask(
+    answer: Awaited<ReturnType<RowDriver["resolve"]>>,
+  ) {
+    using _browser = browser("https://shell.invalid/");
+    const [asked, forgotten]: string[][] = [[], []];
+    const connection = {
+      driver: {
+        resolve(address: string) {
+          asked.push(address);
+          return Promise.resolve(answer);
+        },
+      },
+      forgetPlans: (space: string) => void forgotten.push(space),
+    };
+    const instance = await reservedInstance(connection, did);
+    expect(asked).toEqual([`cf://shell.invalid/${did}/~space`]);
+    return { instance, forgotten };
+  }
+
+  it("returns the instance of a space that the person may read", async () => {
+    const entity = "ab".repeat(32);
+    const found = {
+      kind: "found",
+      space: spaceDigest(did),
+      entity,
+      target: { kind: "instance", plan: "cd".repeat(32) },
+    } as Awaited<ReturnType<RowDriver["resolve"]>>;
+    expect(await ask(found)).toEqual({ instance: entity, forgotten: [] });
+  });
+
+  it("removes the kept plans of a space that the server does not find", async () => {
+    expect(await ask({ kind: "notFound" })).toEqual({
+      instance: undefined,
+      forgotten: [spaceDigest(did)],
+    });
   });
 });
 

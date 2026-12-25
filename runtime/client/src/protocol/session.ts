@@ -64,11 +64,17 @@ export type Open =
 
     client?: { name: string; build: string };
   }
-  & ({ clientKind: "row"; firstView?: never } | {
+  & ({ clientKind: "row"; firstView?: never; heldPlans?: never } | {
     clientKind: "engine";
     core: CoreSupport;
     /** Canonical UI address requested with an engine proof. */
     firstView?: string;
+
+    /**
+     * The hashes of plans that the browser kept, distinct and in increasing
+     * order. The server leaves their bytes out of each `first`.
+     */
+    heldPlans?: readonly Bytes[];
   });
 
 /** The authenticated session and its out-of-band request credential. */
@@ -155,6 +161,10 @@ const tags = {
 const thumbprintBytes = 32;
 /** One key for each link of a chain and one for a read grant. */
 const maxOpenKeys = 5;
+/** Size of a plan's hash. */
+const planHashBytes = 32;
+/** The plans that one session can name. */
+const maxHeldPlans = 64;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
@@ -260,6 +270,13 @@ export function encodeControl(m: Control): Bytes {
         }
         put(15, address);
       }
+      if (m.heldPlans?.length) {
+        const hashes = m.heldPlans;
+        if (hashes.some((hash) => hash.length !== planHashBytes)) {
+          throw new TypeError("Invalid held plans");
+        }
+        put(17, payload((w) => hashes.forEach((hash) => w.bytes(hash))));
+      }
       break;
     case "welcome":
       put(1, encoder.encode(m.principal));
@@ -334,11 +351,12 @@ export function decodeControl(bytes: Bytes): Control {
   if (lastTag === undefined) throw new TypeError("Unknown session control");
   const fields = new Map<number, Bytes>();
   const route = new FrameReader(body, "payload").endMessage((tag, b) => {
-    // An `open` also holds its first view in tag 15 and its issuers' keys in
-    // tag 16. Tags 13 and 14 belong to the route and the interaction binding.
+    // An `open` also holds its first view in tag 15, its issuers' keys in
+    // tag 16 and its held plans in tag 17. Tags 13 and 14 belong to the route
+    // and the interaction binding.
     if (
       tag < 1 || (kind === 15 && tag === 13) ||
-      (tag > lastTag && !(kind === 14 && (tag === 15 || tag === 16)))
+      (tag > lastTag && !(kind === 14 && tag >= 15 && tag <= 17))
     ) return;
     if (fields.has(tag)) throw new TypeError("Duplicate session field");
     fields.set(tag, b);
@@ -375,20 +393,20 @@ export function decodeControl(bytes: Bytes): Control {
     if (key.length !== thumbprintBytes) field(tag, PUBLIC_KEY_LENGTH);
     return key;
   };
-  const keys = (tag: number) => {
+  /** Reads byte strings of one length that are distinct and in order. */
+  const ordered = (tag: number, length: number, max: number, name: string) => {
     const all = field(tag);
-    const count = all.length / PUBLIC_KEY_LENGTH;
-    if (!Number.isInteger(count) || count < 1 || count > maxOpenKeys) {
-      throw new TypeError("Invalid session keys");
+    const count = all.length / length;
+    if (!Number.isInteger(count) || count < 1 || count > max) {
+      throw new TypeError("Invalid " + name);
     }
     const list = Array.from(
       { length: count },
-      (_, i) =>
-        all.subarray(i * PUBLIC_KEY_LENGTH, (i + 1) * PUBLIC_KEY_LENGTH),
+      (_, i) => all.subarray(i * length, (i + 1) * length),
     );
     for (let i = 1; i < count; i++) {
       if (compareBytes(list[i - 1], list[i]) >= 0) {
-        throw new TypeError("Invalid session keys");
+        throw new TypeError("Invalid " + name);
       }
     }
     return list;
@@ -428,6 +446,9 @@ export function decodeControl(bytes: Bytes): Control {
       if (address && (type !== 1 || !address.length || address.length > 2048)) {
         throw new TypeError("Invalid first view");
       }
+      if (fields.has(17) && type !== 1) {
+        throw new TypeError("Invalid held plans");
+      }
       if (type > 1 || fields.has(9) !== (type === 1)) {
         throw new TypeError("Invalid client kind");
       }
@@ -439,7 +460,10 @@ export function decodeControl(bytes: Bytes): Control {
         clientNonce: field(4, 16),
         signingKey: signingKey(5),
         signature: proof(6),
-        ...(fields.has(16) && { keys: keys(16) }),
+        ...(fields.has(16) &&
+          {
+            keys: ordered(16, PUBLIC_KEY_LENGTH, maxOpenKeys, "session keys"),
+          }),
         chain: read(7, (r) => r.list(() => r.blob(), 4)),
         ...(fields.has(8) ? { scope: field(8) } : {}),
         ...(fields.has(11) && { readsFor: field(11) }),
@@ -447,6 +471,9 @@ export function decodeControl(bytes: Bytes): Control {
         ...(type === 0 ? { clientKind: "row" as const } : {
           clientKind: "engine" as const,
           ...(address && { firstView: decoder.decode(address) }),
+          ...(fields.has(17) && {
+            heldPlans: ordered(17, planHashBytes, maxHeldPlans, "held plans"),
+          }),
           core: read(
             9,
             (r) => ({

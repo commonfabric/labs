@@ -251,7 +251,7 @@ code it tests.
 | [Lifecycle and migration](13-lifecycle-and-migration.md#tests) | `T-LIFE-1` to `T-LIFE-30` | 30 | M7 for the lock and for saving a pattern, M11, M12, and the contracts lane for the tools and for administration (T-LIFE-11, T-LIFE-16 to T-LIFE-22), with T-LIFE-24 at C.20. No milestone holds T-LIFE-26 or T-LIFE-27 yet, and T-LIFE-28 to T-LIFE-30 were built outside them |
 | [Verification](14-verification.md#tests) | `T-VERIFY-1` to `T-VERIFY-5` | 5 | M0 for the catalog's script, M1 to M6 as each of the six tests first applies, and M5, M7, and M8 for the chat extensions (T-VERIFY-5) |
 | [Search](15-search.md#tests) | `T-SEARCH-1` to `T-SEARCH-20` | 20 | M4 for text and vector indexes and kept collections, M6 across spaces, M7 for what the compiler reports, M8 for a pending event, M9 for embeddings, and the large-store lane (T-SEARCH-18, T-SEARCH-19, T-SEARCH-20) |
-| [Connection and compatibility](17-connection-and-compatibility.md#tests) | `T-CONN-1` to `T-CONN-16` | 16 | The contracts lane: C.1 and C.2 from M3 (direct-principal sessions), C.8 for sender-only `outcome`-first restore recovery (T-CONN-6), C.9 for delegation chains and profile control statements (T-CONN-7, T-CONN-14), M8.6 and M9.2 for reviewed-action and effect-dispatch restore recovery (T-CONN-6), and C.3 at M8 for builds and assets |
+| [Connection and compatibility](17-connection-and-compatibility.md#tests) | `T-CONN-1` to `T-CONN-17` | 17 | The contracts lane: C.1 and C.2 from M3 (direct-principal sessions), C.8 for sender-only `outcome`-first restore recovery (T-CONN-6), C.9 for delegation chains and profile control statements (T-CONN-7, T-CONN-14), M8.6 and M9.2 for reviewed-action and effect-dispatch restore recovery (T-CONN-6), and C.3 at M8 for builds and assets |
 | [Addresses](18-addresses.md#tests) | `T-ADDR-1` to `T-ADDR-11` | 11 | The contracts lane: C.1 and C.4 from M1 for the codec, C.5 at M5 for resolution, C.12 for the tools |
 | [Interface and reads](19-interface-and-reads.md#tests) | `T-READ-1` to `T-READ-9` | 9 | The contracts lane: C.6 at M4, and M7 for descriptions (T-READ-8), H.16 for person evidence (T-READ-9) |
 | [Invocation and outcomes](20-invocation-and-outcomes.md#tests) | `T-CALL-1` to `T-CALL-15` | 15 | The contracts lane: C.7 from M3 (with C.5 for address arguments, C.8 for authorized second principals and space member removal in T-CALL-2, T-CALL-3, and T-CALL-6, and C.12 for the command line), M7.12 and M11.2 for live plan upgrades (T-CALL-9, T-CALL-11), M8.6 for live reviewed-gesture and speculative-burst cases (T-CALL-8, T-CALL-11), M9 for effects (T-CALL-10), and M10.5 for the remote freshness fence (T-CALL-14) |
@@ -263,9 +263,9 @@ code it tests.
 | [Tool providers](27-tool-providers.md#tests) | `T-TOOL-1` to `T-TOOL-18` | 18 | The harness lane: H.5, H.6, H.7, H.9, H.10, and H.11, each for its provider. No package holds T-TOOL-18 |
 | [Harness runs and records](28-harness-runs-and-records.md#tests) | `T-RUN-1` to `T-RUN-17` | 17 | The harness lane: H.1 for schemas, H.5, H.8 for the audit, H.13 for the worker, H.14 for the console |
 | [Harness targets and conformance](29-harness-targets-and-conformance.md#tests) | `T-HTEST-1` to `T-HTEST-8` | 8 | The harness lane: H.2 for behavior that is kept, H.4 for the adapters, H.5 for the kit's own tests, H.6, H.15 for the figures |
-| [Client replica](30-client-replica.md#tests) | `T-REPLICA-1` to `T-REPLICA-14` | 14 | No milestone of the implementation plan holds this work yet. It follows M8, and T-REPLICA-12 follows M11 |
+| [Client replica](30-client-replica.md#tests) | `T-REPLICA-1` to `T-REPLICA-15` | 15 | No milestone of the implementation plan holds this work yet. It follows M8, and T-REPLICA-12 follows M11 |
 
-There are 575 tests in all. The six tests of this module run for every
+There are 577 tests in all. The six tests of this module run for every
 workload from the milestone in which the workload first exists.
 
 ## Interfaces to other modules

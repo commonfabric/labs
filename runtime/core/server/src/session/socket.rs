@@ -2,6 +2,8 @@
 
 #[path = "first_view.rs"]
 mod first_view;
+#[path = "held_plans.rs"]
+mod held_plans;
 
 use super::*;
 use crate::directory::{DeliveryQueue, Peer, SessionEnded};
@@ -32,6 +34,8 @@ use futures_util::{
     future::{BoxFuture, MaybeDone, maybe_done},
 };
 use tokio::sync::{mpsc, watch};
+
+pub(crate) use held_plans::HeldPlans;
 
 /// Reports that the server runs, and names each system pattern whose installed
 /// version stays in use because this server's update of it was refused.
@@ -200,7 +204,7 @@ fn authenticate(
     let mut presented = keys.clone();
     let (_, fields) =
         commonfabric_core_protocol::wire::Reader::message(bytes).map_err(|_| invalid())?;
-    let fields = fields.optional_fields::<15>().map_err(|_| invalid())?;
+    let fields = fields.optional_fields::<17>().map_err(|_| invalid())?;
     let mut first_view = match fields[14] {
         Some(address)
             if matches!(kind, ClientKind::Engine(_))
@@ -216,10 +220,23 @@ fn authenticate(
         Some(_) => return Err(invalid()),
         None => None,
     };
+    let held_plans = match fields[16] {
+        Some(hashes)
+            if matches!(kind, ClientKind::Engine(_))
+                && open
+                    .understands
+                    .iter()
+                    .any(|name| name == session::HELD_PLANS) =>
+        {
+            HeldPlans::decode(hashes).ok_or_else(invalid)?
+        }
+        Some(_) => return Err(invalid()),
+        None => HeldPlans::default(),
+    };
     let home = fields[11]
         .map(|bytes| Create::decode(bytes).ok_or_else(invalid))
         .transpose()?;
-    let (lease, mut welcome) = auth.deployment.open_with_home(
+    let (mut lease, mut welcome) = auth.deployment.open_with_home(
         &challenge.nonce,
         authority,
         open,
@@ -247,6 +264,9 @@ fn authenticate(
             first_view = None;
         }
         offers.retain(|name| name != session::FIRST_VIEW);
+        if offers.iter().any(|name| name == session::HELD_PLANS) {
+            lease.held_plans = held_plans;
+        }
         for (enabled, name) in [
             (lease.signed, "d52"),
             (lease.live_edits, "live-edits"),
@@ -1576,7 +1596,7 @@ async fn run(
                         let auth=&routing.peer.verified;
                         auth.renders.lock().map_err(|_|Closing::Restart)?.delivered(&bytes,seq,crate::lifecycle::now(),auth.validity);
                     }
-                    bytes
+                    lease.held_plans.leave_out(&bytes).unwrap_or(bytes)
                 }
                 msg=async {
                     if let Some(lookup) = &mut pending {

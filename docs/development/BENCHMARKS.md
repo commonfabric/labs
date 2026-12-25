@@ -161,7 +161,9 @@ is not timed.
 - "Finished" is the drawing of the last change. A press can show one style at
   once and the rest with the server's answer, so compare both.
 - "Answer" is the server's first message after the press.
-- The line "first" is the first opening after the server started.
+- The line "first" is the first opening after the server started. The browser
+  keeps the plans of that opening, and the other openings do not receive them
+  again.
 
 `"visitors": 10` repeats the rounds while ten other people have the page open.
 Each has a key made for the run and may write to the space. They connect without

@@ -920,6 +920,7 @@ export const understoodFeatures = [
   "list-reason",
   "first-view",
   "first-drawing",
+  "held-plans",
   "d52",
   compactEvidence,
 ] as const;

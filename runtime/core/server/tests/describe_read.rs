@@ -18,7 +18,7 @@ use commonfabric_core_abi::{
     Core,
     describe::{Callable, Describe, Described, ExportKind, Type},
     resolve::{Kind, Resolved, ResolvedMessage},
-    session::{ClientKind, Control, FIRST_DRAWING, FIRST_VIEW},
+    session::{ClientKind, Control, FIRST_DRAWING, FIRST_VIEW, HELD_PLANS},
 };
 use commonfabric_core_address::Authority;
 use commonfabric_core_exec::roles::{Role, SpaceRoles, Subject};
@@ -418,6 +418,23 @@ impl Server {
         socket
     }
 
+    /// Opens the root as `opening` does, with the hashes of kept plans.
+    async fn opening_with(&self, signer: u8, held: &[[u8; 32]]) -> Socket {
+        let features = [FIRST_VIEW, FIRST_DRAWING, HELD_PLANS];
+        self.opening_as(signer, held, &features).await
+    }
+
+    /// Opens the root as `opening_with` does, listing only these features.
+    async fn opening_as(&self, signer: u8, held: &[[u8; 32]], features: &[&str]) -> Socket {
+        let address = format!("cf://{}/{}/~root", self.addr, did(&installed::id(1)));
+        let fields = [(15, address.as_bytes()), (17, held.as_flattened())];
+        let kind = engine_kind();
+        let (socket, reply) =
+            first_view::open_with(self.addr, self.instance, kind, signer, &fields, features).await;
+        assert!(matches!(reply, Control::Welcome { .. }), "{reply:?}");
+        socket
+    }
+
     async fn stop(self) -> tempfile::TempDir {
         self.stop.send(()).unwrap();
         self.task.await.unwrap().unwrap();
@@ -579,7 +596,7 @@ async fn an_opening_view_carries_changes_only_for_a_browser_that_draws_them() {
             server.instance,
             engine_kind(),
             1,
-            &[address.as_bytes()],
+            &[(15, address.as_bytes())],
             features,
         )
         .await;
@@ -696,6 +713,134 @@ async fn the_opening_address_is_single_bounded_utf8_and_engine_only() {
         (ClientKind::Row, vec![b"a"]),
     ] {
         let (_, reply) = server.open(kind, 1, &fields).await;
+        assert!(matches!(reply, Control::Refused { .. }));
+    }
+    server.stop().await;
+}
+
+/// Reads the resolution, the description and the baseline of an opening.
+async fn opened(browser: &mut Socket) -> FirstMessage {
+    receive(browser).await;
+    receive(browser).await;
+    let ServerMessage::First(first) = ServerMessage::decode(&receive(browser).await).unwrap()
+    else {
+        panic!("Expected a mounted view")
+    };
+    first
+}
+
+/// The plan table of one plan.
+fn plan_table(hash: PlanHash, plan: &[u8]) -> Vec<u8> {
+    [
+        &1u32.to_le_bytes(),
+        hash.0.as_slice(),
+        &(plan.len() as u32).to_le_bytes(),
+        plan,
+    ]
+    .concat()
+}
+
+#[tokio::test]
+async fn a_second_opening_names_a_kept_plan_without_its_bytes() {
+    let server = Server::start(plan(), 1, None).await;
+    let whole = opened(&mut server.opening(1, "~root").await).await;
+    let bytes = encode_executable(&plan()).unwrap();
+    assert_eq!(whole.dictionaries.plans, plan_table(server.hash, &bytes));
+
+    // The page does not use the second plan, and the message does not name it.
+    let mut held = [server.hash.0, [0x55; 32]];
+    held.sort();
+    let mut browser = server.opening_with(1, &held).await;
+    let shorter = opened(&mut browser).await;
+    assert_eq!(shorter.dictionaries.plans, plan_table(server.hash, &[]));
+    assert_eq!(shorter.rows, whole.rows);
+    assert_eq!(shorter.support_rows, whole.support_rows);
+    // The drawing still needs the plan on the server.
+    assert!(shorter.changes.is_some());
+    assert_eq!(shorter.changes, whole.changes);
+
+    // Every view of the session leaves the bytes out.
+    let request = server.request(1).encode_read(&Default::default()).unwrap();
+    let ServerMessage::First(next) =
+        ServerMessage::decode(&exchange(&mut browser, request).await).unwrap()
+    else {
+        panic!("Expected a second view")
+    };
+    assert_eq!(next.dictionaries.plans, plan_table(server.hash, &[]));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_browser_without_the_drawing_can_name_a_kept_plan() {
+    let server = Server::start(plan(), 1, None).await;
+    let features = [FIRST_VIEW, HELD_PLANS];
+    let mut browser = server.opening_as(1, &[server.hash.0], &features).await;
+    let first = opened(&mut browser).await;
+    assert_eq!(first.dictionaries.plans, plan_table(server.hash, &[]));
+    assert!(first.changes.is_none());
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_kept_plan_that_the_page_does_not_use_has_no_effect() {
+    let server = Server::start(plan(), 1, None).await;
+    let whole = opened(&mut server.opening(1, "~root").await).await;
+    let same = opened(&mut server.opening_with(1, &[[0x55; 32]]).await).await;
+    assert_eq!(same.dictionaries.plans, whole.dictionaries.plans);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn naming_a_plan_tells_a_stranger_nothing_about_it() {
+    let server = Server::start(plan(), 1, None).await;
+    let mut replies = Vec::new();
+    for held in [server.hash.0, [0x55; 32]] {
+        let mut stranger = server.opening_with(2, &[held]).await;
+        let resolved = receive(&mut stranger).await;
+        assert_eq!(
+            ResolvedMessage::decode(&resolved).unwrap().result,
+            Resolved::NotFound
+        );
+        let described = exchange(&mut stranger, server.describe()).await;
+        replies.push((resolved, described));
+    }
+    assert_eq!(replies[0], replies[1]);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_server_that_does_not_offer_held_plans_sends_every_plan() {
+    let server = Server::start(plan(), 1, None).await;
+    let mut features = Features::default();
+    features.offers.retain(|name| name != HELD_PLANS);
+    server.sessions.set_features(features);
+    let whole = opened(&mut server.opening_with(1, &[server.hash.0]).await).await;
+    let bytes = encode_executable(&plan()).unwrap();
+    assert_eq!(whole.dictionaries.plans, plan_table(server.hash, &bytes));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn the_held_plans_are_ordered_hashes_from_an_engine() {
+    let server = Server::start(plan(), 1, None).await;
+    let hashes = |values: &[u8]| values.iter().flat_map(|h| [*h; 32]).collect::<Vec<_>>();
+    for (kind, field) in [
+        (engine_kind(), vec![]),
+        (engine_kind(), vec![1; 33]),
+        (engine_kind(), hashes(&[2, 1])),
+        (engine_kind(), hashes(&[1, 1])),
+        (ClientKind::Row, hashes(&[1])),
+    ] {
+        let fields = [(17, field.as_slice())];
+        let (_, reply) = first_view::open_with(
+            server.addr,
+            server.instance,
+            kind,
+            1,
+            &fields,
+            &[HELD_PLANS],
+        )
+        .await;
         assert!(matches!(reply, Control::Refused { .. }));
     }
     server.stop().await;

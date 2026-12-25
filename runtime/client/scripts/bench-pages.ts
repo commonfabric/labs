@@ -827,7 +827,9 @@ async function main() {
               await rounds(`, ${listed.visitors} visitors`, visitors);
             }
             results[listed.name] = samples;
-            console.error("Timed " + listed.name);
+            // A median hides an opening that differs from the others.
+            const bytes = samples.loads.map((load) => load.bytes).join(", ");
+            console.error(`Timed ${listed.name}, bytes per opening: ${bytes}`);
           });
         await attempt(listed.name, async () => {
           try {
