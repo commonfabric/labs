@@ -382,7 +382,7 @@ async fn a_delegation_that_home_holds_is_rejected_and_leaves_no_record() {
     let before = version();
     for _ in 0..2 {
         assert!(matches!(
-            &invoke(&mut owner, record(8)).await.outcomes[0].kind,
+            &invoke(&mut owner, record(8)).await.replies[0].kind,
             Outcome::Rejected { reason } if reason.class() == ReasonClass::Guard
         ));
     }
