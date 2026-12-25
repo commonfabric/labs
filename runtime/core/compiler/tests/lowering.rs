@@ -93,13 +93,21 @@ fn private_output(r: &CompileRequest, read: &str) -> flow::Verdict {
         panic!("{response:?}")
     };
     let links = plan.links.iter().map(|l| (&l.plan_bytes, &l.flows));
-    for (bytes, flows) in links.chain([(&plan.plan_bytes, &plan.flows)]) {
+    let plans: Vec<_> = links.chain([(&plan.plan_bytes, &plan.flows)]).collect();
+    // A flow can read a field of another plan of the bundle.
+    let executables = plans.iter().map(|(bytes, _)| {
         let (executable, _) = decode_hashed_executable(bytes).unwrap();
-        let private = |read: &&flow::Influence| {
-            let policy = read.policy.map(commonfabric_core_ir::plan::PolicyId);
-            let policy = policy.and_then(|id| executable.policies.get(&id));
-            policy.is_some_and(|policy| !policy.confidentiality.clauses.is_empty())
-        };
+        executable
+    });
+    let executables: Vec<_> = executables.collect();
+    let private = |read: &&flow::Influence| {
+        let policy = read.policy.map(commonfabric_core_ir::plan::PolicyId);
+        let mut policies = executables
+            .iter()
+            .filter_map(|plan| plan.policies.get(&policy?));
+        policies.any(|policy| !policy.confidentiality.clauses.is_empty())
+    };
+    for (_, flows) in plans {
         for flow in flows {
             let reads = flow.value.iter().chain(&flow.branch);
             if flow.sink.starts_with("output ")
@@ -151,6 +159,23 @@ export default pattern((s: PatternState<State>){output} => ({{ best: s.prices.at
     accepted(&source("Pair", &output("Alice")));
     let error = refused(&source("Alice", &output("Pair")), "D18");
     assert!(error.message.contains("output best"), "{error:?}");
+    // So do a count, a filter and an order over them (T-PLAN-22).
+    for query in [
+        "s.prices.length",
+        "s.prices.filter((n) => n > 1).map((n) => 1).at(0) ?? 0",
+        "s.prices.toSorted((a, b) => a - b).map((n) => 1).at(0) ?? 0",
+    ] {
+        let source = |readers: &str| {
+            let mut source = source(readers, &output("Pair"));
+            let main = source.modules.get_mut("main.tsx").unwrap();
+            assert!(main.contains("s.prices.at(0) ?? 0"));
+            *main = main.replace("s.prices.at(0) ?? 0", query);
+            source
+        };
+        accepted(&source("Pair"));
+        let error = refused(&source("Alice"), "D18");
+        assert!(error.message.contains("output best"), "{query}: {error:?}");
+    }
 }
 
 #[test]
@@ -2379,7 +2404,8 @@ export const App=pattern((s:PatternState<{secret:Confidential<string,Team>}>)=>(
 }));
 "#,
     );
-    private_output(&req, "secret");
+    let flow = private_output(&req, "secret");
+    assert_eq!(flow.sink, "output copy");
 }
 
 #[test]

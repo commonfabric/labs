@@ -9536,14 +9536,22 @@ export const Page = pattern((s: PatternState<State>) => ({
     part.extend("the".encode_utf16().flat_map(u16::to_le_bytes));
 
     let mut lengths = vec![];
-    for (n, verb) in [(10, "add"), (20, "addLong")] {
+    let view = shop.views.active["entry#Page.[UI]"];
+    for (n, verb, price) in [
+        (10, "add", "the price"),
+        (20, "addLong", "the price of all the bread in the shop"),
+    ] {
         let app = instance(&mut ana, near, &offers, n, &[]).await;
         let card = [("card", address(&server, app))];
         let linked = instance(&mut ana, middle, &shop, n + 1, &card).await;
         let none = answer(&server, 1, ask(app, "best", vec![])).await;
         assert!(holds(&none, "none"));
+        // A page that is open tells when the other space has the new price.
+        let mut open = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+        let page = open_view(&mut open, subscription(linked.0, linked.1, view)).await;
+        assert!(matches!(page, ServerMessage::First(_)), "{page:?}");
         invoke_unit(&mut ana, app, verb, n + 2).await;
-        let view = shop.views.active["entry#Page.[UI]"];
+        updates(&mut open, price).await;
         let requests = [
             ask(app, "best", vec![]),
             ask(app, "find", part.clone()),

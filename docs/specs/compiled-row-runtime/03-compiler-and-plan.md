@@ -1228,8 +1228,9 @@ the language and counts which ones compile to a plan that runs.
   and a site it reports as allowed is never refused. Compiling the same
   sources with the analysis off changes no outcome of any event.
 - **T-PLAN-22. What a query reveals.** A count, a filter, and an order over
-  confidential rows, each reaching an output everyone may read, produce a
-  diagnostic that names the aggregate, the predicate, or the order key.
+  confidential rows, each reaching an output whose type declares a reader who
+  may not read the rows, produce a diagnostic that names the aggregate, the
+  predicate, or the order key.
 - **T-PLAN-23. Strings in the canonical encoding.** Two plans that differ
   only in one string constant, an unpaired surrogate in one and the
   replacement character in the other, have different canonical bytes and
