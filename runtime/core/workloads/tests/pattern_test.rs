@@ -741,7 +741,7 @@ ada.sends(main.open,{{text:"Late"}}){steps}"#
     ] {
         let report = run(
             looped,
-            r#".refused("policy"),ada.sees(main.lines,[]),ada.sees(main.shared,0)"#,
+            r#".refused("unsupported"),ada.sees(main.lines,[]),ada.sees(main.shared,0)"#,
         );
         assert!(report.contains("PASS"), "{looped}: {report}");
     }
@@ -811,7 +811,7 @@ ada.sees(main.lines,["Rye 1: Good 3 -","Oat 1: Fair 3 -"])"#,
     // One event can create only one instance.
     run(
         format!(r#"{push}add("Rye");add("Oat");"#),
-        r#"ada.sends(main.open,{text:"Good"}).refused("policy"),ada.sees(main.lines,[])"#,
+        r#"ada.sends(main.open,{text:"Good"}).refused("unsupported"),ada.sees(main.lines,[])"#,
     );
 }
 
@@ -3018,7 +3018,7 @@ export const rules = test("rules", t => {
   return [
     ada.sends(app.makeCard, { title: "One" }),
     ada.sends(app.add, { name: "Two" }),
-    ada.sees(app.sent, [{ error: "policy" }]),
+    ada.sees(app.sent, [{ error: "unsupported" }]),
     ada.sees(app.titles, ["One"]),
   ];
 });"#;
