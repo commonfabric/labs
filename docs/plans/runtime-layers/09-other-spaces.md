@@ -260,10 +260,11 @@ Tests are in `server/tests/`. Sizes are estimates. 1 and 10 can start now, and
     new space in `outgoing_calls`, so later calls wait for it, and a repeated
     `create` changes nothing (SPACE-7). It needs no press, because nobody else
     gets access.
-12. A rule runs after a commit in its own instance, and after labs#11112 also
-    when an instance of another space changes. For an instance of the same space
-    it waits until the next event in its own instance. The commit then runs the
-    rules of every instance in the space that read what it changed.
+12. Today a rule that reads another instance of its space does not run when that
+    instance changes. It runs at the next event in its own instance. With this
+    change, a commit runs the rules of every instance in the space that read
+    what it changed, as labs#11112 does for an instance of another space. The
+    exception for `OneSpace` in `places.rs` goes.
 
 ## Stored data, clients and cost
 
