@@ -457,14 +457,11 @@ impl Evaluator<'_> {
         let Some(policy) = policy else {
             return Ok(());
         };
-        let floor = self
-            .world
-            .integrity
-            .get(&policy)
-            .ok_or(Unavailable::Integrity)?;
+        // Without the policy, no label satisfies it.
+        let floor = self.world.integrity.get(&policy);
         if observations.all(|label| {
             labels.note(label);
-            labels.satisfies_integrity_id(floor, label).unwrap_or(false)
+            floor.is_some_and(|floor| labels.satisfies_integrity_id(floor, label).unwrap_or(false))
         }) {
             Ok(())
         } else {

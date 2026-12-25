@@ -477,14 +477,14 @@ fn rule_outcomes(
     outcomes.into_iter().map(count).collect()
 }
 
-/// The events of such a rule, each as the clauses of its label.
+/// The events of such a rule, each as its note and the clauses of its label.
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::type_complexity)]
 fn rule_events(
     wishes: &str,
     sent: &str,
     roots: Vec<Option<Arc<dyn Root>>>,
-) -> Vec<Result<Vec<Vec<Vec<Atom>>>, commonfabric_core_exec::issues::Failure>> {
+) -> Vec<Result<Vec<(String, Vec<Vec<Atom>>)>, commonfabric_core_exec::issues::Failure>> {
     use commonfabric_core_compiler::{
         CompileRequest, CompileResponse, LockMode, compile_in_process,
     };
@@ -547,8 +547,12 @@ fn rule_events(
         )
         .map(|sent| {
             let label = |event: commonfabric_core_exec::issues::Event| {
+                let note = event.value.children().next().unwrap();
+                let Value::Text(note) = &*note.value else {
+                    panic!("{note:?}")
+                };
                 let label = labels.resolve(&event.value.label).unwrap();
-                label.confidentiality().to_vec()
+                (note.to_string(), label.confidentiality().to_vec())
             };
             sent.events.into_iter().map(label).collect()
         })
@@ -932,27 +936,30 @@ fn a_rule_that_finds_no_offer_keeps_the_label_of_what_decided_this() {
             r#"offer?: Wish<Attested, "space", "profile">"#,
             r#"s.offer === undefined ? "none" : "some""#,
             vec![
-                (None, vec![]),
-                (plain(&[], false), vec![]),
-                (plain(&[], true), vec![]),
-                (plain(&["Alice", "Bob"], false), both.clone()),
-                (flagged(&[]), both.clone()),
+                (None, ("none", vec![])),
+                (plain(&[], false), ("none", vec![])),
+                (plain(&[], true), ("some", vec![])),
+                (plain(&["Alice", "Bob"], false), ("none", both.clone())),
+                (flagged(&[]), ("none", both.clone())),
             ],
         ),
         (
             r#"offer: Wish<string, "space", "profile">"#,
             r#"isUnavailable(s.offer) ? "none" : "some""#,
             vec![
-                (None, vec![]),
-                (plain(&["Alice"], false), vec![]),
-                (flagged(&["Alice"]), both),
+                (None, ("none", vec![])),
+                (plain(&["Alice"], false), ("none", vec![])),
+                (flagged(&["Alice"]), ("none", both)),
             ],
         ),
     ] {
         let (roots, expected): (Vec<_>, Vec<_>) = cases.into_iter().unzip();
         let sent = format!("once(send, {{ note: {note} }}).pending");
         let outcomes = rule_events(wish, &sent, roots);
-        let expected: Vec<_> = expected.into_iter().map(|l| Ok(vec![l])).collect();
+        let expected = expected.into_iter();
+        let expected: Vec<_> = expected
+            .map(|(note, l)| Ok(vec![(note.into(), l)]))
+            .collect();
         assert_eq!(outcomes, expected, "{wish}");
     }
 }
