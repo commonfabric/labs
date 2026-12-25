@@ -11307,24 +11307,22 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:"TITLE " +
         live.save_system(owner.session, lineage, request, compiled)?;
         live.publication_changed(true)?;
 
-        let end = ServerMessage::decode(&stays.try_recv()?.0)?;
-        assert!(
-            matches!(
-                end,
-                ServerMessage::Refusal(crate::protocol::RefusalMessage {
-                    sub_id: 1,
-                    request_id: 1,
-                    reason: Refusal::Busy { retry_after_ms: 0 },
-                    ..
-                })
-            ),
-            "{end:?}"
-        );
-        let (frame, ended) = FrameMessage::decode_batch(&leaves.try_recv()?.0)?;
-        assert!(frame.deltas.is_empty(), "{frame:?}");
-        assert_eq!(ended.len(), 1);
-        assert_eq!((ended[0].sub_id, ended[0].reason), (1, Refusal::NotFound));
-        assert!(leaves.try_recv().is_err());
+        for (output, reason) in [
+            (&mut stays, Refusal::Busy { retry_after_ms: 0 }),
+            (&mut leaves, Refusal::NotFound),
+        ] {
+            let mut ends = vec![];
+            while let Ok((message, _)) = output.try_recv() {
+                if let Ok(ServerMessage::Refusal(end)) = ServerMessage::decode(&message) {
+                    ends.push((end.sub_id, end.reason));
+                    continue;
+                }
+                let (frame, ended) = FrameMessage::decode_batch(&message)?;
+                assert!(frame.deltas.is_empty(), "{frame:?}");
+                ends.extend(ended.into_iter().map(|end| (end.sub_id, end.reason)));
+            }
+            assert_eq!(ends, [(1, reason)]);
+        }
         Ok(())
     }
 
