@@ -4218,6 +4218,12 @@ enum Check {
         optional: bool,
         middle: Middle,
     },
+    /// The space of the title closes while the page is open. It is `fenced` after
+    /// a failure, or in use. The page reads it itself, or through a third space.
+    Closes {
+        fenced: bool,
+        direct: bool,
+    },
     /// A page with a request and the title of a note in another space, which can be
     /// private to the reader. The request `reads` the title or has a text of its
     /// own. The service is `admitted` if it may have a private title.
@@ -4317,6 +4323,18 @@ async fn a_page_opens_without_the_title_of_a_closed_space() -> HostResult<()> {
     for middle in [Middle::None, Middle::Bare] {
         for optional in [false, true] {
             foreign_windows(RENAMED, Check::Fenced { optional, middle }).await?;
+        }
+    }
+    Ok(())
+}
+
+/// An open page keeps the title while its space is closed, also when another value
+/// of the page changes and when the browser connects again (CLIENT-25).
+#[tokio::test]
+async fn an_open_page_keeps_the_title_of_a_space_that_closes() -> HostResult<()> {
+    for fenced in [false, true] {
+        for direct in [false, true] {
+            foreign_windows(RENAMED, Check::Closes { fenced, direct }).await?;
         }
     }
     Ok(())
@@ -5132,6 +5150,7 @@ export const Rooms = pattern((s:PatternState<State>)=>{
         Check::Between
             | Check::Rule
             | Check::Fenced { .. }
+            | Check::Closes { .. }
             | Check::Prompt { .. }
             | Check::Press { .. }
     ) {
@@ -5562,8 +5581,11 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
         )
         .await?;
         let mut code = r#"
-import {pattern, type Default, type PatternState, type InstanceRef, UI} from "@commonfabric/pattern-language";
-export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>; own:Default<string,"Own">}>)=>({
+import {pattern, handler, type Default, type PatternState, type InstanceRef, UI} from "@commonfabric/pattern-language";
+type State={card:InstanceRef<{title:string}>; own:Default<string,"Own">};
+const change=handler<void,Pick<State,"own">>((_,s)=>{s.own="Changed";});
+export const Page=pattern((s:PatternState<State>)=>({
+    change:change(s),
     [UI]: <section><p>{s.own}</p><p>{s.card.title}</p></section>
 }));
 "#
@@ -5576,7 +5598,7 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>; own
             Check::Fenced {
                 middle: Middle::None,
                 ..
-            }
+            } | Check::Closes { direct: true, .. }
         );
         // A list of the closed space is missing alone too (VIEW-79).
         let lists = direct && !matches!(check, Check::Fenced { optional: true, .. });
@@ -5625,6 +5647,74 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>; own
             lock.views.active["entry#Page.[UI]"],
         )
         .await;
+        if let Check::Closes { fenced, .. } = check {
+            let title = if direct { "Before" } else { "Before here" };
+            let mut shown = texts(&first.rows, false);
+            shown.retain(|text| text != "Own");
+            assert_eq!(shown, vec![title; shown.len()]);
+            assert!(!shown.is_empty());
+            // It would open again on its own after a moment.
+            let hold = std::sync::atomic::Ordering::Relaxed;
+            shared.hold_fences.store(true, hold);
+            let mut closed = Some(shared.turn(leaf).await.unwrap());
+            if fenced {
+                closed.take().unwrap().slot.fence(&std::fmt::Error);
+            }
+            let change = parse_lenient(&format!("{page}/change"), None)?;
+            let reply = client
+                .call(&change, json!({}), [77; 32], &mut |_| Ok(false))
+                .await?;
+            assert_eq!(reply["status"], "committed", "{reply}");
+            // The page is told to keep what it shows when it subscribes again.
+            let again = ClientMessage::Subscribe(SubscribeMessage {
+                sub_id: 1,
+                request_id: 41,
+                space: space(&page)?.to_vec(),
+                instance: instance.to_vec(),
+                view: lock.views.active["entry#Page.[UI]"],
+                parameters: vec![],
+                window: ViewWindow {
+                    cursor: vec![],
+                    count: 10,
+                },
+                held_plan_hashes: vec![],
+                positions: Some(first.positions.clone()),
+                include_changes: false,
+                session_values: vec![],
+            });
+            let mut other = socket::authenticate_url(format!("{endpoint}/ws"), 1).await;
+            let reply = exchange(&mut other, again.encode()?).await;
+            assert!(
+                matches!(&reply, ServerMessage::Refusal(m)
+                    if matches!(m.reason, Refusal::Busy { .. })),
+                "{reply:?}"
+            );
+            // Every refresh of the page has ended while the space was closed.
+            drop(shared.turn(space(&page)?).await.unwrap());
+            if fenced {
+                shared.reopen_fenced(shared.turn(leaf).await.unwrap());
+            }
+            drop(closed);
+            let changed = async {
+                loop {
+                    let ServerMessage::Frame(update) = socket::receive(&mut reader).await else {
+                        panic!("Expected the changed text")
+                    };
+                    for delta in &update.deltas {
+                        assert_eq!(reasons(&delta.delta, true), []);
+                        assert_eq!(list_reasons(&delta.delta, true), []);
+                    }
+                    let mut deltas = update.deltas.iter();
+                    if deltas.any(|delta| has_text(&delta.delta, true, "Changed")) {
+                        break;
+                    }
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(30), changed).await?;
+            stop.cancel();
+            server.await??;
+            return Ok(());
+        }
         let rename = parse_lenient(&format!("{note}/rename"), None)?;
         if matches!(check, Check::Rule) {
             assert!(has_text(&first.rows, false, "Before"));
@@ -5655,9 +5745,9 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>; own
             if middle == Middle::Fallback {
                 assert!(has_text(&first.rows, false, "Nothing here"));
             } else {
-                assert_eq!(reasons(&first.rows), [UnavailableReason::Syncing]);
+                assert_eq!(reasons(&first.rows, false), [UnavailableReason::Syncing]);
             }
-            assert_eq!(list_reasons(&first.rows), missing);
+            assert_eq!(list_reasons(&first.rows, false), missing);
             // A single read ends with the same page. It is not told to try again.
             let read = SubscribeMessage {
                 sub_id: 1,
@@ -5684,8 +5774,8 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>; own
                 panic!("Expected the page")
             };
             assert!(has_text(&single.rows, false, "Own"));
-            assert_eq!(reasons(&single.rows), reasons(&first.rows));
-            assert_eq!(list_reasons(&single.rows), missing);
+            assert_eq!(reasons(&single.rows, false), reasons(&first.rows, false));
+            assert_eq!(list_reasons(&single.rows, false), missing);
             // Without a watcher the test would wait for a frame that never comes.
             drop(shared.turn(space(&page)?).await.unwrap());
             assert!(shared.watchers.lock().unwrap().contains_key(&leaf));
@@ -5970,9 +6060,9 @@ export const Book = pattern((s:PatternState<State>)=>({
     }
 
     /// Why each list of the page that is not available is missing.
-    fn list_reasons(rows: &[u8]) -> Vec<UnavailableReason> {
+    fn list_reasons(rows: &[u8], delta: bool) -> Vec<UnavailableReason> {
         use commonfabric_core_protocol::payload::{Edit, decode_projection};
-        let changes = decode_projection(rows, false).unwrap();
+        let changes = decode_projection(rows, delta).unwrap();
         let edits = changes.into_values().flatten();
         edits
             .filter_map(|edit| match edit {
@@ -5983,9 +6073,9 @@ export const Book = pattern((s:PatternState<State>)=>({
     }
 
     /// Why each value of the page that is not available is missing.
-    fn reasons(rows: &[u8]) -> Vec<UnavailableReason> {
+    fn reasons(rows: &[u8], delta: bool) -> Vec<UnavailableReason> {
         use commonfabric_core_protocol::payload::{Edit, decode_projection};
-        let changes = decode_projection(rows, false).unwrap();
+        let changes = decode_projection(rows, delta).unwrap();
         let updates = changes.values().flatten().filter_map(|edit| match edit {
             Edit::Update { fields, .. } => Some(fields),
             _ => None,
@@ -6406,7 +6496,7 @@ export default Page;
         "headings" => vec![UnavailableReason::Syncing],
         _ => vec![],
     };
-    assert_eq!(reasons(&baseline.rows), missing);
+    assert_eq!(reasons(&baseline.rows, false), missing);
     let ServerMessage::Frame(refresh) = socket::receive(&mut socket).await else {
         panic!("Missing provider refresh")
     };
