@@ -619,7 +619,7 @@ fn a_run_with_stated_rows_reads_only_what_the_event_stated() {
     use commonfabric_core_exec::{
         Reference,
         client::tab_lists::{TabRow, TabValues, knew_reads, leaves_row, may_name},
-        runtime::{Change, Destination, InstructionSite, Observations, Run, Staged},
+        runtime::{Change, Destination, Observations, Run, Staged},
     };
 
     let source = r#"
