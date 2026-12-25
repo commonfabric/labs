@@ -2527,6 +2527,43 @@ impl Snapshot<'_> {
         self.db.record_build();
     }
 
+    /// The fields of the table, if they are not the ones that `def` declares.
+    /// A later plan of the lineage can have added or removed some.
+    pub fn other_fields(
+        &self,
+        key: RelationKey,
+        def: &commonfabric_core_ir::plan::RelationDef,
+    ) -> Option<BTreeSet<u32>> {
+        let fields = &self.catalog.schemas.get(&key)?.fields;
+        (!fields.keys().eq(def.fields.keys().map(|id| &id.0)))
+            .then(|| fields.keys().copied().collect())
+    }
+
+    /// Whether a reader can use the indexes that `def` declares. A table has
+    /// the indexes of the installed plan. An earlier plan can declare one that
+    /// the table no longer has, or whose number now stands for another key. A
+    /// relation without a table has no rows to find.
+    pub fn has_indexes(
+        &self,
+        key: RelationKey,
+        def: &commonfabric_core_ir::plan::RelationDef,
+    ) -> bool {
+        let Some(schema) = self.catalog.schemas.get(&key) else {
+            return true;
+        };
+        def.indexes.iter().all(|(id, index)| {
+            crate::schema::Access::declared(def, index).is_none_or(|access| {
+                let name = crate::schema::index_name(Index::Declared(id.0));
+                schema.indexes.get(&name) == Some(&access)
+            })
+        })
+    }
+
+    /// The executable of this lineage's latest committed installation.
+    pub fn active_plan(&self, lineage: LineageId) -> Result<Option<PlanHash>> {
+        active_plan(self.db, lineage)
+    }
+
     /// The physical indexes whose classes an event must supply.
     pub fn indexes(&self, key: RelationKey) -> Result<Vec<Index>> {
         Ok(self
@@ -2646,13 +2683,12 @@ fn migrate(
 }
 
 /// A stored field keeps its type and path until a migration function maps it.
-/// It can become optional without one.
 fn check_retained_fields(previous: &Schema, schema: &Schema, retirement: bool) -> Result<()> {
     if previous.fields.iter().any(|(id, field)| {
         schema
             .fields
             .get(id)
-            .map_or(!retirement, |next| !next.keeps_values_of(field))
+            .map_or(!retirement, |next| !next.same_type(field))
     }) {
         return Err(Error::Format(
             "Removing fields or changing their semantic type requires a lifecycle migration",
@@ -2687,7 +2723,7 @@ fn convert_row(
         .retain(|field, _| schema.fields.get(field).is_some_and(|def| def.reference));
     let mut fields = Cow::Owned(std::mem::take(&mut row.fields));
     schema
-        .normalize_values(&mut fields)
+        .normalize_values(&mut fields, &row.field_labels)
         .map_err(Error::Format)?;
     row.fields = fields.into_owned();
     for (name, index) in &schema.indexes {

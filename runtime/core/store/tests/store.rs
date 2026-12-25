@@ -897,7 +897,7 @@ fn adding_a_field_keeps_projection_admission_covered() {
     reader.take_work();
     assert!(
         reader
-            .read(|s| s.projection_admitted(RELATION, &id(99), |class| class != WITHHELD))
+            .read(|s| s.projection_admitted(RELATION, &id(99), |_| true, |class| class != WITHHELD))
             .unwrap()
     );
     let work = reader.take_work();
@@ -906,11 +906,14 @@ fn adding_a_field_keeps_projection_admission_covered() {
     private.fields.insert(43, Value::Bytes(vec![1]));
     private.field_labels.insert(43, WITHHELD);
     store.write(|w| w.upsert(RELATION, &private)).unwrap();
-    assert!(
-        !reader
-            .read(|s| s.projection_admitted(RELATION, &id(99), |class| class != WITHHELD))
-            .unwrap()
-    );
+    // An instance on the earlier plan does not have the field.
+    for (reads, admitted) in [(43, false), (0, true)] {
+        let found = reader.read(|s| {
+            let reads = |field| field != 43 || reads == 43;
+            s.projection_admitted(RELATION, &id(99), reads, |class| class != WITHHELD)
+        });
+        assert_eq!(found.unwrap(), admitted);
+    }
 }
 
 /// Default keys need no dictionary entries. An unknown key class refuses
@@ -1710,77 +1713,6 @@ fn adding_a_required_field_needs_an_empty_relation() {
 }
 
 #[test]
-fn a_stored_field_can_become_optional_and_not_required_again() {
-    use commonfabric_core_ir::plan::{Constant, ConstantId, Literal, Number};
-
-    let dir = tempfile::tempdir().unwrap();
-    let with = |optional| {
-        let mut plan = plan();
-        let mut added = field(0, StorageClass::Column);
-        added.ty.optional = optional;
-        let fields = &mut plan.relations.get_mut(&RELATION.relation).unwrap().fields;
-        fields.insert(FieldId(80), added);
-        plan
-    };
-    let mut store = Store::open(dir.path().join("optional")).unwrap();
-    store.install_plan(&with(false)).unwrap();
-    let mut kept = row(1, GRANTED);
-    kept.fields.insert(80, Value::number(7.0));
-    kept.field_labels.insert(80, GRANTED);
-    store.write(|tx| tx.upsert(RELATION, &kept)).unwrap();
-    let mut without = row(2, GRANTED);
-    assert!(matches!(
-        store.write(|tx| tx.upsert(RELATION, &without)),
-        Err(Error::Format("Row is missing a required top-level field"))
-    ));
-
-    // The same save can add a field that the stored rows get a default for.
-    let mut relaxed = with(true);
-    relaxed.constants.push(Constant::Value {
-        ty: TypeId(0),
-        value: Literal::Number {
-            value: Number::new(3.0),
-        },
-    });
-    let mut added = field(0, StorageClass::Column);
-    added.ty.optional = false;
-    added.default = Some(ConstantId(0));
-    let fields = &mut relaxed
-        .relations
-        .get_mut(&RELATION.relation)
-        .unwrap()
-        .fields;
-    fields.insert(FieldId(81), added);
-    assert!(!store.read(|r| r.needs_column_migration(&relaxed)).unwrap());
-    store.install_plan(&relaxed).unwrap();
-    store.check_layout(&relaxed).unwrap();
-    for (row, label) in [(&mut kept, 0), (&mut without, GRANTED)] {
-        row.fields.insert(81, Value::number(3.0));
-        row.field_labels.insert(81, label);
-    }
-    store.write(|tx| tx.upsert(RELATION, &without)).unwrap();
-    let rows = |store: &Store| {
-        let mut rows = store
-            .reader()
-            .unwrap()
-            .read(|snapshot| snapshot.window(RELATION, window(ORDERED)))
-            .unwrap();
-        rows.sort_by_key(|row| row.id);
-        rows
-    };
-    let mut expected = vec![kept, without];
-    expected.sort_by_key(|row| row.id);
-    assert_eq!(rows(&store), expected);
-    assert!(matches!(
-        store.install_plan(&with(false)),
-        Err(Error::Format(
-            "Removing fields or changing their semantic type requires a lifecycle migration"
-        ))
-    ));
-    assert_eq!(rows(&store), expected);
-}
-
-#[test]
 fn reinstall_after_reopen_rejects_a_changed_field_path() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("field-path");
@@ -2361,7 +2293,12 @@ fn projection_seeks_skip_sibling_classes_after_a_store_upgrade() {
     reader.take_work();
     let classes = reader
         .read(|s| {
-            assert!(s.projection_admitted(RELATION, &id(99), |class| class != WITHHELD)?);
+            assert!(s.projection_admitted(
+                RELATION,
+                &id(99),
+                |_| true,
+                |class| class != WITHHELD
+            )?);
             s.projection_classes(RELATION, ORDERED, 0, &id(99))
         })
         .unwrap();

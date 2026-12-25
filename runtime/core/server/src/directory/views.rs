@@ -716,7 +716,7 @@ impl Live {
             return None;
         }
         if branch.is_none() || linked {
-            lock = self.core.lineage_lock(row.lineage).ok().flatten();
+            lock = self.core.instance_lock(row.lineage, hash).ok().flatten();
         }
         Some(InstancePlan {
             existence,

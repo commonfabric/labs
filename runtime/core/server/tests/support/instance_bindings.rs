@@ -1524,7 +1524,80 @@ export const Page = pattern((s:PatternState<State>)=>({ note:note(s), [UI]: <p>{
     server.stop().await;
 }
 
-/// A wish stores nothing, so a handler can write the state beside it.
+/// Writes the state beside an input whose value comes from somewhere else, in
+/// each way that stores a row, and expects the page to show `given` each time.
+async fn write_beside(
+    dir: &Path,
+    mut server: Server,
+    (target, app): (Space, Space),
+    page: (&str, &PlanLock),
+    given: &str,
+    branches: bool,
+) -> Server {
+    let (source, lock) = page;
+    let mut owner = server.connect(1).await;
+    let seen = |seen: &str| format!("{given} {seen}");
+    shows(open(&server, 1, app, lock).await, &seen("nothing"));
+    let undo = |n: u8, undone: u8| event(target, n, SpaceVerbId::Undo, one([undone; 32]), None);
+
+    // The undo of the first event removes the row, and the undo of a later one
+    // writes the row that was there before.
+    invoke_unit(&mut owner, app, "note", 100).await;
+    shows(open(&server, 1, app, lock).await, &seen("nothing!"));
+    result(&invoke_when_free(&mut owner, undo(101, 100)).await);
+    shows(open(&server, 1, app, lock).await, &seen("nothing"));
+    invoke_unit(&mut owner, app, "note", 102).await;
+    invoke_unit(&mut owner, app, "note", 103).await;
+    shows(open(&server, 1, app, lock).await, &seen("nothing!!"));
+    result(&invoke_when_free(&mut owner, undo(104, 103)).await);
+    shows(open(&server, 1, app, lock).await, &seen("nothing!"));
+
+    if branches {
+        let branch = fork_now(&mut owner, target, 105).await;
+        let call = unit_event(&mut owner, app, "note", 106).await;
+        let call = ClientMessage::Event(call).encode_scoped(Some(branch));
+        let reply = exchange(&mut owner, call.unwrap()).await;
+        let frame = FrameMessage::decode_batch(&reply).unwrap().0;
+        assert_eq!(result(&frame), &Value::Unit);
+        let id = one(branch.to_le_bytes());
+        let merge = event(target, 107, SpaceVerbId::Merge, id, None);
+        assert_merge(result(&invoke(&mut owner, merge).await), &[None]);
+    } else {
+        invoke_unit(&mut owner, app, "note", 106).await;
+    }
+    shows(open(&server, 1, app, lock).await, &seen("nothing!!"));
+
+    // The save gives the row a new field.
+    let next = source.replace(
+        "seen:Default",
+        r#"later:Default<string,"later">; seen:Default"#,
+    );
+    let saved = upgrade(&mut owner, target, &next, lock, 108, 1).await;
+    let SaveResult::Accepted { lock, .. } = saved else {
+        panic!("{saved:?}")
+    };
+    let lock = PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+    shows(open(&server, 1, app, &lock).await, &seen("nothing!!"));
+    drop(owner);
+    server.stop().await;
+    server = Server::start(dir, 99).await;
+    let mut owner = server.connect(1).await;
+    shows(open(&server, 1, app, &lock).await, &seen("nothing!!"));
+    invoke_unit(&mut owner, app, "note", 109).await;
+    shows(open(&server, 1, app, &lock).await, &seen("nothing!!!"));
+    server
+}
+
+/// A page that writes its own state beside `TITLE`.
+const BESIDE: &str = r#"
+import {handler,pattern,type Default,type PatternState,type Wish,UI} from "@commonfabric/pattern-language";
+type State = {TITLE; seen:Default<string,"nothing">};
+const note = handler<{},Pick<State,"seen">>((_,s)=>{ s.seen = s.seen + "!"; });
+export const Page = pattern((s:PatternState<State>)=>({ note:note(s), [UI]: <p>{`${s.title} ${s.seen}`}</p> }));
+"#;
+
+/// A wish stores nothing, so a handler can write the state beside it. The space
+/// stays open when a save takes the wish away.
 #[tokio::test]
 async fn a_handler_writes_state_beside_a_required_wish() {
     let dir = tempfile::tempdir().unwrap();
@@ -1534,18 +1607,88 @@ async fn a_handler_writes_state_beside_a_required_wish() {
     let card = pattern(&mut owner, target, CARD, 1).await;
     let root = instance(&mut owner, target, &card, 2, &[("title", text("Root"))]).await;
     designate(&mut owner, root).await;
-    let source = r#"
-import {handler,pattern,type Default,type PatternState,type Wish,UI} from "@commonfabric/pattern-language";
-type State = {name:Wish<string,"space","title">, seen:Default<string,"nothing">};
-const note = handler<{},Pick<State,"seen">>((_,s)=>{ s.seen = "noted"; });
-export const Page = pattern((s:PatternState<State>)=>({ note:note(s), [UI]: <p>{`${s.name} ${s.seen}`}</p> }));
-"#;
-    let page = pattern(&mut owner, target, source, 3).await;
+    let wish = r#"title:Wish<string,"space","title">"#;
+    let source = BESIDE.replace("TITLE", wish);
+    let page = pattern(&mut owner, target, &source, 3).await;
     let app = instance(&mut owner, target, &page, 4, &[]).await;
-    invoke_unit(&mut owner, app, "note", 6).await;
-    // The new row leaves the wish to the root.
-    shows(open(&server, 1, app, &page).await, "Root noted");
+    let server = write_beside(
+        dir.path(),
+        server,
+        (target, app),
+        (&source, &page),
+        "Root",
+        false,
+    )
+    .await;
+
+    let mut owner = server.connect(1).await;
+    let plain = BESIDE.replace("TITLE", "title:string");
+    let saved = upgrade(&mut owner, target, &plain, &page, 110, 2).await;
+    println!("without the wish: {saved:?}");
+    let call = unit_event(&mut owner, app, "note", 111).await;
+    let reply = invoke_when_free(&mut owner, call).await;
+    println!("the next write: {reply:?}");
+    // Whatever these two answered, the space still takes events.
+    let after = instance(&mut owner, target, &card, 112, &[("title", text("After"))]).await;
+    shows(open(&server, 1, after, &card).await, "After");
     server.stop().await;
+}
+
+/// A link stores its value in the row of the other instance. The input can get
+/// a value of its own later.
+#[tokio::test]
+async fn a_handler_writes_state_beside_a_linked_input() {
+    for (ty, value, shown) in [
+        ("string", r#""item""#, "item"),
+        ("number", "7", "7"),
+        ("string|undefined", r#""item""#, "item"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let (mut owner, target) = setup(&server).await;
+        let source = r#"
+import {pattern,handler,type PatternState,type Default,UI} from "@commonfabric/pattern-language";
+type State = {items:Default<{title:TYPE}[],[]>};
+const add = handler<void,State>((_,s)=>{s.items.push({title:VALUE});});
+export const Page = pattern((s:PatternState<State>)=>({add:add(s), items:s.items, [UI]:<p>{s.items.length}</p>}));
+"#;
+        let source = source.replace("TYPE", ty).replace("VALUE", value);
+        let list = pattern(&mut owner, target, &source, 1).await;
+        let items = instance(&mut owner, target, &list, 2, &[]).await;
+        invoke_unit(&mut owner, items, "add", 3).await;
+        let relation = list.relations.active["entry#Page.items"];
+        let view = (items, list.views.active["entry#Page.items"]);
+        let field = FieldSource {
+            instance: items.1,
+            relation,
+            row: only_row(&server, &mut owner, target, view).await,
+            field: list.fields[&relation].active["title"],
+        };
+        let source = BESIDE.replace("TITLE", &format!("title:{ty}"));
+        let page = pattern(&mut owner, target, &source, 4).await;
+        let app = created(&link(&mut owner, target, &page, field, 5).await);
+        let app = (target.0, app);
+        let server = write_beside(
+            dir.path(),
+            server,
+            (target, app),
+            (&source, &page),
+            shown,
+            true,
+        )
+        .await;
+
+        let mut owner = server.connect(1).await;
+        let (own, shown) = match ty {
+            "number" => (Value::number(8.0), "8"),
+            _ => (text("own"), "own"),
+        };
+        bind_title(&mut owner, target, app.1, &page, 110, own).await;
+        invoke_unit(&mut owner, app, "note", 111).await;
+        let shown = format!("{shown} nothing!!!!");
+        shows(open(&server, 1, app, &page).await, &shown);
+        server.stop().await;
+    }
 }
 
 /// What the page shows for an optional wish for the root's `title`.
@@ -3688,7 +3831,7 @@ export const Page = pattern((s:PatternState<{{card:InstanceRef<{contract}>}}>)=>
 }
 
 /// Reads frames until one satisfies the test.
-async fn until(reader: &mut Socket, test: impl Fn(&FrameMessage, usize) -> bool) {
+pub(super) async fn until(reader: &mut Socket, test: impl Fn(&FrameMessage, usize) -> bool) {
     loop {
         let bytes = receive(reader).await;
         let (frame, ended) =
