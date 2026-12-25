@@ -376,7 +376,7 @@ impl Activation {
             &|installer| {
                 execution
                     .core
-                    .and_then(|core| core.role(installer))
+                    .role(installer)
                     .is_some_and(|role| role.can_write())
             },
         );

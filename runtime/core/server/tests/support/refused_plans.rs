@@ -1,7 +1,7 @@
 //! What a space still serves when this build refuses one of its plans.
 
 use super::{
-    instance_bindings::{instance, pattern, text},
+    instance_bindings::{database, instance, pattern, text},
     *,
 };
 use commonfabric_core_abi::{administration, resolve};
@@ -82,7 +82,11 @@ pub(super) struct Desk {
 impl Desk {
     /// Opens a space whose root runs `source`.
     pub(super) async fn rooted(source: &str) -> (Self, App) {
-        let dir = tempfile::tempdir().unwrap();
+        Self::rooted_in(tempfile::tempdir().unwrap(), source).await
+    }
+
+    /// Opens a space in a folder that can hold the settings of the server.
+    pub(super) async fn rooted_in(dir: tempfile::TempDir, source: &str) -> (Self, App) {
         let server = Server::start(dir.path(), 99).await;
         let modules = [("main.tsx", source)];
         let (frame, lock, space) = install_instance(
@@ -124,7 +128,7 @@ impl Desk {
     }
 
     fn file(&self) -> std::path::PathBuf {
-        sharded_path(&self.dir.path().join("directory/data"), self.space.0).join("space.sqlite")
+        database(self.dir.path(), self.space.0)
     }
 
     pub(super) fn database(&self) -> rusqlite::Connection {

@@ -212,7 +212,7 @@ fn verify(
 pub(crate) fn admit(
     datum: &mut Datum,
     (actor, author): (PrincipalId, Option<&IntegrityAtom>),
-    store: Option<&Store>,
+    store: &Store,
     labels: &mut LabelDictionary,
 ) -> Option<()> {
     let mut child = |d: &mut Datum| admit(d, (actor, author), store, labels);
@@ -226,7 +226,7 @@ pub(crate) fn admit(
         Value::Some(d) | Value::Union { payload: d, .. } => child(d),
         Value::Upload(input) => {
             let (mut file, code) = *input.clone();
-            file.upload = Some(Box::new(verify(store?, actor, &file, &code, now())?));
+            file.upload = Some(Box::new(verify(store, actor, &file, &code, now())?));
             let mut label = Label {
                 confidentiality: labels
                     .resolve(&datum.label)
@@ -657,13 +657,7 @@ mod tests {
                 Value::Upload(Box::new((file.clone(), code.clone()))),
                 labels.public(),
             );
-            admit(
-                &mut datum,
-                (alice, author.as_ref()),
-                Some(&store),
-                &mut labels,
-            )
-            .unwrap();
+            admit(&mut datum, (alice, author.as_ref()), &store, &mut labels).unwrap();
             let integrity = labels.resolve(&datum.label).unwrap().integrity().to_vec();
             let authors = integrity.iter().filter(|a| a.is_authorship());
             assert!(authors.eq(author.iter()), "{integrity:?}");

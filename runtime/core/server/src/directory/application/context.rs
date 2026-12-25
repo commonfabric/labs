@@ -1,4 +1,5 @@
-//! Some declarations depend on the current principal or invoking handler.
+//! Some declarations depend on the current principal, the invoking handler or
+//! an input of the instance.
 //! The verified machine checks these at invocation. The store's generic
 //! history policy evaluator knows no invocation and cannot check them, so
 //! carry those row changes with the directory's branch event. Merge always
@@ -7,7 +8,7 @@
 use super::*;
 use commonfabric_core_store::{
     binding::Row,
-    history::Branch,
+    history::{Branch, BranchReader, is_checkable},
     log::{RebuiltState, RowHeader},
     schema::Value,
     sequencer::EventOverlay,
@@ -30,25 +31,59 @@ struct Payload {
     labels: BTreeMap<u32, u32>,
 }
 
-pub(super) fn contextual(plan: &ExecutablePlan, relation: RelationId) -> bool {
-    let def = &plan.relations[&relation];
-    def.policies.authorized_writers.is_some()
-        || def.fields.values().any(|f| {
-            f.ty.requires_integrity.is_some()
-                || [f.floor, f.write_ceiling].into_iter().flatten().any(|id| {
-                    let p = &plan.policies[&id];
-                    p.authorship.is_some()
-                        || p.represented_principal.is_some()
-                        || p.authorized_writers.is_some()
-                })
-        })
+type Declared<'a> = (
+    &'a BTreeMap<RelationId, RelationDef>,
+    &'a BTreeMap<PolicyId, PolicyDef>,
+);
+
+/// The relations of `plan` whose rows the store cannot check. It checks a row
+/// with the declarations of the plans that it retains, so a relation stays here
+/// when a version of the branch ends such a declaration.
+fn contextual(store: &Store, plan: &ExecutablePlan) -> HostResult<BTreeSet<RelationId>> {
+    let retained = store.retained_declarations()?;
+    let lineage = plan.header.lineage;
+    let retained = retained.plans.iter().filter(|p| p.lineage == lineage);
+    let declared = retained
+        .map(|p| (&p.relations, &p.policies))
+        .chain([(&plan.relations, &plan.policies)])
+        .collect::<Vec<_>>();
+    let relations = plan.relations.keys().copied();
+    Ok(relations
+        .filter(|&relation| declared.iter().any(|&d| is_contextual(d, relation)))
+        .collect())
 }
 
-pub(super) fn extract(plan: &ExecutablePlan, overlay: &mut EventOverlay) -> Vec<Edit> {
+fn is_contextual((relations, policies): Declared<'_>, relation: RelationId) -> bool {
+    let Some(def) = relations.get(&relation) else {
+        return false;
+    };
+    let p = &def.policies;
+    let row = [p.declared_floor, p.existence, p.write_ceiling];
+    let fields = def.fields.values().flat_map(|f| [f.floor, f.write_ceiling]);
+    p.authorized_writers.is_some()
+        || (def.fields.values()).any(|f| f.ty.requires_integrity.is_some())
+        || (row.into_iter().chain(fields).flatten())
+            .any(|id| !policies.get(&id).is_some_and(is_checkable))
+}
+
+/// Takes the rows for the directory's branch log out of what an event wrote. A
+/// row that the log already has stays there, because it can have a field that no
+/// plan of the store declares.
+pub(super) fn extract(
+    store: &Store,
+    plan: &ExecutablePlan,
+    logged: &Edits,
+    overlay: &mut EventOverlay,
+) -> HostResult<Vec<Edit>> {
+    let contextual = contextual(store, plan)?;
+    let stays = |key: RelationKey, id| {
+        contextual.contains(&key.relation)
+            || logged.0.contains_key(&(key.relation.0, id, key.lineage.0))
+    };
     let mut edits = vec![];
     for (key, row) in overlay
         .upserts
-        .extract_if(.., |(key, _)| contextual(plan, key.relation))
+        .extract_if(.., |(key, row)| stays(*key, row.id))
     {
         let header = RowHeader {
             partition: row.partition,
@@ -70,10 +105,7 @@ pub(super) fn extract(plan: &ExecutablePlan, overlay: &mut EventOverlay) -> Vec<
             }),
         });
     }
-    for (key, id) in overlay
-        .deletes
-        .extract_if(.., |(key, _)| contextual(plan, key.relation))
-    {
+    for (key, id) in overlay.deletes.extract_if(.., |(key, id)| stays(*key, *id)) {
         edits.push(Edit {
             lineage: key.lineage.0,
             relation: key.relation.0,
@@ -81,149 +113,158 @@ pub(super) fn extract(plan: &ExecutablePlan, overlay: &mut EventOverlay) -> Vec<
             value: None,
         });
     }
-    edits
+    Ok(edits)
 }
 
-pub(super) type Rows = BTreeMap<(RelationKey, [u8; 32]), Row>;
+/// The rows whose last write is in the directory's branch log. A version that is
+/// saved on the branch can make a relation contextual, so the last event that
+/// wrote a row decides where its value is, and not the version.
+#[derive(Default)]
+pub(in crate::directory) struct Edits(BTreeMap<(u32, [u8; 32], [u8; 32]), Written>);
 
-pub(super) fn resolve(
+struct Written {
+    value: Option<Payload>,
+    /// The log also has a removal of the row before this value, so the value
+    /// has nothing in common with the row in the store.
+    replaces: bool,
+}
+
+impl Edits {
+    /// Adds what one event wrote to the log.
+    pub fn add(&mut self, edits: Vec<Edit>) {
+        for edit in edits {
+            let key = (edit.relation, edit.id, edit.lineage);
+            let before = self.0.get(&key);
+            let written = Written {
+                value: edit.value,
+                replaces: before.is_some_and(|b| b.replaces || b.value.is_none()),
+            };
+            self.0.insert(key, written);
+        }
+    }
+
+    /// Forgets the rows that one event wrote to the store.
+    pub fn supersede(&mut self, stored: &[super::super::branch::Candidate]) {
+        for &(_, relation, id) in stored {
+            let lineages = (relation, id, [0; 32])..=(relation, id, [255; 32]);
+            let keys: Vec<_> = self.0.range(lineages).map(|(key, _)| *key).collect();
+            for key in keys {
+                self.0.remove(&key);
+            }
+        }
+    }
+
+    /// The rows of a lineage that have a value in the log, with their owners.
+    pub fn owned(
+        &self,
+        lineage: LineageId,
+    ) -> impl Iterator<Item = ([u8; 32], RelationId, [u8; 32])> {
+        self.0.iter().filter_map(move |(key, written)| {
+            let value = written.value.as_ref().filter(|_| key.2 == lineage.0)?;
+            Some((value.header.owner, RelationId(key.0), key.1))
+        })
+    }
+
+    /// The row that the log has, or `None` if the store has the last write.
+    /// `before` is the row of the store.
+    fn row(&self, key: RelationKey, id: [u8; 32], before: Option<&Row>) -> Option<Option<Row>> {
+        let written = self.0.get(&(key.relation.0, id, key.lineage.0))?;
+        let before = before.filter(|_| !written.replaces);
+        Some(written.value.as_ref().map(|value| {
+            let h = &value.header;
+            Row {
+                id,
+                owner: h.owner,
+                partition: h.partition,
+                issuer: h.issuer,
+                labels: h.labels,
+                expiry: h.expiry,
+                version: h.version,
+                occurrence: h.occurrence.clone(),
+                fields: value.fields.clone(),
+                field_labels: value.labels.clone(),
+                reference_labels: before
+                    .map(|r| r.reference_labels.clone())
+                    .unwrap_or_default(),
+                visibility: before.map(|r| r.visibility.clone()).unwrap_or_default(),
+            }
+        }))
+    }
+}
+
+/// The rows of a branch that the store cannot give, because it has no such value
+/// or cannot check it.
+#[derive(Default)]
+pub(super) struct Rows {
+    relations: BTreeSet<RelationKey>,
+    rows: BTreeMap<(RelationKey, [u8; 32]), Option<Row>>,
+}
+
+impl Rows {
+    /// Returns the row, or `None` if the store has to give it.
+    pub fn get(&self, key: RelationKey, id: [u8; 32]) -> Option<Option<&Row>> {
+        match self.rows.get(&(key, id)) {
+            Some(row) => Some(row.as_ref()),
+            None => self.relations.contains(&key).then_some(None),
+        }
+    }
+
+    pub fn remove(&mut self, key: RelationKey, id: [u8; 32]) -> Option<Row> {
+        self.rows.remove(&(key, id)).flatten()
+    }
+
+    pub fn insert(&mut self, key: RelationKey, row: Row) {
+        self.rows.insert((key, row.id), Some(row));
+    }
+}
+
+/// Reads the rows of `keys` on a branch and gives each to `collect`. As on the
+/// main line, the projection withholds what the person may not read, and a value
+/// without evidence is withheld only from what asks for the evidence. Returns
+/// the rows that a later read cannot take from the store.
+pub(super) fn read(
+    store: &Store,
     branch: &Branch,
-    actor: commonfabric_core_store::events::PrincipalId,
     installed: &InstancePlan,
-    store: &LabelStore,
-    mut base: RebuiltState,
+    labels: &LabelStore,
+    reader: &mut BranchReader<'_, '_>,
+    keys: impl IntoIterator<Item = (RelationKey, [u8; 32])>,
+    mut collect: impl FnMut(RelationKey, Row),
 ) -> Option<Rows> {
     let plan = &installed.plan;
     let (_, image) = installed.branch.as_ref()?;
-    let relations = plan
-        .relations
-        .iter()
-        .filter_map(|(&id, d)| (d.scope != Scope::PerSession && contextual(plan, id)).then_some(id))
-        .collect::<BTreeSet<_>>();
-    if relations.is_empty() {
-        return Some(Default::default());
-    }
     let lineage = plan.header.lineage;
-    // An overlay must not mask a tightening or a different live declaration.
-    for (&id, def) in &plan.policies {
-        if branch.overrides().contains_key(&(lineage, id))
-            || store
-                .policies()
-                .get(&(lineage, id))
-                .is_some_and(|p| p != def)
-        {
-            return None;
+    // The labels of a row do not have what a later declaration of the space
+    // asks for, so the store checks each row then.
+    let changed = branch.overrides().keys().any(|key| key.0 == lineage)
+        || (labels.policies().iter())
+            .any(|(key, def)| key.0 == lineage && plan.policies.get(&key.1) != Some(def));
+    let contextual = contextual(store, plan).ok()?;
+    let mut rows = Rows::default();
+    for (&relation, def) in &plan.relations {
+        if def.scope != Scope::PerSession && contextual.contains(&relation) {
+            rows.relations.insert(RelationKey { lineage, relation });
         }
     }
-    for edit in image.edits.iter().filter(|e| e.lineage == lineage.0) {
-        let key = RelationKey {
-            lineage,
-            relation: RelationId(edit.relation),
-        };
-        if !relations.contains(&key.relation) {
-            return None;
-        }
-        let rows = base.entry(key).or_default();
-        let old = rows.remove(&edit.id);
-        if let Some(Payload {
-            header: h,
-            fields,
-            labels: field_labels,
-        }) = &edit.value
-        {
-            rows.insert(
-                edit.id,
-                Row {
-                    id: edit.id,
-                    owner: h.owner,
-                    partition: h.partition,
-                    issuer: h.issuer,
-                    labels: h.labels,
-                    expiry: h.expiry,
-                    version: h.version,
-                    occurrence: h.occurrence.clone(),
-                    fields: fields.clone(),
-                    field_labels: field_labels.clone(),
-                    reference_labels: old
-                        .as_ref()
-                        .map(|r| r.reference_labels.clone())
-                        .unwrap_or_default(),
-                    visibility: old.map(|r| r.visibility).unwrap_or_default(),
-                },
-            );
-        }
-    }
-    let clearance = crate::describe::clearance(actor, store);
-    let mut result = Rows::new();
-    for (key, rows) in base {
-        if !relations.contains(&key.relation) {
+    for (key, id) in keys {
+        let stored = reader.stored(key, &id);
+        let logged = image.edits.row(key, id, stored);
+        let elsewhere = logged.is_some();
+        let Some(row) = logged.unwrap_or_else(|| stored.cloned()) else {
+            if elsewhere {
+                rows.rows.insert((key, id), None);
+            }
             continue;
+        };
+        if changed {
+            reader.check(key, &row).ok()?;
         }
-        let def = &plan.relations[&key.relation];
-        let p = &def.policies;
-        if p.existence.is_some()
-            || p.declared_floor.is_some()
-            || p.write_ceiling.is_some()
-            || p.authorship.is_some()
-            || p.represented_principal.is_some()
-        {
-            return None;
+        if elsewhere || rows.relations.contains(&key) {
+            rows.insert(key, row.clone());
         }
-        for row in rows.into_values() {
-            if def.scope == Scope::PerUser
-                && row.owner != actor.0
-                && installed.ui.as_ref()?.configured()
-            {
-                continue;
-            }
-            let l = row.labels;
-            for class in [l.declared, l.derived, l.integrity, l.existence, l.link]
-                .into_iter()
-                .chain(row.field_labels.values().copied())
-                .chain(
-                    row.reference_labels
-                        .values()
-                        .flat_map(|l| [l.link, l.supplier, l.requirement]),
-                )
-                .chain(row.visibility.values().copied())
-            {
-                if !clearance.allows(store.dictionary().resolve(store.label(class)?).ok()?) {
-                    return None;
-                }
-            }
-            for (field, column) in &def.fields {
-                for id in [
-                    column.floor,
-                    column.write_ceiling,
-                    column.ty.requires_integrity,
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    let rule = &plan.policies[&id];
-                    if !rule.confidentiality.clauses.is_empty() {
-                        return None;
-                    }
-                    if rule.integrity != IntegrityExpr::None && row.fields.contains_key(&field.0) {
-                        let mut floor = vec![];
-                        bindings::integrity(&rule.integrity, &did(&actor.0), &mut floor)?;
-                        let evidence = store
-                            .class_shape(*row.field_labels.get(&field.0).unwrap_or(&l.derived))?
-                            .integrity();
-                        if !commonfabric_core_kernel::integrity_satisfies_floor(
-                            evidence,
-                            &floor,
-                            &Default::default(),
-                        ) {
-                            return None;
-                        }
-                    }
-                }
-            }
-            result.insert((key, row.id), row);
-        }
+        collect(key, row);
     }
-    Some(result)
+    Some(rows)
 }
 
 /// A fresh fork has no shadowed rows. Check the retained declarations once
@@ -276,4 +317,93 @@ pub(super) fn public_base(
         }
     }
     Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: RelationKey = RelationKey {
+        lineage: LineageId([1; 32]),
+        relation: RelationId(2),
+    };
+    const ID: [u8; 32] = [3; 32];
+
+    fn row(text: &str) -> Row {
+        Row {
+            id: ID,
+            partition: 0,
+            owner: [4; 32],
+            issuer: None,
+            labels: Default::default(),
+            expiry: None,
+            version: 1,
+            occurrence: None,
+            fields: [(0, Value::Text(text.into()))].into(),
+            field_labels: Default::default(),
+            reference_labels: Default::default(),
+            visibility: [(commonfabric_core_store::schema::Index::Owner, 7)].into(),
+        }
+    }
+
+    fn write(text: Option<&str>) -> Vec<Edit> {
+        let value = text.map(|text| {
+            let row = row(text);
+            Payload {
+                header: RowHeader {
+                    partition: row.partition,
+                    owner: row.owner,
+                    issuer: row.issuer,
+                    labels: row.labels,
+                    expiry: row.expiry,
+                    version: row.version,
+                    occurrence: row.occurrence,
+                },
+                fields: row.fields,
+                labels: row.field_labels,
+            }
+        });
+        vec![Edit {
+            lineage: KEY.lineage.0,
+            relation: KEY.relation.0,
+            id: ID,
+            value,
+        }]
+    }
+
+    /// An earlier server also moved a row from the log to the store.
+    #[test]
+    fn a_row_is_where_the_last_event_wrote_it() {
+        let stored = row("in the store");
+        let mut edits = Edits::default();
+        assert_eq!(edits.row(KEY, ID, Some(&stored)), None);
+
+        edits.add(write(Some("in the log")));
+        let logged = edits.row(KEY, ID, Some(&stored)).unwrap().unwrap();
+        assert_eq!(logged, row("in the log"));
+        assert_eq!(edits.owned(KEY.lineage).count(), 1);
+        assert_eq!(edits.owned(LineageId([9; 32])).count(), 0);
+
+        edits.supersede(&[([4; 32], 5, ID)]);
+        assert!(edits.row(KEY, ID, Some(&stored)).is_some());
+        edits.supersede(&[([4; 32], KEY.relation.0, ID)]);
+        assert_eq!(edits.row(KEY, ID, Some(&stored)), None);
+    }
+
+    /// A row that the log removed has nothing in common with a later one.
+    #[test]
+    fn a_new_row_keeps_nothing_of_a_removed_one() {
+        let stored = row("in the store");
+        let mut edits = Edits::default();
+        edits.add(write(None));
+        assert_eq!(edits.row(KEY, ID, Some(&stored)), Some(None));
+        assert_eq!(edits.owned(KEY.lineage).count(), 0);
+
+        for text in ["new", "newer"] {
+            edits.add(write(Some(text)));
+            let new = edits.row(KEY, ID, Some(&stored)).unwrap().unwrap();
+            assert_eq!(new.fields, row(text).fields);
+            assert!(new.visibility.is_empty());
+        }
+    }
 }

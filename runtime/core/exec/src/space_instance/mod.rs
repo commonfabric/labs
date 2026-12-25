@@ -215,6 +215,15 @@ impl SpaceInstance {
         }))
     }
 
+    /// Lends the writer for row work, as [`Self::pause_rows`] does, while the
+    /// merge of a branch holds the space.
+    pub fn row_writer(&mut self) -> Result<&mut Store> {
+        if self.fenced {
+            return Err(Error::CommitOutcomeIndeterminate);
+        }
+        Ok(&mut self.store)
+    }
+
     /// Releases the writer for parking or other exclusive host operations.
     /// Membership writes must go through the space instance for its lifetime.
     pub fn into_store(self) -> Result<Store> {

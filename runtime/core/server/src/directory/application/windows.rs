@@ -120,7 +120,13 @@ impl DirectoryWindows<'_> {
                 Some(&offer) => offer,
                 None => {
                     let mut reader = live.reader.borrow_mut();
-                    let offer = Offer::read(&mut reader, live, None, &wish.name)?;
+                    let offer = Offer::read(
+                        &mut reader,
+                        &live.core,
+                        &live.application.plans,
+                        None,
+                        &wish.name,
+                    )?;
                     self.windows.offers.insert(wish.name.clone(), offer);
                     offer
                 }

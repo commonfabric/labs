@@ -466,7 +466,7 @@ impl Execution<'_> {
         let Some(to) = self.foreign_instance(known, handle) else {
             return Ok(None);
         };
-        if self.core.is_some_and(|core| core.space_id() == to.space) {
+        if self.core.space_id() == to.space {
             return Ok(None);
         }
         // A branch, a rule and an edit in the same event do not have a way to

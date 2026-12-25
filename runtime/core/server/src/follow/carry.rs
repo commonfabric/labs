@@ -39,7 +39,7 @@ fn mapped(
 }
 
 pub(in crate::directory) fn permits(
-    core: Option<&SpaceInstance>,
+    core: &SpaceInstance,
     session: &Verified,
     plan: &ExecutablePlan,
     verb: VerbId,
@@ -51,13 +51,11 @@ pub(in crate::directory) fn permits(
         })
     };
     allows(plan, verb)
-        || core
-            .and_then(|c| mapped(c, plan.header.lineage))
-            .is_some_and(|(_, old, map)| {
-                map.verbs
-                    .iter()
-                    .any(|&(from, to)| to == verb.0 && allows(&old, VerbId(from)))
-            })
+        || mapped(core, plan.header.lineage).is_some_and(|(_, old, map)| {
+            map.verbs
+                .iter()
+                .any(|&(from, to)| to == verb.0 && allows(&old, VerbId(from)))
+        })
 }
 
 pub(in crate::directory) fn sink<'a>(

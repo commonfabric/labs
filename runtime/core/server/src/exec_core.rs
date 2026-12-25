@@ -3051,7 +3051,7 @@ impl Bindings for BrowserBindings {
                         actor,
                         client::supplied_label(subject(actor)).integrity.first(),
                     ),
-                    Some(read.store()),
+                    read.store(),
                     &mut labels,
                 )
                 .is_none()

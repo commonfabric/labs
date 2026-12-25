@@ -517,12 +517,26 @@ anything in this section.
   claim.
 - **LIFE-21.** A _branch_ is a copy-on-write overlay over a position, with
   its own log. A read on a branch sees the base at that position and the
-  overlay. Its effects are recorded and do not send.
+  overlay. The overlay has a row as the last event of the branch that wrote it
+  left it. That stays so if a version saved on the branch changes the
+  declarations of the row's relation, or if the main line writes the row later.
+  Its effects are recorded and do not send.
+  If a branch cannot take what an event wrote, the branch records the event as
+  refused, and the space goes on. A merge runs it again, as it does every event
+  of the branch (LIFE-23).
 - **LIFE-22.** A branch consults the live grants and revocations. A change
   to declared policy made on a branch stays on the branch until a merge.
 - **LIFE-23.** A merge replays the branch's events on the main line through
   the ordinary commit path, in order. Each may be refused, and the merge
-  reports each outcome. Row states are never merged.
+  reports each outcome. Row states are never merged. An event reads what its
+  press reads on the main line: the rows of the page, the members of the
+  space, the creator of the instance, and a file while its upload is valid.
+  It has the access of the person who pressed, and not what somebody else's
+  session that merges was lent. A field that belongs to a session has the
+  value that the press recorded, or its default. A merge has no evidence of a
+  reviewed press, so it refuses a verb that needs one, whether a field or the
+  deployment asks for it. It creates no card, sends nothing to another
+  instance, and reads no export of another instance.
 - **LIFE-24.** A recovery is an input authorized by the space's owner. It
   writes rows back to their values at an earlier position, leaves out rows
   whose expiry has passed, and leaves the plane of grants and revocations

@@ -1907,8 +1907,8 @@ fn rehearsals_use_retained_rows_private_effects_and_replay_only_inputs() {
     let report = s
         .merge_branch(session(OTHER), id, 111, |replay| match replay {
             Replay::Apply(..) => panic!("Unexpected release"),
-            Replay::Event(store, event) => {
-                assert_eq!(main_value(store), Value::Int(20));
+            Replay::Event(space, event) => {
+                assert_eq!(main_value(space.store()), Value::Int(20));
                 assert_eq!(event.target, b"edit");
                 Ok(EventOutcome::Refused(RefusalReason::class(
                     ReasonClass::Guard,

@@ -1256,8 +1256,9 @@ const seed=handler<void,State>((_,s)=>{
     for (const key of ["a","b"]) s.items.push({key,note:key});
 });
 const total=handler<void,Pick<State,"items">>((_,s)=>s.items.filter(r=>r.key==="a").length);
+const found=handler<void,Pick<State,"items">>((_,s)=>s.items.filter(r=>r.note==="b").length);
 export const List=pattern((s:PatternState<State>)=>({
-    seed:seed(s), total:total(s), count:s.count, matches:s.items.filter(r=>r.key==="a")
+    seed:seed(s), total:total(s), found:found(s), count:s.count, matches:s.items.filter(r=>r.key==="a")
 }));
 "#;
     let (frame, lock, target) = install_instance(
@@ -1300,11 +1301,22 @@ export const List=pattern((s:PatternState<State>)=>({
             row.field_labels
                 .insert(lock.fields[&number].active["note"], class);
             row.expiry = expiry.map(|t| TimestampSecs(t as i64));
-            tx.upsert_row(relation, &row)?;
             Ok(class)
         })
         .unwrap();
     assert_eq!(labels.label(class).is_none(), expiry.is_some());
+    // An index has the labels of the fields that it holds, as after an event.
+    let plans = store.retained_plans().unwrap();
+    let plan = plans.iter().find(|p| p.header.lineage == relation.lineage);
+    let def = &plan.unwrap().relations[&relation.relation];
+    for index in row.visibility.keys().copied().collect::<Vec<_>>() {
+        let label = row.index_label(def, index, |id| labels.class_shape(id));
+        let class = labels.find_class(&label.unwrap()).unwrap();
+        row.visibility.insert(index, class);
+    }
+    labels
+        .write(&mut store, |tx| tx.upsert_row(relation, &row))
+        .unwrap();
     (app, view)
 }
 
@@ -1380,6 +1392,48 @@ async fn t_view_26_home_grant_checks_clearance_on_unloaded_fields() {
             ..
         })
     ));
+    server.stop().await;
+}
+
+/// A press reads the space as the session's views do: also what only the person
+/// may read who lent the session their access.
+#[tokio::test]
+async fn a_press_reads_what_the_session_may_read_for_a_person() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = indexed_with_unmatched_note(dir.path(), private(), None).await;
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let found = unit_event(&mut owner, app, "found", 8).await;
+    let press = |n: u8| EventMessage {
+        client_event_id: vec![n; 32],
+        ..found.clone()
+    };
+    let one = Value::Number(1f64.to_bits());
+    assert_eq!(result(&invoke(&mut owner, press(8)).await), &one);
+    // Person 2 can write to the space, but the note is private to person 1.
+    let frame = invoke(&mut server.connect(2).await, press(9)).await;
+    assert!(
+        matches!(receipt(&frame).disposition, Disposition::Undisclosed),
+        "{frame:?}"
+    );
+    let session = read_session(&server, &mut owner, 10, false).await;
+    let event = ClientMessage::Event(press(10)).encode().unwrap();
+    let reply = multiplex::routed(&mut owner, session, event).await;
+    let frame = FrameMessage::decode_batch(&reply).unwrap().0;
+    // The handler read the note. That its result is withheld is a known fault: the
+    // session may read it (IDENT-24, CALL-17), but the receipt filter asks for a
+    // grant that also covers the person's Home.
+    // TODO(read-grants): Expect `one` here once the filter asks for the grant's own scope.
+    assert!(
+        matches!(
+            receipt(&frame).disposition,
+            Disposition::Committed {
+                result: Shown::Withheld,
+                ..
+            }
+        ),
+        "{frame:?}"
+    );
     server.stop().await;
 }
 

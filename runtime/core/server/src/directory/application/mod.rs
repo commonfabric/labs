@@ -12,7 +12,7 @@ pub(crate) use demand::{Missing, Requests};
 pub(crate) mod inputs;
 mod layout;
 mod pattern;
-pub(super) use context::Edit;
+pub(super) use context::Edits;
 mod event;
 pub(super) use event::calls::{Answer, Delivered, Delivery};
 pub(crate) mod exports;
@@ -590,8 +590,6 @@ pub(crate) fn owner(instance: [u8; 32], principal: [u8; 32], scope: Scope) -> [u
     }
 }
 
-/// During merge the sequencer owns the main writer. Only branch reads
-/// need the space journal in addition to the current committed snapshot.
 struct Execution<'a> {
     // Gesture evidence belongs to the admission even when the handler refuses.
     render_slice: std::cell::Cell<Option<Vec<u8>>>,
@@ -602,11 +600,37 @@ struct Execution<'a> {
     windows: Option<&'a std::collections::BTreeSet<RelationId>>,
     capture: Option<Capture>,
     request: Option<crate::connectors::RequestWrite>,
+    /// The merge of a branch runs without the subscribers, the engine and
+    /// the turn of a loaded space.
     live: Option<&'a Live>,
-    core: Option<&'a commonfabric_core_exec::space_instance::SpaceInstance>,
+    core: &'a commonfabric_core_exec::space_instance::SpaceInstance,
     reader: &'a std::cell::RefCell<commonfabric_core_store::binding::Reader>,
     application: &'a Worker,
     generation: u64,
+}
+
+/// The audiences that the policies of a plan name for this person and that the store
+/// has no class for. Every projection for the person looks for all of them.
+fn unregistered_audiences(
+    plan: &ExecutablePlan,
+    bindings: &BTreeMap<InputId, Binding>,
+    actor: commonfabric_core_store::events::PrincipalId,
+    labels: &LabelStore,
+) -> HostResult<Vec<commonfabric_core_kernel::Label>> {
+    let mut missing = Vec::new();
+    let Some(roles) = inputs::roles(plan, bindings, Some(labels)) else {
+        return Ok(missing);
+    };
+    let name = did(&actor.0);
+    for def in plan.policies.values() {
+        let Ok(label) = crate::exec_core::audience(def, &name, &roles) else {
+            continue;
+        };
+        if labels.find_class(&label.clone().try_into()?).is_none() {
+            missing.push(label);
+        }
+    }
+    Ok(missing)
 }
 
 impl Live {
@@ -654,8 +678,8 @@ impl Live {
         self.prepare_actor(actor, instance, &plan, settings)
     }
 
-    /// Internal events also need the principal-dependent policy classes
-    /// when no viewer has opened the destination instance.
+    /// Registers the audiences that a projection for `actor` needs. Nobody may have
+    /// opened a page of the instance yet.
     fn prepare_actor(
         mut self,
         actor: commonfabric_core_store::events::PrincipalId,
@@ -663,27 +687,11 @@ impl Live {
         plan: &InstancePlan,
         settings: &CreationPolicy,
     ) -> HostResult<Self> {
-        let name = did(&actor.0);
         if plan.plan.policies.is_empty() {
             return Ok(self);
         }
-        let bindings = self
-            .reader
-            .borrow_mut()
-            .read(|s| s.bindings(Id::from_bytes(instance)))?;
         let mut labels = LabelStore::open(self.core.store())?;
-        let Some(roles) = inputs::roles(&plan.plan, &bindings, Some(&labels)) else {
-            return Ok(self);
-        };
-        let mut missing = Vec::new();
-        for def in plan.plan.policies.values() {
-            let Ok(label) = crate::exec_core::audience(def, &name, &roles) else {
-                continue;
-            };
-            if labels.find_class(&label.clone().try_into()?).is_none() {
-                missing.push(label);
-            }
-        }
+        let missing = self.missing_audiences(actor, instance, plan, &labels)?;
         if !missing.is_empty() {
             let mut store = self.core.into_store()?;
             labels.write(&mut store, |tx| {
@@ -702,6 +710,29 @@ impl Live {
             settings.configure(&mut self.core);
         }
         Ok(self)
+    }
+
+    /// The [`unregistered_audiences`] of an instance, with the bindings that `plan` reads.
+    fn missing_audiences(
+        &self,
+        actor: commonfabric_core_store::events::PrincipalId,
+        instance: [u8; 32],
+        plan: &InstancePlan,
+        labels: &LabelStore,
+    ) -> HostResult<Vec<commonfabric_core_kernel::Label>> {
+        if plan.plan.policies.is_empty() {
+            return Ok(vec![]);
+        }
+        let id = Id::from_bytes(instance);
+        let bindings = match &plan.branch {
+            // The projection reports that these bindings cannot be read.
+            Some((view, _)) => match self.core.bindings_at(actor, id, view.base_batch) {
+                Ok(bindings) => bindings,
+                Err(_) => return Ok(vec![]),
+            },
+            None => self.reader.borrow_mut().read(|s| s.bindings(id))?,
+        };
+        unregistered_audiences(&plan.plan, &bindings, actor, labels)
     }
 
     /// Reserves application ingress under the exclusive space turn when the
@@ -725,7 +756,7 @@ impl Live {
             capture: None,
             request: None,
             live: Some(self),
-            core: Some(&self.core),
+            core: &self.core,
             reader: &self.reader,
             application: &self.application,
             generation: self.generation,
@@ -792,15 +823,15 @@ impl Offer {
     /// hold a root that is gone from the main line.
     fn read(
         reader: &mut commonfabric_core_store::binding::Reader,
-        live: &Live,
+        core: &commonfabric_core_exec::space_instance::SpaceInstance,
+        plans: &SpacePlans,
         branch: Option<&(
             commonfabric_core_exec::space_instance::BranchView,
             super::branch::Image,
         )>,
         name: &Text,
     ) -> Option<Self> {
-        let core = &live.core;
-        let gone = |id| branch.is_some_and(|(view, image)| !image.holds(live, view, id));
+        let gone = |id| branch.is_some_and(|(view, image)| !image.holds(core, view, id));
         let Some(root) = reader.read(|s| s.root_instance()).ok()? else {
             let absent =
                 branch.is_none() || !core.root_made() || core.made_root().is_some_and(gone);
@@ -824,7 +855,6 @@ impl Offer {
                 (hash, version.executable.clone().or_else(stored))
             }
         };
-        let plans = &live.application.plans;
         let plan = bytes.and_then(|bytes| plans.declared(core.store(), hash, &bytes));
         if plans.refusal(hash).is_some() {
             // To its readers a root that does not run is as if removed (LIFE-98).
@@ -880,16 +910,19 @@ impl Execution<'_> {
         let count = &self.application.projections;
         count.set(count.get() + 1);
         let plan = &installed.plan;
-        let delegated = peer.filter(|_| installed.branch.is_none()).and_then(|p| {
-            let core = self.core?;
-            let person = p.verified.reader(&core.space_id())?;
-            (core.role(person)?.can_read()
-                && p.verified
-                    .admits_read_space(&commonfabric_core_exec::roles::SpaceRoles::new(
-                        core.store().members(),
-                    )))
-            .then_some(person)
-        });
+        // The session that merges a branch can belong to another owner than its
+        // events. What that session may read does not count for them.
+        let delegated = peer
+            .filter(|p| installed.branch.is_none() && p.session.principal == actor)
+            .and_then(|p| {
+                let core = &self.core;
+                let person = p.verified.reader(&core.space_id())?;
+                (core.role(person)?.can_read()
+                    && p.verified.admits_read_space(
+                        &commonfabric_core_exec::roles::SpaceRoles::new(core.store().members()),
+                    ))
+                .then_some(person)
+            });
         let principal = actor.0;
         let partition = u32::from_le_bytes(principal[..4].try_into().ok()?).max(1);
         let mut reader = self.reader.borrow_mut();
@@ -902,16 +935,15 @@ impl Execution<'_> {
         let time = reader.snapshot_time().unwrap_or_else(|| now() / 1000);
         // Headless verbs address the same storage as the mounted template.
         // Looking up its bindings here does not give the verb UI evidence.
-        let root = if installed.ui.is_none()
-            && installed.branch.is_none()
-            && let Some(core) = self.core
-        {
-            Some(Ui::load(core.store(), plan, installed.hash, instance)?).filter(Ui::configured)
+        let root = if installed.ui.is_none() {
+            let store = self.core.store();
+            Some(Ui::load(store, plan, installed.hash, instance)?).filter(Ui::configured)
         } else {
             None
         };
         let ui = installed.ui.as_ref().or(root.as_ref());
         let configured = ui.is_some_and(Ui::configured);
+        let mut branch_ui = None;
         let other_owners = if configured {
             reader
                 .read(|s| s.instance_owners(plan.header.lineage))
@@ -1106,7 +1138,7 @@ impl Execution<'_> {
         let mut borrowed = std::collections::BTreeSet::new();
         let mut member_branch = None;
         let mut branch_keys = None;
-        let mut contextual = context::Rows::new();
+        let mut contextual = context::Rows::default();
         let mut append_positions = BTreeMap::new();
         let mut seeks = BTreeMap::new();
         let mut pending_windows = Vec::new();
@@ -1131,51 +1163,62 @@ impl Execution<'_> {
             for (key, rows) in &mut base {
                 rows.retain(|_, row| owns(key.relation, row.owner));
             }
-            let core = self.core?;
+            let core = self.core;
             let branch =
                 commonfabric_core_store::history::Branch::open(core.store(), actor, view.branch_id)
                     .ok()?;
-            if installed.ui.is_some() {
-                context::public_base(&branch, core.store(), plan, &mut base, |k, r| {
-                    collect(k, r.into())
-                })?;
-            }
+            context::public_base(&branch, core.store(), plan, &mut base, |k, r| {
+                collect(k, r.into())
+            })?;
             let mut keys = base
                 .iter()
                 .flat_map(|(&key, rows)| rows.keys().map(move |&id| (key, id)))
                 .collect::<std::collections::BTreeSet<_>>();
-            if installed.ui.is_some() {
-                contextual = context::resolve(&branch, actor, installed, &store, base)?;
-                for (&(key, _), row) in &contextual {
-                    collect(key, row.clone().into());
-                }
-            }
-            keys.extend(image.candidates.iter().filter_map(|&(owner, number, id)| {
-                let relation = RelationId(number);
-                (plan.relations.contains_key(&relation) && owns(relation, owner)).then_some((
-                    RelationKey {
-                        lineage: plan.header.lineage,
-                        relation,
-                    },
-                    id,
-                ))
-            }));
+            let lineage = plan.header.lineage;
+            let candidates = image.candidates.iter();
+            let candidates = candidates.map(|&(owner, number, id)| (owner, RelationId(number), id));
+            let written = candidates.chain(image.edits.owned(lineage));
+            keys.extend(
+                written
+                    .filter(|&(owner, relation, _)| {
+                        plan.relations.contains_key(&relation) && owns(relation, owner)
+                    })
+                    .map(|(_, relation, id)| (RelationKey { lineage, relation }, id)),
+            );
             branch_keys = Some(keys.clone());
-            if installed.ui.is_some() {
-                keys.retain(|(key, _)| !context::contextual(plan, key.relation));
-            }
             let clearance = crate::describe::clearance_at(actor, &store, time);
             let mut reader = branch.reader(core.store(), actor, &clearance).ok()?;
-            for (key, id) in keys {
-                if let Some(row) = reader.get(key, &id).ok()? {
-                    collect(key, row.clone().into());
-                }
-            }
+            contextual = context::read(
+                core.store(),
+                &branch,
+                installed,
+                &store,
+                &mut reader,
+                keys,
+                |key, row| collect(key, row.into()),
+            )?;
             let bindings = core
                 .bindings_at(actor, Id::from_bytes(instance), view.base_batch)
                 .ok()?;
             if configured && inputs::member_input(plan).is_some() {
                 member_branch = Some(branch);
+            }
+            // The installation describes the plan of the main line. The branch or a
+            // later save can have another one (LIFE-21).
+            if configured
+                && core.store().active_plan(plan.header.lineage).ok()? != Some(installed.hash)
+                && let Some(lock) = &installed.lock
+            {
+                let lock = PlanLock::parse(std::str::from_utf8(lock).ok()?).ok()?;
+                let id = Id::from_bytes(instance);
+                let inputs = crate::exec_core::install::branch_columns(
+                    core.store(),
+                    plan,
+                    &lock,
+                    id,
+                    &bindings,
+                );
+                branch_ui = Some(Ui::with_inputs(inputs.ok()?));
             }
             let position = view.event_count as u64;
             (
@@ -1268,13 +1311,11 @@ impl Execution<'_> {
                         };
                         // A release can introduce a relation before it has any rows.
                         if !relations.contains(&key)
-                            && self.core.is_some_and(|core| {
-                                commonfabric_core_exec::space_instance::following::release_bytes(
-                                    core.store(),
-                                    installed.hash,
-                                )
-                                .is_ok_and(|r| r.is_some())
-                            })
+                            && commonfabric_core_exec::space_instance::following::release_bytes(
+                                self.core.store(),
+                                installed.hash,
+                            )
+                            .is_ok_and(|r| r.is_some())
                         {
                             continue;
                         }
@@ -1284,7 +1325,7 @@ impl Execution<'_> {
                             relation,
                             &mut bindings,
                             Some(&store),
-                            |source| self.core.is_some_and(|c| c.live_instance(source)),
+                            |source| self.core.live_instance(source),
                         )?;
                         if let Some(id) = collection {
                             dependencies.insert(id);
@@ -1362,10 +1403,8 @@ impl Execution<'_> {
                                 // free position. Rows that have no position,
                                 // or that expire, are loaded to find it.
                                 let owner = owner(instance, principal, def.scope);
-                                let kept = self.core.and_then(|core| {
-                                    let sequencing = &self.application.sequencing;
-                                    sequencing.position(core.store(), key, owner)
-                                });
+                                let sequencing = &self.application.sequencing;
+                                let kept = sequencing.position(self.core.store(), key, owner);
                                 let partition = if def.scope == Scope::PerSpace {
                                     0
                                 } else {
@@ -1415,7 +1454,7 @@ impl Execution<'_> {
                 },
             )
         };
-        let mut viewer_role = self.core.and_then(|c| c.role(actor));
+        let mut viewer_role = self.core.role(actor);
         // A reference shows the role its session may use in the other space.
         if let (Some(Capture::Provider), Some(peer)) = (&self.capture, peer) {
             viewer_role = viewer_role.map(|role| role.min(peer.verified.cap()));
@@ -1444,7 +1483,7 @@ impl Execution<'_> {
                 }
                 policy.viewer_role = Some(role);
             }
-            let members = prior.unwrap_or(self.core?.store().members());
+            let members = prior.unwrap_or(self.core.store().members());
             if plan.reads_space_members() {
                 policy.space_members = members.snapshot()?.into_iter().map(Into::into).collect();
             } else {
@@ -1542,7 +1581,7 @@ impl Execution<'_> {
         }
         if uses_roles {
             inputs::bind_roster(plan, &roles, &mut policy, &store, actor)?;
-        } else if let Some(ui) = ui {
+        } else if let Some(ui) = branch_ui.as_ref().or(ui) {
             ui.bind(plan, &mut policy, &store, actor)?;
         } else if inputs::uses_principal(plan)
             || plan.policies.values().any(|p| {
@@ -1729,16 +1768,16 @@ impl Execution<'_> {
             reader
                 .read(|s| crate::exec_core::columns::flags(s, plan, &principal, &mut rows))
                 .ok()?;
-            // The merge of a branch has no live space. It reads the defaults of
-            // the fields that belong to a session.
-            if let (Some(peer), Some(core)) = (peer, self.core) {
+            // The session that merges a branch is not the one that pressed. The
+            // merge reads the defaults of the fields that belong to a session.
+            if let Some(peer) = peer.filter(|_| self.live.is_some()) {
                 let flags = peer.columns.lock().ok()?;
                 for row in &mut rows {
                     for (field, scope) in &plan.interface.field_scopes {
                         if *scope == Scope::PerSession
                             && row.relation == field.relation
                             && let Some(value) = flags.get(&(
-                                core.space_id(),
+                                self.core.space_id(),
                                 instance,
                                 installed.hash,
                                 row.row.id,
@@ -2032,9 +2071,7 @@ impl Execution<'_> {
                 }
             }
             crate::exec_core::composition::Frame::prepare(plan, &mut world, labels).ok()?;
-            if let Some(id) = self.core.map(|c| c.space_id()) {
-                world.wishes.reset(id);
-            }
+            world.wishes.reset(self.core.space_id());
             if plan.rules.keys().any(|&id| plan.reply(id).is_some()) {
                 let (caller, _) = policy.session(&session, 0, labels).ok()?;
                 let host = std::rc::Rc::new(Requests::new(
@@ -2043,11 +2080,7 @@ impl Execution<'_> {
                     &store,
                     &caller,
                     &self.application.effects,
-                    &|installer| {
-                        self.core
-                            .and_then(|core| core.role(installer))
-                            .is_some_and(|r| r.can_write())
-                    },
+                    &|installer| self.core.role(installer).is_some_and(|r| r.can_write()),
                 ));
                 provider_expiry.include(host.expiry(&world));
                 world.requests = Some(host.clone());
@@ -2060,9 +2093,17 @@ impl Execution<'_> {
                 }
             }
             let homes = &self.application.homes;
+            // Another owner's session can merge the events of this person. A Home
+            // that it was lent does not count for them.
+            let verified = peer
+                .filter(|p| {
+                    p.session.principal == actor
+                        || p.verified.unrestricted() && !p.verified.has_read_grant()
+                })
+                .map(|p| &p.verified);
             let fallback = homes.attach(
                 actor,
-                peer.map(|p| &p.verified),
+                verified,
                 plan,
                 &installed.plan.parts.lookups,
                 &mut world,
@@ -2098,10 +2139,14 @@ impl Execution<'_> {
             };
             // Only the authenticated root declaration can establish that an
             // optional local wish has no export. A denied read stays unavailable.
-            if let (Some(live), Some(peer)) = (self.live, peer)
+            if let Some(peer) = peer
                 && peer.verified.unrestricted()
                 && !peer.session.acts_for
-                && let readable = peer.read_access(live).is_some_and(|role| role.can_read())
+                && let access = match self.live {
+                    Some(live) => peer.read_access(live),
+                    None => self.core.role(actor),
+                }
+                && let readable = access.is_some_and(|role| role.can_read())
                 && (!configured || readable)
             {
                 for (&input, slot) in &plan.inputs {
@@ -2114,12 +2159,13 @@ impl Execution<'_> {
                     }
                     let root = match Offer::read(
                         &mut reader,
-                        live,
+                        self.core,
+                        &self.application.plans,
                         installed.branch.as_ref(),
                         &wish.name,
                     )? {
                         Offer::NoRoot => {
-                            world.wishes.no_root(live.core.space_id());
+                            world.wishes.no_root(self.core.space_id());
                             continue;
                         }
                         Offer::Missing(root) => root,
@@ -2149,14 +2195,13 @@ impl Execution<'_> {
             if let Some(person) = delegated.or(fallback.person) {
                 let permitted = crate::describe::clearance_at(person, &store, time);
                 let auth = &peer?.verified;
-                let direct = self.core.is_some_and(|core| {
-                    core.role(actor).is_some_and(|r| r.can_read())
-                        && auth.admits_space(&commonfabric_core_exec::roles::SpaceRoles::new(
-                            core.store().members(),
-                        ))
-                        && auth.covers(&core.space_id())
-                        && auth.cap().can_read()
-                });
+                let core = &self.core;
+                let direct = core.role(actor).is_some_and(|r| r.can_read())
+                    && auth.admits_space(&commonfabric_core_exec::roles::SpaceRoles::new(
+                        core.store().members(),
+                    ))
+                    && auth.covers(&core.space_id())
+                    && auth.cap().can_read();
                 let admitted = |shape: &commonfabric_core_kernel::FactoredLabel| {
                     let label = bindings::portable(shape)?;
                     let own = direct && clearance.allows(shape) && auth.admits_label(&label);

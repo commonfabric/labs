@@ -109,7 +109,7 @@ const Motto = pattern((s:PatternState<{motto?:Wish<string,"space","motto">}>)=>(
     ),
 ];
 
-const HOME: &str = r#"
+pub(super) const HOME: &str = r#"
 import {pattern,handler,type PatternState,type InstanceRef,type Default,type Principal} from "@commonfabric/pattern-language";
 type ProfileView = {profile?:{principal:Principal;displayName:string}};
 type State = {title:Default<string,"Ada">;profiles:Default<{target:InstanceRef<ProfileView>;address:string}[],[]>};
@@ -121,7 +121,7 @@ export const Home = pattern((s:PatternState<State>)=>({
 }));
 "#;
 
-const PROFILE: &str = r#"
+pub(super) const PROFILE: &str = r#"
 import {pattern,handler,type PatternState,type Default} from "@commonfabric/pattern-language";
 type State = {name:Default<string,"Grace">};
 const rename = handler<{name:string},State>(({name},s)=>{s.name=name;});
@@ -199,13 +199,13 @@ pub(super) async fn send(
 }
 
 /// Installs a home for the first person and a profile in a space of its own.
-async fn home(server: &Server, caller: &mut Socket) -> [Space; 2] {
+pub(super) async fn home(server: &Server, caller: &mut Socket) -> [Space; 2] {
     offer(server, 1, caller, [(1, HOME), (11, PROFILE)]).await
 }
 
 /// Installs a home and a profile, each in a space of `owner`, and adds the
 /// profile to the home. The caller is a session of that person.
-async fn offer(
+pub(super) async fn offer(
     server: &Server,
     owner: u8,
     caller: &mut Socket,

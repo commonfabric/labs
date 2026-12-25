@@ -38,7 +38,6 @@ use commonfabric_core_store::{
     history::{BranchEvent, Error as HistoryError},
     labels::{ConsumedClaim, LabelStore},
     log::{EventOutcome, LoggedArgument, PlaneRecord, RefusalReason},
-    members::Members,
     schema::RelationKey,
     sequencer::{
         BatchLimits, BatchOptions, BatchReport, EventOverlay, QueuedEvent, Sequencer,
@@ -903,6 +902,9 @@ impl Live {
         if branch.is_none() && self.await_call(peer, message)? {
             return Ok((self, None, None));
         }
+        if branch.is_some() {
+            self = self.prepare_actor(actor, instance, &installed, settings)?;
+        }
         let mut certificates = Vec::new();
         // Directory instances can receive an event before any subscription.
         if branch.is_none() {
@@ -918,6 +920,7 @@ impl Live {
                     certificates.push(label);
                 }
             }
+            certificates.extend(self.missing_audiences(actor, instance, &installed, &labels)?);
         }
         let home = installed.plan.reads_home();
         let bound = peer.verified.write_bound();
@@ -963,6 +966,9 @@ impl Live {
                 argument_class = ids.pop().ok_or("Missing argument label")?;
             }
             self.core = resume(store)?;
+            if let Some(engine) = &mut self.engine {
+                engine.paused().replace_labels(labels);
+            }
         }
         let edit = peer.verified.paired(message);
         // A pair needs consecutive IDs and shares one retry cache until
@@ -1196,7 +1202,7 @@ impl Live {
                     label: argument_class,
                 }];
                 // A browser invocation retains its session captures for replay.
-                // The last argument in either form holds overlay candidate keys.
+                // The last argument in each form holds overlay candidate keys.
                 if let Some(ui) = ui {
                     let Some(label) = ui.supplied(self.core.store(), actor) else {
                         release(&mut self.application)?;
@@ -1388,56 +1394,85 @@ impl Live {
                     (Ok(_), Some(_)) if !peer.active() || peer.verified.live(now()).is_err() => {
                         (self.core.into_store()?, rejected(ReasonClass::ENDED), false)
                     }
-                    (Ok((mut overlay, _, _)), Some((view, _))) => {
+                    (Ok((mut overlay, _, effects)), Some((view, image))) => {
                         let id = view.branch_id;
+                        // A file names its uploader in its label, so most files need a
+                        // class of their own. The branch and the main line share the
+                        // numbers of the classes.
+                        if !effects.staged_labels.is_empty() {
+                            let store = self.core.row_writer()?;
+                            record_classes(store, &effects.staged_labels)?;
+                            let labels = LabelStore::open(store)?;
+                            if let Some(engine) = &mut self.engine {
+                                engine.paused().replace_labels(labels);
+                            }
+                        }
                         // Contextual rows move into the branch log below. Session
                         // edits have already been removed from the overlay.
                         let writes_rows =
                             !overlay.upserts.is_empty() || !overlay.deletes.is_empty();
                         let mut queued = queued;
-                        if ui.is_some() {
-                            let edits = super::context::extract(&installed.plan, &mut overlay);
+                        let edits = super::context::extract(
+                            self.core.store(),
+                            &installed.plan,
+                            &image.edits,
+                            &mut overlay,
+                        )?;
+                        if ui.is_some() || !edits.is_empty() {
                             queued.arguments.push(LoggedArgument {
                                 value: crate::persistence::encode(&edits)?,
                                 label: 0,
                             });
                         }
-                        let candidates = overlay
-                            .upserts
-                            .iter()
-                            .map(|(key, row)| (row.owner, key.relation.0, row.id))
-                            .collect::<Vec<_>>();
+                        let written = overlay.upserts.iter();
+                        let written = written.map(|(key, row)| (row.owner, key.relation.0, row.id));
+                        // Nobody owns a row that is removed. Its key tells that the store
+                        // has the last write.
+                        let removed = overlay.deletes.iter();
+                        let removed = removed.map(|(key, id)| ([0; 32], key.relation.0, *id));
+                        let candidates = written.chain(removed).collect::<Vec<_>>();
                         queued.arguments.push(LoggedArgument {
                             value: crate::persistence::encode(&candidates)?,
                             label: 0,
                         });
-                        let committed = self.core.branch_event_with_signer(
-                            peer.session,
-                            id,
-                            queued,
-                            overlay,
-                            signed,
-                            peer.provenance(),
-                        );
-                        // A branch holds no row of a relation that declares
-                        // authorship or writers. The check precedes any write.
-                        // The server may not know the declarations of a row
-                        // (LIFE-100).
-                        let refused = match &committed {
-                            Err(AdminError::History(HistoryError::PolicyUnavailable(_))) => {
-                                Some(ReasonClass::Unsupported(Unsupported::Branch))
-                            }
-                            Err(AdminError::History(
-                                HistoryError::Undecoded(_) | HistoryError::AmbiguousPlan(_),
-                            )) => Some(ReasonClass::Unavailable),
-                            _ => None,
+                        let mut decision = overlay.commit_decision.clone();
+                        let provenance = peer.provenance();
+                        let mut record = |queued, overlay| {
+                            self.core.branch_event_with_signer(
+                                peer.session,
+                                id,
+                                queued,
+                                overlay,
+                                signed.clone(),
+                                provenance.clone(),
+                            )
                         };
-                        if let Some(class) = refused {
-                            release(&mut self.application)?;
-                            return Ok((self, Some(rejected(class)), None));
+                        let mut recorded = record(queued.clone(), overlay);
+                        if let Err(error) = &recorded
+                            && let Some(class) = unrecorded(error)
+                        {
+                            // The refusal can depend on what the handler read,
+                            // so it is delivered like any outcome (CALL-15).
+                            decision.refuse(match class {
+                                ReasonClass::Budget => RefusalReason::CommitPages,
+                                class => RefusalReason::class(class),
+                            });
+                            if !undisclosed(&decision) {
+                                crate::auth::log_error("Refused event on a branch", error);
+                            }
+                            recorded = record(queued, EventOverlay::new(decision));
                         }
+                        // Without the writes, only the branch can be at fault.
                         // The store can refuse a proposed overlay under live floors.
-                        let decision = committed.map_err(|_| "Branch commit failed")?;
+                        let decision = match recorded {
+                            Ok(decision) => decision,
+                            Err(error) => {
+                                let class = unrecorded(&error)
+                                    .ok_or_else(|| format!("Branch commit failed: {error}"))?;
+                                release(&mut self.application)?;
+                                return Ok((self, Some(rejected(class)), None));
+                            }
+                        };
                         let EventOutcome::Invocation { receipt, .. } = decision else {
                             return Err("Missing branch receipt".into());
                         };
@@ -1982,8 +2017,7 @@ impl Live {
         handler: u32,
         plan: &ExecutablePlan,
     ) -> Result<(HandlerId, Role), ReasonClass> {
-        let members = self.core.store().members();
-        verb_access(peer, handler, plan, members, Some(&self.core))
+        verb_access(peer, handler, plan, &self.core)
     }
 
     /// The least role that may send an event from a page. A handler that the
@@ -2362,8 +2396,7 @@ fn verb_access(
     peer: &Peer,
     handler: u32,
     plan: &ExecutablePlan,
-    members: &Members,
-    core: Option<&SpaceInstance>,
+    core: &SpaceInstance,
 ) -> Result<(HandlerId, Role), ReasonClass> {
     let verb = VerbId(handler);
     let handler = plan
@@ -2379,7 +2412,7 @@ fn verb_access(
         .ok_or(ReasonClass::NotFound)?;
     if !crate::directory::follow::permits(core, &peer.verified, plan, verb) {
         // Only a session that can read learns which verbs there are (DATA-61).
-        let members = SpaceRoles::new(members);
+        let members = SpaceRoles::new(core.store().members());
         let reads = roles::role(peer.session.principal, &members)
             .is_some_and(|role| role.min(peer.verified.cap()).can_read())
             && peer.verified.admits_space(&members);
@@ -2463,10 +2496,9 @@ impl Execution<'_> {
         let assets;
         let checked;
         let verified = if !plan.sub_plans.is_empty() {
-            let core = self.core.ok_or(ReasonClass::Invalid)?;
             assets = self
                 .application
-                .assets(core.store(), installed.hash)
+                .assets(self.core.store(), installed.hash)
                 .map_err(|_| ReasonClass::Invalid)?;
             assets
                 .root(installed.hash)
@@ -2687,7 +2719,7 @@ impl Execution<'_> {
         let binding = |id: EffectId| {
             registry
                 .binding(installed.hash, id, &plan.effects[&id].sink)
-                .or_else(|| crate::directory::follow::sink(self.core?, registry, plan, id))
+                .or_else(|| crate::directory::follow::sink(self.core, registry, plan, id))
         };
         for (&id, effect) in &plan.effects {
             if let Some((sink, _)) = binding(id)
@@ -2709,9 +2741,10 @@ impl Execution<'_> {
             }
         }
         let (mut caller, display) = policy.session(&session, 0, &labels)?;
-        if let Some(creator) = self.core.and_then(|core| {
-            core.instance_creator(commonfabric_core_ir::identity::Id::from_bytes(instance))
-        }) {
+        if let Some(creator) = self
+            .core
+            .instance_creator(commonfabric_core_ir::identity::Id::from_bytes(instance))
+        {
             caller.bind_owner(did(&creator.0).as_str().into());
         }
         if let Input::Issue(Some(peer), ..) = input {
@@ -3279,7 +3312,7 @@ impl Execution<'_> {
                 crate::directory::files::admit(
                     &mut argument,
                     (actor, author.as_ref()),
-                    self.core.map(|c| c.store()),
+                    self.core.store(),
                     &mut labels,
                 )
                 .ok_or(ReasonClass::Invalid)?;
@@ -3431,7 +3464,7 @@ impl Execution<'_> {
                                     plan: &ExecutablePlan,
                                     display: &commonfabric_core_kernel::Clearance,
                                     labels: &mut _| {
-            run.refuse_foreign_files(&self.core?.space_id(), plan, display, labels)
+            run.refuse_foreign_files(&self.core.space_id(), plan, display, labels)
         };
         if let Some(disposition) = refuse_foreign_files(&run, plan, &display, &mut labels) {
             return declined(disposition);
@@ -3687,15 +3720,12 @@ impl Execution<'_> {
             world = frame.world;
             // The receiver owns the rows that its verb creates, whichever kind
             // of instance sent the call.
-            let configured = match self.core {
-                Some(core) => crate::exec_core::install::is_configured(
-                    core.store(),
-                    forwarded.plan.header.lineage,
-                    id,
-                )
-                .map_err(|_| ReasonClass::Unavailable)?,
-                None => false,
-            };
+            let configured = crate::exec_core::install::is_configured(
+                self.core.store(),
+                forwarded.plan.header.lineage,
+                id,
+            )
+            .map_err(|_| ReasonClass::Unavailable)?;
             (
                 id,
                 &*forwarded,
@@ -3732,13 +3762,12 @@ impl Execution<'_> {
             }
         }
         if !basis.is_empty()
-            && let Some(core) = self.core
             && let Some(host) = self.application.directory.upgrade()
         {
             for (&space, cut) in &basis {
                 if let Some(fence) = host
                     .federation
-                    .fence(core.space_id(), actor.0, space)
+                    .fence(self.core.space_id(), actor.0, space)
                     .map_err(|_| ReasonClass::Unavailable)?
                 {
                     if !fence.check().is_some_and(|confirmed| confirmed == *cut) {
@@ -3756,10 +3785,8 @@ impl Execution<'_> {
             .map(|e| labels.resolve(&e.label))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| ReasonClass::Policy)?;
-        // The core merge callback admits only current writers. Senders
-        // can enter through the ordinary space writer alone.
-        if let Some(core) = self.core {
-            core.check_sender_commit(actor, Some(required), writes, |owner, label| {
+        self.core
+            .check_sender_commit(actor, Some(required), writes, |owner, label| {
                 client::BrowserPolicy {
                     access: Default::default(),
                     ..policy.clone()
@@ -3774,7 +3801,6 @@ impl Execution<'_> {
                 )
                 .is_ok_and(|(_, display)| display.allows(label))
             })?;
-        }
         let staged_labels = std::cell::RefCell::new(Vec::new());
         // Numbers a label, also one that the space has not stored before, for
         // example because the value comes from another space. A client states no
@@ -3784,10 +3810,6 @@ impl Execution<'_> {
         let stage = |shape: &commonfabric_core_kernel::FactoredLabel| {
             if let Some(id) = classes.find_class(shape) {
                 return Ok(id);
-            }
-            // Branches record rows without installing staged classes.
-            if installed.branch.is_some() {
-                return Err(ReasonClass::Unsupported(Unsupported::Branch));
             }
             let mut staged = staged_labels.borrow_mut();
             let index = staged.iter().position(|v| v == shape).unwrap_or_else(|| {
@@ -3869,7 +3891,7 @@ impl Execution<'_> {
                                 crate::connectors::agent_bytes(
                                     payload,
                                     &labels,
-                                    self.core.ok_or(ReasonClass::Invalid)?.space_id(),
+                                    self.core.space_id(),
                                     matches!(
                                         plan.rules[&rule].principal,
                                         RulePrincipal::Writer { ceiling: None, .. }
@@ -4061,14 +4083,15 @@ impl Execution<'_> {
                 crate::describe::clearance_at(actor, &classes, event.admitted_at_seconds());
             let keys = changed
                 .iter()
-                .filter(|k| installed.ui.is_none() || !super::context::contextual(plan, k.relation))
-                .map(|k| (relation_key(k.relation), *k.id.as_bytes()));
+                .map(|k| (relation_key(k.relation), *k.id.as_bytes()))
+                .filter(|&(relation, id)| contextual.get(relation, id).is_none());
             let rows = self
                 .core
-                .ok_or(ReasonClass::Invalid)?
                 .branch_rows(actor, view.branch_id, &clearance, keys)
                 .map_err(|_| ReasonClass::NotFound)?;
-            contextual.extend(rows.into_iter().map(|(key, row)| ((key, row.id), row)));
+            for (key, row) in rows {
+                contextual.insert(key, row);
+            }
             Some(contextual)
         } else {
             None
@@ -4115,7 +4138,7 @@ impl Execution<'_> {
             let previous = if let Some(row) = prefix.and_then(|rows| rows.get(&(relation, id))) {
                 Some(row.clone())
             } else if let Some(rows) = &mut branch_rows {
-                rows.remove(&(relation, id))
+                rows.remove(relation, id)
             } else {
                 self.reader
                     .borrow_mut()
@@ -4242,16 +4265,17 @@ impl Execution<'_> {
                             Scope::PerUser if installed.branch.is_none() => {
                                 effects.flag(plan, &k, &column, value)
                             }
-                            // The merge of a branch has no live space.
+                            // The session that merges a branch is not the
+                            // one that pressed.
                             Scope::PerSession
                                 if installed.branch.is_none()
-                                    && self.core.is_some()
+                                    && self.live.is_some()
                                     && matches!(input, Input::Verb(..))
                                     && peer.is_some() =>
                             {
                                 effects.session_columns.insert(
                                     (
-                                        self.core.ok_or(ReasonClass::Policy)?.space_id(),
+                                        self.core.space_id(),
                                         instance,
                                         installed.hash,
                                         id,
@@ -5799,6 +5823,50 @@ fn commit_batch(
     report
 }
 
+/// Why a branch did not take an event. Nothing of the event remains, and the
+/// space goes on. Returns nothing for a fault of the store.
+fn unrecorded(error: &AdminError) -> Option<ReasonClass> {
+    let exceeded = |error: &binding::Error| {
+        matches!(error, binding::Error::WalBudgetExceeded).then_some(ReasonClass::Budget)
+    };
+    let history = match error {
+        AdminError::Refused(class) => return Some(*class),
+        AdminError::Save(refusal) => return Some(refusal.class()),
+        AdminError::Store(error) => return exceeded(error),
+        AdminError::History(error) => error,
+    };
+    match history {
+        // A branch holds no row of a relation that declares authorship or
+        // writers. The check precedes any write.
+        HistoryError::PolicyUnavailable(_) => Some(ReasonClass::Unsupported(Unsupported::Branch)),
+        HistoryError::PolicyLoosening(_)
+        | HistoryError::WriteDenied(_)
+        | HistoryError::Unauthorized(_)
+        | HistoryError::Floors(_) => Some(ReasonClass::Policy),
+        // The table lacks the field (STORE-23), or the server does not know
+        // the declarations of a row (LIFE-100).
+        HistoryError::Undeclared(_)
+        | HistoryError::Undecoded(_)
+        | HistoryError::AmbiguousPlan(_)
+        | HistoryError::InvalidBranch => Some(ReasonClass::Unavailable),
+        HistoryError::StaleBranch => Some(ReasonClass::NotFound),
+        HistoryError::Store(error) => exceeded(error),
+        HistoryError::Labels(_)
+        | HistoryError::OutsideHistory { .. }
+        | HistoryError::NoEventAtGenesis
+        | HistoryError::RecoveryRefused(_) => None,
+    }
+}
+
+/// Whether the sender may not learn what became of the event.
+fn undisclosed(decision: &EventOutcome) -> bool {
+    matches!(
+        decision,
+        EventOutcome::Invocation { receipt, .. }
+            if matches!(receipt.disposition, Disposition::Undisclosed)
+    )
+}
+
 impl super::Worker {
     /// The label classes for what a delegate writes for `actor`. Empty where
     /// the event has no delegate or the deployment records no claim for one.
@@ -5817,14 +5885,15 @@ impl super::Worker {
     /// interrupted merge can resume without repeating a committed prefix.
     pub(in crate::directory) fn replay(
         &mut self,
-        store: &mut Store,
+        core: &mut SpaceInstance,
         peer: &Peer,
         event: &BranchEvent,
         branch: u64,
         generation: u64,
+        settings: &CreationPolicy,
     ) -> Result<EventOutcome, AdminError> {
-        use commonfabric_core_exec::space_instance::role;
         let invalid = binding::Error::Format("Invalid branch application input");
+        let unlabeled = || binding::Error::Format("Cannot register the audiences of a page");
         let Some((&instance, verb)) = event.target.split_first_chunk::<32>() else {
             return Err(ReasonClass::Invalid.into());
         };
@@ -5837,7 +5906,9 @@ impl super::Worker {
         if matches!(receipt.disposition, Disposition::PlanChanged) {
             return Ok(event.outcome.clone());
         }
-        let signed = store.read(|s| commonfabric_core_store::signers::for_event(s, event))?;
+        let signed = core
+            .store()
+            .read(|s| commonfabric_core_store::signers::for_event(s, event))?;
         // A legacy invocation envelope identifies the space and session slot.
         // Only the authenticated signer record identifies the device (IDENT-4).
         let signing_key = signed
@@ -5848,19 +5919,20 @@ impl super::Worker {
         let id = commonfabric_core_ir::identity::Id::from_bytes(instance);
         let claims = self.delegate_labels(actor, event.provenance.as_ref());
         if !claims.is_empty() {
+            let store = core.row_writer()?;
             LabelStore::open(store)
                 .and_then(|mut labels| labels.intern_labels(store, &claims))
                 .map_err(|_| binding::Error::Format("Cannot record a delegate's label"))?;
         }
-        let reader = std::cell::RefCell::new(store.reader()?);
+        let mut reader = std::cell::RefCell::new(core.store().reader()?);
         let mut installed = match delayed(
             &mut reader.borrow_mut(),
-            store,
+            core.store(),
             &self.plans,
             id,
             actor,
             hash,
-            || following::plan_lock(store, hash),
+            || following::plan_lock(core.store(), hash),
         )
         .map_err(|_| binding::Error::Format("Cannot read replay installation"))?
         {
@@ -5892,29 +5964,43 @@ impl super::Worker {
                 return Err(ReasonClass::NotFound.into());
             }
             installed.ui = Some(
-                Ui::load(store, &installed.plan, installed.hash, instance)
+                Ui::load(core.store(), &installed.plan, installed.hash, instance)
                     .ok_or(ReasonClass::NotFound)?,
             );
             (handler, Role::Owner)
         } else {
-            verb_access(peer, verb, &installed.plan, store.members(), None)?
+            verb_access(peer, verb, &installed.plan, core)?
         };
         if !peer.active() || peer.verified.live(now()).is_err() {
             return Err(ReasonClass::ENDED.into());
         }
         let needed = required.max(Role::Writer);
-        let person = role(store.members(), actor, false);
+        let person = core.role(actor);
         if person.is_none_or(|role| role < needed) {
             return Err(ReasonClass::missing_role(person, needed).into());
         }
-        let time = self.sequencing.event_time(store)?;
+        // A role can name other people here than it did on the branch.
+        if !installed.plan.policies.is_empty() {
+            let store = core.row_writer()?;
+            let bindings = store.read(|s| s.bindings(id))?;
+            let mut labels = LabelStore::open(store).map_err(|_| unlabeled())?;
+            let missing = super::unregistered_audiences(&installed.plan, &bindings, actor, &labels)
+                .map_err(|_| unlabeled())?;
+            if !missing.is_empty() {
+                labels
+                    .intern_labels(store, &missing)
+                    .map_err(|_| unlabeled())?;
+                reader = std::cell::RefCell::new(store.reader()?);
+            }
+        }
+        let time = self.sequencing.event_time(core.store())?;
         let key = crate::directory::branch::merge_key(branch, event);
         let target = EventTarget {
             instance,
             handler: verb,
             owning_row,
         };
-        self.replenish(store)
+        self.replenish(core.row_writer()?)
             .map_err(|_| binding::Error::Format("Cannot reserve replay ingress"))?;
         let entry = match self
             .admission
@@ -5961,28 +6047,34 @@ impl super::Worker {
             capture: None,
             request: None,
             live: None,
-            core: None,
+            core,
             reader: &reader,
             application: self,
             generation,
         };
-        let prepared = execution
-            .run(
-                Input::Verb(
-                    peer,
-                    &message,
-                    required,
-                    Origin::Replay {
-                        signer: signing_key,
-                        delegate: event.provenance.as_ref().map(|p| p.delegate),
-                    },
-                ),
-                &installed,
-                instance,
-                handler,
-                &queued,
-                &self.effects,
-            )
+        // A branch accepts no evidence of a review, so a merge has none either.
+        let needs_review = settings.requires_review(installed.hash, &installed.plan, handler);
+        let prepared = (!needs_review)
+            .then_some(())
+            .ok_or(ReasonClass::Evidence)
+            .and_then(|()| {
+                execution.run(
+                    Input::Verb(
+                        peer,
+                        &message,
+                        required,
+                        Origin::Replay {
+                            signer: signing_key,
+                            delegate: event.provenance.as_ref().map(|p| p.delegate),
+                        },
+                    ),
+                    &installed,
+                    instance,
+                    handler,
+                    &queued,
+                    &self.effects,
+                )
+            })
             .unwrap_or_else(|class| {
                 (
                     EventOverlay::new(invocation(
@@ -5997,6 +6089,7 @@ impl super::Worker {
                     Effects::default(),
                 )
             });
+        let store = core.row_writer()?;
         let report = commit(
             store,
             &mut self.sequencing,

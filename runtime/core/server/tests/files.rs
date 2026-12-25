@@ -18,6 +18,7 @@ mod installed;
 mod socket;
 
 use commonfabric_core_compiler::CompiledPlan;
+use commonfabric_core_exec::space_instance::{SpaceVerb, SpaceVerbId};
 use commonfabric_core_ir::plan::{PlanHash, SinkClass, decode_executable};
 use commonfabric_core_protocol::argument::{Argument, BlobRef, encode_arguments};
 use commonfabric_core_server::{
@@ -26,7 +27,9 @@ use commonfabric_core_server::{
     directory::CreationPolicy,
     exec_core::Bootstrap,
     http::{PlanAssets, serve_directory},
-    protocol::{ClientMessage, Outcome, ReasonClass, ServerMessage, Unsupported},
+    protocol::{
+        ClientMessage, EventMessage, FrameMessage, Outcome, ReasonClass, ServerMessage, Unsupported,
+    },
 };
 use commonfabric_core_store::{
     binding::Store,
@@ -411,6 +414,23 @@ impl Page {
         )
     }
 
+    /// Uploads a picture and returns the file with the receipt of the server.
+    async fn picture(&self, token: [u8; 32]) -> (BlobRef, Vec<u8>) {
+        let data = b"picture";
+        let (status, _, body) = self.post(token, "upload", data, "").await;
+        assert_eq!(status, 200);
+        let reply: Json = serde_json::from_slice(&body).unwrap();
+        let file = BlobRef {
+            space: installed::id(self.space),
+            hash: commonfabric_core_ir::bundle::content_hash(data),
+            media_type: "image/png".into(),
+            size: 7,
+            upload: None,
+        };
+        let code = hex::decode(reply["receipt"].as_str().unwrap()).unwrap();
+        (file, code)
+    }
+
     async fn invoke(&self, socket: &mut Socket, name: &str, file: Option<Argument>) -> Outcome {
         let outcome = self.send(socket, self.verbs[name], None, file).await;
         if let Outcome::Refused { reason } = &outcome {
@@ -428,6 +448,21 @@ impl Page {
         plan: Option<[u8; 32]>,
         file: Option<Argument>,
     ) -> Outcome {
+        let message = self.message(socket, handler, plan, file);
+        let id = message.client_event_id.clone();
+        let bytes = ClientMessage::Event(message).encode().unwrap();
+        let frame = Self::deliver(socket, bytes, &id).await;
+        let mut outcomes = frame.outcomes.into_iter();
+        outcomes.find(|o| o.client_event_id == id).unwrap().kind
+    }
+
+    fn message(
+        &self,
+        socket: &Socket,
+        handler: u32,
+        plan: Option<[u8; 32]>,
+        file: Option<Argument>,
+    ) -> EventMessage {
         let mut event = socket::browser_event(
             socket,
             self.space,
@@ -435,7 +470,6 @@ impl Page {
             &getrandom::u64().unwrap().to_le_bytes().repeat(2),
         );
         event.handler = commonfabric_core_ir::plan::HandlerId(handler);
-        let id = event.id.clone();
         let ClientMessage::Event(mut message) =
             ClientMessage::decode(&commonfabric_core_abi::Core::encode_event(&event).unwrap())
                 .unwrap()
@@ -444,52 +478,62 @@ impl Page {
         };
         message.plan = plan;
         message.arguments = encode_arguments(&file.into_iter().map(|v| (0, v)).collect()).unwrap();
-        socket
-            .send(Message::Binary(
-                ClientMessage::Event(message).encode().unwrap().into(),
-            ))
-            .await
-            .unwrap();
+        message
+    }
+
+    /// Sends an event and returns the frame that brings its outcome.
+    async fn deliver(socket: &mut Socket, bytes: Vec<u8>, id: &[u8]) -> FrameMessage {
+        socket.send(Message::Binary(bytes.into())).await.unwrap();
         loop {
-            let ServerMessage::Frame(frame) = socket::receive(socket).await else {
-                panic!()
+            let Message::Binary(bytes) = socket.next().await.unwrap().unwrap() else {
+                panic!("Expected binary reply")
             };
-            if let Some(item) = frame.outcomes.into_iter().find(|o| o.client_event_id == id) {
-                return item.kind;
+            let frame = match ServerMessage::decode(&bytes) {
+                Ok(ServerMessage::Frame(frame)) => frame,
+                // A reply about a branch has another form.
+                _ => FrameMessage::decode_batch(&bytes).unwrap().0,
+            };
+            if frame.outcomes.iter().any(|o| o.client_event_id == id) {
+                return frame;
             }
         }
     }
 
-    /// Gives up the signer's own role in the space of this page.
-    async fn leave(&self, socket: &mut Socket) {
-        use commonfabric_core_exec::space_instance::SpaceVerb;
-        let id = vec![11; 32];
-        let leave = ClientMessage::Event(commonfabric_core_server::protocol::EventMessage {
+    /// Calls a verb of the space itself, which commits.
+    async fn administer(
+        &self,
+        socket: &mut Socket,
+        verb: SpaceVerbId,
+        arguments: Vec<u8>,
+    ) -> FrameMessage {
+        let id = getrandom::u64().unwrap().to_le_bytes().repeat(4);
+        let call = ClientMessage::Event(EventMessage {
             space: installed::id(self.space).to_vec(),
             instance: self.administrative.to_vec(),
-            handler: SpaceVerb::Leave.id() as u32,
+            handler: verb as u32,
             created_at_ms: socket::browser_event(socket, self.space, self.hash, &id).created_at,
             client_event_id: id.clone(),
             plan: None,
-            arguments: SpaceVerb::Leave.arguments(),
+            arguments,
             evidence: None,
             session_values: vec![],
             owning_row: None,
             dependencies: vec![],
         });
-        socket
-            .send(Message::Binary(leave.encode().unwrap().into()))
-            .await
-            .unwrap();
-        loop {
-            let ServerMessage::Frame(frame) = socket::receive(socket).await else {
-                panic!()
-            };
-            if let Some(item) = frame.outcomes.iter().find(|o| o.client_event_id == id) {
-                assert!(matches!(item.kind, Outcome::Committed { .. }), "{item:?}");
-                return;
-            }
-        }
+        let frame = Self::deliver(socket, call.encode().unwrap(), &id).await;
+        let mut outcomes = frame.outcomes.iter();
+        let outcome = outcomes.find(|o| o.client_event_id == id).unwrap();
+        assert!(
+            matches!(outcome.kind, Outcome::Committed { .. }),
+            "{outcome:?}"
+        );
+        frame
+    }
+
+    /// Gives up the signer's own role in the space of this page.
+    async fn leave(&self, socket: &mut Socket) {
+        let leave = SpaceVerb::Leave;
+        self.administer(socket, leave.id(), leave.arguments()).await;
     }
 }
 
@@ -1289,18 +1333,8 @@ async fn refused(site: &Page, token: [u8; 32], at: &Json) {
 
 async fn add_picture(site: &Page, signer: u8, verb: &str) -> (Socket, Json) {
     let (mut writer, token, _) = site.connect(signer).await;
-    let data = b"picture";
-    let (status, _, body) = site.post(token, "upload", data, "").await;
-    assert_eq!(status, 200);
-    let reply: Json = serde_json::from_slice(&body).unwrap();
-    let file = BlobRef {
-        space: installed::id(site.space),
-        hash: commonfabric_core_ir::bundle::content_hash(data),
-        media_type: "image/png".into(),
-        size: 7,
-        upload: None,
-    };
-    let code = hex::decode(reply["receipt"].as_str().unwrap()).unwrap();
+    let (file, code) = site.picture(token).await;
+    let metadata = json!({"hash":hex(&file.hash),"mediaType":file.media_type,"size":file.size});
     let outcome = site
         .invoke(
             &mut writer,
@@ -1309,9 +1343,63 @@ async fn add_picture(site: &Page, signer: u8, verb: &str) -> (Socket, Json) {
         )
         .await;
     assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
-    let mut metadata = reply;
-    metadata.as_object_mut().unwrap().remove("receipt");
     (writer, metadata)
+}
+
+/// The upload belongs to the space, so the merge accepts it as the branch did.
+#[tokio::test]
+async fn a_merge_keeps_a_file_that_was_added_on_a_branch() {
+    use commonfabric_core_abi::space::arguments;
+    use commonfabric_core_server::protocol::{Disposition, Shown, call};
+    let dir = tempfile::tempdir().unwrap();
+    seed(dir.path(), 7, &gesture::compile(SOURCE));
+    let read = commonfabric_core_store::binding::ParkedRead::open(installed::path(dir.path(), 7));
+    let head = read.unwrap().head().batch;
+    let site = Site::start(dir.path()).await;
+    // A new branch ends the sessions that have a page of the space open, so this
+    // person calls the verbs of the pattern without one.
+    let url = format!("ws://{}/ws", site.addr);
+    let kind = commonfabric_core_abi::session::ClientKind::Row;
+    let (mut owner, token) = socket::open_kind(url, 1, kind).await;
+    let bytes = |value: Vec<u8>| arguments(&[(1, call::Value::Bytes(value))].into()).unwrap();
+    let at = bytes(head.to_le_bytes().to_vec());
+    let fork = site.administer(&mut owner, SpaceVerbId::Branch, at).await;
+    let Outcome::Receipt(receipt) = &fork.replies[0].kind else {
+        panic!("{fork:?}")
+    };
+    let Disposition::Committed {
+        result: Shown::Value(call::Value::Bytes(branch)),
+        ..
+    } = &receipt.disposition
+    else {
+        panic!("{receipt:?}")
+    };
+
+    let (picture, code) = site.picture(token).await;
+    let picture = Some(Argument::Blob(Box::new(picture), code));
+    let mut append = site.message(&owner, site.verbs["append"], None, picture);
+    append.instance = site.instance.to_vec();
+    let id = append.client_event_id.clone();
+    let scope = u64::from_le_bytes(branch.as_slice().try_into().unwrap());
+    let append = ClientMessage::Event(append).encode_scoped(Some(scope));
+    let added = Page::deliver(&mut owner, append.unwrap(), &id).await;
+    assert!(
+        matches!(added.outcomes[0].kind, Outcome::Committed { .. }),
+        "{added:?}"
+    );
+    let (_reader, _, rows) = site.connect(3).await;
+    assert!(site.locations(&rows).is_empty());
+
+    let merge = bytes(branch.clone());
+    site.administer(&mut owner, SpaceVerbId::Merge, merge).await;
+    let (_reader, token, rows) = site.connect(3).await;
+    let [location] = &site.locations(&rows)[..] else {
+        panic!("{rows:?}")
+    };
+    let location = location.to_string();
+    let (status, _, data) = site.post(token, "fetch", location.as_bytes(), "").await;
+    assert_eq!((status, &data[..]), (200, &b"picture"[..]));
+    site.stop().await;
 }
 
 /// The event stages a label class for its upload. The new instance has a
