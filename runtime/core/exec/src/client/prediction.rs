@@ -319,6 +319,56 @@ fn references(value: &Datum, ids: &mut PlanSet<Id>) {
     }
 }
 
+/// The values of the tab's own `fields` that a run has not `read` (CLIENT-53).
+/// The handler may not need them. So the event does not depend on the earlier
+/// events that wrote them, and a value is left out if it names a row that the
+/// server would not find.
+pub(super) fn unread(
+    evaluator: &Evaluator,
+    fields: &PlanKeys<FieldUse>,
+    read: &Observations,
+    pending: &[Candidate<'_>],
+    labels: &mut LabelDictionary,
+) -> SessionFields {
+    let mut values = SessionFields::new();
+    for (row, field) in evaluator.world.inputs.values() {
+        let slot = (row.clone(), *field);
+        let declared = FieldUse {
+            relation: row.relation,
+            field: *field,
+        };
+        if !fields.contains(&declared) || read.fields.contains_key(&slot) {
+            continue;
+        }
+        let Some(value) = evaluator.public_session_input(row, *field, labels) else {
+            continue;
+        };
+        if names_stored_rows(evaluator.plan().executable(), pending, &value) {
+            values.insert(slot, value);
+        }
+    }
+    values
+}
+
+/// Whether the server holds every row that the value names: no row of the tab,
+/// and none that an earlier event has yet to make.
+fn names_stored_rows(plan: &ExecutablePlan, pending: &[Candidate<'_>], value: &Datum) -> bool {
+    let exists = |id| {
+        !pending
+            .iter()
+            .any(|event| event.allocations.contains_key(id))
+    };
+    let stored = match &*value.value {
+        Value::Reference(Reference::Handle(id)) => exists(id),
+        Value::Reference(Reference::Row(row) | Reference::Field { row, .. }) => {
+            plan.relations[&row.relation].scope != Scope::PerSession && exists(&row.id)
+        }
+        _ => true,
+    };
+    let mut children = value.children();
+    stored && children.all(|child| names_stored_rows(plan, pending, child))
+}
+
 /// Only successful replays contribute writes or provisional identities.
 pub(super) type Revisions = Vec<(RowKey, Option<crate::Row>, Option<crate::Row>)>;
 

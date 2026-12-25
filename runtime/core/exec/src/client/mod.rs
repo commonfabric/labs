@@ -204,7 +204,11 @@ pub struct Event {
     pub handler: HandlerId,
     pub target: Option<Target>,
     pub causes: PlanTable<Id, AllocationCause>,
-    pub session_values: PlanTable<(crate::RowKey, FieldId), Datum>,
+    pub session_values: SessionFields,
+
+    /// Other values of the tab that the server's run can read. The message goes
+    /// without those that it has no room for.
+    pub unread_values: SessionFields,
     pub created_at: f64,
     pub owning_row: Option<[u8; 32]>,
     pub arguments: PlanTable<u32, Datum>,
@@ -1639,6 +1643,7 @@ impl BrowserCore {
         }
         let mut session_fields = binding.session_reads.clone();
         let mut edits = vec![];
+        let mut unread = SessionFields::new();
         let mut handler = None;
         let mut confirmed_mixed = None;
         if let Some(id) = remote {
@@ -1697,6 +1702,17 @@ impl BrowserCore {
                     {
                         observed.allocations = observed.extend_reads(run.observations);
                         edits = run.changes;
+                        // This browser can lack rows that the server's run finds,
+                        // so that one can take another path.
+                        if !decides || run.result.is_err() {
+                            unread = prediction::unread(
+                                &evaluator,
+                                &session_fields,
+                                &observed,
+                                &candidates,
+                                &mut self.labels,
+                            );
+                        }
                     }
                     // The handler refused the gesture, so nothing is sent.
                     Ok(run) if decides => {
@@ -1794,6 +1810,7 @@ impl BrowserCore {
                 dependencies: vec![],
                 causes: Default::default(),
                 session_values: values,
+                unread_values: Default::default(),
             });
             self.session_local.push(SessionOverlay {
                 ordinal,
@@ -1837,6 +1854,15 @@ impl BrowserCore {
                 session_values.clone(),
                 &mut self.labels,
             )?;
+            let mut unread_values = SessionFields::new();
+            for (slot, value) in &unread {
+                let one = [(slot.clone(), value.clone())].into();
+                if let Ok(payload) = session_payload(verified.executable(), one, &mut self.labels) {
+                    unread_values.extend(payload);
+                }
+            }
+            // A replay reads what the server's run reads.
+            session_values.extend(unread);
             if !preview {
                 self.pending.push(Pending {
                     id: event_id.clone(),
@@ -1897,6 +1923,7 @@ impl BrowserCore {
                 dependencies,
                 causes,
                 session_values: payload,
+                unread_values,
             })
         };
         // Without a handler to replay, the new pending event contributes no

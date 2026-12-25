@@ -1007,7 +1007,7 @@ fn event_message(event: &Event) -> Result<Vec<u8>> {
     blob_out(&mut output, &args.finish())?;
     blob_out(
         &mut output,
-        &session_values(&event.session_values, &event.causes)?,
+        &values_that_fit(&event.session_values, &event.unread_values, &event.causes)?,
     )?;
     count(&mut output, event.dependencies.len())?;
     for dependency in &event.dependencies {
@@ -1025,23 +1025,35 @@ fn event_message(event: &Event) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Encodes the values that a new session gets. One that the message cannot hold
-/// stays in this tab alone.
+/// Encodes the values that a new session gets.
 fn resumed_values(values: SessionFields) -> Result<Vec<u8>> {
-    let encode = |values: &SessionFields| session_values(values, &Default::default());
-    let mut room = MAX_SESSION_VALUES;
-    let mut kept = SessionFields::new();
-    for (slot, value) in values {
+    values_that_fit(&Default::default(), &values, &Default::default())
+}
+
+/// Encodes the `needed` values and those of the `others` that the message can
+/// hold beside them. The rest stays in this tab alone.
+fn values_that_fit(
+    needed: &SessionFields,
+    others: &SessionFields,
+    causes: &Causes,
+) -> Result<Vec<u8>> {
+    let bytes = session_values(needed, causes)?;
+    if others.is_empty() {
+        return Ok(bytes);
+    }
+    let mut room = MAX_SESSION_VALUES.saturating_sub(bytes.len());
+    let mut kept = needed.clone();
+    for (slot, value) in others {
         let one = SessionFields::from([(slot.clone(), value.clone())]);
-        if let Ok(bytes) = encode(&one)
+        if let Ok(bytes) = session_values(&one, causes)
             && bytes.len() <= room
         {
             // Counts the length of the list once for each value.
             room -= bytes.len();
-            kept.insert(slot, value);
+            kept.insert(slot.clone(), value.clone());
         }
     }
-    encode(&kept)
+    session_values(&kept, causes)
 }
 
 fn session_values(values: &SessionFields, causes: &Causes) -> Result<Vec<u8>> {
@@ -1645,6 +1657,7 @@ mod tests {
             target: None,
             causes: Default::default(),
             session_values: Default::default(),
+            unread_values: Default::default(),
             created_at: 123.5,
             owning_row: None,
             arguments: PlanTable::new(),
@@ -1725,6 +1738,7 @@ mod tests {
             target: None,
             causes: [(id, cause)].into(),
             session_values: Default::default(),
+            unread_values: Default::default(),
             created_at: 1.,
             owning_row: Some(provisional),
             arguments: [(0, nested)].into(),
