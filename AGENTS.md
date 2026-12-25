@@ -209,15 +209,16 @@ Before committing, squashing, or otherwise getting a branch ready to be reviewed
 or landed: Execute repo-wide `deno fmt --check`, `deno lint` and
 `deno task check`, and run all relevant tests. A pull request's continuous
 integration runs only part of the suite. `deno task test-gap` runs, within a
-ten-minute budget, the tests the change reaches through its imports that the
-pull request will not run; prefer it to choosing tests by hand
-(`docs/development/TESTING.md`, "Running what a pull request leaves out"). The
-type check is its own step: a package's `test` task runs its tests, and whatever
-those happen to type-check on the way is no substitute for checking the
-workspace. In `patterns/` the workspace check covers browser modules and shared
-contracts. Run `deno task check-row-patterns` to compile the patterns and their
-tests with Rust, verify plans and check locks. Run `bin/cf test patterns/` to
-execute the tests.
+ten-minute budget, the tests the change reaches through its imports or its Rust
+crates that the pull request will not run; prefer it to choosing tests by hand
+(`docs/development/TESTING.md`, "Running what a pull request leaves out"). Its
+last line says how many of them it did not run. The type check is its own step:
+a package's `test` task runs its tests, and whatever those happen to type-check
+on the way is no substitute for checking the workspace. In `patterns/` the
+workspace check covers browser modules and shared contracts. Run
+`deno task check-row-patterns` to compile the patterns and their tests with
+Rust, verify plans and check locks. Run `bin/cf test patterns/` to execute the
+tests.
 
 A pull request's `ci:` label changes how much its continuous integration runs
 ([details](docs/development/test-selection.md#how-continuous-integration-runs-the-lanes)).
