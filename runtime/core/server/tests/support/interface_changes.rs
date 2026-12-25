@@ -297,3 +297,57 @@ export const Page = pattern((s:PatternState<State>)=>({
         assert_eq!(times(&all, shown), 1, "{given} {texts}");
     }
 }
+
+/// Opens entries of its list in a second one, which refers to them.
+const OPENED: &str = r#"
+import {handler,pattern,UI,type Default,type PatternState} from "@commonfabric/pattern-language";
+interface Entry {name:string}
+type State = {entries:Default<Entry[],[]>;opened:Default<{entry:Entry}[],[]>};
+const add = handler<{name:string},State>(({name},s)=>{
+    s.entries.push({name});
+    const entry = s.entries.at(-1);
+    if (entry!==undefined) s.opened.push({entry});
+});
+const change = handler<{name:string},State>(({name},s)=>{
+    for (const o of s.opened) o.entry.name = name;
+});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), change:change(s), opened:s.opened.map(o=>({text:o.entry.name})),
+    [UI]:<ul>{s.opened.map(o=><li>{o.entry.name}</li>)}</ul>
+}));
+"#;
+
+/// LIFE-11. The second list keeps its references, and they give the new field too.
+#[tokio::test]
+async fn an_entry_that_another_list_refers_to_can_get_a_field() {
+    let mut room = Room::new(PEER).await;
+    let n = room.next();
+    let first = pattern(&mut room.owner, room.space, OPENED, n).await;
+    let n = room.next();
+    room.app = instance(&mut room.owner, room.space, &first, n, &[]).await;
+    (room.lock, room.revision) = (first, 0);
+    room.add("one").await;
+    assert_eq!(room.read("opened", ["one"]).await, [1]);
+    let next = OPENED
+        .replace(
+            "{name:string}\ntype",
+            "{name:string;color:Default<string,\"red\">}\ntype",
+        )
+        .replace(
+            "text:o.entry.name",
+            "text:`${o.entry.name} is ${o.entry.color}`",
+        )
+        .replace(
+            "o.entry.name = name;",
+            "{ o.entry.name = name; o.entry.color = \"blue\"; }",
+        );
+    assert!(room.save(&next).await);
+    assert_eq!(room.read("opened", ["one is red"]).await, [1]);
+    room.add("two").await;
+    let shown = room.read("opened", ["one is red", "two is red"]).await;
+    assert_eq!(shown, [1, 1]);
+    room.call("change", "name", Argument::Text("both".into()))
+        .await;
+    assert_eq!(room.read("opened", ["both is blue"]).await, [2]);
+    assert_eq!(room.page(["both"]).await, [2]);
+}

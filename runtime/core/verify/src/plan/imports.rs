@@ -163,11 +163,13 @@ fn compatible(
     compatible_unless(&mut seen, budget, (plan, local), (imported, remote), true)
 }
 
-/// What a comparison does with the contracts of instance and pattern references.
+/// What a comparison does with the contracts of instance and pattern references, and
+/// with the fields of a row that a reference names.
 #[derive(Clone, Copy, PartialEq)]
 enum Contracts {
     Compare,
-    /// Each use of a stored reference checks what it needs of it (XSPACE-37).
+    /// Each use of a stored reference checks what it needs of it (XSPACE-37). An
+    /// upgrade compares the fields of each stored relation by themselves.
     CheckAtUse,
 }
 
@@ -288,6 +290,15 @@ fn shape(
                 kind: RefKind::PatternRef { .. },
             },
         ) if contracts == Contracts::CheckAtUse => {}
+        (
+            TypeDef::Reference {
+                kind: RefKind::RowRef { row_type: l },
+            },
+            TypeDef::Reference {
+                kind: RefKind::RowRef { row_type: r },
+            },
+        ) if contracts == Contracts::CheckAtUse
+            && rows_of_one_relation(budget, (plan, *l), (imported, *r))? => {}
         (TypeDef::Reference { kind: l }, TypeDef::Reference { kind: r }) => {
             return reference(budget, plan, l, imported, r, pairs);
         }
@@ -301,6 +312,22 @@ fn shape(
         _ => return Ok(local == remote),
     }
     Ok(true)
+}
+
+/// Whether the rows of both types are those of the same stored relation.
+fn rows_of_one_relation(
+    budget: &schema::Budget,
+    (plan, local): (&ExecutablePlan, TypeId),
+    (imported, remote): (&ExecutablePlan, TypeId),
+) -> Check<bool> {
+    budget.charge(plan.relations.len() + imported.relations.len())?;
+    let of = |plan: &ExecutablePlan, ty| -> Vec<_> {
+        let relations = plan.relations.iter();
+        let named = relations.filter(|(_, def)| def.row_type == ty);
+        named.map(|(&id, _)| id).collect()
+    };
+    let relations = of(plan, local);
+    Ok(!relations.is_empty() && relations == of(imported, remote))
 }
 
 fn fields<K: Ord>(
@@ -853,7 +880,7 @@ impl PlanSchema<'_> {
 
     /// Checks that a stored value of the type `local` is one of the type `remote`
     /// of the next version. The contract of an instance or a pattern that the value
-    /// refers to can be another one.
+    /// refers to can be another one, and a row that it refers to can have other fields.
     pub fn keeps_stored(&self, local: TypeId, next: &PlanSchema<'_>, remote: TypeId) -> bool {
         alike(
             &mut TypePairs::new(),

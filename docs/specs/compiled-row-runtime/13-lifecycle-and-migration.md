@@ -62,7 +62,7 @@ permanent identifiers, and a reader and a writer agree by identifier
 
 | Change | What it needs | What is rewritten |
 | --- | --- | --- |
-| A new field with a default, a new relation, a new index | Nothing | No row. An index is built in background turns. |
+| A new field with a default, also in rows that other stored rows refer to; a new relation; a new index | Nothing | No row. An index is built in background turns. |
 | A renamed field or relation | The lock entry | Nothing |
 | A required field becomes optional, except a `Text` that people edit together | Nothing | Nothing. Each stored value is valid for the optional field too. |
 | A removed field | Nothing | Nothing. The identifier is retired, and the column is dropped by a later maintenance turn. |
