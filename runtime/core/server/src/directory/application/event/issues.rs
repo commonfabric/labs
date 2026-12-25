@@ -1254,6 +1254,45 @@ pub(in crate::directory) struct Notice {
     batch: u64,
 }
 
+/// Finds the verb of a home that takes notices, and gives `texts` the numbers
+/// that its arguments have. A home can run another version of the server's
+/// pattern, or a pattern of its owner's, so the installed plan and its lock
+/// decide. A verb that needs a reviewed press takes no event from the server.
+fn notice_event(
+    plan: &ExecutablePlan,
+    lock: Option<&[u8]>,
+    texts: [(&str, String); 4],
+) -> Option<(VerbId, HandlerId, BTreeMap<u32, Value>)> {
+    let interface = &plan.interface;
+    let (&id, verb) = interface
+        .verbs
+        .iter()
+        .find(|(_, verb)| verb.name.current.index_key() == b"announceAgent")?;
+    if interface.trusted_actions.contains_key(&verb.handler)
+        || interface.reviewed_writers.contains(&verb.handler)
+    {
+        return None;
+    }
+    let lock = PlanLock::parse(std::str::from_utf8(lock?).ok()?).ok()?;
+    let names = lock.verb_fields().remove(&id.0)?;
+    let TypeDef::Row { fields } = &plan.types[verb.argument_row_type.0 as usize] else {
+        return None;
+    };
+    let mut texts = BTreeMap::from(texts);
+    let mut values = BTreeMap::new();
+    for (&FieldId(slot), field) in fields {
+        let value = match texts.remove(names.get(slot as usize)?.as_str()) {
+            Some(text) if plan.types[field.ty.0 as usize] == TypeDef::String => {
+                Value::Text(text.as_str().into())
+            }
+            None if field.optional => Value::Undefined,
+            _ => return None,
+        };
+        values.insert(slot, value);
+    }
+    texts.is_empty().then_some((id, verb.handler, values))
+}
+
 impl Live {
     pub(super) fn stage_internal(
         &mut self,
@@ -1382,13 +1421,15 @@ impl Live {
         Ok(self)
     }
 
+    /// EFFECT-64. Sends the notice to the home's pattern. Clears `delivered`
+    /// where the home can take the notice later.
     pub(in crate::directory) fn announce(
         mut self,
         n: &Notice,
         delivered: &mut bool,
         settings: &CreationPolicy,
     ) -> HostResult<Self> {
-        use crate::{auth::hex, directory::system::HOME_ROOT};
+        use crate::auth::{hex, log_error, redacted_space};
         let actor = PrincipalId(n.requester);
         if !self.core.role(actor).is_some_and(Role::is_owner) {
             return Ok(self);
@@ -1396,34 +1437,34 @@ impl Live {
         let Some(root) = self.reader.borrow_mut().read(|s| s.root_instance())? else {
             return Ok(self);
         };
-        if root.plan != HOME_ROOT.hash() {
-            return Ok(self);
-        }
-        let Some(installed) = self.installation(root.id, actor, root.plan)? else {
-            return Ok(self);
+        let installed = match self.delayed(root.id, actor, root.plan)? {
+            Delayed::Ready(installed) => installed,
+            Delayed::Refused => {
+                *delivered = false;
+                return Ok(self);
+            }
+            Delayed::Gone => return Ok(self),
         };
-        self = self.prepare_actor(actor, *root.id.as_bytes(), &installed, settings)?;
-        let verb = HOME_ROOT.verb("announceAgent");
-        let handler = installed.plan.interface.verbs[&VerbId(verb)].handler;
-        let target = EventTarget {
-            instance: *root.id.as_bytes(),
-            handler: verb,
-            owning_row: None,
-        };
-        let fields = &HOME_ROOT.compiled.updated_lock.verb_fields()[&verb];
-        let mut values = BTreeMap::new();
-        for (name, text) in [
+        let texts = [
             ("queue", hex(&n.queue)),
             ("requestId", hex(&n.request)),
             ("space", did(&n.source)),
             ("status", n.status.clone()),
-        ] {
-            let slot = fields
-                .iter()
-                .position(|f| f == name)
-                .ok_or("Missing notice field")?;
-            values.insert(slot as u32, text);
-        }
+        ];
+        let lock = installed.lock.as_deref();
+        let Some((verb, handler, values)) = notice_event(&installed.plan, lock, texts) else {
+            log_error(
+                &format!("No agent notice for {}", redacted_space(&n.requester)),
+                "Its home has no verb announceAgent that takes one",
+            );
+            return Ok(self);
+        };
+        self = self.prepare_actor(actor, *root.id.as_bytes(), &installed, settings)?;
+        let target = EventTarget {
+            instance: *root.id.as_bytes(),
+            handler: verb.0,
+            owning_row: None,
+        };
         self = self.with_ingress()?;
         let time = self.application.sequencing.event_time(self.core.store())?;
         let retry = commonfabric_core_ir::bundle::content_hash(
@@ -1660,4 +1701,58 @@ impl Response {
         overlay.upserts.push((relation, row));
         Ok((overlay, vec![], effects))
     }
+}
+
+/// EFFECT-64. A home takes a notice under the numbers of its own version, or
+/// not at all.
+#[cfg(test)]
+#[test]
+fn a_notice_fits_the_verb_of_the_installed_home() {
+    use crate::directory::system::{HOME_ROOT, Pattern};
+    let home = |edits: &[(&str, &str)]| {
+        let mut modules = HOME_ROOT.request.modules.clone();
+        for (from, to) in edits {
+            let mut texts = modules.values_mut();
+            let text = texts.find(|text| text.contains(from)).expect(from);
+            *text = text.replace(from, to);
+        }
+        let modules = modules.iter().map(|(name, text)| (&**name, &**text));
+        let lineage = HOME_ROOT.plan.header.lineage.0;
+        Pattern::compile(
+            &modules.collect::<Vec<_>>(),
+            Some(lineage),
+            Default::default(),
+        )
+    };
+    let event = |home: &Pattern, stored: bool| {
+        let texts = [
+            ("queue", "q".into()),
+            ("requestId", "r".into()),
+            ("space", "s".into()),
+            ("status", "t".into()),
+        ];
+        let lock = home.compiled.updated_lock.to_json().unwrap().into_bytes();
+        let (id, handler, values) =
+            notice_event(&home.plan, stored.then_some(lock.as_slice()), texts)?;
+        assert_eq!(home.plan.interface.verbs[&id].handler, handler);
+        Some(values.into_values().collect::<Vec<_>>())
+    };
+    let text = |text: &str| Value::Text(text.into());
+    let given = ["q", "r", "s", "t"].map(text);
+    assert_eq!(event(&HOME_ROOT, true).unwrap(), given);
+    assert_eq!(event(&HOME_ROOT, false), None);
+    let arguments = "{ requestId: string; space: string; queue: string; status: string }";
+    let with = |changed: &str| home(&[(arguments, changed)]);
+    let longer = with(&arguments.replace("{ ", "{ about?: string; "));
+    let mut later = given.to_vec();
+    later.insert(0, Value::Undefined);
+    assert_eq!(event(&longer, true).unwrap(), later);
+    for other in [
+        with(&arguments.replace("{ ", "{ about: string; ")),
+        with(&arguments.replace("status: string", "status: \"removed\" | \"pending\"")),
+    ] {
+        assert_eq!(event(&other, true), None);
+    }
+    let without = home(&[("    announceAgent: announceAgent(state),\n", "")]);
+    assert_eq!(event(&without, true), None);
 }

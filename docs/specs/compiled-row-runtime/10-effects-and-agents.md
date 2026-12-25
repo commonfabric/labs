@@ -435,8 +435,16 @@ leaves from a handler's commit.
   identifier, the addresses of its space and its queue, and its status, so
   that the person can find a request that has ended. A third event removes the
   run when the request's row is removed. A notice or a run is a row of the
-  requester's home and is read by nobody else. Where the requester has no home
-  space, no notice is written and the request waits.
+  requester's home and is read by nobody else: its values carry the
+  requester's private label, whatever the home's pattern declares. A home can
+  run another version of the server's pattern, or a pattern of its owner's.
+  The server sends the event to the verb `announceAgent` of the installed plan
+  and finds the arguments `queue`, `requestId`, `space` and `status` by name in
+  the lock that the plan was saved with. Where the requester has no home space,
+  or its pattern has no such verb that takes these texts and needs no other
+  argument and no reviewed press, no notice is written and the request waits.
+  An event that the home cannot take for now, for example because this build
+  refuses its plan, stays with the request and is sent again.
 
 ### Streaming
 
