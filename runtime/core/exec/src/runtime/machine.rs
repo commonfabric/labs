@@ -843,7 +843,8 @@ impl<'p> Machine<'p, '_, '_> {
     }
 
     /// Refuses to put `child` into another value. What is nested in it decided
-    /// its depth, or an element that is gone again, which the run has read.
+    /// its depth. An element that is gone again can have decided it too, and the
+    /// run need not have read what is nested in that one.
     #[cold]
     fn too_deep(&mut self, child: &Datum) -> Step<()> {
         if let Some(seen) = self.fuel_label.clone() {

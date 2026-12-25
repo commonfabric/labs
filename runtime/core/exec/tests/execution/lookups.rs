@@ -737,8 +737,8 @@ fn a_comparison_with_a_list_has_the_labels_of_its_elements() {
     }
 }
 
-/// A value that is too deep fails with the label of what is nested in it. A
-/// private list that is gone again decides nothing, but its depth counts.
+/// A value that is too deep fails with the label of what is nested in it. The
+/// depth of a private list still counts after `pop` has taken it away.
 #[test]
 fn a_private_list_decides_whether_a_value_is_too_deep() {
     let nested = |inner: &str, levels: u32| {
@@ -770,8 +770,10 @@ fn a_private_list_decides_whether_a_value_is_too_deep() {
             let list = list.map(|text| Datum::new(text, secret.clone())).collect();
             let list = Datum::new(Value::Array(list), secret.clone());
             let sent = Value::Record([(0, list)].into());
-            let run = lookup.run(sent.clone()).result;
-            let expected = lookup.expected(sent).result;
+            let run = lookup.run(sent.clone());
+            let expected = lookup.expected(sent);
+            assert_eq!(run.fuel_used, expected.fuel_used, "{body}");
+            let (run, expected) = (run.result, expected.result);
             if fits {
                 let count = run.unwrap();
                 assert_eq!(*count.value, Value::Number(Number::new(2.)), "{body}");
