@@ -766,7 +766,9 @@ impl<'p> Machine<'p, '_, '_> {
         ids: &[ValueId],
         body: Option<&Block>,
     ) -> Step<Vec<Slot>> {
-        let room = body.map_or(0, |body| body.instructions.len());
+        // A long body can end early, and many of them can be open at once.
+        const ROOM: usize = 64;
+        let room = body.map_or(0, |body| body.instructions.len().min(ROOM));
         let mut slots = Vec::with_capacity(ids.len() + room);
         for &id in ids {
             slots.push(self.transfer(frame.slot(id)?.clone())?);
