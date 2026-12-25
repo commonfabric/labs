@@ -144,7 +144,7 @@ function page(entry: string | undefined, listed = true) {
       parent: undefined as { children: Node[] } | undefined,
       append(...children: (Node & { parent?: unknown })[]) {
         for (const child of children) child.parent = node;
-        node.children.push(...children);
+        node.children = node.children.concat(children);
       },
       remove() {
         const { parent } = node;
