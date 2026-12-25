@@ -7,7 +7,7 @@ names that version.
 
 - Name the file after the number of the pull request, such as `11402.txt`, or
   after the change, such as `push-by-name.txt`. Use lowercase letters, digits
-  and hyphens.
+  and hyphens, and end the name with `.txt`.
 - Write one line that says what changes, for a reader who has not seen the
   change:
 

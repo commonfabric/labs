@@ -561,7 +561,7 @@ describe("compare-row-plans", () => {
         .toBeUndefined();
       expect(
         versionFault(changes(), changes("One. [writers]", "Two."), entries),
-      ).toContain("2.txt`, with this line:\nTwo. [refused]");
+      ).toMatch(/- refused: .*\n.* the change that has it: .*1\.txt.*2\.txt`$/);
       for (
         const line of ["Other writers, not refused.", "[writers, refused] One."]
       ) {

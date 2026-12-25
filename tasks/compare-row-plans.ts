@@ -488,27 +488,27 @@ export function versionFault(
     );
   const missing = [...all].filter(([name]) => !named(added).has(name));
   if (!found || added.length > 0 && missing.length === 0) return;
-  const others = named(added.slice(0, -1));
-  const own = [...all.keys()].filter((name) => !others.has(name));
-  const [file, text] = added.at(-1) ??
-    ["<pull request or short name>.txt", "<What changes.>"];
-  const line = text.replace(names, "") +
-    (own.length === 0 ? "" : ` [${own.join(", ")}]`);
   const looser = compared.some(({ differences }) =>
     differences.some(({ kind, part }) =>
       kind === "confidentiality relaxed" && STORED.includes(part)
     )
   );
-  const [fault, act] = added.length === 0
-    ? ["the compiler has no new version.", "add"]
-    : ["the line of the change does not name:", "correct"];
+  const [file, text] = added[0] ??
+    ["<pull request or short name>.txt", "<What changes.>"];
+  const line = text.replace(names, "") +
+    (all.size === 0 ? "" : ` [${[...all.keys()].join(", ")}]`);
+  const paths = added.map(([name]) => `\`${CHANGES}/${name}\``).join(", ");
   return [
     "This change gives other plans for unchanged patterns, or refuses them, " +
-    `and ${fault}`,
+    (added.length === 0
+      ? "and the compiler has no new version."
+      : "and the line of the change does not name:"),
     ...missing.map(([name, files]) => `- ${name}: ${firstFew(files)}`),
-    `If that is not intended, correct the compiler. If it is, ${act} the file ` +
-    `\`${CHANGES}/${file}\`, with this line:`,
-    line,
+    "If that is not intended, correct the compiler. If it is, " +
+    (added.length > 1
+      ? `name each effect in the file of the change that has it: ${paths}`
+      : `${added.length === 0 ? "add" : "correct"} the file ` +
+        `\`${CHANGES}/${file}\`, with this line:\n${line}`),
     ...(looser ? [LOOSER] : []),
   ].join("\n");
 }
