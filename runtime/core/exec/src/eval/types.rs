@@ -160,7 +160,7 @@ pub(super) fn check_bound(
     if matches(plan, ty, value, 0, &mut nodes, world, isolated) {
         Ok(())
     } else {
-        Err(crate::why())
+        Err(Refusal::InvalidInput)
     }
 }
 

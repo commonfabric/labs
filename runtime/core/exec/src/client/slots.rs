@@ -53,7 +53,7 @@ impl QueryBindings for Context {
         args: &PlanTable<ParameterId, Datum>,
     ) -> Result<QueryOutput, Refusal> {
         if !args.is_empty() {
-            return Err(crate::why());
+            return Err(Refusal::InvalidInput);
         }
         self.arrays.get(&id).cloned().ok_or(Refusal::Missing)
     }
@@ -306,7 +306,7 @@ impl Trees {
                     } => {
                         id(instance)?;
                         let Parent::ListItem(list) = parent else {
-                            return Err(crate::why());
+                            return Err(Refusal::InvalidInput);
                         };
                         id(explicit(&mut list.instance))?;
                     }
@@ -517,7 +517,7 @@ impl<'a> Library<'a> {
             for &(view, slot) in image.keys() {
                 let def = &parent.views[&view];
                 let TypeDef::Row { fields } = &parent.types[def.row_type.0 as usize] else {
-                    return Err(crate::why());
+                    return Err(Refusal::InvalidInput);
                 };
                 let Some(output) = delivered.get(&(def.query, slot)) else {
                     continue;
@@ -527,7 +527,7 @@ impl<'a> Library<'a> {
                         .join_ids(&output.existence, &row.record.label)
                         .map_err(|_| Refusal::Refused)?;
                     for (&id, value) in row.fields()? {
-                        let ty = fields.get(&FieldId(id)).ok_or_else(|| crate::why())?.ty;
+                        let ty = fields.get(&FieldId(id)).ok_or(Refusal::InvalidInput)?.ty;
                         member_text(parent, labels, &mut minimum, &label, ty, value, &|id| {
                             row.field(id).ok().cloned()
                         })?;
@@ -681,9 +681,9 @@ impl render::Snapshot for Library<'_> {
                 && relation.scope == Scope::PerSpace
             {
                 for (&id, field) in &row.fields {
-                    let ty = &relation.fields.get(&id).ok_or_else(|| crate::why())?.ty;
+                    let ty = &relation.fields.get(&id).ok_or(Refusal::InvalidInput)?.ty;
                     if !valid_input(plan, ty, field) {
-                        return Err(crate::why());
+                        return Err(Refusal::InvalidInput);
                     }
                 }
                 for value in row.fields.values() {
@@ -716,7 +716,7 @@ impl render::Snapshot for Library<'_> {
                     column.ty.ty == declared.ty
                 };
                 if !matches!(declared.kind, InputKind::Reference { .. }) && !same {
-                    return Err(crate::why());
+                    return Err(Refusal::InvalidInput);
                 }
                 let row = session_key(
                     child_owner(self.policy, hash, collection),
@@ -746,7 +746,7 @@ impl render::Snapshot for Library<'_> {
                     && let Some(c) = column.default
                 {
                     let Constant::Value { value, .. } = &plan.constants[c.0 as usize] else {
-                        return Err(crate::why());
+                        return Err(Refusal::InvalidInput);
                     };
                     let label = &world.field_labels[&(field.relation, field.field)];
                     current

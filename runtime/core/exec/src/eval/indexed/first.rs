@@ -13,11 +13,13 @@ fn position(row: &Row) -> (bool, &[u8], [u8; 32]) {
 impl Source<'_> {
     pub(in crate::eval) fn classes(&self, index: Index, now: i64) -> Result<Vec<u32>, Refusal> {
         match self {
-            Source::Loaded(image) => image.live_classes(index, now).map_err(|_| crate::why()),
+            Source::Loaded(image) => image
+                .live_classes(index, now)
+                .map_err(|_| Refusal::InvalidInput),
             #[cfg(not(target_arch = "wasm32"))]
             Source::Sqlite(snapshot, relation) => snapshot
                 .live_classes(*relation, index, now)
-                .map_err(|_| crate::why()),
+                .map_err(|_| Refusal::InvalidInput),
         }
     }
 }
@@ -43,7 +45,7 @@ impl Evaluator<'_> {
         let relation = window.relation;
         let key = access.source.relation();
         if key.lineage != self.plan.header.lineage || key.relation != relation {
-            return Err(crate::why());
+            return Err(Refusal::InvalidInput);
         }
         let Index::Declared(grouped) = first.grouped else {
             return Ok(None);
@@ -101,7 +103,7 @@ impl Evaluator<'_> {
             };
             cursor = page.cursor;
             let Some(Value::Number(bits)) = candidate.fields.get(&rank.0) else {
-                return Err(crate::why());
+                return Err(Refusal::InvalidInput);
             };
             let score = f64::from_bits(*bits);
             if kept.len() >= count && boundary != Some(score) {
@@ -115,7 +117,7 @@ impl Evaluator<'_> {
                 candidate
                     .fields
                     .get(&group.0)
-                    .ok_or_else(|| crate::why())?
+                    .ok_or(Refusal::InvalidInput)?
                     .clone(),
             )];
             let mut seek = WindowRead::new(first.grouped, 1);

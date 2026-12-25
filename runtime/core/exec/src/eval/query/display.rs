@@ -129,7 +129,7 @@ impl Read<'_, '_> {
         for source in sources {
             let index = source.node.0 as usize;
             let Operator::Scan { relation } = query.nodes[index].operator else {
-                return Err(crate::why());
+                return Err(Refusal::InvalidInput);
             };
             let label = cfc::membership(self.evaluator.world, relation, self.labels)?;
             let denied = !self
@@ -169,7 +169,7 @@ impl Read<'_, '_> {
                                 .relations
                                 .iter()
                                 .find(|(_, def)| def.row_type == row_type)
-                                .ok_or_else(|| crate::why())?;
+                                .ok_or(Refusal::InvalidInput)?;
                             Value::Reference(Reference::Row(RowKey {
                                 relation,
                                 id: Id::from_bytes([0; 32]),
@@ -206,7 +206,7 @@ impl Read<'_, '_> {
 fn masked_fields(body: &Block, mut hidden: Vec<bool>) -> Result<Vec<u32>, Refusal> {
     use Operation::*;
     if hidden.len() != body.parameters.len() {
-        return Err(crate::why());
+        return Err(Refusal::InvalidInput);
     }
     let [prefix @ .., record, array] = body.instructions.as_slice() else {
         return Err(Refusal::Refused);

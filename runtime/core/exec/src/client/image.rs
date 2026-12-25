@@ -51,7 +51,7 @@ pub fn encode_field(plan: &ExecutablePlan, ty: TypeId, datum: &Datum) -> Result<
         _ => datum,
     };
     crate::eval::types::check(plan, ty, datum)?;
-    stored(plan, ty, datum)?.ok_or_else(|| crate::why())
+    stored(plan, ty, datum)?.ok_or(Refusal::InvalidInput)
 }
 
 /// Encodes what a handler returned. A result that is absent has the form of the
@@ -93,7 +93,7 @@ fn stored(plan: &ExecutablePlan, ty: TypeId, datum: &Datum) -> Result<Option<Sto
         (TypeDef::Reference { .. }, Value::Reference(r)) => Stored::Ref(*match r {
             Reference::Row(key) | Reference::Field { row: key, .. } => key.id.as_bytes(),
             Reference::Handle(id) => id.as_bytes(),
-            _ => return Err(crate::why()),
+            _ => return Err(Refusal::InvalidInput),
         }),
         (TypeDef::Record { fields }, Value::Record(values)) => {
             let mut record = BTreeMap::new();
@@ -124,7 +124,7 @@ fn stored(plan: &ExecutablePlan, ty: TypeId, datum: &Datum) -> Result<Option<Sto
                 components,
             },
         ) => Stored::Vector(crate::map_vec(components, |c| c.bits())),
-        _ => return Err(crate::why()),
+        _ => return Err(Refusal::InvalidInput),
     }))
 }
 
@@ -134,7 +134,7 @@ pub fn storage_columns(
     relation: RelationId,
 ) -> Result<image::RelationColumnSpec, Refusal> {
     let mut spec = image::RelationColumnSpec::default();
-    let definition = plan.relations.get(&relation).ok_or_else(|| crate::why())?;
+    let definition = plan.relations.get(&relation).ok_or(Refusal::InvalidInput)?;
     for (&field, def) in &definition.fields {
         let kind = column(plan, def.ty.ty);
         spec.fields.insert(field.0, kind);
@@ -176,7 +176,7 @@ impl Confirmed {
         let mut principals = PlanSet::new();
         for ConfirmedRow { relation, row } in rows {
             if !plan.relations.contains_key(&relation) {
-                return Err(crate::why());
+                return Err(Refusal::InvalidInput);
             }
             grouped.entry(relation).or_default().push(row);
         }
@@ -203,7 +203,7 @@ impl Confirmed {
             loaded.push((relation_key, spec, rows));
         }
         Ok(Self {
-            image: image::SubscriptionImage::load(loaded).map_err(|_| crate::why())?,
+            image: image::SubscriptionImage::load(loaded).map_err(|_| Refusal::InvalidInput)?,
             relations,
             principals,
             lineage: plan.header.lineage,
@@ -234,7 +234,7 @@ impl Confirmed {
                 id,
             },
         });
-        self.image.stage(changes).map_err(|_| crate::why())
+        self.image.stage(changes).map_err(|_| Refusal::InvalidInput)
     }
 
     pub fn finish(&mut self, committed: bool) {
@@ -373,7 +373,7 @@ fn row_classes(row: &image::Row) -> impl Iterator<Item = u32> + '_ {
 fn reference_map(rows: &[ConfirmedRow]) -> Result<PlanTable<[u8; 32], RelationId>, Refusal> {
     let references = crate::table(crate::map_vec(rows, |r| (r.row.id, r.relation)));
     if references.len() != rows.len() {
-        return Err(crate::why());
+        return Err(Refusal::InvalidInput);
     }
     Ok(references)
 }
@@ -427,7 +427,7 @@ impl Decoded {
             // The store ignores unloaded relations. Even an expired row
             // would otherwise reserve its ID in the reference map.
             if confirmed.relations.binary_search(&relation).is_err() {
-                return Err(crate::why());
+                return Err(Refusal::InvalidInput);
             }
         }
         if removed {
@@ -452,23 +452,23 @@ impl Decoded {
         let mut added = Vec::new();
         let mut rows = Vec::with_capacity(changes.len());
         for ((relation, id), row) in changes {
-            let row = row.ok_or_else(|| crate::why())?;
+            let row = row.ok_or(Refusal::InvalidInput)?;
             if let Some(&old) = self.index.references.get(&id) {
                 if old != relation {
-                    return Err(crate::why());
+                    return Err(Refusal::InvalidInput);
                 }
                 if !self.index.classes.is_empty() {
                     let key = RelationKey {
                         relation,
                         lineage: confirmed.lineage,
                     };
-                    let image = confirmed.image.relation(key).ok_or_else(|| crate::why())?;
+                    let image = confirmed.image.relation(key).ok_or(Refusal::InvalidInput)?;
                     let old = image
                         .slot(&id)
                         .and_then(|s| image.row(s))
-                        .ok_or_else(|| crate::why())?;
+                        .ok_or(Refusal::InvalidInput)?;
                     for class in row_classes(&old) {
-                        let count = index.classes.get_mut(&class).ok_or_else(|| crate::why())?;
+                        let count = index.classes.get_mut(&class).ok_or(Refusal::InvalidInput)?;
                         *count -= 1;
                         if *count == 0 {
                             index.classes.remove(&class);
@@ -494,7 +494,7 @@ impl Decoded {
             );
             index.references = Rc::new(crate::table(added));
             if index.references.len() != count {
-                return Err(crate::why());
+                return Err(Refusal::InvalidInput);
             }
         }
         Ok(Refresh {
@@ -648,7 +648,7 @@ pub fn update_rows(
             continue;
         }
         let ConfirmedRow { relation, row } = confirmed;
-        let definition = plan.relations.get(&relation).ok_or_else(|| crate::why())?;
+        let definition = plan.relations.get(&relation).ok_or(Refusal::InvalidInput)?;
         let existence = label(row.labels.existence)?;
         let key = RowKey {
             relation,
@@ -660,7 +660,10 @@ pub fn update_rows(
                 .insert(key.clone(), policy.partition.to_le_bytes().to_vec());
         }
         if let Some(occurrence) = &row.occurrence {
-            let bytes = occurrence.as_slice().try_into().map_err(|_| crate::why())?;
+            let bytes = occurrence
+                .as_slice()
+                .try_into()
+                .map_err(|_| Refusal::InvalidInput)?;
             world
                 .row_order
                 .insert(key.clone(), (u64::from_be_bytes(bytes), existence.clone()));
@@ -668,7 +671,7 @@ pub fn update_rows(
         let mut fields = Vec::with_capacity(row.fields.len());
         for (id, value) in row.fields {
             let id = FieldId(id);
-            let field = definition.fields.get(&id).ok_or_else(|| crate::why())?;
+            let field = definition.fields.get(&id).ok_or(Refusal::InvalidInput)?;
             let field_label = label(
                 row.field_labels
                     .get(&id.0)
@@ -685,7 +688,7 @@ pub fn update_rows(
         let populated = fields.len();
         for (id, class) in row.field_labels {
             if !definition.fields.contains_key(&FieldId(id)) {
-                return Err(crate::why());
+                return Err(Refusal::InvalidInput);
             }
             if fields[..populated]
                 .binary_search_by_key(&FieldId(id), |(key, _)| *key)
@@ -858,7 +861,7 @@ fn bind_inputs(
             .get(&field.relation)
             .ok_or(Refusal::Missing)?;
         if !relation.fields.contains_key(&field.field) || !plan.inputs.contains_key(&input) {
-            return Err(crate::why());
+            return Err(Refusal::InvalidInput);
         }
         // A singleton is decided by the first two keys of its own range.
         let existing = {
@@ -869,7 +872,7 @@ fn bind_inputs(
                 .take_while(|key| key.relation == field.relation);
             let first = rows.next().cloned();
             if rows.next().is_some() {
-                return Err(crate::why());
+                return Err(Refusal::InvalidInput);
             }
             first
         };
@@ -882,7 +885,7 @@ fn bind_inputs(
             for (&column, def) in &relation.fields {
                 if let Some(c) = def.default {
                     let Constant::Value { value, .. } = &plan.constants[c.0 as usize] else {
-                        return Err(crate::why());
+                        return Err(Refusal::InvalidInput);
                     };
                     // A plan literal has public provenance. Reads add the
                     // field floor. Storing that floor as prior data would taint
@@ -935,7 +938,7 @@ pub(super) fn decode(
         return Err(Refusal::Limit);
     }
     use schema::Value as S;
-    let ty = plan.types.get(ty.0 as usize).ok_or_else(|| crate::why())?;
+    let ty = plan.types.get(ty.0 as usize).ok_or(Refusal::InvalidInput)?;
     let child = |ty, value| decode(plan, ty, value, label, references, depth + 1);
     let value = match (ty, value) {
         (TypeDef::Unit, S::Unit) => Value::Undefined,
@@ -951,10 +954,10 @@ pub(super) fn decode(
         (TypeDef::Time, S::Int(value)) => Value::Time(value),
         (TypeDef::Date, S::Int(value)) => Value::Date(value),
         (TypeDef::String, S::Text(value)) => {
-            Value::Text(Text::from_index_key(&value).map_err(|_| crate::why())?)
+            Value::Text(Text::from_index_key(&value).map_err(|_| Refusal::InvalidInput)?)
         }
         (TypeDef::Principal, S::Text(value) | S::Opaque(value)) => {
-            Value::Principal(Text::from_index_key(&value).map_err(|_| crate::why())?)
+            Value::Principal(Text::from_index_key(&value).map_err(|_| Refusal::InvalidInput)?)
         }
         (TypeDef::Bytes, S::Bytes(value)) => Value::Bytes(Bytes(value)),
         (TypeDef::Opaque, S::Opaque(value)) => Value::Opaque(Bytes(value)),
@@ -1018,7 +1021,7 @@ pub(super) fn decode(
             let mut record = try_map(values, |(id, value)| {
                 Ok((
                     id,
-                    child(fields.get(&id).ok_or_else(|| crate::why())?.ty, value)?,
+                    child(fields.get(&id).ok_or(Refusal::InvalidInput)?.ty, value)?,
                 ))
             })?;
             let populated = record.len();
@@ -1036,7 +1039,7 @@ pub(super) fn decode(
         }
         (TypeDef::Optional { value: inner }, value) => Value::Some(child(*inner, value)?),
         (TypeDef::Union { cases }, S::Union(tag, value)) => {
-            let ty = *cases.get(&tag).ok_or_else(|| crate::why())?;
+            let ty = *cases.get(&tag).ok_or(Refusal::InvalidInput)?;
             let payload = value
                 .map(|value| child(ty, *value))
                 .transpose()?
@@ -1051,10 +1054,10 @@ pub(super) fn decode(
         ) => Value::Vector {
             origin: VectorOrigin::Numbers,
             components: try_map(values, |value| {
-                Component::new(f32::from_bits(value)).map_err(|_| crate::why())
+                Component::new(f32::from_bits(value)).map_err(|_| Refusal::InvalidInput)
             })?,
         },
-        _ => return Err(crate::why()),
+        _ => return Err(Refusal::InvalidInput),
     };
     Ok(Datum::new(value, label.clone()))
 }
@@ -1179,7 +1182,7 @@ fn expired_rows_cannot_reserve_ids_in_unloaded_relations() {
     let mut edits = vec![RowEdit::Put(Box::new(row))];
     assert!(matches!(
         decoded.refresh(&confirmed, &edits),
-        Err(crate::why())
+        Err(Refusal::InvalidInput)
     ));
     edits.push(RowEdit::Remove {
         relation: fixture::REL,
@@ -1187,6 +1190,6 @@ fn expired_rows_cannot_reserve_ids_in_unloaded_relations() {
     });
     assert!(matches!(
         decoded.refresh(&confirmed, &edits),
-        Err(crate::why())
+        Err(Refusal::InvalidInput)
     ));
 }

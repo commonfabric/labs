@@ -477,7 +477,7 @@ impl Builder<'_, '_, '_> {
                 let mut positions = None;
                 for row in &rows {
                     if crate::position(&mut seen, row.id, list.len()) != list.len() {
-                        return Err(crate::why());
+                        return Err(Refusal::InvalidInput);
                     }
                     let prior = old.and_then(|items| {
                         crate::previous_position(
@@ -510,7 +510,7 @@ impl Builder<'_, '_, '_> {
                 let target = match node.holes.get(member).map(|datum| &*datum.value) {
                     Some(Value::Reference(crate::Reference::Handle(id))) => Some(*id),
                     Some(Value::Undefined) | None => None,
-                    _ => return Err(crate::why()),
+                    _ => return Err(Refusal::InvalidInput),
                 };
                 node.slots.push(Slot::Member(*interface, *view, target));
             }
@@ -572,7 +572,7 @@ fn display_value(
     if matches!(hole.sink, SinkClass::InsideLink | SinkClass::OutsideLink) {
         let shown = match &*datum.value {
             Value::Opaque(bytes) => {
-                Value::Text(Text::from_index_key(&bytes.0).map_err(|_| crate::why())?)
+                Value::Text(Text::from_index_key(&bytes.0).map_err(|_| Refusal::InvalidInput)?)
             }
             _ => Value::Undefined,
         };
@@ -587,7 +587,7 @@ fn display_value(
         _ => false,
     };
     if shown {
-        datum = displayed(plan, hole.ty, &datum).ok_or_else(|| crate::why())?;
+        datum = displayed(plan, hole.ty, &datum).ok_or(Refusal::InvalidInput)?;
     }
     Ok(datum)
 }

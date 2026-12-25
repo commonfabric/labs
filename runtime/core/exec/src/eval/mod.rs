@@ -585,12 +585,12 @@ impl<'a> Evaluator<'a> {
         self.check_arguments(definition.function, &args)?;
         // Every dispatch path observes the event floor on the unchanged field.
         if let Some(floors) = self.plan().interface.event_floors.get(&handler) {
-            let event = args.first_mut().ok_or_else(|| crate::why())?;
+            let event = args.first_mut().ok_or(Refusal::InvalidInput)?;
             let Value::Record(fields) = std::rc::Rc::make_mut(&mut event.value) else {
-                return Err(crate::why());
+                return Err(Refusal::InvalidInput);
             };
             for (field, policy) in floors {
-                let value = fields.get_mut(&field.0).ok_or_else(|| crate::why())?;
+                let value = fields.get_mut(&field.0).ok_or(Refusal::InvalidInput)?;
                 let floor = self.world.policies.get(policy).ok_or(Refusal::Refused)?;
                 value.label = labels
                     .declare(&value.label, floor)
@@ -603,7 +603,7 @@ impl<'a> Evaluator<'a> {
                 if !self.in_scope(key)
                     || self.plan.relations[&key.relation].scope != Scope::PerSession
                 {
-                    return Err(crate::why());
+                    return Err(Refusal::InvalidInput);
                 }
                 require_available(value, labels)?;
                 world
@@ -770,7 +770,7 @@ impl<'a> Evaluator<'a> {
             .get(function.0 as usize)
             .ok_or(Refusal::Missing)?;
         if function.body.parameters.len() != args.len() {
-            return Err(crate::why());
+            return Err(Refusal::InvalidInput);
         }
         function
             .body
@@ -910,7 +910,7 @@ impl<'a> Evaluator<'a> {
             Value::Array(_) => return Ok(input),
             Value::Some(list) => list.clone(),
             Value::Undefined => Datum::new(Value::Array(vec![]), input.label.clone()),
-            _ => return Err(crate::why()),
+            _ => return Err(Refusal::InvalidInput),
         };
         list.label = cfc::observe(labels, &list.label, &input.label)?;
         Ok(list)
@@ -923,7 +923,7 @@ impl<'a> Evaluator<'a> {
 
     fn constant_with_label(&self, id: ConstantId, label: &TimedLabel) -> Result<Datum, Refusal> {
         let Some(Constant::Value { value, .. }) = self.plan().constants.get(id.0 as usize) else {
-            return Err(crate::why());
+            return Err(Refusal::InvalidInput);
         };
         Ok(constant_datum(value, label))
     }

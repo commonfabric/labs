@@ -106,7 +106,7 @@ impl SubscriptionManager {
         fuel: u64,
     ) -> Result<Delivery, Refusal> {
         if self.entries.contains_key(&id) {
-            return Err(crate::why());
+            return Err(Refusal::InvalidInput);
         }
         let mut entry = Entry {
             request,
@@ -741,7 +741,7 @@ fn diff_rows(previous: &[OutputRow], next: &[OutputRow]) -> Result<Vec<Delta>, R
     let before: BTreeMap<_, _> = previous.iter().map(|row| (row.id, row)).collect();
     let after: BTreeMap<_, _> = next.iter().map(|row| (row.id, row)).collect();
     if before.len() != previous.len() || after.len() != next.len() {
-        return Err(crate::why());
+        return Err(Refusal::InvalidInput);
     }
     let mut changes = Vec::new();
     let mut order = Vec::new();
@@ -758,7 +758,7 @@ fn diff_rows(previous: &[OutputRow], next: &[OutputRow]) -> Result<Vec<Delta>, R
             let position = order
                 .iter()
                 .position(|id| *id == row.id)
-                .ok_or_else(|| crate::why())?;
+                .ok_or(Refusal::InvalidInput)?;
             if order.get(position + 1).copied() != anchor {
                 order.remove(position);
                 let at = anchor

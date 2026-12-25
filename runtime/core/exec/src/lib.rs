@@ -204,11 +204,3 @@ pub mod remote;
 pub mod space_instance;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod upgrade;
-
-/// TEMPORARY: prints where an input was refused.
-#[track_caller]
-pub fn why() -> Refusal {
-    #[cfg(not(target_arch = "wasm32"))]
-    eprintln!("INVALID at {}", std::panic::Location::caller());
-    Refusal::InvalidInput
-}

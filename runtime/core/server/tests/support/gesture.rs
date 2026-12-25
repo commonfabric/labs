@@ -232,8 +232,6 @@ struct Viewer {
     positions: Positions,
     // The core numbers its deliveries across sessions.
     delivered: u64,
-    /// Every message that the server sent.
-    received: Vec<u8>,
 }
 
 fn success(bytes: &[u8]) -> &[u8] {
@@ -269,7 +267,6 @@ impl Viewer {
             subscription: first.sub_id,
             positions: first.positions,
             delivered: 0,
-            received: vec![],
         };
         viewer.deliver(&ServerMessage::First(first), 0);
         viewer
@@ -292,7 +289,6 @@ impl Viewer {
     fn deliver(&mut self, message: &ServerMessage, mode: u8) {
         self.delivered += 1;
         let mut bytes = message.encode().unwrap();
-        self.received.extend(&bytes);
         bytes[5] |= mode << 4;
         bytes[10..18].copy_from_slice(&self.delivered.to_le_bytes());
         success(&self.core.deliver(&bytes));
@@ -360,10 +356,6 @@ impl Viewer {
         }
     }
 }
-
-/// Whether a session that reads for somebody has a limit.
-#[derive(Clone, Copy, Debug)]
-pub struct Limited(pub bool);
 
 /// A single installed space with independently authenticated viewers in caller order.
 pub struct Harness {
@@ -935,88 +927,6 @@ impl Harness {
     pub async fn leave(&mut self) {
         let mut viewer = self.viewers.pop().unwrap();
         viewer.socket.close(None).await.unwrap();
-    }
-
-    /// Opens a page of `instance` in a new session of `signer`. With `reads` the
-    /// session also reads for the first viewer: all that they may read, or, if it
-    /// is limited, only what everyone may read. Returns why the server refuses the
-    /// page, if it does.
-    #[allow(dead_code)]
-    pub async fn open_page(
-        &mut self,
-        signer: u8,
-        reads: Option<Limited>,
-        (instance, view): ([u8; 32], u32),
-    ) -> Result<usize, Refusal> {
-        use commonfabric_core_identity::{Covered, ReadDelegation, ReadsFor, Role, Scope};
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-        let now = now.as_millis() as u64;
-        let grant = reads.map(|Limited(limited)| {
-            let scope = Scope {
-                spaces: Covered::All,
-                role: Role::Reader,
-                further: false,
-                verbs: Covered::Only(vec![]),
-                reads: limited.then(Vec::new),
-            };
-            ReadDelegation::issue(
-                &key(self.viewers[0].signer),
-                key(signer).did().clone(),
-                Some(key(99).did().clone()),
-                ReadsFor,
-                scope,
-                now - 1000,
-                Some(now + 600_000),
-            )
-            .unwrap()
-            .encode()
-            .unwrap()
-        });
-        let url = format!("ws://{}/ws", self.addr);
-        let (mut socket, _) = open_with_reader(url, signer, browser(), grant.as_deref()).await;
-        let request = ClientMessage::Subscribe(SubscribeMessage {
-            sub_id: 1,
-            request_id: 1,
-            space: installed::id(SPACE).to_vec(),
-            instance: instance.to_vec(),
-            view,
-            parameters: vec![],
-            window: ViewWindow {
-                cursor: vec![],
-                count: 10,
-            },
-            held_plan_hashes: vec![],
-            positions: None,
-            include_changes: false,
-            session_values: vec![],
-        });
-        loop {
-            let message = Message::Binary(request.encode().unwrap().into());
-            socket.send(message).await.unwrap();
-            match timeout(LIMIT, receive(&mut socket)).await.unwrap() {
-                ServerMessage::First(first) => {
-                    self.viewers.push(Viewer::start(socket, first, signer));
-                    return Ok(self.viewers.len() - 1);
-                }
-                ServerMessage::Refusal(refusal) => match refusal.reason {
-                    Refusal::Busy { retry_after_ms } => {
-                        let wait = std::time::Duration::from_millis(retry_after_ms.into());
-                        tokio::time::sleep(wait).await;
-                    }
-                    reason => return Err(reason),
-                },
-                reply => panic!("Expected a page or a refusal, got {reply:?}"),
-            }
-        }
-    }
-
-    /// Whether the server sent `text` to a viewer, on the page or beside it. A
-    /// message holds text in two bytes for each unit.
-    #[allow(dead_code)]
-    pub fn received(&self, index: usize, text: &str) -> bool {
-        let text: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        let received = &self.viewers[index].received;
-        received.windows(text.len()).any(|part| part == text)
     }
 
     /// Why the server refuses the page to a new session of this signer, if it does.

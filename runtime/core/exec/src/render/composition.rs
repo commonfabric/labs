@@ -368,7 +368,7 @@ impl Frame<'_> {
                                     .insert(sub_plan, pattern)
                                     .is_some_and(|old| old != pattern)
                             {
-                                return Err(crate::why());
+                                return Err(Refusal::InvalidInput);
                             }
                         }
                         let pattern = fields.get(id).copied();
@@ -397,7 +397,7 @@ impl Frame<'_> {
                         let Value::Reference(Reference::Pattern { use_id, bindings }) =
                             &*reference.value
                         else {
-                            return Err(crate::why());
+                            return Err(Refusal::InvalidInput);
                         };
                         let Some(bound) = evaluator.plan().sub_plans.get(use_id) else {
                             self.slot_error(&address, old);
@@ -586,7 +586,7 @@ impl Frame<'_> {
             };
             let mut world = std::borrow::Cow::Borrowed(child.world);
             for (id, datum) in inputs.iter_mut() {
-                let input = plan.inputs.get(id).ok_or_else(|| crate::why())?;
+                let input = plan.inputs.get(id).ok_or(Refusal::InvalidInput)?;
                 *datum = crate::eval::with_presence(plan, input.ty, datum.clone());
                 crate::eval::types::check(plan, input.ty, datum).inspect_err(|_| {
                     cfc::Cause::ChildInput.refused();
@@ -721,7 +721,7 @@ impl Frame<'_> {
                         source.label.clone(),
                     ),
                     Value::Reason(_) => source.clone(),
-                    _ => return Err(crate::why()),
+                    _ => return Err(Refusal::InvalidInput),
                 }
             }
             _ => self.snapshot.reference(request, row, binding)?,
@@ -781,7 +781,7 @@ impl Evaluator<'_> {
     ) -> Result<Datum, Refusal> {
         let ty = plan.functions[function.0 as usize].body.parameters[0];
         let TypeDef::Row { fields } = &plan.types[ty.0 as usize] else {
-            return Err(crate::why());
+            return Err(Refusal::InvalidInput);
         };
         let mut record = None;
         let columns = row.fields()?;
@@ -789,12 +789,12 @@ impl Evaluator<'_> {
             let Value::Some(inner) = &*value.value else {
                 continue;
             };
-            let field = fields.get(&FieldId(id)).ok_or_else(|| crate::why())?;
+            let field = fields.get(&FieldId(id)).ok_or(Refusal::InvalidInput)?;
             if field.optional
                 && !matches!(plan.types[field.ty.0 as usize], TypeDef::Optional { .. })
             {
                 if *inner.value == Value::Undefined {
-                    return Err(crate::why());
+                    return Err(Refusal::InvalidInput);
                 }
                 let values = record.get_or_insert_with(|| columns.clone());
                 let label = cfc::join(labels, &value.label, &inner.label)?;

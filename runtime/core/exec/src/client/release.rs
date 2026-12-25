@@ -324,7 +324,7 @@ impl<'a> CheckedFrame<'a> {
             }
         }
         if views.keys().any(|sub| !touched.contains(sub)) {
-            return Err(crate::why());
+            return Err(Refusal::InvalidInput);
         }
         let mut settled = BTreeSet::new();
         for settlement in &message.settlements {

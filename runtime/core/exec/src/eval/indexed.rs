@@ -130,7 +130,7 @@ impl WindowRead<'_> {
                     },
                     after,
                 )
-                .map_err(|_| crate::why()),
+                .map_err(|_| Refusal::InvalidInput),
             #[cfg(not(target_arch = "wasm32"))]
             Source::Sqlite(snapshot, relation) => snapshot
                 .ordered_page(
@@ -144,7 +144,7 @@ impl WindowRead<'_> {
                     },
                     after,
                 )
-                .map_err(|_| crate::why())
+                .map_err(|_| Refusal::InvalidInput)
                 .map(|rows| {
                     rows.into_iter()
                         .map(|(key, cursor, row)| (key, cursor, row.into()))
@@ -252,7 +252,7 @@ impl WindowRead<'_> {
     ) -> Result<Tracked, Refusal> {
         use super::invalidation::{Interest, Range, Stream};
         if self.reverse || self.after.is_some() || !self.prefix.is_empty() {
-            return Err(crate::why());
+            return Err(Refusal::InvalidInput);
         }
         let relation = source.relation();
         let input = commonfabric_core_ir::plan::ViewInput::Relation {
@@ -438,7 +438,7 @@ impl EqualitySeek {
         now: i64,
     ) -> Result<Vec<Row>, Refusal> {
         if source.relation() != self.relation {
-            return Err(crate::why());
+            return Err(Refusal::InvalidInput);
         }
         let prefix = [Some(value)];
         let mut read = WindowRead::new(self.index, u32::MAX as usize);
@@ -526,7 +526,7 @@ impl Evaluator<'_> {
         }
         let key = access.source.relation();
         if key.lineage != self.plan.header.lineage || key.relation != *relation {
-            return Err(crate::why());
+            return Err(Refusal::InvalidInput);
         }
         let direct = definition.indexes.iter().find_map(|(&id, i)| {
             matches!(i, IndexDef::Ordered { keys } if *keys == spec.order
@@ -567,11 +567,11 @@ impl Evaluator<'_> {
         let nonempty = match access.source {
             Source::Loaded(image) => image
                 .live_classes(Index::Declared(index.0), now)
-                .map_err(|_| crate::why())?,
+                .map_err(|_| Refusal::InvalidInput)?,
             #[cfg(not(target_arch = "wasm32"))]
             Source::Sqlite(snapshot, key) => snapshot
                 .live_classes(key, Index::Declared(index.0), now)
-                .map_err(|_| crate::why())?,
+                .map_err(|_| Refusal::InvalidInput)?,
         };
         for class in &nonempty {
             let label = access.classes.get(class).ok_or(Refusal::Refused)?;

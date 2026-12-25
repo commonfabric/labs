@@ -256,7 +256,7 @@ impl Read<'_, '_> {
             )?;
             self.value(&value)?;
             let Value::Text(t) = &*value.value else {
-                return Err(crate::why());
+                return Err(Refusal::InvalidInput);
             };
             fields.push(t.clone());
         }

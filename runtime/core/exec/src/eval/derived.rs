@@ -28,7 +28,7 @@ impl Group {
         mut resolve: impl FnMut(u32, u32) -> Option<TimedLabel>,
     ) -> Result<TimedLabel, Refusal> {
         let mut parts = self.parts.iter();
-        let first = parts.next().ok_or_else(|| crate::why())?;
+        let first = parts.next().ok_or(Refusal::InvalidInput)?;
         let seed = resolve(first.class, first.integrity).ok_or(Refusal::Refused)?;
         parts.try_fold(seed, |label, p| {
             labels
@@ -56,7 +56,7 @@ pub fn top(
         .aggregate_has_expiries(target)
         .map_err(|_| Refusal::Missing)?
     {
-        return Err(crate::why());
+        return Err(Refusal::InvalidInput);
     }
     let classes = classes.iter().copied().collect::<BTreeSet<_>>();
     let score = |key: &[u8]| -> Result<Group, Refusal> {
@@ -77,7 +77,7 @@ pub fn top(
                 group.parts.push(part);
             }
         }
-        group.value = total.try_into().map_err(|_| crate::why())?;
+        group.value = total.try_into().map_err(|_| Refusal::InvalidInput)?;
         Ok(group)
     };
     let approved = classes.iter().copied().collect::<Vec<_>>();
@@ -221,7 +221,7 @@ pub(super) fn representatives(
     let mut rows = vec![];
     let mut counts = BTreeMap::new();
     for group in top(snapshot, target, classes, limit)? {
-        let key = integer_group(&group.key).map_err(|_| crate::why())?;
+        let key = integer_group(&group.key).map_err(|_| Refusal::InvalidInput)?;
         let mut seek = WindowRead::new(index, 1);
         let prefix = [Some(Value::Int(key))];
         seek.prefix = &prefix;

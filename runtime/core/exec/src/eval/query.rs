@@ -73,7 +73,7 @@ impl OutputRow {
 pub(super) fn record(value: &Datum) -> Result<&PlanTable<u32, Datum>, Refusal> {
     match &*value.value {
         Value::Record(fields) => Ok(fields),
-        _ => Err(crate::why()),
+        _ => Err(Refusal::InvalidInput),
     }
 }
 
@@ -584,7 +584,7 @@ impl Read<'_, '_> {
         };
         let params: Params = crate::table(params);
         if caller.next().is_some() {
-            return Err(crate::why());
+            return Err(Refusal::InvalidInput);
         }
         let unguarded = |input: &&Unavailable| {
             !query
@@ -1195,10 +1195,10 @@ impl Read<'_, '_> {
                 #[cfg(not(target_arch = "wasm32"))]
                 if i == 2 && sliced {
                     let mut rows = std::mem::take(&mut results[1]);
-                    let spec = postings::slice(query).ok_or_else(|| crate::why())?;
+                    let spec = postings::slice(query).ok_or(Refusal::InvalidInput)?;
                     for row in &mut rows {
                         row.order = self.window_order(spec, row.id, row.order.clone(), &|_| {
-                            Err(crate::why())
+                            Err(Refusal::InvalidInput)
                         })?;
                     }
                     self.charge(rows.len())?;
@@ -1271,23 +1271,23 @@ impl Read<'_, '_> {
         let mut cursors = Vec::new();
         #[cfg(not(target_arch = "wasm32"))]
         if !mask.fields.is_empty() {
-            for row in results.last_mut().ok_or_else(|| crate::why())? {
+            for row in results.last_mut().ok_or(Refusal::InvalidInput)? {
                 let Value::Record(fields) = Rc::make_mut(&mut row.record.value) else {
-                    return Err(crate::why());
+                    return Err(Refusal::InvalidInput);
                 };
                 for key in &mask.fields {
                     fields.insert(*key, Datum::new(Value::Undefined, self.labels.public()));
                 }
             }
         }
-        let rows = results.pop().ok_or_else(|| crate::why())?;
+        let rows = results.pop().ok_or(Refusal::InvalidInput)?;
         if let Operator::Window { spec, .. } = &query.nodes[end].operator {
             for row in &rows {
                 let QueryOrder::Tuple { keys, .. } = &*row.order else {
-                    return Err(crate::why());
+                    return Err(Refusal::InvalidInput);
                 };
                 let [fields @ .., input_order, _] = keys.as_slice() else {
-                    return Err(crate::why());
+                    return Err(Refusal::InvalidInput);
                 };
                 let mut values = PlanTable::new();
                 for (key, part) in spec.order.iter().zip(fields) {
@@ -1414,7 +1414,7 @@ impl Read<'_, '_> {
                         )?;
                         self.observe(&result.label)?;
                         if crate::runtime::numeric::as_number(&result.value)
-                            .map_err(|_| crate::why())?
+                            .map_err(|_| Refusal::InvalidInput)?
                             < 0.
                         {
                             output[i].record = row.record.clone();
@@ -1441,7 +1441,7 @@ impl Read<'_, '_> {
                             let result = read.function(*compare, vec![a.clone(), b.clone()])?;
                             read.observe(&result.label)?;
                             crate::runtime::numeric::as_number(&result.value)
-                                .map_err(|_| crate::why())?
+                                .map_err(|_| Refusal::InvalidInput)?
                                 > 0.0
                         }
                     })
@@ -1544,7 +1544,7 @@ impl Read<'_, '_> {
                         match &*array.value {
                             Value::Some(value) => value,
                             Value::Undefined => return Ok(vec![]),
-                            _ => return Err(crate::why()),
+                            _ => return Err(Refusal::InvalidInput),
                         }
                     } else {
                         array
@@ -1556,7 +1556,7 @@ impl Read<'_, '_> {
                         array,
                         member,
                     )
-                    .ok_or_else(|| crate::why())?;
+                    .ok_or(Refusal::InvalidInput)?;
                     return self.bound_output(output);
                 }
                 if arguments.is_empty() && self.evaluator.bindings.contains_key(input) {
@@ -1895,7 +1895,7 @@ impl Read<'_, '_> {
     fn array_items<'a>(&mut self, result: &'a Datum) -> Result<&'a [Datum], Refusal> {
         self.observe(&result.label)?;
         let Value::Array(items) = &*result.value else {
-            return Err(crate::why());
+            return Err(Refusal::InvalidInput);
         };
         self.charge(items.len())?;
         Ok(items)
@@ -1921,7 +1921,7 @@ impl Read<'_, '_> {
             match *result.value {
                 Value::Bool(false) => return Ok(None),
                 Value::Bool(true) => row.record.clone(),
-                _ => return Err(crate::why()),
+                _ => return Err(Refusal::InvalidInput),
             }
         } else {
             result
@@ -1981,7 +1981,7 @@ impl Read<'_, '_> {
                 let plan = self.evaluator.plan();
                 let ty = plan.functions[function.0 as usize].body.parameters[args.len()];
                 let TypeDef::Array { element } = plan.types[ty.0 as usize] else {
-                    return Err(crate::why());
+                    return Err(Refusal::InvalidInput);
                 };
                 if rows.len() >= super::types::MAX_INPUT_NODES {
                     return Err(self.bound(Limit::Rows, super::types::MAX_INPUT_NODES as u64));
@@ -2046,9 +2046,9 @@ impl Read<'_, '_> {
         let values = handed.0.take();
         for argument in shared {
             let QueryArgument::Shared { field, .. } = argument else {
-                return Err(crate::why());
+                return Err(Refusal::InvalidInput);
             };
-            let value = values.get(*field as usize).ok_or_else(|| crate::why())?;
+            let value = values.get(*field as usize).ok_or(Refusal::InvalidInput)?;
             let (value, rows) = value.clone();
             inputs.scans.extend(rows.map(|rows| (args.len(), rows)));
             // The verifier fixed the type that this function returns.
@@ -2283,7 +2283,7 @@ impl Read<'_, '_> {
             .plan()
             .relations
             .get(&key.relation)
-            .ok_or_else(|| crate::why())?;
+            .ok_or(Refusal::InvalidInput)?;
         let mut fields = PlanTable::new();
         for (field, column) in &definition.fields {
             self.charge(1)?;
@@ -2358,7 +2358,7 @@ impl Read<'_, '_> {
             trace.rows.insert(key.clone());
         }
         if relation.is_some_and(|rel| rel != key.relation) {
-            return Err(crate::why());
+            return Err(Refusal::InvalidInput);
         }
         let label = cfc::row_membership(self.evaluator.world, key, self.labels)?;
         self.observe(&label)?;
@@ -2392,12 +2392,14 @@ impl Read<'_, '_> {
                 let value = self.parameter(*id, params)?;
                 self.function(*function, vec![value])
             }
-            QueryArgument::Column { .. } | QueryArgument::Shared { .. } => Err(crate::why()),
+            QueryArgument::Column { .. } | QueryArgument::Shared { .. } => {
+                Err(Refusal::InvalidInput)
+            }
         }
     }
 
     fn parameter(&mut self, id: ParameterId, params: &Params<'_>) -> Result<Datum, Refusal> {
-        let (declaration, value) = params.get(&id).ok_or_else(|| crate::why())?;
+        let (declaration, value) = params.get(&id).ok_or(Refusal::InvalidInput)?;
         let failed = self.evaluator.isolated && value.failed();
         if self.evaluator.world.reasons.contains_key(&id)
             || !failed && !self.meets_integrity(self.parameter_integrity(declaration)?, value)?
@@ -2421,7 +2423,7 @@ impl Read<'_, '_> {
             .plan()
             .inputs
             .get(&input)
-            .ok_or_else(|| crate::why())?
+            .ok_or(Refusal::InvalidInput)?
             .requires_integrity)
     }
 
@@ -2467,7 +2469,7 @@ impl Read<'_, '_> {
         path: &[FieldId],
         params: &Params<'_>,
     ) -> Result<Datum, Refusal> {
-        let (declaration, value) = params.get(&id).ok_or_else(|| crate::why())?;
+        let (declaration, value) = params.get(&id).ok_or(Refusal::InvalidInput)?;
         let mut ty = declaration.ty;
         let mut value = match self.evaluator.world.reasons.get(&id) {
             Some(reason) => reason.clone(),
@@ -2491,12 +2493,12 @@ impl Read<'_, '_> {
                 Some(TypeDef::Record { fields }) => fields.get(&field.0),
                 _ => None,
             }
-            .ok_or_else(|| crate::why())?;
+            .ok_or(Refusal::InvalidInput)?;
             ty = declared.ty;
             value = match fields.get(&field.0) {
                 Some(value) => value.clone(),
                 None if declared.optional => Datum::new(Value::Undefined, value.label),
-                None => return Err(crate::why()),
+                None => return Err(Refusal::InvalidInput),
             };
             if let Value::Some(child) = &*value.value {
                 self.observe(&value.label)?;
@@ -2706,7 +2708,7 @@ impl Read<'_, '_> {
         }
         match *value.value {
             Value::Bool(result) => Ok(result),
-            _ => Err(crate::why()),
+            _ => Err(Refusal::InvalidInput),
         }
     }
 
@@ -2850,7 +2852,7 @@ impl Read<'_, '_> {
                 self.value(&value)?;
                 let token = match &*value.value {
                     Value::Bytes(token) | Value::Opaque(token) => token,
-                    _ => return Err(crate::why()),
+                    _ => return Err(Refusal::InvalidInput),
                 };
                 let cursor = self
                     .evaluator
@@ -2900,7 +2902,7 @@ impl Read<'_, '_> {
             }
             value => value,
         };
-        crate::runtime::numeric::index(value).map_err(|_| crate::why())
+        crate::runtime::numeric::index(value).map_err(|_| Refusal::InvalidInput)
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -3231,7 +3233,7 @@ fn row_key(datum: &Datum) -> Result<&RowKey, Refusal> {
     match &*datum.value {
         Value::Reference(Reference::Row(row)) => Ok(row),
         Value::Some(value) => row_key(value),
-        _ => Err(crate::why()),
+        _ => Err(Refusal::InvalidInput),
     }
 }
 
@@ -3243,10 +3245,10 @@ pub(super) fn size(value: &Datum) -> Result<usize, Refusal> {
             if value.is_finite() && value >= 0.0 && value.fract() == 0.0 {
                 Ok(value.min(f64::from(u32::MAX)) as usize)
             } else {
-                Err(crate::why())
+                Err(Refusal::InvalidInput)
             }
         }
-        _ => Err(crate::why()),
+        _ => Err(Refusal::InvalidInput),
     }
 }
 
@@ -3263,7 +3265,7 @@ fn columns(plan: &ExecutablePlan, ty: TypeId) -> Result<PlanTable<u32, TypeId>, 
                 columns.insert(id, ty.ty);
             }
         }
-        _ => return Err(crate::why()),
+        _ => return Err(Refusal::InvalidInput),
     }
     Ok(columns)
 }
@@ -3321,7 +3323,7 @@ impl Evaluator<'_> {
         labels: &mut LabelDictionary,
     ) -> Result<Datum, Refusal> {
         self.parameter_value(id, parameter, caller, labels)?
-            .ok_or_else(|| crate::why())
+            .ok_or(Refusal::InvalidInput)
     }
 
     /// Resolves parameters in signature order. A label expression can
@@ -3537,7 +3539,7 @@ fn numeric_key(
     }
     crate::runtime::numeric::as_number(&value.value)
         .map(Some)
-        .map_err(|_| crate::why())
+        .map_err(|_| Refusal::InvalidInput)
 }
 
 fn numeric_order(a: Option<f64>, b: Option<f64>, direction: &Direction) -> Ordering {
