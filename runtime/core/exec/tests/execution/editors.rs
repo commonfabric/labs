@@ -175,15 +175,15 @@ export default pattern((s: PatternState<State>) => ({
         })
         .unwrap();
     let viewer = session(&labels, "owner", 1);
-    let mut slots = Vec::new();
-    for (&input, def) in &plan.inputs {
-        if let TypeDef::Reference {
-            kind: RefKind::Writable { row_type, field },
-        } = plan.types[def.ty.0 as usize]
-        {
-            slots.push((input, row_type, field));
-        }
-    }
+    // A page reads a field through one input and writes it through another.
+    let exports = &compiled.updated_lock.exports.active;
+    let slots = ["draft", "last"].map(|name| {
+        let inputs = ["input", "state"].map(|prefix| {
+            let id = exports.get(&format!("{prefix}:entry#default.{name}"));
+            id.map(|&id| InputId(id))
+        });
+        (name, inputs)
+    });
     let (view, column) = plan
         .templates
         .values()
@@ -195,23 +195,25 @@ export default pattern((s: PatternState<State>) => ({
         .unwrap();
     let mut packed = |other_row: bool, known: bool| {
         let mut data = world(&labels);
-        for &(input, row_type, field) in &slots {
-            let (&relation, definition) = plan
-                .relations
-                .iter()
-                .find(|(_, relation)| relation.row_type == row_type)
-                .unwrap();
-            // The name of a field is in the lock only.
-            let last = compiled.updated_lock.fields[&relation.0].active["last"] == field.0;
+        for (name, inputs) in slots {
+            let last = name == "last";
             if last && !known {
                 continue;
             }
+            let names = &compiled.updated_lock.fields;
+            let (relation, field) = names
+                .iter()
+                .find_map(|(&relation, names)| Some((relation, *names.active.get(name)?)))
+                .unwrap();
+            let (relation, field) = (RelationId(relation), FieldId(field));
             let order = if last && other_row { 2 } else { 1 };
-            let texts = definition.fields.keys();
+            let texts = plan.relations[&relation].fields.keys();
             let texts = texts.map(|&field| (field, Value::Text("Milk".into())));
             let key = insert_ordered(&mut data, relation, &identity, &labels, order, texts);
             data.partitions.insert(key.clone(), vec![1]);
-            data.inputs.insert(input, (key, field));
+            for input in inputs.into_iter().flatten() {
+                data.inputs.insert(input, (key.clone(), field));
+            }
         }
         for (&relation, definition) in &plan.relations {
             data.existence.insert(relation, labels.public());

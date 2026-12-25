@@ -5263,7 +5263,7 @@ async fn a_control_hides_its_private_text_while_its_handler_reaches_other_reader
         (
             "a message",
             "\"draft\" | \"other\"",
-            "s.other?.note({ text: \"Edited\" });",
+            "const other = s.other; if (other !== undefined) other.note({ text: \"Edited\" });",
         ),
     ];
     for (scope, other_scope) in [("PerSession", "PerUser"), ("PerUser", "PerSession")] {
