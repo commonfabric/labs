@@ -682,7 +682,9 @@ impl Live {
         let mut projected = match peer {
             Some(peer) => {
                 let windows = Default::default();
-                self.projection_of(peer, instance, installed, false, named, &windows, None)
+                self.projection_of(
+                    peer, instance, installed, false, named, &windows, None, true,
+                )
             }
             None => {
                 let labels = &mut LabelDictionary::new();

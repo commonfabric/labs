@@ -1023,7 +1023,10 @@ async fn next(page: &mut Socket) -> ServerMessage {
 /// Sends messages of a page and gives the outcomes of the events among them.
 /// An event that is answered `busy` is sent again, as a client does, until it
 /// has another outcome. Then this gives nothing.
-async fn outcomes(page: &mut Socket, mut messages: Vec<ClientMessage>) -> Option<Vec<Outcome>> {
+pub(super) async fn outcomes(
+    page: &mut Socket,
+    mut messages: Vec<ClientMessage>,
+) -> Option<Vec<Outcome>> {
     let mut repeated = false;
     loop {
         for message in &messages {

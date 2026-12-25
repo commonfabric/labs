@@ -1571,7 +1571,8 @@ pub(crate) fn check_local_labels(
     )
 }
 
-fn check_local_shapes<'a>(
+/// The same for labels that need no class.
+pub(crate) fn check_local_shapes<'a>(
     auth: &Verified,
     direct: Option<PrincipalId>,
     reader: Option<PrincipalId>,

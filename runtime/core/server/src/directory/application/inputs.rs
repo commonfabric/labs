@@ -833,9 +833,21 @@ impl Reference {
         label.try_into().ok()
     }
 
+    /// Withholds the value from every reader of this snapshot, under a label that
+    /// nobody satisfies.
+    pub fn withhold(&mut self) -> Option<()> {
+        self.stored = nobody().try_into().ok()?;
+        self.rules.clear();
+        self.required = None;
+        Some(())
+    }
+
+    pub fn expired(&self, time: u64) -> bool {
+        self.expiry.is_some_and(|t| t < time as i64)
+    }
+
     pub fn readable(&self, reader: &str, clearance: &Clearance, time: u64) -> bool {
-        self.expiry.is_none_or(|t| t >= time as i64)
-            && self.label(reader).is_some_and(|l| clearance.allows(&l))
+        !self.expired(time) && self.label(reader).is_some_and(|l| clearance.allows(&l))
     }
 
     fn has_evidence(&self, reader: &str) -> bool {

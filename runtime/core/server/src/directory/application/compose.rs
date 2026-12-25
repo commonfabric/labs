@@ -1720,6 +1720,8 @@ pub(crate) struct Trail {
     /// Whether it came here from another space.
     crossed: bool,
     indirect: std::rc::Rc<std::cell::Cell<usize>>,
+    /// What the instances of this space have read of its root.
+    pub(super) root: root::Readings,
 }
 
 impl Trail {
@@ -1730,6 +1732,7 @@ impl Trail {
             levels: vec![],
             crossed: false,
             indirect: Default::default(),
+            root: Default::default(),
         }
     }
 
@@ -1738,6 +1741,7 @@ impl Trail {
             levels: vec![root],
             crossed: false,
             indirect: Default::default(),
+            root: Default::default(),
         }
     }
 
@@ -1747,6 +1751,7 @@ impl Trail {
             levels: vec![instance],
             crossed: false,
             indirect: self.indirect.clone(),
+            root: self.root.clone(),
         }
     }
 
@@ -1770,6 +1775,7 @@ impl Trail {
         self.count()?;
         Some(Self {
             crossed: true,
+            root: Default::default(),
             ..self.restart(instance)
         })
     }
@@ -1825,9 +1831,9 @@ impl Execution<'_> {
             labels,
             None,
         )?;
-        let composed = self
-            .live?
-            .compose_handles(peer, installed, skip, &mut current, trail);
+        let live = self.live?;
+        live.attach_exports(peer, installed, None, &mut current, &trail.root);
+        let composed = live.compose_handles(peer, installed, skip, &mut current, trail);
         if composed.is_none() {
             *labels = current.labels;
             return None;
@@ -2016,6 +2022,8 @@ impl Live {
         remote.absence(&directory, &target, &busy)
     }
 
+    /// Reads what `current` takes from the root of the space and from the
+    /// instances it refers to.
     pub(super) fn compose_projection(
         &self,
         peer: &Peer,
@@ -2024,6 +2032,7 @@ impl Live {
         mut current: Projection,
         trail: &Trail,
     ) -> Option<Projection> {
+        self.attach_exports(peer, installed, None, &mut current, &trail.root);
         self.compose_handles(peer, installed, skip, &mut current, trail)?;
         Some(current)
     }
@@ -2031,7 +2040,7 @@ impl Live {
     /// Reads the values that `current` takes from the instances it refers to.
     /// An instance that has no projection is unavailable to it (VIEW-80). So is
     /// the reference that closes a cycle (XSPACE-59).
-    fn compose_handles(
+    pub(super) fn compose_handles(
         &self,
         peer: &Peer,
         installed: &InstancePlan,
