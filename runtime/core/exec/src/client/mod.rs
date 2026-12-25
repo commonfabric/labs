@@ -1238,15 +1238,7 @@ impl BrowserCore {
             }
         }
         for press in &mut self.waiting {
-            press.over |= press
-                .repeats
-                .as_ref()
-                .is_some_and(|id| rejected.contains(id));
-            for value in press.fields.values_mut().chain(&mut press.shown) {
-                for (&old, &new) in &rekeys {
-                    rewrite_reference(value, old, new);
-                }
-            }
+            press.settle(&rejected, &rekeys);
         }
         for (
             id,
@@ -1599,10 +1591,10 @@ impl BrowserCore {
             Some(press) => press.number,
             None => self.last_event.checked_add(1).ok_or(Refusal::Limit)?,
         };
-        let stated = match &waited {
-            Some(press) => press.values.clone(),
-            None if session_local || reviewed => Default::default(),
-            None => waiting::tab_values(&verified, &world, &self.session_local, &request),
+        let stated = if waited.is_some() || session_local || reviewed {
+            Vec::new()
+        } else {
+            waiting::tab_values(&verified, &world, &self.session_local, &request)
         };
         let authority = PlanTable::new();
         let bindings = PlanTable::new();
@@ -1667,38 +1659,17 @@ impl BrowserCore {
             &mut self.labels,
             &mut observed,
         )?;
-        // A text field sends its own text. The field that it shows can have
-        // another one by now.
-        let sent = if session_local || reviewed {
-            None
-        } else {
-            let template = &verified.executable().templates[&shown_in];
-            let sends =
-                |argument: &EventArgument| matches!(argument, EventArgument::Payload { .. });
-            render::event_control(&template.root, &mut (control.1 as usize))
-                .filter(|_| binding.arguments.values().any(sends))
-                .and_then(|(_, _, attributes)| {
-                    (attributes?.iter())
-                        .find(|(name, _)| matches!(name.index_key(), b"value" | b"checked"))
-                })
-                .and_then(|(_, attribute)| template.holes.get(&attribute.hole()?))
-                .map(|hole| hole.field)
-        };
-        let shows = |column| Some(row.as_ref()?.field(column).ok()?.clone());
         if let Some(press) = &waited {
-            let same = |a: Option<&Datum>, b: Option<&Datum>| {
-                a.map(|datum| &datum.value) == b.map(|datum| &datum.value)
-            };
-            let arguments =
-                (press.open.iter()).all(|field| same(fields.get(field), press.fields.get(field)));
-            if !arguments
-                || press.shown.is_some()
-                    && !same(sent.and_then(shows).as_ref(), press.shown.as_ref())
-            {
+            if (press.shown.iter()).any(|(number, shown)| {
+                waiting::shows(*number, &press.sent, &fields, row.as_ref())
+                    .is_none_or(|now| *now.value != *shown.value)
+            }) {
                 return publish(outdated());
             }
             // An argument that depends on the space stays what the page showed.
-            fields.clone_from(&press.fields);
+            if let Value::Record(shown) = &*press.argument.value {
+                fields.clone_from(shown);
+            }
         }
         // A checked directory view can omit durable state from the browser.
         // As with unbound wishes, only the server can resolve that state.
@@ -1787,93 +1758,63 @@ impl BrowserCore {
             && !entry
             && !(self.pending.is_empty() && self.waiting.is_empty())
         {
-            let mut computed = Vec::new();
-            let mut shown = PlanKeys::new();
-            let view = verified.executable().templates[&shown_in].view;
-            let used = |sent| waiting::shown_by(&verified, &policy, view, sent);
-            for (field, argument) in &binding.arguments {
-                let fields = match argument {
-                    EventArgument::Column { field } => used(waiting::Sent::Column(*field)),
-                    EventArgument::Compute { function } => used(waiting::Sent::Computed(*function)),
-                    _ => continue,
-                };
-                shown.extend(fields.iter().cloned());
-                computed.push((field.0, fields));
-            }
-            let sent = sent.map(|column| (column, used(waiting::Sent::Column(column))));
-            shown.extend(sent.iter().flat_map(|(_, fields)| fields.iter().cloned()));
-            let mut read = session_fields.clone();
-            let handler = own.map(|id| &verified.handlers[&id]);
-            if let Some(def) = handler {
-                read.extend(session_reads(&verified, def, &policy));
-                read.extend(waiting::queried(&verified, &policy, def));
-            }
-            let writes = handler
-                .map(|def| session_writes(&verified, def))
-                .unwrap_or_default();
-            let press = waiting::Press {
-                request: &request,
-                number: next_event,
-                shown: &shown,
-                read: &read,
-                writes: &writes,
-                handler: own,
-                values: &stated,
-            };
-            let (earlier, changing) = self.waits_for(&verified, &press);
-            if !earlier.is_empty() {
-                let changes =
-                    |fields: &PlanKeys<FieldUse>| fields.iter().any(|slot| changing.contains(slot));
-                let open = (computed.iter())
-                    .filter(|(_, fields)| changes(fields))
-                    .map(|(argument, _)| *argument)
-                    .collect();
-                let sent = sent.filter(|(_, fields)| changes(fields));
-                let repeated = |event: &&Pending| {
-                    earlier.contains(&event.id)
-                        && event.control == control
-                        && event.args.first().map(|sent| &sent.value) == Some(&args[0].value)
-                };
-                let again = |press: &&waiting::Waiting| {
-                    earlier.contains(&press.id)
-                        && press.control == control
-                        && press.fields.len() == fields.len()
-                        && (press.fields.iter()).all(|(field, value)| {
-                            fields.get(field).map(|sent| &sent.value) == Some(&value.value)
-                        })
-                };
-                let repeats = (self.pending.iter().find(repeated).map(|event| &event.id))
-                    .or_else(|| self.waiting.iter().find(again).map(|press| &press.id))
-                    .cloned();
-                let press = waiting::Waiting {
+            let first = waited.is_none();
+            let mut press = waited.unwrap_or_else(|| {
+                let mut read: Vec<_> = session_fields.iter().cloned().collect();
+                let mut writes = Vec::new();
+                if let Some(id) = own {
+                    let def = &verified.handlers[&id];
+                    read.extend(session_reads(&verified, def, &policy).iter().cloned());
+                    waiting::queried(&verified, &policy, def, &mut read);
+                    writes.extend(session_writes(&verified, def).iter().cloned());
+                }
+                waiting::Waiting {
                     id: event_id.clone(),
                     subscription: id,
-                    space: request.space,
-                    instance: request.instance,
+                    space: request.space.clone(),
+                    instance: request.instance.clone(),
                     plan,
                     number: next_event,
-                    control,
-                    fields,
-                    open,
-                    shown: sent.and_then(|(column, _)| shows(column)),
+                    control: control.clone(),
+                    view: verified.executable().templates[&shown_in].view,
+                    sent: waiting::sent(&verified, shown_in, control.1, binding),
+                    argument: args[0].clone(),
+                    shown: Vec::new(),
                     values: stated,
-                    uses: shown.into_iter().chain(read).collect(),
+                    read,
                     writes,
                     handler: own,
-                    earlier: earlier.clone(),
-                    repeats,
+                    earlier: Vec::new(),
+                    repeats: None,
                     over: false,
-                };
+                }
+            });
+            let (earlier, open) = self.waits_for(&verified, &policy, &press);
+            if !earlier.is_empty() {
                 // The first look decides what the person saw and typed.
-                let press = match waited {
-                    Some(first) => waiting::Waiting {
-                        id: press.id,
-                        earlier: press.earlier,
-                        repeats: first.repeats.clone().or(press.repeats),
-                        ..first
-                    },
-                    None => press,
-                };
+                if first {
+                    for number in open {
+                        if let Some(shown) =
+                            waiting::shows(number, &press.sent, &fields, row.as_ref())
+                        {
+                            press.shown.push((number, shown.clone()));
+                        }
+                    }
+                }
+                if press.repeats.is_none() {
+                    let events = (self.pending.iter())
+                        .map(|event| (&event.id, &event.control, event.args.first()));
+                    let others = (self.waiting.iter())
+                        .map(|other| (&other.id, &other.control, Some(&other.argument)));
+                    press.repeats = (events.chain(others))
+                        .find(|(id, place, sent)| {
+                            earlier.contains(id)
+                                && **place == control
+                                && sent.is_some_and(|sent| *sent.value == *args[0].value)
+                        })
+                        .map(|(id, ..)| id.clone());
+                }
+                press.earlier.clone_from(&earlier);
                 let reply = publish(Submission {
                     wait: Some(Wait {
                         subscription: id,
