@@ -1287,9 +1287,13 @@ const pick=handler<{peer:InstanceRef<ASKED>},State>(({peer},s)=>{s.picked.push({
 const Picker=pattern((s:PatternState<{who:InstanceRef<GIVEN>;pick:Verb<{peer:InstanceRef<GIVEN>}>}>)=>({[UI]:<button onClick={()=>s.pick({peer:s.who})}>{s.who.name}</button>}));
 export const App=pattern((s:PatternState<State>)=>({[UI]:<div><Picker who={s.who} pick={pick(s)}/></div>}));"#;
     let source = |asked, given| source.replace("ASKED", asked).replace("GIVEN", given);
-    accepted(&request(&source("Thin", "Full")));
-    let refused = parity(&request(&source("Full", "Thin")));
-    assert!(matches!(refused, CompileResponse::Rejected(_)));
+    let compiled = |asked, given| match parity(&request(&source(asked, given))) {
+        CompileResponse::Analyzed { executable, .. } => executable.is_some(),
+        CompileResponse::Rejected(_) => false,
+        response => panic!("{response:?}"),
+    };
+    assert!(compiled("Thin", "Full"));
+    assert!(!compiled("Full", "Thin"));
 }
 
 #[test]
