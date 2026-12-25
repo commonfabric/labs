@@ -259,3 +259,64 @@ async fn a_press_sends_an_optional_value_that_is_missing_or_present() {
     sends(&mut app, press, "Tea one 1.5 true large ribbon").await;
     app.shutdown().await;
 }
+
+/// `Send` sends the code of an order, and its handler looks for a tag with this name.
+const TAGS: &str = r#"
+import {
+  type Confidential, type Default, handler, pattern, type PatternState, type TrustedActionWrite, UI,
+} from "@commonfabric/pattern-language";
+type Own = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: "SENDER" }];
+interface Order { name: string; code: CODE }
+interface Tag { name: COLUMN }
+interface State {
+  orders: Default<Order[], []>;
+  tags: Default<Tag[], []>;
+  sent: TrustedActionWrite<Default<string, "">, typeof send, "Send", "Orders">;
+}
+const add = handler<void, Pick<State, "orders" | "tags">>((_, s) => {
+  s.orders.push({ name: "Tea", code: "one" });
+  s.tags.push({ name: "one" });
+});
+const send = handler<{ code: string }, State>(({ code }, s) => {
+  s.sent = s.tags.find((tag) => tag.name === code) === undefined ? "none" : "found";
+});
+export default pattern((s: PatternState<State>) => {
+  const post = send(s);
+  return { sent: s.sent, [UI]: <main>
+    <button onClick={add(s)}>Add</button>
+    {s.orders.map((order) => <div>
+      <button data-ui-pattern="Orders" data-ui-event-integrity="Orders" data-ui-action="Send"
+        discloses={[order.name]} onClick={() => post({ code: order.code })}>Send</button>
+    </div>)}
+    <b>{s.sent}</b>
+  </main> };
+});"#;
+
+/// LABEL-117: a value beside `null` lies in a union and keeps its own label there. A
+/// lookup by a private value does not tell everybody whether it found a row.
+#[tokio::test]
+async fn a_press_with_a_private_value_tells_nobody_whether_a_row_has_it() {
+    for column in ["string", "string | null"] {
+        for (code, expected) in [("string", "found"), ("Confidential<string, Own>", "")] {
+            let sender = key(SENDER as u8 + 1).did().to_string();
+            let source = TAGS.replace("SENDER", &sender);
+            let source = source.replace("CODE", code).replace("COLUMN", column);
+            let mut app = Harness::install(compile(&source), &[1]).await;
+            let added = app.fire(SENDER, click("Add")).await.outcome;
+            assert!(
+                matches!(added, Some(Outcome::Committed { .. })),
+                "{added:?}"
+            );
+            let press = Press::new(&mut app);
+            let outcome = press.arrive(&mut app).await;
+            let committed = matches!(outcome, Outcome::Committed { .. });
+            let sent = &app.view(SENDER).one("b").text;
+            assert_eq!(
+                (committed, sent.as_str()),
+                (!expected.is_empty(), expected),
+                "{code} in {column}: {outcome:?}"
+            );
+            app.shutdown().await;
+        }
+    }
+}
