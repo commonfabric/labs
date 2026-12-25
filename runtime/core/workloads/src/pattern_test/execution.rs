@@ -745,18 +745,23 @@ impl Runner<'_> {
             for (field, &col) in &names[&ScopeName::Field(r)] {
                 let column = FieldId(col);
                 let data = &def.fields[&column];
-                for kind in ["state", "input"] {
-                    let input =
-                        InputId(names[&ScopeName::Export][&format!("{kind}:{root}.{field}")]);
+                let [state, input] = ["state", "input"].map(|kind| {
+                    InputId(names[&ScopeName::Export][&format!("{kind}:{root}.{field}")])
+                });
+                // A wish that the test does not give stays open, as on a server.
+                let wished = |id| plan.inputs.get(id).is_some_and(|i| i.wish.is_some());
+                if !inputs.contains_key(&input) && [&state, &input].into_iter().any(wished) {
+                    continue;
+                }
+                for id in [state, input] {
                     policy.inputs.insert(
-                        input,
+                        id,
                         FieldUse {
                             relation,
                             field: column,
                         },
                     );
                 }
-                let input = InputId(names[&ScopeName::Export][&format!("input:{root}.{field}")]);
                 if let Some(binding) = inputs.get(&input) {
                     match &binding.source {
                         Source::Value(v) => {
@@ -804,6 +809,10 @@ impl Runner<'_> {
         let mut world = client::materialize(&policy, &plan, rows, &mut self.labels, &classes)
             .map_err(|e| format!("policy resolution: {e:?}"))?;
         world.issue_instance = Some(Id::from_bytes(instance.id));
+        // Nothing in a test offers a value to a wish.
+        world.wishes.reset(space);
+        world.wishes.no_root(space);
+        world.wishes.no_root(session.home_space());
         commonfabric_core_server::directory::attach(&plan, &policy, &mut world)
             .ok_or("invalid collection input")?;
         restore_text(&self.store, &plan, &mut world, &mut self.labels, &durable)?;
@@ -1757,7 +1766,14 @@ impl Runner<'_> {
         };
         let mut args = vec![arg];
         for &input in definition.state.values() {
-            args.push(eval.input(input, &mut self.labels).map_err(debug)?);
+            let value = eval.input(input, &mut self.labels);
+            if value.is_err()
+                && let Some(refusal) = eval.wish_refusal(input)
+            {
+                self.store.0.admission_mut().release(&admission);
+                return Ok(refusal);
+            }
+            args.push(value.map_err(debug)?);
         }
         let mut cause = None;
         let mut returned = None;
