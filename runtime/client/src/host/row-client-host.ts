@@ -2573,7 +2573,9 @@ export class RowClientHost {
     }
     const drawn = this.#drawnByServer;
     this.#drawnByServer = false;
-    if (drawn && batch.changes[0]?.kind === "Unmount") {
+    const [change] = batch.changes;
+    // No view has the instance 0. The core names it to replace the page.
+    if (drawn && change?.kind === "Unmount" && change.instance === 0) {
       this.#renderer.clear();
       this.#apply({ ...batch, changes: batch.changes.slice(1) });
       this.#options.onRedrawn?.();

@@ -1502,6 +1502,27 @@ describe("host", () => {
       await f.host.close();
     });
 
+    it("keeps the server's first view if a later delivery removes a part of it", async () => {
+      const f = fixture();
+      f.open();
+      f.paint([
+        mountScreen,
+        setHole(1, 0, "sent"),
+        ...item("a", 2, "row"),
+        { kind: "Baseline" },
+      ]);
+      const shown = f.root.textContent;
+      // The delivery arrives before the core has painted for the first time.
+      f.stage([{ kind: "Unmount", instance: 2 }]);
+      f.scheduler.paint();
+      expect(f.text()).toBe("sent");
+      expect(f.root.textContent).toBe(shown.replace("row", ""));
+      expect(f.redrawn).toBe(0);
+      expect(f.issues).toEqual([]);
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
     it("collects a burst into one worker tick and holds later changes for the next frame", async () => {
       const f = fixture(undefined, { paired: true });
       f.show();
