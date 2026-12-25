@@ -5630,7 +5630,7 @@ impl super::Worker {
             id,
             actor,
             hash,
-            || following::plan_lock(store, hash),
+            || following::plan_lock(core.store(), hash),
         )
         .map_err(|_| binding::Error::Format("Cannot read replay installation"))?
         {
