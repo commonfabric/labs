@@ -1435,9 +1435,9 @@ struct Upgraded {
     first: Outcome,
     resent: Outcome,
     resent_before_mount: Outcome,
-    /// The answer to a new click that is sent before the page shows a view, as
-    /// one made without a connection is.
-    offline: Outcome,
+    /// The answer to a new click that is sent before the page subscribes to a
+    /// view.
+    unmounted: Outcome,
     /// The answers to a new click of the same button, sent twice.
     stale: [Outcome; 2],
     dir: tempfile::TempDir,
@@ -1487,7 +1487,7 @@ async fn call_across_an_upgrade(
     page.instance = event.instance.as_slice().try_into().unwrap();
     let resent_before_mount = settle(&mut page, &event).await;
     let unseen = click(&page, hash, &lock, handler, 3);
-    let offline = settle(&mut page, &unseen).await;
+    let unmounted = settle(&mut page, &unseen).await;
     let space = installed::id(7).to_vec();
     let (mut page, _) =
         socket::subscription(page, space, event.instance.clone(), false, view).await;
@@ -1504,7 +1504,7 @@ async fn call_across_an_upgrade(
         first,
         resent,
         resent_before_mount,
-        offline,
+        unmounted,
         stale,
         dir,
         lock,
@@ -1526,18 +1526,21 @@ async fn a_click_of_an_older_page_runs_its_own_handler_once_after_a_markup_chang
     assert_eq!(upgraded.resent_before_mount, upgraded.first);
     assert_eq!(upgraded.resent, upgraded.first);
     expect_later_clicks(&upgraded);
+    let unmounted = &upgraded.unmounted;
+    assert!(
+        matches!(unmounted, Outcome::Committed { .. }),
+        "{unmounted:?}"
+    );
     assert_eq!(
         stored(upgraded.dir.path(), &upgraded.lock, "count"),
         [number(3)]
     );
 }
 
-/// Checks that each new click of the older page committed once.
+/// Checks that a new click of the older page, sent twice, committed once.
 fn expect_later_clicks(upgraded: &Upgraded) {
     let [stale, again] = &upgraded.stale;
-    for outcome in [&upgraded.offline, stale] {
-        assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
-    }
+    assert!(matches!(stale, Outcome::Committed { .. }), "{stale:?}");
     assert_eq!(again, stale);
 }
 
@@ -1575,6 +1578,11 @@ async fn an_older_page_calls_a_verb_that_got_an_optional_argument() {
     assert_eq!(upgraded.resent_before_mount, upgraded.first);
     assert_eq!(upgraded.resent, upgraded.first);
     expect_later_clicks(&upgraded);
+    let unmounted = &upgraded.unmounted;
+    assert!(
+        matches!(unmounted, Outcome::Committed { .. }),
+        "{unmounted:?}"
+    );
     assert_eq!(
         stored(upgraded.dir.path(), &upgraded.lock, "shown"),
         [shown("none, Ann to Bob, Ann to Bob 0, Ann to Bob 0")]
@@ -1600,7 +1608,7 @@ async fn an_older_page_never_fills_an_argument_of_another_name() {
     let upgraded = call_across_an_upgrade(TRANSFER, &edited, "transfer", &texts).await;
     assert_eq!(upgraded.resent_before_mount, upgraded.first);
     assert_eq!(upgraded.resent, upgraded.first);
-    assert_eq!(upgraded.offline, Outcome::PlanChanged);
+    assert_eq!(upgraded.unmounted, Outcome::PlanChanged);
     assert_eq!(upgraded.stale, [Outcome::PlanChanged, Outcome::PlanChanged]);
     assert_eq!(
         stored(upgraded.dir.path(), &upgraded.lock, "shown"),
@@ -1619,7 +1627,7 @@ async fn a_click_of_an_older_page_never_runs_another_handler_of_the_same_export(
     );
     assert_eq!(upgraded.resent_before_mount, upgraded.first);
     assert_eq!(upgraded.resent, upgraded.first);
-    assert_eq!(upgraded.offline, Outcome::PlanChanged);
+    assert_eq!(upgraded.unmounted, Outcome::PlanChanged);
     assert_eq!(upgraded.stale, [Outcome::PlanChanged, Outcome::PlanChanged]);
 }
 
@@ -1636,8 +1644,8 @@ async fn a_resent_click_gets_its_receipt_when_its_handler_now_creates_an_instanc
     assert_eq!(upgraded.resent, upgraded.first);
     expect_later_clicks(&upgraded);
     let (dir, lock) = (upgraded.dir.path(), &upgraded.lock);
-    assert_eq!(stored(dir, lock, "count"), [number(3)]);
-    assert_eq!(stored(dir, lock, "piece").len(), 2);
+    assert_eq!(stored(dir, lock, "count"), [number(2)]);
+    assert_eq!(stored(dir, lock, "piece").len(), 1);
 }
 
 #[tokio::test]
@@ -1649,7 +1657,7 @@ async fn a_click_that_creates_an_instance_runs_once_across_an_upgrade() {
     expect_later_clicks(&upgraded);
     assert_eq!(
         stored(upgraded.dir.path(), &upgraded.lock, "piece").len(),
-        3
+        2
     );
 }
 

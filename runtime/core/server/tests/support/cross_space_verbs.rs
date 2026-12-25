@@ -2081,12 +2081,47 @@ async fn a_call_into_another_space_finds_its_arguments_by_name() {
         }
         let value = Value::text(&shown.into());
         spaces.board_shows("shown", value).await;
-        // Somebody who may not see the board learns as much as of a removed one.
-        spaces.role(None).await;
-        let hidden = spaces.verb("send", []).await;
-        assert_eq!(refused(&hidden), Some(ReasonClass::NotFound), "{hidden:?}");
+        // Somebody who may not call the verb does not learn that it changed.
+        for role in [Some(Role::Reader), None] {
+            spaces.role(role).await;
+            let hidden = spaces.verb("send", []).await;
+            assert_eq!(refused(&hidden), Some(ReasonClass::NotFound), "{hidden:?}");
+        }
         spaces.stop().await;
     }
+}
+
+/// LABEL-77. The verb certainly did not run, so the same evidence serves again
+/// once both patterns use the same names.
+#[tokio::test]
+async fn a_call_refused_for_its_argument_names_does_not_use_up_the_review() {
+    let mut spaces = Spaces::new(VIEW).await;
+    let list = |s: &Spaces| {
+        super::instance_bindings::list_reviewed(s.dir.path(), &[adding(s)]);
+    };
+    spaces.restart(list).await;
+    let press = pressed(&mut spaces).await;
+    let renamed = BOARD
+        .replace("{by:number}", "{amount:number}")
+        .replace("({by},s,", "({amount:by},s,");
+    let mut lock = spaces.board_lock.clone();
+    for (revision, board) in [(1, renamed.as_str()), (2, BOARD)] {
+        let (owner, target, n) = (&mut spaces.owner, spaces.board, 90 + revision as u8);
+        let saved = super::instance_bindings::upgrade(owner, target, board, &lock, n, revision);
+        let SaveResult::Accepted { lock: next, .. } = saved.await else {
+            panic!("{board}")
+        };
+        lock = PlanLock::parse(std::str::from_utf8(&next).unwrap()).unwrap();
+        let event = confirmed(&mut spaces, &press);
+        let called = reply(&mut spaces.tab, event).await;
+        if revision == 1 {
+            assert!(plan_changed(&called), "{called:?}");
+        } else {
+            assert_eq!(refused(&called), None, "{called:?}");
+        }
+        spaces.count((revision - 1) as f64).await;
+    }
+    spaces.stop().await;
 }
 
 /// LIFE-98. A call ends as unavailable, whether the plan that does not run is

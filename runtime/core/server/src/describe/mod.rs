@@ -957,11 +957,7 @@ export const Page = pattern((s:PatternState<State>)=>({move:move(s)}));
 "#;
         let response = compile_in_process(&CompileRequest {
             entry: "main.tsx".into(),
-            modules: [(
-                "main.tsx".into(),
-                source.replace("ARGUMENTS", arguments).into(),
-            )]
-            .into(),
+            modules: [("main.tsx".into(), source.replace("ARGUMENTS", arguments))].into(),
             lock_mode: match lock {
                 Some(_) => LockMode::Update,
                 None => LockMode::Init,
@@ -1040,6 +1036,31 @@ export const Page = pattern((s:PatternState<State>)=>({move:move(s)}));
             assert_eq!(moved(&unnamed(&old), next), None);
             assert_eq!(moved(&old, &unnamed(next)), None);
         }
+    }
+
+    /// The page names such a row by the event that creates it and by its place
+    /// there, because the row has no identifier before that event has run.
+    #[test]
+    fn an_event_moves_an_argument_that_a_waiting_event_creates() {
+        let (old, lock) = version("{from:string;to:string}", None);
+        let (wider, _) = version("{amount?:number;from:string;to:string}", Some(lock));
+        let (&verb, _) = old.interface.verbs.first_key_value().unwrap();
+        let event = |numbers: [u32; 2]| {
+            let mut write = commonfabric_core_protocol::wire::Writer::payload();
+            write.u32(2).unwrap();
+            write.u32(numbers[0]).unwrap();
+            write.byte(20).unwrap();
+            write.u32(3).unwrap();
+            commonfabric_core_protocol::payload::blob_out(&mut write, &[7; 32]).unwrap();
+            write.bytes(&[8; 32]).unwrap();
+            write.u64(1).unwrap();
+            write.u32(numbers[1]).unwrap();
+            write.bytes(&[1, 1]).unwrap();
+            write.finish()
+        };
+        let moved = |next| moved_arguments(&old, next, verb, &event([0, 1]));
+        assert_eq!(moved(&old), Some(event([0, 1])));
+        assert_eq!(moved(&wider), Some(event([1, 2])));
     }
 
     #[test]

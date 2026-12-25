@@ -1044,6 +1044,14 @@ impl<'a> Arguments<'a> {
         let slot = others.iter().position(|other| other == name)?;
         Some(FieldId(slot as u32))
     }
+
+    /// Whether `received` has no argument of the name of one of these.
+    pub fn renamed(&self, received: &Arguments<'_>) -> bool {
+        let (Some(names), Some(others)) = (self.names, received.names) else {
+            return false;
+        };
+        names.iter().any(|name| !others.contains(name))
+    }
 }
 
 /// Checks a connection when either plan is updated (XSPACE-37). One that fits

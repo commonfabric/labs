@@ -751,7 +751,10 @@ impl Live {
             let pattern = patterns.iter().find(|pattern| pattern.lineage == lineage);
             let program = pattern.map(|pattern| self.program(pattern.plan_hash));
             Ok(match program.transpose()?.flatten() {
-                Some(program) => format!("'{}'", program.declaration().name),
+                Some(program) => {
+                    let name = &program.declaration().name;
+                    format!("'{}'", name.rsplit('#').next().unwrap_or(name))
+                }
                 None => "a connected pattern".into(),
             })
         };

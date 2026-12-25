@@ -926,9 +926,14 @@ impl Frame {
         {
             return Err("Wrong destination".into());
         }
-        let (received, export) = provider
+        let Receiver {
+            arguments: received,
+            export,
+            ..
+        } = provider
             .receiver(source, *interface, *verb)
-            .map_err(|_| "Incompatible verb")?;
+            .filter(|receiver| !receiver.renamed)
+            .ok_or("Incompatible verb")?;
         let sent =
             Arguments::required(&source.plan, *interface, *verb).ok_or("Missing contract")?;
         let mut event =
@@ -970,54 +975,52 @@ impl Frame {
     }
 }
 
-/// Why a provider's plan does not take a call.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Unreached {
-    /// The provider exports no such verb to this caller.
-    Missing,
+/// The verb of a provider that a call names.
+pub struct Receiver<'a> {
+    pub arguments: Arguments<'a>,
+    pub export: &'a ExportVerb,
 
-    /// The arguments or the result of the verb are not those that the caller
-    /// was written for. The author of either pattern changed them.
-    Changed,
+    /// Whether the call has an argument that the verb does not name. Then the
+    /// verb cannot run until one of the two plans has the names of the other.
+    pub renamed: bool,
 }
 
 impl Declaration<'_> {
     /// Finds the verb that a sender's contract names, if both plans agree on
-    /// its event and its result. Returns its arguments as well.
+    /// its event and its result, or differ in the names of the arguments.
     pub fn receiver(
         &self,
         source: &Declaration,
         interface: InterfaceId,
         verb: VerbId,
-    ) -> Result<(Arguments<'_>, &ExportVerb), Unreached> {
+    ) -> Option<Receiver<'_>> {
         let expected = source
             .plan
             .interface
             .requires
             .get(&interface)
-            .and_then(|i| i.verbs.get(&verb))
-            .ok_or(Unreached::Missing)?;
-        let sent = Arguments::required(&source.plan, interface, verb);
+            .and_then(|i| i.verbs.get(&verb))?;
+        let sent = Arguments::required(&source.plan, interface, verb)?;
         let mut candidates = self
             .plan
             .interface
             .verbs
             .iter()
             .filter(|(_, v)| v.name.accepts(&expected.name));
-        let (&id, export) = candidates.next().ok_or(Unreached::Missing)?;
-        let received = Arguments::exported(&self.plan, id);
-        let (sent, received) = sent.zip(received).ok_or(Unreached::Missing)?;
-        if candidates.next().is_some() || export.caller_requirements.is_some() {
-            return Err(Unreached::Missing);
-        }
-        if !self.accepts_event(received, source, sent)
-            || !source
+        let (&id, export) = candidates.next()?;
+        let arguments = Arguments::exported(&self.plan, id)?;
+        let renamed = sent.renamed(&arguments);
+        let fits = candidates.next().is_none()
+            && export.caller_requirements.is_none()
+            && (renamed || self.accepts_event(arguments, source, sent))
+            && source
                 .plan
-                .accepts_export(expected.result, &self.plan, export.result)
-        {
-            return Err(Unreached::Changed);
-        }
-        Ok((received, export))
+                .accepts_export(expected.result, &self.plan, export.result);
+        fits.then_some(Receiver {
+            arguments,
+            export,
+            renamed,
+        })
     }
 
     fn accepts_event(

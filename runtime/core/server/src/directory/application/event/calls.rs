@@ -15,7 +15,7 @@ use crate::{
         routing::{RuleCause, RuleWriter},
         views::members_label,
     },
-    exec_core::{Retry, composition::Unreached},
+    exec_core::Retry,
     interconnect::GateRefusal,
     persistence,
 };
@@ -276,16 +276,27 @@ impl Delivery {
 /// not, a class of reason that a direct call would show the same person.
 pub(in crate::directory) struct Answer {
     refusal: Option<Disposition>,
+
+    /// Whether the verb can have run although the call was refused.
+    unknown: bool,
     observation: Option<Label>,
 }
 
 impl Answer {
-    pub(in crate::directory) fn refused(class: ReasonClass) -> Self {
+    /// The answer to a call that changed nothing.
+    fn unchanged(refusal: Disposition) -> Self {
         Self {
-            refusal: Some(Disposition::Refused {
-                reason: call::Reason::new(class),
-            }),
+            refusal: Some(refusal),
+            unknown: false,
             observation: None,
+        }
+    }
+
+    pub(in crate::directory) fn refused(class: ReasonClass) -> Self {
+        let reason = call::Reason::new(class);
+        Self {
+            unknown: class == ReasonClass::Expired,
+            ..Self::unchanged(Disposition::Refused { reason })
         }
     }
 }
@@ -1202,10 +1213,7 @@ impl Live {
         let source = match &delivery.program {
             Ok(program) => program,
             Err(refusal) => {
-                let answer = Answer {
-                    refusal: Some(refusal.clone()),
-                    observation: None,
-                };
+                let answer = Answer::unchanged(refusal.clone());
                 return Ok((self, Delivered::Answered(answer)));
             }
         };
@@ -1229,17 +1237,10 @@ impl Live {
         };
         let provider = program.declaration();
         let source = source.declaration();
-        let export = provider.receiver(&source, InterfaceId(call.interface), VerbId(call.verb));
-        if matches!(export, Err(Unreached::Changed)) && self.shows(delivery, id)? {
-            let answer = Answer {
-                refusal: Some(Disposition::PlanChanged),
-                observation: None,
-            };
-            return Ok((self, Delivered::Answered(answer)));
-        }
-        let Some((received, export, verb)) = export.ok().and_then(|(received, export)| {
-            let verb = provider.plan.handlers.get(&export.handler)?.exported_verb?;
-            Some((received, export, verb))
+        let receiver = provider.receiver(&source, InterfaceId(call.interface), VerbId(call.verb));
+        let Some((receiver, verb)) = receiver.and_then(|receiver| {
+            let handler = provider.plan.handlers.get(&receiver.export.handler)?;
+            Some((receiver, handler.exported_verb?))
         }) else {
             return Ok((self, Delivered::refused(ReasonClass::NotFound)));
         };
@@ -1250,7 +1251,7 @@ impl Live {
         };
 
         // From here on the event passes the checks of a direct call.
-        let handler = export.handler;
+        let handler = receiver.export.handler;
         let required = verb_role(provider.plan.executable(), handler);
         let maker = delivery.maker();
         let session = maker.as_deref().filter(|_| call.limited);
@@ -1282,6 +1283,10 @@ impl Live {
         {
             return Ok((self, Delivered::refused(missing_role(required, role))));
         }
+        if receiver.renamed {
+            let answer = Answer::unchanged(Disposition::PlanChanged);
+            return Ok((self, Delivered::Answered(answer)));
+        }
         let cap = session.map_or(Role::Owner, |peer| peer.verified.cap());
         if admitted.is_none() {
             let Ok(slot) = charge(cap) else {
@@ -1306,6 +1311,7 @@ impl Live {
             return Ok((self, Delivered::refused(ReasonClass::Policy)));
         }
         let mut labels = LabelDictionary::new();
+        let received = receiver.arguments;
         let argument = call.argument(&source.plan, &provider.plan, received, &mut labels);
         let Some(argument) = argument else {
             return Ok((self, Delivered::refused(ReasonClass::Invalid)));
@@ -1498,15 +1504,18 @@ impl Live {
         Ok(match receipt.disposition {
             Disposition::Committed { .. } => Answer {
                 refusal: None,
+                unknown: false,
                 observation,
             },
             Disposition::Refused { reason } => Answer {
                 observation,
                 ..Answer::refused(reason.class())
             },
+            // This space can have lost the plan of the call after the verb ran,
+            // so a changed plan does not say that it did not run.
             hidden => Answer {
-                refusal: Some(hidden),
-                observation: None,
+                unknown: hidden != Disposition::Fault,
+                ..Answer::unchanged(hidden)
             },
         })
     }
@@ -1580,14 +1589,7 @@ impl Live {
                 if !matches!(receipt.disposition, Disposition::Committed { .. }) {
                     author = None;
                 }
-                // The called space can lose the plan of the call after the verb
-                // has run, so a changed plan does not say that it did not run.
-                let unknown = !*applied
-                    && match &receipt.disposition {
-                        Disposition::Refused { reason } => reason.class() == ReasonClass::Expired,
-                        Disposition::Committed { .. } | Disposition::Fault => false,
-                        Disposition::PlanChanged | Disposition::Undisclosed => true,
-                    };
+                let unknown = !*applied && answer.unknown;
                 if *applied && let Some(review) = call.review {
                     for (peer, _) in &callers {
                         if let Ok(mut reviews) = peer.reviews.lock() {

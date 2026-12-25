@@ -1293,14 +1293,21 @@ impl NewRows {
 
 type SessionValues = BTreeMap<(commonfabric_core_exec::RowKey, FieldId), Datum>;
 
-struct Inputs<'a>(&'a NewRows, bool);
+/// Without `NewRows`, a row that a waiting event creates has a zero identifier.
+struct Inputs<'a>(Option<&'a NewRows>, bool);
 
 impl Inputs<'_> {
     fn row(&self, read: &mut Reader, tag: u8) -> Result<commonfabric_core_exec::RowKey> {
         let relation = RelationId(read.u32()?);
         let id = match tag {
             10 => read.fixed()?,
-            20 => self.0.get(&read_cause(read)?).ok_or(Error::Arguments)?,
+            20 => {
+                let cause = read_cause(read)?;
+                match self.0 {
+                    Some(created) => created.get(&cause).ok_or(Error::Arguments)?,
+                    None => [0; 32],
+                }
+            }
             _ => return Err(Error::Encoding),
         };
         Ok(commonfabric_core_exec::RowKey {
@@ -1425,7 +1432,7 @@ impl Core {
         uploads: bool,
     ) -> Option<Datum> {
         let mut read = Reader::payload(bytes);
-        let value = Inputs(created, uploads)
+        let value = Inputs(Some(created), uploads)
             .fields_value(&mut read, 0, label)
             .ok()?;
         read.finish().ok()?;
@@ -1440,8 +1447,8 @@ impl Core {
         label: &commonfabric_core_kernel::TimedLabel,
         slot: impl Fn(u32) -> Option<u32>,
     ) -> Option<Vec<u8>> {
-        let created = NewRows::default();
-        let inputs = Inputs(&created, true);
+        // A row that a waiting event creates has no identifier yet.
+        let inputs = Inputs(None, true);
         let mut read = Reader::payload(bytes);
         let mut fields = BTreeMap::new();
         for _ in 0..read.count(MAX_ITEMS, 5).ok()? {
@@ -1475,7 +1482,7 @@ impl Core {
             return Some(fields);
         }
         let mut read = Reader::payload(bytes);
-        let inputs = Inputs(created, false);
+        let inputs = Inputs(Some(created), false);
         for _ in 0..read.count(MAX_ITEMS, 42).ok()? {
             let tag = read.byte().ok()?;
             let row = inputs.row(&mut read, tag).ok()?;

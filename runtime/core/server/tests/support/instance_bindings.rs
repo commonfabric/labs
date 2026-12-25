@@ -799,7 +799,7 @@ type State = {shown:Default<string,"none">};
 const transfer = handler<{from:string;to:string},State>(({from,to},s)=>{
     s.shown = `${from} to ${to}`;
 });
-export const Page = pattern((s:PatternState<State>)=>({transfer:transfer(s), shown:s.shown}));
+export const Board = pattern((s:PatternState<State>)=>({transfer:transfer(s), shown:s.shown}));
 "#;
 
 /// Calls `transfer` of another instance. `names` are those of the sender and
@@ -891,7 +891,9 @@ async fn a_call_fails_until_both_patterns_use_the_same_argument_names() {
         };
         assert_eq!(notice.rule, "XSPACE-38");
         assert!(
-            notice.message.contains("'transfer' in 'Page'"),
+            notice
+                .message
+                .starts_with("The arguments of 'transfer' in 'Board' have other names in 'Page'."),
             "{notice:?}"
         );
     }

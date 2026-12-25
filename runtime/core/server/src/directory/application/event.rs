@@ -44,7 +44,7 @@ use commonfabric_core_store::{
     },
     signers::SignedBy,
 };
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use super::compose::{Effects, Trail};
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
@@ -1085,7 +1085,7 @@ impl Live {
                 };
                 // The numbers of the arguments belong to the plan that the
                 // event names (CALL-8).
-                let arguments = match message.plan {
+                let current = match message.plan {
                     Some(hash) if hash != installed.hash.0 => self
                         .core
                         .executable_bytes(PlanHash(hash))
@@ -1105,15 +1105,18 @@ impl Live {
                                 VerbId(message.handler),
                                 &message.arguments,
                             )
+                        })
+                        .map(|arguments| {
+                            let mut moved = message.clone();
+                            moved.arguments = arguments;
+                            Cow::Owned(moved)
                         }),
-                    _ => Some(message.arguments.clone()),
+                    _ => Some(Cow::Borrowed(message)),
                 };
                 let resolved = if let Some(resolved) = resolved_pair {
                     Ok(resolved)
-                } else if let Some(arguments) = arguments {
-                    let mut moved = message.clone();
-                    moved.arguments = arguments;
-                    self.resolve_arguments(peer, &moved, &installed, handler)
+                } else if let Some(current) = current {
+                    self.resolve_arguments(peer, &current, &installed, handler)
                 } else {
                     Ok(message.clone())
                 };
@@ -3453,16 +3456,10 @@ impl Execution<'_> {
             labels = recipient.labels;
             external_fields = recipient.external_fields;
             borrowed = recipient.borrowed;
-            if matches!(
-                destination.receiver(&origin.declaration(), *interface, *verb),
-                Err(crate::exec_core::composition::Unreached::Changed)
-            ) {
-                return declined(Disposition::PlanChanged);
-            }
-            let (handler, argument) = frame
-                .receive(&origin.declaration(), &destination, &routed, &mut labels)
-                .map_err(|_| ReasonClass::Policy)?;
-            let verb = forwarded.plan.handlers[&handler]
+            let receiver = destination
+                .receiver(&origin.declaration(), *interface, *verb)
+                .ok_or(ReasonClass::Policy)?;
+            let verb = forwarded.plan.handlers[&receiver.export.handler]
                 .exported_verb
                 .ok_or(ReasonClass::NotFound)?;
             let (_, role) =
@@ -3472,6 +3469,12 @@ impl Execution<'_> {
             {
                 return Err(missing_role(role, peer.access(live)));
             }
+            if receiver.renamed {
+                return declined(Disposition::PlanChanged);
+            }
+            let (handler, argument) = frame
+                .receive(&origin.declaration(), &destination, &routed, &mut labels)
+                .map_err(|_| ReasonClass::Policy)?;
             if forwarded
                 .plan
                 .interface

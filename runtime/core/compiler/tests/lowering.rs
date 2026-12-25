@@ -8115,6 +8115,7 @@ fn an_instance_query_has_a_caller_argument_and_a_named_result() {
 #[test]
 fn a_plan_names_the_arguments_of_its_verbs_and_of_the_verbs_it_calls() {
     use commonfabric_core_ir::plan::{ExecutablePlan, InterfaceId, VerbId};
+    use commonfabric_core_verify::upgrade::{Arguments, accepts_arguments};
 
     let provider = |fields: &str| {
         let source = r#"
@@ -8180,9 +8181,13 @@ fn a_plan_names_the_arguments_of_its_verbs_and_of_the_verbs_it_calls() {
     assert!(!names.contains_key(&clear));
 
     let calls = |caller: &ExecutablePlan, provider: &ExecutablePlan, verb: VerbId| {
+        let name = &contract.verbs[&verb].name;
+        let mut exports = provider.interface.verbs.iter();
+        let (&export, _) = exports.find(|(_, v)| v.name.accepts(name)).unwrap();
+        let sent = Arguments::required(caller, interface, verb).unwrap();
+        let received = Arguments::exported(provider, export).unwrap();
         let provider = verify_plan(provider).unwrap();
-        let caller = verify_plan(caller).unwrap();
-        caller.member_verb(interface, verb, &provider).is_ok()
+        accepts_arguments(&verify_plan(caller).unwrap(), sent, &provider, received)
     };
     let renamed = provider("sender:string;receiver:string");
     let wider = provider("from:string;to:string;amount?:number");
