@@ -354,7 +354,12 @@ export interface RendererOptions {
   ) => ((event: RenderEvent) => void) | undefined;
   readonly guests?: GuestSession;
   readonly onGuest?: SubmitGuest;
-  readonly onEvent?: (event: RenderEvent) => void;
+
+  /**
+   * Receives an event. An event that the page made without a person has
+   * `current`, which says whether the element that made it is still shown.
+   */
+  readonly onEvent?: (event: RenderEvent, current?: () => boolean) => void;
   readonly onUnavailable?: (
     change: Extract<Change, { kind: "SlotError" }>,
   ) => void;
@@ -794,14 +799,16 @@ export class Renderer {
           (value) =>
             // An event cannot be sent while a delivery is being applied.
             queueMicrotask(() => {
-              if (this.#disposed || !this.#root.contains(element)) return;
+              const current = () =>
+                !this.#disposed && this.#root.contains(element);
+              if (!current()) return;
               this.#options.onEvent?.({
                 instance,
                 bindingIndex: change,
                 eventType,
                 handles: inputs(handles, value),
                 payload: inputs(payload, value),
-              });
+              }, current);
             }),
         ),
       );

@@ -117,6 +117,12 @@ named features.
   and labels. Indices increase strictly. A first delivery establishes a new
   baseline and carries no references. A receipt replay without its delta
   discards the policy table.
+  An engine client that lists `first-drawing` draws the change list of a
+  `first` before its core has rendered
+  ([CLIENT-59](09-client-and-rendering.md)). The server confirms it in
+  `welcome`, and gives the opening reads of CONN-9 a change list only in a
+  session that listed it. A client asks for a change list in its own
+  `subscribe` only after that confirmation.
   The optional `lock-edits` feature allows a client to confirm declaration
   renames and retirements on a source save or preview in lock update mode.
   The client checks the offers in `welcome` before sending those decisions,
@@ -233,6 +239,17 @@ reads them only after it has sent `welcome`.
   other message. It does not say whether the server knows a hash that a
   `first` does not name. A client ends the connection when a `first` names
   a plan that it does not keep.
+  The client names plans only after `challenge` states the identity that
+  it holds for the deployment. That statement is not a proof. The proof is
+  in `welcome` (CONN-9), and waiting for it would cost a round trip. A
+  false server that receives connections for the authority, which over TLS
+  needs a certificate for it, therefore learns the hashes. The same `open`
+  tells it the person's identifier and the address of the page, which names
+  the space. The hashes add which plans the person's pages of that space
+  used, up to the bound above. For a plan whose content the false server
+  knows, such as that of a published pattern, this tells it that the person
+  opened the pattern there. For any other plan, the hash tells it neither
+  the source text nor the name. The hashes say nothing about another space.
   When enrolling a device, the client may include the issuer's signed
   home-space genesis as a `create` message in tag 12. The issuer must be
   both the space identifier and its first owner. This requires one direct,
@@ -301,8 +318,9 @@ reads them only after it has sent `welcome`.
      matching its ID and kind. Without a matching presentation
      the sequence ends. The subscription starts with an empty cursor, a
      window of 65,536, no parameters, no held plans and no saved
-     positions. The plans that `open` names (CONN-8) are left out of the
-     response as out of any other `first`.
+     positions. It asks for a change list if the session listed
+     `first-drawing`. The plans that `open` names (CONN-8) are left out
+     of the response as out of any other `first`.
 - **CONN-10.** A nonce is used once. An `open` that names a nonce the
   server did not send on this connection, or that arrives after the time
   the deployment's configuration allows, is refused.

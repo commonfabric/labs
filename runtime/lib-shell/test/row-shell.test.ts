@@ -55,6 +55,7 @@ import {
   DeviceHandshakeInterrupted,
   DeviceIdentity,
   DirectoryBusy,
+  drawingFor,
   exchangeGenesis,
   guestChannel,
   hostChannel,
@@ -350,6 +351,9 @@ describe("Compiled-row shell", () => {
     expect(refusalMessage({ class: "handler", detail: "Choose a room" })).toBe(
       "Choose a room",
     );
+    expect(refusalMessage({ class: "evidence" })).toBe(
+      "The page changed before this action arrived. Check the page and try again.",
+    );
     expect(refusalMessage({ class: "policy" })).toBe(
       "This action is not allowed by the space’s policy.",
     );
@@ -394,6 +398,14 @@ describe("Compiled-row shell", () => {
       ],
     };
     expect(interfaceView(page, api)?.view).toBe(5);
+    // The page draws the server's changes before its worker is ready.
+    const drawn = interfaceView(page, api)!;
+    expect(drawn.includeChanges).toBe(true);
+    expect(drawingFor(drawn, ["first-view", "first-drawing"])).toEqual(drawn);
+    const plain = { ...drawn, includeChanges: false };
+    expect(drawingFor(drawn, ["first-view"])).toEqual(plain);
+    expect(drawingFor(drawn)).toEqual(plain);
+    expect(drawingFor(plain, ["first-drawing"])).toEqual(plain);
     const wrapped: Described = {
       ...api,
       delegated: true,

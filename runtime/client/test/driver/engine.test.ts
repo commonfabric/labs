@@ -3,8 +3,6 @@ import { expect } from "@std/expect";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { EngineSession } from "../../src/driver/engine.ts";
-import { bindSigningSocket } from "../../src/host/transport.ts";
-import { SigningKey } from "../../src/identity/mod.ts";
 import {
   type Bytes,
   decodeServerMessage,
@@ -12,36 +10,11 @@ import {
   type FirstMessage,
 } from "../../src/protocol/mod.ts";
 import { writePlanTable } from "../../src/protocol/plan-table.ts";
+import { signedSocket } from "../session.fixture.ts";
 
 const hash = "11".repeat(32);
 const whole = writePlanTable(new Map([[hash, Uint8Array.of(1, 2, 3)]]));
 const named = writePlanTable(new Map([[hash, new Uint8Array()]]));
-
-/** Returns an open socket of a signed-in session, which drops what it sends. */
-function openSocket() {
-  const socket = Object.assign(new EventTarget(), {
-    readyState: WebSocket.OPEN,
-    url: "wss://server.invalid/socket",
-    send() {},
-  }) as unknown as WebSocket;
-  const key = new SigningKey();
-  bindSigningSocket(
-    socket,
-    {
-      kind: "welcome",
-      principal: key.did,
-      expires: 60000n,
-      renewalNonce: new Uint8Array(16),
-      retryWindowMs: 100n,
-      token: new Uint8Array(32),
-      limits: { message: 65536, window: 50, eventsPerSecond: 1 },
-      serverSignature: new Uint8Array(),
-    },
-    { sessionSlot: 0, sessionAnchor: new Uint8Array(32) },
-    key,
-  );
-  return socket;
-}
 
 /** Returns the bytes of a baseline for the first view of a session. */
 function baseline(plans: Bytes, seq = 1n) {
@@ -96,7 +69,9 @@ describe("EngineSession", () => {
   describe("instance members", () => {
     describe("receive()", () => {
       it("gives the host and the worker a named plan with its bytes", async () => {
-        const session = new EngineSession(openSocket(), { fill: () => whole });
+        const session = new EngineSession(signedSocket(), {
+          fill: () => whole,
+        });
 
         const { screen, delivered } = await open(session, baseline(named));
 
@@ -105,7 +80,7 @@ describe("EngineSession", () => {
       });
 
       it("passes the received bytes on when they are complete", async () => {
-        const session = new EngineSession(openSocket(), {
+        const session = new EngineSession(signedSocket(), {
           fill: (table) => table,
         });
         const bytes = baseline(whole);
@@ -116,7 +91,7 @@ describe("EngineSession", () => {
       });
 
       it("throws given a plan that cannot be filled", () => {
-        const session = new EngineSession(openSocket(), {
+        const session = new EngineSession(signedSocket(), {
           fill() {
             throw new Error("not kept");
           },

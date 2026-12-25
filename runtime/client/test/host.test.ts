@@ -393,7 +393,8 @@ function fixture(
       0,
       true,
     );
-    const batch = batches.get(id)!;
+    const batch = batches.get(id);
+    if (!batch) return browserCoreCodec.decodeChanges(payload);
     batches.delete(id);
     return batch;
   }
@@ -1455,6 +1456,31 @@ describe("host", () => {
       f.scheduler.paint();
       expect(f.text()).toBe("sent");
       expect(f.root.elements("span")[0]).toBe(drawn);
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
+    it("lets the core draw a first view whose changes it cannot read", async () => {
+      const f = fixture();
+      f.open();
+      const list = new FrameWriter("payload");
+      list.u32(0);
+      list.u32(2);
+      list.u8(13);
+      list.u8(0xff);
+      f.stage([mountScreen, setHole(1, 0, "rendered"), { kind: "Baseline" }]);
+      f.transport.receive({
+        ...first(f.transport.subscriptions()[0]!),
+        changes: list.finish(),
+      });
+      expect(f.root.elements()).toEqual([]);
+      expect(f.deliveries).toEqual([
+        expect.not.objectContaining({ changes: expect.anything() }),
+      ]);
+      f.scheduler.paint();
+      expect(f.text()).toBe("rendered");
+      expect(f.redrawn).toBe(0);
+      expect(f.issues).toEqual([]);
       expect(f.errors).toEqual([]);
       await f.host.close();
     });

@@ -1,5 +1,6 @@
 import { expect } from "@std/expect";
 
+import { sha256 } from "@commonfabric/content-hash";
 import { describe, it } from "@commonfabric/test-support/test";
 import { forwardActivation } from "@commonfabric/ui-handles";
 
@@ -9,6 +10,7 @@ import {
   type Change,
   componentBindings,
   decodeClientMessage,
+  decodeServerMessage,
   encodeMessage,
   type EventArgument,
   type EventMessage,
@@ -22,6 +24,10 @@ import {
 } from "../../src/mod.ts";
 import type { RenderBatch, SubmitResult } from "../../src/host/core-codec.ts";
 import type { RowTransportListener } from "../../src/host/transport.ts";
+import { KeptPlans } from "../../src/host/kept-plans.ts";
+import { EngineSession } from "../../src/driver/engine.ts";
+import { writePlanTable } from "../../src/protocol/plan-table.ts";
+import { signedSocket } from "../session.fixture.ts";
 import { readEnvelope } from "../../src/protocol/binary.ts";
 import { ReviewLabels, snapshotDigest } from "../../src/trusted/interaction.ts";
 import { gesturePayload } from "../../src/trusted/review.ts";
@@ -132,13 +138,21 @@ function browser(document: unknown) {
     readonly pointerId = 1;
     readonly pointerType = "mouse";
   }
+  class KeyInput extends Event {
+    readonly key = "Enter";
+    readonly repeat = false;
+    readonly isComposing = false;
+  }
   const values = {
     document,
     Element: Localized,
     HTMLButtonElement: class extends Localized {
       static override readonly tag = "button";
     },
-    KeyboardEvent: class extends Event {},
+    HTMLInputElement: class extends Localized {
+      static override readonly tag = "input";
+    },
+    KeyboardEvent: KeyInput,
     MouseEvent: MouseInput,
     PointerEvent: PointerInput,
     navigator: { userActivation: { isActive: true } },
@@ -150,6 +164,7 @@ function browser(document: unknown) {
     Object.defineProperty(globalThis, name, { configurable: true, value });
   }
   return {
+    KeyInput,
     PointerInput,
     [Symbol.dispose]() {
       for (const [name, descriptor] of before) {
@@ -194,6 +209,24 @@ interface PageOptions {
 
   /** The page also has a field that names what stands beside the first one. */
   readonly withName?: boolean;
+
+  /** The page also has a message input that names the same text. */
+  readonly withMessage?: boolean;
+
+  /**
+   * The page draws the server's changes with this price, and the core keeps the
+   * delivery until the test calls `render()`. The delivery holds "$10".
+   */
+  readonly drawn?: string;
+
+  /** The price in the page's URL, which the page keeps in step with its own. */
+  readonly linked?: string;
+
+  /** Reads the first delivery as a session does, before the host gets it. */
+  readonly receive?: (first: Bytes) => Bytes;
+
+  /** The table of plans in the first delivery. */
+  readonly plans?: Bytes;
 }
 
 /**
@@ -204,7 +237,18 @@ interface PageOptions {
 async function page(
   discloses: readonly number[] = [0],
   reports: "change" | "input" = "input",
-  { inWorker, confirmed, withList, elsewhere, withName }: PageOptions = {},
+  {
+    inWorker,
+    confirmed,
+    withList,
+    elsewhere,
+    withName,
+    withMessage,
+    drawn,
+    linked,
+    receive = (first) => first,
+    plans = none,
+  }: PageOptions = {},
 ) {
   const { document, root } = testDom();
   const globals = browser(confirmed ? undefined : document);
@@ -265,8 +309,37 @@ async function page(
     events: new Map([["cf-submit", { ...edit, target: target(7, [1]) }]]),
     children: [],
   };
-  const constants = new Map([[0, "Letter"], [1, "Send"]]);
-  let templates: TemplateRegistration[] = [{
+  const message: TemplateNode = {
+    kind: "Component",
+    component: "cf-message-input",
+    properties: new Map(surface),
+    events: new Map([["cf-send", {
+      ...binding(),
+      arguments: new Map<number, EventArgument>([
+        [0, { kind: "Payload", name: "message" }],
+      ]),
+      target: target(8, [1]),
+    }]]),
+    children: [],
+  };
+  const parameter: TemplateNode = {
+    kind: "Component",
+    component: "cf-url-param",
+    properties: new Map<string, Attribute>([
+      ["name", constant(2)],
+      ["value", { kind: "Hole", hole: 1 }],
+    ]),
+    events: new Map([["cf-change", {
+      ...binding(),
+      arguments: new Map<number, EventArgument>([
+        [0, { kind: "Payload", name: "value" }],
+      ]),
+      prediction: { kind: "SessionLocal" },
+    }]]),
+    children: [],
+  };
+  const constants = new Map([[0, "Letter"], [1, "Send"], [2, "price"]]);
+  const screen: TemplateRegistration[] = [{
     key: key(1, plan),
     definition: template({
       kind: "Fragment",
@@ -278,6 +351,8 @@ async function page(
         reviewed(3, discloses),
         ...withList ? [listNode] : [],
         ...withName ? [name] : [],
+        ...withMessage ? [message] : [],
+        ...linked ? [parameter] : [],
       ],
     }, [{ kind: "ComponentProperty", property: "value" }, { kind: "Text" }]),
     constants,
@@ -293,12 +368,17 @@ async function page(
     }, [{ kind: "Text" }]),
     constants,
   }];
-  let changes: Change[] = [{
+  const mount: Change = {
     kind: "Mount",
     instance: 1,
     templateKey: key(1, plan),
     parent: { kind: "root" },
-  }];
+  };
+  let templates = screen;
+  let changes: Change[] = [mount];
+
+  /** Lets a core that keeps the first delivery take it. */
+  const worker = Promise.withResolvers<void>();
   const take = () => {
     const taken = { templates, changes };
     templates = [];
@@ -311,6 +391,9 @@ async function page(
 
   /** The gestures that the core has taken, in order. */
   const taken: unknown[] = [];
+
+  /** The tables of plans that the core has been given. */
+  const given: Bytes[] = [];
 
   /** Events that the next delivery shows as failed. */
   const failed = new Set<string>();
@@ -352,11 +435,17 @@ async function page(
       close() {},
     },
     core: {
-      deliver: (bytes) =>
+      deliver(bytes) {
+        if (readEnvelope(bytes).kind === 4) {
+          const message = decodeServerMessage(bytes);
+          if (message.kind === "first") given.push(message.plans);
+        }
         // A new session has no values of its own to return.
-        reply(
+        const taken = reply(
           readEnvelope(bytes).kind === endSession ? undefined : { changes: [] },
-        ),
+        );
+        return drawn ? worker.promise.then(() => taken) : taken;
+      },
       submit: (_bytes, createdAtMs) =>
         reply({
           subId: 1,
@@ -378,7 +467,7 @@ async function page(
     },
     codec: {
       encodeGesture({ payload }) {
-        taken.push(payload?.value ?? "press");
+        taken.push(payload?.value ?? payload?.message ?? "press");
         return none;
       },
       decodeSubmit: batch,
@@ -411,6 +500,7 @@ async function page(
     },
     renderer: {
       components: { ...componentBindings, register: undefined },
+      urlParameters: { read: () => linked, write() {} },
       onRefused: ({ reason }) => refusals.push(reason),
     },
     ...confirmed
@@ -464,10 +554,18 @@ async function page(
   const first = (values: Values) => {
     const view = rows(values, 7, false);
     labels.apply(view, false);
-    show(values);
     held = { ...held, seq: ++seq };
-    listener!.receive(encodeMessage({
+    let list: Bytes | undefined;
+    const drawing = seq === 1n ? drawn : undefined;
+    show(drawing ? { ...values, 1: drawing } : values);
+    if (drawing) {
+      const w = new FrameWriter("payload");
+      w.u32(batches.push(take()) - 1);
+      list = w.finish();
+    }
+    listener!.receive(receive(encodeMessage({
       kind: "first",
+      changes: list,
       seq,
       subId: 1,
       requestId: request,
@@ -475,7 +573,8 @@ async function page(
       rows: view,
       supportRows: none,
       ...tables,
-    }));
+      plans,
+    })));
     paint();
   };
   first({ 0: "", 1: "$10" });
@@ -483,7 +582,6 @@ async function page(
   paint();
   await settled();
   const [field] = root.elements("input");
-  const [text] = root.elements("b");
   const pointer = (type: string, target: typeof field, detail?: number) =>
     target.dispatch(trusted(new globals.PointerInput(type, detail), target));
 
@@ -491,6 +589,7 @@ async function page(
     host,
     sent,
     taken,
+    given,
     refusals,
     made,
     predictions,
@@ -512,9 +611,49 @@ async function page(
     },
 
     field,
-    text,
+    get text() {
+      return root.elements("b")[0];
+    },
     settled,
     paint,
+
+    /**
+     * Has the core take the first delivery. It renders the same screen as the
+     * server, or replaces it with the values that were delivered.
+     */
+    async render(replaces = false) {
+      if (replaces) {
+        known.clear();
+        templates = screen;
+        changes = [{ kind: "Unmount", instance: 0 }, mount];
+        show({ 0: "", 1: "$10" });
+        changes.push({ kind: "Baseline" });
+      }
+      worker.resolve();
+      await settled();
+      paint();
+      await settled();
+    },
+
+    /** Enters a message as the component sends it, or returns that it cannot. */
+    async send(text: string) {
+      const [target] = root.elements("cf-message-input");
+      Object.assign(target, { matches: () => false });
+      const down = new globals.KeyInput("keydown", {
+        bubbles: true,
+        cancelable: true,
+      });
+      target.dispatch(trusted(down, target));
+      if (down.defaultPrevented) return false;
+      const component = Object.assign(new EventTarget(), {
+        dispatchEvent: (event: Event) => target.dispatch(event),
+      });
+      const send = new CustomEvent("cf-send", { detail: { message: text } });
+      Object.defineProperty(send, "currentTarget", { value: component });
+      forwardActivation(component, trusted(down, component), send);
+      await settled();
+      return true;
+    },
     connected: (value: boolean) => listener!.connected(value),
 
     /** Gets the view again on a new connection. */
@@ -1288,6 +1427,155 @@ describe("a press on a reviewed control", () => {
     expect([...f.made]).toEqual([[eventId(1), 1000], [eventId(2), 1000]]);
   });
 
+  describe("on the server's drawing", () => {
+    const pages = {
+      "a button": { press: "press", options: {} },
+      "a message input": { press: "Hello", options: { withMessage: true } },
+    };
+    for (const [name, { press, options }] of Object.entries(pages)) {
+      const drawn = (price: string) =>
+        page([1], "input", { ...options, drawn: price });
+      const make = async (f: Awaited<ReturnType<typeof page>>) => {
+        if (options === pages["a button"].options) await f.press();
+        else expect(await f.send(press)).toBe(true);
+      };
+
+      it(`waits for the core and is sent once with ${name}`, async () => {
+        await using f = await drawn("$10");
+        await make(f);
+        expect(f.taken).toEqual([]);
+        expect(f.refusals).toEqual([]);
+        await f.render();
+        expect(f.taken).toEqual([press]);
+        expect(f.sent).toHaveLength(1);
+        f.expectSigned(f.sent[0], { 1: "$10" });
+        expect(f.refusals).toEqual([]);
+      });
+
+      it(`is refused once if the core draws another page with ${name}`, async () => {
+        await using f = await drawn("$20");
+        await make(f);
+        await f.render(true);
+        expect(f.sent).toEqual([]);
+        expect(f.refusals).toEqual([{ class: "evidence" }]);
+        await make(f);
+        expect(f.sent).toHaveLength(1);
+        f.expectSigned(f.sent[0], { 1: "$10" });
+      });
+    }
+
+    it("waits for a core that gets its plans from the browser's storage", async () => {
+      const bytes = Uint8Array.of(1, 2, 3);
+      const hash = sha256(bytes).toHex();
+      const whole = writePlanTable(new Map([[hash, bytes]]));
+      const scope = {};
+      const reader = { server: "server", principal: "viewer", space: plan };
+      const owner = { key: "link", holds: () => true };
+      await new KeptPlans(scope, reader, owner).keep(whole);
+      const kept = new KeptPlans(scope, reader, owner);
+      await kept.loaded;
+      const session = new EngineSession(signedSocket(), kept);
+
+      await using f = await page([1], "input", {
+        drawn: "$10",
+        plans: writePlanTable(new Map([[hash, none]])),
+        receive(first) {
+          const message = decodeServerMessage(first);
+          if (message.kind !== "first") throw new Error("Expected a baseline");
+          const read = session.receive(message, first);
+          if (read?.kind !== "first") throw new Error("Expected a baseline");
+          return encodeMessage(read);
+        },
+      });
+      await f.press();
+
+      // The core has the plans before it has a gesture.
+      expect(f.given).toEqual([whole]);
+      expect(f.taken).toEqual([]);
+      await f.render();
+      expect(f.taken).toEqual(["press"]);
+      expect(f.sent).toHaveLength(1);
+      f.expectSigned(f.sent[0], { 1: "$10" });
+      expect(f.refusals).toEqual([]);
+    });
+
+    it("is refused if the core draws the same values again", async () => {
+      await using f = await page([1], "input", { drawn: "$10" });
+      await f.press();
+      await f.render(true);
+      expect(f.sent).toEqual([]);
+      expect(f.refusals).toHaveLength(1);
+    });
+
+    it("is refused if the label changes before the core's first frame", async () => {
+      await using f = await page([1], "input", { drawn: "$10" });
+      f.deliver({ 1: "$10" }, [], { label: 8 });
+      await f.press();
+      await f.render();
+      expect(f.sent).toEqual([]);
+      expect(f.refusals).toHaveLength(1);
+    });
+
+    for (const inWorker of [false, true]) {
+      const where = inWorker ? "a worker" : "the page";
+      it(`takes a plain press after the first frame of a core in ${where}`, async () => {
+        await using f = await page([1], "input", { drawn: "$20", inWorker });
+        expect(f.text.textContent).toBe("$20");
+        f.unrelated();
+        await f.settled();
+        expect(f.taken).toEqual([]);
+        await f.render(true);
+        expect(f.text.textContent).toBe("$10");
+        expect(f.taken).toEqual(["Unrelated"]);
+      });
+    }
+
+    it("is refused if the connection breaks before the core's first frame", async () => {
+      await using f = await page([1], "input", { drawn: "$10" });
+      f.unrelated();
+      await f.press();
+      f.connected(false);
+      // The host asks for the view again once the core has taken the first one.
+      await f.render();
+      await f.reconnect({ 0: "", 1: "$10" });
+      expect(f.taken).toEqual(["Unrelated"]);
+      expect(f.refusals).toHaveLength(1);
+      await f.press();
+      expect(f.taken).toEqual(["Unrelated", "press"]);
+      f.expectSigned(f.sent[1], { 1: "$10" });
+    });
+
+    it("keeps the order of a plain press and a reviewed one", async () => {
+      await using f = await page([1], "input", { drawn: "$10" });
+      f.unrelated();
+      await f.press();
+      f.unrelated();
+      expect(f.taken).toEqual([]);
+      await f.render();
+      expect(f.taken).toEqual(["Unrelated", "press", "Unrelated"]);
+      expect(f.sent).toHaveLength(3);
+      f.expectSigned(f.sent[1], { 1: "$10" });
+      expect(f.refusals).toEqual([]);
+    });
+
+    for (const other of [false, true]) {
+      const outcome = other ? "another page" : "the same page";
+      it(`opens the confirmation only after the core, which draws ${outcome}`, async () => {
+        await using f = await page([1], "input", {
+          confirmed: true,
+          drawn: other ? "$20" : "$10",
+        });
+        await f.press();
+        expect(f.confirmations).toEqual([]);
+        expect(f.refusals).toEqual([]);
+        await f.render(other);
+        expect(f.confirmations).toEqual(other ? [] : [{ 1: "$10" }]);
+        expect(f.sent).toHaveLength(other ? 0 : 1);
+        expect(f.refusals).toHaveLength(other ? 1 : 0);
+      });
+    }
+  });
+
   describe("that a trusted surface confirms", () => {
     it("discloses the typed text", async () => {
       await using f = await page([0], "input", { confirmed: true });
@@ -1322,4 +1610,21 @@ describe("a press on a reviewed control", () => {
       expect(f.confirmations).toEqual([{ 0: "" }]);
     });
   });
+});
+
+describe("a value in the page's URL", () => {
+  for (const replaces of [false, true]) {
+    const outcome = replaces ? "replaces" : "keeps";
+    it(`is sent once if the core ${outcome} the server's drawing`, async () => {
+      await using f = await page([1], "input", {
+        drawn: replaces ? "$20" : "$10",
+        linked: "$5",
+      });
+      expect(f.taken).toEqual([]);
+      await f.render(replaces);
+      expect(f.taken).toEqual(["$5"]);
+      expect(f.sent).toHaveLength(1);
+      expect(f.refusals).toEqual([]);
+    });
+  }
 });

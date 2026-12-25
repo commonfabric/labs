@@ -272,6 +272,7 @@ fn authenticate(
             (lease.live_edits, "live-edits"),
             (lease.restore_gap, "restore-gap"),
             (lease.mount_reuse, "mount-reuse"),
+            (lease.first_drawing, session::FIRST_DRAWING),
             (lease.release_session, session::RELEASE_SESSION),
         ] {
             if enabled && !offers.iter().any(|s| s == name) {
@@ -1896,7 +1897,7 @@ async fn multiplex(
                 let bytes = if lease.signed {lease.interaction.attach(&bytes).ok()?} else {bytes};
                 write(socket, number, Some(limit), bytes).await?;
                 let (tx, rx) = mpsc::channel(32);
-                let inbox = first_view::Inbox::new(rx, first);
+                let inbox = first_view::Inbox::new(rx, first, lease.first_drawing);
                 let worker = workers.spawn(run(state.clone(), number, lease, kind, routing, inbox, outgoing.clone()));
                 sessions.insert(number, (tx, worker));
             }
@@ -2216,7 +2217,7 @@ pub(super) async fn routed(
         lease,
         client_kind,
         routing,
-        first_view::Inbox::new(mailbox, None),
+        first_view::Inbox::new(mailbox, None, false),
         outgoing,
     ));
     let served = {

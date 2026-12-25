@@ -113,6 +113,7 @@ export async function connectDevice(
           [
             "base",
             "presence",
+            "first-drawing",
             ...(firstView ? ["first-view" as const] : []),
             ...(heldPlans.length ? ["held-plans" as const] : []),
           ],

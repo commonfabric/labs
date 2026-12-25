@@ -892,6 +892,7 @@ export const understoodFeatures = [
   "release-session",
   "mount-reuse",
   "first-view",
+  "first-drawing",
   "held-plans",
   "d52",
   compactEvidence,

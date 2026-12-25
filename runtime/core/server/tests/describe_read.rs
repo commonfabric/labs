@@ -18,7 +18,7 @@ use commonfabric_core_abi::{
     Core,
     describe::{Callable, Describe, Described, ExportKind, Type},
     resolve::{Kind, Resolved, ResolvedMessage},
-    session::{ClientKind, Control, FIRST_VIEW, HELD_PLANS},
+    session::{ClientKind, Control, FIRST_DRAWING, FIRST_VIEW, HELD_PLANS},
 };
 use commonfabric_core_address::Authority;
 use commonfabric_core_exec::roles::{Role, SpaceRoles, Subject};
@@ -420,10 +420,17 @@ impl Server {
 
     /// Opens the root as `opening` does, with the hashes of kept plans.
     async fn opening_with(&self, signer: u8, held: &[[u8; 32]]) -> Socket {
+        let features = [FIRST_VIEW, FIRST_DRAWING, HELD_PLANS];
+        self.opening_as(signer, held, &features).await
+    }
+
+    /// Opens the root as `opening_with` does, listing only these features.
+    async fn opening_as(&self, signer: u8, held: &[[u8; 32]], features: &[&str]) -> Socket {
         let address = format!("cf://{}/{}/~root", self.addr, did(&installed::id(1)));
         let fields = [(15, address.as_bytes()), (17, held.as_flattened())];
+        let kind = engine_kind();
         let (socket, reply) =
-            first_view::open_with(self.addr, self.instance, engine_kind(), signer, &fields).await;
+            first_view::open_with(self.addr, self.instance, kind, signer, &fields, features).await;
         assert!(matches!(reply, Control::Welcome { .. }), "{reply:?}");
         socket
     }
@@ -571,6 +578,41 @@ async fn opening_an_explicit_presentation_mounts_its_declared_view() {
         panic!("Expected a mounted presentation")
     };
     assert_eq!((first.seq, first.request_id, first.sub_id), (3, 3, 65536));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn an_opening_view_carries_changes_only_for_a_browser_that_draws_them() {
+    let server = Server::start(plan(), 1, None).await;
+    let address = format!("cf://{}/{}/~root", server.addr, did(&installed::id(1)));
+    for draws in [false, true] {
+        let features: &[&str] = if draws {
+            &[FIRST_VIEW, FIRST_DRAWING]
+        } else {
+            &[FIRST_VIEW]
+        };
+        let (mut browser, reply) = first_view::open_with(
+            server.addr,
+            server.instance,
+            engine_kind(),
+            1,
+            &[(15, address.as_bytes())],
+            features,
+        )
+        .await;
+        let Control::Welcome { offers, .. } = reply else {
+            panic!("Expected a session")
+        };
+        assert_eq!(offers.iter().any(|name| name == FIRST_DRAWING), draws);
+        ResolvedMessage::decode(&receive(&mut browser).await).unwrap();
+        Described::decode(&receive(&mut browser).await).unwrap();
+        let ServerMessage::First(first) =
+            ServerMessage::decode(&receive(&mut browser).await).unwrap()
+        else {
+            panic!("Expected a mounted view")
+        };
+        assert_eq!(first.changes.is_some(), draws);
+    }
     server.stop().await;
 }
 
@@ -729,6 +771,17 @@ async fn a_second_opening_names_a_kept_plan_without_its_bytes() {
 }
 
 #[tokio::test]
+async fn a_browser_without_the_drawing_can_name_a_kept_plan() {
+    let server = Server::start(plan(), 1, None).await;
+    let features = [FIRST_VIEW, HELD_PLANS];
+    let mut browser = server.opening_as(1, &[server.hash.0], &features).await;
+    let first = opened(&mut browser).await;
+    assert_eq!(first.dictionaries.plans, plan_table(server.hash, &[]));
+    assert!(first.changes.is_none());
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn a_kept_plan_that_the_page_does_not_use_has_no_effect() {
     let server = Server::start(plan(), 1, None).await;
     let whole = opened(&mut server.opening(1, "~root").await).await;
@@ -779,8 +832,15 @@ async fn the_held_plans_are_ordered_hashes_from_an_engine() {
         (ClientKind::Row, hashes(&[1])),
     ] {
         let fields = [(17, field.as_slice())];
-        let (_, reply) =
-            first_view::open_with(server.addr, server.instance, kind, 1, &fields).await;
+        let (_, reply) = first_view::open_with(
+            server.addr,
+            server.instance,
+            kind,
+            1,
+            &fields,
+            &[HELD_PLANS],
+        )
+        .await;
         assert!(matches!(reply, Control::Refused { .. }));
     }
     server.stop().await;

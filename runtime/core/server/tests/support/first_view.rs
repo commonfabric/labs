@@ -5,7 +5,7 @@ use super::{
     socket::{Socket, key},
 };
 use commonfabric_core_abi::session::{
-    ClientKind, Control, CoreSupport, FIRST_VIEW, HELD_PLANS, Open,
+    ClientKind, Control, CoreSupport, FIRST_DRAWING, FIRST_VIEW, Open,
 };
 use commonfabric_core_identity::session_anchor;
 use commonfabric_core_protocol::{
@@ -32,16 +32,27 @@ pub(super) async fn open(
     addresses: &[&[u8]],
 ) -> (Socket, Control) {
     let fields = addresses.iter().map(|address| (15, *address));
-    open_with(addr, instance, kind, signer, &fields.collect::<Vec<_>>()).await
+    let features = [FIRST_VIEW, FIRST_DRAWING];
+    open_with(
+        addr,
+        instance,
+        kind,
+        signer,
+        &fields.collect::<Vec<_>>(),
+        &features,
+    )
+    .await
 }
 
-/// Opens a session whose signed `open` ends with the given tagged fields.
+/// Opens a session whose signed `open` ends with the given tagged fields. It
+/// lists these features if there is a field.
 pub(super) async fn open_with(
     addr: SocketAddr,
     instance: [u8; 32],
     kind: ClientKind,
     signer: u8,
     fields: &[(u8, &[u8])],
+    features: &[&str],
 ) -> (Socket, Control) {
     let mut request = format!("ws://{addr}/ws").into_client_request().unwrap();
     request
@@ -62,7 +73,8 @@ pub(super) async fn open_with(
     let mut requires = vec!["base".into()];
     let client_nonce = [1; 16];
     if !fields.is_empty() {
-        understands.extend([FIRST_VIEW.into(), HELD_PLANS.into(), "d52".into()]);
+        understands.extend(features.iter().map(|name| name.to_string()));
+        understands.push("d52".into());
         requires.push("d52-compact".into());
     }
     let open = Control::Open(Open {

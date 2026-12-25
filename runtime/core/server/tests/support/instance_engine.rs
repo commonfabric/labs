@@ -179,6 +179,20 @@ async fn a_module_policy_admits_a_reader_of_the_space_to_the_page() -> HostResul
 }
 
 #[tokio::test]
+async fn the_browser_core_draws_a_partly_hidden_page_as_the_directory_does() -> HostResult<()> {
+    exercise_on(PRIVATE, false, Route::Directory).await
+}
+
+/// The directory does not give the space of an instance to the policies that
+/// its pattern exports (change 2 in
+/// `docs/plans/runtime-layers/02-space-label-and-writes.md`). So it refuses the
+/// page also to the owner, and sends no drawing.
+#[tokio::test]
+async fn the_directory_refuses_a_page_with_a_module_policy() -> HostResult<()> {
+    exercise_on(RELEASED, false, Route::Directory).await
+}
+
+#[tokio::test]
 async fn collection_and_member_contracts_use_the_engine() -> HostResult<()> {
     exercise(LIST, false).await
 }
@@ -196,7 +210,44 @@ fn contains(bytes: &[u8], text: &str) -> bool {
     bytes.windows(encoded.len() - 8).any(|v| v == &encoded[8..])
 }
 
+/// What delivers the first view of a page to a browser.
+#[derive(Clone, Copy, PartialEq)]
+enum Route {
+    Engine,
+    /// The directory delivers a page that reads an instance.
+    Directory,
+}
+
+impl Route {
+    /// Adds a lookup that finds nothing to a page for the directory.
+    fn page(self, source: &str) -> String {
+        if self == Self::Engine {
+            return source.into();
+        }
+        let mut page = source.to_owned();
+        for (from, to) in [
+            (
+                "type PatternState",
+                "type PatternState,type Wish,type InstanceRef",
+            ),
+            (
+                "type State = {",
+                "type Profile = {name:string};\ntype State = {profile?:Wish<InstanceRef<Profile>,\"space\",\"profile\">; ",
+            ),
+            ("{s.title}", "{s.title}{s.profile?.name}"),
+        ] {
+            assert_eq!(page.matches(from).count(), 1, "{from}");
+            page = page.replace(from, to);
+        }
+        page
+    }
+}
+
 async fn exercise(source: &str, follow: bool) -> HostResult<()> {
+    exercise_on(source, follow, Route::Engine).await
+}
+
+async fn exercise_on(source: &str, follow: bool, route: Route) -> HostResult<()> {
     let scoped = source == SCOPED || source == PUSHED;
     let dir = tempfile::tempdir()?;
     let directory = Directory::open(
@@ -250,7 +301,7 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
             Save {
                 bundle: SourceBundle {
                     entry: "main.tsx".into(),
-                    modules: [("main.tsx".into(), source.into())].into(),
+                    modules: [("main.tsx".into(), route.page(source))].into(),
                     lock: None,
                 },
                 condition: Condition::First,
@@ -371,10 +422,15 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
         }
         Ok((tab, reply))
     };
+    let refused = |i| match source {
+        PRIVATE => i == 1,
+        RELEASED => route == Route::Directory,
+        _ => false,
+    };
     let mut sockets = vec![];
     for (i, &instance) in instances.iter().enumerate() {
         let (tab, reply) = subscribe(instance, 1).await?;
-        if source == PRIVATE && i == 1 {
+        if refused(i) {
             assert!(matches!(reply, ServerMessage::Refusal(_)), "{reply:?}");
         } else {
             let ServerMessage::First(first) = reply else {
@@ -398,8 +454,13 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
     let plan = {
         let turn = shared.turn(space).await.unwrap();
         let live = turn.slot.live.as_ref().unwrap();
-        assert!(live.subscribers.is_empty());
-        assert_eq!(live.engine.as_ref().unwrap().active(), 2);
+        let demands: usize = live.subscribers.values().map(|s| s.demands.len()).sum();
+        if route == Route::Engine {
+            assert_eq!(demands, 0);
+            assert_eq!(live.engine.as_ref().unwrap().active(), 2);
+        } else {
+            assert_eq!(demands, (0..2).filter(|&i| !refused(i)).count());
+        }
         let store = live.core.store();
         let row = store
             .read(|s| s.instance(commonfabric_core_ir::identity::Id::from_bytes(instances[0])))?

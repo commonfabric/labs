@@ -19,7 +19,7 @@ use std::{
 };
 
 use commonfabric_core_abi::session::{
-    ClientKind, Closing, Control, Limits, Nonce, Open, RELEASE_SESSION, Refused,
+    ClientKind, Closing, Control, FIRST_DRAWING, Limits, Nonce, Open, RELEASE_SESSION, Refused,
 };
 
 use commonfabric_core_identity::{PublicKey, Revocation, SigningKey, verify_cose};
@@ -103,7 +103,12 @@ impl Requirements {
         unsupported.retain(|name| {
             !matches!(
                 name.as_str(),
-                "d52" | "live-edits" | "restore-gap" | "mount-reuse" | RELEASE_SESSION
+                "d52"
+                    | "live-edits"
+                    | "restore-gap"
+                    | "mount-reuse"
+                    | FIRST_DRAWING
+                    | RELEASE_SESSION
             )
         });
         if !unsupported.is_empty() {
@@ -486,6 +491,7 @@ impl Deployment {
         let live_edits = supports("live-edits");
         let restore_gap = supports("restore-gap");
         let mount_reuse = supports("mount-reuse");
+        let first_drawing = supports(FIRST_DRAWING);
         let release_session = supports(RELEASE_SESSION);
         let mut requirements = Requirements {
             understands: m.understands,
@@ -584,6 +590,7 @@ impl Deployment {
             live_edits,
             restore_gap,
             mount_reuse,
+            first_drawing,
             release_session,
             held_plans: Default::default(),
             interaction,
@@ -778,6 +785,7 @@ impl Deployment {
             live_edits: false,
             restore_gap: false,
             mount_reuse: false,
+            first_drawing: false,
             release_session: false,
             held_plans: Default::default(),
             interaction,
@@ -806,6 +814,7 @@ pub(crate) struct Lease {
     pub live_edits: bool,
     pub restore_gap: bool,
     pub mount_reuse: bool,
+    pub first_drawing: bool,
     pub release_session: bool,
     /// The plans whose bytes the socket leaves out of each `first`.
     pub held_plans: crate::http::socket::HeldPlans,
