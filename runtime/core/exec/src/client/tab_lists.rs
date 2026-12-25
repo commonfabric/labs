@@ -168,7 +168,8 @@ pub(super) fn collect<'a>(
     if let Some(def) = handler.and_then(|id| plan.handlers.get(&id)) {
         pending.extend(&def.effects.reads.relations);
     }
-    for value in observed.fields.values().chain(arguments) {
+    arguments.for_each(|value| relations(value, &mut pending));
+    for value in observed.fields.values() {
         relations(value, &mut pending);
     }
     let mut lists = TabLists::new();
