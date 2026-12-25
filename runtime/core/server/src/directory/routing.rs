@@ -103,7 +103,8 @@ fn next_frame(now: tokio::time::Instant) -> tokio::time::Instant {
 /// How a wave's refresh of one space ended.
 enum Refreshed {
     Done,
-    Failed,
+    /// Why the refresh failed.
+    Failed(String),
     /// A space that the refresh needs is fenced, or was while it ran.
     Fenced,
     /// The gate reports `GateClosed { current: None }` for a space that is
@@ -3413,7 +3414,7 @@ impl Shared {
                                     }
                                 }
                             }
-                            Ok(Refreshed::Failed | Refreshed::Fenced) | Err(_) => failed = true,
+                            Ok(Refreshed::Failed(_) | Refreshed::Fenced) | Err(_) => failed = true,
                         }
                     }
                 }
@@ -3680,7 +3681,12 @@ impl Shared {
                 let turn =
                     directory.refresh_once(id, inputs, ancestors, &spaces, wake, rules.clone());
                 match turn.await {
-                    Ok(refreshed) => return refreshed,
+                    Ok(refreshed) => {
+                        if let Refreshed::Failed(error) = &refreshed {
+                            crate::auth::log_error("Cannot refresh a space", error);
+                        }
+                        return refreshed;
+                    }
                     // The space has its inputs now. Its rules run again with
                     // these turns too.
                     Err(busy) => spaces.extend(busy),
@@ -3791,10 +3797,7 @@ impl Shared {
             Ok(Some(Ok(ready))) => ready,
             Ok(Some(Err(outcome))) => return Ok(outcome),
             Ok(None) => return Ok(Fenced),
-            Err(error) => {
-                crate::auth::log_error("Cannot recover projection", error);
-                return Ok(Failed);
-            }
+            Err(error) => return Ok(Failed(format!("Cannot recover projection: {error}"))),
         };
         held.retain(|space| turns.contains_key(space));
         let mut turn = turns.remove(&id).expect("target turn");
@@ -3807,9 +3810,12 @@ impl Shared {
             {
                 return Ok(Fenced);
             }
-            let failed = |turn: &Turn| match turn.slot.fenced() {
-                true => Fenced,
-                false => Failed,
+            let failed = |turn: &Turn, error: String| {
+                if turn.slot.fenced() {
+                    crate::auth::log_error("Cannot refresh a space", error);
+                    return Fenced;
+                }
+                Failed(error)
             };
             if wake
                 && let Err(e) = if turn.slot.live.is_some() {
@@ -3818,11 +3824,10 @@ impl Shared {
                     turn.slot.wake_for(&directory, id, Some(&homes))
                 }
             {
-                crate::auth::log_error("Cannot wake dependent space", e);
-                return Ok(failed(&turn));
+                return Ok(failed(&turn, format!("Cannot wake dependent space: {e}")));
             }
             if rules.is_some() && turn.slot.live.is_none() {
-                return Ok(Failed);
+                return Ok(Failed("The space has no active record".into()));
             }
             #[cfg(test)]
             let executed_rule = match &rules {
@@ -3848,8 +3853,7 @@ impl Shared {
                     Ok(live)
                 })
             {
-                crate::auth::log_error("Home refresh failed", e);
-                return Ok(failed(&turn));
+                return Ok(failed(&turn, format!("Home refresh failed: {e}")));
             }
             if !busy.is_empty() {
                 return Err(busy);
@@ -3878,7 +3882,7 @@ impl Shared {
             Ok(refreshed)
         })
         .await
-        .unwrap_or(Ok(Failed))
+        .unwrap_or_else(|error| Ok(Failed(format!("The refresh did not end: {error}"))))
     }
 
     /// Delivers a space's pending effects once the gate admits the space.
@@ -17697,10 +17701,120 @@ export const Relay=pattern((s:PatternState<State>)=>{
         retry_beside_a_sealed_board(true).await
     }
 
-    /// An attempt ends, and the queue cannot be read. Its changes stay there. An
-    /// effect of a later event waits until the space is opened again.
+    /// The space with the rule cannot be opened when the board changes. Nothing
+    /// else happens in either of them afterwards.
     #[tokio::test]
-    async fn a_run_that_cannot_read_the_queue_holds_back_the_effects() -> HostResult<()> {
+    async fn a_rule_runs_again_after_its_space_could_not_be_opened() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let directory = open_watched(dir.path())?;
+        let shared = &directory.shared;
+        let watcher = RuleSpace::install(&directory, &peer, WATCHER, |_| {}).await?;
+        let board = RuleSpace::install_seeded(&directory, &peer, 9, BOARD, |_| {}).await?;
+        let mut turn = shared.turn(watcher.id).await.unwrap();
+        watcher.act(shared, &mut turn, (1, &peer), "connect", Some(&board))?;
+        drop(turn);
+        shared.rules_rest(watcher.id).await;
+        drop(shared.turn(watcher.id).await.unwrap());
+        directory.park_idle(std::time::Duration::ZERO)?;
+        let record = super::super::layout::locate(&dir.path().join("records"), watcher.id)?;
+        let away = dir.path().join("away");
+        std::fs::rename(&record, &away)?;
+
+        let mut turn = shared.turn(board.id).await.unwrap();
+        board.act(shared, &mut turn, (2, &peer), "add", None)?;
+        drop(turn);
+        shared.rules_rest(watcher.id).await;
+        assert_eq!(watcher.sent(dir.path())?, 0);
+        // While the rule waits, nothing else does: not the effects of its space,
+        // and nobody who needs a turn or a worker. The space stays closed.
+        assert!(!shared.failed_effects.lock().unwrap().contains(&watcher.id));
+        let turn = shared.free_turn(watcher.id).expect("a free turn");
+        assert!(turn.slot.live.is_none());
+        drop(turn);
+        assert!(shared.free_turn(board.id).is_some());
+        let workers = crate::launch::directory_workers()?.div_ceil(2);
+        assert_eq!(shared.rule_runs.available_permits(), workers);
+        std::fs::rename(&away, &record)?;
+        rules_have_run(shared).await?;
+        assert_eq!(watcher.sent(dir.path())?, 1);
+        Ok(())
+    }
+
+    /// The rule waits to try again, and the board or its own space is deleted.
+    #[tokio::test]
+    async fn a_rule_that_fails_ends_with_either_space() -> HostResult<()> {
+        for board_ends in [false, true] {
+            let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+            let (_lease, peer, _output) = connect(&host);
+            let dir = tempfile::tempdir()?;
+            let directory = open_watched(dir.path())?;
+            let shared = &directory.shared;
+            let (board, [watcher, _]) = watched_board(&directory, &peer).await?;
+            shared.rules_rest(watcher.id).await;
+            drop(shared.turn(watcher.id).await.unwrap());
+            directory.park_idle(std::time::Duration::ZERO)?;
+            let record = super::super::layout::locate(&dir.path().join("records"), watcher.id)?;
+            std::fs::rename(&record, dir.path().join("away"))?;
+            let mut turn = shared.turn(board.id).await.unwrap();
+            board.act(shared, &mut turn, (2, &peer), "add", None)?;
+            drop(turn);
+            shared.rules_rest(watcher.id).await;
+            assert!(!shared.catalog.pending_rules(None)?.is_empty());
+
+            let ended = if board_ends { board.id } else { watcher.id };
+            let mut turn = shared.turn(ended).await.unwrap();
+            shared.delete(ended, &mut turn.slot)?;
+            drop(turn);
+            // The run ends, though the space with the rule still cannot be opened.
+            rules_have_run(shared).await?;
+        }
+        Ok(())
+    }
+
+    /// Two rules read the board, and the query of the first one always fails.
+    #[tokio::test]
+    async fn a_rule_that_always_fails_does_not_stop_the_others() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let directory = open_watched(dir.path())?;
+        let shared = &directory.shared;
+        let code = WATCHER.replace(
+            "saved:once(",
+            "told:once(send,n>0?{n:-n}:undefined,`${n}`).pending,\n saved:once(",
+        );
+        let watcher = RuleSpace::install(&directory, &peer, &code, |plan| {
+            plan.rules.values_mut().next().unwrap().budget.fuel = 1;
+        })
+        .await?;
+        let board = RuleSpace::install_seeded(&directory, &peer, 9, BOARD, |_| {}).await?;
+        let mut turn = shared.turn(watcher.id).await.unwrap();
+        watcher.act(shared, &mut turn, (1, &peer), "connect", Some(&board))?;
+        drop(turn);
+        for n in [2, 3] {
+            let mut turn = shared.turn(board.id).await.unwrap();
+            board.act(shared, &mut turn, (n, &peer), "add", None)?;
+            drop(turn);
+            shared.rules_rest(watcher.id).await;
+            assert!(shared.catalog.pending_rules(None)?.is_empty());
+        }
+        let file = super::super::sharded_path(&dir.path().join("data"), watcher.id);
+        let read = commonfabric_core_store::binding::ParkedRead::open(file.join("space.sqlite"))?;
+        let events = |rule: &commonfabric_core_ir::plan::RuleId| {
+            let rows = read.snapshot().scan_relation(watcher.key(rule.0)).unwrap();
+            rows.len()
+        };
+        let sent: Vec<_> = watcher.plan.rules.keys().map(events).collect();
+        assert_eq!(sent, [0, 2]);
+        Ok(())
+    }
+
+    /// An attempt ends, and the queue cannot be read. Its changes stay there, and
+    /// the effects of the space do not wait for them.
+    #[tokio::test]
+    async fn a_run_that_cannot_read_the_queue_tries_again() -> HostResult<()> {
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_lease, peer, _output) = connect(&host);
         let dir = tempfile::tempdir()?;
@@ -17724,11 +17838,9 @@ export const Relay=pattern((s:PatternState<State>)=>{
         let key = (watcher, board.id);
         let attempt = runs::Attempt::after(key, vec![cause(7), cause(8)], Some(8));
         let settled = shared.settle_run(&attempt, Refreshed::Done);
-        assert!(matches!(settled, runs::Settled::Ended));
-        assert!(shared.failed_effects.lock().unwrap().remove(&watcher));
-        // Opening a space again evaluates the rules only for the change whose
-        // event waits for its allowance.
-        assert!(shared.waves.lock().unwrap().owned.iter().eq([&7]));
+        assert!(matches!(settled, runs::Settled::Failed(_)));
+        assert!(!shared.failed_effects.lock().unwrap().contains(&watcher));
+        assert!(shared.waves.lock().unwrap().owned.is_empty());
 
         shared
             .hold_fences
@@ -17743,29 +17855,6 @@ export const Relay=pattern((s:PatternState<State>)=>{
         assert!(!shared.failed_effects.lock().unwrap().contains(&watcher));
         let waves = shared.waves.lock().unwrap();
         assert!(waves.stalled.contains_key(&9) && !waves.owned.contains(&9));
-        Ok(())
-    }
-
-    /// The rules have failed for a change. A later act in their space has to read
-    /// it, and finds the other space in use.
-    #[tokio::test]
-    async fn a_later_act_runs_the_rules_that_failed_for_a_change() -> HostResult<()> {
-        let dir = tempfile::tempdir()?;
-        let directory = open_watched(dir.path())?;
-        let shared = &directory.shared;
-        let [watcher, board] = [[1; 32], [2; 32]];
-        let cut = RuleCut {
-            source: board,
-            generation: 0,
-            position: 1,
-        };
-        let writer = RuleWriter::new(PrincipalId([1; 32]), None);
-        let failed = shared.catalog.queue_later(watcher, cut, (&writer, 0))?;
-        shared.waves.lock().unwrap().owned.insert(failed);
-        let queued = shared.catalog.queue_later(watcher, cut, (&writer, 0))?;
-        assert_eq!(queued, failed);
-        shared.watch_run(watcher, (queued, cut), None);
-        assert!(!shared.waves.lock().unwrap().owned.contains(&queued));
         Ok(())
     }
 
@@ -18427,6 +18516,62 @@ export const Watcher=pattern((s:PatternState<State>)=>{
             );
             drop(turn);
             let (turns, _place) = run.await;
+            assert!(turns.keys().eq(&spaces));
+        }
+        Ok(())
+    }
+
+    /// Each time the run gets the space or a worker, the other one is in use. In
+    /// the end it takes a worker first and then waits for the space.
+    #[tokio::test]
+    async fn a_run_that_never_finds_its_place_free_holds_up_no_other() -> HostResult<()> {
+        for space_first in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let directory = open_watched(dir.path())?;
+            let shared = &directory.shared;
+            let space = [1; 32];
+            let spaces = BTreeSet::from([space]);
+            let count = u32::try_from(shared.rule_runs.available_permits())?;
+            let all = || shared.rule_runs.clone().acquire_many_owned(count);
+            let mut workers = all().await?;
+            let mut turn = None;
+            if space_first {
+                turn = Some(shared.turn(space).await.unwrap());
+            }
+            let run = shared.run_place(&spaces);
+            tokio::pin!(run);
+            assert!(futures_util::poll!(&mut run).is_pending());
+            if !space_first {
+                turn = Some(shared.turn(space).await.unwrap());
+            }
+            let mut waits_for_space = space_first;
+            for _ in 1..runs::TRIES {
+                if waits_for_space {
+                    drop(turn.take());
+                    assert!(futures_util::poll!(&mut run).is_pending());
+                    turn = Some(shared.turn(space).await.unwrap());
+                } else {
+                    drop(workers);
+                    assert!(futures_util::poll!(&mut run).is_pending());
+                    workers = all().await?;
+                }
+                waits_for_space = !waits_for_space;
+            }
+            if waits_for_space {
+                drop(turn.take());
+                assert!(futures_util::poll!(&mut run).is_pending());
+                // The runs that have the workers can wait for this line.
+                let line = shared.waves.lock().unwrap().runs.line(space);
+                assert!(line.try_lock().is_ok());
+                drop(workers);
+            } else {
+                // One worker is enough for a run.
+                drop(workers.split(1));
+                assert!(futures_util::poll!(&mut run).is_pending());
+                drop(turn.take());
+            }
+            let limit = std::time::Duration::from_secs(20);
+            let (turns, _place) = tokio::time::timeout(limit, run).await?;
             assert!(turns.keys().eq(&spaces));
         }
         Ok(())
