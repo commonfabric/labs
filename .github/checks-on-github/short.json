@@ -1,14 +1,10 @@
 [
     {
         "pulls": [
-            11208
+            11382
         ],
         "kinds": [
-            "clippy",
-            "suites"
-        ],
-        "suites": [
-            "server/tests"
+            "clippy"
         ]
     }
 ]
