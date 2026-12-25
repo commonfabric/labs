@@ -113,8 +113,8 @@ all get 422. A host with no direct route to the internet answers 422, since the
 server uses no proxy.
 
 An agent's session can do this too. **The server does not check whether the
-address that an agent sends holds private data that the agent has read** (Q29 in
-`docs/specs/compiled-row-runtime/decisions.md`).
+address that an agent sends holds private data that the agent has read.** A tool
+that sends one makes that check first, as `web_fetch` does (EFFECT-76).
 
 | Status | Meaning                                                                       |
 | ------ | ----------------------------------------------------------------------------- |

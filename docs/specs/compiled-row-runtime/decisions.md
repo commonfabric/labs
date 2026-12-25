@@ -73,6 +73,7 @@ These decisions govern the modules listed here.
 | What a person removes leaves the space's file after 30 days, and the backups follow after a time of their own | The owner, 2026-12-25 | STORE-64, SERVER-46, EFFECT-60. A deployment may state another window. A lifetime that a pattern declares, and how a store stays verifiable after a deletion, are open questions of module 06 |
 | Work that a person's own device left waiting goes ahead after the device is removed | The owner, 2026-12-25 | IDENT-20 |
 | One event may make several instances, up to a stated bound | The owner, 2026-12-25 | LANG-88 |
+| An agent's request for a picture at a web address is treated as its request for text. What an agent has read is to mark what it writes, later and for both | The owner, 2026-12-25 | EFFECT-76, AGENT-56 |
 | A row with no ruling is built as proposed, marked, and behind a setting where it relaxes a rule | Module 08, rule 7 of the plan | Every rule of modules 21 to 23 on principals and members is built this way |
 
 ## Proposed decisions
@@ -177,7 +178,6 @@ and an implementer does not settle one silently.
 | Q25 | May a deployment restrict which principals open a session at all? CONN-23 lets configuration bound who creates a space and nothing else, so that `everyone` and an invitation by secret admit a principal the operator never listed | 17 |
 | Q26 | How long may one event hold a space's writer? `event-bytes` bounds it, and the large-store targets ask for an event of at least 8 MiB | 20, 06 |
 | Q28 | May a service that keeps a person's root key sign as the person: a device's delegation on the one-time code it made, and each renewal the linked device asks for, with nobody present (IDENT-27 to IDENT-29)? | 22, 24 |
-| Q29 | How does the server learn what an agent has read, so that it can check the address of a picture that the agent asks it to download? The owner allowed the download without the check on 2026-12-25, so an agent can take private data to a website in the address (EFFECT-76) | 10, 08 |
 
 ## Rulings the CFC specification has to make
 

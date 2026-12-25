@@ -798,14 +798,15 @@ to them.
   principal, and returns a receipt as for an upload. The receipt's code also
   covers that the server downloaded the file, so the label of the stored
   picture says so (LABEL-105).
-  - A person and a session that acts for one may both make the request. An
-    agent chooses the address itself and could write into it what it has read,
-    and the request takes that to the host that the address names. **The check
-    of this is missing (Q29).** The server does not know what the agent has
-    read, so it requests the address without comparing the two. The harness
-    makes that comparison for its own `web_fetch` (TOOL-27), and none of its
-    tools asks for this download. A tool that does so makes the comparison
-    first. The host lets no pattern supply the address (CLIENT-92).
+  - A person and a session that acts for one may both make the request. The
+    owner ruled on 2026-12-25 that an agent's request for a picture is treated
+    as its request for text. An agent chooses the address itself and could
+    write into it what it has read. As for text, that is checked where the
+    agent runs: a tool of the harness that asks for this download has the
+    destination `open-internet` in its profile entry, so AGENT-56 applies to
+    it as to `web_fetch`. No tool of the harness asks for it yet. **The server
+    makes no such check**, since it does not know what the agent has read. The
+    host lets no pattern supply the address (CLIENT-92).
   - The server checks the role before it resolves the address, and again before
     it stores the file.
   - The request is a GET with no cookie, credential, referrer or body, over
@@ -1144,11 +1145,10 @@ supplier's integrity counted.
 - **Who pays for a request that demand triggers.** EFFECT-53 makes the
   payer configuration. Which payer is the default, and who may change it,
   are not decided.
-- **What an agent writes into the address of a picture (Q29).** The server
-  downloads a picture from an address that an agent gives (EFFECT-76), and
-  nothing checks whether the address holds private data that the agent has
-  read. The server would have to learn the label of what the agent has read,
-  as the harness knows it, and compare it with the open internet.
+- **What an agent writes into a web address.** What an agent has read should
+  mark what it writes, so that the server can compare an address that the
+  agent writes with the open internet itself. This is one piece of work for
+  text and for pictures (EFFECT-23, EFFECT-76), and neither waits for it.
 - **Read-only access to SQLite for connectors.** A connector may need to
   read a space's data from outside the engine. If it does, it reads a
   snapshot through an interface that enforces labels, and never the store's

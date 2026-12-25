@@ -14078,8 +14078,8 @@ export default pattern((s: PatternState<State>) => {{
         Ok(())
     }
 
-    /// EFFECT-76. An agent has its person's role. Nothing checks yet whether
-    /// the address that it writes holds what it has read (Q29).
+    /// EFFECT-76. An agent has its person's role, and may have a picture
+    /// downloaded as it may fetch text.
     #[tokio::test]
     async fn t_effect_20_a_session_that_acts_for_a_writer_has_an_address_downloaded()
     -> HostResult<()> {

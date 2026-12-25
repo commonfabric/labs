@@ -261,7 +261,8 @@ pub(crate) fn admit(
 impl Shared {
     /// Whether the server may download a file for `peer` from an address that
     /// `peer` gave. The address of an agent can hold what the agent has read.
-    /// The server does not know that and does not check it: Q29 (EFFECT-76).
+    /// The server does not know that, and the agent's tool checks it, as it does
+    /// for text (EFFECT-76, AGENT-56).
     pub(crate) fn may_download(&self, mut turn: Turn, peer: &Peer) -> bool {
         turn.slot.wake(self, turn.id).is_ok()
             && peer.verified.live(now()).is_ok()
