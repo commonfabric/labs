@@ -128,10 +128,21 @@ impl Sources {
         self.roots.insert(space, Offers::Closed(holder));
     }
 
-    /// Whether a wish can have to wait for a space that cannot be opened now.
-    pub fn wait(&self) -> bool {
-        let mut offers = self.roots.values();
-        offers.any(|offers| matches!(offers, Offers::Closed(_)))
+    /// The space whose root answers `wish` in `session`.
+    fn space(&self, wish: &WishSpec, session: &cfc::Session) -> Option<[u8; 32]> {
+        match wish.source {
+            WishSource::Space => self.local,
+            WishSource::Home => Some(session.home_space()),
+        }
+    }
+
+    /// Whether `wish` waits for a space that cannot be opened now.
+    pub fn waits(&self, wish: &WishSpec, session: &cfc::Session) -> bool {
+        let space = self.space(wish, session);
+        matches!(
+            space.map(|s| self.roots.get(&s)),
+            Some(Some(Offers::Closed(_)))
+        )
     }
 
     pub fn designate(&mut self, space: [u8; 32], root: Arc<dyn Root>) {
@@ -195,10 +206,9 @@ impl Evaluator<'_> {
         let spec = def.wish.as_ref().ok_or(Unavailable::Shape)?;
         // LABEL-98: Use the reader's session and clearance through the entire
         // source query, including reads by a rule.
-        let space = match spec.source {
-            WishSource::Space => sources.local.ok_or(Unavailable::Space)?,
-            WishSource::Home => self.session.home_space(),
-        };
+        let space = sources
+            .space(spec, self.session)
+            .ok_or(Unavailable::Space)?;
         let root = match sources.roots.get(&space) {
             Some(Offers::From(root)) => root,
             Some(Offers::Nothing) => return Err(Unavailable::Root),
@@ -471,7 +481,10 @@ impl Evaluator<'_> {
         id: InputId,
         labels: &mut LabelDictionary,
     ) -> Result<QueryOutput, Refusal> {
-        let (shape, output) = self.offer(id, labels).map_err(|_| Refusal::Refused)?;
+        let (shape, output) = self.offer(id, labels).map_err(|error| {
+            self.waits_for(error);
+            Refusal::Refused
+        })?;
         if shape.field.is_some() {
             return Err(Refusal::InvalidInput);
         }

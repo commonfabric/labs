@@ -279,6 +279,8 @@ impl Shared {
         }
         let id = turn.id;
         let person = delivery.principal().0;
+        // The rules and the views of the called pattern can read the caller's
+        // Home as well, so it is loaded also for a verb that does not.
         if person != id
             && let Some(needed) = live.call_reads_home(delivery)?
         {

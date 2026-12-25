@@ -181,15 +181,21 @@ impl Live {
     }
 }
 
-/// Whether an event for the verb or the handler `number` reads the person's
-/// Home. A page names a handler, and other clients name a verb.
-pub(in crate::directory) fn event_reads_home(plan: &ExecutablePlan, number: u32) -> bool {
-    let verb = plan.interface.verbs.get(&VerbId(number));
-    [Some(HandlerId(number)), verb.map(|verb| verb.handler)]
-        .into_iter()
-        .flatten()
-        .filter_map(|id| plan.handlers.get(&id))
-        .any(|handler| handler_reads_home(plan, handler))
+/// Whether an event for the handler `number`, or for the verb with this number
+/// if `verb` is set, reads the person's Home.
+pub(in crate::directory) fn event_reads_home(
+    plan: &ExecutablePlan,
+    number: u32,
+    verb: bool,
+) -> bool {
+    let id = if verb {
+        let verb = plan.interface.verbs.get(&VerbId(number));
+        verb.map(|verb| verb.handler)
+    } else {
+        Some(HandlerId(number))
+    };
+    id.and_then(|id| plan.handlers.get(&id))
+        .is_some_and(|handler| handler_reads_home(plan, handler))
 }
 
 /// Whether `handler` reads the Home of the principal that it runs as.
