@@ -240,11 +240,12 @@ fn fill(
 ) -> binding::Result<()> {
     let mut cursor = Vec::new();
     let mut reader = store.reader()?;
+    let mut batches = Batches::default();
     loop {
         let rows = reader.read(|s| s.text_backfill(relation, &cursor))?;
         let Some(last) = rows.last() else { break };
         cursor = last.id.to_vec();
-        bounded_write(store, &rows, &|w, row| change(w, site, None, Some(row)))?;
+        batches.write(store, &rows, |w, row| change(w, site, None, Some(row)))?;
     }
     store.write(|w| w.publish_text_site(site.index, definition))
 }
@@ -388,20 +389,54 @@ fn prepare(store: &mut Store, site: &Site, definition: &[u8]) -> binding::Result
     }
 }
 
-/// Splits only a batch whose rollback the WAL guard confirmed. Variable
-/// term lengths mean that even a few rows can span hundreds of pages.
-fn bounded_write<T>(
-    store: &mut Store,
-    rows: &[T],
-    apply: &impl Fn(&Writer, &T) -> binding::Result<()>,
-) -> binding::Result<()> {
-    match store.write(|w| rows.iter().try_for_each(|row| apply(w, row))) {
-        Err(Error::WalBudgetExceeded) if rows.len() > 1 => {
-            let (a, b) = rows.split_at(rows.len() / 2);
-            bounded_write(store, a, apply)?;
-            bounded_write(store, b, apply)
+/// The number of rows that one transaction of a build can take. A row costs
+/// more pages the larger the index is, and variable term lengths mean that even
+/// a few rows can span hundreds of pages. A batch that the WAL guard stopped has
+/// done its work for nothing, so the next ones keep the size that fitted.
+struct Batches {
+    rows: usize,
+    /// The batches of this size that were written since it last changed.
+    written: u32,
+}
+
+impl Default for Batches {
+    fn default() -> Self {
+        Self {
+            rows: 1024,
+            written: 0,
         }
-        result => result,
+    }
+}
+
+impl Batches {
+    /// Rows with less text can follow, so twice the size gets a trial after
+    /// this many batches.
+    const TRIAL: u32 = 16;
+
+    fn write<T>(
+        &mut self,
+        store: &mut Store,
+        mut rows: &[T],
+        apply: impl Fn(&Writer, &T) -> binding::Result<()>,
+    ) -> binding::Result<()> {
+        while !rows.is_empty() {
+            let (now, later) = rows.split_at(rows.len().min(self.rows));
+            match store.write(|w| now.iter().try_for_each(|row| apply(w, row))) {
+                Err(Error::WalBudgetExceeded) if now.len() > 1 => {
+                    self.rows = now.len() / 2;
+                    self.written = 0;
+                    continue;
+                }
+                result => result?,
+            }
+            rows = later;
+            self.written += 1;
+            if self.written == Self::TRIAL {
+                self.rows = (self.rows * 2).min(1024);
+                self.written = 0;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1917,6 +1952,29 @@ pub(crate) mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_build_keeps_the_batch_size_that_fits_one_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = search_plan();
+        let relation = key(&plan, REL);
+        let definition = Layout::Directory.definition(
+            plan.header.lineage,
+            executable_hash(&plan).unwrap(),
+            QUERY,
+        );
+        let mut store = Store::open(dir.path().join("db")).unwrap();
+        let mut site = large_backfill(&mut store, &plan, 0);
+        let before = store.wal_budget_rollbacks();
+        build_directory_site(&mut store, relation, &mut site, &definition).unwrap();
+        let undone = store.wal_budget_rollbacks() - before;
+        // Halving finds the size once, and not again for each part of the rows.
+        assert!(
+            (1..=6).contains(&undone),
+            "{undone} transactions were undone"
+        );
+        assert_matches_scan(&store, &plan, &[(QUERY, site)].into(), Some(1000));
     }
 
     #[test]
