@@ -2492,9 +2492,7 @@ export const Note = pattern((s: PatternState<Shared>) => ({
     let space = installed::id(7);
     let shown = async |instance: [u8; 32], view: u32| {
         let (page, _) = socket::open_engine(format!("ws://{addr}/ws"), 1).await;
-        let first =
-            socket::subscription(page, space.to_vec(), instance.to_vec(), false, view).await;
-        first
+        socket::subscription(page, space.to_vec(), instance.to_vec(), false, view).await
     };
     let expect = |first: &FirstMessage, expected: &[&str]| {
         for text in expected {
