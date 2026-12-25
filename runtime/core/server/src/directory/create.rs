@@ -336,7 +336,7 @@ impl SpaceSlot {
         let _turn = super::remote::Active::enter();
         let record = std::mem::replace(&mut self.record, Registration::Fenced);
         let live = self.live.take().expect("live directory entry");
-        let directory = live.application.directory.clone();
+        let directory = live.application.directory.downgrade();
         let id = live.core.space_id();
         match apply(*live) {
             Ok(mut live) => {

@@ -564,6 +564,7 @@ impl Worker {
             remote: Default::default(),
             cuts: Default::default(),
             height: Default::default(),
+            projections: Default::default(),
             homes: self.homes.reading_copy(copied.clone()),
             identity: self.identity.clone(),
             admission: None,

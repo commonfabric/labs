@@ -17,7 +17,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use commonfabric_core_abi::administration::Options;
 use commonfabric_core_exec::space_instance::{Code, PrincipalId, Role};
 use commonfabric_core_ir::{
     identity::Id,
