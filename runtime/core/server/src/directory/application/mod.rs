@@ -101,6 +101,9 @@ pub(super) struct Worker {
     /// The fields for which the operator was told that an instance on an
     /// earlier plan cannot write a row, or that its value was dropped.
     unmatched: RefCell<std::collections::BTreeSet<(RelationKey, FieldId)>>,
+    /// The instances for which the operator was told that others cannot read
+    /// them, with their plans.
+    unreadable: RefCell<std::collections::BTreeSet<(Id, PlanHash)>>,
     /// The rules that have no event left to send, and what can change that.
     pub(super) settled_rules: BTreeMap<event::RuleKey, event::Settled>,
     /// Who caused the changes of a commit that no connected session makes, for
@@ -399,6 +402,7 @@ impl Worker {
             creators: Default::default(),
             failed_triggers: Default::default(),
             unmatched: Default::default(),
+            unreadable: Default::default(),
             settled_rules: Default::default(),
             #[cfg(test)]
             issue_time: None,
@@ -547,7 +551,7 @@ struct Projection {
     search: Option<TextRead>,
     seeks: BTreeMap<(RelationId, SearchIndexId), Vec<u32>>,
     configured: bool,
-    origins: BTreeMap<SubPlanUseId, pattern::Origin>,
+    origins: pattern::Origins,
     borrowed: std::collections::BTreeSet<RelationId>,
     external_fields: std::collections::BTreeSet<FieldUse>,
     member_branch: Option<commonfabric_core_store::history::Branch>,
@@ -1826,7 +1830,7 @@ impl Execution<'_> {
         let patterns = if let Some(live) = self.live
             && installed.branch.is_none()
         {
-            pattern::extract(live.core.store(), &live.application.plans, plan, &mut rows)?
+            pattern::extract(live.core.store(), plan, &mut rows)?
         } else {
             vec![]
         };
@@ -1957,7 +1961,7 @@ impl Execution<'_> {
                     classes: std::mem::take(&mut classes),
                 }),
                 World::default(),
-                BTreeMap::new(),
+                Default::default(),
                 BTreeMap::new(),
             )
         } else {
@@ -1981,9 +1985,9 @@ impl Execution<'_> {
             }
             *world.omitted = withheld.into_iter().collect();
             world.append_positions = append_positions.into_iter().collect();
-            let mut origins = BTreeMap::new();
+            let mut origins = pattern::Origins::default();
             for item in patterns {
-                item.restore(self.live?, &mut world, &mut origins, &store, labels)?;
+                item.restore(plan, &mut world, &mut origins, &store, labels)?;
             }
             inputs::attach(plan, &policy, &mut world)?;
             if installed.branch.is_none() {
