@@ -444,11 +444,13 @@ const act =",
 }
 
 /// A modified page puts the note of another person into its line. Neither the
-/// session nor its person was ever sent that note. The line reads as one whose
-/// note was removed, so the answer does not say whether there is such a note.
+/// session nor its person was ever sent that note. The handler finds no note, as
+/// if it was removed, so it can store no reference to it, and the answer does not
+/// say whether there is such a note.
 #[tokio::test]
 async fn a_stated_line_names_no_note_of_another_person() {
-    let act = "s.saved = s.lines.at(0)?.note?.body ?? \"no note\";";
+    let act = "const note = s.lines.at(0)?.note; \
+               s.kept = note; s.saved = note?.body ?? \"no note\";";
     for page in pages(LIST, act) {
         let page = page
             .replace(
@@ -457,12 +459,16 @@ async fn a_stated_line_names_no_note_of_another_person() {
             )
             .replace(
                 "interface State {",
-                "interface State {\n  notes: PerUser<Default<Note[], []>>;",
+                "interface State {\n  notes: PerUser<Default<Note[], []>>;\n  kept?: PerUser<Note>;",
             )
             .replace(
                 "const act =",
                 "const remember = handler<{ detail: { value: string } }, State>(({ detail }, s) => {
   s.notes.push({ body: detail.value });
+});
+const forget = handler<void, State>((_, s) => {
+  const first = s.notes.at(0);
+  if (first !== undefined) s.notes.remove(first);
 });
 const link = handler<{ note: Note }, State>(({ note }, s) => {
   s.lines.push({ text: \"noted\", note });
@@ -472,6 +478,8 @@ const act =",
             .replace(
                 "<button onClick={write(s)}>",
                 "<cf-textarea value=\"\" oncf-input={remember(s)} />\
+                 <button onClick={forget(s)}>Forget</button>\
+                 <em>{s.kept === undefined ? \"none\" : \"kept\"}</em>\
                  {s.notes.map((note) => <button onClick={() => linked({ note })}>Link</button>)}\
                  <button onClick={write(s)}>",
             )
@@ -480,7 +488,8 @@ const act =",
                 "=> { const linked = link(s); return { [UI]:",
             )
             .replace("</main> }));", "</main> }; });");
-        let mut app = Harness::install(compile(&page), &[1, 2]).await;
+        let compiled = compile(&page);
+        let mut app = Harness::install(compiled.clone(), &[1, 2]).await;
         let mut presses = vec![];
         for (person, body) in [(0, "mine"), (1, "theirs")] {
             let note = on("cf-textarea", "cf-input", json!({ "value": body }));
@@ -488,25 +497,54 @@ const act =",
             assert!(app.fire(person, click("Link")).await.outcome.is_none());
             presses.push(app.submit(person, click("Act")));
         }
-        let theirs = presses.pop().unwrap();
-        let mut press = presses.pop().unwrap();
         // Each event states one line, which ends with the identifier of its note.
-        let [own, other] = [&press, &theirs].map(|press| {
+        let identifiers = presses.iter().map(|press| {
             let values = &press.event.as_ref().unwrap().session_values;
-            values[values.len() - 32..].to_vec()
+            <[u8; 32]>::try_from(&values[values.len() - 32..]).unwrap()
         });
-        assert_ne!(own, other);
-        let values = &mut press.event.as_mut().unwrap().session_values;
-        let end = values.len() - 32;
-        values[end..].copy_from_slice(&other);
-        committed(&app.settle(press).await);
-        assert_eq!(texts(app.view(1), "p"), ["0", "no note"]);
+        let [mine, theirs] = identifiers.collect::<Vec<_>>()[..] else {
+            panic!("Expected two presses")
+        };
+        assert_ne!(mine, theirs);
+        for (press, shown) in presses.into_iter().zip(["mine", "theirs"]) {
+            committed(&app.settle(press).await);
+            assert_eq!(texts(app.view(0), "p"), ["0", shown]);
+        }
 
-        committed(&app.settle(theirs).await);
-        assert_eq!(texts(app.view(0), "p"), ["0", "theirs"]);
-        committed(&app.fire(0, click("Act")).await);
-        assert_eq!(texts(app.view(1), "p"), ["0", "mine"]);
-        app.shutdown().await;
+        // The first of these answers changes what the page shows.
+        let mut answers = vec![];
+        for removed in [false, false, true] {
+            if removed {
+                committed(&app.fire(1, click("Forget")).await);
+            }
+            let mut press = app.submit(0, click("Act"));
+            let values = &mut press.event.as_mut().unwrap().session_values;
+            let end = values.len() - 32;
+            values[end..].copy_from_slice(&theirs);
+            let settled = app.settle(press).await;
+            committed(&settled);
+            assert_eq!(texts(app.view(1), "p"), ["0", "no note"]);
+            assert_eq!(texts(app.view(0), "em"), ["none"]);
+            let answer = settled.answer.unwrap();
+            let deltas = answer.deltas.into_iter().map(|delta| delta.delta);
+            answers.push((
+                settled.outcome,
+                answer.dictionaries,
+                deltas.collect::<Vec<_>>(),
+            ));
+        }
+        assert_eq!(answers[1], answers[2]);
+
+        let own = format!("{}/PerUser", compiled.root);
+        let rows = app.stored_rows(&compiled, &own).await;
+        let mut kept = rows.iter().flat_map(|row| {
+            let values = row.fields.values();
+            values.filter_map(move |value| match value {
+                commonfabric_core_store::schema::Value::Ref(id) => Some((row.owner, *id)),
+                _ => None,
+            })
+        });
+        assert!(kept.all(|(owner, id)| owner == installed::id(2) && id == theirs));
     }
 }
 
