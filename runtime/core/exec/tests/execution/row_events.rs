@@ -131,7 +131,7 @@ fn a_row_that_fails_after_its_call_sends_no_event() {
 /// is pending. A filter that fails for another reason is computed once.
 #[test]
 fn a_list_that_needs_a_withheld_result_is_computed_once_more() {
-    let list = r#"{ send, list: s.tasks.filter((t) => once(send, { note: "x".repeat(t.text === "z" ? -1 : 1) }).pending === true).map((t) => t.rank) }"#;
+    let list = r#"{ send, list: s.tasks.filter((t) => once(send, { note: t.text }).pending === true && "x".repeat(t.text === "z" ? -1 : 1) === "x").map((t) => t.rank) }"#;
     let mut tasks = Tasks::new(list);
     tasks.insert(1, PUBLIC, "a", None);
     tasks.insert(2, PUBLIC, "b", None);
