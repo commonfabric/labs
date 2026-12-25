@@ -3508,7 +3508,7 @@ impl Execution<'_> {
                 frame.session.bind_session_key(signer.as_str().into());
             }
             frame.origin = EventOrigin::Engine;
-            if let Some(creator) = live.core.instance_creator(id) {
+            if let Some(creator) = live.core.instance_creator(Id::from_bytes(id)) {
                 let creator = did(&creator.0);
                 frame.session.bind_owner(creator.as_str().into());
             }
