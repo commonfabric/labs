@@ -581,6 +581,45 @@ async fn a_branch_shows_the_offers_of_its_chat() {
     assert_eq!(room.page(&["first", "Reds", "From "]).await, [1, 1, 0]);
 }
 
+/// A branch keeps an offer that the space has removed since, first its row and then
+/// the chat that held it.
+#[tokio::test]
+async fn a_branch_keeps_an_offer_that_the_space_removes() {
+    const DROP: &str = r#"
+const drop = handler<{name:string},State>(({name},s)=>{
+    const entry = s.entries.find(e=>e.name===name);
+    if (entry!==undefined) s.entries.remove(entry);
+});
+export const Page"#;
+    let mut room = Room::new().await;
+    let edits = [
+        ("\nexport const Page", DROP),
+        ("open:open(s),", "open:open(s), drop:drop(s),"),
+    ];
+    let source = format!("{TYPES}{}", changed(CHAT, &edits));
+    let n = room.next();
+    let lock = pattern(&mut room.owner, room.space, &source, n).await;
+    let n = room.next();
+    let app = instance(&mut room.owner, room.space, &lock, n, &[]).await;
+    room.chat = (app, lock);
+    let installer = room.installer(room.teams).await;
+    room.offer(installer, "one", false).await;
+    room.offer(installer, "two", true).await;
+    let n = room.next();
+    let branch = Some(fork_now(&mut room.owner, room.space, n).await);
+    let texts = ["one", "two", "Reds", "Blues"];
+    let n = room.next();
+    let name = vec![("name", Argument::Text("one".into()))];
+    call(&mut room.owner, app, "drop", n, name).await;
+    assert_eq!(room.page(&texts).await, [0, 1, 0, 1]);
+    assert_eq!(room.page_on(branch, 1, &texts).await, [1; 4]);
+    room.remove(app).await;
+    room.remove(installer).await;
+    assert_eq!(room.page_on(branch, 1, &texts).await, [1; 4]);
+    let room = room.restart().await;
+    assert_eq!(room.page_on(branch, 1, &texts).await, [1; 4]);
+}
+
 /// An event on a branch keeps the references of its row, also when the branch is
 /// merged.
 #[tokio::test]
