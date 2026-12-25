@@ -154,7 +154,8 @@ pub(super) async fn call(
     n: u8,
     arguments: Vec<(&str, Argument)>,
 ) {
-    assert_eq!(send(caller, target, verb, n, arguments).await, None);
+    let refusal = send(caller, target, verb, n, arguments).await;
+    assert_eq!(refusal, None, "{verb}");
 }
 
 /// Sends an event with named arguments to an exported verb. Returns the class of
