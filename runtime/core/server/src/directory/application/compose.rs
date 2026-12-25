@@ -2212,14 +2212,18 @@ impl Live {
             trail,
         )?;
         current.provider_expiry.include(expiry);
+        let ids: Vec<_> = targets.keys().copied().collect();
+        let addresses = self
+            .reader
+            .borrow_mut()
+            .read(|s| s.external_instances(&ids))
+            .ok()?;
         let mut reads = BTreeMap::new();
-        for (&id, edges) in &targets {
-            let external = self
-                .reader
-                .borrow_mut()
-                .read(|s| s.external_instance(id))
-                .ok()?;
-            let Some(address) = external.filter(|address| self.opens(peer, address.space)) else {
+        for (id, edges) in &targets {
+            let Some(address) = addresses
+                .get(id)
+                .filter(|address| self.opens(peer, address.space))
+            else {
                 continue;
             };
             for (row, field, _) in edges {
@@ -2250,11 +2254,7 @@ impl Live {
                 continue;
             }
             current.dependencies.insert(*id.as_bytes());
-            let external = self
-                .reader
-                .borrow_mut()
-                .read(|s| s.external_instance(id))
-                .ok()?;
+            let external = addresses.get(&id).copied();
             if let Some(address) = external {
                 current.dependencies.insert(address.space);
                 for (_, _, interface) in edges {
