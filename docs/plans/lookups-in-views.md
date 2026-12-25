@@ -64,11 +64,11 @@ handlers and the key of an absent field. This plan covers the filters of views.
    11 read lists of scalars only, one reads a list with records, 14 read a list
    with references to rows, and 5 read a list with references to instances.
 
-   Records and arrays need no other row, and neither does a reference to an
-   instance, which the loader decodes from the row alone. A reference to a row
-   does: the loader fails if the row that it names is not loaded. So the page
-   also loads the rows that the selected rows name, and not those of the whole
-   list. The labels of the reference and of the row that it names count as they
+   Records and arrays of scalars need no other row, and neither does a
+   reference to an instance, which the loader decodes from the row alone. A
+   reference to a row does, also one inside a record or an array: the loader
+   fails if the row that it names is not loaded. So the page also loads the rows
+   that the selected rows name, and not those of the whole list. The labels of the reference and of the row that it names count as they
    do today.
 
    `sorted_window_for` has two more limits. It needs a window with constant
