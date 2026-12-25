@@ -28,7 +28,7 @@ const PAGE: &str = r#"
 import {handler,isReady,pattern,UI,type Default,type PatternState,type Wish} from "@commonfabric/pattern-language";
 type Item = {title:string};
 type State = {found:Wish<TYPE,"space","NAME">; told:Default<string,"nothing">};
-const tell = handler<{},State>((_,s)=>{ const found = s.found; s.told = `found ${TITLE}`; });
+const tell = handler<{},State>((_,s)=>{ if (isReady(s.found)) { s.told = `found ${TITLE}`; } });
 export const Page = pattern((s:PatternState<State>)=>({
     tell:tell(s),
     [UI]:<main><i>{s.told}</i>{isReady(s.found) ? SHOW : null}</main>
@@ -52,17 +52,17 @@ async fn a_wish_finds_a_list_and_a_record_by_the_names_of_their_fields() {
 
     let list = (
         "Item[]",
-        "found[0]?.title ?? \"\"",
+        "s.found[0]?.title ?? \"\"",
         "s.found.map((x)=><b>{x.title}</b>)",
         "Ann",
     );
     let texts = (
         "string[]",
-        "found[0] ?? \"\"",
+        "s.found[0] ?? \"\"",
         "s.found.map((x)=><b>{x}</b>)",
         "Ann",
     );
-    let record = ("Item", "found.title", "<b>{s.found.title}</b>", "One");
+    let record = ("Item", "s.found.title", "<b>{s.found.title}</b>", "One");
     let mut wrong = vec![];
     for (n, (name, (ty, read, show, title))) in [
         ("stored", list),

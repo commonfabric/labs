@@ -688,6 +688,36 @@ fn a_lookup_has_the_label_of_the_value_it_looks_up() {
     }
 }
 
+/// The key lies in a record of the event. Reading it there makes only the key private,
+/// not what the handler does next. In a column that can hold `null`, the key also lies
+/// in a union (LABEL-117).
+#[test]
+fn a_lookup_has_the_label_of_a_key_that_the_event_holds() {
+    for column in ["name", "note"] {
+        let handler =
+            format!("({{ key }}, s) => s.tasks.filter((t) => t.{column} === key.name).length");
+        let mut lookup = Lookup::new("{ name: string }", &handler, 8);
+        let label = Label {
+            confidentiality: vec![vec![Atom::User("alice".into())]],
+            ..Default::default()
+        };
+        let secret = lookup.labels.intern(label).unwrap();
+        for label in [lookup.labels.public(), secret] {
+            for (id, count) in [(FOUND, 1), (99, 0)] {
+                let name = Datum::new(text("t", id), label.clone());
+                let key = Value::Record([(0, name)].into());
+                let run = lookup.run(key.clone());
+                assert!(!run.observations.ranges.is_empty(), "{column}");
+                let found = run.result.unwrap();
+                assert_eq!(*found.value, Value::Number(Number::new(count.into())));
+                assert_eq!(found.label, label, "{column}, {count} rows");
+                let expected = lookup.expected(key).result.unwrap();
+                assert_eq!(oracle_value(&found), expected, "{column}, {count} rows");
+            }
+        }
+    }
+}
+
 /// Which rows match is as private as what was pushed into the list that they
 /// are compared with. The number of its elements stays public (LABEL-117).
 #[test]
