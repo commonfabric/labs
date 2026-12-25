@@ -18713,12 +18713,13 @@ type CardInput={lines:Line[]};
 export const Card=pattern<CardInput,{n:number; [UI]:JSX.Element}>((s:PatternState<CardInput>)=>({
     n:s.lines.length, [UI]:<p>card</p>
 }));
-type State={lines:Line[]; cards:Default<{piece:InstanceRef<Bare>}[],[]>};
+type State={lines?:Line[]; cards:Default<{piece:InstanceRef<Bare>}[],[]>};
 const make=handler<void,State>((_,s)=>{
     const piece:InstanceRef<Bare>=Card({lines:[{text:"first"}]});
     s.cards.push({piece});
 });
 const lend=handler<void,State>((_,s)=>{
+    if(s.lines===undefined) return;
     const piece:InstanceRef<Bare>=Card({lines:s.lines});
     s.cards.push({piece});
 });
@@ -18744,9 +18745,13 @@ export const Page=pattern((s:PatternState<State>)=>({
             .filter(|id| *id.as_bytes() != owner.instance);
         let card = made.next().unwrap();
         assert_eq!(made.next(), None);
-        let field = r#"; color:Default<string,"red">"#;
+        let field = "; color?:string";
         let (request, compiled) = compile_after(&page(field), Some(owner.lock.clone()));
         let later = compiled.plan_hash;
+        let fields = compiled.updated_lock.fields.values();
+        let mut tables = fields.filter(|table| table.active.contains_key("text"));
+        assert!(tables.next().unwrap().active.contains_key("color"));
+        assert!(tables.next().is_none());
         live.save_system(peer.session, owner.plan.header.lineage, request, compiled)?;
         let store = live.core.store();
         let head = |id| store.read(|s| s.instance(id));
