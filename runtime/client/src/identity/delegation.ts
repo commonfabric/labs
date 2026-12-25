@@ -25,6 +25,7 @@ import {
   FrameWriter,
   MAX_FRAME_BYTES,
 } from "../protocol/binary.ts";
+import { type SessionKey, type Signs, signWith } from "./device-key.ts";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -612,21 +613,21 @@ export function revocationBytes(
 }
 
 /** Signs a revocation as the issuer or its live representative (IDENT-7). */
-export function signRevocation(
-  key: SigningKey,
+export function signRevocation<K extends SessionKey>(
+  key: K,
   issuer: string,
   target: Revocation["target"],
   chain: readonly Delegation[] = [],
   time = BigInt(Date.now()),
-): Revocation {
+): Signs<K, Revocation> {
   const authority = verifyChain(chain, key.did, undefined, time, () => false);
   requireValid(!authority.actsFor && authority.principal === issuer);
-  return {
-    issuer,
-    target,
-    key: key.publicKey,
-    signature: key.signCose(revocationBytes({ issuer, target })),
-  };
+  const { publicKey } = key;
+  return signWith(
+    key,
+    revocationBytes({ issuer, target }),
+    (signature) => ({ issuer, target, key: publicKey, signature }),
+  );
 }
 
 /** Writes the `COSE_Sign1` and then the revoker's key. */

@@ -169,6 +169,7 @@ pub struct Verified {
     pub(crate) live_edits: bool,
     pub(crate) restore_gap: bool,
     pub(crate) mount_reuse: bool,
+    pub(crate) list_reason: bool,
     /// Bytes the transport appends after the directory encodes a description.
     pub(crate) description_suffix_bytes: usize,
     pub(crate) validity: u64,
@@ -288,6 +289,7 @@ pub(crate) fn direct(
         live_edits: false,
         restore_gap: false,
         mount_reuse: false,
+        list_reason: false,
         description_suffix_bytes: 0,
         validity: 0,
         interaction: None,
@@ -417,9 +419,15 @@ pub(crate) fn verify_delegated(
         let [link] = links.as_slice() else {
             return Err(invalid);
         };
+        // The delegation has to cover everything the person can do. Whether
+        // the device may delegate further makes no difference to the space.
+        let owns_all = Scope {
+            further: link.scope.further,
+            ..Scope::ALL
+        };
         if link.kind != Kind::Represents
             || link.expires.is_none()
-            || link.scope != Scope::ALL
+            || link.scope != owns_all
             || stated.is_some()
             || reads_for.is_some()
             || g.space_id != link.issuer.digest()
@@ -476,6 +484,7 @@ pub(crate) fn verify_delegated(
         live_edits: false,
         restore_gap: false,
         mount_reuse: false,
+        list_reason: false,
         description_suffix_bytes: 0,
         validity: 0,
         interaction: None,

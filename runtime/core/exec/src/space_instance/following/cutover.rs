@@ -785,6 +785,42 @@ mod tests {
         assert_eq!(lock(unknown), Some(vec![2]));
     }
 
+    /// The hash of a plan leaves out the names of the fields of a list, so a
+    /// release that renames one can carry the plan that already runs.
+    /// This reads the names. The test writes the record of each release itself.
+    #[test]
+    fn a_plan_that_comes_again_has_the_names_of_the_later_release() {
+        let mut space = space();
+        let lineage = LineageId([3; 32]);
+        let [page, card, next] = [4, 5, 6].map(|n| PlanHash([n; 32]));
+        for (batch, plan) in [(1, page), (2, page), (3, next)] {
+            let mut row = projection::row(plan.0, batch, Value::Bytes(vec![]));
+            row.fields.insert(2, Value::Bytes(vec![batch as u8]));
+            let imports = if plan == page {
+                card.0.to_vec()
+            } else {
+                vec![]
+            };
+            row.fields.insert(3, Value::Bytes(imports));
+            let mut rows = projection::load(&space.store, GENERATIONS).unwrap();
+            rows.insert(plan.0, row);
+            space
+                .store
+                .write(|w| projection::publish(w, GENERATIONS, rows))
+                .unwrap();
+            space.releases.take();
+            space
+                .admin
+                .applied_release(OWNER, lineage, plan, None, batch)
+                .unwrap();
+            // The third release brings neither plan, so both keep their names.
+            let names = Some(vec![batch.min(2) as u8]);
+            for plan in [page, card] {
+                assert_eq!(space.instance_lock(lineage, plan).unwrap(), names);
+            }
+        }
+    }
+
     #[test]
     fn only_an_import_that_the_space_lacks_is_written() {
         let mut store = space().store;
