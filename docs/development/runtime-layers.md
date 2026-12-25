@@ -175,8 +175,9 @@ A field that declares no readers stores a value whatever limits it has, and the
 value keeps them. A field that declares its readers refuses a value that they
 may not read, unless a declared release covers it. The declaration hides the
 value, and not whether there is one: whoever may know the row sees the default
-or "No note yet" until somebody stores a value. So nothing private may decide
-that one appears.
+or "No note yet" until somebody stores a value. So what decides that one appears
+has to be something that all of them may read. A value that is cleared for a
+reason that somebody may not read stays "not shown" to them.
 
 **4. Where a value is stored does not say who may read it.**
 

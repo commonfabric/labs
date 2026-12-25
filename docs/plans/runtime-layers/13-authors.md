@@ -99,9 +99,10 @@ An ordinary pattern needs only these declarations:
   `author`.
 - In a field that declares its readers, only a value that somebody stored has
   that limit. A default comes from the source of the pattern, so whoever may
-  know the row may read it, and may know whether there is a value. So nothing
-  private may decide that one appears. An author who wants to hide that too
-  keeps the values as rows of a list that leaves rows out.
+  know the row may read it, and may know whether there is a value. So what
+  decides that one appears has to be something that all of them may read. An
+  author who wants to hide that too keeps the values as rows of a list that
+  leaves rows out.
 - A declaration of readers on a collection says that its rows may be hidden, and
   adding a row is never refused because of it. Without one, plan 2 refuses a row
   whose adding depends on something that some reader may not read.
@@ -256,9 +257,16 @@ An ordinary pattern needs only these declarations:
       that the default is gone. So what decided the write has to fit the label
       of the missing value, and not only the declared readers. Example: a
       handler of the baker writes a note only if a private text of the baker
-      says "x". That is refused where there is no note yet. If a private reason
-      clears a note, nothing is refused: the missing value then has the label of
-      that reason, so the others see "Not shown to you" before and after.
+      says "x". That is refused where there is no note yet.
+    - _Clearing:_ what decided it has to fit the declared readers, as for every
+      write to the field. Example: a note is for the customer and the baker. If
+      a private text of the baker could clear it, the customer would learn
+      something about that text when the note disappears. The reason need not
+      fit the label of the missing value. The missing value gets the label of
+      the reason, so whoever could not read the note sees "Not shown to you"
+      before and after. Clearing a field that has no value changes nothing, and
+      its label stays too. Otherwise "No note yet" would turn into "Not shown to
+      you".
     - _Not part of this change:_ a field whose readers name `CurrentPrincipal`.
       Change 5 of plan 2 compares what decided a write there with the old value,
       or with the missing one. That covers an old value that more people could
@@ -287,7 +295,10 @@ An ordinary pattern needs only these declarations:
       then "Not shown to you" once there is a value, and the fallback again
       after it was cleared for a reason that everybody may know. The write of
       the example is refused, and its second form is stored. A private draft
-      that the baker stores as the first note is stored. _Person:_ Ben sees "No
+      that the baker stores as the first note is stored. For a private reason,
+      the baker can clear a note for the baker alone, and not one for the
+      customer and the baker. A missing note that is cleared for a private
+      reason still reads "No note yet" to Ben. _Person:_ Ben sees "No
       note yet" where there is no note. Depends on 1, on change 5 of plan 1 and
       on change 5 of plan 2. Without the first of these two, one hidden note
       refuses the whole page. Without the second, a private draft also counts as
