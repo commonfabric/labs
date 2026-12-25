@@ -235,7 +235,7 @@
   },
   "many-spaces": {
     "load": {
-      "bytes": 83725,
+      "bytes": 93724,
       "rows": 391,
       "syncs": 0,
       "transactions": 0
