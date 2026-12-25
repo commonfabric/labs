@@ -355,10 +355,15 @@ impl Machine<'_, '_, '_> {
             MyRole { .. } => Value::Reason(UnavailableReason::Refused),
             PrincipalOf { values, kind } => {
                 let fields = self.args(frame, values)?;
+                // The kernel compares these labels as it does for `LabelMeets`.
+                let tested = fields
+                    .iter()
+                    .map(|value| self.tested(value))
+                    .collect::<Step<Vec<_>>>()?;
                 let observed = self.operation_label()?;
                 let (subject, label) = self.labels.principal_of(
                     self.environment.clearance,
-                    fields.iter().map(|v| &v.label),
+                    tested.iter().map(|v| &v.label),
                     &observed,
                     match *kind {
                         atom_kind::REPRESENTS_PRINCIPAL => PrincipalClaim::Represents,
@@ -655,7 +660,8 @@ impl Machine<'_, '_, '_> {
             }
             LabelMeets { value, requirement } => {
                 let value = self.arg(frame, *value)?;
-                Value::Bool(self.meets_requirement(*requirement, &value.label)?)
+                let tested = self.tested(&value)?;
+                Value::Bool(self.carries(*requirement, &tested)?)
             }
             BlobType { value } | BlobSize { value } => {
                 let input = self.arg(frame, *value)?;

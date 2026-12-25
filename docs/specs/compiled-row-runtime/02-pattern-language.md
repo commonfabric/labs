@@ -1161,16 +1161,17 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   a pattern needs another, because calling a pattern makes an instance.
 - **LANG-91.** A reader requires integrity by type: `RequiresIntegrity<T,
   R>` on an input, on a field of a row type a query reads, or on an event
-  argument. A value that does not carry `R` is withheld from that reader
-  (LABEL-92): a handler is not run, a derived value is unavailable, and a
-  row falls under the read's row mode, so a list typed
-  `RequiresIntegrity<Kind, Reviewed>[]` under `skip` holds the reviewed
-  kinds only. A pattern that a view applies shows nothing at its position
-  where the view gives its input a value without `R`, and the rest of the
-  view is shown. `hasIntegrity<R>(value)` is the guard for a reader that
-  wants both cases: it is true when the value carries `R`, and where it is
-  true the value's type is `Integrity<T, R>`. Its spelling is a
-  placeholder. This requirement is proposed with LABEL-92.
+  argument. An absent value needs no evidence and reads `undefined`. A
+  value that does not carry `R` is withheld from that reader (LABEL-92): a
+  handler is not run, a derived value is unavailable, and a row falls under
+  the read's row mode, so a list typed `RequiresIntegrity<Kind,
+  Reviewed>[]` under `skip` holds the reviewed kinds only. A pattern that a
+  view applies shows nothing at its position where the view gives its input
+  a value without `R`, and the rest of the view is shown.
+  `hasIntegrity<R>(value)` is the guard for a reader that wants both cases:
+  it is true when the value carries `R`, and where it is true the value's
+  type is `Integrity<T, R>`. Its spelling is a placeholder. This
+  requirement is proposed with LABEL-92.
 - **LANG-92.** A value that is not available (VIEW-79) is read only through
   a guard: `isPending`, `isSyncing`, `isRefused`, `hasError`, and
   `isObsolete`, each a type guard over a value of any type, with `message`

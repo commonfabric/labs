@@ -317,6 +317,18 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(datum)
     }
 
+    /// The value that a requirement for integrity tests, with the current state
+    /// of a collection in it. The answer tells something about everything
+    /// around the value, so each label on the way is observed.
+    fn tested(&mut self, value: &Datum) -> Step<Datum> {
+        let mut value = self.datum(&Slot::of(value.clone()))?;
+        while let Value::Some(inner) | Value::Union { payload: inner, .. } = &*value.value {
+            let inner = Slot::of(inner.clone());
+            value = self.datum(&inner)?;
+        }
+        Ok(value)
+    }
+
     fn arg(&mut self, frame: &Frame<'_>, id: ValueId) -> Step<Datum> {
         self.datum(&frame.slot(id)?)
     }

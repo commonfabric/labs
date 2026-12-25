@@ -374,6 +374,7 @@ fn membership_bound(
 }
 
 /// Applies the stored field's integrity requirement before joining read labels.
+/// A field without a value meets it (`meets`).
 pub(crate) fn project_field(
     world: &World,
     field: (ir::RelationId, ir::FieldId),
@@ -385,7 +386,11 @@ pub(crate) fn project_field(
     let mut value = stored
         .cloned()
         .unwrap_or_else(|| Datum::new(Value::Undefined, declared.clone()));
-    value.label = project_label(world, ty, &value.label, declared, labels)?;
+    value.label = if absent(&value) {
+        declare(labels, &value.label, declared)?
+    } else {
+        project_label(world, ty, &value.label, declared, labels)?
+    };
     Ok(value)
 }
 
@@ -804,7 +809,11 @@ mod exchange;
 pub use exchange::{reader_fact, records as exchange_records, with_release_reader};
 
 mod parts;
-pub use parts::{PartPolicies, integrity_floor, meets_requirements, unwrap_singleton};
+pub(crate) use parts::cover;
+pub use parts::{
+    PartPolicies, absent, carries, integrity_floor, layers, meets, meets_requirements, tested,
+    unwrap_singleton,
+};
 
 mod sinks;
 pub use sinks::sink_allowed;

@@ -471,7 +471,7 @@ impl<'p> Machine<'p, '_, '_> {
                     .get(input)
                     .ok_or(RunFault::PolicyUnavailable)?;
                 self.use_read_label(&value.label)?;
-                self.check_integrity(binding.requires_integrity, &value.label)?;
+                self.check_integrity(binding.requires_integrity, value)?;
                 let value = match &*value.value {
                     Value::Undefined => return Ok(vec![]),
                     Value::Some(value) => value,
@@ -929,7 +929,7 @@ impl<'p> Machine<'p, '_, '_> {
                         .get(&input)
                         .ok_or(RunFault::InvalidPlan)?
                         .requires_integrity;
-                    self.check_integrity(policy, &bound.value.label)?;
+                    self.check_integrity(policy, &bound.value)?;
                 }
                 Ok(bound.value.clone())
             }
@@ -1357,7 +1357,7 @@ impl<'p> Machine<'p, '_, '_> {
                 .get(field)
                 .cloned()
                 .unwrap_or_else(|| Datum::new(Value::Undefined, declared.clone()));
-            self.check_field_integrity(&definition.ty, &value.label)?;
+            self.check_integrity(definition.ty.requires_integrity, &value)?;
             value.label = self.labels.declare(&value.label, declared)?;
             fields.insert(field.0, value);
         }

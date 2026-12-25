@@ -6701,6 +6701,9 @@ mod unions;
 #[path = "execution/authorship.rs"]
 mod authorship;
 
+#[path = "execution/requirements.rs"]
+mod requirements;
+
 #[path = "execution/elements.rs"]
 mod elements;
 

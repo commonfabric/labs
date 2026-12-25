@@ -4,6 +4,7 @@ use super::*;
 use commonfabric_core_exec::{
     Reference,
     cfc::{Cause, diagnose},
+    client,
     eval::EventOrigin,
     runtime::{Change, apply_rows},
 };
@@ -474,6 +475,63 @@ fn only_a_sessions_own_event_adds_its_principals_authorship() {
         create_and_edit(&plan, EventOrigin::Engine, &[]).unwrap(),
         [vec![], vec![]]
     );
+}
+
+/// A page can read the row before the store returns it with one label for the
+/// field. The value has the same labels then, and no author that is not on the
+/// whole field.
+#[test]
+fn a_written_optional_value_or_union_reads_the_same_before_and_after_it_is_stored() {
+    let delegate = (EventOrigin::Delegate, Some("assistant"));
+    for (origin, given, written) in [
+        ((EventOrigin::Session, None), None, Some("requester")),
+        ((EventOrigin::Engine, None), Some("other"), Some("other")),
+        ((EventOrigin::Engine, None), None, None),
+        (delegate, Some("other"), None),
+    ] {
+        for union in [false, true] {
+            let mut plan = attested_plan();
+            let text = plan.types.iter().position(|ty| *ty == TypeDef::String);
+            let text = TypeId(text.unwrap() as u32);
+            let inner = TypeId(plan.types.len() as u32);
+            plan.types.push(TypeDef::String);
+            plan.types[text.0 as usize] = if union {
+                let cases = [(0, inner), (1, INT)].into();
+                TypeDef::Union { cases }
+            } else {
+                TypeDef::Optional { value: inner }
+            };
+            let wrap = |_, text: Datum, labels: &LabelDictionary| {
+                let value = if union {
+                    Value::Union {
+                        tag: 0,
+                        payload: text,
+                    }
+                } else {
+                    Value::Some(text)
+                };
+                Datum::new(value, labels.public())
+            };
+            let given: Vec<_> = given.map(author).into_iter().collect();
+            let result = create_and_edit_in(&plan, origin, &given, wrap);
+            let (stored, world, labels) = result.unwrap();
+            let is_author =
+                |atom: &&IntegrityAtom| matches!(atom, IntegrityAtom::AuthoredBy { .. });
+            let authors: Vec<_> = stored[1].iter().filter(is_author).cloned().collect();
+            let expected: Vec<_> = written.map(author).into_iter().collect();
+            assert_eq!(authors, expected, "{origin:?} {union}");
+
+            let value = &world.rows.values().next().unwrap().fields[&KEY];
+            let kept = client::encode_field(&plan, text, value).unwrap();
+            let read = client::decode_field(&plan, text, kept, &value.label).unwrap();
+            assert_eq!(*value, read, "{origin:?} {union}");
+            let (Value::Some(inner) | Value::Union { payload: inner, .. }) = &*value.value else {
+                panic!("expected a wrapper, not {:?}", value.value);
+            };
+            let inner = labels.resolve(&inner.label).unwrap();
+            assert_eq!(inner.integrity(), stored[1], "{origin:?} {union}");
+        }
+    }
 }
 
 fn written_for(principal: &str) -> IntegrityAtom {

@@ -472,10 +472,7 @@ impl Evaluator<'_> {
             return Err(Unavailable::Withheld);
         }
         if !matches!(*value.value, Value::Undefined) {
-            let payload = match &*value.value {
-                Value::Some(inner) => inner,
-                _ => &value,
-            };
+            let payload = cfc::tested(&value);
             let array = match &*payload.value {
                 Value::Array(rows) => Some(rows.as_slice()),
                 _ => None,

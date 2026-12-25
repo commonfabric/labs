@@ -146,7 +146,7 @@ const SHOWN: [&str; 12] = [
     "counted",
 ];
 
-/// Sends an event with named arguments to an exported verb, which accepts it.
+/// Calls an exported verb with named arguments.
 pub(super) async fn call(
     caller: &mut Socket,
     target: Space,
@@ -154,11 +154,12 @@ pub(super) async fn call(
     n: u8,
     arguments: Vec<(&str, Argument)>,
 ) {
-    assert_eq!(send(caller, target, verb, n, arguments).await, None);
+    let refusal = send(caller, target, verb, n, arguments).await;
+    assert_eq!(refusal, None, "{verb}");
 }
 
-/// Sends an event with named arguments to an exported verb. Returns the class of
-/// the refusal, if there is one.
+/// Sends an event with named arguments to an exported verb. Returns the reason
+/// of a refusal.
 pub(super) async fn send(
     caller: &mut Socket,
     target: Space,
@@ -188,11 +189,13 @@ pub(super) async fn send(
         let reply = invoke(caller, message.clone()).await;
         match &reply.outcomes[0].kind {
             Outcome::Busy { retry_after_ms } => {
-                let time = std::time::Duration::from_millis((*retry_after_ms).into());
-                tokio::time::sleep(time).await;
+                let wait = std::time::Duration::from_millis((*retry_after_ms).into());
+                tokio::time::sleep(wait).await;
             }
             Outcome::Committed { .. } => return None,
-            Outcome::Refused { reason } => return Some(reason.class()),
+            Outcome::Refused { reason } | Outcome::Rejected { reason } => {
+                return Some(reason.class());
+            }
             _ => panic!("{reply:?}"),
         }
     }

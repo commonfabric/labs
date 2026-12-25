@@ -25,8 +25,13 @@ pub struct Admission<'a> {
     clearances: [Clearance; 2],
     time: u64,
     class: Box<dyn Fn(u32) -> Option<Label> + 'a>,
-    answers: BTreeMap<(RelationId, Option<FieldId>, Option<u32>), bool>,
+    answers: BTreeMap<Question, bool>,
 }
+
+/// The existence of a row, or one of its fields, with the class of its label and
+/// whether it has a value.
+#[cfg(not(target_arch = "wasm32"))]
+type Question = (RelationId, Option<FieldId>, Option<u32>, bool);
 
 /// A baseline and its support rows checked together before serialization.
 pub struct CheckedFirst<'a> {
@@ -448,8 +453,8 @@ fn check_existence(
 
 /// Checks a stored field together with the readers and the integrity that the plan
 /// declares for it. `None` is the absence of the field. That has readers and no
-/// value that needs evidence, so a page accepts it too. A handler that reads such a
-/// field without the evidence is refused, here as on the server.
+/// value that needs evidence, so a page accepts it, and a handler reads
+/// `undefined`, here as on the server.
 fn check_field(
     world: &World,
     plan: &ExecutablePlan,
@@ -484,21 +489,21 @@ impl Admission<'_> {
         let Some(definition) = self.plan.relations.get(relation) else {
             return false;
         };
-        let class = |id| {
-            let present = row.fields.contains_key(&id).then_some(row.labels.derived);
-            row.field_labels.get(&id).copied().or(present)
+        let field = |id| {
+            let present = row.fields.contains_key(&id);
+            let derived = present.then_some(row.labels.derived);
+            (row.field_labels.get(&id).copied().or(derived), present)
         };
         portable_header(row)
             && !entry.expired(self.time)
-            && self.answer(*relation, None, Some(row.labels.existence))
-            && definition
-                .fields
-                .keys()
-                .all(|&id| self.answer(*relation, Some(id), class(id.0)))
+            && self.answer((*relation, None, Some(row.labels.existence), true))
+            && definition.fields.keys().all(|&id| {
+                let (class, present) = field(id.0);
+                self.answer((*relation, Some(id), class, present))
+            })
     }
 
-    fn answer(&mut self, relation: RelationId, field: Option<FieldId>, class: Option<u32>) -> bool {
-        let question = (relation, field, class);
+    fn answer(&mut self, question: Question) -> bool {
         if let Some(&answer) = self.answers.get(&question) {
             return answer;
         }
@@ -508,10 +513,7 @@ impl Admission<'_> {
         answer
     }
 
-    fn check(
-        &mut self,
-        (relation, field, class): (RelationId, Option<FieldId>, Option<u32>),
-    ) -> Result<(), Refusal> {
+    fn check(&mut self, (relation, field, class, present): Question) -> Result<(), Refusal> {
         let label = match class {
             None => None,
             Some(0) => Some(self.labels.public()),
@@ -527,8 +529,14 @@ impl Admission<'_> {
             let key = RowKey { relation, id };
             return check_existence(&self.declared, &key, &stored, clearances, &mut self.labels);
         };
-        // Each part of a stored value has the label of its field.
-        let stored = label.map(|label| Datum::new(Value::Undefined, label));
+        // Each part of a stored value has the label of its field. So `null` can
+        // stand for any value here. A field that was emptied keeps a label.
+        let stand_in = if present {
+            Value::Null
+        } else {
+            Value::Undefined
+        };
+        let stored = label.map(|label| Datum::new(stand_in, label));
         let column = (relation, field);
         check_field(
             &self.declared,

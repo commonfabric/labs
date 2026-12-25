@@ -48,17 +48,23 @@ across viewers is in
 - **LABEL-92.** A reader can require integrity of what it reads, with
   `RequiresIntegrity` on an input, on a field of a query's row type, or on
   an event's argument. The kernel decides whether a value meets the
-  requirement with the comparison that decides a write (LABEL-47), over
-  the label the value has at the read. A value that does not meet it is
-  withheld from that reader, as a value above the reader's clearance is.
-  Everything that holds for a withheld value holds here: a single value is
-  unavailable and refused (VIEW-79), a row in a row-set read falls under
-  the read's row mode (LABEL-40, VIEW-82), and an aggregate over the rows
-  is typed as LABEL-91 says. The outcome carries the confidentiality of
-  the value tested, and where it decides which rows appear it goes to
-  their existence (LABEL-36). Nothing gains integrity by being read. This
-  requirement is proposed, and is a row of
-  [Rulings needed](#rulings-needed).
+  requirement with the comparison that decides a write (LABEL-47), over the
+  label the value has at the read. For an optional value or a union this is
+  the label of the value inside, and evidence of what is around it does not
+  count. Where there is no value, there is nothing to prove, so an absent
+  value meets every requirement: an input or a field without one reads
+  `undefined`. An empty list and an empty text are values. Whether a reader
+  may know that a value is absent depends on the confidentiality of its
+  label alone. A value that does not meet it is withheld from that reader,
+  as a value above the reader's clearance is. Everything that holds for a
+  withheld value holds here: a single value is unavailable and refused
+  (VIEW-79), a row in a row-set read falls under the read's row mode
+  (LABEL-40, VIEW-82), and an aggregate over the rows is typed as LABEL-91
+  says. The outcome carries the confidentiality of the value tested and of
+  each optional value or union around it, and where it decides which rows
+  appear it goes to their existence (LABEL-36). Nothing gains integrity by
+  being read. This requirement is proposed, and is a row of [Rulings
+  needed](#rulings-needed).
 - **LABEL-93.** A handler that requires integrity of an input is not run
   when the input does not carry it, and its event is refused as an event
   of the wrong type is (VIEW-84). A derived computation that requires it
@@ -1477,7 +1483,7 @@ proposed.
 | Session-scope values recorded as event inputs in the batch log | A value that lives only in a session is written to a durable log when a handler reads it |
 | The acting principal of a sent event | CORE-102 runs an event one handler sends to another instance's verb as the principal of the event that caused it, with the sender's plan counted in its integrity. The specification has to say whose authority a sent event carries. |
 | The labels of a text field's version, its anchors, and presence in it | LABEL-95 gives an anchor's offset the join of its writer's label and the text field's label, gives the version the field's label, and releases carets only to sessions that may read the field. The specification has to state what a position in a labeled text reveals. |
-| An integrity a reader requires | LABEL-92 and LABEL-93 treat a value that does not carry an integrity its reader requires as withheld from that reader, so strict and `skip` apply as they do for confidentiality, a handler that requires it is not run, and a derived value is unavailable. The owner's direction is that this is the same case as confidentiality. The specification has to state it, and what the outcome's label is. One consequence to decide: a reader that requires integrity over a collection is refused by any member that permits no `skip`, though the reader chose the requirement. Whether the reader's own requirement is enough to drop such a row is part of this ruling. |
+| An integrity a reader requires | LABEL-92 and LABEL-93 treat a value that does not carry an integrity its reader requires as withheld from that reader, so strict and `skip` apply as they do for confidentiality, a handler that requires it is not run, and a derived value is unavailable. The owner's direction is that this is the same case as confidentiality, and that an absent value needs no evidence. The specification has to state it, and what the outcome's label is. One consequence to decide: a reader that requires integrity over a collection is refused by any member that permits no `skip`, though the reader chose the requirement. Whether the reader's own requirement is enough to drop such a row is part of this ruling. |
 | A pattern chosen by a labeled value, and its release by a gesture | DATA-76 gives an instance made from a pattern reference an existence label that includes the reference's label, because the reference decided which plan runs. LABEL-94 releases the part that comes from where the reference was found when a person's gesture installs it somewhere. The owner's direction is that the gesture is what declassifies. The specification has to say which evidence releases what, and whether anything else of DATA-76 can be relaxed. |
 | Which statements carry trust in a plan to its successor | LABEL-97 lets a statement that names a plan by hash hold for a plan that a chain of signed succession statements links to it, each signed by the statement's issuer or by a principal the statement names for that. The specification has to say who may state a succession and what of a predecessor's trust and integrity carries. Two plans that a server compiled from one bundle need no statement (LABEL-126). |
 | A copy at rest on the viewer's device | [REPLICA-38 and REPLICA-39](30-client-replica.md#what-may-be-kept) keep a delivered row on the device of the session that received it and let a policy forbid that. The specification has to say whether a delivery permits such a copy, how long an unreachable copy may be shown after access ends, and how a policy states that rows are not kept. |

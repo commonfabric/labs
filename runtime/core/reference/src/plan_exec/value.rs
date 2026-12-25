@@ -187,6 +187,33 @@ const _: () = assert!(
 );
 
 impl Datum {
+    /// The value whose label a requirement for integrity tests (LABEL-92). An
+    /// expression that makes an optional value or a union gives it a label of its
+    /// own. That label is about the choice, and not about the value inside.
+    pub(super) fn tested(&self) -> &Self {
+        let mut value = self;
+        while let Value::Some(inner) | Value::Union { payload: inner, .. } = &*value.value {
+            value = inner;
+        }
+        value
+    }
+
+    /// Gives the values inside an optional value or a union the label of the whole.
+    /// The store has one label for a field, and returns it with each of them.
+    pub(super) fn cover(&mut self) {
+        let mut value = self;
+        while matches!(*value.value, Value::Some(_) | Value::Union { .. }) {
+            let label = value.label.clone();
+            let (Value::Some(inner) | Value::Union { payload: inner, .. }) =
+                Rc::make_mut(&mut value.value)
+            else {
+                return;
+            };
+            inner.label = label;
+            value = inner;
+        }
+    }
+
     /// Gives the form that a `Map` key or a `Set` element is kept in.
     pub(super) fn without_negative_zero(mut self) -> Self {
         fn found(value: &Value) -> bool {
