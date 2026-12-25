@@ -43,7 +43,7 @@ jobs:
               kind: (.kinds // ["previous deployment", "tests"])[],
               previous: (.previous | join(" ")),
               extra: ((.extra // []) | join(" ")),
-              suites: ((.suites // []) | join(" "))
+              suites: ((.suites // []) | join(" + "))
             }]' .github/checks-on-github/entries.json)
           echo "jobs=$jobs" >> "$GITHUB_OUTPUT"
 

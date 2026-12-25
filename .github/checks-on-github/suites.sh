@@ -1,12 +1,20 @@
 #!/bin/bash
-# Usage: suites.sh MAIN NAME... Runs every test of the Rust libraries and of
-# the integration tests NAME, also those that the continuous integration of the
-# pull request runs. `exec/tests` stands for all integration tests of `exec`.
-# Tests that fail run once more on the commit MAIN. Runs in the checkout.
+# Usage: suites.sh MAIN ITEM... Runs whole Rust test programs, with the tests
+# that the continuous integration of the pull request runs too. Runs in the
+# checkout. An ITEM is
+#
+#   libraries     the tests of all libraries
+#   NAME          the integration tests with this name
+#   CRATE/tests   all tests of this crate, in a group of its own
+#   NAME=VALUE    a variable for the tests of this group
+#   +             the start of another group, which runs after this one
+#
+# Tests that fail run once more on the commit MAIN.
 set -uo pipefail
 main="$1"
 shift
 work="$(mktemp -d)"
+result=0
 report() { tee -a "$GITHUB_STEP_SUMMARY"; }
 
 # Prints a line for each program with its result, and then what failed.
@@ -18,40 +26,56 @@ results() {
   echo '```'
 }
 
-targets=(--lib)
-for name in "$@"; do
-  if [ "$name" = exec/tests ]; then
-    for file in runtime/core/exec/tests/*.rs; do
-      targets+=(--test "$(basename "$file" .rs)")
-    done
-  else targets+=(--test "$name"); fi
-done
-(cd runtime/core && cargo test --locked --workspace --no-fail-fast "${targets[@]}") 2>&1 |
-  tee "$work/tests.txt"
-code=${PIPESTATUS[0]}
-{
-  echo "### Complete Rust suites"
-  echo
-  # shellcheck disable=SC2016
-  printf 'Exit code %s of `cargo test --locked --workspace --no-fail-fast %s`.\n\n' \
-    "$code" "${targets[*]}"
-  results "$work/tests.txt"
-} | report
+# Runs the group with the items "$@".
+group() {
+  local item code failed programs variables=() options=() from=()
+  for item in "$@"; do
+    case $item in
+      *=*) variables+=("$item") ;;
+      libraries) from=(--workspace) options+=(--lib) ;;
+      */tests) from=(-p "commonfabric-core-${item%/tests}") ;;
+      *) from=(--workspace) options+=(--test "$item") ;;
+    esac
+  done
+  (cd runtime/core &&
+    env "${variables[@]}" cargo test --locked --no-fail-fast "${from[@]}" "${options[@]}") 2>&1 |
+    tee "$work/tests.txt"
+  code=${PIPESTATUS[0]}
+  {
+    echo "### Rust tests: $*"
+    echo
+    echo "Exit code $code."
+    echo
+    results "$work/tests.txt"
+  } | report
+  [ "$code" = 0 ] && return
+  result=1
 
-mapfile -t failed < <(sed -nE 's/^test (.*) \.\.\. FAILED$/\1/p' "$work/tests.txt" | sort -u)
-# Cargo ends with the options that select each failed program.
-mapfile -t programs < <(sed -nE 's/^ +`-p [^ ]+ (--lib|--test [^ `]+)`$/\1/p' "$work/tests.txt" |
-  sort -u | tr ' ' '\n')
-if [ "${#failed[@]}" -gt 0 ] && [ "${#programs[@]}" -gt 0 ]; then
-  git worktree add --quiet --detach "$work/main" "$main"
+  mapfile -t failed < <(sed -nE 's/^test (.*) \.\.\. FAILED$/\1/p' "$work/tests.txt" | sort -u)
+  # Cargo ends with the options that select each failed program.
+  mapfile -t programs < <(sed -nE 's/^ +`-p [^ ]+ (--lib|--test [^ `]+)`$/\1/p' "$work/tests.txt" |
+    sort -u | tr ' ' '\n')
+  if [ "${#failed[@]}" = 0 ] || [ "${#programs[@]}" = 0 ]; then return; fi
+  [ -d "$work/main" ] || git worktree add --quiet --detach "$work/main" "$main"
   # Two checkouts must not share the folder of a build.
-  export CARGO_TARGET_DIR="$work/target"
-  (cd "$work/main/runtime/core" && cargo test --locked --workspace --no-fail-fast \
-    "${programs[@]}" -- --exact "${failed[@]}") 2>&1 | tee "$work/main.txt"
+  (cd "$work/main/runtime/core" &&
+    env "${variables[@]}" CARGO_TARGET_DIR="$work/target" cargo test --locked --workspace \
+      --no-fail-fast "${programs[@]}" -- --exact "${failed[@]}") 2>&1 |
+    tee "$work/main.txt"
   {
     echo "### The failed tests on main \`$main\`"
     echo
     results "$work/main.txt" | grep -v ' 0 passed; 0 failed'
   } | report
-fi
-exit "$code"
+}
+
+items=()
+for item in "$@" +; do
+  if [ "$item" != + ]; then
+    items+=("$item")
+    continue
+  fi
+  [ "${#items[@]}" = 0 ] || group "${items[@]}"
+  items=()
+done
+exit "$result"

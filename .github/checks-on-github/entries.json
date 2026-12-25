@@ -1,5 +1,25 @@
 [
   {
+    "pull": 11204,
+    "kinds": [
+      "own checks",
+      "suites"
+    ],
+    "extra": [
+      "removed",
+      "removed-tests"
+    ],
+    "suites": [
+      "CF_CHECK_LOADS=1 gesture_delivery ui_windows engine_verb_routing d50_directory_cutover",
+      "testgen/tests"
+    ],
+    "previous": [
+      "57846c0882",
+      "89ba795313"
+    ],
+    "seconds": 2400
+  },
+  {
     "pull": 11170,
     "kinds": [
       "previous deployment",
@@ -7,14 +27,11 @@
       "tests"
     ],
     "suites": [
-      "space_admin_wire",
-      "source",
-      "stock_effects",
-      "peer_protocol",
+      "libraries space_admin_wire source stock_effects peer_protocol",
       "exec/tests"
     ],
     "previous": [
-      "89ba795313"
+      "57846c0882"
     ],
     "seconds": 2400
   },
@@ -25,12 +42,10 @@
       "suites"
     ],
     "suites": [
-      "space_admin_wire",
-      "source",
-      "stock_effects"
+      "libraries space_admin_wire source stock_effects"
     ],
     "previous": [
-      "89ba795313"
+      "57846c0882"
     ],
     "seconds": 2400
   },
@@ -41,76 +56,127 @@
       "suites"
     ],
     "suites": [
-      "space_admin_wire",
-      "source",
-      "stock_effects",
-      "gesture_delivery"
+      "libraries space_admin_wire source stock_effects gesture_delivery"
     ],
     "previous": [
+      "57846c0882"
+    ],
+    "seconds": 2400
+  },
+  {
+    "pull": 11260,
+    "kinds": [
+      "previous deployment",
+      "suites",
+      "tests"
+    ],
+    "suites": [
+      "CF_CHECK_LOADS=1 gesture_delivery ui_windows engine_verb_routing d50_directory_cutover",
+      "testgen/tests"
+    ],
+    "previous": [
+      "57846c0882"
+    ],
+    "seconds": 2400
+  },
+  {
+    "pull": 11187,
+    "kinds": [
+      "previous deployment",
+      "own checks",
+      "suites",
+      "tests"
+    ],
+    "extra": [
+      "services",
+      "spaces"
+    ],
+    "suites": [
+      "testgen/tests"
+    ],
+    "previous": [
+      "57846c0882",
       "89ba795313"
+    ],
+    "seconds": 2400
+  },
+  {
+    "pull": 11186,
+    "kinds": [
+      "previous deployment"
+    ],
+    "previous": [
+      "57846c0882"
+    ],
+    "seconds": 2400
+  },
+  {
+    "pull": 11239,
+    "previous": [
+      "57846c0882"
     ],
     "seconds": 2400
   },
   {
     "pull": 11149,
     "previous": [
-      "89ba795313"
+      "57846c0882"
     ],
     "seconds": 2400
   },
   {
     "pull": 11224,
     "previous": [
-      "89ba795313"
+      "57846c0882"
     ],
     "seconds": 2400
   },
   {
     "pull": 11222,
     "previous": [
-      "89ba795313"
+      "57846c0882"
     ],
     "seconds": 2400
   },
   {
     "pull": 11223,
     "previous": [
-      "89ba795313"
+      "57846c0882"
     ],
     "seconds": 2400
   },
   {
     "pull": 11267,
     "previous": [
-      "89ba795313"
+      "57846c0882"
     ],
     "seconds": 2400
   },
   {
     "pull": 11192,
     "previous": [
-      "89ba795313"
+      "57846c0882"
     ],
     "seconds": 2400
   },
   {
     "pull": 11228,
     "previous": [
-      "89ba795313"
+      "57846c0882"
     ],
     "seconds": 2400
   },
   {
     "pull": 11248,
     "previous": [
-      "89ba795313"
+      "57846c0882"
     ],
     "seconds": 2400
   },
   {
     "pull": 11225,
     "previous": [
-      "89ba795313"
+      "57846c0882"
     ],
     "seconds": 2400
   }
