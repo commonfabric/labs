@@ -8,7 +8,7 @@ export const results = test("runs a body of one expression", (t) => {
   const owner = t.owner("Ada");
   const subject = Subject({});
   return [
-    owner.sends(subject.show),
+    owner.sends(subject.show, undefined),
     owner.sees(subject.open, true),
     owner.sends(subject.add, { by: 3 }),
     owner.sends(subject.add, { by: 2 }),
@@ -16,8 +16,8 @@ export const results = test("runs a body of one expression", (t) => {
     owner.sends(subject.add, { by: -1 }),
     owner.sees(subject.count, 0),
     owner.sees(subject.open, false),
-    owner.sends(subject.show),
-    owner.sends(subject.reset),
+    owner.sends(subject.show, undefined),
+    owner.sends(subject.reset, undefined),
     owner.sees(subject.open, false),
   ];
 });
