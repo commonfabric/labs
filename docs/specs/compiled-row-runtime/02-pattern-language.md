@@ -915,7 +915,13 @@ ends.
   exports added after the wrapper was compiled. The input type states the
   minimum the body can use. An explicit output type must be satisfied by
   that minimum and the local fields. A local declaration takes precedence
-  in either source order, even if the caller cannot use it.
+  in either source order, even if the caller cannot use it. Whoever may not
+  read the input gets none of its exports through the wrapper. They can still
+  bind the wrapper. The members that the input type declares then count as its
+  exports, wherever the input leads. Pages and handlers get each value with
+  the label of the input as well ([DATA-12](05-data-model.md)). A handler
+  cannot send to a verb through an input that not everyone may read, because
+  what the receiver stores would tell where the input leads.
 
   Only the result spread delegates. Spread inside a data expression copies
   its statically known fields. A pattern that names individual fields in
