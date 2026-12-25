@@ -1480,8 +1480,13 @@ fn same_identity(
 ) -> bool {
     use ElementIdentity::*;
     let same_key = |x: &FunctionId, y: &FunctionId| {
-        let made =
-            |plan: &PlanSchema<'_>, id: &FunctionId| plan.functions.get(id.0 as usize)?.body.result;
+        let made = |plan: &PlanSchema<'_>, id: &FunctionId| {
+            let signature = plan.functions.get(id.0 as usize)?.signature;
+            match plan.types.get(signature.0 as usize)? {
+                TypeDef::Signature { result, .. } => Some(*result),
+                _ => None,
+            }
+        };
         made(old, x)
             .zip(made(new, y))
             .is_some_and(|(x, y)| old.accepts_export(x, new, y) && new.accepts_export(y, old, x))
