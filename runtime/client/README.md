@@ -14,6 +14,12 @@ The WASM startup check fails above 150 ms locally. On shared GitHub Actions
 runners (`GITHUB_ACTIONS=true`) it allows five times that limit, 750 ms, to
 catch large regressions under load. Use local runs for performance measurements.
 
+The first page that Chrome opens on a machine can start several times slower
+than the next ones. The check therefore opens the page once before the launch
+that it measures, in a browser and a profile of their own, and prints the times
+of that first launch after the words `first launch`. Only the second launch has
+to meet the limits.
+
 The cold profile measures three intervals from the first response byte.
 `startMs` ends when the dedicated worker first calls the WASM bridge
 (T-CLIENT-15). This is the startup gate. `deliveryMs` includes that call and the

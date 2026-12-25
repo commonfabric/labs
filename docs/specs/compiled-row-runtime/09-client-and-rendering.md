@@ -2006,6 +2006,8 @@ run in a native application in place of a browser.
   first entry exceeds its budget, or when the JavaScript loaded before the
   first screen exceeds either ceiling. It warns when the WebAssembly build
   exceeds its limit in CLIENT-12, or their combined gzip size the total.
+  The time is that of the second launch on the machine, in a new browser
+  process and profile. That of the first is reported only.
   A component bundled for the client pulls in no package of the Cell
   runtime.
   T-CORE-16 holds the size.
