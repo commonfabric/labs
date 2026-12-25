@@ -43,8 +43,11 @@ use super::{
 /// Bounds the wait for an answer. A value of a server that does not answer
 /// disappears when its lease ends, after 15 seconds.
 const ANSWER: Duration = Duration::from_secs(40);
-/// How long a step waits for a rule that is known not to run.
+/// How long a step waits for what is known not to happen yet: a rule that does
+/// not run, or a value of another server that never comes.
 const NOTHING: Duration = Duration::from_secs(5);
+/// The verb of the generated pattern that changes only its own state.
+const NUDGE: &str = "nudge";
 
 /// Who does a step.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -127,8 +130,9 @@ pub struct Step {
     answer: Answer,
     /// The places that do not answer so yet, with the change that repairs it.
     gaps: Vec<(Place, Answer, &'static str)>,
-    /// What the page shows while the other server does not answer.
-    away: Option<Answer>,
+    /// While the other server does not answer: what the page shall show, what it
+    /// does instead, and the change that repairs it.
+    away: Option<(Answer, Answer, &'static str)>,
 }
 
 /// `person` calls the verb `verb`, and the call commits.
@@ -164,8 +168,8 @@ pub fn look(person: Person, text: &str) -> Step {
 /// `person` calls the verb `verb` on the pattern's own page, and `output` becomes
 /// `value`. A rule of the instance that uses the pattern then stores the value,
 /// although nobody has the page of that instance open. The answer is
-/// `Shown(null)` if the rule does not run. [`Alone`] has no such instance, so
-/// there the step reads the output.
+/// `Shown(null)` if the rule runs only at an event in its own instance. [`Alone`]
+/// has no such instance, so there the step reads the output.
 pub fn wakes(
     person: Person,
     verb: &'static str,
@@ -204,6 +208,7 @@ impl Step {
 
     /// Every place shows no value.
     pub fn missing(self, reason: UnavailableReason) -> Self {
+        assert_eq!(self.act, Act::Read, "{self}");
         Self {
             answer: Missing(reason),
             ..self
@@ -230,11 +235,11 @@ impl Step {
     }
 
     /// While the server that holds the pattern does not answer, the page of
-    /// another server shows no value for this reason. Afterwards it shows the
-    /// value again.
-    pub fn while_away(self, reason: UnavailableReason) -> Self {
+    /// another server shows no value for this reason. Until `plan` lands it
+    /// gives `answer`. Afterwards it shows the value again.
+    pub fn while_away(self, reason: UnavailableReason, answer: Answer, plan: &'static str) -> Self {
         Self {
-            away: Some(Missing(reason)),
+            away: Some((Missing(reason), answer, plan)),
             ..self
         }
     }
@@ -281,7 +286,9 @@ pub async fn places(pattern: &str, outputs: &[(&str, &str)], steps: &[Step]) {
             step.act == Act::Read && step.person != Owner && !far
         };
         if place == TwoServers && steps.iter().any(reads) && !stage.late.get() {
-            let late = "A page waits for a value of another server now. Remove `Stage::late`.";
+            let late = "No page ended while its value was on its way from the other \
+                server. If pages wait for it now, remove `Stage::late`. If an earlier step \
+                had loaded every value, read one first.";
             wrong.push(late.into());
         }
         stage.stop().await;
@@ -302,9 +309,8 @@ struct Stage {
     page: Installed,
     /// How many events were sent.
     events: u8,
-    /// Whether a page was refused or ended as not found although the value was
-    /// only on its way from the other server. The next page of that person shows
-    /// it. Change 1.5 lets the page wait.
+    /// Whether a page ended as not found although the value was only on its way
+    /// from the other server. The next page of that person showed it.
     late: Cell<bool>,
 }
 
@@ -428,13 +434,17 @@ impl Stage {
 
     async fn run(&mut self, step: &Step) -> Result<(), String> {
         let mut wrong = vec![];
-        if let (Some(away), TwoServers) = (&step.away, self.place) {
+        if let (Some((away, instead, plan)), TwoServers) = (&step.away, self.place) {
             self.cluster.hold(true);
-            let seen = self.reads(step, away, None).await;
+            // No value comes, so the end of a page is final.
+            let seen = self.reads(step, instead, Some(away), Duration::ZERO).await;
             self.cluster.hold(false);
-            if let Err(error) = seen {
-                wrong.push(format!("while the other server is away: {error}"));
-            }
+            let error = match seen {
+                Ok(answer) if answer == *instead => None,
+                Ok(_) => Some(format!("works now. Remove the exception for change {plan}")),
+                Err(error) => Some(error),
+            };
+            wrong.extend(error.map(|error| format!("while the other server is away: {error}")));
         }
         wrong.extend(self.answers(step).await.err());
         if wrong.is_empty() {
@@ -451,7 +461,11 @@ impl Stage {
             Act::Call(event) => self.calls(step, event, true).await,
             Act::Read | Act::Look => {
                 let better = instead.map(|_| &step.answer);
-                self.reads(step, expected, better).await?
+                let patience = match self.place {
+                    TwoServers => NOTHING,
+                    _ => Duration::ZERO,
+                };
+                self.reads(step, expected, better, patience).await?
             }
             Act::Wake {
                 event,
@@ -483,7 +497,9 @@ impl Stage {
         Ok(())
     }
 
-    /// Makes the change of `step`, and waits for the rule until `limit`.
+    /// Makes the change of `step`, and waits for the rule until `limit`. If it
+    /// did not run, an event in its own instance has to run it. Otherwise the
+    /// step would show nothing about the change.
     async fn wake(
         &mut self,
         step: &Step,
@@ -508,16 +524,38 @@ impl Stage {
         }
         if self.place == Alone {
             let read = read(step.person, output, value.clone());
-            return self.reads(&read, &step.answer, None).await;
+            let limit = Duration::ZERO;
+            return self.reads(&read, &step.answer, None, limit).await;
         }
-        let stored = timeout(limit, async {
-            while !self.stores(&notice(output, value)) {
+        let text = notice(output, value);
+        let ran = self.has_stored(&text, limit).await;
+        drop(watching);
+        if ran {
+            return Ok(Shown(value.clone()));
+        }
+        let mut session = self.session(Owner, true, &ClientKind::Row).await;
+        // The value of another server comes only to a page that shows it.
+        session.follow(&format!("noticed_{output}")).await;
+        let start = Instant::now();
+        while start.elapsed() < ANSWER {
+            self.events += 1;
+            session.call(NUDGE, vec![], self.events).await;
+            assert_eq!(answer(&session.outcome().await), Done, "{NUDGE}");
+            if self.has_stored(&text, Duration::from_secs(1)).await {
+                return Ok(Shown(Json::Null));
+            }
+        }
+        Err("the rule does not run at an event in its own instance either".into())
+    }
+
+    /// Whether the space of the page stores `text` before `limit` is over.
+    async fn has_stored(&self, text: &str, limit: Duration) -> bool {
+        let stored = async {
+            while !self.stores(text) {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-        });
-        let stored = stored.await.is_ok();
-        drop(watching);
-        Ok(Shown(if stored { value.clone() } else { Json::Null }))
+        };
+        timeout(limit, stored).await.is_ok()
     }
 
     /// Whether the space of the page has stored `text`. A person who opened the
@@ -551,12 +589,15 @@ impl Stage {
         answer(&session.outcome().await)
     }
 
-    /// Reads the output of `step` until the page shows `expected` or `better`.
+    /// Reads the output of `step` until the page shows `expected` or `better`. A
+    /// page that ends as not found is opened again for as long as `patience`,
+    /// because its value can be on its way.
     async fn reads(
         &self,
         step: &Step,
         expected: &Answer,
         better: Option<&Answer>,
+        patience: Duration,
     ) -> Result<Answer, String> {
         let kind = match step.act {
             Act::Look => browser(),
@@ -577,6 +618,7 @@ impl Stage {
                 seen.push((start.elapsed(), answer));
             }
         };
+        let mut ended = false;
         let found = timeout(ANSWER, async {
             loop {
                 let mut message = session.next().await;
@@ -587,14 +629,13 @@ impl Stage {
                         Refusal::Busy { .. } | Refusal::Unavailable => ReasonClass::Unavailable,
                         Refusal::Limit { .. } => ReasonClass::Budget,
                     });
-                    if refused == *expected {
+                    let again =
+                        refused == Refused(ReasonClass::NotFound) && self.place == TwoServers;
+                    if refused == *expected && !(again && start.elapsed() < patience) {
                         return refused;
                     }
-                    if self.place == TwoServers && refused == Refused(ReasonClass::NotFound) {
-                        self.late.set(true);
-                        if *expected == Missing(UnavailableReason::Syncing) {
-                            return expected.clone();
-                        }
+                    if again {
+                        ended = true;
                         tokio::time::sleep(Duration::from_millis(200)).await;
                         session = open().await;
                         session.follow(step.export).await;
@@ -604,7 +645,9 @@ impl Stage {
                 }
                 let answer = if step.act == Act::Look {
                     page.receive(&mut message);
-                    let shown = [Some(expected), better].into_iter().flatten();
+                    // The page can still show the answer of an exception beside the
+                    // one that every place owes.
+                    let shown = [better, Some(expected)].into_iter().flatten();
                     let mut shown = shown.filter(|answer| match answer {
                         Shown(Json::String(text)) => page.shows(text),
                         _ => false,
@@ -627,18 +670,25 @@ impl Stage {
                         }
                         _ => continue,
                     }
+                    // Nobody may see a withheld value, not even before the reason
+                    // or beside it.
+                    if matches!(step.answer, Missing(_) | Refused(_))
+                        && let Some(value) = rows.value()
+                    {
+                        return Shown(value.clone());
+                    }
                     rows.answer(expected)
                 };
-                // Nobody may see a withheld value, not even before the reason.
-                let leaked = matches!(step.answer, Missing(_))
-                    && matches!(&answer, Shown(value) if !value.is_null());
-                if leaked || answer == *expected || Some(&answer) == better {
+                if answer == *expected || Some(&answer) == better {
                     return answer;
                 }
                 sees(answer);
             }
         });
         let found = found.await;
+        if ended && matches!(found, Ok(Shown(_) | Missing(_))) {
+            self.late.set(true);
+        }
         found.map_err(|_| format!("expected {expected:?}, saw {seen:?}"))
     }
 
@@ -708,11 +758,20 @@ impl Rows {
         }
     }
 
+    /// The first value that the page shows.
+    fn value(&self) -> Option<&Json> {
+        let mut fields = self.fields.values().flat_map(BTreeMap::values);
+        fields.find_map(|answer| match answer {
+            Shown(value) if !value.is_null() => Some(value),
+            _ => None,
+        })
+    }
+
     /// What the page shows, as a list where `expected` is one.
     fn answer(&self, expected: &Answer) -> Answer {
         let mut values = vec![];
         for id in &self.order {
-            for answer in self.fields[id].values() {
+            for answer in self.fields.get(id).into_iter().flat_map(BTreeMap::values) {
                 match answer {
                     Shown(value) => values.push(value.clone()),
                     other => return other.clone(),
@@ -723,7 +782,7 @@ impl Rows {
             (Shown(Json::Array(_)), [Json::Array(items)]) => Shown(items.clone().into()),
             (Shown(Json::Array(_)), _) => Shown(values.into()),
             (_, [value]) => Shown(value.clone()),
-            (_, []) => Shown(Json::Null),
+            (_, []) => Shown("a page without rows".into()),
             _ => Shown(values.into()),
         }
     }
@@ -781,7 +840,7 @@ fn argument(ty: &Type, value: &Json) -> Argument {
 /// What the rule stores when `output` has become `value`. Only the handler of
 /// the rule makes this text.
 fn notice(output: &str, value: impl fmt::Display) -> String {
-    format!("{output} is now {value}")
+    format!("[{output} is now {value}]")
 }
 
 /// The source of a pattern that shows the instance that `shape` describes, with
@@ -793,6 +852,16 @@ fn outer(shape: &Described, outputs: &[(&str, &str)], watched: &BTreeSet<&str>) 
     let mut rules = String::new();
     let mut handlers = String::new();
     let mut exports = vec!["useInner: useInner(s)".to_owned()];
+    if !watched.is_empty() {
+        fields.push("nudges?: number".into());
+        handlers += &format!(
+            "const {NUDGE} = handler<void, State>((_, s) => {{
+  s.nudges = (s.nudges ?? 0) + 1;
+}});
+"
+        );
+        exports.push(format!("{NUDGE}: {NUDGE}(s)"));
+    }
     for (name, ty) in outputs {
         inner.push(format!("{name}: {ty}"));
         exports.push(format!("{name}: s.inner?.{name}"));

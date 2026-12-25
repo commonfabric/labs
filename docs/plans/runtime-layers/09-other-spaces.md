@@ -170,6 +170,7 @@ Tests are in `server/tests/`. Sizes are estimates. 1 and 10 can start now, and
 | 9. Rules that read another server | 8, labs#11112 | +300, −150 | The source changes while nobody is there; a restart in between; the creator loses access, and nothing runs | A rule runs while they are away |
 | 10. Remove the unused part of the old protocol | nothing | +50, −9,000 with tests | The tests of following stay green | nothing |
 | 11. A handler creates a space | 2, change 3 of plan 10 | +300, −1,000 | "New room" makes the room, invites Ben and lists the room; a restart after each step makes one room | One press instead of a dialog with seven steps |
+| 12. Rules that read another instance of their space | labs#11112 | +100 | The rule of `OneSpace` in `places.rs`, with the page open and with nobody there | A rule runs when the list that it reads changes |
 
 1. `places` (`support/places.rs`) runs a test in four places. This change adds
    the fifth, two nodes of one deployment, and the list of the rows of the first
@@ -241,8 +242,6 @@ Tests are in `server/tests/`. Sizes are estimates. 1 and 10 can start now, and
    (`directory/remote.rs:627`) evaluates the rule with the creator's statement.
    When that ends, the creator sees "Sign in to continue". A rule on one server
    needs no statement (`application/event/issues.rs:662`) and goes on.
-   A rule that reads another instance of its own space gets the same: today it
-   runs only at the next event in its own instance.
 10. Following needs only the releases and their source from `peers/`. First
     decide about `peers/client.rs` and `peers/node.rs`, which also use the
     leases, stages and subscriptions of `exec/src/remote/` and
@@ -261,6 +260,10 @@ Tests are in `server/tests/`. Sizes are estimates. 1 and 10 can start now, and
     new space in `outgoing_calls`, so later calls wait for it, and a repeated
     `create` changes nothing (SPACE-7). It needs no press, because nobody else
     gets access.
+12. A rule runs after a commit in its own instance, and after labs#11112 also
+    when an instance of another space changes. For an instance of the same space
+    it waits until the next event in its own instance. The commit then runs the
+    rules of every instance in the space that read what it changed.
 
 ## Stored data, clients and cost
 

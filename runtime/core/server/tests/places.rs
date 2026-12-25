@@ -70,18 +70,23 @@ fn far_call(step: Step) -> Step {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_verb_answers_alike_in_every_place() {
     let by = |by: u32| json!({ "by": by });
-    // An instance beside the pattern refuses the call of an agent, and hides why
-    // the called handler failed.
-    let beside = |step: Step| step.except(OneSpace, Refused(ReasonClass::Policy), "5.4a");
+    let beside = |step: Step, plan| step.except(OneSpace, Refused(ReasonClass::Policy), plan);
     let steps = [
         read(Reader, "total", json!(0)),
         far_call(call(Writer, "add", by(2))),
-        read(Reader, "total", json!(2)).while_away(UnavailableReason::Syncing),
-        beside(far_call(call(Agent, "add", by(3)))),
+        read(Reader, "total", json!(2)).while_away(
+            UnavailableReason::Syncing,
+            Refused(ReasonClass::NotFound),
+            "1.5",
+        ),
+        // An instance beside the pattern refuses the call of an agent.
+        beside(far_call(call(Agent, "add", by(3))), "5.4a"),
         read(Agent, "total", json!(5)),
-        beside(far_call(
-            call(Writer, "add", by(13)).refused(ReasonClass::Handler),
-        )),
+        // It also hides why the called handler failed.
+        beside(
+            far_call(call(Writer, "add", by(13)).refused(ReasonClass::Handler)),
+            "1.3",
+        ),
         // A person who may only read does not learn whether the verb exists.
         call(Reader, "add", by(1)).refused(ReasonClass::NotFound),
         far_call(call(Writer, "reset", json!({})).refused(ReasonClass::Policy)),
@@ -125,7 +130,7 @@ async fn an_output_reads_alike_in_every_place() {
 async fn a_rule_runs_alike_in_every_place() {
     let by = |by: u32| json!({ "by": by });
     let gaps = |step: Step| {
-        step.except(OneSpace, Shown(json!(null)), "9.9")
+        step.except(OneSpace, Shown(json!(null)), "9.12")
             .except(TwoSpaces, Shown(json!(null)), "labs#11112")
             .except(TwoServers, Shown(json!(null)), "9.9")
     };
