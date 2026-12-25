@@ -3458,12 +3458,12 @@ mod tests {
     }
 
     /// Delivers a policy and paints it. Returns the commands for the parts and
-    /// the number of queries that the paint evaluated.
+    /// the number of shown parts that the paint computed.
     fn paint(
         core: &mut BrowserCore,
         policy: &BrowserPolicy,
         now_ms: f64,
-    ) -> (Vec<render::Command>, u64) {
+    ) -> (Vec<render::Command>, usize) {
         let sequence = core.last_sequence + 1;
         core.frame(Frame {
             sequence,
@@ -3481,13 +3481,15 @@ mod tests {
             }],
         })
         .unwrap();
-        let before = core.counters.query_evaluations;
+        let before: Vec<_> = core.trees.windows_of(1).drawn().cloned().collect();
         let batch = core.tick_composed(now_ms).unwrap();
-        (batch.children, core.counters.query_evaluations - before)
+        let drawn = core.trees.windows_of(1).drawn();
+        let computed = drawn.filter(|part| !before.iter().any(|old| Rc::ptr_eq(old, part)));
+        (batch.children, computed.count())
     }
 
     #[test]
-    fn an_answer_evaluates_only_the_parts_that_it_changes() {
+    fn an_answer_computes_only_the_parts_that_it_changes() {
         const LATE: u64 = 1000;
         for count in [2, 12] {
             let (mut core, mut policy) = page_of_parts(&vec![LATE; count]);
@@ -3504,18 +3506,17 @@ mod tests {
                 ),
                 "{commands:?}"
             );
-            // The root is evaluated for every answer.
-            assert_eq!((unchanged, changed), (1, 2), "{count} parts");
+            assert_eq!((unchanged, changed), (0, 1), "{count} parts");
         }
     }
 
     #[test]
-    fn an_unchanged_part_is_evaluated_again_when_its_evidence_changes() {
+    fn an_unchanged_part_is_computed_again_when_its_evidence_changes() {
         let (mut core, mut policy) = page_of_parts(&[3, 1000]);
         core.tick_composed(1000.).unwrap();
         // The label allows second 3. Then the part goes, and the other stays.
-        assert_eq!(paint(&mut core, &policy, 3000.), (vec![], 1));
-        let (commands, evaluated) = paint(&mut core, &policy, 4000.);
+        assert_eq!(paint(&mut core, &policy, 3000.), (vec![], 0));
+        let (commands, computed) = paint(&mut core, &policy, 4000.);
         assert!(
             matches!(
                 &commands[..],
@@ -3523,7 +3524,7 @@ mod tests {
             ),
             "{commands:?}"
         );
-        assert!(evaluated > 1);
+        assert_eq!(computed, 1);
 
         // The time of a delivery counts also when the browser's clock is late.
         let (mut core, mut policy_late) = page_of_parts(&[3, 1000]);
@@ -3532,15 +3533,15 @@ mod tests {
         let (commands, _) = paint(&mut core, &policy_late, 1500.);
         assert_eq!(commands.len(), 1, "{commands:?}");
 
-        // Other evidence about the reader evaluates every part.
+        // Other evidence about the reader computes every part.
         let (mut core, _) = page_of_parts(&[1000, 1000]);
         core.tick_composed(1000.).unwrap();
         policy = core.snapshots[&1].policy.clone();
         policy.access.facts.push(Atom::User("did:key:other".into()));
-        assert_eq!(paint(&mut core, &policy, 2000.), (vec![], 3));
-        assert_eq!(paint(&mut core, &policy, 3000.), (vec![], 1));
+        assert_eq!(paint(&mut core, &policy, 2000.), (vec![], 2));
+        assert_eq!(paint(&mut core, &policy, 3000.), (vec![], 0));
         policy.position.grants += 1;
-        assert_eq!(paint(&mut core, &policy, 4000.), (vec![], 3));
+        assert_eq!(paint(&mut core, &policy, 4000.), (vec![], 2));
     }
 
     #[test]

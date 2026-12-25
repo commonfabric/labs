@@ -390,6 +390,15 @@ pub(super) struct Evidence<'a> {
     pub ended_since: &'a dyn Fn(i64) -> bool,
 }
 
+#[cfg(test)]
+impl Windows {
+    /// The data that each shown part was last computed from. A part that a
+    /// paint keeps has the same allocation as before.
+    pub fn drawn(&self) -> impl Iterator<Item = &Rc<views::Delivered>> {
+        self.entries.iter().map(|entry| &entry.delivered)
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Windows {
     /// The evidence of the last paint, and its second.
