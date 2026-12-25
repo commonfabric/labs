@@ -10,13 +10,14 @@ use std::{
         mpsc::{self, Receiver, Sender, SyncSender, TryRecvError},
     },
     thread,
+    time::Duration,
 };
 
 use rusqlite::{ErrorCode, OpenFlags};
 
 use super::{
     Error, Result,
-    connection::{Database, Work},
+    connection::{BUSY_TIMEOUT, Database, Work},
 };
 
 pub(super) const CHECKPOINT_PAGES: u32 = 128;
@@ -269,6 +270,18 @@ impl Checkpointer {
         self.reset("PRAGMA wal_checkpoint(TRUNCATE)")
     }
 
+    /// Fails at once if a connection that the read gate does not count keeps the
+    /// log, such as that of a parked read.
+    pub(super) fn truncate_at_once(&self) -> Result<()> {
+        let wait = |time| {
+            self.with_connection(|connection| connection.db.run(|db| Ok(db.busy_timeout(time)?)))
+        };
+        wait(Duration::ZERO)?;
+        let result = self.truncate();
+        wait(BUSY_TIMEOUT)?;
+        result
+    }
+
     pub(super) fn backfill(&self) -> Result<()> {
         self.reset("PRAGMA wal_checkpoint(PASSIVE)")
     }
@@ -332,7 +345,6 @@ mod tests {
     use super::*;
     use crate::binding::Store;
     use rusqlite::ffi;
-    use std::time::Duration;
 
     #[test]
     fn t_store_33_only_a_failure_of_the_disk_in_a_background_copy_refuses_writes() {

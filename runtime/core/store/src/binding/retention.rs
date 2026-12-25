@@ -45,6 +45,7 @@ impl Store {
             ));
         }
         self.ensure_writable_connection()?;
+        self.readers.require_no_long_read()?;
         self.merge_pending_text_indexes(false)?;
         let _pause = self.readers.pause_briefly()?;
         let (history_floor, retry_pending, mut cleanup_pending) = self.maintenance(|db| {

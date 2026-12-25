@@ -121,7 +121,18 @@ impl ReadGate {
     /// Tells the long reads to end that have had their time, without waiting for
     /// them.
     pub(super) fn end_long_reads(&self) {
-        self.end_reads(&self.state.lock().expect("read gate"), PATIENCE);
+        let state = self.state.lock().expect("read gate");
+        self.end_reads(&state, state.timeout(PATIENCE));
+    }
+
+    /// Fails if a long read is running, for work that would take the room in the
+    /// log from commits.
+    pub(super) fn require_no_long_read(&self) -> Result<()> {
+        if self.state.lock().expect("read gate").long.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::CheckpointBusy)
+        }
     }
 
     fn end_reads(&self, state: &State, patience: Duration) {

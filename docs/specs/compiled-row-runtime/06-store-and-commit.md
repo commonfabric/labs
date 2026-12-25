@@ -750,42 +750,43 @@ A _position_ is a point in a space's order of commits.
   keeps its pages, and commits go on until it is full (STORE-52).
 - **STORE-94.** A transaction that finds 24,576 pages or more in the log copies
   what is left and empties it. While a read or a copy is running, it goes on
-  instead, as long as the log cannot pass 36,864 pages with it. A small
-  transaction, which may write 512 pages, so goes on below 36,352 pages, and
-  one of 12,288 pages, the most that STORE-83 allows, below 24,576. An event
-  gets the larger bound only when it has passed the smaller one, and then looks
-  at the log again. A transaction that passes its bound fails before it writes
-  the page. A large event, of more than 32 KiB, such as a batch of an import,
-  starts only while the log has less than 12,288 pages. Otherwise it waits outside the space's turn until the
-  log is copied, so that the events of other sessions go on. Later events of
-  its own session wait behind it and keep their order, within the bounds that
+  instead, as long as the log cannot pass 36,864 pages with it. A batch of
+  events may write 12,288 pages, the most that STORE-83 allows, so it goes on
+  only below 24,576 pages. A step of the store's own work, such as a merge, may
+  write 512 pages and goes on below 36,352. A transaction that passes its bound
+  fails before it writes the page. A large event, of more than 32 KiB, such as a
+  batch of an import, starts only while the log has less than 12,288 pages.
+  Otherwise it waits outside the space's turn until the log is copied, so that
+  the events of other sessions go on. Later events of its own session wait behind
+  it and keep their order, within the bounds that
   [XSPACE-66](12-across-spaces-and-servers.md) sets for events that wait. The
   event waits until a copy has left almost nothing, and for three copies at
   most: one that was already running, one of the rest, and one of what others
   wrote meanwhile. Then it copies what is left in its turn. If a read still
   keeps the log from being emptied, the event starts with the log as it is.
-  While a copy runs, the space's maintenance waits too if
-  the log is full, because merges of the text index would take the room from the
-  small events, or if few reserved admissions are left, because a reservation
-  waits for the copy. Merges also wait while a read runs and the log is full. The
-  size of an event is what it takes in the queue: its arguments and evidence, and
-  512 bytes. The log never has more than 36,864 pages. A server refuses to open a
-  longer one, so it can open each log that another version leaves behind. This holds for the events in a space's queue. Rules, merges and events on a
-  branch do not wait outside the turn.
-- **STORE-95.** A read keeps the log from being emptied until it has ended. A read
-  that can take long and does not hold its space's turn can therefore be ended by
-  a commit. Its result is then an error of its own, whatever it has gathered, and
-  it can start again. A small transaction tells such reads to end if it finds
-  30,720 pages in the log and they have run for 100 ms, and goes on without
-  waiting for them. A transaction without room lets no new read start, gives those
-  that run 100 ms, tells them to end, and waits until they have. A read asks
-  whether it has to end before each statement and after each 1,000 steps of one.
-  A large event first waits outside the turn, for at most 30 seconds, until the
-  reads have ended that run when it finds the log full. The trimming of the
-  history does not wait for such a read either, and is tried again later. Other
-  reads are short or hold the turn. A commit without room waits up to 30 seconds
-  for them and then fails, and nothing ends them, so a read that was ended gets
-  through as one of these.
+  While a copy runs, the space's maintenance waits too if the log is full,
+  because merges of the text index would take the room from the small events, or
+  if few reserved admissions are left, because a reservation waits for the copy.
+  Merges also wait while a read runs and the log is full. The size of an event is
+  what it takes in the queue: its arguments and evidence, and 512 bytes. The log
+  never has more than 36,864 pages. A server refuses to open a longer one, so it
+  can open each log that another version leaves behind. This holds for the events
+  in a space's queue. Rules, merges and events on a branch do not wait outside
+  the turn.
+- **STORE-95.** A read keeps the log from being emptied until it has ended. A
+  read that can take long and does not hold its space's turn can therefore be
+  ended by a commit. Its result is then an error of its own, whatever it has
+  gathered, and it can start again. A transaction tells such reads to end if it
+  finds 18,432 pages in the log and they have run for 100 ms, and does not wait
+  for them. A transaction without room lets no new read start, gives those that
+  run 100 ms, tells them to end, and waits until they have. A read asks whether
+  it has to end before each statement and after each 1,000 steps of one. A large
+  event first waits outside the turn, for at most 30 seconds, until the reads
+  have ended that run when it finds the log full. The history is not trimmed
+  while such a read runs. The event that would have trimmed it goes on, and a
+  later one does it. Other reads are short or hold the turn. A commit without
+  room waits up to 30 seconds for them and then fails, and nothing ends them, so
+  a read that was ended gets through as one of these.
 - **STORE-53.** Every connection sets a busy timeout. A read transaction
   lasts for one request, so no reader holds the log back indefinitely.
 - **STORE-54.** The binding counts rows read, rows written, pages read,
@@ -1218,12 +1219,16 @@ after the database is closed and reopened.
   being emptied, a small transaction commits, and both reads go on. A transaction
   without room ends a read that would never end by itself, inside one statement
   and between two, and the read returns the error of STORE-95 although the
-  evaluation ignored the store's. The log is then empty. The second try of the
-  read gets through while commits do not stop. A read that starts inside of one
-  that has to end does not wait for the commit. A transaction that passes its
-  bound near the end of the log leaves the log within 36,864 pages. A large event
-  waits for a long read while the event of another session commits, does not end
-  the read, and commits after it with the later events of its session in order.
+  evaluation ignored the store's. The log is then empty. Such a read also ends
+  before the log is full, without a wait of the transaction that ends it. The
+  second try of the read gets through while commits do not stop. A read that
+  starts inside of one that has to end does not wait for the commit. A
+  transaction that passes its bound near the end of the log leaves the log within
+  36,864 pages. A person's save into a space with a full log ends a long read and
+  commits. A large event waits for a long read while the event of another session
+  commits, does not end the read, and commits after it with the later events of
+  its session in order. An event goes on although a read prevents the trim of the
+  history that comes before it.
 
 ## Interfaces to other modules
 

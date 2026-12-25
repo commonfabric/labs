@@ -373,12 +373,17 @@ impl SpaceInstance {
             keep_from = keep_from.min(batch);
         }
         for _ in 0..2 {
-            let progress = self.store.retain_and_reclaim(Retention {
+            let progress = match self.store.retain_and_reclaim(Retention {
                 now_ms,
                 keep_from,
                 retry_window_ms: window,
                 vacuum_pages: 4,
-            })?;
+            }) {
+                // Somebody reads. The event that asks for the trim goes on, and a
+                // later one trims.
+                Err(binding::Error::CheckpointBusy) => return Ok(()),
+                result => result?,
+            };
             self.admin.retain_receipts(progress.history_floor);
             if progress.retry_pending || progress.history_floor >= keep_from {
                 break;
