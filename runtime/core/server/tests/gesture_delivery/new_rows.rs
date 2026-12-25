@@ -221,7 +221,7 @@ export default pattern((s: PatternState<State>) => ({
     <button onClick={rename(s)}>Rename</button><button onClick={first(s)}>First</button>
     <button onClick={strike(s)}>Strike</button><Bar press={add(s)} />
     <i>{s.open ? "open" : "closed"}</i>{s.lines.map((line) => <p>{line.text}</p>)}
-    <b>{s.chosen?.text ?? "none"}</b><q>{s.mode ?? "view"}</q><u>{s.draft}</u>
+    <b>{s.chosen?.text ?? "none"}</b><em>{s.mode ?? "view"}</em><strong>{s.draft}</strong>
   </main>,
 }));"#;
 
@@ -257,7 +257,7 @@ async fn held_after(
     }
     let answer = app.settle(added).await;
     assert!(matches!(answer.outcome, Some(Outcome::Committed { .. })));
-    let [mode, draft] = ["q", "u"].map(|tag| app.view(1).one(tag).text.clone());
+    let [mode, draft] = ["em", "strong"].map(|tag| app.view(1).one(tag).text.clone());
     app.fire(1, click("Strike")).await;
     let lines = texts(app.view(0), "p").join(", ");
     app.shutdown().await;

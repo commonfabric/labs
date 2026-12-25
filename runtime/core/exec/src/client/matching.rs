@@ -154,7 +154,7 @@ pub(super) fn forget_rows(plan: &ExecutablePlan, edits: &mut Vec<Staged>, public
                 for (id, value) in row.fields.iter_mut() {
                     if names(value, &lost)
                         && let Some(left) =
-                            without_rows(plan, &relation.fields[&*id], value, &lost, public)
+                            without_rows(plan, &relation.fields[id], value, &lost, public)
                     {
                         *value = left;
                     }
