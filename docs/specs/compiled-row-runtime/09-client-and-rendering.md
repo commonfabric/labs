@@ -687,12 +687,13 @@ control pulses, or fades under the reduced motion preference, and gets
 The control gets no mark if the core's reply to the gesture contained a change
 of the page, if the control supplies a pending display value, if its template
 sets `aria-busy`, or if the component already shows the change, as a text field
-and a set of tabs do. The mark ends with the outcome of the event, with a
-gesture that made no event, a refusal by the page or the core, or the end of the
-view. A busy reply and a lost connection keep the mark of an event, because it
-is still open. A reviewed control gets it only from its own event, after a
-separate confirmation if it needs one. The mark says that a gesture has no
-answer yet and nothing about its result, so CLIENT-51 holds.
+and a set of tabs do. The mark ends with a reply of the core that changes the
+page, the outcome of the event, the end of a gesture that made no event, a
+refusal by the page or the core, or the end of the view. A busy reply and a lost
+connection keep the mark of an event, because it is still open. A reviewed
+control gets it only from its own event, after a separate confirmation if it
+needs one. The mark says that a gesture has no answer yet and nothing about its
+result, so CLIENT-51 holds.
 
 ### Pending display values
 

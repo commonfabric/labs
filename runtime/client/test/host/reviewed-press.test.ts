@@ -702,7 +702,7 @@ describe("a press on a reviewed control", () => {
   });
 
   for (const inWorker of [false, true]) {
-    const where = inWorker ? " of a core in a worker" : "";
+    const where = inWorker ? " with a core in a worker" : "";
     it(`marks the button until the answer${where}`, async () => {
       await using f = await page([0], "input", { inWorker });
       f.type("Hello");
@@ -718,6 +718,20 @@ describe("a press on a reviewed control", () => {
       await f.settled();
       expect(f.marked()).toBe(false);
     });
+
+    it(`ends the sign of a press that it refuses${where}`, async () => {
+      await using f = await page([0], "input", { inWorker });
+      f.type("Hello");
+      await f.press();
+      expect(f.marked()).toBe(true);
+      // The page has to paint this before it can refuse the press.
+      f.deliver({ 1: "$20" }, [], { painted: false });
+      f.connected(false);
+      await f.settled();
+      await f.settled();
+      expect(f.refusals).toHaveLength(1);
+      expect(f.marked()).toBe(false);
+    });
   }
 
   it("marks the button of a gesture that waits behind another", async () => {
@@ -730,17 +744,6 @@ describe("a press on a reviewed control", () => {
     await f.press(undefined, 1);
     expect(f.sent).toHaveLength(2);
     expect([f.marked(0), f.marked(1)]).toEqual([true, true]);
-  });
-
-  it("ends the sign of a press that it refuses", async () => {
-    await using f = await page();
-    f.type("Hello");
-    await f.press();
-    expect(f.marked()).toBe(true);
-    f.connected(false);
-    await f.settled();
-    expect(f.refusals).toHaveLength(1);
-    expect(f.marked()).toBe(false);
   });
 
   it("shows nothing that a waiting press would do", async () => {

@@ -1881,10 +1881,11 @@ a file picker, a submitting field and a row with `onClick` get this sign too. A
 control that a trusted surface confirms gets it after the confirmation. Typing
 does not, and neither does a set of tabs or a map. The control can still be
 used, and the sign ends when the server has accepted or refused every press of
-the control, or when the view is gone. While the connection is lost, the sign
-stays. A control that sets `aria-busy` in the view keeps its own value and gets
-no sign. Neither does a control with a pending text, as the rest of this section
-describes.
+the control, or when the view is gone. While the connection is lost, the sign of
+a sent press stays. A press that still waited in the page is refused then, with
+a message, and its sign ends. A control that sets `aria-busy` in the view keeps
+its own value and gets no sign. Neither does a control with a pending text, as
+the rest of this section describes.
 
 A browser may have enough information to show a proposed value even when a
 handler reads rows outside the window. Give a button or a submitting
