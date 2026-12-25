@@ -1125,9 +1125,7 @@ async fn agent_17_a_wait_shorter_than_the_time_left_is_waited_for() {
     let (report, ()) = tokio::join!(
         world.turn(&session, vec![part(PromptRole::Context, "go")]),
         async {
-            while attempts(&world, &session).is_empty() {
-                tokio::task::yield_now().await;
-            }
+            until(|| attempts(&world, &session), |seen| !seen.is_empty()).await;
             world.clock.advance(limit - 2);
             for _ in 0..100 {
                 tokio::task::yield_now().await;
@@ -1152,9 +1150,10 @@ async fn agent_17_a_wait_that_outlasts_the_run_fails_it_at_once_and_is_stated() 
         world.script.push([fails_for(wait), says("done")]);
         let session = world.open("one").await;
 
-        let report = world
-            .turn(&session, vec![part(PromptRole::Context, "go")])
-            .await;
+        let (report, ()) = tokio::join!(
+            world.turn(&session, vec![part(PromptRole::Context, "go")]),
+            world.time_passes_in_a_wait(|| Some(session.clone())),
+        );
 
         let failure = failure_of(&report.outcome);
         assert_eq!(failure.class, Class::gateway());

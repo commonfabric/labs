@@ -1635,7 +1635,11 @@ async fn agent_17_a_wait_that_outlasts_the_parents_time_fails_the_child_at_once(
         .unwrap();
     world.clock.advance(100);
 
-    let report = world.harness.drive(&session).await.unwrap();
+    let (report, ()) = tokio::join!(
+        world.harness.drive(&session),
+        world.time_passes_in_a_wait(|| child_of(&world, &session)),
+    );
+    let report = report.unwrap();
 
     assert!(matches!(report.outcome, RunOutcome::Completed { .. }));
     assert_eq!(report.children[0].state, Some(TerminalState::Failed));

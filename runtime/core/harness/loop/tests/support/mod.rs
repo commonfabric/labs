@@ -957,6 +957,32 @@ pub async fn until<S: std::fmt::Debug>(state: impl Fn() -> S, done: impl Fn(&S) 
 }
 
 impl World {
+    /// Waits for the first failed attempt of the session that `session`
+    /// returns, and lets the time of a whole run pass if the request is to be
+    /// sent again. A run that waits then reaches its limit, and the test ends.
+    pub async fn time_passes_in_a_wait(&self, session: impl Fn() -> Option<SessionId>) {
+        let retried = until(
+            || {
+                let events = session().map(|session| self.events(&session));
+                events
+                    .into_iter()
+                    .flatten()
+                    .find_map(|event| match event.body {
+                        EventBody::ModelAttempt(attempt) => match attempt.result {
+                            harness_records::AttemptResult::Failed { retried, .. } => Some(retried),
+                            harness_records::AttemptResult::Responded { .. } => None,
+                        },
+                        _ => None,
+                    })
+            },
+            Option::is_some,
+        )
+        .await;
+        if retried == Some(true) {
+            self.clock.advance(profile().limits.elapsed_ms);
+        }
+    }
+
     /// Waits until the run in flight of `session` awaits a call.
     pub async fn awaiting(&self, session: &SessionId) {
         until(
