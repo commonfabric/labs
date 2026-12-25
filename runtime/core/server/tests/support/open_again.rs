@@ -1,7 +1,7 @@
 //! A page that asks for its view again while the view is open.
 
 use super::{
-    instance_bindings::{instance, pattern, save_next},
+    instance_bindings::{instance, open_view, pattern, save_next},
     part_lookups::call,
     *,
 };
@@ -38,6 +38,13 @@ fn subscribe_again(
     ClientMessage::Subscribe(message).encode().unwrap()
 }
 
+async fn first(tab: &mut Socket, title: &str, request: Vec<u8>) -> FirstMessage {
+    match open_view(tab, request).await {
+        ServerMessage::First(first) => first,
+        other => panic!("{title}: {other:?}"),
+    }
+}
+
 /// CLIENT-26. An event for an earlier plan makes the client subscribe again on
 /// the same identifier, with the positions that it has reached.
 #[tokio::test]
@@ -57,16 +64,13 @@ async fn an_open_view_is_sent_again_on_the_same_identifier() {
             let url = format!("ws://{}/ws", server.addr);
             let mut tab = socket::authenticate_url(url, 1).await;
             let view = lock.views.active["entry#Page.[UI]"];
-            let first = subscribe(&mut tab, app, view).await;
-            for (request, positions) in [(20, Some(&first)), (21, None), (22, Some(&first))] {
+            let held = first(&mut tab, "open", subscription(app.0, app.1, view)).await;
+            for (request, positions) in [(20, Some(&held)), (21, None), (22, Some(&held))] {
                 let again = subscribe_again(app, view, request, positions);
-                let reply = ServerMessage::decode(&exchange(&mut tab, again).await).unwrap();
                 let title = format!("{route}, {shown:?}, request {request}");
-                let ServerMessage::First(reply) = reply else {
-                    panic!("{title}: {reply:?}")
-                };
+                let reply = first(&mut tab, &title, again).await;
                 assert_eq!(reply.request_id, request, "{title}");
-                assert_eq!(reply.rows, first.rows, "{title}");
+                assert_eq!(reply.rows, held.rows, "{title}");
             }
         }
     }
@@ -87,7 +91,7 @@ async fn a_save_lets_an_open_view_subscribe_again() {
     let app = instance(&mut owner, space, &lock, 3, &[]).await;
     let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
     let view = lock.views.active["entry#Page.[UI]"];
-    let first = subscribe(&mut tab, app, view).await;
+    let held = first(&mut tab, "open", subscription(app.0, app.1, view)).await;
 
     let options = options(4, Condition::ExpectedRevision(1));
     let next = source.replace("one", "two");
@@ -103,14 +107,11 @@ async fn a_save_lets_an_open_view_subscribe_again() {
     let ServerMessage::Refusal(end) = end.await.unwrap() else {
         panic!("the view did not end alone")
     };
-    assert_eq!((end.sub_id, end.request_id), (view, first.request_id));
+    assert_eq!((end.sub_id, end.request_id), (view, held.request_id));
     assert!(matches!(end.reason, Refusal::Busy { .. }), "{end:?}");
 
-    let again = subscribe_again(app, view, 20, Some(&first));
-    let reply = ServerMessage::decode(&exchange(&mut tab, again).await).unwrap();
-    let ServerMessage::First(reply) = reply else {
-        panic!("{reply:?}")
-    };
-    assert_ne!(reply.dictionaries.plans, first.dictionaries.plans);
+    let again = subscribe_again(app, view, 20, Some(&held));
+    let reply = first(&mut tab, "after the save", again).await;
+    assert_ne!(reply.dictionaries.plans, held.dictionaries.plans);
     server.stop().await;
 }
