@@ -435,6 +435,17 @@ impl Pass {
             .entry(key.clone())
             .or_insert_with(|| view.get(key))
             .clone();
+        eprintln!(
+            "TRACE read {} display {} {}",
+            u32::from_be_bytes([key.space[0], key.space[1], key.space[2], key.space[3]]),
+            self.display,
+            match &found {
+                RemoteLookup::Pending => "pending",
+                RemoteLookup::Ready(_) => "ready",
+                RemoteLookup::Refused => "refused",
+                RemoteLookup::Unavailable => "unavailable",
+            }
+        );
         match &found {
             RemoteLookup::Pending => self.lack(view, key.clone(), None),
             RemoteLookup::Ready(image) => match self.cuts.entry((key.read_by(), key.space)) {

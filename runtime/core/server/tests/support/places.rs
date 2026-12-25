@@ -580,6 +580,11 @@ impl Stage {
         let found = timeout(ANSWER, async {
             loop {
                 let mut message = session.next().await;
+                if self.place == TwoServers {
+                    let mut text = format!("{message:?}");
+                    text.truncate(900);
+                    eprintln!("TRACE {:?} {text}", start.elapsed());
+                }
                 if let ServerMessage::Refusal(refusal) = &message {
                     let refused = Refused(match refusal.reason {
                         Refusal::Refused => ReasonClass::Policy,
