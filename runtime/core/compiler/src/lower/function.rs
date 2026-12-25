@@ -4159,8 +4159,18 @@ impl<'a> Lower<'a, '_> {
         let row_type = self.plan.relations[&relation].row_type;
         let (mut fields, mut trace) = self.creation_fields(f, Columns::Stored(relation), arg)?;
         let rel = &self.plan.relations[&relation];
+        let mut field_checks = false;
         for (&id, def) in &rel.fields {
             if !def.ty.optional && !fields.iter().any(|e| e.field == id.0) {
+                // Nobody writes the default of a protected field, so the plan
+                // leaves the field out and the runtime fills it in (LANG-120).
+                if def.write_ceiling.is_some()
+                    && def.default.is_some()
+                    && rel.owner_column != Some(id)
+                {
+                    field_checks = true;
+                    continue;
+                }
                 if rel.owner_column == Some(id) {
                     let v = f.push(
                         def.ty.ty,
@@ -4189,7 +4199,7 @@ impl<'a> Lower<'a, '_> {
         // Creation admits membership and each initialized field atomically.
         // A field-specific writer, attestation or ceiling needs the commit
         // check even when membership alone would be statically public.
-        let field_checks = fields.iter().any(|e| {
+        field_checks |= fields.iter().any(|e| {
             let col = &rel.fields[&FieldId(e.field)];
             col.floor.is_some()
                 || col.write_ceiling.is_some()
