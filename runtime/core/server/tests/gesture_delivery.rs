@@ -5652,7 +5652,7 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
             ("never", &never),
         ] {
             for name in ["Report", "Choose"] {
-                let mut press = app.submit(0, click(name));
+                let mut press = app.submit(0, click(name).nth(0));
                 press.event.as_mut().unwrap().session_values = stated.clone();
                 let outcome = match app.settle(press).await.outcome {
                     Some(Outcome::Committed { .. }) => "committed".to_string(),
