@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2]
+        part: [wide, plain]
         version:
           - { name: main, ref: 7592a929f40b9b933f8cce636368ce49d929c2ce }
           - { name: "11112", ref: f5dc1dda7d7533d248cdcc027bb0e1a66234fe63 }
@@ -27,6 +27,11 @@ jobs:
           ref: ${{ matrix.version.ref }}
           fetch-depth: 0
           persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: probe-tree
+          persist-credentials: false
+      - run: mv probe-tree/.github/probe "$RUNNER_TEMP/probe" && rm -rf probe-tree
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: runtime/core
@@ -36,6 +41,7 @@ jobs:
       - name: Repeat
         working-directory: runtime/core
         run: |
+          python3 "$RUNNER_TEMP/probe/holder.py" "${{ matrix.part }}"
           cargo test --locked -p commonfabric-core-server --test follow_migration --no-run
           one() {
             if cargo test --locked -p commonfabric-core-server --test follow_migration -- \
