@@ -5467,7 +5467,8 @@ async fn connect_reply(
         hex::encode(card.1)
     );
     let argument = serde_json::json!({"card":address});
-    let event = std::array::from_fn(|i| app.1[i] ^ card.1[i]);
+    // Two instances can get each other, and each of these calls is an event of its own.
+    let event = std::array::from_fn(|i| app.1[i] ^ card.1[(i + 1) % 32]);
     verb_reply(server, dir, (space, app.1), "connect", argument, event).await
 }
 
