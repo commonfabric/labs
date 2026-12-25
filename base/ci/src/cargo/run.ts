@@ -237,9 +237,12 @@ const SIGNAL_NUMBERS = { SIGINT: 2, SIGTERM: 15 } as const;
  * script: a POSIX shell such as dash drops each variable whose name is not
  * one of its own, and Cargo names a binary an integration test starts in
  * such a variable, `CARGO_BIN_EXE_<name>`, whose name may hold a hyphen.
+ * A test that builds for wasm uses it too, and no toolchain has a profiler
+ * runtime for that target.
  */
 const WRAPPER = "#!/usr/bin/env perl\n" +
-  'exec { $ARGV[0] } @ARGV, "-C", "instrument-coverage"\n' +
+  "my $wasm = grep { /^wasm32-/ } @ARGV;\n" +
+  'exec { $ARGV[0] } @ARGV, $wasm ? () : ("-C", "instrument-coverage")\n' +
   '  or die "cannot run $ARGV[0]: $!\\n";\n';
 
 /** The variable a loader searches for libraries in, as Cargo sets it. */

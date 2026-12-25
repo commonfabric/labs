@@ -624,16 +624,23 @@ describe("run", () => {
       );
       // It hands rustc every variable Cargo gave it, one whose name holds a
       // hyphen included, and the flag that instruments the crate.
-      const printed = await new Deno.Command(wrapper, {
-        args: [
-          "python3",
-          "-c",
-          'import os, sys; print(os.environ["CARGO_BIN_EXE_a-b"], *sys.argv[1:])',
-        ],
-        env: { "CARGO_BIN_EXE_a-b": "/bin/a-b" },
-      }).output();
-      expect(new TextDecoder().decode(printed.stdout)).toBe(
-        "/bin/a-b -C instrument-coverage\n",
+      const printedFor = async (...args: string[]) => {
+        const { stdout } = await new Deno.Command(wrapper, {
+          args: [
+            "python3",
+            "-c",
+            'import os, sys; print(os.environ["CARGO_BIN_EXE_a-b"], *sys.argv[1:])',
+            ...args,
+          ],
+          env: { "CARGO_BIN_EXE_a-b": "/bin/a-b" },
+        }).output();
+        return new TextDecoder().decode(stdout);
+      };
+      expect(await printedFor("--target", "x86_64-unknown-linux-gnu")).toBe(
+        "/bin/a-b --target x86_64-unknown-linux-gnu -C instrument-coverage\n",
+      );
+      expect(await printedFor("--target", "wasm32-unknown-unknown")).toBe(
+        "/bin/a-b --target wasm32-unknown-unknown\n",
       );
       const tests = started.filter(({ args }) => args.includes("--exact"));
       expect(
