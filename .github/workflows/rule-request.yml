@@ -17,12 +17,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [agent chain]
+        check: [unit tests, new lists, pages, places, clippy, engine]
     steps:
       - name: 📥 Check out the commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: 7ca34f48d3d0a05191e9a62b9ba6d8b9e3c119e1
+          ref: ee2f7d652f7a23894de2683994b6b9a11703e0ba
           fetch-depth: 0
           persist-credentials: false
       - name: ♻️ Restore the runtime's Rust dependencies
@@ -46,6 +46,8 @@ jobs:
               cargo test --locked -p commonfabric-core-server --test worker -- an_agent_works_on_its_own_results --nocapture | tee out
               grep -q "test result: ok. 1 passed" out ;;
             "places") t --test places ;;
+            "new lists") t --lib -- closed_space; t --test space_admin_wire -- dropped ;;
+            "pages") t --test gesture_delivery ;;
             "engine") cargo test --locked -p commonfabric-core-exec && cargo clippy --locked -p commonfabric-core-exec --all-targets -- -D warnings ;;
             "engine lint") cargo clippy --locked -p commonfabric-core-exec --all-targets -- -D warnings ;;
             "engine as merged")
