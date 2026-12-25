@@ -3489,6 +3489,9 @@ async fn a_view_reads_the_spaces_of_a_cold_chain_in_any_order() -> HostResult<()
         for order in [[last, first], [first, last]] {
             directory.park_idle(Duration::ZERO)?;
             let live = turn.slot.live.as_ref().unwrap();
+            // Each pass is a view of its own. One view refuses a space that it
+            // finds at two heads, and these spaces have just reopened.
+            live.application.forget_reads();
             let reads = order.into_iter().chain(plain).map(|space| (space, 1));
             let mut opened = live.open_together(reads.collect());
             let together: Vec<_> = opened.reads.keys().copied().collect();
@@ -3496,8 +3499,9 @@ async fn a_view_reads_the_spaces_of_a_cold_chain_in_any_order() -> HostResult<()
                 let read = live.source(space);
                 assert!(
                     read.is_some_and(|source| source.slot.live.is_some()),
-                    "chain {chain:?}, last space first: {}",
-                    order[0] == last
+                    "chain {chain:?}, reads {:?}, failed at {}",
+                    order.map(|read| usize::from(read == last)),
+                    usize::from(space == last)
                 );
                 opened.finish(space);
             }
