@@ -286,9 +286,17 @@ impl Read<'_> {
         Ok(false)
     }
 
+    /// The batch of the last change to `relation`. A commit without a list of
+    /// its rows makes the space load its image again, which counts as a change
+    /// to each relation.
+    fn revision(&self, plan: &ExecutablePlan, relation: RelationId) -> u64 {
+        let changed = self.revisions.get(&key(plan, relation)).copied();
+        changed.unwrap_or(0).max(self.host.loaded)
+    }
+
     fn positions(&self, plan: &ExecutablePlan, demand: &Demand, view: ViewId) -> Positions {
         let pos = self.root.positions();
-        let revision = |r| self.revisions.get(&key(plan, r)).copied().unwrap_or(0);
+        let revision = |r| self.revision(plan, r);
         let inputs = demand::dependencies(plan, plan.views[&view].inputs.iter().cloned())
             .iter()
             .map(|input| {
@@ -344,9 +352,9 @@ impl Read<'_> {
                 .extend(self.positions(plan, demand, view).inputs);
         }
         for relation in demand.released_relations() {
-            let revision = self.revisions.get(&key(plan, relation)).copied();
+            let revision = self.revision(plan, relation);
             page.inputs
-                .insert(ViewInput::Relation { relation }, revision.unwrap_or(0));
+                .insert(ViewInput::Relation { relation }, revision);
         }
         page
     }
@@ -1251,9 +1259,17 @@ pub(super) fn indexed(
     })?)
 }
 
-/// The relations that the views of the page can read.
-fn retained_relations(plan: &ExecutablePlan, demand: &Demand) -> BTreeSet<RelationId> {
+/// The relations that the views of the page can read. A projection gives a field
+/// of the page its default if the image does not have the relation of that field,
+/// so the result includes these relations even if no view scans them.
+fn retained_relations(
+    plan: &ExecutablePlan,
+    policy: &BrowserPolicy,
+    demand: &Demand,
+) -> BTreeSet<RelationId> {
     let mut relations = demand.relations.clone();
+    let fields = policy.inputs.values().map(|field| field.relation);
+    relations.extend(fields.filter(|r| plan.relations[r].scope != Scope::PerSession));
     demand.include_responses(plan, &mut relations);
     if demand.project_children {
         relations.extend(&demand.captures);
@@ -1425,15 +1441,13 @@ impl ExecSpaceCore {
             actor,
             policy_time(read.sequencer)?,
         )?;
+        let installation = &host.installations[&policy.instance];
         let mut demand = Demand::new(
             &host.assets,
             plan,
             subscription.clone(),
             &policy,
-            host.installations[&policy.instance]
-                .selection
-                .directory
-                .is_some(),
+            installation.selection.directory.is_some(),
         )?;
         // These inputs have no historical representation in the row log. Whether
         // an instance input is set does not decide this, because a reconnecting
@@ -1450,8 +1464,12 @@ impl ExecSpaceCore {
         {
             return Err("Subscription requires a fresh baseline".into());
         }
-        let relations = retained_relations(plan, &demand);
+        let relations = retained_relations(plan, &policy, &demand);
         let old = retained_image(&read, requested, policy.partition, plan, &relations)?;
+        // The projection reads the values that are bound to the inputs now.
+        if installation.rebound > Some(old.sequenced().positions().batch) {
+            return Err("An input was bound again since the retained position".into());
+        }
         // The old image is evaluated at the current time, which hides the end
         // of a period since the page received its last update.
         let now = i64::try_from(policy.time)?;

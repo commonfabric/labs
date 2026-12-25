@@ -732,6 +732,8 @@ fn a_page_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
         None,
         Row(RelationId, u8),
         Labeled(RelationId, u8),
+        /// A commit that names no rows, after which the image is loaded again.
+        Unnamed(RelationId, u8),
         Role(Role),
     }
     let dir = tempfile::tempdir()?;
@@ -796,8 +798,10 @@ fn a_page_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
         (Change::Row(hidden, 8), 102, [0, 0, 2]),
         (Change::Role(Role::Reader), 103, [1, 1, 2]),
         (Change::Row(hidden, 9), 104, [0, 0, 2]),
-        (Change::Labeled(REL, 10), 105, [1, 1, 3]),
-        (Change::Row(hidden, 11), 106, [1, 0, 3]),
+        (Change::Unnamed(REL, 10), 105, [1, 1, 3]),
+        (Change::Row(hidden, 11), 106, [0, 0, 3]),
+        (Change::Labeled(REL, 12), 107, [1, 1, 4]),
+        (Change::Row(hidden, 13), 108, [1, 0, 4]),
     ] {
         let mut changed = vec![];
         match change {
@@ -809,6 +813,11 @@ fn a_page_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
                 )?;
                 core.bindings.roots.roles =
                     commonfabric_core_exec::roles::SpaceRoles::new(store.members());
+            }
+            Change::Unnamed(relation, id) => {
+                write(&mut store, relation, id, None, 0)?;
+                revision += 1;
+                core.bindings.loaded = revision;
             }
             Change::Row(relation, id) | Change::Labeled(relation, id) => {
                 let label = matches!(change, Change::Labeled(..)).then_some(ends);
