@@ -181,7 +181,7 @@ impl Board {
 
     /// Counts texts in what a view of an instance gives.
     async fn view(&mut self, target: Space, view: u32, texts: &[&str]) -> Vec<usize> {
-        let rows = rows(&mut self.owner, target, view, None).await;
+        let rows = super::cross_space_verbs::read_rows(&mut self.owner, target, view).await;
         texts.iter().map(|text| times(&rows, text)).collect()
     }
 
