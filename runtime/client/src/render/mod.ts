@@ -27,10 +27,10 @@ export type {
 } from "./ir.ts";
 export {
   changedReview,
-  coveredReview,
+  isUnseenReview,
   Renderer,
   type RendererOptions,
-  scrolledReview,
+  type UnseenReview,
 } from "./renderer.ts";
 export {
   type ComponentBinding,

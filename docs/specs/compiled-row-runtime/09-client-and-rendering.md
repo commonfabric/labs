@@ -2143,8 +2143,8 @@ run in a native application in place of a browser.
   cancels the press without signing or clearing the draft. A new press
   succeeds once the page has stayed the same for 500 ms. A press on a control
   that is covered, transparent, cut off or out of view, or that confirms such a
-  value, signs nothing and says why, by pointer, by key and by a click
-  without either. A press right after typing, before the server has answered,
+  value, signs nothing and names the value, by pointer, by key and by a click
+  without either. This holds too for a key that submits the text of a field. A press right after typing, before the server has answered,
   commits the text that stood on the page at the press, and a letter typed
   after it stays in its field. Until then the page shows nothing of what the
   press does. This holds for a field whose edits the page predicts and for

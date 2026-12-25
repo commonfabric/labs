@@ -1001,6 +1001,36 @@ const cases: Record<string, (press: Press, page: Page) => Promise<void>> = {
     expect(await field.inputValue()).toBe("Good bye");
   },
 
+  async "a field that submits its text"(press, page) {
+    await press.apply([mount(9, 8), setHole(9, 0, "to Ana")]);
+    await press.wait(SETTLED);
+    const line = page.locator("cf-input input");
+    const lines = page.locator("cf-textarea textarea");
+    const hidden = () =>
+      page.evaluate(() => document.pressApi.hidden.splice(0));
+    const submit = async (expected: Parameters<Press["expect"]>[0]) => {
+      await line.press("Enter");
+      await press.expect(expected);
+      await lines.press("Control+Enter");
+      await press.expect(expected);
+    };
+    await line.fill("Hello");
+    await lines.fill("Hello");
+    await submit({ pressed: ["to Ana"] });
+    await press.cover("article > p", "background:#fff");
+    await submit(covered);
+    expect(await hidden()).toEqual(["to Ana", "to Ana"]);
+    // This begins a new line and confirms nothing.
+    await lines.press("Enter");
+    await press.expect({});
+    expect(await lines.inputValue()).toBe("Hello\n");
+    await page.locator("#cover").evaluate((cover) => cover.remove());
+    await press.cover("cf-input", "pointer-events:none;background:#fff");
+    await line.press("Enter");
+    await press.expect(covered);
+    expect(await hidden()).toEqual([undefined]);
+  },
+
   async "a label that hides the value from a screen reader"(press, page) {
     const button = page.locator(labeled);
     expect(await button.ariaSnapshot()).toContain("Say hello");

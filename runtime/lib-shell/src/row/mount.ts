@@ -6,18 +6,17 @@
 import {
   changedReview,
   componentBindings,
-  coveredReview,
   decodeClientMessage,
   DeploymentUnavailable,
   type EndSession,
   type FileSession,
   fileSession,
   FrameReader,
+  isUnseenReview,
   openWorkerCore,
   type Reason,
   type RendererOptions,
   RowClientHost,
-  scrolledReview,
   type ViewSubscription,
   WebSocketRowTransport,
   type WorkerCore,
@@ -68,6 +67,14 @@ export type {
   PersonState,
 } from "../../../client/src/bindings/people.ts";
 
+/** Shortens a value to what fits into a message. */
+function excerpt(value: string) {
+  const letters = [...value.trim().replace(/\s+/g, " ")];
+  return letters.length > 60
+    ? letters.slice(0, 59).join("") + "…"
+    : letters.join("");
+}
+
 /** Only public handler text carries displayable detail. */
 export function refusalMessage(reason: Reason): string {
   if (reason.class === "handler" && reason.detail) return reason.detail;
@@ -77,11 +84,12 @@ export function refusalMessage(reason: Reason): string {
   if (reason === changedReview) {
     return "The page changed while you pressed. Look again and press once more.";
   }
-  if (reason === coveredReview) {
-    return "Nothing happened, because something hides a part of what this confirms.";
-  }
-  if (reason === scrolledReview) {
-    return "A part of this was out of view. Look at it and press once more.";
+  if (isUnseenReview(reason)) {
+    const value = excerpt(reason.value ?? "");
+    const part = value ? `“${value}”` : "a part of this control";
+    return reason.unseen === "covered"
+      ? `Nothing happened, because ${part} is hidden or hard to read. Your press would confirm it.`
+      : `Nothing happened, because ${part} was out of view. Look at it and press once more.`;
   }
   if (reason.class === "evidence") {
     return "The page changed before this action arrived. Check the page and try again.";

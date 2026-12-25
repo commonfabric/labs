@@ -6,7 +6,15 @@ import { opacityBeforePulse } from "./signs.ts";
  * Why a press does not count: something hides or covers a part, or a part is
  * only scrolled out of view.
  */
-export type Unseen = "covered" | "away";
+type Obstacle = "covered" | "away";
+
+/** What a person could not see of what a press confirms. */
+export interface Unseen {
+  readonly reason: Obstacle;
+
+  /** The place of the value in the list, if it is not the control itself. */
+  readonly value?: number;
+}
 
 /** What a press on a reviewed control confirms. */
 export interface Confirmed {
@@ -364,7 +372,7 @@ function cutBy(control: Element, node: Text, box: Box, plane: Plane): Box {
  * How much of a box can be seen without regard to what lies over it: all of
  * it, only what a person can scroll to, or not all of it.
  */
-function reach({ at, plane, text }: Drawn, box: Box): "seen" | Unseen {
+function reach({ at, plane, text }: Drawn, box: Box): "seen" | Obstacle {
   let away = false;
   let rest = corners(box, plane);
   // An absolutely positioned element leaves the ancestors that are neither
@@ -854,7 +862,7 @@ function withEveryElement<T>(test: () => T): T {
 /** How a part can be seen, and at which boxes to look for covers. */
 interface Found {
   readonly part: Drawn;
-  readonly result: "seen" | Unseen;
+  readonly result: "seen" | Obstacle;
 
   /** What the components around the part lay over it. */
   readonly over: readonly Veil[];
@@ -895,25 +903,32 @@ function findAnywhere(part: Drawn): Found {
  */
 export function unseen(confirmed: Confirmed): Unseen | undefined {
   const control = drawControl(confirmed);
-  if (!control) return "covered";
-  const required = control.map((part) => [findInView(part)]);
-  for (const nodes of confirmed.values) {
+  if (!control) return { reason: "covered" };
+  const required: { value?: number; places: Found[] }[] = control.map((
+    part,
+  ) => (
+    { places: [findInView(part)] }
+  ));
+  for (const [value, nodes] of confirmed.values.entries()) {
     if (nodes.some(isBlank)) continue;
-    required.push(nodes.flatMap((node) => {
+    const places = nodes.flatMap((node) => {
       const part = drawValue(node);
       if (!part || !isLegible(part)) return [];
       return [
         holds(confirmed.control, node) ? findInView(part) : findAnywhere(part),
       ];
-    }));
+    });
+    required.push({ value, places });
   }
-  let away = false;
-  for (const places of required) {
+  let away: Unseen | undefined;
+  for (const { value, places } of required) {
     if (places.some(({ result }) => result === "seen")) continue;
-    if (!places.some(({ result }) => result === "away")) return "covered";
-    away = true;
+    if (!places.some(({ result }) => result === "away")) {
+      return { reason: "covered", value };
+    }
+    away ??= { reason: "away", value };
   }
-  if (away) return "away";
+  if (away) return away;
   return withEveryElement(() => {
     const cast = shadows(confirmed.control.getRootNode() as Tree);
     const limit = Math.max(8, POINTS / required.length);
@@ -924,8 +939,7 @@ export function unseen(confirmed: Confirmed): Unseen | undefined {
       }
       return true;
     };
-    return required.every((places) => places.some(isClear))
-      ? undefined
-      : "covered";
+    const hidden = required.find(({ places }) => !places.some(isClear));
+    return hidden && { reason: "covered", value: hidden.value };
   });
 }

@@ -25,6 +25,7 @@ import type {
   RenderEvent,
   RenderIssue,
 } from "./change.ts";
+import type { Reason } from "../protocol/outcome.ts";
 import { observeTransitions } from "./css.ts";
 import { describeControl } from "./described.ts";
 import type {
@@ -423,17 +424,30 @@ export interface RendererOptions {
 /** The page no longer shows what the person saw when they made a gesture. */
 export const changedReview = { class: "evidence" } as const;
 
-/** Something hid a part of what a press would have confirmed. */
-export const coveredReview = { class: "evidence" } as const;
+/** A person could not see a part of what a press would have confirmed. */
+export interface UnseenReview {
+  readonly class: "evidence";
 
-/** A part of the control was out of view. The page has scrolled to it. */
-export const scrolledReview = { class: "evidence" } as const;
+  /**
+   * Whether something hides the part, or it was out of view and the page has
+   * scrolled to the control.
+   */
+  readonly unseen: "covered" | "away";
 
-const pressRefusals = {
-  changed: changedReview,
-  covered: coveredReview,
-  away: scrolledReview,
-} satisfies Record<PressRefusal, unknown>;
+  /** The text of the value. Without it, the part is the control itself. */
+  readonly value?: string;
+}
+
+/** Whether a refusal says what a person could not see. */
+export function isUnseenReview(reason: Reason): reason is UnseenReview {
+  return "unseen" in reason;
+}
+
+function refusalOf({ reason, value }: PressRefusal): Reason | UnseenReview {
+  return reason === "changed"
+    ? changedReview
+    : { class: "evidence", unseen: reason, value };
+}
 
 /** Applies decoded changes to reusable templates under a single DOM root. */
 export class Renderer {
@@ -479,11 +493,11 @@ export class Renderer {
     this.#root = root;
     this.#options = options;
     if (options.onReviewPress && document === globalThis.document) {
-      this.#presses = new ReviewPresses(root, (reason) => {
+      this.#presses = new ReviewPresses(root, (refusal) => {
         options.onRefused?.({
           kind: "Refused",
           event: undefined,
-          reason: pressRefusals[reason],
+          reason: refusalOf(refusal),
         });
       });
     }
@@ -1084,6 +1098,9 @@ export class Renderer {
             nodes: review.discloses.map((id) =>
               // Only a real document has controls that a person can press.
               mounted.holes.get(id)!.map(({ node }) => node as unknown as Node)
+            ),
+            texts: review.discloses.map((id) =>
+              String(mounted.shown.get(id) ?? "")
             ),
             changedAt: review.discloses.reduce(
               (last, id) =>

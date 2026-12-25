@@ -32,12 +32,22 @@ export function ownsActivationPath(
 type Capture = () => (() => boolean) | undefined;
 
 /** Why a press on a reviewed control does not count. */
-export type PressRefusal = "changed" | Unseen;
+export interface PressRefusal {
+  readonly reason: "changed" | Unseen["reason"];
+
+  /** The text of the value that the person could not see. */
+  readonly value?: string;
+}
+
+const CHANGED: PressRefusal = { reason: "changed" };
 
 /** What the template of a control shows of the values that it discloses. */
 export interface Disclosed {
   /** For each value, the nodes that show it. */
   readonly nodes: readonly (readonly Node[])[];
+
+  /** The text of each value. */
+  readonly texts: readonly string[];
 
   /** When one of the values changed last, on the clock of the page. */
   readonly changedAt?: number;
@@ -49,6 +59,15 @@ interface Control {
   readonly capture: Capture;
   readonly disclosed: () => Disclosed;
   readonly since: number;
+}
+
+/** Whether a key in the text field of a control sends or submits the text. */
+function sendsText({ element, eventType }: Control, event: KeyboardEvent) {
+  if (event.key !== "Enter") return false;
+  if (eventType === "cf-send") return !event.shiftKey;
+  // In a text of several lines, Enter alone begins a new line.
+  return eventType === "cf-submit" &&
+    (element.localName === "cf-input" || event.ctrlKey || event.metaKey);
 }
 
 interface Press {
@@ -119,7 +138,7 @@ function isColor(property: string) {
 export class ReviewPresses {
   readonly #controls = new Map<EventTarget, Control>();
   readonly #root: DomContainer;
-  readonly #refuse: (reason: PressRefusal) => void;
+  readonly #refuse: (refusal: PressRefusal) => void;
 
   /** Whether the document has a layout, as every document of a browser has. */
   readonly #hasLayout: boolean;
@@ -148,7 +167,7 @@ export class ReviewPresses {
     }
   }
 
-  constructor(root: DomContainer, refuse: (reason: PressRefusal) => void) {
+  constructor(root: DomContainer, refuse: (refusal: PressRefusal) => void) {
     this.#root = root;
     this.#refuse = refuse;
     this.#hasLayout = "elementsFromPoint" in document;
@@ -353,12 +372,16 @@ export class ReviewPresses {
   }
 
   #problem(control: Control, event: Event): PressRefusal | undefined {
-    if (!this.#isSettled(control, event)) return "changed";
-    return unseen({
+    if (!this.#isSettled(control, event)) return CHANGED;
+    const { nodes, texts } = control.disclosed();
+    const hidden = unseen({
       control: control.element,
       pressed: this.#target(control, event),
-      values: control.disclosed().nodes,
+      values: nodes,
     });
+    if (!hidden) return;
+    const { reason, value } = hidden;
+    return { reason, value: value === undefined ? undefined : texts[value] };
   }
 
   #control(event: Event) {
@@ -370,11 +393,9 @@ export class ReviewPresses {
         if (binding.eventType === "click") {
           return ownsActivationPath(target, event) ? binding : undefined;
         }
-        // The message input also sends directly from its text field.
-        if (
-          binding.eventType === "cf-send" && event instanceof KeyboardEvent &&
-          event.key === "Enter" && !event.shiftKey
-        ) return binding;
+        if (event instanceof KeyboardEvent && sendsText(binding, event)) {
+          return binding;
+        }
         const root = target.shadowRoot;
         if (
           root &&
@@ -420,21 +441,22 @@ export class ReviewPresses {
     const same = control === press.control && !press.stale && press.unchanged();
     if (same && !press.problem) return;
     if (!press.control && !control.capture()) return;
-    this.#reject(event, control, press, same ? press.problem! : "changed");
+    this.#reject(event, control, press, same ? press.problem! : CHANGED);
   }
 
-  #reject(event: Event, control: Control, press: Press, reason: PressRefusal) {
+  #reject(event: Event, control: Control, press: Press, why: PressRefusal) {
     event.preventDefault();
     event.stopImmediatePropagation();
-    if (reason === "away") {
+    if (why.reason === "away") {
       // At its edge, a list can fade out or have a header over it.
       this.#target(control, event).scrollIntoView({ block: "center" });
       // The page can scroll only so far. Then the rest is cut off.
-      if (this.#problem(control, event) === "away") reason = "covered";
+      const left = this.#problem(control, event);
+      if (left?.reason === "away") why = { ...left, reason: "covered" };
     }
     // A person who pressed twice meant the first press.
-    if (reason === "changed" && press.repeated) return;
-    this.#refuse(reason);
+    if (why.reason === "changed" && press.repeated) return;
+    this.#refuse(why);
   }
 
   readonly #handle = (event: Event) => {
@@ -458,9 +480,9 @@ export class ReviewPresses {
           // before a keyup, even during a connection reset.
           const press = enter || button ? this.#begin(event) : undefined;
           if (press) {
-            const reason = press.unchanged() ? press.problem : "changed";
-            if (reason) {
-              this.#reject(event, press.control!, press, reason);
+            const problem = press.unchanged() ? press.problem : CHANGED;
+            if (problem) {
+              this.#reject(event, press.control!, press, problem);
               return;
             }
           }

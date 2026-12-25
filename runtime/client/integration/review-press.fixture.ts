@@ -5,10 +5,9 @@ import type { Attribute, TemplateNode } from "../src/render/ir.ts";
 import {
   type Change,
   changedReview,
-  coveredReview,
+  isUnseenReview,
   Renderer,
   type RenderEvent,
-  scrolledReview,
 } from "../src/render/mod.ts";
 import { activation, type ReviewTarget } from "../src/render/renderer.ts";
 import { registerComponents } from "../src/boot/components.ts";
@@ -16,12 +15,6 @@ import { componentBindings } from "../src/bindings/mod.ts";
 import { binding, element, key, listNode, template } from "../test/fixtures.ts";
 
 registerComponents();
-
-const names = new Map<unknown, string>([
-  [changedReview, "changed"],
-  [coveredReview, "covered"],
-  [scrolledReview, "away"],
-]);
 
 const constants = new Map([
   [0, "Card"],
@@ -70,6 +63,7 @@ function component(
 const root = document.querySelector("main")!;
 const pressed: string[] = [];
 const refused: string[] = [];
+const hidden: (string | undefined)[] = [];
 let latest: ReviewTarget | undefined;
 let edit: RenderEvent | undefined;
 const renderer = new Renderer(document, root, {
@@ -91,7 +85,12 @@ const renderer = new Renderer(document, root, {
     renderer.pendingEdits.start(event);
     renderer.pendingEdits.sent(event, "edit");
   },
-  onRefused: ({ reason }) => refused.push(names.get(reason) ?? "unknown"),
+  onRefused: ({ reason }) => {
+    if (isUnseenReview(reason)) {
+      refused.push(reason.unseen);
+      hidden.push(reason.value);
+    } else refused.push(reason === changedReview ? "changed" : "unknown");
+  },
 });
 
 // The amount is outside of the first button, and the name is in it. The label
@@ -232,6 +231,20 @@ renderer.registerTemplate(
   new Map([...constants, [5, "button"], [6, "50"], [7, "0 0 100 100"]]),
 );
 
+// Two fields that submit their text confirm the name beside them.
+renderer.registerTemplate(
+  key(8),
+  template(
+    element("article", [
+      element("p", [text(0)]),
+      component("cf-input", "cf-submit", 4),
+      component("cf-textarea", "cf-submit", 5),
+    ]),
+    [{ kind: "Text" }],
+  ),
+  constants,
+);
+
 const api = {
   /** Shows that a control waits for the server, at the palest moment. */
   async wait(selector: string) {
@@ -262,6 +275,10 @@ const api = {
 
   pressed,
   refused,
+
+  /** What each press could not confirm, or `undefined` for the control. */
+  hidden,
+
   apply(changes: readonly Change[]) {
     const issues = renderer.apply(changes);
     if (issues.length) throw new Error(JSON.stringify(issues));
