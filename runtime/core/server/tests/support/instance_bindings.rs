@@ -9097,8 +9097,8 @@ async fn a_private_input_passes_on_its_fields_to_a_reader_for_its_owner() {
     ];
     let mut wrong = vec![];
 
-    // IDENT-17. The second person is a reader, but this session's own bound
-    // excludes the space. It reads with the owner's access, or not at all.
+    // IDENT-17. A session is sent nothing above the bound that it states, also
+    // if it reads for the owner and its own person is a reader of the space.
     let member = client_of(&server, dir.path(), 2).await;
     for granted in [false, true] {
         let limited = commonfabric_core_client::Credentials {
@@ -9116,7 +9116,7 @@ async fn a_private_input_passes_on_its_fields_to_a_reader_for_its_owner() {
             .open_further_session_with_grant(Arc::new(limited), reads_for)
             .await
             .unwrap();
-        for (name, wrapper, delegated, _) in &wrappers {
+        for (name, wrapper, ..) in &wrappers {
             let title = format!(
                 "cf://{}/{}/cfrow1:{}/title",
                 server.addr,
@@ -9125,7 +9125,7 @@ async fn a_private_input_passes_on_its_fields_to_a_reader_for_its_owner() {
             );
             let title = commonfabric_core_client::parse_lenient(&title, None).unwrap();
             let found = limited.resolve(&title).await;
-            if found.is_ok() != (granted && *delegated) {
+            if found.is_ok() {
                 wrong.push(format!(
                     "an input for {name}, limited, granted {granted}: {found:?}"
                 ));
