@@ -3074,9 +3074,11 @@ async fn busy_text_checkpoint_resumes_on_the_same_writable_space() -> HostResult
                 assert!(store.text_maintenance_pending());
                 store.fill_wal_for_test(2 * COMMIT_PAGES as u32)?;
                 // The merge itself has to find the full log, and not a copy.
-                while store.is_copying_log() {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
+                let (done, copied) = mpsc::channel();
+                store.copy_log(move |_| {
+                    let _ = done.send(());
+                })?;
+                copied.recv_timeout(Duration::from_secs(30))?;
                 live.core = resume(store)?;
                 Ok(live)
             })

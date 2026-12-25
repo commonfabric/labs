@@ -110,4 +110,8 @@ T-CLIENT-40
 # How large writes let commits pass.
 T-STORE-32
 T-STORE-33
+
+# A large write waits for the log outside the turn (STORE-94). Run by
+# store/tests/store.rs, server/src/directory/create.rs and
+# server/src/directory/remote/tests.rs.
 T-STORE-34
