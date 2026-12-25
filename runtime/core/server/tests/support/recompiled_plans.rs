@@ -19,6 +19,7 @@ use commonfabric_core_store::{
     history::HOST,
 };
 use commonfabric_core_verify::{REFUSED, UNDECLARED};
+use serde_json::json;
 
 fn retitle(plan: &mut ExecutablePlan, from: &str, to: &str) {
     let before = plan.clone();
