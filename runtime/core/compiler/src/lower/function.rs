@@ -1551,7 +1551,7 @@ impl<'a> Lower<'a, '_> {
         match e {
             Expression::ObjectExpression(_) | Expression::ArrayExpression(_) => {
                 let t = self.graph.checked(&f.file, s)?.clone();
-                let ty = self.scalar(&t)?;
+                let ty = self.made(&t)?;
                 match self.plan.types[ty.0 as usize] {
                     TypeDef::Record { .. } | TypeDef::Array { .. } => {}
                     TypeDef::Reference {

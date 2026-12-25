@@ -124,9 +124,9 @@ modules declare, and a list of diagnostics.
   export that declare the plan's pattern, and the compiler's version. The
   version is a number. Every change after which the compiler can give
   another plan for the same source or refuse it, or the verifier can refuse
-  an installed plan, adds a line to a list in the compiler, and the version
-  is the length of that list. No line is ever removed, and a revert adds
-  one. A bundle that is stored holds the lock the compile returned.
+  an installed plan, is recorded in the compiler's sources, and the version
+  is the number of these records. No record is ever removed, and a revert
+  adds one. A bundle that is stored holds the lock the compile returned.
   Compiling a stored bundle again with the version its record names
   therefore changes no lock and gives the plan the record belongs to, byte
   for byte, and anyone who holds the bundle can check that. Two records name no single compiler
