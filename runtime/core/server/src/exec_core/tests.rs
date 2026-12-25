@@ -1182,10 +1182,10 @@ export const Board=pattern((s:PatternState<State>)=>({[UI]:<div><span>{s.title}<
     Ok(())
 }
 
-/// A new instance has no place for a private value: not inside a list, and not
-/// in a row that it starts with.
+/// A row that a new instance starts with has no label, so it takes no private
+/// value. An argument keeps the label of each value in it.
 #[test]
-fn a_new_instance_takes_no_argument_that_holds_a_private_value() {
+fn a_new_instance_takes_no_row_that_holds_a_private_value() {
     use commonfabric_core_exec::Datum;
     let compiled = compile(
         r#"
@@ -1220,15 +1220,16 @@ export default pattern((s:PatternState<State>)=>({
     let record = |field, value| Datum::new(Value::Record([(field, value)].into()), public.clone());
     for (label, taken) in [(public.clone(), true), (secret, false)] {
         let text = Datum::new(Value::Text("text".into()), label);
-        let first = record(relation.0, list(record(title.0, text.clone())));
-        for (input, argument) in [(words, list(list(text))), (items, first)] {
-            let arguments = [(input, argument)].into();
-            let made = composition::first_rows(&plan, &arguments, &labels);
-            assert_eq!(made.is_ok(), taken, "{input:?}");
-            if let Ok((bound, rows)) = made {
-                let filled = (bound.contains_key(&words), rows.contains_key(&relation));
-                assert_eq!(filled, (input == words, input == items));
-            }
+        let nested = list(list(text.clone()));
+        let arguments = [(words, nested.clone())].into();
+        let (bound, rows) = composition::first_rows(&plan, &arguments, &labels).unwrap();
+        assert_eq!((bound, rows.is_empty()), ([(words, nested)].into(), true));
+
+        let first = record(relation.0, list(record(title.0, text)));
+        let made = composition::first_rows(&plan, &[(items, first)].into(), &labels);
+        assert_eq!(made.is_ok(), taken);
+        if let Ok((bound, rows)) = made {
+            assert!(bound.is_empty() && rows.contains_key(&relation));
         }
     }
 }
