@@ -2,7 +2,7 @@
 
 use super::{
     instance_bindings::{
-        address, designate, instance, open_view, pattern, save_as, send_text, space_for_root,
+        address, designate, instance, pattern, save_as, send_text, space_for_root,
     },
     part_lookups::{Tab, call, paints, times},
     *,
