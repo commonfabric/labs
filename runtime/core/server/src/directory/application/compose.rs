@@ -5357,7 +5357,10 @@ export default Page;
     assert_eq!(refresh.deltas[0].sub_id, sub_id);
 
     let retry = exchange(&mut socket, subscribe("available", true, 2)).await;
-    assert!(matches!(retry, ServerMessage::First(m) if m.sub_id == 2));
+    assert!(matches!(&retry, ServerMessage::First(m) if m.sub_id == 2));
+    let title = titles(retry).remove(0);
+    assert_ne!(title, "unavailable");
+    assert!(has_text(&refresh.deltas[0].delta, true, &title));
     let retry = exchange(&mut socket, subscribe(later, false, later_id)).await;
     assert!(matches!(retry, ServerMessage::First(m) if m.sub_id == later_id));
 
