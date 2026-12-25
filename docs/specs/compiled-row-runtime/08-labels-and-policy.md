@@ -630,9 +630,12 @@ timing the engine reports, and an audit record.
   session that acts for a principal is the delegate's (LABEL-112), and an
   `ExternalIngest` atom that the server mints at the upload, bound to the
   hash, with the upload as its channel and the space as its audience, as the
-  atom registry of the CFC specification defines that atom. Stored, the
-  reference has the label of the field that holds it, joined with what
-  flowed into the write, and the bytes are released only as that value is
+  atom registry of the CFC specification defines that atom. A stored
+  reference can say that a server downloaded the file from a web address that
+  somebody gave. Its channel is then `picture-address`, which does not say
+  from where. A server reads such a reference, and none writes one yet.
+  Stored, the reference has the label of the field that holds it, joined with
+  what flowed into the write, and the bytes are released only as that value is
   (EFFECT-59). The media type and the size carry the reference's label. The
   same bytes held by two fields are released under each field's label apart,
   and whether one exists is not observable through the other (EFFECT-57).
