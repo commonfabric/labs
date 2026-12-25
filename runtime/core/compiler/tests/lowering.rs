@@ -2251,7 +2251,7 @@ export default pattern((s:PatternState<{{items:Default<Item[],[]>}}>)=>({{tags:s
         "tag:PerSession<string|undefined>",
         "tag:PerUser<Default<string,''>>",
     ] {
-        assert_eq!(notices(&source(field)), [], "{field}");
+        assert!(notices(&source(field)).is_empty(), "{field}");
     }
     // An installation gives the state of an instance its values.
     let state = request(
