@@ -52,6 +52,25 @@ export const Page = pattern((s:PatternState<{card?:InstanceRef<{title:string}>}>
 }));
 "#;
 
+/// The root of a Home, which offers a value of the person who looks at it.
+const HOME: &str = r#"
+import {pattern,handler,type Default,type PatternState,type PerUser} from "@commonfabric/pattern-language";
+type State = {mine:PerUser<Default<number,0>>};
+const count = handler<void,State>((_,s)=>{s.mine += 1;});
+export const Page = pattern((s:PatternState<State>)=>({count:count(s), shown:`mine ${s.mine}`}));
+"#;
+
+/// Looks a value up in the Home. The instance that can be absent makes the
+/// directory compute the page.
+const LOOKUP: &str = r#"
+import {pattern,isUnavailable,UI,type InstanceRef,type PatternState,type Wish} from "@commonfabric/pattern-language";
+type State = {topic?:InstanceRef<{title:string}>; shown?:Wish<string,"home","shown">};
+export const Page = pattern((s:PatternState<State>)=>({
+    [UI]:<main><b>{s.shown===undefined||isUnavailable(s.shown)?"nothing":`home ${s.shown}`}</b>
+        <p>{s.topic===undefined||isUnavailable(s.topic.title)?"no topic":s.topic.title}</p></main>
+}));
+"#;
+
 /// Sends its votes to a poll.
 const VOTER: &str = r#"
 import {pattern,handler,type InstanceRef,type PatternState,type Verb} from "@commonfabric/pattern-language";
@@ -88,9 +107,20 @@ struct Tab {
 
 impl Tab {
     async fn open(server: &Server, person: u8, app: Space, lock: &PlanLock) -> Self {
+        Self::reading_for(server, person, None, app, lock).await
+    }
+
+    /// Opens a page in a session that can have a grant to read for somebody.
+    async fn reading_for(
+        server: &Server,
+        person: u8,
+        grant: Option<&[u8]>,
+        app: Space,
+        lock: &PlanLock,
+    ) -> Self {
         // A connection of another kind gets rows, which the browser cannot read.
         let url = format!("ws://{}/ws", server.addr);
-        let mut socket = socket::authenticate_url(url, person).await;
+        let (mut socket, _) = socket::open_with_reader(url, person, socket::browser(), grant).await;
         let request = subscription(app.0, app.1, lock.views.active["entry#Page.[UI]"]);
         let first = open_view(&mut socket, request).await;
         assert!(matches!(first, ServerMessage::First(_)), "{first:?}");
@@ -326,4 +356,37 @@ async fn a_page_follows_what_a_failed_instance_on_it_reads() {
     link.write(&mut writer, 18, "entry#rename").await;
     tab.shows("title updated").await;
     link.server.stop().await;
+}
+
+/// A session that reads for a person can show their own values on a page in
+/// their Home. Such a page follows that person, and so does their own page.
+#[tokio::test]
+async fn a_page_in_a_home_follows_the_person_it_is_read_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let modules = [("main.tsx", HOME)];
+    let made = install_instance(&server, 1, "main.tsx", &modules, |_| [].into(), true);
+    let (frame, _, space) = made.await;
+    let Value::Bytes(root) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let home: Space = (space.0, root.as_slice().try_into().unwrap());
+    let mut owner = server.connect(1).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, space, 20, grant).await;
+    let lock = pattern(&mut owner, space, LOOKUP, 21).await;
+    let app = instance(&mut owner, space, &lock, 22, &[]).await;
+    let grant = super::observations::read_grant(1, false);
+    let mut own = Tab::open(&server, 1, app, &lock).await;
+    let mut reader = Tab::reading_for(&server, 2, Some(&grant), app, &lock).await;
+    for tab in [&mut own, &mut reader] {
+        tab.shows("home mine 0").await;
+    }
+    for n in 1..=2 {
+        invoke_unit(&mut owner, home, "count", 30 + n).await;
+        for tab in [&mut own, &mut reader] {
+            tab.shows(&format!("home mine {n}")).await;
+        }
+    }
+    server.stop().await;
 }
