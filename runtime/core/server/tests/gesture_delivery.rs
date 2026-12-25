@@ -453,6 +453,51 @@ async fn a_button_in_a_part_sends_the_name_that_the_part_looks_up() {
     app.shutdown().await;
 }
 
+/// Only `rename` writes the title. The child's handlers read it, and change it
+/// through the verb that the page passes.
+#[tokio::test]
+async fn a_child_uses_a_field_that_only_its_page_writes() {
+    let source = r#"
+import {
+  type Default, handler, pattern, type PatternState, type PerSession, UI, type Verb,
+  type WriteAuthorizedBy,
+} from "@commonfabric/pattern-language";
+interface State { title: WriteAuthorizedBy<Default<string, "">, typeof rename> }
+const rename = handler<{ text: string }, State>(({ text }, s) => { s.title = text; });
+interface Part {
+  text: string;
+  rename: Verb<{ text: string }>;
+  uses: PerSession<Default<number, 0>>;
+}
+const use = handler<void, Part>((_, s) => { if (s.text === "Pear") s.uses += 1; });
+const eat = handler<void, Part>((_, s) => { if (s.text === "Pear") s.rename({ text: "Core" }); });
+const Memo = pattern((s: PatternState<Part>) => ({
+  [UI]: <div>
+    <button onClick={use(s)}>Use</button>
+    <button onClick={eat(s)}>Eat</button>
+    <h4>{`${s.text || "nothing"} ${s.uses}`}</h4>
+  </div>,
+}));
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <button onClick={() => rename(s)({ text: "Pear" })}>Pear</button>
+    <Memo text={s.title} rename={rename(s)} />
+  </main>,
+}));"#;
+    let mut app = Harness::install(compile(source), &[1]).await;
+    let steps = [
+        ("Use", "nothing 0"),
+        ("Pear", "Pear 0"),
+        ("Use", "Pear 1"),
+        ("Eat", "Core 1"),
+    ];
+    for (press, shown) in steps {
+        app.fire(0, click(press)).await;
+        assert_eq!(app.view(0).one("h4").text, shown, "{press}");
+    }
+    app.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_child_reads_the_rows_that_a_stored_list_names() {
     let source = r#"

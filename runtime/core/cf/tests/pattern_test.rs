@@ -1695,38 +1695,6 @@ fn handler_creates_a_linked_child_with_its_inputs() {
         .unwrap();
 }
 
-/// Only `rename` writes the title. The child's own handler reads it, and changes
-/// it through the verb that the page passes.
-#[test]
-fn a_child_uses_a_field_that_only_its_page_writes() {
-    let dir = scenario(
-        r#"import {handler, pattern, UI, type Default, type PatternState, type PerSession, type Verb, type WriteAuthorizedBy} from "@commonfabric/pattern-language";
-interface State {title: WriteAuthorizedBy<Default<string, "">, typeof rename>}
-const rename = handler<{text: string}, State>(({text}, s) => { s.title = text; });
-interface Part {text: string; rename: Verb<{text: string}>; uses: PerSession<Default<number, 0>>}
-const use = handler<void, Part>((_, s) => { if (s.text === "Pear") s.uses += 1; });
-const eat = handler<void, Part>((_, s) => { if (s.text === "Pear") s.rename({text: "Core"}); });
-const Memo = pattern((s: PatternState<Part>) => ({[UI]: <div>
-  <button type="button" onClick={use(s)}>Use</button>
-  <button type="button" onClick={eat(s)}>Eat</button>
-  <p role="status" aria-label="Part">{s.text} {s.uses}</p>
-</div>}));
-export default pattern((s: PatternState<State>) => ({
-  rename: rename(s), title: s.title,
-  [UI]: <main><Memo text={s.title} rename={rename(s)} /></main>,
-}));"#,
-        r#"import { button, control, test } from "@commonfabric/pattern-language/test";
-import P from "./main.tsx";
-export const uses = test("uses", (t) => { const a = t.owner("Ada"); const p = P({}); return [
-  a.presses(button("Use")), a.sees(control("status", "Part").textContent, " 0"),
-  a.sends(p.rename, { text: "Pear" }), a.presses(button("Use")),
-  a.sees(control("status", "Part").textContent, "Pear 1"),
-  a.presses(button("Eat")), a.sees(p.title, "Core"),
-  a.sees(control("status", "Part").textContent, "Core 1") ]; });"#,
-    );
-    run(dir.path(), &["main.test.ts"], 0);
-}
-
 #[test]
 fn a_failed_value_of_a_child_leaves_the_rest_of_the_view() {
     let dir = scenario(
