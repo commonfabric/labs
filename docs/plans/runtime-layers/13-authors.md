@@ -14,6 +14,9 @@ statements 2, 3 and 11 of the guide and its row "Engine and compiler".
 - Such a place accepts anything that this person stores, and the value keeps its
   own limits too. The same press may also change something shared, such as a
   counter, unless something private decided the press.
+- A field that declares its readers hides the value that somebody stored. It does
+  not hide whether there is one, also if the readers are named, as in
+  `UserRole<"baker">`.
 - A pattern that might show somebody a value which they may not read compiles.
   The compiler refuses a write only if every path is refused for every person.
   It reports what it can see without a refusal, and `cf test` finds the rest.
@@ -86,12 +89,11 @@ An ordinary pattern needs only these declarations:
   to the person who stores it. What somebody writes into a row that is there
   already belongs to whoever added the row. Example: Ana adds a review for
   herself and the baker, and can read the reply that the baker writes into it.
-- In such a place only a value that somebody stored has a limit. A default comes
-  from the source of the pattern, so everybody may read it, and everybody may
-  know whether there is a value. A field with named readers, such as
-  `UserRole<"baker">`, withholds its default and a missing value too
-  (`project_field` in `exec/src/cfc/mod.rs`). Not decided: whether other people
-  may know there that no value is stored.
+- In a field that declares its readers, only a value that somebody stored has
+  that limit. A default comes from the source of the pattern, so whoever may
+  know the row may read it, and may know whether there is a value. So nothing
+  private may decide whether there is one. An author who wants to hide that too
+  keeps the values as rows of a list that leaves rows out.
 - A declaration of readers on a collection says that its rows may be hidden, and
   adding a row is never refused because of it. Without one, plan 2 refuses a row
   whose adding depends on something that some reader may not read.
@@ -227,6 +229,34 @@ An ordinary pattern needs only these declarations:
    test Ana and Ben read the value and Carl does not. _Person:_ a pattern can
    offer a value to two people. +40 −20. Depends on nothing. Until change 5 of
    plan 1, Carl loses the whole page, as with `CurrentPrincipal` today.
+10. **A missing value has no limit of its own.** Today `project_field`
+    (`exec/src/cfc/mod.rs`) and `read_stored_field`
+    (`exec/src/runtime/machine/state.rs`) give a missing value the declared
+    label of its field, and `create_row` and `seed.rs` store the default like a
+    value that somebody wrote. So whoever is not the baker is refused "No note
+    yet". The same is in `client/release.rs` and in
+    `reference/src/plan_exec/machine/`.
+    - _Reading:_ a missing value has the label of the row's existence, joined
+      with what decided that it was cleared. The declared label joins only a
+      value that is there. A field that declares its readers and gets no value
+      in `push` or at the installation stays without one, and a read gives the
+      default with the label of a missing value.
+    - _Writing:_ if a write gives such a field its first value or clears it,
+      what decided the write has to fit the existence of the row, and not only
+      the declared readers. Otherwise the others see what decided it. Example: a
+      handler of the baker writes a note only if a private text of the baker
+      says "x". That is refused where there is no note yet. The handler can
+      write `secret === "x" ? "Too dry" : ""` instead, because then there is a
+      value either way.
+    - _Tests:_ a pattern test (`workloads/tests/pattern_test.rs`) with
+      `UserRole<"baker">` and with `CurrentPrincipal`, for `?` and for a
+      default, in a single field and in a row. Somebody else reads the fallback,
+      then "Not shown to you" once there is a value, and the fallback again
+      after it was cleared. The write of the example is refused, and its second
+      form is stored. _Person:_ Ben sees "No note yet" where there is no note.
+      Depends on 1 and on change 5 of plan 1: until then one hidden note refuses
+      the whole page. Fields stored before with their default keep it, and
+      others see "Not shown to you" there.
 
 ## Stored data and running clients
 
@@ -249,4 +279,8 @@ Change 1 joins one interned label for each written row or field. With change 5,
 
 LABEL-40: the declaration on the collection is also the request to leave rows
 out. LABEL-44 is withdrawn; nothing implements it. LABEL-91 stays. New, also in
-CFC: a declaration that names `CurrentPrincipal` is bound at the write.
+CFC: a declaration that names `CurrentPrincipal` is bound at the write. For
+change 10, CFC §4.6.3 takes the label of a path also for whether there is a
+value (`shape` defaults to `label`). The declaration of a field's readers has to
+be its `value` label only, and rule 1 of specs#173 has to compare what decided a
+write with `shape` if the write adds or clears the value.

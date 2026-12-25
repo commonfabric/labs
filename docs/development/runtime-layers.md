@@ -172,7 +172,10 @@ reads: in the result of a tool, each row and each field keeps its own label.
 
 A field that declares no readers stores a value whatever limits it has, and the
 value keeps them. A field that declares its readers refuses a value that they
-may not read, unless a declared release covers it.
+may not read, unless a declared release covers it. The declaration hides the
+value, and not whether there is one: whoever may know the row sees the default
+or "No note yet" until somebody stores a value. So nothing private may decide
+whether there is one.
 
 **4. Where a value is stored does not say who may read it.**
 
