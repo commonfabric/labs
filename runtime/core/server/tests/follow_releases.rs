@@ -57,6 +57,23 @@ const append = handler<{text:string},State>(({text},s) => {s.notes.push({text});
 export const Profile = pattern((s: PatternState<State>) => ({append: append(s), notes: s.notes.length}));
 "#;
 
+/// A page that keeps the cards it makes, and shows their number.
+const CARDS: &str = r#"
+import {handler, pattern, type Default, type InstanceRef, type JSX, type PatternState, UI} from '@commonfabric/pattern-language';
+interface Bare {text: string}
+interface Shown {text: string; [UI]: JSX.Element}
+type CardInput = {title: Default<string,"a card">; rank: Default<number,1>};
+export const Card = pattern<CardInput,Shown>((s: PatternState<CardInput>) => ({text: s.title, [UI]: <p>{s.rank}</p>}));
+type State = {cards: Default<{piece: InstanceRef<Bare>}[],[]>};
+const make = handler<{},State>((_,s) => {
+    const piece: InstanceRef<Bare> = Card({});
+    s.cards.push({piece});
+});
+export const Profile = pattern((s: PatternState<State>) => ({
+    make: make(s), count: s.cards.length, [UI]: <main>{s.cards.length}</main>
+}));
+"#;
+
 struct Retained {
     instance: [u8; 32],
     hash: PlanHash,
@@ -209,6 +226,10 @@ async fn assert_closed(s: &Server<'_>, old: &Retained) {
 // The random addresses in the envelope can contain the same letters as
 // the title. Check every value the scalar projection actually returned.
 fn assert_title(read: serde_json::Value, expected: &str) {
+    assert_value(&read, &expected.into());
+}
+
+fn assert_value(read: &serde_json::Value, expected: &serde_json::Value) {
     let fields: Vec<_> = read["edits"]
         .as_array()
         .unwrap()
@@ -1815,4 +1836,45 @@ export const Child = pattern((s:PatternState<State>) => ({
             .contains(third["plan_hash"].as_str().unwrap()),
         "{merged}"
     );
+}
+
+/// A release moves the page and not the cards that it made (LIFE-15).
+#[test]
+fn a_card_that_a_page_made_stays_a_card_after_a_release() {
+    let release = CARDS.replace("<main>", "<main>Cards: ");
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = setup(root);
+    let mut space = RootSpace::bound(root, &cli, CARDS, "{}");
+    // Reads each card at its own address, and the number on the page.
+    let assert_cards = |space: &RootSpace, expected: usize| {
+        let count = space.server.call(1, &["read", &space.export("count")]);
+        assert_value(&count, &serde_json::json!(expected as f64));
+        let page = count["address"].as_str().unwrap();
+        let page = page.strip_suffix("/count").unwrap();
+        let home = space.server.address(&space.path);
+        let listed = space.server.call(1, &["instances", &home]);
+        let cards: Vec<_> = listed["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|edit| edit["op"] == "place" && edit["address"] != page)
+            .map(|edit| format!("{}/text", edit["address"].as_str().unwrap()))
+            .collect();
+        assert_eq!(cards.len(), expected, "{listed}");
+        for card in cards {
+            assert_title(space.server.call(1, &["read", &card]), "a card");
+        }
+    };
+    let make = |space: &RootSpace| space.server.call(1, &["call", &space.export("make"), "{}"]);
+    // With six cards, one is likely to have a lower ID than the page.
+    for _ in 0..6 {
+        make(&space);
+    }
+    assert_cards(&space, 6);
+    space.follow_release(&release);
+    assert_cards(&space, 6);
+    make(&space);
+    let space = space.restart(&cli);
+    assert_cards(&space, 7);
 }
