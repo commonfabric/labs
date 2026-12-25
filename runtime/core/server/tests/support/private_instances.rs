@@ -15,12 +15,14 @@ export const Page = pattern((s:PatternState<State>)=>({line:s.line, write:write(
 "#;
 
 /// The heading stays. The text belongs to the reader, who may see it. A copy
-/// button takes only text that everyone may read (CLIENT-62), so it stays empty,
-/// and the paragraph beside it keeps the text.
+/// button and the value of a tab take only text that everyone may read
+/// (CLIENT-62), so they stay empty, and the paragraph beside them keeps the text.
+/// Another person's page has no text at that place.
 #[tokio::test]
 async fn a_private_value_of_another_space_leaves_the_rest_of_its_page() {
     let text = "<p>{s.mine.line}</p>";
     let button = "<cf-copy-button text={s.mine.line}/>";
+    let tab = "<cf-tab value={s.mine.line}>One</cf-tab>";
     let mut wrong = vec![];
     // The reader is the person who made the page, or another one.
     for (rooted, reader) in [(false, 1), (true, 1), (false, 2), (true, 2)] {
@@ -28,6 +30,7 @@ async fn a_private_value_of_another_space_leaves_the_rest_of_its_page() {
             (text.to_string(), 1),
             (button.to_string(), 0),
             (format!("{text}{button}"), 1),
+            (format!("{text}{tab}"), 1),
         ] {
             let case = format!("root {rooted}, person {reader}, {content}");
             let dir = tempfile::tempdir().unwrap();
@@ -73,8 +76,8 @@ export const Page = pattern((s:PatternState<State>)=>({{
             let view = lock.views.active["entry#Page.[UI]"];
             let request = subscription(app.0, app.1, view);
             let url = format!("ws://{}/ws", server.addr);
-            let mut tab = socket::authenticate_url(url, reader).await;
-            let sent = open_view(&mut tab, request).await;
+            let mut page = socket::authenticate_url(url.clone(), reader).await;
+            let sent = open_view(&mut page, request.clone()).await;
             let ServerMessage::First(_) = sent else {
                 wrong.push(format!("{case}: {sent:?}"));
                 continue;
@@ -84,6 +87,14 @@ export const Page = pattern((s:PatternState<State>)=>({{
             if counts != [1, shown] {
                 wrong.push(format!("{case}: painted {counts:?}"));
             }
+
+            let mut page = socket::authenticate_url(url, 3).await;
+            let sent = open_view(&mut page, request).await.encode().unwrap();
+            let painted = paint(&mut Default::default(), &sent);
+            assert_eq!(times(&painted, "Around"), 1, "{case}");
+            assert_eq!(times(&sent, "a private line"), 0, "{case}");
+            let line = b"a private line";
+            assert!(!sent.windows(line.len()).any(|part| part == line), "{case}");
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");

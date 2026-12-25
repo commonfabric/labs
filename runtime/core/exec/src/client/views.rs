@@ -564,6 +564,9 @@ fn pack_output(
     // The host sees only the property name in its scalar value pre-check.
     // Intersect all template destinations here, while the tags are available.
     let mut restricted = PlanTable::new();
+    // The columns that another place shows too. The browser then leaves only the
+    // property empty that may not hold the value.
+    let mut elsewhere = PlanSet::new();
     let mut display_only = PlanSet::new();
     // The columns that only places with a ceiling of their own show.
     let mut bounded = PlanTable::new();
@@ -582,12 +585,14 @@ fn pack_output(
             } else {
                 bounded.insert(hole.field, None);
             }
+            let mut emptied = false;
             // An untrusted component cannot receive protected annotation
             // ranges. Use an empty decoration list as the component default.
             if matches!(&hole.sink,SinkClass::ComponentProperty{property} if commonfabric_core_verify::emptied_property(property.index_key()))
                 && matches!(plan.types[hole.ty.0 as usize], TypeDef::Array { .. })
             {
                 restricted.insert(hole.field, (template_id, *key));
+                emptied = true;
             }
             if matches!(&hole.sink, SinkClass::ComponentProperty { property } if property.index_key() == b"value")
                 && plan.text_editor(template_id, *key).is_none()
@@ -602,7 +607,11 @@ fn pack_output(
                 }
                 if plan.types[ty.0 as usize] == TypeDef::String {
                     restricted.insert(hole.field, (template_id, *key));
+                    emptied = true;
                 }
+            }
+            if !emptied {
+                elsewhere.insert(hole.field);
             }
         }
     }
@@ -649,7 +658,8 @@ fn pack_output(
                     continue;
                 }
                 let blank;
-                let datum = if let Some(&(template, hole)) = restricted.get(&FieldId(id))
+                let datum = if !elsewhere.contains(&FieldId(id))
+                    && let Some(&(template, hole)) = restricted.get(&FieldId(id))
                     && render::Target::default()
                         .display(template, hole, datum, evaluator, display, labels)?
                         .is_none()
