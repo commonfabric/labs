@@ -1197,13 +1197,17 @@ export default pattern((s:PatternState<State>)=>({
 "#,
     );
     let plan = decode_executable(&compiled.plan_bytes).unwrap();
-    let (rows, plain): (Vec<_>, Vec<_>) = plan
-        .inputs
-        .keys()
-        .partition(|&&input| plan.list_input(input).is_some());
-    let (&[&items], &[&words]) = (rows.as_slice(), plain.as_slice()) else {
-        panic!("expected one list of rows and one plain list")
+    // A stored field also has a writable input, which is neither.
+    let is_rows = |input: &InputId| plan.list_input(*input).is_some();
+    let is_list = |input: &InputId| {
+        let ty = plan.inputs[input].ty;
+        matches!(plan.types[ty.0 as usize], TypeDef::Array { .. })
     };
+    let mut inputs = plan.inputs.keys().copied();
+    let items = inputs.clone().find(is_rows).unwrap();
+    let words = inputs
+        .find(|input| is_list(input) && !is_rows(input))
+        .unwrap();
     let row_type = plan.list_input(items).unwrap();
     let stored = plan.relations.iter().find(|(_, r)| r.row_type == row_type);
     let (&relation, definition) = stored.unwrap();
