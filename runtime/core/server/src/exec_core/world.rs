@@ -223,6 +223,7 @@ pub(super) fn promote_with(
     if relations.is_empty() {
         return Ok(None);
     }
+    eprintln!("PROFILE promote {relations:?}");
     let arena = image.accounting();
 
     let mut account = |work| {
@@ -767,6 +768,7 @@ impl Projected<'_> {
         let plan = self.plan;
         // All headers must be registered before any references are decoded.
         // On failure the guard must discard even the successful updates.
+        let from = std::time::Instant::now();
         let mut projection = self.projection.take().expect("live projection");
         let mut failure = None;
         let result = query.store.read_accounted(|s| {
@@ -803,6 +805,11 @@ impl Projected<'_> {
             return Err(error);
         }
         result?;
+        eprintln!(
+            "PROFILE activate {relations:?}, now {} rows, in {:?}",
+            projection.world.rows.len(),
+            from.elapsed()
+        );
         projection.activated.extend(relations);
         if projection.world.rows.len() > PageRows::LIMIT {
             projection.pages = PageRows::default();
@@ -1048,6 +1055,19 @@ impl Worlds {
                     || (p != policy.position && policy.position != labels.position())
             })
             || entry.expiry.is_some_and(|t| t < policy.time as i64);
+        let early = rebuild;
+        let first = position.is_none();
+        let windows = entry
+            .dirty
+            .iter()
+            .filter(|(k, _)| entry.inspected.contains_key(&k.relation))
+            .count();
+        let decoded = entry
+            .dirty
+            .iter()
+            .filter(|(k, _)| entry.activated.contains(&k.relation))
+            .count();
+        let (same_head, same_loaded) = (entry.head == head, entry.loaded == loaded);
         if rebuild {
             entry.dirty.clear();
             entry.dirty.extend(
@@ -1128,9 +1148,18 @@ impl Worlds {
             };
         }
         entry.dictionary.advance_positions(policy.position)?;
+        let from = std::time::Instant::now();
         if rebuild {
+            let held = entry.loaded.len();
             entry.load(plan, policy, labels, root, viewer, changed)?;
+            eprintln!(
+                "PROFILE load {} rows of {held} relations in {:?}; first {first} early {early} \
+                 windows {windows} decoded {decoded} same head {same_head} same relations {same_loaded}",
+                entry.world.rows.len(),
+                from.elapsed()
+            );
         } else {
+            eprintln!("PROFILE kept {} rows", entry.world.rows.len());
             if !entry.world.integrity.is_empty()
                 && (entry.time != policy.time || position != Some(policy.position))
             {

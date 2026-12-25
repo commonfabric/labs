@@ -424,3 +424,122 @@ fn differences_name_the_press_with_its_old_and_new_number() {
     let gone = "Count: is accepted but was not measured";
     check(accepted(0.0, ""), BTreeMap::new(), &[gone], &[]);
 }
+
+/// A newest-first list of 50 messages. `HOLDS` can add a field that refers to one.
+const MAIL: &str = r#"
+import {pattern,handler,UI,type Default,type PatternState,type PerUser} from "@commonfabric/pattern-language";
+interface Message {subject:string; body:string; sentAt:number; read:Default<boolean,false>}
+type State = {messages:Default<Message[],[]>; count:Default<number,0>; presses:PerUser<Default<number,0>>HOLDS};
+const add = handler<void,State>((_,s)=>{
+    const from = s.count;
+    for (let i = 1; i <= 100; i += 1) {
+        const n = from + i;
+        s.messages.push({subject:`Message ${n}`, body:`This is generated text number ${n}.`, sentAt:n});
+    }
+    s.count = from + 100;
+});
+const mark = handler<{message:Message},State>(({message})=>{ message.read = !message.read; });
+const hit = handler<void,State>((_,s)=>{ s.presses += 1; });
+export const Page = pattern((s:PatternState<State>)=>{
+    const marked = mark(s);
+    return {
+        add:add(s), hit:hit(s), mark:mark(s), count:s.count,
+        [UI]:<main><b>{s.presses}</b>
+            {s.messages.toSorted((a,b)=>b.sentAt-a.sentAt).slice(0,50).map(message=><p>
+                {message.subject}<button onClick={()=>marked({message})}>{message.read ? "read" : "new"}</button>
+            </p>)}</main>
+    };
+});
+"#;
+
+/// The identifiers of the rows in the one table that has `count` of them.
+fn row_ids(desk: &Desk, count: u64) -> Vec<[u8; 32]> {
+    let database = desk.database();
+    let mut tables = database
+        .prepare("SELECT m.name FROM sqlite_master m, pragma_table_info(m.name) c WHERE m.type='table' AND c.name='id'")
+        .unwrap();
+    let names: Vec<String> = tables
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    for name in names {
+        let Ok(mut query) = database.prepare(&format!("SELECT id FROM \"{name}\" ORDER BY rowid"))
+        else {
+            continue;
+        };
+        let ids: Result<Vec<[u8; 32]>, _> =
+            query.query_map([], |row| row.get(0)).unwrap().collect();
+        if let Ok(ids) = ids
+            && ids.len() as u64 == count
+        {
+            eprintln!("PROFILE rows are in {name}");
+            return ids;
+        }
+    }
+    panic!("no table with {count} rows")
+}
+
+/// Never merge this. It prints where a press on a mail page spends its time.
+#[tokio::test(flavor = "multi_thread")]
+async fn profile_a_press_on_a_mail_page() {
+    use commonfabric_core_protocol::{
+        argument::{Argument, encode_arguments},
+        describe::Type,
+    };
+    for holds in ["", "; selected:PerUser<Message|undefined>"] {
+        for size in [100, 10_000] {
+            let mut pages = Pages::install(&MAIL.replace("HOLDS", holds)).await;
+            let page = pages.app.address;
+            let add = pages.event(page, "add").await;
+            for _ in 0..size / 100 {
+                pages.send(&add, true).await;
+            }
+            let hit = pages.event(page, "hit").await;
+            let mut mark = pages.event(page, "mark").await;
+            let ids = row_ids(&pages.desk, size);
+            let described = super::cross_space_verbs::described(&mut pages.desk.owner, page).await;
+            let export = described.exports.iter().find(|e| e.name == "mark").unwrap();
+            let Some(Type::Record(fields)) = &export.event else {
+                panic!("{export:?}")
+            };
+            let Type::Reference(relation) = fields[0].ty else {
+                panic!("{export:?}")
+            };
+            let message = Argument::Row(relation, ids[ids.len() - 10]);
+            mark.arguments = encode_arguments(&[(fields[0].id, message)].into()).unwrap();
+            pages.open(0).await;
+            for round in 0..4 {
+                for (name, event) in [("hit", &hit), ("mark", &mark)] {
+                    eprintln!(
+                        "PROFILE == {size} rows, holds {:?}, {name} {round}",
+                        !holds.is_empty()
+                    );
+                    let from = std::time::Instant::now();
+                    pages.press(event).await;
+                    eprintln!("PROFILE press took {:?}", from.elapsed());
+                }
+            }
+            let sampled = Command::new("sample")
+                .args([&std::process::id().to_string(), "10", "-file"])
+                .arg(env::temp_dir().join(format!("mark-{size}-{}.txt", !holds.is_empty())))
+                .spawn();
+            let from = std::time::Instant::now();
+            let mut presses = 0;
+            eprintln!("PROFILE quiet");
+            while from.elapsed() < Duration::from_secs(12) {
+                pages.press(&mark).await;
+                presses += 1;
+            }
+            eprintln!(
+                "PROFILE {presses} marks, {:?} each",
+                from.elapsed() / presses
+            );
+            if let Ok(mut child) = sampled {
+                child.wait().unwrap();
+            }
+            drop((pages.tab, pages.others));
+            pages.desk.server.stop().await;
+        }
+    }
+}
