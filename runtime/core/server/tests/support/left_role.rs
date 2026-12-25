@@ -20,6 +20,8 @@ type State = {
     rolePushed: Default<{name: Confidential<string, Role>}[], []>;
     roleSent: Confidential<Default<{name: string}[], []>, Role>;
     copied: Confidential<Default<{name: string}[], []>, Either>;
+    plain: Confidential<Default<{name: string}[], []>, Role>;
+    roleCopied: Confidential<Default<{name: string}[], []>, Role>;
 };
 const push = handler<void, State>((_, s) => {
     s.pushed.push({name: "the value"});
@@ -31,11 +33,17 @@ const send = handler<{text: Confidential<string, Either>}, State>(({text}, s) =>
 const sendRole = handler<{text: Confidential<string, Role>}, State>(({text}, s) => {
     s.roleSent.push({name: text});
 });
+const sendPlain = handler<{text: string}, State>(({text}, s) => {
+    s.plain.push({name: text});
+});
 const copy = handler<void, State>((_, s) => {
-    for (const row of s.rolePushed) s.copied.push({name: "copy of " + row.name});
+    for (const row of s.rolePushed) {
+        s.copied.push({name: "copy of " + row.name});
+        s.roleCopied.push({name: "copy of " + row.name});
+    }
 });
 export const Page = pattern((s: PatternState<State>) => ({
-    push: push(s), send: send(s), sendRole: sendRole(s), copy: copy(s),
+    push: push(s), send: send(s), sendRole: sendRole(s), sendPlain: sendPlain(s), copy: copy(s),
     shown: s.CASE.map(row => row.name).join(" "),
     [UI]: <div>{s.CASE.map(row => <p>{row.name}</p>)}</div>
 }));
@@ -90,6 +98,8 @@ async fn who_reads_after_the_people_of_a_role_change() {
         ("rolePushed", "constant from a handler, team"),
         ("roleSent", "event states its readers, team"),
         ("copied", "computed copy of a value for the team, in a list for me or team"),
+        ("plain", "event states no readers, in a list for the team"),
+        ("roleCopied", "computed copy of a value for the team, in a list for the team"),
     ];
     let mut apps = vec![];
     for (n, (list, name)) in cases.into_iter().enumerate() {
@@ -110,6 +120,7 @@ async fn who_reads_after_the_people_of_a_role_change() {
         call(&mut ana, app, "send", Some("the value"), n + 3).await;
         call(&mut ana, app, "sendRole", Some("the value"), n + 4).await;
         call(&mut ana, app, "copy", None, n + 5).await;
+        call(&mut ana, app, "sendPlain", Some("the value"), n + 6).await;
         apps.push((name, app, page, n));
     }
     let steps: [(&str, Option<&[u8]>, bool); 4] = [
