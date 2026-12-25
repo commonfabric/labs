@@ -286,9 +286,17 @@ impl Read<'_> {
         Ok(false)
     }
 
+    /// The batch of the last change to `relation`. A commit without a list of
+    /// its rows makes the space load its image again, which counts as a change
+    /// to each relation.
+    fn revision(&self, plan: &ExecutablePlan, relation: RelationId) -> u64 {
+        let changed = self.revisions.get(&key(plan, relation)).copied();
+        changed.unwrap_or(0).max(self.host.loaded)
+    }
+
     fn positions(&self, plan: &ExecutablePlan, demand: &Demand, view: ViewId) -> Positions {
         let pos = self.root.positions();
-        let revision = |r| self.revisions.get(&key(plan, r)).copied().unwrap_or(0);
+        let revision = |r| self.revision(plan, r);
         let inputs = demand::dependencies(plan, plan.views[&view].inputs.iter().cloned())
             .iter()
             .map(|input| {
@@ -344,9 +352,9 @@ impl Read<'_> {
                 .extend(self.positions(plan, demand, view).inputs);
         }
         for relation in demand.released_relations() {
-            let revision = self.revisions.get(&key(plan, relation)).copied();
+            let revision = self.revision(plan, relation);
             page.inputs
-                .insert(ViewInput::Relation { relation }, revision.unwrap_or(0));
+                .insert(ViewInput::Relation { relation }, revision);
         }
         page
     }
