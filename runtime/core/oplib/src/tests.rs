@@ -520,6 +520,286 @@ fn searches_by_code_unit_and_respects_boundaries_for_overlapping_matches() {
     assert_eq!(paired.ends_with(&unpaired, None, &mut fuel), Ok(true));
 }
 
+/// The results are those of a JavaScript engine for texts with accents, emoji
+/// and joined emoji, also at positions inside an emoji.
+#[test]
+fn reads_by_position_match_javascript() {
+    let texts = cases(include_str!("../vectors/position.json"));
+    let fuel = &mut Fuel::new(u64::MAX);
+    let mut count = 0;
+    for case in &texts {
+        let value = text(&case["inputs"][0]);
+        for read in case["output"].as_array().unwrap() {
+            let read = read.as_array().unwrap();
+            let part = || text(&read[1]);
+            let at = |place: usize| number(&read[place]);
+            let one = |found: Option<Text>| found.map_or_else(undefined, text_out);
+            let place = |found: Option<usize>| number_out(found.map_or(-1.0, |at| at as f64));
+            let found = match read[0].as_str().unwrap() {
+                "index" => one(value.index(at(1), fuel).unwrap()),
+                "at" => one(value.at(at(1), fuel).unwrap()),
+                "charAt" => text_out(value.char_at(at(1), fuel).unwrap()),
+                "charCodeAt" => {
+                    let unit = value.char_code_at(at(1), fuel).unwrap();
+                    number_out(unit.map_or(f64::NAN, f64::from))
+                }
+                "codePointAt" => {
+                    let point = value.code_point_at(at(1), fuel).unwrap();
+                    point.map_or_else(undefined, |point| number_out(point.into()))
+                }
+                "slice" => text_out(value.slice(at(1), Some(at(2)), fuel).unwrap()),
+                "substring" => text_out(value.substring(at(1), Some(at(2)), fuel).unwrap()),
+                "indexOf" => place(value.index_of(&part(), at(2), fuel).unwrap()),
+                "lastIndexOf" => place(value.last_index_of(&part(), Some(at(2)), fuel).unwrap()),
+                "startsWith" => json!(value.starts_with(&part(), at(2), fuel).unwrap()),
+                "endsWith" => json!(value.ends_with(&part(), Some(at(2)), fuel).unwrap()),
+                name => panic!("unexpected read {name}"),
+            };
+            assert_eq!(found, *read.last().unwrap(), "{read:?} of {value:?}");
+            count += 1;
+        }
+    }
+    assert_eq!(count, 4 * 10 * 11);
+}
+
+/// Texts of several blocks: ASCII, accents, pairs, and surrogates without a
+/// partner, each also at the end of a block.
+fn long_texts() -> Vec<Vec<u16>> {
+    let units = |text: &str| text.encode_utf16().collect::<Vec<_>>();
+    let mut texts = vec![
+        Vec::new(),
+        units("word"),
+        units(&"0123456789".repeat(40)),
+        units(&"año €uro ".repeat(40)),
+        units(&"x\u{1f600}é".repeat(60)),
+        [&[0xdc01, 0x61, 0xd801, 0x62, 0xd83d, 0xde00, 0xd800][..]; 40].concat(),
+    ];
+    for filler in 124..132 {
+        let mut text = vec![0x61; filler];
+        text.extend(units("\u{1f600}€é"));
+        text.extend([0x62; 130]);
+        text.extend(units("\u{1f600}"));
+        texts.push(text);
+    }
+    texts
+}
+
+#[test]
+fn a_read_by_position_equals_a_read_of_the_code_units() {
+    let fuel = &mut Fuel::new(u64::MAX);
+    for units in long_texts() {
+        let text = Text::from_utf16(&units);
+        let len = units.len();
+        assert_eq!(text.length(fuel), Ok(len));
+        assert_eq!(text.to_utf16(), units);
+        assert_eq!(Text::from_index_key(text.index_key()), Ok(text.clone()));
+        let one = |unit: Option<&u16>| unit.map(|&unit| Text::from_utf16(&[unit]));
+        for at in 0..len + 2 {
+            let (index, unit) = (at as f64, units.get(at));
+            assert_eq!(text.index(index, fuel), Ok(one(unit)));
+            assert_eq!(text.at(index, fuel), Ok(one(unit)));
+            assert_eq!(text.char_code_at(index + 0.5, fuel), Ok(unit.copied()));
+            assert_eq!(
+                text.char_at(index, fuel),
+                Ok(one(unit).unwrap_or("".into()))
+            );
+            let last = (1..=len).contains(&at).then(|| &units[len - at]);
+            assert_eq!(
+                text.at(-index, fuel),
+                Ok(one(if at == 0 { units.first() } else { last }))
+            );
+            let point = units.get(at..).and_then(|rest| {
+                let point = char::decode_utf16(rest.iter().copied()).next()?;
+                Some(point.map_or_else(|unit| unit.unpaired_surrogate().into(), u32::from))
+            });
+            assert_eq!(text.code_point_at(index, fuel), Ok(point));
+        }
+        for from in (0..=len).step_by(3) {
+            for to in [from, from + 1, from + 2, from + 5, from + 131, len] {
+                let (start, end) = (from as f64, Some(to as f64));
+                let part = Text::from_utf16(&units[from..to.clamp(from, len)]);
+                assert_eq!(text.slice(start, end, fuel), Ok(part.clone()));
+                assert_eq!(text.substring(to as f64, Some(start), fuel), Ok(part));
+            }
+            let end = Text::from_utf16(&units[len - from..]);
+            if from != 0 {
+                assert_eq!(text.slice(-(from as f64), None, fuel), Ok(end));
+            }
+        }
+        for from in [-1.0, f64::NAN, 0.5, len as f64, f64::INFINITY] {
+            assert_eq!(text.index(from, fuel), Ok(None));
+        }
+    }
+}
+
+#[test]
+fn a_search_equals_a_search_of_the_code_units() {
+    let fuel = &mut Fuel::new(u64::MAX);
+    for units in long_texts() {
+        let text = Text::from_utf16(&units);
+        let len = units.len();
+        let mut needles = vec![
+            vec![],
+            vec![0xde00],
+            vec![0xd83d],
+            vec![0x7a],
+            vec![0x61; 90],
+        ];
+        for at in (0..len).step_by(37) {
+            for size in [1, 2, 3, 140] {
+                needles.push(units[at..len.min(at + size)].to_vec());
+            }
+        }
+        for needle in needles {
+            let part = Text::from_utf16(&needle);
+            let matches = |at: usize| units[at..].starts_with(&needle);
+            for from in (0..=len).step_by(11).chain([len, len + 9]) {
+                let start = from.min(len);
+                let position = from as f64;
+                assert_eq!(
+                    text.index_of(&part, position, fuel),
+                    Ok((start..=len).find(|&at| matches(at)))
+                );
+                assert_eq!(
+                    text.last_index_of(&part, Some(position), fuel),
+                    Ok((0..=start).rev().find(|&at| matches(at)))
+                );
+                assert_eq!(text.starts_with(&part, position, fuel), Ok(matches(start)));
+                assert_eq!(
+                    text.ends_with(&part, Some(position), fuel),
+                    Ok(units[..start].ends_with(&needle))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_join_equals_a_join_of_the_code_units() {
+    let texts = long_texts();
+    for left in &texts {
+        for right in &texts {
+            let parts = [left, right, left].map(|units| Text::from_utf16(units));
+            assert_eq!(
+                Text::join(&parts.each_ref(), &mut Fuel::new(1_000)),
+                Ok(Text::from_utf16(&[&left[..], right, left].concat()))
+            );
+        }
+    }
+}
+
+#[test]
+fn a_text_operation_charges_for_the_part_that_it_reads() {
+    let cost = |run: &dyn Fn(&mut Fuel)| {
+        let mut fuel = Fuel::new(1 << 40);
+        run(&mut fuel);
+        let used = (1 << 40) - fuel.remaining();
+        // The same work succeeds with exactly that fuel.
+        run(&mut Fuel::new(used));
+        used
+    };
+    let needle = Text::from("needle");
+    for (letter, position) in [("a", 1), ("é", 4), ("\u{1f600}", 4)] {
+        for size in [1_000, 100_000] {
+            let text = Text::from(format!("{}needle", letter.repeat(size)).as_str());
+            let len = text.units();
+            let end = (len - 6) as f64;
+            assert_eq!(cost(&|fuel| assert_eq!(text.length(fuel), Ok(len))), 1);
+            for at in [0.0, end / 2.0, end] {
+                assert_eq!(
+                    cost(&|fuel| _ = text.index(at.floor(), fuel).unwrap()),
+                    position
+                );
+                assert_eq!(
+                    cost(&|fuel| _ = text.char_code_at(at, fuel).unwrap()),
+                    position
+                );
+                assert_eq!(
+                    cost(&|fuel| _ = text.slice(at, Some(at + 9.0), fuel).unwrap()),
+                    position
+                );
+                assert_eq!(
+                    cost(&|fuel| _ = text.starts_with(&needle, at, fuel).unwrap()),
+                    position
+                );
+            }
+            // A search pays for the distance to the match, in either direction.
+            let near = |fuel: &mut Fuel| text.index_of(&needle, end - 2.0, fuel);
+            assert_eq!(
+                cost(&|fuel| assert_eq!(near(fuel), Ok(Some(len - 6)))),
+                position + 1
+            );
+            let bytes = text.index_key().len() as u64;
+            assert_eq!(
+                cost(&|fuel| assert_eq!(text.index_of(&needle, 0.0, fuel), Ok(Some(len - 6)))),
+                position + bytes / 8
+            );
+            assert_eq!(
+                cost(&|fuel| assert_eq!(
+                    text.last_index_of(&needle, None, fuel),
+                    Ok(Some(len - 6))
+                )),
+                position
+            );
+            assert_eq!(
+                text.index_of(
+                    &Text::from("none"),
+                    0.0,
+                    &mut Fuel::new(position + bytes / 8 - 1)
+                ),
+                Err(Fault::Fuel)
+            );
+            assert_eq!(
+                cost(&|fuel| _ = text.concat(&needle, fuel).unwrap()),
+                1 + (bytes + 6) / 64
+            );
+            // A copy and a comparison pay for their own length.
+            let body = bytes - 6;
+            assert_eq!(
+                cost(&|fuel| _ = text.slice(0.0, Some(end), fuel).unwrap()),
+                position + body / 64
+            );
+            let whole = Text::from(letter.repeat(size).as_str());
+            assert_eq!(
+                cost(&|fuel| assert_eq!(text.starts_with(&whole, 0.0, fuel), Ok(true))),
+                position + body / 64
+            );
+            assert_eq!(
+                cost(&|fuel| assert_eq!(whole.index_of(&text, 0.0, fuel), Ok(None))),
+                position + bytes / 8 + body / 8
+            );
+            // Backward, the distance counts from the end.
+            let first = Text::from(format!("needle{}", letter.repeat(size)).as_str());
+            let backward = |fuel: &mut Fuel| first.last_index_of(&needle, None, fuel);
+            let distance = position + bytes / 8;
+            assert_eq!(
+                cost(&|fuel| assert_eq!(backward(fuel), Ok(Some(0)))),
+                distance
+            );
+            assert_eq!(backward(&mut Fuel::new(distance - 1)), Err(Fault::Fuel));
+            // Half of a pair can be anywhere, so the search reads the text.
+            let half = Text::from_utf16(&[0xde01]);
+            assert_eq!(
+                cost(&|fuel| assert_eq!(text.index_of(&half, 0.0, fuel), Ok(None))),
+                position + bytes
+            );
+        }
+    }
+    // A joined text has the limit of any value, and a longer one costs nothing
+    // but its charge.
+    let half = Text::from("é".repeat(crate::text::MAX_STRING_UNITS / 2).as_str());
+    let fuel = &mut Fuel::new(1 << 20);
+    assert!(
+        Text::join(&[&half, &half], fuel)
+            .unwrap()
+            .fits_value_limit()
+    );
+    assert_eq!(
+        Text::join(&[&half, &half, &needle], fuel),
+        Err(Fault::Range)
+    );
+}
+
 #[cfg(all(feature = "search", any(not(feature = "browser"), feature = "server")))]
 #[test]
 fn search_arithmetic_and_tokens_match_shared_reference_vectors() {
