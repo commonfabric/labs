@@ -679,7 +679,9 @@ impl Projected<'_> {
                     fallback.insert(r);
                     continue;
                 }
-                s.projection_admitted(k, &owner, |id| {
+                let fields = &self.plan.relations[&r].fields;
+                let reads = |id| fields.contains_key(&FieldId(id));
+                s.projection_admitted(k, &owner, reads, |id| {
                     classes.borrow_mut().insert(id);
                     true
                 })?;
@@ -1711,7 +1713,7 @@ mod tests {
         let labels = LabelStore::default();
         let mut policy = BrowserPolicy {
             position: labels.position(),
-            floors: [(id, integrity_floor(&integrity, "reader")?)].into(),
+            floors: [(id, integrity_floor(&integrity, "reader").unwrap())].into(),
             ..Default::default()
         };
         source.policies.insert(
