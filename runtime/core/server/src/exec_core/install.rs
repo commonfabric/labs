@@ -756,16 +756,17 @@ impl BrowserBindings {
     }
 
     /// Rebind only consumers of changed rows. Published snapshots keep their
-    /// previous selection until the new head is ready for all readers.
+    /// previous selection until the new head is ready for all readers. Returns
+    /// the consumers whose roles have other people now.
     pub(super) fn refresh_references(
         &mut self,
         store: &Store,
         labels: &mut LabelStore,
         worlds: &mut Worlds,
         report: &BatchReport,
-    ) -> HostResult<()> {
+    ) -> HostResult<BTreeSet<[u8; 32]>> {
         if self.reference_consumers.is_empty() {
-            return Ok(());
+            return Ok(BTreeSet::new());
         }
         let owners = report
             .changed
@@ -774,6 +775,7 @@ impl BrowserBindings {
             .flatten()
             .copied()
             .collect::<BTreeSet<_>>();
+        let mut changed = BTreeSet::new();
         for owner in owners {
             let state = self
                 .installations
@@ -797,7 +799,11 @@ impl BrowserBindings {
                 .installed
                 .verified();
             directory.present = store.read(|s| directory.people(s, &plan))?;
+            let people = directory.roles.clone();
             let inputs = directory.configure(&plan, Some(labels));
+            if directory.roles != people {
+                changed.insert(owner);
+            }
             for (input, _) in directory.external() {
                 if let Some(field) = inputs.get(input).or_else(|| state.inputs.get(input)) {
                     self.revisions.insert(
@@ -811,6 +817,44 @@ impl BrowserBindings {
             }
             state.inputs = inputs;
             worlds.invalidate_instance(owner);
+        }
+        Ok(changed)
+    }
+
+    /// Stores the labels that the policies of `instances` have for every reader,
+    /// so that an open page can go on with the people of today.
+    pub(super) fn register_roles(
+        &self,
+        sequencer: &mut Sequencer<'_>,
+        labels: &mut LabelStore,
+        instances: &BTreeSet<[u8; 32]>,
+    ) -> HostResult<()> {
+        let mut missing = vec![];
+        for instance in instances {
+            let Some(directory) = &self.installations[instance].selection.directory else {
+                continue;
+            };
+            let asset = self.assets.root(directory.plan);
+            let plan = asset.ok_or("Missing directory asset")?.installed.verified();
+            for &principal in &self.principals {
+                for def in plan.policies.values() {
+                    // The step that binds the policies refuses one without readers.
+                    let Ok(label) = audience(def, &subject(principal), &directory.roles) else {
+                        continue;
+                    };
+                    let shape = FactoredLabel::new(label.clone(), vec![])?;
+                    if labels.find_class(&shape).is_none() {
+                        missing.push(label);
+                    }
+                }
+            }
+        }
+        if !missing.is_empty() {
+            sequencer.write_labels(labels, |tx| {
+                missing
+                    .into_iter()
+                    .try_for_each(|label| tx.intern_class(label).map(drop))
+            })?;
         }
         Ok(())
     }
