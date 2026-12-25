@@ -805,7 +805,10 @@ ends.
   attributes are its inputs. Applied inside a `map`, it is applied per row,
   with its own state and its own handlers, and its state follows the row
   through a reorder
-  ([Data model](05-data-model.md#state-owned-by-a-row)).
+  ([Data model](05-data-model.md#state-owned-by-a-row)). An input whose type
+  includes `undefined` may be left out. The sub-pattern then reads
+  `undefined`, also where the input requires integrity (LABEL-92), because
+  no value is given that could need evidence.
 - **LANG-55.** An element name that resolves to none of a known component,
   a pattern, a pattern reference (LANG-89), and a member of a collection
   of instances (LANG-84) is a compile error.
