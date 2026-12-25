@@ -163,5 +163,3 @@ async fn an_owned_field_of_the_root_leaves_a_branch_usable() {
     let (desk, root) = Desk::rooted(OWNED).await;
     keeps_an_owned_field(desk, root).await;
 }
-
-/// TEMPORARY
