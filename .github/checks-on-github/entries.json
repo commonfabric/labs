@@ -78,6 +78,21 @@
   },
   {
     "pulls": [
+      11279
+    ],
+    "kinds": [
+      "previous deployment",
+      "rust 1/3",
+      "rust 2/3",
+      "rust 3/3"
+    ],
+    "previous": [
+      "57846c0882",
+      "89ba795313"
+    ]
+  },
+  {
+    "pulls": [
       11166
     ],
     "kinds": [
