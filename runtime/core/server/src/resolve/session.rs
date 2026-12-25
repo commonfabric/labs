@@ -10,7 +10,7 @@ use commonfabric_core_abi::{
     Core,
     resolve::{Kind, Resolved},
 };
-use commonfabric_core_exec::{Datum, Reference, RowKey, Value};
+use commonfabric_core_exec::{Datum, Reference, RowKey, Value, World, client};
 use commonfabric_core_identity::sha256;
 use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_kernel::LabelDictionary;
@@ -239,12 +239,13 @@ impl Delivered {
                 .any(|(_, view)| view.contains(id))
     }
 
-    /// Whether every identifier `value` names was sent to the session.
-    fn known(&self, space: Identifier, value: &Datum) -> bool {
-        let check = |v| self.known(space, v);
+    /// Whether every identifier `value` names was sent to the session, or
+    /// belongs to one of the `own` rows of the tab that the event states.
+    fn known(&self, space: Identifier, value: &Datum, own: &BTreeSet<RowKey>) -> bool {
+        let check = |v| self.known(space, v, own);
         match &*value.value {
             Value::Reference(Reference::Row(row) | Reference::Field { row, .. }) => {
-                self.contains(space, *row.id.as_bytes())
+                own.contains(row) || self.contains(space, *row.id.as_bytes())
             }
             Value::Reference(Reference::ExternalInstance(target)) => {
                 target.0 != space && self.contains(target.0, *target.1.as_bytes())
@@ -352,16 +353,21 @@ impl SessionIds {
             return false;
         }
         let label = LabelDictionary::new().public();
-        let Some(inputs) = commonfabric_core_abi::Core::session_inputs(
-            &event.session_values,
-            &label,
-            &Default::default(),
-        ) else {
+        let Some(tab) = Core::tab_values(&event.session_values, &label, &Default::default()) else {
             return false;
         };
-        if !inputs
-            .iter()
-            .all(|((row, _), v)| table.contains(space, *row.id.as_bytes()) && table.known(space, v))
+        let own = tab.lists.iter().flat_map(|(&relation, rows)| {
+            rows.iter().map(move |row| RowKey {
+                relation,
+                id: row.id,
+            })
+        });
+        let own: BTreeSet<_> = own.collect();
+        let mut listed = tab.lists.values().flatten().flat_map(|r| r.fields.values());
+        if !listed.all(|value| table.known(space, value, &own))
+            || !tab.fields.iter().all(|((row, _), value)| {
+                table.contains(space, *row.id.as_bytes()) && table.known(space, value, &own)
+            })
         {
             return false;
         }
@@ -369,7 +375,7 @@ impl SessionIds {
             return true;
         }
         Core::pending_arguments(&event.arguments, &label)
-            .is_some_and(|args| table.known(space, &args))
+            .is_some_and(|args| table.known(space, &args, &own))
     }
 }
 
@@ -382,6 +388,36 @@ pub(crate) fn valid_principals(value: &Datum) -> bool {
             .is_some(),
         _ => value.children().all(valid_principals),
     }
+}
+
+/// Checks the tab's values that came with an event against the plan of its
+/// handler (CLIENT-53).
+pub(crate) fn valid_tab_values(
+    plan: &ExecutablePlan,
+    handler: &HandlerDef,
+    policy: &client::BrowserPolicy,
+    world: &World,
+    values: &client::TabValues,
+) -> bool {
+    let declared = client::session_reads(plan, handler, policy);
+    let listed = values.lists.values().flatten();
+    listed
+        .flat_map(|row| row.fields.values())
+        .chain(values.fields.values())
+        .all(valid_principals)
+        && client::tab_lists::valid_lists(plan, handler, policy, &values.lists)
+        && values.fields.iter().all(|((row, field), value)| {
+            let slot = FieldUse {
+                relation: row.relation,
+                field: *field,
+            };
+            declared.contains(&slot)
+                && world
+                    .inputs
+                    .values()
+                    .any(|(key, of)| key == row && of == field)
+                && client::valid_input(plan, &plan.relations[&row.relation].fields[field].ty, value)
+        })
 }
 
 pub(crate) fn checked_event_arguments(bytes: &[u8]) -> Result<Datum, ReasonClass> {
@@ -1175,11 +1211,14 @@ mod visibility_tests {
             handler: HandlerId(1),
             target: None,
             causes: Default::default(),
-            session_values: [(
-                (key, FieldId(1)),
-                Datum::new(Value::Text("draft".into()), LabelDictionary::new().public()),
-            )]
-            .into(),
+            session_values: client::TabValues {
+                fields: [(
+                    (key, FieldId(1)),
+                    Datum::new(Value::Text("draft".into()), LabelDictionary::new().public()),
+                )]
+                .into(),
+                ..Default::default()
+            },
             created_at: 0.,
             owning_row: None,
             provenance: Default::default(),

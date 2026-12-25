@@ -2674,7 +2674,7 @@ export const Form = pattern((s:PatternState<Fields>,{utcDay})=>({
             dependencies: vec![],
         };
         let field = FieldId(lock.fields[&relation].active[name]);
-        event.session_values.insert(
+        event.session_values.fields.insert(
             (key.clone(), field),
             Datum::new(Value::Text(name.into()), LabelDictionary::new().public()),
         );
