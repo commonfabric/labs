@@ -210,6 +210,16 @@ pub(crate) trait Traced: Sized {
     fn tr(self) -> Self;
 }
 
+impl<T> Traced for Option<T> {
+    #[track_caller]
+    fn tr(self) -> Self {
+        if self.is_none() {
+            eprintln!("TRACE none at {}", std::panic::Location::caller());
+        }
+        self
+    }
+}
+
 impl<T, E: std::fmt::Debug> Traced for Result<T, E> {
     #[track_caller]
     fn tr(self) -> Self {
