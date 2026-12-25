@@ -12339,6 +12339,79 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
         })
     }
 
+    /// A person has the texts of two instances open, on a page that the engine
+    /// serves and on one that the directory serves. Another person removes one
+    /// of the instances, and nothing else is written.
+    #[test]
+    fn an_editor_ends_when_another_person_removes_its_instance() -> HostResult<()> {
+        let source = conditional_editor("<cf-code-editor $value={s.a}/>", "Private", true);
+        for mounted in [false, true] {
+            with_editor_page(
+                &source,
+                |shared, turn, [(owner, inbox), (other, others)], page| {
+                    let live = turn.slot.live.as_mut().unwrap();
+                    let shown = if mounted {
+                        install_with_event(live, owner, DIRECTORY_MEMBER_VIEW, 34)?.0
+                    } else {
+                        page.instance
+                    };
+                    let removed = another_card(live, owner, &page, 35)?;
+                    let kept = another_card(live, owner, &page, 36)?;
+                    let plan = live.instance_plan(owner, shown, None).unwrap();
+                    let space = live.instance;
+                    let root = crate::http::root_view(&plan.plan).unwrap().0;
+                    open_view(shared, turn, owner, inbox, shown, root, 1)?;
+                    open_view(shared, turn, other, others, shown, root, 1)?;
+                    let [ended, open] =
+                        [&removed, &kept].map(|card| placed_editors(turn.id, card, 1)[0].clone());
+                    for editor in [&ended, &open] {
+                        let text =
+                            ask_editor(shared, turn, other, others, editor, Action::Snapshot)?;
+                        assert!(matches!(text, Update::Snapshot { version: 0, .. }));
+                    }
+                    let mut updates = || {
+                        let mut updates = vec![];
+                        while let Ok(packet) = others.try_recv() {
+                            let deliveries = Delivery::decode(&packet.0).into_iter().flatten();
+                            updates.extend(deliveries.map(|d| (d.editor, d.update)));
+                        }
+                        updates
+                    };
+
+                    owner.ids.lock().unwrap().sent(turn.id, removed.instance);
+                    let remove = crate::protocol::EventMessage {
+                        instance: space.to_vec(),
+                        handler: SpaceVerbId::Remove as u32,
+                        arguments: commonfabric_core_abi::space::arguments(
+                            &[(1, call::Value::Bytes(removed.instance.to_vec()))].into(),
+                        )
+                        .unwrap(),
+                        ..setter_message(41, "")
+                    };
+                    assert!(send_event(shared, turn, owner, inbox, remove)?);
+                    assert_eq!(updates(), [(ended, Update::Closed(End::Withheld))]);
+
+                    // The other text stays open and gets the next change.
+                    let typed = (51, "first");
+                    assert!(type_into(shared, turn, owner, inbox, &kept, &open, typed)?);
+                    let change = commonfabric_core_ir::collaborative::Change {
+                        from: 0,
+                        to: 0,
+                        insert: "first".encode_utf16().collect(),
+                    };
+                    let edit = Update::Edit {
+                        version: 1,
+                        event: None,
+                        changes: vec![change],
+                    };
+                    assert_eq!(updates(), [(open, edit)]);
+                    Ok(())
+                },
+            )?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn a_page_that_closes_takes_its_caret_from_the_other_pages() -> HostResult<()> {
         let source = conditional_editor("<cf-code-editor $value={s.a}/>", "Private", true);
