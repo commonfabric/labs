@@ -2,8 +2,8 @@
 
 import { button, control, test } from "@commonfabric/pattern-language/test";
 
-import Counter from "../counter/main.tsx";
-import CounterList from "./main.tsx";
+import CounterList from "./list.tsx";
+import Counter from "./main.tsx";
 
 export const currentValues = test("the list follows each counter", (t) => {
   const ann = t.owner("Ann");

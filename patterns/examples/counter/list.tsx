@@ -21,7 +21,7 @@ import {
 // deno-lint-ignore ban-types -- A step sends an empty event.
 type Step = {};
 
-/** What the list uses of a counter, such as `../counter/main.tsx`. */
+/** What the list uses of a counter, such as `./main.tsx`. */
 type CounterRef = InstanceRef<{
   value: number;
   increment: Verb<Step>;

@@ -262,7 +262,7 @@
     },
     {
       "name": "many-spaces",
-      "entry": "examples/counter-list/main.tsx",
+      "entry": "examples/counter/list.tsx",
       "sources": {
         "spaces": 20,
         "entry": "examples/counter/main.tsx",
