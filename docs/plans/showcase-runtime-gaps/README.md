@@ -39,7 +39,7 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 32 | A page that got too large says so, and can be repaired | SIDE-167 | fix session "pages" | | ☐ | | | ☐ | ☐ | not for the builder; that session takes it after its current repair |
 | 34 | The shell does not write the address before the content |  | Showcase confirmer | `claude/late-address-write` | ☐ | | | ☐ | ☐ | building: written and tested, the gain is being measured |
 | 35 | Socket, key storage and worker start at once |  |  | | ☐ | | | ☐ | ☐ | not started; with labs#11134 |
-| 36 | Old history is trimmed after the answer |  | Showcase builder | | ☐ | | | ☐ | ☐ | claimed; starts while items 6, 7 and 33 wait for builds |
+| 36 | Old history is trimmed after the answer |  | Showcase builder | `claude/showcase-trim-later` | ☐ | #11330 | | ☐ | ☐ | building: draft pull request, CI is its first Rust build |
 | 37 | A plan from an older compiler is compiled again |  | session "updates-server-recompile" | | ☐ | | | ☐ | ☐ | after #11237; the owner first counts which compiler changes save work |
 | 38 | The rows of a short list go to the page |  | session "incremental-views" | | ☐ | | | ☐ | ☐ | being examined; step 1 of the plan in #11304; the largest effect on presses; waits for the ruling of REPLICA-10 |
 | 39 | A verb that a parent passes in can be predicted |  |  | | ☐ | | | ☐ | ☐ | not started; part of step 2 of #11304 |
