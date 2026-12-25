@@ -640,7 +640,7 @@ pub fn update_rows(
         if class == 0 {
             Ok(public.clone())
         } else {
-            classes.get(&class).cloned().ok_or(Refusal::Refused)
+            classes.get(&class).cloned().ok_or_else(|| crate::traced())
         }
     };
     for confirmed in rows {
@@ -971,13 +971,13 @@ pub(super) fn decode(
             },
             S::Ref(id),
         ) => {
-            let relation = *references.get(&id).ok_or(Refusal::Refused)?;
+            let relation = *references.get(&id).ok_or_else(|| crate::traced())?;
             if plan
                 .relations
                 .get(&relation)
                 .is_none_or(|def| def.row_type != *row_type)
             {
-                return Err(Refusal::Refused);
+                return Err(crate::traced());
             }
             Value::Reference(Reference::Row(RowKey {
                 relation,
@@ -994,15 +994,15 @@ pub(super) fn decode(
             let (RefKind::Writable { field, row_type } | RefKind::FieldRef { field, row_type }) =
                 kind
             else {
-                return Err(Refusal::Refused);
+                return Err(crate::traced());
             };
-            let relation = *references.get(&id).ok_or(Refusal::Refused)?;
+            let relation = *references.get(&id).ok_or_else(|| crate::traced())?;
             if plan
                 .relations
                 .get(&relation)
                 .is_none_or(|def| def.row_type != *row_type)
             {
-                return Err(Refusal::Refused);
+                return Err(crate::traced());
             }
             Value::Reference(Reference::Field {
                 row: RowKey {

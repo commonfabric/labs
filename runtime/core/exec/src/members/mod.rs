@@ -62,12 +62,12 @@ impl Member {
         write: bool,
     ) -> Result<crate::runtime::collaborative::Address, Refusal> {
         if self.plan != provider.hash() {
-            return Err(Refusal::Refused);
+            return Err(crate::traced());
         }
         let input = reader
             .member_text(interface, field, provider, write)
-            .map_err(|_| Refusal::Refused)?;
-        world.inputs.get(&input).cloned().ok_or(Refusal::Refused)
+            .map_err(|_| crate::traced())?;
+        world.inputs.get(&input).cloned().ok_or_else(|| crate::traced())
     }
 
     /// Resolves an admitted send against the host's current instance binding.
@@ -88,13 +88,13 @@ impl Member {
             || !matches!(&*target.value, crate::Value::Reference(crate::Reference::Handle(id)) if *id == self.instance)
             || send.destination != Destination::Member(*interface, *verb)
         {
-            return Err(Refusal::Refused);
+            return Err(crate::traced());
         }
         let handler = reader
             .member_verb(*interface, *verb, provider)
-            .map_err(|_| Refusal::Refused)?;
-        let sent = Arguments::required(reader, *interface, *verb).ok_or(Refusal::Refused)?;
-        let received = Arguments::received(provider, handler).ok_or(Refusal::Refused)?;
+            .map_err(|_| crate::traced())?;
+        let sent = Arguments::required(reader, *interface, *verb).ok_or_else(|| crate::traced())?;
+        let received = Arguments::received(provider, handler).ok_or_else(|| crate::traced())?;
         let mut argument = member_argument(provider, sent, received, event)?;
         let selection = crate::cfc::join(labels, &send.label, &target.label)?;
         argument.label = crate::cfc::join(labels, &selection, &event.label)?;

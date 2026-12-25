@@ -455,7 +455,7 @@ impl Read<'_, '_> {
                     0 => None,
                     class => {
                         let next = source.classes.label(class, self.labels);
-                        Some(next.ok_or(Refusal::Refused)?)
+                        Some(next.ok_or_else(|| crate::traced())?)
                     }
                 };
                 let declared = field.map(|field| {
@@ -464,13 +464,13 @@ impl Read<'_, '_> {
                 });
                 for next in stored.iter().chain(&declared) {
                     let joined = self.labels.join_ids(&label, next);
-                    label = joined.map_err(|_| Refusal::Refused)?;
+                    label = joined.map_err(|_| crate::traced())?;
                 }
             }
             if self
                 .labels
                 .can_access_id(self.evaluator.session.clearance(), &label)
-                .map_err(|_| Refusal::Refused)?
+                .map_err(|_| crate::traced())?
             {
                 readable.insert(class, label);
             }
@@ -494,7 +494,7 @@ impl Read<'_, '_> {
             Err(fts::SearchError::NeedsRebuild) if page.is_some() => return Ok(None),
             Err(fts::SearchError::NeedsRebuild) => return scan(self),
             Err(fts::SearchError::Operation(op)) => return Err(search::fault(op)),
-            Err(_) => return Err(Refusal::Refused),
+            Err(_) => return Err(crate::traced()),
         };
         for key in &failed {
             let held = source.snapshot.text_presence(site.index, key);
@@ -511,7 +511,7 @@ impl Read<'_, '_> {
             let held = source.snapshot.text_presence(site.index, key);
             let held = held.map_err(|_| Refusal::Missing)?;
             for (class, _) in &held {
-                self.observe(readable.get(class).ok_or(Refusal::Refused)?)?;
+                self.observe(readable.get(class).ok_or_else(|| crate::traced())?)?;
             }
             if let Some(parameter) = parameter.filter(|_| !held.is_empty()) {
                 self.observe(&parameter.label)?;
@@ -566,7 +566,7 @@ impl Read<'_, '_> {
                 }
                 Ok(texts)
             })
-            .map_err(|_| Refusal::Refused)?;
+            .map_err(|_| crate::traced())?;
         Ok(Some(Prepared {
             query: id,
             site: site.clone(),
@@ -620,7 +620,7 @@ impl Read<'_, '_> {
                     .world
                     .rows
                     .get(&key)
-                    .ok_or(Refusal::Refused)?;
+                    .ok_or_else(|| crate::traced())?;
                 self.scan_row(
                     &key,
                     row,

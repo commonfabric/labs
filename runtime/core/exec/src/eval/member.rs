@@ -140,7 +140,7 @@ impl FailedRead {
             let label = label.unwrap_or_else(|| labels.public());
             labels
                 .join_ids(&label, audience)
-                .map_err(|_| Refusal::Refused)
+                .map_err(|_| crate::traced())
         });
         Self::after(self.refusal, read)
     }
@@ -243,7 +243,7 @@ fn join(
     a: &TimedLabel,
     b: &TimedLabel,
 ) -> Result<TimedLabel, Refusal> {
-    labels.join_ids(a, b).map_err(|_| Refusal::Refused)
+    labels.join_ids(a, b).map_err(|_| crate::traced())
 }
 
 /// Whether the reader gets a new value, with fields selected from this one. Of a
@@ -276,7 +276,7 @@ fn read(
 }
 
 fn read_label(value: &Datum, labels: &mut LabelDictionary) -> Result<TimedLabel, Refusal> {
-    value.joined_label(labels).map_err(|_| Refusal::Refused)
+    value.joined_label(labels).map_err(|_| crate::traced())
 }
 
 fn translate(
@@ -359,7 +359,7 @@ fn translate(
     };
     let label = labels
         .without_authorship(&value.label)
-        .map_err(|_| Refusal::Refused)?;
+        .map_err(|_| crate::traced())?;
     Ok(Datum::new(data, label))
 }
 
@@ -423,7 +423,7 @@ fn window_result(
         .and_then(|()| selection.finish(shape, window.is_some(), floor, labels));
     result.map_err(|refusal| {
         let label = join_nested_labels(selection.membership, &selection.values, labels);
-        let label = label.map_err(|_| Refusal::Refused);
+        let label = label.map_err(|_| crate::traced());
         let label = label.and_then(|label| match floor {
             Some(floor) => join(labels, &label, floor),
             None => Ok(label),
@@ -739,7 +739,7 @@ impl QuerySource {
                         .filter(|_| reader.isolated && refusal != Refusal::Limit);
                     // A query without a label failed to join one.
                     let label = failed.as_ref().map(|value| value.label.clone());
-                    let label = label.or(observed).ok_or(Refusal::Refused);
+                    let label = label.or(observed).ok_or_else(|| crate::traced());
                     let label = label.and_then(|label| match floor {
                         Some(floor) => join(dictionary, &label, floor),
                         None => Ok(label),

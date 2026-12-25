@@ -197,7 +197,7 @@ impl WindowRead<'_> {
             let (class, stream) = &mut streams[i];
             let (key, cursor, row) = stream.next().expect("heap holds stream heads");
             if row.visibility.get(&self.index) != Some(class) {
-                return Err(Refusal::Refused);
+                return Err(crate::traced());
             }
             if row.expiry.is_none_or(|t| t >= self.now) {
                 if skipped < self.offset {
@@ -260,7 +260,7 @@ impl WindowRead<'_> {
         };
         let Selection { rows, cursor, end } = self.merge(source, classes)?;
         if rows.iter().any(|row| row.partition != partition) {
-            return Err(Refusal::Refused);
+            return Err(crate::traced());
         }
         let mut interests = vec![];
         let mut ranges = vec![];
@@ -574,16 +574,16 @@ impl Evaluator<'_> {
                 .map_err(|_| Refusal::InvalidInput)?,
         };
         for class in &nonempty {
-            let label = access.classes.get(class).ok_or(Refusal::Refused)?;
+            let label = access.classes.get(class).ok_or_else(|| crate::traced())?;
             if !labels
                 .can_access_id(self.session.clearance(), label)
-                .map_err(|_| Refusal::Refused)?
+                .map_err(|_| crate::traced())?
             {
-                return Err(Refusal::Refused);
+                return Err(crate::traced());
             }
             observation = labels
                 .join_ids(&observation, label)
-                .map_err(|_| Refusal::Refused)?;
+                .map_err(|_| crate::traced())?;
         }
         let mut read = WindowRead::new(
             Index::Declared(index.0),

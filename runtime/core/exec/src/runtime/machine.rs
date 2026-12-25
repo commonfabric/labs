@@ -500,15 +500,15 @@ pub(crate) fn execute(
         Ok(value) => Ok(value),
         // Nothing in the function could go on without the failed value.
         Err(failure) if vm.isolated && failure.reason().is_some() => {
-            let label = vm.operation_label().map_err(|_| crate::Refusal::Refused)?;
-            vm.observe(&label).map_err(|_| crate::Refusal::Refused)?;
-            let reason = failure.reason().ok_or(crate::Refusal::Refused)?;
+            let label = vm.operation_label().map_err(|_| crate::traced())?;
+            vm.observe(&label).map_err(|_| crate::traced())?;
+            let reason = failure.reason().ok_or_else(|| crate::traced())?;
             Ok(Datum::new(Value::Reason(reason), label))
         }
         Err(Failure(cause)) => {
             let (fault, bound) = match *cause {
                 FailureKind::Policy | FailureKind::Unavailable => {
-                    return Err(crate::Refusal::Refused);
+                    return Err(crate::traced());
                 }
                 FailureKind::Run(RunFault::FuelExhausted) => {
                     (RunFault::FuelExhausted, Some((Limit::Fuel, budget)))
@@ -521,8 +521,8 @@ pub(crate) fn execute(
                 FailureKind::Bound(limit, value) => (RunFault::ResourceLimit, Some((limit, value))),
             };
             vm.overlay.staged.clear();
-            let label = vm.operation_label().map_err(|_| crate::Refusal::Refused)?;
-            vm.observe(&label).map_err(|_| crate::Refusal::Refused)?;
+            let label = vm.operation_label().map_err(|_| crate::traced())?;
+            vm.observe(&label).map_err(|_| crate::traced())?;
             reached = bound;
             Err(FaultObservation { fault, label })
         }

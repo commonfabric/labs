@@ -42,7 +42,7 @@ fn require_available(input: &Datum, labels: &mut LabelDictionary) -> Result<(), 
         .map_err(crate::availability::TraversalError::refusal)?
         .is_some()
     {
-        return Err(Refusal::Refused);
+        return Err(crate::traced());
     }
     Ok(())
 }
@@ -418,19 +418,19 @@ impl<'a> Evaluator<'a> {
                 .policies
                 .and_then(|labels| labels.get(policy))
                 .cloned()
-                .ok_or(Refusal::Refused),
+                .ok_or_else(|| crate::traced()),
             LabelExpr::Field { field } => self
                 .world
                 .field_labels
                 .get(&(field.relation, field.field))
                 .cloned()
-                .ok_or(Refusal::Refused),
+                .ok_or_else(|| crate::traced()),
             LabelExpr::Existence { relation } => self
                 .world
                 .existence
                 .get(relation)
                 .cloned()
-                .ok_or(Refusal::Refused),
+                .ok_or_else(|| crate::traced()),
             LabelExpr::Context { value } => match value {
                 ContextValue::Principal | ContextValue::SessionKey => {
                     Ok(self.session.principal_label())
@@ -441,16 +441,16 @@ impl<'a> Evaluator<'a> {
                     .context
                     .get(value)
                     .map(|value| value.label.clone())
-                    .ok_or(Refusal::Refused),
+                    .ok_or_else(|| crate::traced()),
             },
             LabelExpr::Param { parameter } => {
-                let query = query.ok_or(Refusal::Refused)?;
-                let definition = self.plan().queries.get(&query).ok_or(Refusal::Refused)?;
+                let query = query.ok_or_else(|| crate::traced())?;
+                let definition = self.plan().queries.get(&query).ok_or_else(|| crate::traced())?;
                 let mut caller = args.iter();
                 for param in &definition.parameters {
                     let value = self.parameter_value(query, param, &mut caller, labels)?;
                     if param.id == *parameter {
-                        return value.map(|value| value.label).ok_or(Refusal::Refused);
+                        return value.map(|value| value.label).ok_or_else(|| crate::traced());
                     }
                 }
                 Err(Refusal::Refused)
@@ -478,15 +478,15 @@ impl<'a> Evaluator<'a> {
     ) -> Result<(), Refusal> {
         for guard in guards {
             if !self.in_scope(&guard.row) {
-                return Err(Refusal::Refused);
+                return Err(crate::traced());
             }
-            let seen = versions.get(&guard.row).ok_or(Refusal::Refused)?;
+            let seen = versions.get(&guard.row).ok_or_else(|| crate::traced())?;
             if !labels
                 .can_access_id(self.session.clearance(), &seen.label)
-                .map_err(|_| Refusal::Refused)?
+                .map_err(|_| crate::traced())?
                 || seen.version != guard.expected
             {
-                return Err(Refusal::Refused);
+                return Err(crate::traced());
             }
         }
         Ok(())
@@ -517,7 +517,7 @@ impl<'a> Evaluator<'a> {
     ) -> Result<Run, Refusal> {
         let run = self.predict_handler(handler, args, ingress, labels, budget)?;
         if run.result.is_err() {
-            return Err(Refusal::Refused);
+            return Err(crate::traced());
         }
         Ok(run)
     }
@@ -559,7 +559,7 @@ impl<'a> Evaluator<'a> {
             .keys()
             .any(|param| self.world.reasons.contains_key(param))
         {
-            return Err(Refusal::Refused);
+            return Err(crate::traced());
         }
         if let Some(policy) = definition
             .exported_verb
@@ -572,7 +572,7 @@ impl<'a> Evaluator<'a> {
                 .ok_or_else(|| cfc::Cause::Policy.refused())?;
             if !labels
                 .can_access_id(self.session.clearance(), label)
-                .map_err(|_| Refusal::Refused)?
+                .map_err(|_| crate::traced())?
             {
                 return Err(cfc::Cause::Policy.refused());
             }
@@ -591,10 +591,10 @@ impl<'a> Evaluator<'a> {
             };
             for (field, policy) in floors {
                 let value = fields.get_mut(&field.0).ok_or(Refusal::InvalidInput)?;
-                let floor = self.world.policies.get(policy).ok_or(Refusal::Refused)?;
+                let floor = self.world.policies.get(policy).ok_or_else(|| crate::traced())?;
                 value.label = labels
                     .declare(&value.label, floor)
-                    .map_err(|_| Refusal::Refused)?;
+                    .map_err(|_| crate::traced())?;
             }
         }
         let mut world = self.world.clone();
@@ -662,11 +662,11 @@ impl<'a> Evaluator<'a> {
         }
         if let Some(source) = shared {
             self.record_reuse(source);
-            let result = run.result.as_ref().map_err(|_| Refusal::Refused)?;
+            let result = run.result.as_ref().map_err(|_| crate::traced())?;
             if !crate::cfc::readable(result, self.session.clearance(), labels)
-                .map_err(|_| Refusal::Refused)?
+                .map_err(|_| crate::traced())?
             {
-                return Err(Refusal::Refused);
+                return Err(crate::traced());
             }
         } else {
             crate::cfc::event_admitted(&run, self.session.clearance(), labels)?;
@@ -735,7 +735,7 @@ impl<'a> Evaluator<'a> {
             .get(function.0 as usize)
             .ok_or(Refusal::Missing)?;
         if definition.kind != FunctionKind::Pure {
-            return Err(Refusal::Refused);
+            return Err(crate::traced());
         }
         let contextual;
         let world = if definition.effects.context.is_empty() {
@@ -834,12 +834,12 @@ impl<'a> Evaluator<'a> {
         let Some((row, field)) = self.world.inputs.get(&id) else {
             #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
             if def.wish.is_some() {
-                return self.wish(id, labels).map_err(|_| Refusal::Refused);
+                return self.wish(id, labels).map_err(|_| crate::traced());
             }
             return self.constant(def.default.ok_or(Refusal::Missing)?, labels);
         };
         if !self.in_scope(row) {
-            return Err(Refusal::Refused);
+            return Err(crate::traced());
         }
         let data = self.world.rows.get(row);
         let mut binding = cfc::row_membership(self.world, row, labels)?;
@@ -888,7 +888,7 @@ impl<'a> Evaluator<'a> {
             .world
             .field_labels
             .get(&(row.relation, *field))
-            .ok_or(Refusal::Refused)?;
+            .ok_or_else(|| crate::traced())?;
         let value = data.fields.get(field);
         let value = self
             .session_inputs

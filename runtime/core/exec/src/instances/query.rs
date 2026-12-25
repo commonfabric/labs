@@ -136,9 +136,9 @@ impl RangeSource<'_> {
             }
             let argument = parameters.get(id).ok_or(Refusal::InvalidInput)?;
             if !cfc::readable(argument, self.session.clearance(), labels)
-                .map_err(|_| Refusal::Refused)?
+                .map_err(|_| crate::traced())?
             {
-                return Err(Refusal::Refused);
+                return Err(crate::traced());
             }
             let mut pending = vec![argument];
             while let Some(part) = pending.pop() {
@@ -152,9 +152,9 @@ impl RangeSource<'_> {
         }
         if !labels
             .can_access_id(self.session.clearance(), &existence)
-            .map_err(|_| Refusal::Refused)?
+            .map_err(|_| crate::traced())?
         {
-            return Err(Refusal::Refused);
+            return Err(crate::traced());
         }
         let mut read = WindowRead::new(self.index, self.limit as usize);
         read.now = self.session.event_time();
@@ -215,9 +215,9 @@ impl RangeSource<'_> {
             }
             let record = Datum::new(Value::Record(projected), label);
             if !cfc::readable(&record, self.session.clearance(), labels)
-                .map_err(|_| Refusal::Refused)?
+                .map_err(|_| crate::traced())?
             {
-                return Err(Refusal::Refused);
+                return Err(crate::traced());
             }
             rows.push(OutputRow {
                 id: key.id,
@@ -238,5 +238,5 @@ fn join(
     a: &TimedLabel,
     b: &TimedLabel,
 ) -> Result<TimedLabel, Refusal> {
-    labels.join_ids(a, b).map_err(|_| Refusal::Refused)
+    labels.join_ids(a, b).map_err(|_| crate::traced())
 }

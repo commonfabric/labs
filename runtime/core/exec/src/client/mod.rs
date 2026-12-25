@@ -490,7 +490,7 @@ impl BrowserCore {
         if id == 0 || (self.classes.len() >= MAX_ROWS && !self.classes.contains_key(&id)) {
             return Err(Refusal::Limit);
         }
-        let label = self.labels.intern(label).map_err(|_| Refusal::Refused)?;
+        let label = self.labels.intern(label).map_err(|_| crate::traced())?;
         if self
             .classes
             .get(&id)
@@ -567,7 +567,7 @@ impl BrowserCore {
             return Ok(false);
         };
         if current.principal != first.session.principal {
-            return Err(Refusal::Refused);
+            return Err(crate::traced());
         }
         if current.id == first.session.id {
             if self.session_id_pending {
@@ -790,7 +790,7 @@ impl BrowserCore {
             .get(&first.subscription.id)
             .is_some_and(|old| !first.policy.succeeds(&old.policy))
         {
-            return Err(Refusal::Refused);
+            return Err(crate::traced());
         }
         if self
             .snapshots
@@ -961,7 +961,7 @@ impl BrowserCore {
             }
             let policy = delta.policy.as_ref().unwrap_or(&snapshot.policy);
             if !policy.succeeds(&snapshot.policy) {
-                return Err(Refusal::Refused);
+                return Err(crate::traced());
             }
             let (deadlines, classes) = self.snapshot_labels(
                 &refresh.index,
@@ -1398,7 +1398,7 @@ impl BrowserCore {
         };
         if preview && (self.painted != Some((self.last_sequence, time)) || !self.staged.is_empty())
         {
-            return Err(Refusal::Refused);
+            return Err(crate::traced());
         }
         let outdated = || Submission {
             render: RenderBatch {
@@ -1462,7 +1462,7 @@ impl BrowserCore {
                     match current {
                         // The arguments come from the row that the page showed.
                         Some(current) => child.world = current.world,
-                        None if expired => return Err(Refusal::Refused),
+                        None if expired => return Err(crate::traced()),
                         None => return publish(outdated()),
                     }
                 }
@@ -1497,13 +1497,13 @@ impl BrowserCore {
                 render::event_binding(&definition.root, &mut (gesture.binding as usize))
                     .ok_or(Refusal::Missing)?;
             if event_type != &gesture.event_type {
-                return Err(Refusal::Refused);
+                return Err(crate::traced());
             }
             (binding, None)
         };
         let reviewed = matches!(binding.target, EventBindingTarget::Reviewed { .. });
         if preview && !reviewed {
-            return Err(Refusal::Refused);
+            return Err(crate::traced());
         }
         if reviewed && (self.overtaken(id, made) || self.snapshots[&id].needs_paint) {
             return publish(outdated());
@@ -1556,7 +1556,7 @@ impl BrowserCore {
                 &verified.handlers[&handler],
                 &self.labels.public(),
             )
-            .map_err(|_| Refusal::Refused)?;
+            .map_err(|_| crate::traced())?;
         }
         let mut evaluator = Evaluator::new(
             &verified, &world, &session, &identity, &bindings, &authority,
@@ -1570,7 +1570,7 @@ impl BrowserCore {
                 .iter()
                 .any(|(key, end)| *key == row.id && (*end < 0 || (*end as u64) < policy.time))
         }) {
-            return Err(Refusal::Refused);
+            return Err(crate::traced());
         }
         let mut observed = crate::runtime::Observations::default();
         let fields = prediction::arguments(
@@ -1605,7 +1605,7 @@ impl BrowserCore {
         };
         let target = if let Some(id) = remote {
             if session_local {
-                return Err(Refusal::Refused);
+                return Err(crate::traced());
             }
             Target::Handler(id, Vec::new())
         } else {
@@ -1636,7 +1636,7 @@ impl BrowserCore {
             self.labels.public(),
         )];
         crate::eval::types::check(verified.executable(), binding.argument_row_type, &args[0])
-            .map_err(|_| Refusal::Refused)?;
+            .map_err(|_| crate::traced())?;
         let next_event = self.last_event.checked_add(1).ok_or(Refusal::Limit)?;
         let ordinal = u64::from(next_event);
         // Cores sharing a session count gestures independently. The host
@@ -1684,7 +1684,7 @@ impl BrowserCore {
             args.extend_from_slice(captures);
             evaluator
                 .check_arguments(def.function, &args)
-                .map_err(|_| Refusal::Refused)?;
+                .map_err(|_| crate::traced())?;
             let writes_session = writes_session(&verified, def, &world);
             if binding.prediction != Prediction::ConfirmedOnly
                 || !session_fields.is_empty()
@@ -1744,7 +1744,7 @@ impl BrowserCore {
         }
         let event = if session_local {
             if !edits.iter().all(|entry| entry.is_session(&verified)) {
-                return Err(Refusal::Refused);
+                return Err(crate::traced());
             }
             let same_projection = |s: &&Snapshot| {
                 s.request.plan == plan
@@ -2160,7 +2160,7 @@ impl BrowserCore {
             .as_ref()
             .is_some_and(|session| session.id != id)
         {
-            return Err(Refusal::Refused);
+            return Err(crate::traced());
         }
         let mut batch = RenderBatch::default();
         for sub in std::mem::take(&mut self.snapshots).into_keys() {
@@ -2189,7 +2189,7 @@ impl BrowserCore {
         snapshot.policy.mounts = mounts;
         let high = self.watermarks[&snapshot.request.space];
         if high.grants > policy.position.grants || high.policy > policy.position.policy {
-            return Err(Refusal::Refused);
+            return Err(crate::traced());
         }
         policy.position = MemoPosition {
             policy: self.last_sequence,
@@ -2197,7 +2197,7 @@ impl BrowserCore {
         };
         self.labels
             .advance_positions(policy.position)
-            .map_err(|_| Refusal::Refused)?;
+            .map_err(|_| crate::traced())?;
         Ok(policy)
     }
 
@@ -2704,7 +2704,7 @@ impl BrowserCore {
                 .or_else(|| self.classes.get(id))
             {
                 pinned.insert(*id, label.clone());
-                let shape = self.labels.resolve(label).map_err(|_| Refusal::Refused)?;
+                let shape = self.labels.resolve(label).map_err(|_| crate::traced())?;
                 result.include(shape.confidentiality());
             }
         }

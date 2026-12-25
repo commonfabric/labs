@@ -6,7 +6,7 @@ use commonfabric_core_kernel::{ExchangeRule, ModulePolicy, Operation, PolicyRef}
 fn text(value: &ir::Text) -> Result<String, Refusal> {
     std::str::from_utf8(value.index_key())
         .map(str::to_owned)
-        .map_err(|_| Refusal::Refused)
+        .map_err(|_| crate::traced())
 }
 
 pub(super) fn reference(
@@ -14,20 +14,20 @@ pub(super) fn reference(
     atom: &ir::PolicyAtom,
     space: Option<[u8; 32]>,
 ) -> Result<Atom, Refusal> {
-    let (module, symbol, digest) = atom.module_reference().ok_or(Refusal::Refused)?;
+    let (module, symbol, digest) = atom.module_reference().ok_or_else(|| crate::traced())?;
     let record = plan
         .interface
         .module_policies
         .get(digest)
-        .ok_or(Refusal::Refused)?;
+        .ok_or_else(|| crate::traced())?;
     if &record.module != module || &record.symbol != symbol {
-        return Err(Refusal::Refused);
+        return Err(crate::traced());
     }
     Ok(Atom::ModulePolicy(Box::new(PolicyRef {
         module: *module,
         symbol: text(symbol)?,
         digest: *digest,
-        space: space.ok_or(Refusal::Refused)?,
+        space: space.ok_or_else(|| crate::traced())?,
     })))
 }
 
@@ -38,7 +38,7 @@ pub fn records(
     let mut records = vec![];
     for (digest, policy) in &plan.interface.module_policies {
         if policy.digest() != Some(*digest) {
-            return Err(Refusal::Refused);
+            return Err(crate::traced());
         }
         let mut rules: Vec<_> = policy.rules.iter().collect();
         ir::stable_sort_by(&mut rules, |a, b| a.name.cmp(&b.name));
@@ -69,7 +69,7 @@ pub fn records(
                 module: policy.module,
                 symbol: text(&policy.symbol)?,
                 digest: *digest,
-                space: space.ok_or(Refusal::Refused)?,
+                space: space.ok_or_else(|| crate::traced())?,
             },
             rules: bound,
         });
@@ -81,9 +81,9 @@ impl crate::client::BrowserPolicy {
     /// Binds a decoded delivery to its authenticated subscription. A frame
     /// inherits the space, but its membership evidence replaces the old role.
     pub(crate) fn bind_space(&mut self, space: &[u8], viewer: &str) -> Result<(), Refusal> {
-        let space = space.try_into().map_err(|_| Refusal::Refused)?;
+        let space = space.try_into().map_err(|_| crate::traced())?;
         if let Some(bound) = self.policy_space {
-            return (bound == space).then_some(()).ok_or(Refusal::Refused);
+            return (bound == space).then_some(()).ok_or_else(|| crate::traced());
         }
         self.policy_space = Some(space);
         if let Some(fact) = reader_fact(space, viewer, self.viewer_role) {

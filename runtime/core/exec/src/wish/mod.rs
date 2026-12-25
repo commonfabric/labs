@@ -424,23 +424,23 @@ impl Evaluator<'_> {
         id: InputId,
         labels: &mut LabelDictionary,
     ) -> Result<QueryOutput, Refusal> {
-        let (shape, output) = self.offer(id, labels).map_err(|_| Refusal::Refused)?;
+        let (shape, output) = self.offer(id, labels).map_err(|_| crate::traced())?;
         if shape.field.is_some() {
             return Err(Refusal::InvalidInput);
         }
         let existence = Datum::new(Value::Undefined, output.existence.clone());
         if !cfc::readable(&existence, self.session.clearance(), labels).unwrap_or(false) {
-            return Err(Refusal::Refused);
+            return Err(crate::traced());
         }
         self.wish_integrity(
             self.plan.inputs[&id].requires_integrity,
             std::iter::once(&output.existence).chain(output.rows.iter().map(|r| &r.record.label)),
             labels,
         )
-        .map_err(|_| Refusal::Refused)?;
+        .map_err(|_| crate::traced())?;
         for row in &output.rows {
             if !cfc::readable(&row.record, self.session.clearance(), labels).unwrap_or(false) {
-                return Err(Refusal::Refused);
+                return Err(crate::traced());
             }
         }
         Ok(output)

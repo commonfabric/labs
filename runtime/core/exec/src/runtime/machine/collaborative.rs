@@ -310,7 +310,7 @@ impl Evaluator<'_> {
         self.text_run(input, mapped, labels)?
             .changes
             .pop()
-            .ok_or(crate::Refusal::Refused)
+            .ok_or_else(|| crate::traced())
     }
 
     /// Returns the checked write with its observations for a directory commit.
@@ -338,7 +338,7 @@ impl Evaluator<'_> {
         self.admit_direct(input, value, ExecutionOrigin::Setter(input), labels)?
             .changes
             .pop()
-            .ok_or(crate::Refusal::Refused)
+            .ok_or_else(|| crate::traced())
     }
 
     fn admit_direct(
@@ -361,10 +361,10 @@ impl Evaluator<'_> {
         let clearance = self.session.clearance();
         crate::cfc::event_admitted(&run, clearance, labels)?;
         let [entry] = run.changes.as_slice() else {
-            return Err(crate::Refusal::Refused);
+            return Err(crate::traced());
         };
         let crate::runtime::Destination::Field(relation, _) = entry.destination else {
-            return Err(crate::Refusal::Refused);
+            return Err(crate::traced());
         };
         crate::cfc::check_roles(
             self.plan(),

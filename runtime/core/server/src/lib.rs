@@ -1,5 +1,6 @@
 //! Authenticated transport and fair scheduling for a compiled-row core.
 
+#![allow(unused_imports)]
 #![forbid(unsafe_code)]
 
 pub mod plans;

@@ -34,7 +34,7 @@ impl Shares {
         Ok(Self {
             shared: shared.clone(),
             rows: vec![0],
-            readers: [(readers.map_err(|_| Refusal::Refused)?, 0)].into(),
+            readers: [(readers.map_err(|_| crate::traced())?, 0)].into(),
             labels: BTreeMap::new(),
         })
     }
@@ -52,7 +52,7 @@ impl Shares {
                 let label = cfc::observe(labels, &self.shared, existence)?;
                 let next = self.readers.len();
                 let readers = labels.readers(label.class_id());
-                let group = self.readers.entry(readers.map_err(|_| Refusal::Refused)?);
+                let group = self.readers.entry(readers.map_err(|_| crate::traced())?);
                 let group = *group.or_insert(next);
                 self.labels.insert(existence.class_id(), group);
                 self.rows.resize(self.readers.len(), 0);

@@ -2904,11 +2904,11 @@ impl Execution<'_> {
                 let label = dictionary
                     .intern(
                         super::bindings::portable(
-                            super::cursor::resolved_class(&classes, id).ok_or(Refusal::Refused)?,
+                            super::cursor::resolved_class(&classes, id).ok_or_else(|| commonfabric_core_exec::traced())?,
                         )
-                        .ok_or(Refusal::Refused)?,
+                        .ok_or_else(|| commonfabric_core_exec::traced())?,
                     )
-                    .map_err(|_| Refusal::Refused)?;
+                    .map_err(|_| commonfabric_core_exec::traced())?;
                 result.labels.push(label.clone());
                 mapped.insert(id, label);
             }
@@ -2940,7 +2940,7 @@ impl Execution<'_> {
                     .map_err(|_| Refusal::InvalidInput)?;
                 for row in rows {
                     if row.visibility.get(&index) != Some(&class) {
-                        return Err(Refusal::Refused);
+                        return Err(commonfabric_core_exec::traced());
                     }
                     for &id in row
                         .field_labels
@@ -2950,10 +2950,10 @@ impl Execution<'_> {
                         if let std::collections::btree_map::Entry::Vacant(slot) = mapped.entry(id) {
                             let label = super::bindings::portable(
                                 super::cursor::resolved_class(&classes, id)
-                                    .ok_or(Refusal::Refused)?,
+                                    .ok_or_else(|| commonfabric_core_exec::traced())?,
                             )
-                            .ok_or(Refusal::Refused)?;
-                            slot.insert(dictionary.intern(label).map_err(|_| Refusal::Refused)?);
+                            .ok_or_else(|| commonfabric_core_exec::traced())?;
+                            slot.insert(dictionary.intern(label).map_err(|_| commonfabric_core_exec::traced())?);
                         }
                     }
                     selected.push(client::ConfirmedRow {

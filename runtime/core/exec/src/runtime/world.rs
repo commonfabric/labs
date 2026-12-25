@@ -834,7 +834,7 @@ impl World {
         for part in [&row.existence, declared, &value.label] {
             label = labels
                 .join_ids(&label, part)
-                .map_err(|_| crate::Refusal::Refused)?;
+                .map_err(|_| crate::traced())?;
         }
         Ok(Some(label))
     }

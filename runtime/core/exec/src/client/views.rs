@@ -123,9 +123,9 @@ pub struct Undrawn {
 pub type Edit = commonfabric_core_store::schema::projection::Edit<Field>;
 
 pub(super) fn portable(labels: &LabelDictionary, label: &TimedLabel) -> Result<Label, Refusal> {
-    let shape = labels.resolve(label).map_err(|_| Refusal::Refused)?;
+    let shape = labels.resolve(label).map_err(|_| crate::traced())?;
     if !shape.exchange_units().is_empty() {
-        return Err(Refusal::Refused);
+        return Err(crate::traced());
     }
     Ok(Label {
         confidentiality: shape.confidentiality().to_vec(),
@@ -248,7 +248,7 @@ impl Field {
             let ([label], None) = (self.labels.as_slice(), &self.value) else {
                 return Err(Refusal::InvalidInput);
             };
-            let label = labels.intern(label.clone()).map_err(|_| Refusal::Refused)?;
+            let label = labels.intern(label.clone()).map_err(|_| crate::traced())?;
             return Ok(Datum::new(Value::Reason(reason), label));
         }
         let optional = matches!(plan.types[ty.ty.0 as usize], TypeDef::Optional { .. });
@@ -266,7 +266,7 @@ impl Field {
             let [label] = self.labels.as_slice() else {
                 return Err(Refusal::InvalidInput);
             };
-            let label = labels.intern(label.clone()).map_err(|_| Refusal::Refused)?;
+            let label = labels.intern(label.clone()).map_err(|_| crate::traced())?;
             let use_id = SubPlanUseId(u32::from_le_bytes(
                 bytes
                     .as_slice()
@@ -304,7 +304,7 @@ impl Field {
         ) -> Result<(), Refusal> {
             value.label = labels
                 .intern(classes.next().ok_or(Refusal::InvalidInput)?.clone())
-                .map_err(|_| Refusal::Refused)?;
+                .map_err(|_| crate::traced())?;
             match Rc::make_mut(&mut value.value) {
                 Value::Some(child) | Value::Union { payload: child, .. } => {
                     visit(child, classes, labels)?
@@ -550,14 +550,14 @@ fn pack_output(
         let floor = evaluator.view_label(&view.label, view.query, &[], labels)?;
         labels
             .join_ids(&output.existence, &floor)
-            .map_err(|_| Refusal::Refused)?
+            .map_err(|_| crate::traced())?
     } else {
         output.existence.clone()
     };
     for clearance in [evaluator.session.clearance(), display] {
         if !labels
             .can_access_id(clearance, &existence)
-            .map_err(|_| Refusal::Refused)?
+            .map_err(|_| crate::traced())?
         {
             return Err(crate::cfc::Cause::Clearance.refused());
         }
@@ -606,7 +606,7 @@ fn pack_output(
             for clearance in [evaluator.session.clearance(), display] {
                 if !labels
                     .can_access_id(clearance, &row.record.label)
-                    .map_err(|_| Refusal::Refused)?
+                    .map_err(|_| crate::traced())?
                 {
                     return Err(crate::cfc::Cause::Clearance.refused());
                 }
@@ -618,9 +618,9 @@ fn pack_output(
                 // link's children have independent display checks.
                 if (display_only.contains(&FieldId(id)) && *datum.value == Value::Undefined)
                     || !crate::cfc::readable(datum, evaluator.session.clearance(), labels)
-                        .map_err(|_| Refusal::Refused)?
+                        .map_err(|_| crate::traced())?
                     || !crate::cfc::readable(datum, display, labels)
-                        .map_err(|_| Refusal::Refused)?
+                        .map_err(|_| crate::traced())?
                 {
                     if !display_only.contains(&FieldId(id)) {
                         return Err(crate::cfc::Cause::Clearance.refused());
@@ -768,28 +768,28 @@ pub(super) fn support_row(
     if !evaluator.in_scope(key)
         || (selected.is_none() && plan.relations[&key.relation].scope != Scope::PerSpace)
     {
-        return Err(Refusal::Refused);
+        return Err(crate::traced());
     }
     let clearances = [evaluator.session.clearance(), display];
     let base = crate::cfc::row_membership(evaluator.world, key, labels)?;
     for c in clearances {
         if !labels
             .can_access_id(c, &base)
-            .map_err(|_| Refusal::Refused)?
+            .map_err(|_| crate::traced())?
         {
-            return Err(Refusal::Refused);
+            return Err(crate::traced());
         }
     }
-    let target = evaluator.world.rows.get(key).ok_or(Refusal::Refused)?;
+    let target = evaluator.world.rows.get(key).ok_or_else(|| crate::traced())?;
     let existence = labels
         .join_ids(&base, &target.existence)
-        .map_err(|_| Refusal::Refused)?;
+        .map_err(|_| crate::traced())?;
     for c in clearances {
         if !labels
             .can_access_id(c, &existence)
-            .map_err(|_| Refusal::Refused)?
+            .map_err(|_| crate::traced())?
         {
-            return Err(Refusal::Refused);
+            return Err(crate::traced());
         }
     }
     let mut fields = PlanTable::new();
@@ -805,7 +805,7 @@ pub(super) fn support_row(
         if plan.interface.field_scopes.contains_key(&address)
             && !evaluator.world.scoped_fields.contains(&address)
         {
-            return Err(Refusal::Refused);
+            return Err(crate::traced());
         }
         let ty = &column.ty;
         let value = crate::cfc::project_field(
@@ -816,8 +816,8 @@ pub(super) fn support_row(
             labels,
         )?;
         for c in clearances {
-            if !crate::cfc::readable(&value, c, labels).map_err(|_| Refusal::Refused)? {
-                return Err(Refusal::Refused);
+            if !crate::cfc::readable(&value, c, labels).map_err(|_| crate::traced())? {
+                return Err(crate::traced());
             }
         }
         fields.insert(field.0, Field::pack(plan, ty, &value, labels)?);
@@ -904,7 +904,7 @@ pub(super) fn restore_row(
     let relation = plan.relations.get(&key.relation).ok_or(Refusal::Missing)?;
     let existence = labels
         .intern(row.label.clone())
-        .map_err(|_| Refusal::Refused)?;
+        .map_err(|_| crate::traced())?;
     let mut fields = PlanTable::new();
     for (&id, field) in &row.fields {
         let id = FieldId(id);
@@ -914,13 +914,13 @@ pub(super) fn restore_row(
     for clearance in [sub.session.clearance(), &sub.display] {
         if !labels
             .can_access_id(clearance, &existence)
-            .map_err(|_| Refusal::Refused)?
+            .map_err(|_| crate::traced())?
         {
-            return Err(Refusal::Refused);
+            return Err(crate::traced());
         }
         for value in fields.values() {
-            if !crate::cfc::readable(value, clearance, labels).map_err(|_| Refusal::Refused)? {
-                return Err(Refusal::Refused);
+            if !crate::cfc::readable(value, clearance, labels).map_err(|_| crate::traced())? {
+                return Err(crate::traced());
             }
         }
     }
@@ -980,7 +980,7 @@ pub(super) fn restore_delta(
             rows: Vec::new(),
             existence: labels
                 .intern(rows.existence.clone())
-                .map_err(|_| Refusal::Refused)?,
+                .map_err(|_| crate::traced())?,
             cursors: Default::default(),
         };
         for (i, row) in rows.rows.iter().enumerate() {
@@ -1029,7 +1029,7 @@ pub(super) fn restore_delta(
                         key,
                         Datum::new(
                             shown,
-                            labels.intern(label.clone()).map_err(|_| Refusal::Refused)?,
+                            labels.intern(label.clone()).map_err(|_| crate::traced())?,
                         ),
                     );
                     continue;
@@ -1040,14 +1040,14 @@ pub(super) fn restore_delta(
                 {
                     let label = labels
                         .join_ids(&value.label, &inner.label)
-                        .map_err(|_| Refusal::Refused)?;
+                        .map_err(|_| crate::traced())?;
                     value = Datum::new((*inner.value).clone(), label);
                 }
                 fields.insert(key, value);
             }
             let label = labels
                 .intern(row.label.clone())
-                .map_err(|_| Refusal::Refused)?;
+                .map_err(|_| crate::traced())?;
             let record = Datum::new(Value::Record(fields), label);
             if types
                 .iter()
@@ -1948,7 +1948,7 @@ fn replace(
     if let Some(input) = copies.get(&slot) {
         let label = labels
             .join_ids(&input.label, &datum.label)
-            .map_err(|_| Refusal::Refused)?;
+            .map_err(|_| crate::traced())?;
         *datum = Datum::new((*input.value).clone(), label);
         return Ok(());
     }

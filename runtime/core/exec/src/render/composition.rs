@@ -206,13 +206,13 @@ impl Composition {
             return Err(Refusal::Missing);
         };
         if mount.plan != plan.hash() {
-            return Err(Refusal::Refused);
+            return Err(crate::traced());
         }
         let def = &plan.executable().templates[&mount.template];
         let (name, binding) =
             event_binding(&def.root, &mut (gesture.binding as usize)).ok_or(Refusal::Missing)?;
         if *name != gesture.event_type {
-            return Err(Refusal::Refused);
+            return Err(crate::traced());
         }
         Ok((key, binding, mount.row.as_ref()))
     }
@@ -378,9 +378,9 @@ impl Frame<'_> {
                     if let Some(pattern) = pattern {
                         let reference = row.ok_or(Refusal::Missing)?.field(pattern)?;
                         if !cfc::readable(reference, evaluator.session.clearance(), self.labels)
-                            .map_err(|_| Refusal::Refused)?
+                            .map_err(|_| crate::traced())?
                         {
-                            return Err(Refusal::Refused);
+                            return Err(crate::traced());
                         }
                         if reference.reason().is_some() {
                             self.clear(&address, old);
@@ -483,7 +483,7 @@ impl Frame<'_> {
                     let resolved = evaluator
                         .plan()
                         .member_view(*interface, *view, &verified)
-                        .map_err(|_| Refusal::Refused)?;
+                        .map_err(|_| crate::traced())?;
                     self.providers.insert(pair, resolved);
                     resolved
                 }
@@ -495,7 +495,7 @@ impl Frame<'_> {
                 if let SubPlanTarget::Plan { hash } = target
                     && *hash != verified.hash()
                 {
-                    return Err(Refusal::Refused);
+                    return Err(crate::traced());
                 }
                 if let SubPlanTarget::Reference { interface } =
                     evaluator.plan().sub_plans[id].target
@@ -509,7 +509,7 @@ impl Frame<'_> {
                         self.slot_error(&address, old);
                         return Ok(());
                     }
-                    return Err(Refusal::Refused);
+                    return Err(crate::traced());
                 }
                 if evaluator.plan().interface.ref_outputs.contains_key(id) {
                     let Some((view, field)) = evaluator.plan().slot_output(*id, &verified) else {
@@ -543,18 +543,18 @@ impl Frame<'_> {
                 .or_else(|| evaluator.plan().interface.provides.get(&interface))
                 .ok_or(Refusal::Missing)?;
             let (field, text) = self.snapshot.minimum(interface, instance)?;
-            let column = contract.outputs.get(&field).ok_or(Refusal::Refused)?;
+            let column = contract.outputs.get(&field).ok_or_else(|| crate::traced())?;
             let mut matches = plan.interface.provides[&interface]
                 .outputs
                 .values()
                 .filter(|f| f.name.accepts(&column.name));
-            let provided = matches.next().ok_or(Refusal::Refused)?;
+            let provided = matches.next().ok_or_else(|| crate::traced())?;
             if matches.next().is_some()
                 || plan.types[provided.ty.ty.0 as usize] != TypeDef::String
                 || evaluator.plan().types[column.ty.ty.0 as usize] != TypeDef::String
                 || !matches!(*text.value, Value::Text(_))
                 || !cfc::readable(&text, evaluator.session.clearance(), self.labels)
-                    .map_err(|_| Refusal::Refused)?
+                    .map_err(|_| crate::traced())?
                 || !cfc::sink_allowed(
                     &SinkClass::Text,
                     false,
@@ -564,7 +564,7 @@ impl Frame<'_> {
                     self.labels,
                 )?
             {
-                return Err(Refusal::Refused);
+                return Err(crate::traced());
             }
             if same.and_then(|old| old.minimum.as_ref()) != Some(&text) {
                 self.clear(&address, old);
@@ -732,9 +732,9 @@ impl Frame<'_> {
             _ => self.snapshot.reference(request, row, binding)?,
         };
         if !cfc::readable(&value, evaluator.session.clearance(), self.labels)
-            .map_err(|_| Refusal::Refused)?
+            .map_err(|_| crate::traced())?
         {
-            return Err(Refusal::Refused);
+            return Err(crate::traced());
         }
         Ok(value)
     }
@@ -769,9 +769,9 @@ impl Evaluator<'_> {
                 cfc::Cause::ChildInput.refused();
             })?;
         cfc::event_admitted(&run, self.session.clearance(), labels)?;
-        let value = run.result.map_err(|_| Refusal::Refused)?;
-        if !cfc::readable(&value, self.session.clearance(), labels).map_err(|_| Refusal::Refused)? {
-            return Err(Refusal::Refused);
+        let value = run.result.map_err(|_| crate::traced())?;
+        if !cfc::readable(&value, self.session.clearance(), labels).map_err(|_| crate::traced())? {
+            return Err(crate::traced());
         }
         Ok((value, run.fuel_used))
     }

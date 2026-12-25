@@ -874,6 +874,7 @@ impl Live {
             let worker = &self.application;
             let waiting = trail.waiting(address.space);
             if waiting.is_none() && !worker.follows(address.space) {
+                eprintln!("TRACE does not follow");
                 return ended();
             }
             if let Some(live) = waiting {
@@ -885,6 +886,7 @@ impl Live {
                 return ended();
             };
             if let Some(live) = waiting {
+                eprintln!("TRACE reads back, role {:?}", peer.access(live));
                 return self.project_provider(
                     peer,
                     host,
@@ -893,7 +895,9 @@ impl Live {
                     (address.instance, Some((live, address))),
                     (labels, dependencies),
                     trail,
-                );
+                )
+                .inspect(|r| eprintln!("TRACE read back {}", match r { Ok(_) => "well".into(), Err(e) => e.to_string() }))
+                .or_else(|| { eprintln!("TRACE read back nothing"); None });
             }
             worker
                 .remote_dependencies

@@ -29,7 +29,7 @@ pub(crate) fn sink_at(
     display: &Clearance,
     labels: &mut LabelDictionary,
 ) -> Result<bool, Refusal> {
-    if !super::readable(datum, display, labels).map_err(|_| Refusal::Refused)? {
+    if !super::readable(datum, display, labels).map_err(|_| crate::traced())? {
         return Ok(false);
     }
     let string = match &*datum.value {
@@ -68,7 +68,7 @@ pub(crate) fn sink_at(
             if (string.is_none() && !failed)
                 || !labels
                     .can_access_id(display, ceiling)
-                    .map_err(|_| Refusal::Refused)?
+                    .map_err(|_| crate::traced())?
             {
                 return Ok(false);
             }
@@ -76,7 +76,7 @@ pub(crate) fn sink_at(
                 && !failed
                 && !labels
                     .satisfies_integrity_id(floor, &datum.label)
-                    .map_err(|_| Refusal::Refused)?
+                    .map_err(|_| crate::traced())?
             {
                 return Ok(false);
             }
@@ -172,7 +172,7 @@ pub(crate) fn sink_at(
     ) -> Result<bool, Refusal> {
         if !labels
             .can_write_ids(&value.label, ceiling)
-            .map_err(|_| Refusal::Refused)?
+            .map_err(|_| crate::traced())?
         {
             return Ok(false);
         }

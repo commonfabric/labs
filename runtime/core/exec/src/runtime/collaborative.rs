@@ -150,7 +150,7 @@ impl World {
         if !matches!(*value.value, Value::Text(_))
             || cfc::readable(&value, clearance, labels) != Ok(true)
         {
-            return Err(Refusal::Refused);
+            return Err(crate::traced());
         }
         Ok(value)
     }
@@ -172,7 +172,7 @@ impl World {
             .clone();
         let text = self.text.get(source).ok_or(crate::Refusal::Missing)?;
         if !(text.floor..=text.version()).contains(&version) {
-            return Err(crate::Refusal::Refused);
+            return Err(crate::traced());
         }
         self.bind(holder, source, version, &value);
         Ok(())

@@ -56,7 +56,7 @@ impl Access<'_> {
         if definition.scope != commonfabric_core_ir::plan::Scope::PerSpace
             && self.world.partitions.get(row).map(Vec::as_slice) != Some(self.session.partition())
         {
-            return Err(Refusal::Refused);
+            return Err(crate::traced());
         }
         let ty = &definition
             .fields
@@ -77,11 +77,11 @@ impl Access<'_> {
                 .rows
                 .get(source)
                 .and_then(|r| r.fields.get(column))
-                .ok_or(Refusal::Refused)?;
+                .ok_or_else(|| crate::traced())?;
             observation = self
                 .labels
                 .join_ids(&observation, &text.label)
-                .map_err(|_| Refusal::Refused)?;
+                .map_err(|_| crate::traced())?;
         }
         for label in std::iter::once(&link.label)
             .chain(data.map(|r| &r.existence))
@@ -90,14 +90,14 @@ impl Access<'_> {
             observation = self
                 .labels
                 .join_ids(&observation, label)
-                .map_err(|_| Refusal::Refused)?;
+                .map_err(|_| crate::traced())?;
         }
         if self
             .labels
             .can_access_id(self.session.clearance(), &observation)
             != Ok(true)
         {
-            return Err(Refusal::Refused);
+            return Err(crate::traced());
         }
         let Some(data) = data else {
             return Ok((None, observation));
@@ -114,24 +114,24 @@ impl Access<'_> {
                 .plan
                 .relations
                 .get(&source.relation)
-                .ok_or(Refusal::Refused)?;
+                .ok_or_else(|| crate::traced())?;
             if relation.scope != commonfabric_core_ir::plan::Scope::PerSpace
                 && self.world.partitions.get(source).map(Vec::as_slice)
                     != Some(self.session.partition())
             {
-                return Err(Refusal::Refused);
+                return Err(crate::traced());
             }
             let membership = cfc::row_membership(self.world, source, self.labels)?;
             observation = cfc::join(self.labels, &observation, &membership)?;
-            let text = self.world.rows.get(source).ok_or(Refusal::Refused)?;
-            let source_value = text.fields.get(column).ok_or(Refusal::Refused)?;
+            let text = self.world.rows.get(source).ok_or_else(|| crate::traced())?;
+            let source_value = text.fields.get(column).ok_or_else(|| crate::traced())?;
             for label in [
                 &text.existence,
                 &source_value.label,
                 self.world
                     .field_labels
                     .get(&(source.relation, *column))
-                    .ok_or(Refusal::Refused)?,
+                    .ok_or_else(|| crate::traced())?,
             ] {
                 observation = cfc::join(self.labels, &observation, label)?;
             }
@@ -166,7 +166,7 @@ impl Access<'_> {
         let mut remaining = vec![value];
         while let Some(item) = remaining.pop() {
             if self.labels.can_write_ids(&item.label, ceiling) != Ok(true) {
-                return Err(Refusal::Refused);
+                return Err(crate::traced());
             }
             remaining.extend(item.children());
         }

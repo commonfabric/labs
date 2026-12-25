@@ -214,13 +214,15 @@ impl Worker {
             .ok()
             .and_then(|assets| assets.mounts_instances(installed.hash))
             .unwrap_or(true);
-        crate::exec_core::window::DeliveryKind::select(
+        let kind = crate::exec_core::window::DeliveryKind::select(
             &installed.plan,
             request,
             installed.plan.windows(),
             mounts_instances,
             installed.plan.parts.composed(),
-        )
+        );
+        eprintln!("TRACE delivery {kind:?}");
+        kind
     }
 
     pub(super) fn assets(

@@ -1,5 +1,6 @@
 //! Verified recomputation, event admission, subscription delivery, and browser prediction.
 
+#![allow(unused_imports)]
 #![forbid(unsafe_code)]
 
 #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
@@ -204,3 +205,11 @@ pub mod remote;
 pub mod space_instance;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod upgrade;
+
+/// TRACE
+#[track_caller]
+#[must_use]
+pub fn traced() -> Refusal {
+    eprintln!("TRACE refused at {}", std::panic::Location::caller());
+    Refusal::Refused
+}

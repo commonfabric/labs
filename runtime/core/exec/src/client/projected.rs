@@ -152,10 +152,10 @@ pub(crate) fn slot_text(
     }
     if !matches!(*text.value, Value::Text(_))
         || !crate::cfc::readable(&text, eval.session.clearance(), labels)
-            .map_err(|_| Refusal::Refused)?
+            .map_err(|_| crate::traced())?
         || !crate::cfc::sink_allowed(&SinkClass::Text, false, &text, eval.world, display, labels)?
     {
-        return Err(Refusal::Refused);
+        return Err(crate::traced());
     }
     Ok(text)
 }
@@ -338,7 +338,7 @@ fn hidden_region(
         }
     }
     if outside_window {
-        return Err(Refusal::Refused);
+        return Err(crate::traced());
     }
     Ok(false)
 }
@@ -496,12 +496,12 @@ impl Windows {
                         let Some(Binding::Column { field }) =
                             host.interface.ref_sites.get(sub_plan)
                         else {
-                            return Err(Refusal::Refused);
+                            return Err(crate::traced());
                         };
                         (Some(interface), Some(*field))
                     }
                     SubPlanTarget::Plan { hash } if hash == m.plan => (None, None),
-                    _ => return Err(Refusal::Refused),
+                    _ => return Err(crate::traced()),
                 },
                 TemplateNode::MemberView { interface, .. } => (Some(*interface), None),
                 _ => return Err(Refusal::InvalidInput),
@@ -514,7 +514,7 @@ impl Windows {
                     !host.accepts_slot(id, &child)
                 }
             }) {
-                return Err(Refusal::Refused);
+                return Err(crate::traced());
             }
             let scalar = if let TemplateNode::Application { sub_plan, .. } = site
                 && host.interface.ref_outputs.contains_key(sub_plan)
@@ -654,7 +654,7 @@ impl Windows {
                         continue;
                     };
                     if self::member(value) != Some(m.instance) {
-                        return Err(Refusal::Refused);
+                        return Err(crate::traced());
                     }
                     ChildKey::Member {
                         interface: *interface,

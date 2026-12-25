@@ -312,7 +312,7 @@ impl<'a> RowRun<'a> {
         self.budget = self.budget.saturating_sub(run.fuel_used);
         self.reads
             .extend(run.observations.fields.keys().map(|(_, field)| *field));
-        run.result.map_err(|_| Refusal::Refused)
+        run.result.map_err(|_| crate::traced())
     }
 
     fn constant(&self, id: ConstantId) -> Result<Value, Refusal> {

@@ -135,11 +135,11 @@ impl Read<'_, '_> {
             let denied = !self
                 .labels
                 .can_access_id(clearance, &label)
-                .map_err(|_| Refusal::Refused)?
+                .map_err(|_| crate::traced())?
                 || !self
                     .labels
                     .can_access_id(display, &label)
-                    .map_err(|_| Refusal::Refused)?;
+                    .map_err(|_| crate::traced())?;
             if denied {
                 mask.scans.push(index);
             }
@@ -147,8 +147,8 @@ impl Read<'_, '_> {
         }
         let mut denied = std::collections::BTreeSet::new();
         for (id, (param, datum)) in params {
-            if !cfc::readable(datum, clearance, self.labels).map_err(|_| Refusal::Refused)?
-                || !cfc::readable(datum, display, self.labels).map_err(|_| Refusal::Refused)?
+            if !cfc::readable(datum, clearance, self.labels).map_err(|_| crate::traced())?
+                || !cfc::readable(datum, display, self.labels).map_err(|_| crate::traced())?
             {
                 denied.insert(*id);
                 // These placeholders stay within the function. The checked
@@ -175,7 +175,7 @@ impl Read<'_, '_> {
                                 id: Id::from_bytes([0; 32]),
                             }))
                         }
-                        _ => return Err(Refusal::Refused),
+                        _ => return Err(crate::traced()),
                     },
                     self.labels.public(),
                 );
@@ -188,14 +188,14 @@ impl Read<'_, '_> {
             hidden.push(match arg {
                 QueryArgument::Parameter { id } => denied.contains(id),
                 QueryArgument::Constant { .. } => false,
-                _ => return Err(Refusal::Refused),
+                _ => return Err(crate::traced()),
             });
         }
         let body = &plan.functions[function.0 as usize].body;
         self.charge(body.instructions.len())?;
         mask.fields = masked_fields(body, hidden)?;
         if mask.fields.iter().any(|id| !holes.contains(id)) {
-            return Err(Refusal::Refused);
+            return Err(crate::traced());
         }
         Ok(mask)
     }
@@ -209,7 +209,7 @@ fn masked_fields(body: &Block, mut hidden: Vec<bool>) -> Result<Vec<u32>, Refusa
         return Err(Refusal::InvalidInput);
     }
     let [prefix @ .., record, array] = body.instructions.as_slice() else {
-        return Err(Refusal::Refused);
+        return Err(crate::traced());
     };
     for instr in prefix {
         let denied = |id: &ValueId| hidden.get(id.0 as usize).copied().unwrap_or(true);
@@ -232,10 +232,10 @@ fn masked_fields(body: &Block, mut hidden: Vec<bool>) -> Result<Vec<u32>, Refusa
             | Convert { value, .. }
             | ArrayLen { array: value }
             | Not { value } => denied(value),
-            _ => return Err(Refusal::Refused),
+            _ => return Err(crate::traced()),
         };
         if instr.result.is_none() {
-            return Err(Refusal::Refused);
+            return Err(crate::traced());
         }
         hidden.push(affected);
     }

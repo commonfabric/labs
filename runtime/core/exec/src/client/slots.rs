@@ -398,7 +398,7 @@ fn member_text(
             for source in [existence, &value.label] {
                 text.label = labels
                     .join_ids(source, &text.label)
-                    .map_err(|_| Refusal::Refused)?;
+                    .map_err(|_| crate::traced())?;
             }
             minimum.push(((*interface, *id), (export, text)));
             break;
@@ -491,7 +491,7 @@ impl<'a> Library<'a> {
             let membership = crate::cfc::row_membership(evaluator.world, key, labels)?;
             let existence = labels
                 .join_ids(&membership, &row.existence)
-                .map_err(|_| Refusal::Refused)?;
+                .map_err(|_| crate::traced())?;
             let mut fields = PlanTable::new();
             for (&field, value) in &row.fields {
                 let ty = &parent.relations[&key.relation].fields[&field].ty;
@@ -525,7 +525,7 @@ impl<'a> Library<'a> {
                 for row in &output.rows {
                     let label = labels
                         .join_ids(&output.existence, &row.record.label)
-                        .map_err(|_| Refusal::Refused)?;
+                        .map_err(|_| crate::traced())?;
                     for (&id, value) in row.fields()? {
                         let ty = fields.get(&FieldId(id)).ok_or(Refusal::InvalidInput)?.ty;
                         member_text(parent, labels, &mut minimum, &label, ty, value, &|id| {
@@ -573,7 +573,7 @@ impl<'a> Library<'a> {
         });
         let hash = *matches.next().ok_or(Refusal::Missing)?;
         if matches.next().is_some() {
-            return Err(Refusal::Refused);
+            return Err(crate::traced());
         }
         Ok(hash)
     }

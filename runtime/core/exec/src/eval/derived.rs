@@ -29,14 +29,14 @@ impl Group {
     ) -> Result<TimedLabel, Refusal> {
         let mut parts = self.parts.iter();
         let first = parts.next().ok_or(Refusal::InvalidInput)?;
-        let seed = resolve(first.class, first.integrity).ok_or(Refusal::Refused)?;
+        let seed = resolve(first.class, first.integrity).ok_or_else(|| crate::traced())?;
         parts.try_fold(seed, |label, p| {
             labels
                 .join_ids(
                     &label,
-                    &resolve(p.class, p.integrity).ok_or(Refusal::Refused)?,
+                    &resolve(p.class, p.integrity).ok_or_else(|| crate::traced())?,
                 )
-                .map_err(|_| Refusal::Refused)
+                .map_err(|_| crate::traced())
         })
     }
 }

@@ -830,6 +830,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             .or_default()
             .insert(target.space);
         reads.remote.begin(&peer, display);
+        eprintln!("TRACE engine leaves");
         let Some(trail) = trail.leave(self.space, None, target) else {
             return Ok(Err(UnavailableReason::Error));
         };

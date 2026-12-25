@@ -65,16 +65,16 @@ impl Evaluator<'_> {
         let order_classes = access.source.classes(window.index, now)?;
         let mut observation = crate::cfc::membership(self.world, relation, labels)?;
         for class in classes.iter().chain(&order_classes) {
-            let label = access.classes.get(class).ok_or(Refusal::Refused)?;
+            let label = access.classes.get(class).ok_or_else(|| crate::traced())?;
             if !labels
                 .can_access_id(self.session.clearance(), label)
-                .map_err(|_| Refusal::Refused)?
+                .map_err(|_| crate::traced())?
             {
-                return Err(Refusal::Refused);
+                return Err(crate::traced());
             }
             observation = labels
                 .join_ids(&observation, label)
-                .map_err(|_| Refusal::Refused)?;
+                .map_err(|_| crate::traced())?;
         }
         let count = count as usize;
         let mut order = WindowRead::new(window.index, 1);

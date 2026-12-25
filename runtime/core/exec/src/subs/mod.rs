@@ -147,7 +147,7 @@ impl SubscriptionManager {
         } = snapshot;
         labels
             .advance_positions(position)
-            .map_err(|_| Refusal::Refused)?;
+            .map_err(|_| crate::traced())?;
         let mut frame = Frame::new(labels, counters, fuel);
         let mut renderer = self.renderer.clone();
         let mut pending = BTreeMap::new();
@@ -457,11 +457,11 @@ impl<'a> Frame<'a> {
         let allowed = self
             .labels
             .can_access_id(viewer, label)
-            .map_err(|_| Refusal::Refused)?
+            .map_err(|_| crate::traced())?
             && self
                 .labels
                 .can_access_id(display, label)
-                .map_err(|_| Refusal::Refused)?;
+                .map_err(|_| crate::traced())?;
         if !allowed {
             cfc::Cause::Clearance.refused();
         }
@@ -478,14 +478,14 @@ impl<'a> Frame<'a> {
         view: &ViewDef,
     ) -> Result<Vec<OutputRow>, Refusal> {
         if !self.allowed(viewer, display, &output.existence)? {
-            return Err(Refusal::Refused);
+            return Err(crate::traced());
         }
         let start = if let Some(after) = window.after {
             output
                 .rows
                 .iter()
                 .position(|row| row.id == after)
-                .ok_or(Refusal::Refused)?
+                .ok_or_else(|| crate::traced())?
                 + 1
         } else {
             0
@@ -502,7 +502,7 @@ impl<'a> Frame<'a> {
             .take(window.count.map_or(usize::MAX, |n| n as usize))
         {
             if !self.allowed(viewer, display, &row.record.label)? {
-                return Err(Refusal::Refused);
+                return Err(crate::traced());
             }
             if *row.record.value == Value::Undefined {
                 rows.push(row.clone());
@@ -511,8 +511,8 @@ impl<'a> Frame<'a> {
             // Keep the original record when every field survives the sink checks.
             let mut filtered = None;
             for (&id, value) in row.fields()? {
-                if cfc::readable(value, viewer, self.labels).map_err(|_| Refusal::Refused)?
-                    && cfc::readable(value, display, self.labels).map_err(|_| Refusal::Refused)?
+                if cfc::readable(value, viewer, self.labels).map_err(|_| crate::traced())?
+                    && cfc::readable(value, display, self.labels).map_err(|_| crate::traced())?
                 {
                     let mut allowed = true;
                     if let Some((template_id, template, targets)) = &template {
@@ -535,7 +535,7 @@ impl<'a> Frame<'a> {
                     if allowed {
                         continue;
                     } else if self.releasing {
-                        return Err(Refusal::Refused);
+                        return Err(crate::traced());
                     }
                 }
                 let fields = row.fields()?;

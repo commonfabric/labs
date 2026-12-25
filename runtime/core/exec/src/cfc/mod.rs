@@ -265,11 +265,11 @@ pub(crate) fn event_admitted(
     clearance: &Clearance,
     labels: &mut LabelDictionary,
 ) -> Result<(), Refusal> {
-    let result = run.result.as_ref().map_err(|_| Refusal::Refused)?;
+    let result = run.result.as_ref().map_err(|_| crate::traced())?;
     if !labels
         .can_access_id(clearance, &run.fuel_label)
-        .map_err(|_| Refusal::Refused)?
-        || !readable(result, clearance, labels).map_err(|_| Refusal::Refused)?
+        .map_err(|_| crate::traced())?
+        || !readable(result, clearance, labels).map_err(|_| crate::traced())?
     {
         return Err(Cause::Clearance.refused());
     }
@@ -291,7 +291,7 @@ pub(crate) fn join(
     left: &TimedLabel,
     right: &TimedLabel,
 ) -> Result<TimedLabel, Refusal> {
-    labels.join_ids(left, right).map_err(|_| Refusal::Refused)
+    labels.join_ids(left, right).map_err(|_| crate::traced())
 }
 
 /// Whether no label within a value restricts a reader. Integrity does not matter.
@@ -310,7 +310,7 @@ pub(crate) fn observe(
     }
     labels
         .observe(value, observation)
-        .map_err(|_| Refusal::Refused)
+        .map_err(|_| crate::traced())
 }
 
 /// Adds the label that the plan declares for the place of a value.
@@ -324,7 +324,7 @@ pub(crate) fn declare(
     }
     labels
         .declare(value, declared)
-        .map_err(|_| Refusal::Refused)
+        .map_err(|_| crate::traced())
 }
 
 /// The label of a read of a whole collection. The read is refused if the host
@@ -335,7 +335,7 @@ pub(crate) fn membership(
     labels: &mut LabelDictionary,
 ) -> Result<TimedLabel, Refusal> {
     if world.withholds_any(relation) {
-        return Err(Refusal::Refused);
+        return Err(crate::traced());
     }
     membership_bound(world, relation, labels)
 }
@@ -348,7 +348,7 @@ pub(crate) fn row_membership(
     labels: &mut LabelDictionary,
 ) -> Result<TimedLabel, Refusal> {
     if world.omitted.contains_key(key) {
-        return Err(Refusal::Refused);
+        return Err(crate::traced());
     }
     membership_bound(world, key.relation, labels)
 }
@@ -359,7 +359,7 @@ fn membership_bound(
     relation: ir::RelationId,
     labels: &mut LabelDictionary,
 ) -> Result<TimedLabel, Refusal> {
-    let declared = world.existence.get(&relation).ok_or(Refusal::Refused)?;
+    let declared = world.existence.get(&relation).ok_or_else(|| crate::traced())?;
     // RULING-PENDING(LABEL-80)
     let bound = world.existence_ceilings.get(&relation).or_else(|| {
         world
@@ -381,7 +381,7 @@ pub(crate) fn project_field(
     stored: Option<&Datum>,
     labels: &mut LabelDictionary,
 ) -> Result<Datum, Refusal> {
-    let declared = world.field_labels.get(&field).ok_or(Refusal::Refused)?;
+    let declared = world.field_labels.get(&field).ok_or_else(|| crate::traced())?;
     let mut value = stored
         .cloned()
         .unwrap_or_else(|| Datum::new(Value::Undefined, declared.clone()));
@@ -399,8 +399,8 @@ pub(crate) fn project_label(
 ) -> Result<TimedLabel, Refusal> {
     if let Some(floor) = ty.requires_integrity
         && !labels
-            .satisfies_integrity_id(world.integrity.get(&floor).ok_or(Refusal::Refused)?, stored)
-            .map_err(|_| Refusal::Refused)?
+            .satisfies_integrity_id(world.integrity.get(&floor).ok_or_else(|| crate::traced())?, stored)
+            .map_err(|_| crate::traced())?
     {
         return Err(Cause::Integrity.refused());
     }
@@ -506,7 +506,7 @@ pub fn lower_atom(atom: ir::PolicyAtom) -> Result<Option<Atom>, Refusal> {
             kind @ (atom_kind::USER | atom_kind::SERVICE | atom_kind::DISPLAYABLE_TO_USER),
             [AtomParameter::Principal { value }],
         ) => {
-            let name = std::str::from_utf8(value.index_key()).map_err(|_| Refusal::Refused)?;
+            let name = std::str::from_utf8(value.index_key()).map_err(|_| crate::traced())?;
             match kind {
                 atom_kind::USER => Atom::User(name.into()),
                 atom_kind::SERVICE => Atom::Service(name.into()),
@@ -514,10 +514,10 @@ pub fn lower_atom(atom: ir::PolicyAtom) -> Result<Option<Atom>, Refusal> {
             }
         }
         (atom_kind::EXPIRES, [AtomParameter::Time { ticks }]) => {
-            Atom::Expires((*ticks).try_into().map_err(|_| Refusal::Refused)?)
+            Atom::Expires((*ticks).try_into().map_err(|_| crate::traced())?)
         }
         (atom_kind::TTL, [AtomParameter::Int { value }]) => {
-            Atom::Ttl((*value).try_into().map_err(|_| Refusal::Refused)?)
+            Atom::Ttl((*value).try_into().map_err(|_| crate::traced())?)
         }
         _ => return Ok(None),
     };
@@ -561,17 +561,17 @@ fn readers(
         let mut alternatives = Vec::new();
         for atom in &clause.alternatives {
             if !atom.guards.is_empty() || !atom.evidence.is_empty() {
-                return Err(Refusal::Refused);
+                return Err(crate::traced());
             }
             match (atom.kind, atom.parameters.as_slice()) {
                 (atom_kind::MODULE_POLICY, _) => {
-                    let (plan, space) = source.ok_or(Refusal::Refused)?;
+                    let (plan, space) = source.ok_or_else(|| crate::traced())?;
                     alternatives.push(exchange::reference(plan, atom, Some(space))?);
                 }
                 (atom_kind::USER, [AtomParameter::Input { input }]) => {
-                    let readers = roles.get(input).ok_or(Refusal::Refused)?;
+                    let readers = roles.get(input).ok_or_else(|| crate::traced())?;
                     if readers.is_empty() || readers.iter().any(String::is_empty) {
-                        return Err(Refusal::Refused);
+                        return Err(crate::traced());
                     }
                     alternatives.extend(readers.iter().cloned().map(Atom::User));
                 }
@@ -583,11 +583,11 @@ fn readers(
                         },
                     ],
                 ) if !principal.is_empty() => alternatives.push(Atom::User(principal.to_owned())),
-                _ => alternatives.push(lower_atom(atom.clone())?.ok_or(Refusal::Refused)?),
+                _ => alternatives.push(lower_atom(atom.clone())?.ok_or_else(|| crate::traced())?),
             }
         }
         if alternatives.is_empty() {
-            return Err(Refusal::Refused);
+            return Err(crate::traced());
         }
         result.push(alternatives);
     }
@@ -607,7 +607,7 @@ pub(crate) fn check_roles(
     let mut require = |label: &TimedLabel| {
         if labels
             .can_access_id(clearance, label)
-            .map_err(|_| Refusal::Refused)?
+            .map_err(|_| crate::traced())?
         {
             Ok(())
         } else {
@@ -628,7 +628,7 @@ pub(crate) fn check_roles(
         require(
             resolved
                 .and_then(|map| map.get(&id))
-                .ok_or(Refusal::Refused)?,
+                .ok_or_else(|| crate::traced())?,
         )?;
     }
     Ok(())
@@ -677,10 +677,10 @@ pub fn resolve(
                 confidentiality: clauses,
                 integrity: vec![],
             })
-            .map_err(|_| Refusal::Refused)?;
+            .map_err(|_| crate::traced())?;
         if let Some(class) = policy.bindings.get(&id) {
             if *class != 0 {
-                label = join(labels, &label, classes.get(class).ok_or(Refusal::Refused)?)?;
+                label = join(labels, &label, classes.get(class).ok_or_else(|| crate::traced())?)?;
             }
         } else if def.authorship.is_some()
             || def.represented_principal.is_some()
@@ -708,7 +708,7 @@ pub fn resolve(
     let public = labels.public();
     let get = |id: Option<ir::PolicyId>| match id {
         None => Ok(public.clone()),
-        Some(id) => world.policies.get(&id).cloned().ok_or(Refusal::Refused),
+        Some(id) => world.policies.get(&id).cloned().ok_or_else(|| crate::traced()),
     };
     let write = |id: Option<ir::PolicyId>| -> Result<_, Refusal> {
         Ok(WritePolicy {
@@ -749,7 +749,7 @@ pub fn resolve(
                     world
                         .integrity
                         .get(&requirement)
-                        .ok_or(Refusal::Refused)?
+                        .ok_or_else(|| crate::traced())?
                         .clone(),
                 );
             }
