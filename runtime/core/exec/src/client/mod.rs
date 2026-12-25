@@ -3539,6 +3539,8 @@ mod tests {
         policy.access.facts.push(Atom::User("did:key:other".into()));
         assert_eq!(paint(&mut core, &policy, 2000.), (vec![], 3));
         assert_eq!(paint(&mut core, &policy, 3000.), (vec![], 1));
+        policy.position.grants += 1;
+        assert_eq!(paint(&mut core, &policy, 4000.), (vec![], 3));
     }
 
     #[test]

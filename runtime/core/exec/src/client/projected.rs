@@ -367,13 +367,12 @@ pub(super) struct Basis {
 }
 
 impl Basis {
-    /// Leaves out what changes with each message: the position, the time and
-    /// the parts themselves. [`Evidence`] compares the time.
+    /// Leaves out the parts themselves and the time, which [`Evidence`]
+    /// compares. The position stays: it moves when a policy or a grant does.
     pub fn new(session: BrowserSession, policy: BrowserPolicy) -> Self {
         Self {
             session,
             policy: BrowserPolicy {
-                position: Default::default(),
                 time: 0,
                 mounts: None,
                 undrawn: vec![],
