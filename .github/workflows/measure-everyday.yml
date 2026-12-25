@@ -1,0 +1,35 @@
+# Compares everyday reads and writes with identifiers in the order of time and
+# in random order, by a program that an earlier run of this branch built. The
+# branch is deleted after the measurement.
+name: Measurement of everyday operations (not a release)
+
+on:
+  push:
+    branches: [claude/measure-everyday]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  everyday:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - name: Measure
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 51693147223 --repo "$GITHUB_REPOSITORY" --name measurement-only-identifiers --dir "$RUNNER_TEMP/bin"
+          chmod +x "$RUNNER_TEMP/bin/everyday"
+          sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+          for rows in 1000 40000 215000; do
+            for run in 1 2; do
+              for mode in random timed; do
+                rm -rf "$RUNNER_TEMP/store"
+                "$RUNNER_TEMP/bin/everyday" "$RUNNER_TEMP/store" "$rows" "$mode" | sed "s/^/FIGURE $run /"
+              done
+            done
+          done
+          rm -rf "$RUNNER_TEMP/store"
+          "$RUNNER_TEMP/bin/everyday" "$RUNNER_TEMP/store" 40000 mixed | sed "s/^/FIGURE 1 /"
