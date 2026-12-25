@@ -57,7 +57,7 @@ impl Windows {
         Some(assets)
     }
     #[allow(clippy::too_many_arguments)]
-    pub fn collect<'a>(
+    pub fn collect(
         &mut self,
         live: &Live,
         peer: &Peer,
@@ -66,22 +66,14 @@ impl Windows {
         display: &Clearance,
         image: &views::Image,
         labels: &mut LabelDictionary,
-        with_members: &impl Fn(&LabelDictionary) -> Option<&'a commonfabric_core_exec::cfc::Session>,
+        roster: &mounts::Roster,
     ) -> Option<()> {
         let mut host = DirectoryWindows {
             live,
             peer,
             windows: self,
         };
-        mounts::collect(
-            &mut host,
-            eval,
-            request,
-            display,
-            image,
-            labels,
-            with_members,
-        )
+        mounts::collect(&mut host, eval, request, display, image, labels, roster)
     }
 }
 struct DirectoryWindows<'a> {
