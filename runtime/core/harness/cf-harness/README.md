@@ -473,9 +473,11 @@ The age starts at the root session's close event. An age of zero removes the
 session and its children at close. Omit `export_root` to remove them without an
 archive. Where configured, the directory must already exist outside the store.
 The harness verifies the archive against the session's signer before removing
-the records. A failed archive leaves the records in place. Both `serve` and a
-local `run` catch up at startup. The store keeps the removal event and the
-identifiers of spent captures.
+the records. Where that fails, it leaves the records in place, names the session
+on standard error, and goes on with the others. It also deletes the failed
+archive, and names it where that is not possible. It tries again at its next
+start. Both `serve` and a local `run` catch up at startup. The store keeps the
+removal event and the identifiers of spent captures.
 
 ## Tests
 

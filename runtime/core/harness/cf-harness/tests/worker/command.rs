@@ -603,6 +603,7 @@ async fn take_a_wish_from(n: u8, connected: bool) {
         node: 0,
         shown: &[],
         typed: None,
+        sends: None,
         sequence: 1,
     };
     let outcome = page.press(press).await;
@@ -764,6 +765,7 @@ impl Bench {
             node: 0,
             shown,
             typed,
+            sends: typed,
             sequence: 1,
         }
     }
