@@ -562,7 +562,8 @@ boundary.
   it draws the same values.
 - **CORE-67.** The executor produces the same record of observations as the
   reference interpreter for every function run: result, labels, staged
-  effects, fault code, and fuel.
+  effects, fault code, and fuel. The fuel can be less where the run shares
+  work with other runs of the same query (CORE-68).
 - **CORE-68.** A fused pipeline, a pushed-down predicate, a shared operator,
   and a static label derivation are optimizations. Each is admitted with an
   argument that the rows, the labels, the refusals, and the per-row faults
@@ -570,11 +571,19 @@ boundary.
   Counts of work belong to the executor's plan and are not compared with the
   reference. They are held to
   [Targets and measurement](01-targets-and-measurement.md#counts-of-work).
+  The functions of one query evaluation share the positions of the rows in a
+  list that they search, such as with `indexOf`, `includes` or `findIndex`. The
+  evaluation is charged once for each element of the list, and then for each
+  search a number of units that grows with the logarithm of its length. If the
+  list has an element that is not a row, the evaluation is charged for the
+  elements up to the first such one, and then for every search in full. The
+  reference interpreter compares every element in every search.
 
 ### Fuel
 
 Fuel is the count of work a function run is charged. It is a function of the
-run's inputs and of nothing else.
+run's inputs and of nothing else, except in a query, where a run is not charged
+for work that an earlier run of the same evaluation has done for it (CORE-68).
 
 - **CORE-69.** Each operation of the representation has a fixed charge in
   the cost table. An operation whose work depends on the size of a value
@@ -593,7 +602,16 @@ run's inputs and of nothing else.
   states together, with no backtracking, so a match takes time proportional
   to the text's length times the expression's size. Finding every match of
   an expression in a text does not examine any part of the text twice for
-  one state.
+  one state. Positions whose states have the same continuations share one row
+  of states. Each code unit of the text costs a few units of fuel. In
+  addition, each different character costs one for each state and one for each
+  part of a class, and each different row costs four for each state. Its causes
+  are the kind of the character, the row after it and the assertions that hold
+  there, such as `^` and `\b`. A match also costs its texts and the size of its
+  record. A text of ordinary lines has few such pairs, so the size of the
+  expression matters little. In the worst text each position has a row of its
+  own, and fuel pays for its memory too. A class of whole texts, such as
+  `\p{RGI_Emoji}`, needs a row for each position.
 - **CORE-72.** A run has a memory limit. Every value a run allocates is
   counted against it, and a single value has its own size limit and its
   own limit on how deep its records and arrays nest. A value past the

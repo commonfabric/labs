@@ -1095,23 +1095,22 @@ impl Catalog {
     /// Queues the rules of `consumer` for the change `cut` because of a later act
     /// in `consumer` itself. If they already wait for that change, they now run
     /// for this act, which is the last one that the rows contain. The caller has
-    /// the turn of `consumer`. Returns the ID of the queued change.
+    /// the turn of `consumer`.
     pub(super) fn queue_later(
         &self,
         consumer: SpaceId,
         cut: RuleCut,
         (writer, depth): (&super::routing::RuleWriter, u32),
-    ) -> HostResult<i64> {
+    ) -> HostResult<()> {
         let mut db = self.db();
         // Earlier changes whose insertion failed come first.
         Self::enqueue_intents(&mut db, Some(cut.source))?;
         let tx = db.transaction()?;
-        let id = tx.query_row(
+        tx.execute(
             "INSERT INTO rule_queue(consumer,source,generation,position,writer,depth)
              VALUES(?,?,?,?,?,?)
              ON CONFLICT(consumer,source,generation,position) DO UPDATE
-             SET writer=excluded.writer,depth=min(depth,excluded.depth)
-             RETURNING id",
+             SET writer=excluded.writer,depth=min(depth,excluded.depth)",
             params![
                 consumer,
                 cut.source,
@@ -1120,11 +1119,10 @@ impl Catalog {
                 rmp_serde::to_vec(writer)?,
                 depth
             ],
-            |row| row.get(0),
         )?;
         record_cut(&tx, consumer, cut.source, (cut.generation, cut.position))?;
         tx.commit()?;
-        Ok(id)
+        Ok(())
     }
 
     /// Whether a later change of the same source also waits to run the rules of

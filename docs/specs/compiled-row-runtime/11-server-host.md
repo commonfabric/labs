@@ -129,10 +129,13 @@ whole life.
   connection closes, its subscriptions are removed, so demand it held ends.
 - **SERVER-18.** A reconnecting client sends, for each subscription, the last
   position it applied and the plans it holds. Of the pattern that the view
-  shows, it names only the version that the view shows. The server answers with
-  the changes since that position where the change index still holds them, and
-  otherwise with the window again. The changes are those of the version that
-  runs now, so a client that does not name this version gets the window again.
+  shows, it names only the version that the view shows. The server answers
+  with the changes since that position where the change index still holds
+  them, and otherwise with the window again. The changes are those of the
+  version that runs now, so a client that does not name this version gets
+  the window again. To find the changes to a view, the server needs the
+  value that each input of the view had at that position. If it does not
+  know one of them, it sends the window again.
 - **SERVER-19.** Evidence that a person made a gesture is passed through to
   the core as the client supplied it. The host constructs none and fills in
   no default
@@ -409,7 +412,10 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
   other in the order of their identifiers. One evaluation at a time waits for
   the turn of a space, so its next writer waits for at most one, however many
   spaces watch or are watched. These evaluations have workers of their own,
-  half as many as the host has for its pages. If somebody changes the watching
+  half as many as the host has for its pages. If an evaluation fails, for
+  example because the watching space cannot be opened, the host logs it and
+  evaluates the rules again after a delay, which grows to 30 seconds. The other
+  work of the watching space goes on meanwhile. If somebody changes the watching
   space while its rules wait for a cause, and the rules have to read that
   source again because of it, that person's act takes the place of the cause.
   The `WatchingRule` edges of a rule are the spaces that the server read when
