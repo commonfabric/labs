@@ -31,7 +31,7 @@ impl Tasks {
     fn source(functions: &str, list: &str) -> String {
         format!(
             r#"
-import {{generateText, handler, isUnavailable, once, pattern, principalOf, type Available, type Default, type PatternState, UI}} from "@commonfabric/pattern-language";
+import {{agent, generateText, handler, isUnavailable, once, pattern, principalOf, type Available, type Default, type PatternState, UI}} from "@commonfabric/pattern-language";
 type Kind = {{ type: "plain" }} | {{ type: "marked"; mark: string }};
 {functions}
 interface Task {{ text: string; rank: number; parent?: Task }}
