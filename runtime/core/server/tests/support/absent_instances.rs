@@ -108,10 +108,6 @@ async fn a_page_shows_an_instance_that_comes_and_goes() {
     };
     let found = lookup_address(&mut owner, String::from_utf8(found).unwrap()).await;
     assert!(matches!(found, Resolved::Found { .. }), "{found:?}");
-    let cleo = Argument::ExternalInstance {
-        space: cleo.0,
-        instance: cleo.1,
-    };
 
     // The root of a space and another page get their views in different ways.
     for (n, app) in [(20, root), (40, other)] {
@@ -143,7 +139,11 @@ async fn a_page_shows_an_instance_that_comes_and_goes() {
 
         // A card that the viewer may not see is still there, so nothing stands
         // in for it.
-        call(&mut owner, app, "take", n + 5, take(cleo.clone(), "four")).await;
+        let card = Argument::ExternalInstance {
+            space: cleo.0,
+            instance: cleo.1,
+        };
+        call(&mut owner, app, "take", n + 5, take(card, "four")).await;
         tab.follow("four", vec!["Cleo", "four"]).await;
         looks(&server, 1, at, titles(0, 0, 8), 0, "four").await;
         looks(&server, 2, at, titles(0, 0, 0), 0, "four").await;
