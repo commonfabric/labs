@@ -438,8 +438,15 @@ fn t_run_9_a_closed_session_and_its_files_stay_until_its_required_export_succeed
     assert!(world.serve().end().success());
     assert!(source.exists() && !root.exists());
     world.configure(&json!({"retention":{"age_ms":0,"export_root":root}}));
+    // The root is missing, and then it is a file.
     assert!(!world.output("serve", &["--stdio"]).status.success());
+    fs::write(&root, b"").unwrap();
+    let refused = world.output("serve", &["--stdio"]);
+    assert!(!refused.status.success());
+    let problem = String::from_utf8_lossy(&refused.stderr);
+    assert!(problem.contains("is not a directory"), "{problem}");
     assert!(source.exists());
+    fs::remove_file(&root).unwrap();
     fs::create_dir(&root).unwrap();
     assert!(world.serve().end().success());
     assert!(!source.exists());

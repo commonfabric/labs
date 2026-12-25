@@ -91,8 +91,12 @@ impl Service {
         let store = self.store.root();
         let store = store.canonicalize().map_err(|e| failed(store, e))?;
         let root = root.canonicalize().map_err(|e| failed(root, e))?;
+        let shown = root.display();
+        if !root.is_dir() {
+            return Err(format!("The export root {shown} is not a directory."));
+        }
         if root.starts_with(store) {
-            return Err("Retention exports must be outside the store.".into());
+            return Err(format!("The export root {shown} is inside the store."));
         }
         Ok(Some(root))
     }
