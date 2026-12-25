@@ -16427,6 +16427,7 @@ export const Pages=pattern((s:PatternState<State>)=>{
             edit: impl FnOnce(&mut commonfabric_core_ir::plan::ExecutablePlan),
         ) -> HostResult<Self> {
             use commonfabric_core_ir::plan;
+            use commonfabric_core_store::schema::Value;
             let mut plan = plan::decode_executable(&compiled.plan_bytes)?;
             edit(&mut plan);
             let mut full = plan::decode_plan(&compiled.with_debug())?;
@@ -16442,19 +16443,29 @@ export const Pages=pattern((s:PatternState<State>)=>{
             let live = turn.slot.live.as_mut().unwrap();
             live.save_system(peer.session, lineage, request, compiled)?;
             let created = crate::lifecycle::now();
-            let instance = *live
-                .core
-                .instantiate_event(
-                    peer.session,
-                    lineage,
-                    &Default::default(),
-                    false,
-                    created as i64,
-                    Some((&[n; 32], live.position + 1)),
-                )
-                .unwrap()
-                .instance_id
-                .as_bytes();
+            let arguments = [
+                (1, Value::Bytes(lineage.0.to_vec())),
+                (2, Value::Record(Default::default())),
+                (3, Value::Bool(false)),
+            ];
+            let message = crate::protocol::EventMessage {
+                space: id.to_vec(),
+                instance: live.instance.to_vec(),
+                handler: SpaceVerbId::Instantiate as u32,
+                client_event_id: vec![n; 32],
+                plan: None,
+                created_at_ms: created as f64,
+                arguments: commonfabric_core_abi::space::arguments(&arguments.into()).unwrap(),
+                evidence: None,
+                session_values: vec![],
+                owning_row: None,
+                dependencies: vec![],
+            };
+            let made = live.admin(peer, &message, None, &Default::default());
+            let Value::Bytes(instance) = made.unwrap() else {
+                panic!("The creation returns no instance")
+            };
+            let instance = instance.try_into().unwrap();
             drop(turn);
             directory.park_idle(std::time::Duration::ZERO)?;
             Ok(Self {
@@ -18713,13 +18724,12 @@ type CardInput={lines:Line[]};
 export const Card=pattern<CardInput,{n:number; [UI]:JSX.Element}>((s:PatternState<CardInput>)=>({
     n:s.lines.length, [UI]:<p>card</p>
 }));
-type State={lines?:Line[]; cards:Default<{piece:InstanceRef<Bare>}[],[]>};
+type State={lines:Line[]; cards:Default<{piece:InstanceRef<Bare>}[],[]>};
 const make=handler<void,State>((_,s)=>{
     const piece:InstanceRef<Bare>=Card({lines:[{text:"first"}]});
     s.cards.push({piece});
 });
 const lend=handler<void,State>((_,s)=>{
-    if(s.lines===undefined) return;
     const piece:InstanceRef<Bare>=Card({lines:s.lines});
     s.cards.push({piece});
 });
@@ -18745,7 +18755,7 @@ export const Page=pattern((s:PatternState<State>)=>({
             .filter(|id| *id.as_bytes() != owner.instance);
         let card = made.next().unwrap();
         assert_eq!(made.next(), None);
-        let field = "; color?:string";
+        let field = r#"; color:Default<string,"red">"#;
         let (request, compiled) = compile_after(&page(field), Some(owner.lock.clone()));
         let later = compiled.plan_hash;
         let fields = compiled.updated_lock.fields.values();
