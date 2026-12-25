@@ -77,6 +77,8 @@ in [`../README.md`](../README.md).
   `gh pr view` returns none of it
 - [Deployment](deploying.md) and [update rehearsals](space-clone-rehearsal.md)
   cover serving and checking an isolated copy
+- [`open-previous-deployment.md`](open-previous-deployment.md) — the check that
+  a new `cf` can go on with a deployment that the last published one wrote
 - [`CI_PERFORMANCE.md`](CI_PERFORMANCE.md) — how continuous-integration wall
   time is tracked, the dials that govern the lanes, and when to move them
 - [`COVERAGE.md`](COVERAGE.md) — measured sets and the coverage gate
