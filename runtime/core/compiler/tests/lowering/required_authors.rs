@@ -44,6 +44,13 @@ fn a_view_cannot_pass_a_list_that_it_makes_where_an_author_is_required() {
         "s.texts.toSorted()",
         "s.texts.toSpliced(0, 1)",
         "s.texts.with(0, s.text)",
+        "s.texts.values()",
+        "Array.from(s.texts)",
+        "Array.from(new Set(s.texts))",
+        "s.text.split(' ')",
+        "Object.keys({ name: s.text })",
+        "Object.values({ name: s.text })",
+        "JSON.parse(s.text) as string[]",
     ];
     for given in made {
         for input in [
@@ -122,6 +129,7 @@ fn a_view_can_pass_a_stored_list_and_a_single_value() {
     for (input, given) in [
         (LIST, "<Part given={s.texts} />"),
         (LIST, "<Part given={s.open ? s.texts : []} />"),
+        (LIST, "<Part given={s.texts ?? []} />"),
         (ELEMENTS, "<Part given={s.texts} />"),
         (
             "RequiresIntegrity<string, Author>",

@@ -757,23 +757,39 @@ impl<'a> Lower<'a, '_> {
             Expression::ConditionalExpression(c) => {
                 self.makes_list(file, &c.consequent) && self.makes_list(file, &c.alternate)
             }
-            Expression::CallExpression(call) => matches!(
-                self.graph.operation(file, call),
-                Ok(Ty::Method(list, name)) if matches!(&**list, Ty::Array(..))
-                    && matches!(
+            Expression::CallExpression(call) => {
+                let Ok(Ty::Method(receiver, name)) = self.graph.operation(file, call) else {
+                    return false;
+                };
+                match &**receiver {
+                    Ty::Array(..) => matches!(
                         name.as_str(),
                         "concat"
+                            | "entries"
                             | "filter"
                             | "flat"
                             | "flatMap"
+                            | "keys"
                             | "map"
                             | "slice"
                             | "toReversed"
                             | "toSorted"
                             | "toSpliced"
+                            | "values"
                             | "with"
-                    )
-            ),
+                    ),
+                    Ty::String | Ty::Text | Ty::Literal(_) => {
+                        matches!(name.as_str(), "matchAll" | "split")
+                    }
+                    Ty::Builtin(owner) => matches!(
+                        (owner.as_str(), name.as_str()),
+                        ("Array", "from")
+                            | ("JSON", "parse")
+                            | ("Object", "entries" | "keys" | "values")
+                    ),
+                    _ => false,
+                }
+            }
             _ => false,
         }
     }
