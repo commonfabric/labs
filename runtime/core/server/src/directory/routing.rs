@@ -340,11 +340,29 @@ impl Peer {
             return None;
         }
         let person = self.verified.reader(&live.core.space_id())?;
-        live.core.role(person)?.can_read().then_some(person)
+        (live.core.role(person)?.can_read()
+            && self
+                .verified
+                .admits_read_space(&commonfabric_core_exec::roles::SpaceRoles::new(
+                    live.core.store().members(),
+                )))
+        .then_some(person)
+    }
+
+    /// The role under which the session itself is sent data of the space.
+    /// A bound below the space's readers leaves none (IDENT-17). It does not
+    /// limit [`Self::access`], since a write only moves data upward.
+    pub(super) fn direct_read(&self, live: &Live) -> Option<Role> {
+        self.access(live).filter(|_| {
+            self.verified
+                .admits_space(&commonfabric_core_exec::roles::SpaceRoles::new(
+                    live.core.store().members(),
+                ))
+        })
     }
 
     pub(super) fn read_access(&self, live: &Live) -> Option<Role> {
-        self.access(live)
+        self.direct_read(live)
             .max(self.reader(live).map(|_| Role::Reader))
     }
 
@@ -4339,6 +4357,11 @@ impl Shared {
                 | ClientMessage::Unsubscribe(_),
                 _,
             ) if branch.is_none() => peer.read_access(live),
+            Request::Describe(_)
+            | Request::Resolve(..)
+            | Request::View(ClientMessage::Subscribe(_) | ClientMessage::Window(_), _) => {
+                peer.direct_read(live)
+            }
             _ => peer.access(live),
         };
         let invitation = matches!(&request,Request::View(ClientMessage::Subscribe(m),o) if m.instance == live.instance && m.view==5 && o.once)
@@ -4795,7 +4818,7 @@ impl Shared {
                 }),
             Request::Describe(m) if m.instance == live.instance => {
                 let mut description = views::describe(m.request_id, access, peer, live);
-                description.existence = peer.verified.entry(Default::default());
+                description.existence = peer.verified.entry(views::space_label(live, peer));
                 if let Some(merge) = description.exports.iter_mut().find(|e| e.name == "merge") {
                     merge.result = Some(super::admin::merge_result());
                 }
@@ -5164,10 +5187,11 @@ impl Shared {
                             return Err(error);
                         }
                     };
+                    // Reads the disposition before the session's bound can hide it.
+                    let committed = matches!(&result,crate::protocol::Outcome::Receipt(r) if matches!(r.disposition,crate::protocol::Disposition::Committed{..}));
                     if let crate::protocol::Outcome::Receipt(r) = &mut result {
                         live.space_observation(peer, m.handler, r)?;
                     }
-                    let committed = matches!(&result,crate::protocol::Outcome::Receipt(r) if matches!(r.disposition,crate::protocol::Disposition::Committed{..}));
                     if committed && branch.is_none() {
                         if let Err(error) = self.refresh_following(live) {
                             slot.fence(&*error);
@@ -5289,6 +5313,8 @@ impl Shared {
                             return Err(error);
                         }
                     };
+                // Reads the disposition before the session's bound can hide it.
+                let committed = matches!(&result,crate::protocol::Outcome::Receipt(r) if matches!(r.disposition,crate::protocol::Disposition::Committed{..}));
                 match &mut result {
                     crate::protocol::Outcome::Receipt(r) => {
                         live.space_observation(peer, m.handler, r)?;
@@ -5299,7 +5325,6 @@ impl Shared {
                     }
                     _ => {}
                 }
-                let committed = matches!(&result,crate::protocol::Outcome::Receipt(r) if matches!(r.disposition,crate::protocol::Disposition::Committed{..}));
                 if committed && verb == SpaceVerbId::RevokeDelegation {
                     let publish = || {
                         for record in live.core.store().revocations(actor)? {
@@ -5486,14 +5511,20 @@ impl Shared {
                         return Ok(());
                     }
                 }
+                // A session whose bound hides the space is never sent its
+                // root, yet may write there (IDENT-17). The root is then
+                // tested as any other instance it was not sent. Admission
+                // still refuses each reference it was not sent.
+                let hidden = || peer.access(live).is_some() && peer.direct_read(live).is_none();
                 if branch.is_none()
                     && m.plan.is_some()
                     && !peer.ids.lock().unwrap().permits(m)
-                    && (live
-                        .reader
-                        .borrow_mut()
-                        .read(|s| s.root_instance())?
-                        .is_some_and(|r| r.id.as_bytes() == m.instance.as_slice())
+                    && (!hidden()
+                        && live
+                            .reader
+                            .borrow_mut()
+                            .read(|s| s.root_instance())?
+                            .is_some_and(|r| r.id.as_bytes() == m.instance.as_slice())
                         || m.instance
                             .as_slice()
                             .try_into()
@@ -16344,15 +16375,26 @@ export const Pages=pattern((s:PatternState<State>)=>{
     );
 
     fn compile_rules(code: &str) -> CompiledRules {
+        compile_after(code, None)
+    }
+
+    /// Compiles the next version of the pattern that has `lock`, or a new one.
+    fn compile_after(
+        code: &str,
+        lock: Option<commonfabric_core_compiler::PlanLock>,
+    ) -> CompiledRules {
         use commonfabric_core_compiler::{
             CompileRequest, CompileResponse, LockMode, compile_in_process,
         };
         let request = CompileRequest {
             entry: "main.tsx".into(),
             modules: [("main.tsx".into(), code.into())].into(),
-            lock: None,
             edits: Default::default(),
-            lock_mode: LockMode::Init,
+            lock_mode: match lock {
+                Some(_) => LockMode::Update,
+                None => LockMode::Init,
+            },
+            lock,
             limits: Default::default(),
         };
         let response = compile_in_process(&request);
@@ -16417,6 +16459,7 @@ export const Pages=pattern((s:PatternState<State>)=>{
             edit: impl FnOnce(&mut commonfabric_core_ir::plan::ExecutablePlan),
         ) -> HostResult<Self> {
             use commonfabric_core_ir::plan;
+            use commonfabric_core_store::schema::Value;
             let mut plan = plan::decode_executable(&compiled.plan_bytes)?;
             edit(&mut plan);
             let mut full = plan::decode_plan(&compiled.with_debug())?;
@@ -16432,19 +16475,29 @@ export const Pages=pattern((s:PatternState<State>)=>{
             let live = turn.slot.live.as_mut().unwrap();
             live.save_system(peer.session, lineage, request, compiled)?;
             let created = crate::lifecycle::now();
-            let instance = *live
-                .core
-                .instantiate_event(
-                    peer.session,
-                    lineage,
-                    &Default::default(),
-                    false,
-                    created as i64,
-                    Some((&[n; 32], live.position + 1)),
-                )
-                .unwrap()
-                .instance_id
-                .as_bytes();
+            let arguments = [
+                (1, Value::Bytes(lineage.0.to_vec())),
+                (2, Value::Record(Default::default())),
+                (3, Value::Bool(false)),
+            ];
+            let message = crate::protocol::EventMessage {
+                space: id.to_vec(),
+                instance: live.instance.to_vec(),
+                handler: SpaceVerbId::Instantiate as u32,
+                client_event_id: vec![n; 32],
+                plan: None,
+                created_at_ms: created as f64,
+                arguments: commonfabric_core_abi::space::arguments(&arguments.into()).unwrap(),
+                evidence: None,
+                session_values: vec![],
+                owning_row: None,
+                dependencies: vec![],
+            };
+            let made = live.admin(peer, &message, None, &Default::default());
+            let Value::Bytes(instance) = made.unwrap() else {
+                panic!("The creation returns no instance")
+            };
+            let instance = instance.try_into().unwrap();
             drop(turn);
             directory.park_idle(std::time::Duration::ZERO)?;
             Ok(Self {
@@ -17739,6 +17792,24 @@ export const Relay=pattern((s:PatternState<State>)=>{
             Ok(())
         }
 
+        /// How many events the rules here have sent that run as the creator, and
+        /// how many that run as a person.
+        fn sent_as(&self, dir: &std::path::Path) -> HostResult<[usize; 2]> {
+            use commonfabric_core_ir::plan::RulePrincipal;
+            let file = super::super::sharded_path(&dir.join("data"), self.id);
+            let rows =
+                commonfabric_core_store::binding::ParkedRead::open(file.join("space.sqlite"))?;
+            let mut sent = [0, 0];
+            for (id, rule) in &self.plan.rules {
+                if matches!(rule.principal, RulePrincipal::Writer { .. }) {
+                    let personal = commonfabric_core_exec::firing::personal(&rule.principal);
+                    let events = rows.snapshot().scan_relation(self.key(id.0))?;
+                    sent[usize::from(personal)] += events.len();
+                }
+            }
+            Ok(sent)
+        }
+
         /// How many events the first rule here has sent, with those that were
         /// refused.
         fn sent(&self, dir: &std::path::Path) -> HostResult<usize> {
@@ -18804,22 +18875,142 @@ export const Reader=pattern((s:PatternState<State>)=>{
             drop(turn);
             rules_have_run(shared).await?;
             assert_eq!(*asked.lock().unwrap(), [7]);
-            let file = super::super::sharded_path(&dir.path().join("data"), reader.id);
-            let rows =
-                commonfabric_core_store::binding::ParkedRead::open(file.join("space.sqlite"))?;
-            let mut sent = [0, 0];
-            for (id, rule) in &reader.plan.rules {
-                if matches!(
-                    rule.principal,
-                    commonfabric_core_ir::plan::RulePrincipal::Writer { .. }
-                ) {
-                    let personal = commonfabric_core_exec::firing::personal(&rule.principal);
-                    let events = rows.snapshot().scan_relation(reader.key(id.0))?;
-                    sent[usize::from(personal)] += events.len();
-                }
-            }
-            assert_eq!(sent, [2, agents], "writer {n}");
+            assert_eq!(reader.sent_as(dir.path())?, [2, agents], "writer {n}");
         }
+        Ok(())
+    }
+
+    /// Sends the answer of a model that is asked about the number of a board.
+    const MODEL_READER: &str = r#"
+import {pattern,handler,once,generateText,type PatternState,type Default,type InstanceRef} from "@commonfabric/pattern-language";
+type Board=InstanceRef<{n:number}>;
+interface State {board?:Board; saved:Default<{kind:string}[],[]>}
+const connect=handler<{board:Board},State>(({board},s)=>{s.board=board;});
+const save=handler<{kind:string},State>(({kind},s)=>{s.saved.push({kind});});
+export const Reader=pattern((s:PatternState<State>)=>{
+ const {board}=s;
+ const send=save(s);
+ const n=board===undefined?0:board.n;
+ const kind=generateText({prompt:n>0?`${n}`:undefined}).result;
+ return {connect:connect(s),send,
+ saved:once(send,kind?{kind}:undefined,`${n}`).pending};
+});"#;
+
+    /// Nobody opens a page of the space with the rule. Each change of the board
+    /// asks the model again, also if the person who made it has left.
+    #[tokio::test]
+    async fn a_rule_asks_a_model_about_a_value_of_another_space() -> HostResult<()> {
+        for ended in [false, true] {
+            let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+            let (_lease, peer, _output) = connect(&host);
+            let dir = tempfile::tempdir()?;
+            let directory = open_watched(dir.path())?;
+            let reader = RuleSpace::install(&directory, &peer, MODEL_READER, |_| {}).await?;
+            let board = RuleSpace::install_seeded(&directory, &peer, 9, BOARD, |_| {}).await?;
+            board.open_to_all(dir.path())?;
+            let shared = &directory.shared;
+            let asked = Arc::new(Mutex::new(vec![]));
+            let mut turn = shared.turn(reader.id).await.unwrap();
+            turn.slot.wake(shared, reader.id)?;
+            reader.connect_services(shared, &mut turn, &peer, &[(7, "model")], &asked)?;
+            reader.act(shared, &mut turn, (1, &peer), "connect", Some(&board))?;
+            drop(turn);
+            for changes in [1, 2] {
+                let mut turn = shared.turn(board.id).await.unwrap();
+                turn.slot.wake(shared, board.id)?;
+                board.submit(shared, &mut turn, 1 + changes, &peer, "add")?;
+                let person = peer.session.principal;
+                let writer = match ended {
+                    true => RuleWriter::ended(person),
+                    false => RuleWriter::new(person, None),
+                };
+                shared.invalidate_from(board.id, Some(RuleCause::detached(writer)))?;
+                drop(turn);
+                rules_have_run(shared).await?;
+                let changes = usize::from(changes);
+                assert_eq!(asked.lock().unwrap().len(), changes, "ended {ended}");
+                assert_eq!(reader.sent_as(dir.path())?, [changes, 0], "ended {ended}");
+            }
+        }
+        Ok(())
+    }
+
+    /// The model is asked about a card whose page has a later version by now. All
+    /// lines are in one table, which has the fields of that version.
+    #[tokio::test]
+    async fn a_rule_asks_a_model_about_a_card_from_before_a_save() -> HostResult<()> {
+        let page = |field: &str| {
+            r#"
+import {pattern,handler,type PatternState,type Default,type InstanceRef,type JSX,UI} from "@commonfabric/pattern-language";
+interface Bare {}
+interface Line {text:string FIELD}
+type CardInput={lines:Line[]};
+export const Card=pattern<CardInput,{n:number; [UI]:JSX.Element}>((s:PatternState<CardInput>)=>({
+    n:s.lines.length, [UI]:<p>card</p>
+}));
+type State={lines:Line[]; cards:Default<{piece:InstanceRef<Bare>}[],[]>};
+const make=handler<void,State>((_,s)=>{
+    const piece:InstanceRef<Bare>=Card({lines:[{text:"first"}]});
+    s.cards.push({piece});
+});
+const lend=handler<void,State>((_,s)=>{
+    const piece:InstanceRef<Bare>=Card({lines:s.lines});
+    s.cards.push({piece});
+});
+export const Page=pattern((s:PatternState<State>)=>({
+    make:make(s), lend:lend(s), [UI]:<p>page</p>
+}));"#
+                .replace("FIELD", field)
+        };
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let directory = open_watched(dir.path())?;
+        let shared = &directory.shared;
+        let reader = RuleSpace::install(&directory, &peer, MODEL_READER, |_| {}).await?;
+        let owner = RuleSpace::install_seeded(&directory, &peer, 9, &page(""), |_| {}).await?;
+        let mut turn = shared.turn(owner.id).await.unwrap();
+        owner.act(shared, &mut turn, (1, &peer), "make", None)?;
+        let live = turn.slot.live.as_mut().unwrap();
+        let instances = live.core.instances(peer.session.principal).unwrap();
+        let mut made = instances
+            .iter()
+            .map(|view| view.instance_id)
+            .filter(|id| *id.as_bytes() != owner.instance);
+        let card = made.next().unwrap();
+        assert_eq!(made.next(), None);
+        let field = r#"; color:Default<string,"red">"#;
+        let (request, compiled) = compile_after(&page(field), Some(owner.lock.clone()));
+        let later = compiled.plan_hash;
+        let fields = compiled.updated_lock.fields.values();
+        let mut tables = fields.filter(|table| table.active.contains_key("text"));
+        assert!(tables.next().unwrap().active.contains_key("color"));
+        assert!(tables.next().is_none());
+        let version = |live: &Live, id| live.core.store().read(|s| s.instance(id));
+        let earlier = version(live, card)?.unwrap().plan;
+        live.save_system(peer.session, owner.plan.header.lineage, request, compiled)?;
+        let page = commonfabric_core_ir::identity::Id::from_bytes(owner.instance);
+        assert_eq!(version(live, page)?.unwrap().plan.0, later);
+        assert_eq!(version(live, card)?.unwrap().plan, earlier);
+        drop(turn);
+        directory.park_idle(std::time::Duration::ZERO)?;
+        owner.open_to_all(dir.path())?;
+
+        let asked = Arc::new(Mutex::new(vec![]));
+        let mut turn = shared.turn(reader.id).await.unwrap();
+        turn.slot.wake(shared, reader.id)?;
+        reader.connect_services(shared, &mut turn, &peer, &[(7, "model")], &asked)?;
+        let card = RuleSpace {
+            instance: *card.as_bytes(),
+            ..owner
+        };
+        reader.act(shared, &mut turn, (2, &peer), "connect", Some(&card))?;
+        // The commit itself stores the request, which the server sends then.
+        assert!(turn.slot.live.as_ref().unwrap().application.pending);
+        shared.deliver(turn);
+        rules_have_run(shared).await?;
+        assert_eq!(*asked.lock().unwrap(), [7]);
+        assert_eq!(reader.sent_as(dir.path())?, [1, 0]);
         Ok(())
     }
 

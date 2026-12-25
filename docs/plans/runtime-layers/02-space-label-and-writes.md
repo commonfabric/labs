@@ -257,7 +257,10 @@ a declaration checks only `SinkBranch`, which includes the sources of amounts,
 and `SinkDestination` (PLAN-76). The verifier records the writes whose sources
 all declare fitting readers. The message for a refused write names the source
 and what helps: "`draft` decides what this handler stores. Declare its release,
-or store the result in a field whose readers may know it."
+or store the result in a field whose readers may know it." Today the compiler
+reports a private condition (D18), and says nothing about a text that is built
+from a private value, although the server refuses both beside a public write.
+With this change it reports both, because the length of the text sets an amount.
 
 _Tests:_ `exec/tests/execution/handler_admission.rs`, then the four places. Ana
 pushes a private price and a public name; Ben reads the name, and can sort and
@@ -265,7 +268,11 @@ remove. Ben receives the same for both values of a secret: the [example](#today)
 from a button, a query and a stored field; a shared write under a private
 condition, before a `throw`, or beside `note.repeat(n)` with a short and a long
 `note`. `mine = draft` beside a shared write is stored if `draft` declares Ana.
-A query that does not read the price stays on the index
+If `secret` and `copied` both declare Ana, then beside `turns = turns + 1` in a
+public field `copied = secret` is stored, and until this change refused.
+`copied = secret + "!"` stays refused, also in a loop over rows, and so does
+`if (copied === "zzz") copied = "y"`. The compiler names the cause of both. A
+query that does not read the price stays on the index
 (`exec/src/eval/indexed.rs`) with 0, 1 and 100 private prices. In a shared field
 whose readers name the acting person, a private note of Ana's decides that
 something is written: refused if the field has Ben's value or none, and stored
