@@ -219,6 +219,15 @@ export class EngineSession {
       if (!deltas.length && !refusals?.length && !outcomes.length) return;
       return { ...message, deltas, refusals, outcomes };
     }
+    if (message.kind === "editors") {
+      // One message can hold texts for several views. Each host picks out
+      // the updates for its own editors.
+      const ids = message.updates.flatMap((u) => u.editors.map((e) => e.subId));
+      for (const id of new Set(ids)) {
+        this.#views.get(id)?.receive(message, bytes);
+      }
+      return;
+    }
     if ("subId" in message && message.subId && this.#mounted(message.subId)) {
       this.#views.get(message.subId)?.receive(message, bytes);
       return;

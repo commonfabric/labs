@@ -608,6 +608,52 @@ describe("EngineSession", () => {
     await home.close();
   });
 
+  it("hands shared texts to each view that shows one of them", async () => {
+    const { target, engine, deliver } = directoryPair(true);
+    const views = [0, 1, 2].map(() => {
+      const view = engine!.mount();
+      const received: Bytes[] = [];
+      view.listen((bytes) => received.push(bytes));
+      return { view, received };
+    });
+    const editor = (view: number, mount: number) => ({
+      subId: views[view].view.subId,
+      view: 1,
+      hole: 0,
+      at: {
+        space: sub.space,
+        instance: sub.instance,
+        path: [],
+        planHash: plan,
+        template: 0,
+        mount,
+      },
+    });
+    const texts = (seq: bigint) =>
+      encodeMessage({
+        kind: "editors",
+        seq,
+        updates: [
+          {
+            update: { kind: "snapshot", version: 0n, text: "Milk" },
+            editors: [editor(0, 1), editor(1, 1)],
+          },
+          {
+            update: { kind: "presence", admitted: true, peers: [] },
+            editors: [editor(0, 1), editor(0, 2)],
+          },
+        ],
+      });
+    deliver(texts(1n));
+    expect(views.map(({ received }) => received))
+      .toEqual([[texts(1n)], [texts(1n)], []]);
+    // A text for a view that is gone reaches the others.
+    views[0].view.close();
+    deliver(texts(2n));
+    expect(views.map(({ received }) => received.length)).toEqual([1, 2, 0]);
+    await target.close();
+  });
+
   it("isolates presence from opening and failed views", async () => {
     const { home, engine, sent, deliver } = directoryPair(true);
     const opening = engine!.mount();
