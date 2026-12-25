@@ -256,9 +256,10 @@ impl Shared {
         media_type: String,
         bytes: &[u8],
     ) -> Result<Option<Result<serde_json::Value, ()>>, crate::interconnect::GateRefusal> {
-        let Some(()) = turn.slot.wake(self, turn.id).ok() else {
+        let id = turn.id;
+        if self.wake_as(&mut turn.slot, id, peer, None).is_err() {
             return Ok(None);
-        };
+        }
         let Some(live) = turn.slot.live.as_ref() else {
             return Ok(None);
         };
@@ -366,7 +367,7 @@ impl Shared {
         #[cfg(any(test, debug_assertions))]
         let _turn = super::remote::Active::enter();
         let id = turn.id;
-        if turn.slot.wake(self, id).is_err() {
+        if self.wake_as(&mut turn.slot, id, peer, None).is_err() {
             return Fetched::Refused;
         }
         let Some(live) = turn.slot.live.as_deref() else {

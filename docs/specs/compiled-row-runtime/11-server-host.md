@@ -340,13 +340,21 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
 
 - **SERVER-29.** The core decides how a space is opened. The host calls
   `open_space`, or an entry point that implies it, and never opens a space's
-  database itself.
+  database itself to serve it. The check of SERVER-30 reads the files of a
+  parked space and writes nothing.
 - **SERVER-30.** A space parks when it has no subscription, no queued event,
   no turn in progress, and no upgrade under a follow in progress
   ([FOLLOW-17](25-releases-and-following.md#learning-of-a-release)), and has
   been idle for the configured time. Under memory pressure the server first
   asks the core to drop relations nobody reads, then parks the least
   recently used spaces that have no subscription.
+  A session's request opens the parked space that it names only if the
+  session may have access. The server reads that from the space's files: a
+  role of the person or of everybody, or, where the request uses one, the
+  invitation or a publication for everybody. A request without any of them
+  gets the answer that a space which does not exist gives, and the space
+  stays parked. If the files leave it open who has access, the space opens
+  and decides.
 - **SERVER-31.** Parking writes the space's `next_due`: the earliest of its
   due rules, its expiries that fire rules, and its space-owned lease
   renewals (peer `RuleWatch` registrations for parked cross-space rules are

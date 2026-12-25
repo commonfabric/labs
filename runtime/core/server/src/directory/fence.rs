@@ -118,7 +118,7 @@ fn sqlite_failure(code: std::ffi::c_int) -> rusqlite::Error {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::{path::PathBuf, sync::Arc};
 
     use commonfabric_core_exec::space_instance::{
@@ -145,10 +145,10 @@ mod tests {
 
     const LIMIT: Duration = Duration::from_secs(20);
 
-    struct Fixture {
-        directory: Directory,
-        id: SpaceId,
-        instance: SpaceId,
+    pub(in crate::directory) struct Fixture {
+        pub(in crate::directory) directory: Directory,
+        pub(in crate::directory) id: SpaceId,
+        pub(in crate::directory) instance: SpaceId,
         peer: Arc<Peer>,
         output: DeliveryQueue,
         _lease: Lease,
@@ -156,7 +156,7 @@ mod tests {
     }
 
     impl Fixture {
-        fn new() -> HostResult<Self> {
+        pub(in crate::directory) fn new() -> HostResult<Self> {
             let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
             let (lease, peer, output) = connect(&host);
             let root = tempfile::tempdir()?;
@@ -164,6 +164,7 @@ mod tests {
                 root.path(),
                 CreationPolicy {
                     default: Some(2),
+                    invitation_lifetime_ms: 86_400_000,
                     ..Default::default()
                 },
             )?;
@@ -179,7 +180,7 @@ mod tests {
             })
         }
 
-        fn file(&self, tree: &str) -> HostResult<PathBuf> {
+        pub(in crate::directory) fn file(&self, tree: &str) -> HostResult<PathBuf> {
             layout::locate(&self.root.path().canonicalize()?.join(tree), self.id)
         }
 
@@ -204,9 +205,18 @@ mod tests {
 
         /// A signed grant, which the server writes to the space and then to
         /// the restore journal.
-        async fn grant(&self, event: u8) -> HostResult<EventMessage> {
+        pub(in crate::directory) async fn grant(&self, event: u8) -> HostResult<EventMessage> {
             let member = SigningKey::from_seed(&[event; 32]).did().digest();
             let verb = SpaceVerb::Grant(Subject::Principal(PrincipalId(member)), Role::Reader);
+            self.event(event, verb).await
+        }
+
+        /// The owner's signed event with the identifier `event` that runs `verb`.
+        pub(in crate::directory) async fn event(
+            &self,
+            event: u8,
+            verb: SpaceVerb<'_>,
+        ) -> HostResult<EventMessage> {
             let time = crate::lifecycle::now();
             let shared = &self.directory.shared;
             let mut turn = shared.turn(self.id).await?;
@@ -250,7 +260,8 @@ mod tests {
                 client_event_id: vec![event; 32],
                 plan: None,
                 created_at_ms: time as f64,
-                arguments: verb.arguments(),
+                arguments: commonfabric_core_abi::space::invitation_arguments(verb)
+                    .unwrap_or_else(|| verb.arguments()),
                 evidence: Some(evidence),
                 session_values: vec![],
                 owning_row: None,
@@ -278,7 +289,10 @@ mod tests {
             Ok(self.output.try_recv()?.0)
         }
 
-        async fn send(&mut self, event: &EventMessage) -> HostResult<Outcome> {
+        pub(in crate::directory) async fn send(
+            &mut self,
+            event: &EventMessage,
+        ) -> HostResult<Outcome> {
             let event_request =
                 Request::View(ClientMessage::Event(event.clone()), Default::default());
             let (frame, _) = FrameMessage::decode_batch(&self.request(event_request).await?)?;

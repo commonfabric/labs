@@ -2406,7 +2406,7 @@ impl Shared {
             let Some(branch) = super::admin::merge_id(m) else {
                 return Ok(None);
             };
-            turn.slot.wake(self, id)?;
+            self.wake_as(&mut turn.slot, id, peer, Some(request))?;
             let Some(live) = turn.slot.live.as_ref().filter(|l| m.instance == l.instance) else {
                 return Ok(None);
             };
@@ -2452,7 +2452,7 @@ impl Shared {
         {
             return Ok(None);
         }
-        turn.slot.wake(self, id)?;
+        self.wake_as(&mut turn.slot, id, peer, Some(request))?;
         let Some(live) = turn.slot.live.as_mut() else {
             return Ok(None);
         };
@@ -2608,14 +2608,15 @@ impl Shared {
             peer.defer_for(&request, wait.unwrap_or(peer.limits.retry_after_ms));
             return Ok(());
         }
-        if let Err(error) = slot.wake(self, id) {
+        let opened = self.wake_as(slot, id, peer, Some(&request));
+        if let Err(error) = &opened {
             eprintln!(
                 "Directory wake failed for {}: {}",
                 crate::auth::redacted_space(&id),
                 crate::auth::scrub_log_text(&error.to_string())
             );
-            return Err(error);
         }
+        let refused = !opened?;
         let admission = if admission.deferred {
             let Some(admitted) = self.admit(peer, &mut request, false) else {
                 return Ok(());
@@ -2627,6 +2628,10 @@ impl Shared {
         } else {
             admission
         };
+        if refused {
+            peer.refuse(&request);
+            return Ok(());
+        }
         let home = slot.home(id);
         let mut write = match &request {
             Request::View(ClientMessage::Event(event), _) => {
@@ -6681,7 +6686,7 @@ pub(super) mod tests {
         connect_as(host, case, 2)
     }
 
-    fn connect_as(
+    pub(in crate::directory) fn connect_as(
         host: &Deployment,
         case: AuthorityCase,
         seed: u8,
