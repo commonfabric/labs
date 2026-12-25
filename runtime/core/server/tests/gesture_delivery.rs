@@ -657,9 +657,13 @@ export default pattern((s: PatternState<State>) => ({
   </main>,
 }));"#
         .replace("OWNER", &owner);
-    // The browser draws a part, and the server one that takes a handler.
-    for (takes, gives) in [("", ""), ("press: Verb<void>;", "press={add(s)}")] {
+    // The browser draws a part, and the server one that takes a handler. A page
+    // opens only if no part that the server draws shows a session field.
+    let count = "<i>{s.presses} presses</i>";
+    let verb = ("press: Verb<void>;", "press={add(s)}", "");
+    for (takes, gives, shows) in [("", "", count), verb] {
         let source = source.replace("TAKES", takes).replace("GIVES", gives);
+        let source = source.replace(count, shows);
         let mut app = Harness::install(compile(&source), &[1, 2]).await;
         let result = app.fire(0, click("Add")).await;
         assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
@@ -675,7 +679,8 @@ export default pattern((s: PatternState<State>) => ({
 
             // A press that changes only the session can stay in the browser. The
             // server then reports no outcome, so the count shows whether it ran.
-            for (press, presses) in [("Use", used), ("Skip", used + 1)] {
+            let presses = [("Use", used), ("Skip", used + 1)];
+            for (press, presses) in presses.into_iter().filter(|_| !shows.is_empty()) {
                 app.fire(viewer, click(press)).await;
                 let count = format!("{presses} presses");
                 assert_eq!(app.view(viewer).one("i").text, count, "{takes} {press}");

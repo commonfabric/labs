@@ -160,26 +160,8 @@ pub(crate) fn check_bound(
     if matches(plan, ty, value, 0, &mut nodes, world, isolated) {
         Ok(())
     } else {
-        trace_debug(&format!(
-            "check_bound isolated={isolated} {:?}",
-            plan.types[ty.0 as usize]
-        ));
         Err(Refusal::InvalidInput)
     }
-}
-
-#[cfg(target_arch = "wasm32")]
-pub(crate) fn trace_debug(_: &str) {}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn trace_debug(what: &str) {
-    let trace = std::backtrace::Backtrace::force_capture().to_string();
-    let frames: Vec<_> = trace
-        .lines()
-        .filter(|l| l.contains("commonfabric"))
-        .take(14)
-        .collect();
-    eprintln!("DEBUG {what}\n{}", frames.join("\nDEBUG   "));
 }
 
 fn matches(

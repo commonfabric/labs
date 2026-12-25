@@ -3227,7 +3227,6 @@ impl Bindings for BrowserBindings {
                 {
                     self.peers.remove(&actor.id);
                 }
-                eprintln!("DEBUG {error} {error:?}");
                 diagnostics::subscription(&request, "subscribe", &*error);
                 ViewReply::Refusal(Refusal::Refused)
             }

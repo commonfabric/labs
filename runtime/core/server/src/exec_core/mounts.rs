@@ -496,7 +496,6 @@ fn mount(
             let Some((mut values, relations)) =
                 captured(eval, &child, row, &captures, configured, labels)
             else {
-                eprintln!("DEBUG captured {:?}", site.target);
                 if matches!(site.target, SubPlanTarget::Reference { .. }) {
                     return Some(());
                 }
@@ -565,7 +564,6 @@ fn mount(
             let captured = (values, relations);
             let world = application(eval, (&part.found, own), &child, row.id, captured, labels);
             let Some(world) = world else {
-                eprintln!("DEBUG application {:?}", site.target);
                 if matches!(site.target, SubPlanTarget::Reference { .. }) {
                     return Some(());
                 }
@@ -702,10 +700,7 @@ fn mount(
         // What a part looks up is another instance's to choose, so the
         // same holds for any error of such a part.
         Err(_) if dynamic || looks_up => return Some(()),
-        Err(error) => {
-            eprintln!("DEBUG window {hash:?} {error:?}");
-            return None;
-        }
+        Err(_) => return None,
     };
     if let Some(((_, next), input)) = cache {
         next.remember(key, hash, view, input, &image);
@@ -780,9 +775,7 @@ fn window(
     let mut image = views::Image::new();
     let mut counters = Default::default();
     views::walk(plan, sub, |id, nested| {
-        let mut out = eval
-            .read_display(id, display, &[], labels, 16_777_216, &mut counters)
-            .inspect_err(|e| eprintln!("DEBUG read_display {e:?}"))?;
+        let mut out = eval.read_display(id, display, &[], labels, 16_777_216, &mut counters)?;
         let slot = if let Some(w) = nested {
             out = eval.template_window(
                 plan.views[&id].query,
@@ -797,8 +790,7 @@ fn window(
         } else {
             0
         };
-        let packed = views::pack_window(eval, display, id, &out, labels)
-            .inspect_err(|e| eprintln!("DEBUG pack {e:?}"))?;
+        let packed = views::pack_window(eval, display, id, &out, labels)?;
         image.insert((id, slot), packed);
         Ok(out.rows)
     })?;
@@ -810,8 +802,7 @@ fn window(
         eval.bindings,
         eval.writer_authority,
     );
-    views::check_window(check, sub, display.clone(), &image, labels)
-        .inspect_err(|e| eprintln!("DEBUG check_window {e:?} {image:?}"))?;
+    views::check_window(check, sub, display.clone(), &image, labels)?;
     Ok(image)
 }
 
