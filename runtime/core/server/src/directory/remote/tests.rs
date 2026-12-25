@@ -1004,7 +1004,15 @@ async fn a_smaller_event_does_not_pass_one_that_has_no_room() -> HostResult<()> 
     let position = committed(outcome);
     first.await??;
     for (id, text) in &texts {
-        let outcome = host.settle(&mut writer, host.sign(text, *id)).await?;
+        // An event counts against the queue until shortly after its answer.
+        let mut tries = 0..100;
+        let outcome = loop {
+            let outcome = host.settle(&mut writer, host.sign(text, *id)).await?;
+            if !matches!(outcome, Outcome::Busy { .. }) || tries.next().is_none() {
+                break outcome;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
         assert_eq!(committed(outcome), position + u64::from(*id) - 1);
     }
     Ok(())
