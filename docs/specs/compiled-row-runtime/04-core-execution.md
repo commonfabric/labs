@@ -562,7 +562,8 @@ boundary.
   it draws the same values.
 - **CORE-67.** The executor produces the same record of observations as the
   reference interpreter for every function run: result, labels, staged
-  effects, fault code, and fuel.
+  effects, fault code, and fuel. The fuel can be less where the run shares
+  work with other runs of the same query (CORE-68).
 - **CORE-68.** A fused pipeline, a pushed-down predicate, a shared operator,
   and a static label derivation are optimizations. Each is admitted with an
   argument that the rows, the labels, the refusals, and the per-row faults
@@ -570,11 +571,19 @@ boundary.
   Counts of work belong to the executor's plan and are not compared with the
   reference. They are held to
   [Targets and measurement](01-targets-and-measurement.md#counts-of-work).
+  The functions of one query evaluation share the positions of the rows in a
+  list that they search, such as with `indexOf`, `includes` or `findIndex`. The
+  evaluation is charged once for each element of the list, and then for each
+  search a number of units that grows with the logarithm of its length. If the
+  list has an element that is not a row, the evaluation is charged for the
+  elements up to the first such one, and then for every search in full. The
+  reference interpreter compares every element in every search.
 
 ### Fuel
 
 Fuel is the count of work a function run is charged. It is a function of the
-run's inputs and of nothing else.
+run's inputs and of nothing else, except in a query, where a run is not charged
+for work that an earlier run of the same evaluation has done for it (CORE-68).
 
 - **CORE-69.** Each operation of the representation has a fixed charge in
   the cost table. An operation whose work depends on the size of a value
