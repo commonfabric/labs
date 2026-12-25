@@ -4799,6 +4799,37 @@ export default pattern((s:PatternState<State>)=>({[UI]:<ul>
 }
 
 #[test]
+fn a_wished_list_takes_an_interface_whose_fields_say_how_they_are_stored() {
+    let source = r#"
+import {pattern,UI,isReady,type Confidential,type Default,type PatternState,type RequiresIntegrity,type Wish} from "@commonfabric/pattern-language";
+type Anna = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"did:key:anna"}];
+type Author = {kind:"authored-by";subject:"did:key:anna"};
+interface Item { name:FIELD }
+export default pattern((s:PatternState<{offered:Wish<LIST,"home","items">}>)=>({[UI]:<ul>
+    {isReady(s.offered) && s.offered.map(item=><li>{item.name}</li>)}
+</ul>}));"#;
+    let page = |field: &str, list: &str| {
+        let source = source.replace("FIELD", field).replace("LIST", list);
+        request(&source)
+    };
+    for field in [
+        r#"Default<string,"">"#,
+        "Confidential<string,Anna>",
+        r#"Confidential<Default<string,"">,Anna>"#,
+    ] {
+        let (_, plan) = accepted(&page(field, "Item[]"));
+        assert!(plan.inputs.values().any(|input| input.wish.is_some()));
+    }
+    for (field, list) in [
+        ("RequiresIntegrity<string,Author>", "Item[]"),
+        ("string", "RequiresIntegrity<Item[],Author>"),
+    ] {
+        let message = "a wished list of records cannot require integrity";
+        refused_with(&page(field, list), message, field);
+    }
+}
+
+#[test]
 fn a_wished_list_of_texts_needs_a_guard() {
     let source = r#"
 import {pattern,UI,isReady,type PatternState,type Wish} from "@commonfabric/pattern-language";

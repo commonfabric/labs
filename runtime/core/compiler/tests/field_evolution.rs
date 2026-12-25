@@ -74,6 +74,10 @@ fn version_with(
 }
 
 fn upgrade(a: &Version, b: &Version) -> UpgradePlan {
+    check(a, b).unwrap()
+}
+
+fn check(a: &Version, b: &Version) -> Result<UpgradePlan, UpgradeRejection> {
     b.lock.check_extends(&a.lock).unwrap();
     let current = verify_plan(&a.plan).unwrap();
     let candidate = verify_plan(&b.plan).unwrap();
@@ -81,7 +85,7 @@ fn upgrade(a: &Version, b: &Version) -> UpgradePlan {
         current: &a.lock.upgrade_snapshot().unwrap(),
         candidate: &b.lock.upgrade_snapshot().unwrap(),
     };
-    verify_upgrade(&UpgradeCheckInput::new(&current, &candidate, locks)).unwrap()
+    verify_upgrade(&UpgradeCheckInput::new(&current, &candidate, locks))
 }
 
 #[test]
@@ -854,4 +858,43 @@ fn a_public_field_that_becomes_private_takes_the_policy_name_of_an_earlier_outpu
         ),
         "{changes:?}"
     );
+}
+
+#[test]
+fn an_installed_page_can_start_to_wish_for_a_value_and_change_its_type() {
+    let source = |fields: &str| {
+        format!(
+            r#"
+import {{pattern,type Default,type PatternState,type Wish}} from '@commonfabric/pattern-language';
+interface Tag {{text:string}}
+export const Page = pattern((s:PatternState<{{note:Default<string,"">;{fields}}}>)=>({{note:s.note}}));
+"#
+        )
+    };
+    let wished = [
+        r#"wished:Wish<string,"space","tags">"#,
+        r#"wished:Wish<Tag[],"space","tags">"#,
+        r#"wished:Wish<{text:string;size:number}[],"space","tags">"#,
+    ];
+    for fields in wished {
+        let first = version(&source(""), LockMode::Update, None);
+        let mut before = version(&source(fields), LockMode::Update, Some(&first.lock));
+        upgrade(&first, &before);
+        for fields in wished {
+            let after = version(&source(fields), LockMode::Update, Some(&before.lock));
+            upgrade(&before, &after);
+            before = after;
+        }
+    }
+    // A value that the page stores still needs a default.
+    let first = version(&source(""), LockMode::Update, None);
+    let next = version(
+        &source("wished:string"),
+        LockMode::Update,
+        Some(&first.lock),
+    );
+    assert!(matches!(
+        check(&first, &next),
+        Err(UpgradeRejection::MissingDefault(_))
+    ));
 }

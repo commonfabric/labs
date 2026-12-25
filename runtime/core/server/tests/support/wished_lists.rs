@@ -1,7 +1,7 @@
 //! Pages that show a list which another pattern offers (DATA-91, DATA-34).
 
 use super::{
-    instance_bindings::{instance, pattern},
+    instance_bindings::{instance, pattern, upgrade},
     part_lookups::{Tab, call, times},
     *,
 };
@@ -31,7 +31,7 @@ struct Page {
     shows: &'static [&'static str],
 }
 
-const PAGES: [Page; 8] = [
+const PAGES: [Page; 9] = [
     Page {
         lookup: r#"tags:Wish<Tag[],"SOURCE","records">"#,
         item: "tag.text",
@@ -64,6 +64,11 @@ const PAGES: [Page; 8] = [
     },
     Page {
         lookup: r#"tags:Wish<{text:string;size:string}[],"SOURCE","records">"#,
+        item: "tag.text",
+        shows: &["unavailable"],
+    },
+    Page {
+        lookup: r#"tags?:Wish<{text:string;size:string}[],"SOURCE","records">"#,
         item: "tag.text",
         shows: &["unavailable"],
     },
@@ -262,4 +267,115 @@ async fn a_page_with_two_wished_lists_saves_its_own_fields() {
     tab.follow("home", vec!["mine Pink"]).await;
     add(&mut owner, shared, 94, "Grey", 1.0).await;
     tab.follow("space", vec!["ours Grey"]).await;
+}
+
+/// Offers a list whose texts only the first person may read.
+const PRIVATE: &str = r#"
+import {pattern,handler,type PatternState,type Default,type Confidential} from "@commonfabric/pattern-language";
+type Mine = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"PERSON"}];
+interface Tag {text:Confidential<string,Mine>;size:number}
+type State = {tags:Default<Tag[],[]>};
+const add = handler<{text:Confidential<string,Mine>;size:number},State>(({text,size},s)=>{s.tags.push({text,size});});
+export const Root = pattern((s:PatternState<State>)=>({add:add(s),records:s.tags}));
+"#;
+
+/// Shows the sizes that a list of the space has, or also its texts.
+const SIZES: &str = r#"
+import {pattern,UI,isUnavailable,type PatternState,type Wish} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{tags:Wish<ITEM[],"space","records">}>)=>({
+    [UI]:<main><h1>Tags</h1>{isUnavailable(s.tags) ? <i>unavailable</i>
+        : <ul>{s.tags.map(tag=><li>{SHOWN}</li>)}</ul>}</main>
+}));
+"#;
+
+#[tokio::test]
+async fn a_page_shows_no_field_of_a_list_that_its_viewer_may_not_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(dir.path()).await;
+    let mut owner = server.connect(1).await;
+    let source = PRIVATE.replace("PERSON", &did(&id(1)));
+    let modules = [("main.tsx", source.as_str())];
+    let (frame, _, space) =
+        install_instance(&server, 12, "main.tsx", &modules, |_| [].into(), true).await;
+    let reader = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, space, 9, reader).await;
+    add(&mut owner, root(space, &frame), 90, "Red", 7.0).await;
+    let pages = [
+        ("{size:number}", "`size ${tag.size}`", ["size 7", "size 7"]),
+        (
+            "{text:string;size:number}",
+            "`size ${tag.size} of ${tag.text}`",
+            ["size 7 of Red", "unavailable"],
+        ),
+    ];
+    for (n, (item, shown, texts)) in pages.into_iter().enumerate() {
+        let source = SIZES.replace("ITEM", item).replace("SHOWN", shown);
+        let n = 2 * n as u8 + 20;
+        let lock = pattern(&mut owner, space, &source, n).await;
+        let app = instance(&mut owner, space, &lock, n + 1, &[]).await;
+        for (signer, text) in [1, 2].into_iter().zip(texts) {
+            let url = format!("ws://{}/ws", server.addr);
+            let mut socket = socket::authenticate_url(url.clone(), signer).await;
+            let view = lock.views.active["entry#Page.[UI]"];
+            let sent = open_view(&mut socket, subscription(app.0, app.1, view)).await;
+            let sent = sent.encode().unwrap();
+            let own = signer == 1 && item.contains("text");
+            assert_eq!(
+                sent.windows(3).any(|w| w == b"Red"),
+                own,
+                "{item}, {signer}"
+            );
+
+            let socket = socket::authenticate_url(url, signer).await;
+            let (_, render) = Tab::show(socket, item, app, &lock).await;
+            assert_eq!(times(&render, text), 1, "{item}, {signer}");
+        }
+    }
+}
+
+/// A page with a field of its own. `WISH` is an input that a later version adds.
+const GROWING: &str = r#"
+import {pattern,handler,UI,isReady,type PatternState,type Default,type Wish} from "@commonfabric/pattern-language";
+type State = {note:Default<string,"no note">;WISH};
+const write = handler<{},State>((_,s)=>{s.note=`${s.note} more`;});
+export const Page = pattern((s:PatternState<State>)=>({
+    write:write(s),
+    [UI]:<main><h1>{s.note}</h1>SHOWN</main>
+}));
+"#;
+
+#[tokio::test]
+async fn a_new_version_of_a_page_can_look_up_a_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(dir.path()).await;
+    let mut owner = server.connect(1).await;
+    let modules = [("main.tsx", ROOT)];
+    let (frame, _, space) =
+        install_instance(&server, 12, "main.tsx", &modules, |_| [].into(), true).await;
+    add(&mut owner, root(space, &frame), 90, "Red", 1.0).await;
+    let source = GROWING.replace("WISH", "").replace("SHOWN", "");
+    let mut lock = pattern(&mut owner, space, &source, 20).await;
+    let app = instance(&mut owner, space, &lock, 21, &[]).await;
+    call(&mut owner, app, "write", 22, vec![]).await;
+    let mut note = "no note more".to_owned();
+    let items = [
+        ("{text:string}", "tag.text", "Red"),
+        ("{size:number}", "`size ${tag.size}`", "size 1"),
+    ];
+    for (n, (item, shown, text)) in items.into_iter().enumerate() {
+        let list = format!("{{isReady(s.tags) && s.tags.map(tag=><p>{{{shown}}}</p>)}}");
+        let wish = format!(r#"tags:Wish<{item}[],"space","records">"#);
+        let source = GROWING.replace("WISH", &wish).replace("SHOWN", &list);
+        let n = n as u8;
+        let saved = upgrade(&mut owner, space, &source, &lock, 30 + n, 1 + u64::from(n)).await;
+        let SaveResult::Accepted { lock: next, .. } = saved else {
+            panic!("{item}: {saved:?}")
+        };
+        lock = PlanLock::parse(std::str::from_utf8(&next).unwrap()).unwrap();
+        let (mut tab, first) = Tab::open(&server, item, app, &lock).await;
+        assert_eq!([&note, text].map(|t| times(&first, t)), [1, 1], "{item}");
+        call(&mut owner, app, "write", 40 + n, vec![]).await;
+        note += " more";
+        tab.follow(item, vec![&note]).await;
+    }
 }

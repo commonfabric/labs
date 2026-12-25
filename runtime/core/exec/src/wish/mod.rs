@@ -383,7 +383,7 @@ impl Evaluator<'_> {
         });
         // Only a host resolves a wish.
         #[cfg(target_arch = "wasm32")]
-        let listed = None;
+        let listed = shape.list.as_ref().map(|_| Err(Unavailable::Refused));
         let mut value = match output.rows.len() {
             _ if let Some(list) = listed => list?,
             _ if collection && shape.field.is_none() => {
@@ -516,6 +516,7 @@ impl Evaluator<'_> {
         id: InputId,
         labels: &mut LabelDictionary,
     ) -> Result<QueryOutput, Refusal> {
+        // An installed plan can take the rows of an offer as they are.
         let rows = |shape: Match| shape.list.is_none() && shape.field.is_none();
         let offered = self.matched(id).is_ok_and(|(_, shape)| rows(shape));
         if !offered || self.world.inputs.contains_key(&id) {

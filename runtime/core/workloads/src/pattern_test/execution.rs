@@ -1766,7 +1766,9 @@ impl Runner<'_> {
         let mut args = vec![arg];
         for &input in definition.state.values() {
             let value = eval.input(input, &mut self.labels);
+            // A value that the test gives fails for another reason.
             if value.is_err()
+                && !snap.world.inputs.contains_key(&input)
                 && let Some(refusal) = eval.wish_refusal(input)
             {
                 self.store.0.admission_mut().release(&admission);

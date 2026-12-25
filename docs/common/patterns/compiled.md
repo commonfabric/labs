@@ -357,12 +357,13 @@ them makes the whole page unavailable. Use `isUnavailable` to show something
 else in either place. A handler that reads one of them is refused, and the
 message names the field or query. When the reader declares the exported value as
 optional, it reads `undefined` instead.
-Tuples and the members of a tagged union are matched whole, so adding a field
-to one member stops its readers in the same way. A wish for a single record also
-matches it whole, and a wish for a list matches its records by name. Keep the
-order and the tags of a union's members when you change it: a reader tells the
-members apart by their order. No check finds a new tag, or a swap of members
-whose fields have the same types. When a field of an exported record cannot be
+Tuples and the members of a tagged union are matched whole, so adding a field to
+one member stops its readers in the same way. A wish for a single record also
+matches it whole, and a wish for a list matches its records by name. The records
+of a wished list cannot have a field that requires integrity. Keep the order and
+the tags of a union's members when you change it: a reader tells the members
+apart by their order. No check finds a new tag, or a swap of members whose
+fields have the same types. When a field of an exported record cannot be
 computed, a reader on the same server still gets the other fields. A reader on
 another server gets no part of the record.
 

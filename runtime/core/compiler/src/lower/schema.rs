@@ -268,8 +268,10 @@ pub(super) fn wish(f: &Field) -> Option<WishSpec> {
 }
 
 /// Another instance offers the list that a wish finds. Its records are values,
-/// also in a pattern that stores rows of the same `interface`.
-fn offered_list(f: &Field) -> Field {
+/// also in a pattern that stores rows of the same `interface`. What a field of
+/// that `interface` says about its storage is for those rows: a value that is
+/// offered brings its own label.
+fn offered_list(f: &Field) -> std::result::Result<Field, String> {
     let mut field = f.clone();
     let list = match &f.ty {
         Ty::Optional(t) => t.as_ref(),
@@ -278,9 +280,23 @@ fn offered_list(f: &Field) -> Field {
     if wish(f).is_some()
         && matches!(list, Ty::Array(element, _) if !matches!(**element, Ty::Instance(_)))
     {
-        field.ty = crate::types::plain(&f.ty);
+        let requires = |f: &Field| {
+            f.attributes
+                .iter()
+                .any(|(name, _)| name == "RequiresIntegrity")
+        };
+        let mut required = false;
+        field.ty = crate::types::plain(&f.ty, &mut |f| {
+            required |= requires(f);
+            f.attributes.clear();
+        });
+        // Each field of an offered record has a label of its own. A check of
+        // the record would not see them.
+        if required || requires(f) && list.item().is_some_and(|item| item.fields().is_some()) {
+            return Err("a wished list of records cannot require integrity".into());
+        }
     }
-    field
+    Ok(field)
 }
 
 fn attribute_present(f: &Field) -> bool {
@@ -457,7 +473,7 @@ pub(super) fn inventory(
                     key: None,
                 })
                 .fields
-                .insert(name.clone(), offered_list(f));
+                .insert(name.clone(), offered_list(f)?);
         }
     }
     // The host seeds a singleton for each bound relation. A provider with
