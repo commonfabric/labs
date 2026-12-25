@@ -208,7 +208,21 @@ pub(super) async fn open_with_features(
     reads_for: Option<&[u8]>,
     understands: Vec<String>,
 ) -> (Socket, [u8; 32]) {
-    let (socket, token, _) = open_session(url, signer, kind, reads_for, understands, None).await;
+    let (socket, token, _) =
+        open_session(url, signer, kind, &[], reads_for, understands, None).await;
+    (socket, token)
+}
+
+/// Opens a session whose signer acts through the encoded delegations.
+#[allow(dead_code)]
+pub(super) async fn open_with_chain(
+    url: String,
+    signer: u8,
+    kind: ClientKind,
+    chain: &[Vec<u8>],
+) -> (Socket, [u8; 32]) {
+    let understands = vec!["base".into()];
+    let (socket, token, _) = open_session(url, signer, kind, chain, None, understands, None).await;
     (socket, token)
 }
 
@@ -222,7 +236,7 @@ pub(super) async fn open_with_scope(
     scope: Option<Vec<u8>>,
 ) -> Socket {
     let base = vec!["base".into()];
-    let open = open_session(url, signer, ClientKind::Row, reads_for, base, scope);
+    let open = open_session(url, signer, ClientKind::Row, &[], reads_for, base, scope);
     open.await.0
 }
 
@@ -230,6 +244,7 @@ async fn open_session(
     url: String,
     signer: u8,
     kind: ClientKind,
+    chain: &[Vec<u8>],
     reads_for: Option<&[u8]>,
     understands: Vec<String>,
     scope: Option<Vec<u8>>,
@@ -253,10 +268,10 @@ async fn open_session(
         panic!()
     };
     let Detached {
+        chain,
         grant: reads_for,
         keys,
-        ..
-    } = detach(&[], reads_for);
+    } = detach(chain, reads_for);
     let reads_for = reads_for.as_deref();
     let open = Control::Open(Open {
         kind,
@@ -266,7 +281,7 @@ async fn open_session(
         keys,
         signing_key: key(signer).public_key().to_vec(),
         signature: open_proof(&key(signer), &nonce, &identity, &authority).unwrap(),
-        chain: vec![],
+        chain,
         scope,
         client: None,
     });
@@ -306,6 +321,7 @@ pub(super) async fn signed_view(
         format!("ws://{addr}/ws"),
         signer,
         browser(),
+        &[],
         None,
         vec!["base".into(), "d52".into(), "d52-compact".into()],
         None,
