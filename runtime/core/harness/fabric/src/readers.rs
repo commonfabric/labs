@@ -271,6 +271,7 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::{key, people, row};
 
     #[test]
     fn t_ident_17_a_bound_states_only_clauses_of_people() {
@@ -296,5 +297,57 @@ mod tests {
         let opaque = Atom::Service("bakery".into());
         assert!(bound(vec![opaque, reader]).is_err());
         assert!(bound(vec![user("did:ada"), user("did:ben")]).is_err());
+    }
+
+    #[test]
+    fn t_ident_26_only_what_the_space_governs_needs_no_floor_there() {
+        let person = key(1).did().clone();
+        let (here, elsewhere) = (row(10, 3), row(11, 3));
+        // The server need not name the person among the readers.
+        let own = governed(people(&["did:ben"]), space_id(&here).unwrap(), &person);
+        assert_eq!(reads(&own).unwrap(), std::slice::from_ref(&person));
+        assert!(floor(&own, &here).unwrap().is_public());
+        assert_eq!(floor(&own, &elsewhere).unwrap(), own);
+
+        // The same readers stated by a value keep their clause, once.
+        let mut read = own.clone();
+        let stated = people(&["did:ben"]);
+        for _ in 0..2 {
+            let clauses = stated.0.confidentiality.clone();
+            read.0.confidentiality.extend(clauses);
+        }
+        assert_eq!(floor(&read, &here).unwrap(), stated);
+    }
+
+    #[test]
+    fn what_governs_an_outcome_governs_the_handles_it_mints() {
+        let own = governed(people(&["did:ben"]), [7; 32], key(1).did());
+        let mut out = events::plain(Disposition::Ok, &Label::default());
+        for label in [Some(Label::default()), None] {
+            out.referents.push(Referent {
+                space: None,
+                identity: row(10, 3).to_string(),
+                kind: "instance".into(),
+                shape: "instance".into(),
+                label,
+            });
+        }
+        let before = out.clone();
+        govern(&mut out, &Label::default());
+        assert_eq!(out, before);
+        govern(&mut out, &own);
+        let joined = views::join(&Label::default(), &own);
+        assert_eq!(out.label.as_ref(), Some(&joined));
+        assert_eq!(out.referents[0].label.as_ref(), Some(&joined));
+        // A handle without a label of its own stays under the ceiling.
+        assert_eq!(out.referents[1].label, None);
+    }
+
+    #[test]
+    fn only_the_answer_not_found_hides_an_instance() {
+        let status = |status: &str| client::Failure(json!({"status":status}));
+        assert!(not_found(&status("not-found")));
+        assert!(!not_found(&status("refused")));
+        assert!(!not_found(&ClientError::Timeout));
     }
 }

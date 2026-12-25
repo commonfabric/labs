@@ -462,6 +462,7 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::{described, field, people, sample, text};
 
     #[test]
     fn repeated_records_use_indexes_and_plain_arrays_use_handles() {
@@ -528,5 +529,149 @@ mod tests {
         assert!(made[0].starts_with("fabric_x_finish_"));
         assert!(made[2].starts_with("fabric_x__order_"));
         assert_eq!(BTreeSet::from(made.clone()).len(), made.len());
+    }
+
+    fn verb(name: &str, event: Vec<Field>) -> Export {
+        Export {
+            event: Some(Type::Record(event)),
+            effects: vec!["write".into()],
+            callable: Some(Callable::Meets),
+            ..sample(name, ExportKind::Verb)
+        }
+    }
+
+    #[test]
+    fn t_tool_4_each_type_has_a_schema_of_its_own() {
+        let scalar = |name: &str| Type::Scalar(name.into());
+        let made = |ty: &Type| schema(ty, "/at", &mut vec![], false);
+        for (name, expected) in [
+            ("value", json!(true)),
+            ("bool", json!({"type":"boolean"})),
+            ("time", json!({"type":"integer"})),
+            ("number", json!({"type":"number"})),
+            ("unit", json!({"type":"null"})),
+            ("blob", json!({"type":"object"})),
+            ("decimal(10,2)", json!({"type":"object"})),
+            ("text", json!({"type":"string"})),
+        ] {
+            assert_eq!(made(&scalar(name)), expected, "{name}");
+        }
+        assert_eq!(made(&Type::Opened(Box::new(scalar("text")))), json!(false));
+        let either = json!({"anyOf":[{"type":"string"},{"type":"null"}]});
+        assert_eq!(made(&Type::Optional(Box::new(scalar("text")))), either);
+        let nullable = [text(1, "text"), field(2, "null", scalar("null"))];
+        assert_eq!(made(&Type::Union(nullable.into())), either);
+        let cases = vec![field(1, "closed", scalar("unit")), text(2, "until")];
+        let union = made(&Type::Union(cases));
+        assert_eq!(union["anyOf"][0], json!({"const":"closed"}));
+        assert_eq!(union["anyOf"][1]["required"], json!(["until"]));
+    }
+
+    #[test]
+    fn t_tool_4_a_verb_takes_handles_where_its_type_has_references() {
+        let label = people(&["did:ada"]);
+        let mut order = verb(
+            "order",
+            vec![text(1, "bread"), field(2, "a/b", Type::Instance(1))],
+        );
+        order.needs_person = true;
+        let made = describe(&order, "order", label.clone(), 1000).unwrap();
+        assert_eq!(made.label, Some(label));
+        let descriptor = made.descriptor;
+        assert!(descriptor.description.contains("review by a person"));
+        assert_eq!(descriptor.effect, ToolEffect::Change);
+        assert_eq!(descriptor.repeatable_for_ms, Some(1000));
+        let position = &descriptor.references[0];
+        assert_eq!(position.pointer, "/a~1b");
+        assert_eq!(position.kind.as_deref(), Some("instance"));
+
+        let line = Type::Record(vec![field(3, "bread", Type::Reference(1))]);
+        let lines = field(4, "lines", Type::Array(Box::new(line)));
+        let made = describe(&verb("order", vec![lines]), "order", Label::default(), 1).unwrap();
+        assert_eq!(made.descriptor.references.len(), 1);
+        assert_eq!(made.descriptor.references[0].pointer, "/handles");
+        let required = &made.descriptor.input_schema["required"];
+        assert_eq!(required, &json!(["args", "handles"]));
+
+        order.event = None;
+        assert!(describe(&order, "order", Label::default(), 1).is_err());
+    }
+
+    #[test]
+    fn t_tool_4_a_query_can_be_continued_and_changes_nothing() {
+        let query = Export {
+            parameters: vec![text(1, "more")],
+            ..sample("orders", ExportKind::Query)
+        };
+        let made = describe(&query, "orders", Label::default(), 1000).unwrap();
+        let descriptor = made.descriptor;
+        assert_eq!(descriptor.effect, ToolEffect::Read);
+        assert_eq!(descriptor.repeatable_for_ms, None);
+        assert_eq!(descriptor.references[0].pointer, "/more_");
+        assert_eq!(descriptor.input_schema["required"], json!(["more"]));
+    }
+
+    #[test]
+    fn a_verb_with_an_effect_beyond_the_rows_is_external() {
+        let mut order = verb("order", vec![]);
+        assert_eq!(effect(&order), ToolEffect::Change);
+        order.effects.push("fetch".into());
+        assert_eq!(effect(&order), ToolEffect::External);
+    }
+
+    #[test]
+    fn t_tool_14_only_verbs_that_the_scope_and_the_caller_meet_are_offered() {
+        use commonfabric_core_identity::Covered;
+
+        let order = verb("order", vec![field(1, "bread", Type::Reference(1))]);
+        let owned = Export {
+            requirements: vec!["owner".into()],
+            ..verb("close", vec![])
+        };
+        let shared = Export {
+            requirements: vec!["writer".into()],
+            ..verb("rename", vec![])
+        };
+        let unmet = Export {
+            callable: Some(Callable::DoesNotMeet),
+            ..verb("audit", vec![])
+        };
+        let d = described(vec![
+            sample("orders", ExportKind::Query),
+            order,
+            owned,
+            shared,
+            unmet,
+        ]);
+        let names = |scope: &Scope| {
+            let tools = other_tools(&d, scope);
+            let names = tools.iter().map(|t| t["name"].as_str().unwrap().to_owned());
+            names.collect::<Vec<_>>()
+        };
+        let role = |role| Scope { role, ..Scope::ALL };
+        assert_eq!(names(&Scope::ALL), ["orders", "order", "close", "rename"]);
+        assert_eq!(names(&role(Role::Writer)), ["orders", "order", "rename"]);
+        assert_eq!(names(&role(Role::Reader)), ["orders", "order"]);
+        let one = Scope {
+            verbs: Covered::Only(vec![(d.lineage.0, "close".into())]),
+            ..Scope::ALL
+        };
+        assert_eq!(names(&one), ["orders", "close"]);
+        let order = &other_tools(&d, &Scope::ALL)[1];
+        assert_eq!(order["input"]["properties"]["bread"]["type"], "integer");
+    }
+
+    #[test]
+    fn an_instance_without_a_stated_label_is_not_taken_for_public() {
+        use commonfabric_core_protocol::outcome::ObservationLabel;
+
+        let mut d = described(vec![]);
+        assert!(description(&d).is_err());
+        let label = people(&["did:ada"]);
+        d.existence = Some(ObservationLabel {
+            id: 1,
+            label: label.0.clone(),
+        });
+        assert_eq!(description(&d).unwrap(), label);
     }
 }

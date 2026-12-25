@@ -1280,6 +1280,126 @@ async fn the_reading_session_learns_what_the_writing_one_is_not_told() -> Result
     Ok(())
 }
 
+/// Accepts a client of the deployment `server` at `listener`: its request for
+/// the description, its session, and a further session for its writes.
+async fn accept_with_writer(
+    listener: &TcpListener,
+    server: &SigningKey,
+    person: &Credentials,
+) -> Result<Socket> {
+    let authority = listener.local_addr()?.to_string();
+    let description = signed_description(server, &authority, "/ws".into())?;
+    serve_description(listener, &description).await?;
+    let (mut peer, _) = accept_socket(listener).await?;
+    let open = challenge_for(&authority, &mut peer, server, 1, person, None).await?;
+    welcome(&mut peer, server, open, person.signer.did(), 0, 60000).await?;
+    assert_eq!(binary(&mut peer).await?, Further.encode());
+    let open = challenge_for(&authority, &mut peer, server, 2, person, None).await?;
+    welcome(&mut peer, server, open, person.signer.did(), 1, 60000).await?;
+    Ok(peer)
+}
+
+/// Loses the connection of a writing session after it sent a call. The server
+/// has recorded the call if `recorded`.
+async fn call_through_a_lost_writer(recorded: bool) -> Result<()> {
+    use commonfabric_core_protocol::{
+        outcome::{self, Disposition, Shown, Value},
+        outcome_query::{OutcomeQuery, Settled, SettledState},
+        protocol::{EventOutcome, FrameMessage, Outcome},
+    };
+
+    let server = SigningKey::from_seed(&[2; 32]);
+    let person = Arc::new(credentials(1));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("ws://{}", listener.local_addr()?);
+    let dir = tempfile::tempdir()?;
+    let journal = Journal(dir.path().to_owned());
+    let id = [7; 32];
+    let receipt = || outcome::Outcome {
+        event: Some(id.to_vec()),
+        request: None,
+        generation: 1,
+        disposition: Disposition::Committed {
+            positions: Default::default(),
+            result: Shown::Value(Value::Unit),
+            minted: vec![],
+        },
+        observation: None,
+    };
+    let respond = async {
+        let mut peer = accept_with_writer(&listener, &server, &person).await?;
+        describe_target(&mut peer, person.signer.did().digest()).await?;
+        let sent = binary(&mut peer).await?;
+        assert_eq!(Routing::decode(&sent).unwrap().session, 1);
+        drop(peer);
+
+        let mut peer = accept_with_writer(&listener, &server, &person).await?;
+        // The session that reads asks before anything is sent again.
+        let asked = binary(&mut peer).await?;
+        assert_eq!(Routing::decode(&asked).unwrap().session, 0);
+        let query = OutcomeQuery::decode(&asked).unwrap();
+        assert_eq!(query.client_event_id, id);
+        let state = if recorded {
+            SettledState::Found(receipt())
+        } else {
+            SettledState::NotRecorded {
+                trimmed_before_ms: 0,
+            }
+        };
+        let settled = Settled {
+            seq: 1,
+            request_id: query.request_id,
+            state,
+        };
+        send(&mut peer, 0, settled.encode().unwrap()).await?;
+        if !recorded {
+            let resent = binary(&mut peer).await?;
+            assert_eq!(Routing::decode(&resent).unwrap().session, 1);
+            let frame = FrameMessage {
+                seq: 1,
+                replies: vec![EventOutcome {
+                    client_event_id: id.to_vec(),
+                    kind: Outcome::Receipt(Box::new(receipt())),
+                }],
+                ..Default::default()
+            };
+            send(&mut peer, 1, frame.encode_batch(1, &[]).unwrap()).await?;
+        }
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(peer)
+    };
+    let call = async {
+        let mut client = Client::connect(&endpoint, person.clone(), journal.clone(), None).await?;
+        let writer = client.open_further_session(person.clone()).await?;
+        client.submit_through(Some(writer))?;
+        let verb = crate::at(
+            &client.home_address()?,
+            crate::Entity::Row([6; 32]),
+            vec!["reset".into()],
+        )?;
+        let outcome = client
+            .call(&verb, json!({}), id, &mut |_| Ok(false))
+            .await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((client, outcome))
+    };
+    let both = async { tokio::try_join!(call, respond) };
+    let ((client, outcome), _peer) = timeout(TIMEOUT, both).await??;
+    assert_eq!(outcome["status"], "committed", "{outcome}");
+    // Later writes go through a writing session of the new connection.
+    assert!(client.writer.as_ref().is_some_and(|w| w.is_connected()));
+    assert!(journal.list(true)?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn call_10_a_lost_writing_session_learns_of_a_recorded_call() -> Result<()> {
+    call_through_a_lost_writer(true).await
+}
+
+#[tokio::test]
+async fn call_10_a_lost_writing_session_sends_an_unrecorded_call_again() -> Result<()> {
+    call_through_a_lost_writer(false).await
+}
+
 /// Journals a call whose connection ends before the server answers it.
 async fn cut_off_call(journal: &Journal, id: Id) -> Result<()> {
     let (mut client, mut peer) = journal_session(journal.clone()).await?;
