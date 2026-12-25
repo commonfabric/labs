@@ -90,6 +90,11 @@ pub struct ReferenceSite {
 }
 
 impl ReferenceSite {
+    /// Whether a later read can ask the provider.
+    pub(crate) fn asks(&self, reader: &VerifiedPlan) -> bool {
+        self.methods(reader).next().is_some() || self.windows(reader).next().is_some()
+    }
+
     pub(crate) fn windows<'a>(
         &'a self,
         reader: &'a VerifiedPlan<'_>,

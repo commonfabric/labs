@@ -287,6 +287,19 @@ fn the_server_composes_a_page_whose_part_applies_a_provider_with_a_lookup() {
     }
 }
 
+#[test]
+fn a_projection_reads_a_limited_number_of_instances_for_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let nested = NestedProvider::write(dir.path(), fixture());
+    let assets = nested.catalog(dir.path()).unwrap();
+    let mut demand = nested.demand(&assets);
+    for _ in 0..2 {
+        demand.begin([2; 32], 0);
+        assert!((0..2048).all(|_| demand.count()));
+        assert!(!demand.count());
+    }
+}
+
 pub(super) fn scan_request(instance: Id) -> SubscribeMessage {
     SubscribeMessage {
         sub_id: 1,
