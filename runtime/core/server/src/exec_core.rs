@@ -1868,6 +1868,7 @@ impl BrowserBindings {
             revisions: &self.revisions,
             store: read.sequencer.store(),
         };
+        demand::include_targets(plan, &mut required);
         // First hydration can be the largest read of the subscription.
         // The caller restores the prior registration if admission fails.
         read.worlds.set_subscription(

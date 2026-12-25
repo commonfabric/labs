@@ -965,6 +965,8 @@ impl Execution<'_> {
             })
             .transpose()
             .ok()?;
+        // Empty while the request can need every relation.
+        let scanned = std::cell::OnceCell::<std::collections::BTreeSet<RelationId>>::new();
         // Only the independent load oracle and historical replay read a full
         // relation from the snapshot. Live reads share the sequenced root. With
         // an `owner`, only that instance's rows are decoded.
@@ -1008,7 +1010,8 @@ impl Execution<'_> {
             };
             let (root, work) = live
                 .with_space_engine(|engine| {
-                    engine.directory_root(live.core.store(), table, key.relation, &head)
+                    let scans = |r| scanned.get().is_none_or(|s| s.contains(&r));
+                    engine.directory_root(live.core.store(), table, key.relation, scans, &head)
                 })
                 .map_err(|_| {
                     commonfabric_core_store::binding::Error::Format("Cannot load directory image")
@@ -1232,6 +1235,9 @@ impl Execution<'_> {
                 }
                 Some(load)
             });
+            if let Some(loaded) = &loaded {
+                let _ = scanned.set(loaded.scanned.clone());
+            }
             let bindings = reader
                 .read(|snapshot| {
                     let id = Id::from_bytes(instance);
