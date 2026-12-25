@@ -9646,7 +9646,7 @@ async fn a_text_for_one_person_reaches_the_sessions_of_that_person() {
     // shows the rest.
     let expected = [
         "main page: secret refused secret | secret refused secret | refused | secret refused",
-        "lookup: secret nothing secret | secret nothing secret | nothing | secret nothing",
+        "lookup: secret nothing secret | secret nothing secret | none | secret none",
         "near: secret withheld secret | secret withheld secret | withheld | secret withheld",
         "far: secret withheld secret | secret withheld secret | withheld | withheld withheld",
     ];
@@ -9695,12 +9695,12 @@ async fn a_limited_session_reads_the_rows_of_a_page_that_its_limit_admits() {
         let text = vec![("text", Argument::Text(text.into()))];
         super::part_lookups::call(&mut owner, app, verb, n, text).await;
     }
-    let view = subscription(app.0, app.1, page.views.active["entry#Page.[UI]"]);
     let mut wrong = vec![];
-    for (name, private, program) in &mut programs(&server).await {
-        let read = open_view(program, view.clone()).await;
-        let shown = ["public", "withheld", "secret", "hidden"].map(|text| carries(&read, text));
-        if shown != [true, !*private, *private, *private] {
+    for (name, private, program) in programs(&server).await {
+        let (_, painted) = super::part_lookups::Tab::show(program, name, app, &page).await;
+        let texts = ["public", "withheld", "secret", "hidden"];
+        let shown = texts.map(|text| super::part_lookups::paints(&painted, text));
+        if shown != [true, !private, private, private] {
             wrong.push(format!("{name}: {shown:?}"));
         }
     }

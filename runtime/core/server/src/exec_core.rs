@@ -1219,8 +1219,10 @@ impl BrowserBindings {
         let dictionary = &mut projection.dictionary;
         let world = &mut projection.world;
         let homes = self.roots.attach(actor, plan, world);
-        let (mut session, viewer) =
-            checked(policy.session(&browser(&self.connections, actor), 0, dictionary))?;
+        let connection = browser(&self.connections, actor);
+        let (mut session, viewer) = checked(policy.session(&connection, 0, dictionary))?;
+        let limit = self.roots.limit(actor);
+        let viewer = checked(told(&policy, limit, &connection, dictionary))?.unwrap_or(viewer);
         if let Some(directory) = &self.installations[&policy.instance].selection.directory {
             session.bind_owner(subject(directory.creator).as_str().into());
         }
@@ -5213,6 +5215,23 @@ impl RowAccess<'_> {
         let role = self.authority.map_or(self.role, |a| self.role.min(a.cap()));
         sender_may_read_row(role, viewer, &shape).then_some(label)
     }
+}
+
+/// What a session with a limit is told of an event, whose handler reads all that the
+/// person may read (CALL-15, CALL-16). A session without a limit has none.
+pub(crate) fn told(
+    policy: &BrowserPolicy,
+    limit: Option<ReadLimit>,
+    session: &BrowserSession,
+    labels: &commonfabric_core_kernel::LabelDictionary,
+) -> Result<Option<commonfabric_core_kernel::Clearance>, commonfabric_core_exec::Refusal> {
+    if limit.is_none() {
+        return Ok(None);
+    }
+    let mut limited = policy.clone();
+    limited.access.limit = limit;
+    let (_, display) = limited.session(session, 0, labels)?;
+    Ok(Some(display))
 }
 
 /// Whether nothing can hide the outcome of an event from its sender when it is

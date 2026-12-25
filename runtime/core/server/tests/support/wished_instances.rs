@@ -780,7 +780,9 @@ async fn a_page_outside_a_home_shows_the_cards_that_its_viewer_may_see() {
     }
     // The owner of the home, another reader of the page, and that reader's sessions
     // that read for the owner: in the home, there with a bound that names nobody, in
-    // the home and on the page, and there with this bound.
+    // the home and on the page, and there with this bound. The bound admits nothing
+    // that the readers of the home protect (IDENT-17), so the lookups of such a session
+    // have only the reader's own home, which offers nothing.
     //
     // The home keeps the card of the lookup in its own space, and a page of another
     // space has no address for it yet (SIDE-224). No rule asks for this.
@@ -793,16 +795,16 @@ async fn a_page_outside_a_home_shows_the_cards_that_its_viewer_may_see() {
          | Ada, Grace, no role | Ada, unavailable, no role",
         "the same beside a lookup: Ada, Grace, marked, role: owner \
          | Ada, unavailable, nothing, no role \
-         | Ada, Grace, marked, no role | Ada, unavailable, marked, no role \
-         | Ada, Grace, marked, no role | Ada, unavailable, marked, no role",
+         | Ada, Grace, marked, no role | Ada, unavailable, nothing, no role \
+         | Ada, Grace, marked, no role | Ada, unavailable, nothing, no role",
         "a card of a space: Ada, Grace | Ada, Grace | Ada, Grace | Ada, Grace \
          | Ada, Grace | Ada, Grace",
         "one card of a space: Ada, Grace, role: owner | Ada, Grace, role: reader \
          | Ada, Grace, role: reader | Ada, Grace, role: reader \
          | Ada, Grace, role: reader | Ada, Grace, role: reader",
         "a lookup: Ada, unavailable, unavailable, no note | Ada, nothing, nothing, no note \
-         | Ada, unavailable, unavailable, no note | Ada, unavailable, unavailable, no note \
-         | Ada, unavailable, unavailable, no note | Ada, unavailable, unavailable, no note",
+         | Ada, unavailable, unavailable, no note | Ada, nothing, nothing, no note \
+         | Ada, unavailable, unavailable, no note | Ada, nothing, nothing, no note",
     ];
     assert_eq!(seen, expected);
 }

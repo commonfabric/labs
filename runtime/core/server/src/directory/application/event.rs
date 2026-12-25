@@ -2625,6 +2625,12 @@ impl Execution<'_> {
             }
         }
         let (mut caller, display) = policy.session(&session, 0, &labels)?;
+        let limit = peer.and_then(|peer| match self.live {
+            Some(live) => peer.limit(live),
+            None => peer.verified.limit_as(peer.session.principal),
+        });
+        let told = crate::exec_core::told(&policy, limit.clone(), &session, &labels)?;
+        let display = told.unwrap_or(display);
         if let Some(creator) = self.core.and_then(|core| {
             core.instance_creator(commonfabric_core_ir::identity::Id::from_bytes(instance))
         }) {
@@ -3528,6 +3534,8 @@ impl Execution<'_> {
                 .map_err(|_| ReasonClass::Policy)?;
             // The receiver's own policies protect what it stores.
             let (_, display) = recipient.policy.session(&session, 0, &labels)?;
+            let told = crate::exec_core::told(&recipient.policy, limit, &session, &labels)?;
+            let display = told.unwrap_or(display);
             let plan = &forwarded.plan;
             if let Some(disposition) = refuse_foreign_files(&run, plan, &display, &mut labels) {
                 return declined(disposition);

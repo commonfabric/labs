@@ -1522,11 +1522,10 @@ export const List=pattern((s:PatternState<State>)=>({seed:seed(s),edit:edit(s),c
         "{hidden:?}"
     );
     let count = unit_event(&mut bounded, app, "count", 10).await;
-    let denied = invoke(&mut bounded, count).await;
+    let hidden = invoke(&mut bounded, count).await;
     assert!(
-        matches!(&denied.replies[0].kind,
-        Outcome::Rejected { reason } if reason.class() == ReasonClass::NotFound),
-        "{denied:?}"
+        matches!(receipt(&hidden).disposition, Disposition::Undisclosed),
+        "{hidden:?}"
     );
     server.stop().await;
 }

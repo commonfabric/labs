@@ -371,8 +371,9 @@ impl Peer {
         SpaceAccess::new(self.direct_read(live), self.reader(live).is_some())
     }
 
-    /// The same, for the roles at a published position of `space`. `shared` tells whether the page may show what the person reads there,
-    /// as in [`Self::shares`]. The caller has checked that the session is active.
+    /// The same, for the roles at a published position of `space`. The last argument
+    /// tells whether the page may show what the person reads there, as in
+    /// [`Self::shares`]. The caller has checked that the session is active.
     pub(super) fn access_by(
         &self,
         space: &SpaceId,

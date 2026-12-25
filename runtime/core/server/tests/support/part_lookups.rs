@@ -585,15 +585,11 @@ const ByProfile = pattern((s:PatternState<Own>)=>({[UI]:<p>{s.profile?.displayNa
 "#,
     ),
 ];
-/// The content of each page, and the texts that it shows.
-const MOTTOS: [(&str, [&str; 2]); 3] = [
-    (
-        r#"{s.motto ?? "no motto"}<i>{s.banner ?? "no banner"}</i>"#,
-        ["Festina lente", "no banner"],
-    ),
-    ("<Lines/>", ["Festina lente", "no banner"]),
-    // A page that shows an instance has no value of the root.
-    ("<ByProfile/><Lines/>", ["unavailable", "no banner"]),
+/// The content of each page.
+const MOTTOS: [&str; 3] = [
+    r#"{s.motto ?? "no motto"}<i>{s.banner ?? "no banner"}</i>"#,
+    "<Lines/>",
+    "<ByProfile/><Lines/>",
 ];
 
 #[tokio::test]
@@ -610,7 +606,7 @@ async fn a_part_finds_what_the_root_of_the_space_offers() {
     };
     let root = (space.0, root.as_slice().try_into().unwrap());
     let mut pages = vec![];
-    for (n, (content, shows)) in MOTTOS.iter().enumerate() {
+    for (n, content) in MOTTOS.into_iter().enumerate() {
         let n = 2 * n as u8 + 20;
         let parts = MOTTO_PARTS
             .iter()
@@ -622,17 +618,16 @@ async fn a_part_finds_what_the_root_of_the_space_offers() {
         );
         let lock = pattern(&mut owner, space, &source, n).await;
         let app = instance(&mut owner, space, &lock, n + 1, &[]).await;
-        pages.push((content, shows, app, lock));
+        pages.push((content, app, lock));
     }
     let mut tabs = vec![];
-    for (content, shows, app, lock) in pages {
+    for (content, app, lock) in pages {
         let (tab, first) = Tab::open(&server, content, app, &lock).await;
         let texts = ["Festina lente", "unavailable", "no motto", "no banner"];
         let shown = texts.into_iter().filter(|text| paints(&first, text));
-        assert_eq!(shown.collect::<Vec<_>>(), shows, "{content}");
-        if shows.contains(&"Festina lente") {
-            tabs.push((content, tab));
-        }
+        let expected = ["Festina lente", "no banner"];
+        assert_eq!(shown.collect::<Vec<_>>(), expected, "{content}");
+        tabs.push((content, tab));
     }
     let motto = Argument::Text("Carpe diem".into());
     call(&mut owner, root, "rename", 91, vec![("motto", motto)]).await;
