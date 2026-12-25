@@ -9,13 +9,10 @@ use commonfabric_core_ir::plan::{HandlerId, PlanHash};
 use commonfabric_core_protocol::argument::Argument;
 
 const PAGE: &str = r#"
-import {handler,pattern,UI,type AnyOf,type AuthoredByCurrentUser,type Confidential,type Default,type PatternState} from "@commonfabric/pattern-language";
-type Readers = readonly [AnyOf<readonly [
-    {type:"https://commonfabric.org/cfc/atom/User"; subject:"ONE"},
-    {type:"https://commonfabric.org/cfc/atom/User"; subject:"TWO"},
-]>];
+import {handler,pattern,UI,type AuthoredByCurrentUser,type Confidential,type Default,type PatternState} from "@commonfabric/pattern-language";
+type Reader = readonly [{type:"https://commonfabric.org/cfc/atom/User"; subject:"READER"}];
 type State = {
-    shared: Confidential<Default<{url:string}[],[]>, Readers>;
+    shared: Confidential<Default<{url:string}[],[]>, Reader>;
     signed: Default<{url:AuthoredByCurrentUser<string>}[],[]>;
     noted: Default<{url?:string}[],[]>;
 };
@@ -143,9 +140,7 @@ impl<'a> Open<'a> {
 }
 
 async fn instantiate_page(server: &Server) -> (FrameMessage, PlanLock, Space) {
-    let source = PAGE
-        .replace("ONE", &did(&id(1)))
-        .replace("TWO", &did(&id(2)));
+    let source = PAGE.replace("READER", &did(&id(1)));
     let modules = [("main.tsx", &*source)];
     instantiate_bound_root(server, "main.tsx", &modules, |_| Default::default()).await
 }
@@ -167,9 +162,12 @@ async fn t_label_42_a_typed_address_opens_whatever_the_limits_of_its_field() {
             open.send(&mut page, handler, url, *n).await;
         }
         Open::committed(&mut page, 2).await;
+        // Only one person may read the first list.
+        let readers = if handler == "entry#share" { 1 } else { 2 };
         for (_, url) in &urls {
-            open.check(1, url, true).await;
-            open.check(2, url, true).await;
+            for person in 1..=readers {
+                open.check(person, url, true).await;
+            }
         }
     }
 
