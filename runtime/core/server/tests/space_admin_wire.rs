@@ -3302,6 +3302,32 @@ fn assert_value(rows: &[u8], value: Value) {
     assert!(contains_value(rows, value), "{rows:?}");
 }
 
+/// The next server opens the space after such a refusal and answers the same.
+#[tokio::test]
+async fn a_writer_who_grants_a_role_is_told_that_it_needs_an_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let verb = SpaceVerb::Grant(person(3), Role::Reader);
+    let mut grant = None;
+    for _ in 0..2 {
+        let server = Server::start(dir.path(), 99).await;
+        if grant.is_none() {
+            let (mut owner, target) = setup(&server).await;
+            let role = SpaceVerb::Grant(person(2), Role::Writer);
+            commit(&mut owner, target, 3, role).await;
+            grant = Some(event(target, 4, verb.id(), verb.arguments(), None));
+        }
+        let mut writer = server.connect(2).await;
+        let denied = invoke(&mut writer, grant.clone().unwrap()).await;
+        assert!(
+            matches!(&denied.outcomes[0].kind, Outcome::Rejected { reason }
+                if reason.class() == ReasonClass::Role(Role::Owner)),
+            "{denied:?}"
+        );
+        drop(writer);
+        server.stop().await;
+    }
+}
+
 #[tokio::test]
 async fn sender_and_delegated_exports_keep_their_callers_authority() {
     let dir = tempfile::tempdir().unwrap();
