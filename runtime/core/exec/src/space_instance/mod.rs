@@ -16,9 +16,9 @@ mod transaction;
 mod verbs;
 mod views;
 
-use std::sync::OnceLock;
+use std::{collections::BTreeMap, sync::OnceLock};
 
-use commonfabric_core_ir::plan::LineageId;
+use commonfabric_core_ir::plan::{LineageId, PlanHash};
 use commonfabric_core_store::{
     binding::{Error, Result, Store},
     schema::outcome::ReasonClass,
@@ -87,6 +87,9 @@ pub struct SpaceInstance {
     admin: admin::Administration,
     settings: InvitationSettings,
     changes: OnceLock<Vec<MembershipChange>>,
+    /// For each plan that a followed release brought, the plan of the last such
+    /// release.
+    releases: OnceLock<BTreeMap<PlanHash, PlanHash>>,
     last_change: Option<MembershipChange>,
     call: Option<Call>,
     signer: Option<Box<commonfabric_core_store::signers::SignedBy>>,
@@ -132,6 +135,7 @@ impl SpaceInstance {
             settings: Default::default(),
             last_change: None,
             changes: OnceLock::new(),
+            releases: OnceLock::new(),
             call: None,
             signer: None,
             fenced: false,
