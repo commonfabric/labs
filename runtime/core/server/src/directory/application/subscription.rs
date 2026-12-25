@@ -962,14 +962,17 @@ impl Preview {
         for setter in setters {
             setter.apply(&mut rows)?;
         }
-        let missing = client::MissingTarget::Gone(&|r| self.rows.complete.contains(&r));
+        let (caller, display) = policy.session(&self.session, 0, &labels).ok()?;
+        let missing = client::MissingTarget::Gone {
+            loaded: &|r| self.rows.complete.contains(&r),
+            reader: caller.clearance(),
+        };
         let mut world =
             client::materialize_with(&policy, plan, rows, &mut labels, &classes, missing).ok()?;
         world.issue_instance = Some(Id::from_bytes(read.instance));
         super::inputs::attach(plan, &policy, &mut world)?;
         crate::exec_core::composition::Frame::prepare(plan, &mut world, &mut labels).ok()?;
         world.wishes.reset(live.core.space_id());
-        let (caller, display) = policy.session(&self.session, 0, &labels).ok()?;
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
         let eval = Evaluator::new(
@@ -1209,8 +1212,21 @@ impl Projection {
             return None;
         };
         let mut resolved = classes.found.into_inner();
-        let mut selected = Vec::new();
-        for row in result.rows.drain(..) {
+        let mut selected: Vec<_> = result
+            .rows
+            .drain(..)
+            .map(|row| client::ConfirmedRow {
+                relation,
+                row: row.into(),
+            })
+            .collect();
+        live.reader
+            .borrow_mut()
+            .read(|s| {
+                super::layout::fit_earlier_plan(&installed.plan, s, &self.classes, &mut selected)
+            })
+            .ok()?;
+        for client::ConfirmedRow { row, .. } in &selected {
             for &id in row
                 .field_labels
                 .values()
@@ -1227,10 +1243,6 @@ impl Projection {
                     slot.insert(labels.intern(label).ok()?);
                 }
             }
-            selected.push(client::ConfirmedRow {
-                relation,
-                row: row.into(),
-            });
         }
         client::update_rows(
             &mut self.world,

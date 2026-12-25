@@ -191,9 +191,13 @@ A _reference_ is a value that names something. There are seven kinds:
   it removed. An event keeps the stored value and label of each field that it
   does not write, whether or not it could read the field.
 
-  A browser does not know which rows are gone. A handler whose result is
-  final there (CLIENT-52) still finds the reference in a `PerSession`
-  field.
+  A browser cannot tell by itself which rows are gone. For the views that it
+  evaluates, the server names the rows that optional references in the values
+  of the page lead to and that this reader does not find, if the session
+  understands `removed-rows` (CONN-5). A handler that
+  reads and writes only `PerSession` fields sends nothing (CLIENT-52), so the
+  server learns of a reference that it copied with the next event that carries
+  the field. Until then, the tab still finds that reference.
 
   Nothing in a reference says which collection held a row that is gone, so
   a missing row can also be one that this reader may not know of. The field
@@ -205,8 +209,12 @@ A _reference_ is a value that names something. There are seven kinds:
   may have had other readers. Otherwise a read through the reference finds
   nothing in that one place, under the label of those collections. Either
   way, the outcome is the same for a row that exists and that this reader
-  may not know of. The list, the view and an event that does not read
-  through the reference are not affected (VIEW-79).
+  may not know of. The label of the row itself decides whether the reader
+  may, together with the evidence that releases it. The list, the view and
+  an event that does not read through the reference are not affected
+  (VIEW-79). A search of a collection does not read through the reference.
+  It has no match for a row that is gone, and as a read of the whole
+  collection it fails while one of the rows is withheld (LABEL-39).
 - **DATA-16.** A reference into another space names the space and the
   target. Reading through it follows
   [Across spaces and servers](12-across-spaces-and-servers.md).

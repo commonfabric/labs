@@ -2654,8 +2654,8 @@ fn ordinary_lookup_retains_the_source_on_a_miss_and_skip_audits_withheld_rows() 
     assert_eq!(*result.rows[0].field(COUNT).unwrap().value, Value::Int(1));
     assert_eq!(skipped.into_inner(), vec![key(&identity, 3)]);
 
-    // The host left out a row. A listing and a lookup of another row still work.
-    // A total and a lookup of the row itself are refused.
+    // The host left out a row. A listing and a lookup of another row still work,
+    // and a lookup of the row itself finds nothing. A total is refused.
     world.rows.remove(&key(&identity, 3));
     let mut strict = plan.clone();
     strict.queries.get_mut(&QUERY).unwrap().row_set_mode = RowSetMode::Strict;
@@ -2669,7 +2669,7 @@ fn ordinary_lookup_retains_the_source_on_a_miss_and_skip_audits_withheld_rows() 
         (key(&identity, 3), &verified, lookup, true),
         (key(&identity, 3), &strict, QUERY, false),
         (elsewhere, &strict, QUERY, true),
-        (key(&identity, 1), &verified, lookup, false),
+        (key(&identity, 1), &verified, lookup, true),
     ] {
         world.omitted = [(withheld.clone(), ())].into();
         let result = Evaluator::new(plan, &world, &viewer, &identity, &bindings, &writers).query(
