@@ -33,8 +33,9 @@ export function startEarly(
     sockets.prepare(socket);
   }
   // The browser keeps the database ready for a moment after a first read.
-  // This key holds nothing, and a failure shows again where a record is read.
-  binaryRecords(localStorage).read("").catch(() => {});
+  // This key holds nothing. A failure shows again where a record is read, also
+  // where the browser blocks storage and `localStorage` itself throws.
+  (async () => await binaryRecords(localStorage).read(""))().catch(() => {});
   let worker: WorkerCore | undefined = openWorkerCore(
     new URL(assets.wasm, base),
     new URL(assets.worker, base),

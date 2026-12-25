@@ -133,6 +133,27 @@ describe("startEarly()", () => {
     sockets.close();
   });
 
+  it("starts where the browser blocks storage", () => {
+    using started = page();
+    const storage = Object.getOwnPropertyDescriptor(
+      globalThis,
+      "localStorage",
+    )!;
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      get() {
+        throw new DOMException("Blocked", "SecurityError");
+      },
+    });
+    try {
+      startEarly(base, assets).sockets.close();
+    } finally {
+      Object.defineProperty(globalThis, "localStorage", storage);
+    }
+
+    expect(started.workers).toHaveLength(1);
+  });
+
   it("hands the worker to one view", () => {
     using _ = page();
     const early = startEarly(base, assets);
