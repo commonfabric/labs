@@ -10119,3 +10119,271 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)
     assert!(wrong.is_empty(), "{wrong:#?}");
     server.stop().await;
 }
+
+// Prints what the answer to `isUnavailable` stores in a field that everybody reads.
+#[tokio::test]
+async fn measure_the_answer_of_a_question() {
+    let user = |n: u8| did(&id(n));
+    let public = r#"import {pattern,type PatternState} from "@commonfabric/pattern-language";
+export const Page=pattern((s:PatternState<{title:string}>)=>({title:s.title}));"#;
+    let throws = r#"import {pattern,type PatternState} from "@commonfabric/pattern-language";
+const first=(t:string):string=>{if(t==="first")throw new Error("x");return t;};
+export const Page=pattern((s:PatternState<{title:string}>)=>({title:first(s.title)}));"#;
+    let costly = r#"import {pattern,type PatternState} from "@commonfabric/pattern-language";
+const first=(t:string):string=>{let n=0;for(let i=0;i<1000000000;i+=1){n=n+1;}return t+String(n);};
+export const Page=pattern((s:PatternState<{title:string}>)=>({title:first(s.title)}));"#;
+    let page = r#"
+import {handler,isUnavailable,pattern,type Default,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type State={card:InstanceRef<{title:string}>;log:Default<string,"empty">};
+const asks=handler<void,State>((_,s)=>{s.log=isUnavailable(s.card.title)?"gone":"there";});
+export const Page=pattern((s:PatternState<State>)=>({asks:asks(s),[UI]:<div><p>{s.log}</p></div>}));
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let policy = serde_json::json!({"creators": {(user(1)): 4}, "sender_role": true,
+        "invitation_lifetime_ms": 60_000, "invitation_by_secret": true});
+    std::fs::write(dir.path().join("creation.json"), policy.to_string()).unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, near) = setup(&server).await;
+    let far = (id(11), create(&mut owner, &genesis(11, 1, 8)).await);
+    let broken = (id(12), create(&mut owner, &genesis(12, 1, 8)).await);
+    for (n, person_, role) in [(240, 2, Role::Writer), (241, 3, Role::Reader)] {
+        let grant = SpaceVerb::Grant(person(person_), role);
+        commit(&mut owner, near, n, grant).await;
+    }
+    let mut n = 0;
+    let mut next = || {
+        n += 1;
+        n
+    };
+    let title = [("title", text("first"))];
+    let mut made = std::collections::BTreeMap::new();
+    let mut secrets: Vec<(Space, PlanLock)> = vec![];
+    for (name, space, source) in [
+        ("open", near, public),
+        ("protected", near, public),
+        ("removed", near, public),
+        ("secret", near, public),
+        ("throws", near, throws),
+        ("throws, secret", near, throws),
+        ("costly", near, costly),
+        ("costly, secret", near, costly),
+        ("far", far, public),
+        ("far secret", far, public),
+        ("broken", broken, public),
+    ] {
+        let lock = pattern(&mut owner, space, source, next()).await;
+        let one = instance(&mut owner, space, &lock, next(), &title).await;
+        if name.contains("secret") {
+            secrets.push((one, lock));
+        }
+        made.insert(name, one);
+    }
+    let lock = pattern(&mut owner, near, page, next()).await;
+    let mut wraps = vec![];
+    for private in [false, true] {
+        let source = wrapping("{title:string}", private);
+        wraps.push(pattern(&mut owner, near, &source, next()).await);
+    }
+    let mut cases = vec![];
+    for (name, &target) in &made {
+        let direct = if target.0 == near.0 {
+            Value::Ref(target.1)
+        } else {
+            address(&server, target)
+        };
+        let bound = [("card", direct.clone())];
+        let app = instance(&mut owner, near, &lock, next(), &bound).await;
+        cases.push((format!("{name}, direct"), app));
+        for (private, wrap) in [false, true].into_iter().zip(&wraps) {
+            let middle = instance(&mut owner, near, wrap, next(), &bound).await;
+            let named = [("card", Value::Ref(middle.1))];
+            let app = instance(&mut owner, near, &lock, next(), &named).await;
+            let way = if private { "private" } else { "public" };
+            cases.push((
+                format!("{name}, through an instance with a {way} input"),
+                app,
+            ));
+        }
+    }
+    let gone = one(made["removed"].1);
+    let gone = event(near, 239, SpaceVerbId::Remove, gone, None);
+    let reply = invoke(&mut owner, gone).await;
+    eprintln!("ANSWER remove: {:?}", reply.replies[0].kind);
+    drop(owner);
+    server.stop().await;
+    protect(dir.path(), made["protected"]);
+    for (one, lock) in &secrets {
+        eprintln!("ANSWER labelled {}", label_values(dir.path(), *one, lock));
+    }
+    std::fs::write(database(dir.path(), broken.0), b"no database").unwrap();
+
+    let server = Server::start(dir.path(), 99).await;
+    for presser in [2, 1] {
+        let mut socket = server.connect(presser).await;
+        for (n, (name, app)) in (1..).zip(&cases) {
+            let request = unit_event(&mut socket, *app, "asks", n).await;
+            let reply = invoke(&mut socket, request).await;
+            let kind = &reply.outcomes[0].kind;
+            let kind = match kind {
+                Outcome::Committed { .. } => "stored".to_owned(),
+                Outcome::Refused { reason } => format!("refused {:?}", reason.class()),
+                other => format!("{other:?}"),
+            };
+            let seen = match open(&server, 3, *app, &lock).await {
+                ServerMessage::First(first) => ["empty", "gone", "there"]
+                    .into_iter()
+                    .find(|word| contains_value(&first.rows, text(word)))
+                    .unwrap_or("nothing"),
+                _ => "no page",
+            };
+            eprintln!("ANSWER person {presser} | {name} | {kind} | person 3 sees {seen}");
+        }
+    }
+    server.stop().await;
+}
+
+/// Lets only the first person read the values that an instance was given.
+fn label_values(dir: &Path, instance: Space, lock: &PlanLock) -> usize {
+    use commonfabric_core_ir::plan::{LineageId, RelationId};
+    use commonfabric_core_store::schema::RelationKey;
+    let class = intern(dir, instance.0, alice());
+    let mut store = Store::open(database(dir, instance.0)).unwrap();
+    let mut changed = 0;
+    for &number in lock.relations.active.values() {
+        let relation = RelationKey {
+            lineage: LineageId(hex::decode(&lock.lineage).unwrap().try_into().unwrap()),
+            relation: RelationId(number),
+        };
+        let rows = store.read(|s| s.scan_relation(relation)).unwrap();
+        for mut row in rows.into_iter().filter(|row| row.owner == instance.1) {
+            let fields: Vec<_> = row.fields.keys().copied().collect();
+            for field in fields {
+                row.field_labels.insert(field, class);
+                changed += 1;
+            }
+            store.write(|w| w.upsert_row(relation, &row)).unwrap();
+        }
+    }
+    changed
+}
+
+// Prints who reads a value in a place that is declared for `CurrentPrincipal`.
+#[tokio::test]
+async fn measure_who_reads_a_private_place() {
+    use super::part_lookups::{Tab, paints};
+    let import = r#"import {handler,listWithSkip,pattern,UI,type AllowListingSkip,type AnyOf,type Confidential,type CurrentPrincipal,type Default,type PatternState,type Principal,type UserRole} from "@commonfabric/pattern-language";
+type Me = {type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal};
+"#;
+    let list = |readers: &str, team: &str| {
+        format!(
+            r#"{import}
+type State={{{team}kept:AllowListingSkip<Confidential<Default<{{text:string}}[],[]>,readonly [{readers}]>>}};
+const add=handler<{{text:string}},State>(({{text}},s)=>{{s.kept.push({{text}});}});
+export const Page=pattern((s:PatternState<State>)=>({{add:add(s),[UI]:<ul>{{listWithSkip(s.kept).map(r=><li>{{r.text}}</li>)}}</ul>}}));"#
+        )
+    };
+    let mine = list("Me", "");
+    let shared = list(
+        r#"AnyOf<readonly [Me,UserRole<"team">]>"#,
+        "team:Principal[];",
+    );
+    let column = format!(
+        r#"{import}
+type State={{kept:Default<{{name:string;text:Confidential<string,readonly [Me]>}}[],[]>}};
+const add=handler<{{text:string}},State>(({{text}},s)=>{{s.kept.push({{name:"row",text}});}});
+export const Page=pattern((s:PatternState<State>)=>({{add:add(s),[UI]:<ul>{{s.kept.map(r=><li><b>{{r.name}}</b><i>{{r.text}}</i></li>)}}</ul>}}));"#
+    );
+    let single = format!(
+        r#"{import}
+type State={{kept:Confidential<Default<string,"none">,readonly [Me]>}};
+const add=handler<{{text:string}},State>(({{text}},s)=>{{s.kept=text;}});
+export const Page=pattern((s:PatternState<State>)=>({{add:add(s),[UI]:<p>{{s.kept}}</p>}}));"#
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, near) = setup(&server).await;
+    for (n, who) in [(240, 2), (241, 3)] {
+        commit(
+            &mut owner,
+            near,
+            n,
+            SpaceVerb::Grant(person(who), Role::Writer),
+        )
+        .await;
+    }
+    let mut n = 0;
+    let mut locks = vec![];
+    for (name, source) in [
+        ("list for me", mine),
+        ("list for me or the team", shared),
+        ("field for me in a shared list", column),
+        ("single field for me", single),
+    ] {
+        n += 3;
+        let lock = pattern(&mut owner, near, &source, n).await;
+        let team = Value::Array(vec![Some(text(&did(&id(1))))]);
+        let bound = [("team", team)];
+        let bound = &bound[..usize::from(name.contains("team"))];
+        let app = instance(&mut owner, near, &lock, n + 1, bound).await;
+        let mut socket = server.connect(2).await;
+        let mut request = unit_event(&mut socket, app, "add", n + 2).await;
+        let describe = Describe {
+            space: app.0,
+            instance: app.1,
+            request_id: 1,
+        };
+        let described = exchange(&mut socket, describe.encode().unwrap()).await;
+        let described = Described::decode(&described).unwrap();
+        let export = described.exports.iter().find(|e| e.name == "add").unwrap();
+        let Some(commonfabric_core_protocol::describe::Type::Record(fields)) = &export.event else {
+            panic!()
+        };
+        request.arguments = arguments(&[(fields[0].id, text("a secret"))].into()).unwrap();
+        let reply = invoke(&mut socket, request).await;
+        eprintln!("READS {name}: {:?}", reply.outcomes[0].kind);
+        for who in [1, 2, 3] {
+            // Opens the page as the shell does, with its lists.
+            let url = format!("ws://{}/ws", server.addr);
+            let mut reader = socket::authenticate_url(url.clone(), who).await;
+            let view = lock.views.active["entry#Page.[UI]"];
+            let reply = open_view(&mut reader, subscription(app.0, app.1, view)).await;
+            let views = if matches!(reply, ServerMessage::First(_)) {
+                let sent = reply.encode().unwrap();
+                let reader = socket::authenticate_url(url, who).await;
+                let (_, painted) = Tab::show(reader, name, app, &lock).await;
+                format!(
+                    "sent {}, painted {}",
+                    paints(&sent, "a secret"),
+                    paints(&painted, "a secret")
+                )
+            } else {
+                format!("{reply:?}")
+            };
+            eprintln!("READS {name} | person {who} | {views}");
+        }
+        locks.push((name, lock));
+    }
+    server.stop().await;
+    let mut store = Store::open(database(dir.path(), near.0)).unwrap();
+    let labels = LabelStore::open(&store).unwrap();
+    for (name, lock) in locks {
+        for (path, &number) in &lock.relations.active {
+            let relation = commonfabric_core_store::schema::RelationKey {
+                lineage: commonfabric_core_ir::plan::LineageId(
+                    hex::decode(&lock.lineage).unwrap().try_into().unwrap(),
+                ),
+                relation: commonfabric_core_ir::plan::RelationId(number),
+            };
+            for row in store.read(|s| s.scan_relation(relation)).unwrap() {
+                let shape = |class| labels.class_shape(class).map(|shape| format!("{shape:?}"));
+                eprintln!(
+                    "READS {name} stored in {path}: row {:?}",
+                    shape(row.labels.existence)
+                );
+                for class in row.field_labels.values() {
+                    eprintln!("READS {name} stored in {path}: field {:?}", shape(*class));
+                }
+            }
+        }
+    }
+}
