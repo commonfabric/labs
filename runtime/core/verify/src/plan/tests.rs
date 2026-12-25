@@ -6819,6 +6819,19 @@ fn exchange_verifies_the_policy_reference_and_bound_code_after_round_trip() {
     mutation(&plan, InvalidPolicy, |p| {
         p.interface.transformations.get_mut(&id).unwrap().symbol = "relay".into()
     });
+
+    // The host's own measurement endorses the operation. A plan cannot.
+    let hash = executable_hash(&plan).unwrap();
+    let mut installed = InstalledPlan::from_executable(plan, hash).unwrap();
+    assert!(!installed.endorses_operations());
+    installed.endorse_operations(hash, &[[0; 32]]).unwrap();
+    assert!(!installed.endorses_operations());
+    installed.endorse_operations(hash, &[binding]).unwrap();
+    assert!(installed.endorses_operations());
+    assert!(installed.verified().endorsed_operation(id).is_some());
+    let other = installed.endorse_operations(PlanHash([0; 32]), &[binding]);
+    assert!(matches!(other, Err(PlanRejection::HashMismatch)));
+    assert!(!installed.endorses_operations());
 }
 
 #[test]

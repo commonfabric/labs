@@ -436,7 +436,8 @@ pub(super) async fn reply(socket: &mut Socket, event: EventMessage) -> Outcome {
 /// The outcome of an event and the frame that brought it.
 async fn answer(socket: &mut Socket, event: EventMessage) -> (FrameMessage, Outcome) {
     // A call can still hold the other space for a moment. The server says when
-    // to send the event again.
+    // to send the event again. It opens a closed space at least every 30 seconds.
+    let start = std::time::Instant::now();
     loop {
         let frame = invoke(socket, event.clone()).await;
         let reply = frame.replies.first().unwrap_or(&frame.outcomes[0]);
@@ -444,6 +445,10 @@ async fn answer(socket: &mut Socket, event: EventMessage) -> (FrameMessage, Outc
         let Outcome::Busy { retry_after_ms } = outcome else {
             return (frame, outcome);
         };
+        assert!(
+            start.elapsed().as_secs() < 90,
+            "The event waits without an end"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(retry_after_ms.into())).await;
     }
 }

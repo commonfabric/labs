@@ -921,6 +921,7 @@ export const understoodFeatures = [
   "mount-reuse",
   "list-reason",
   "first-view",
+  "first-drawing",
   "d52",
   compactEvidence,
 ] as const;
