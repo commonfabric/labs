@@ -20,6 +20,7 @@ import {
   cargoSuite,
   type CargoTarget,
   cargoTargets,
+  crateReach,
   featuresOff,
 } from "@commonfabric/ci/cargo";
 import type { CoverageMember } from "@commonfabric/ci/repository";
@@ -92,6 +93,7 @@ const RUNTIME = {
 /** The build of `cf`, which the Fabric test starts beside the harness. */
 const CF = {
   bins: ["cf"],
+  packages: ["commonfabric-core-cf"],
   for: [FABRIC],
 };
 
@@ -159,6 +161,17 @@ function inCore(
  * operation library's build script compiles in.
  */
 const UNICODE_DATA = "base/pattern-language/src/unicode-data.json";
+
+/**
+ * What the builds of some crates read outside their own directories. Beside
+ * the Unicode data, the compiler holds the pattern language's types, and the
+ * server the patterns of the system.
+ */
+const READS = new Map([
+  ["commonfabric-core-oplib", [UNICODE_DATA]],
+  ["commonfabric-core-compiler", ["base/pattern-language/src/"]],
+  ["commonfabric-core-server", ["patterns/system/"]],
+]);
 
 /** The arguments of a `cargo clippy` that fails on any warning. */
 const clippy = (...args: string[]) => [
@@ -479,9 +492,19 @@ export async function loadCargoSuites(root: string): Promise<Suite[]> {
   const files = await filesIn(root, LIBRARY_TESTS);
   if (files.length === 0) throw new Error(`${LIBRARY_TESTS} holds no tests`);
   const byCrate = await crates(root);
-  const checks = cargoChecks(builtFrom(await cargoCrates(root, CORE)));
+  const graph = await cargoCrates(root, CORE);
+  const checks = cargoChecks(builtFrom(graph));
   const isBudget = ({ name }: Check) => name === "browser-startup-budget";
   const targets = [...byCrate.values()].flat();
+  const runtime = {
+    ...RUNTIME,
+    reach: crateReach({
+      workspace: CORE,
+      crates: graph,
+      targets,
+      reads: READS,
+    }),
+  };
   const named = (units: readonly string[]): CargoTarget[] =>
     units.map((unit) => {
       const target = targets.find((candidate) => candidate.unit === unit);
@@ -518,7 +541,7 @@ export async function loadCargoSuites(root: string): Promise<Suite[]> {
     }),
     cargoSuite({
       id: "cargo",
-      ...RUNTIME,
+      ...runtime,
       targets: built,
       measured,
       builds: [
@@ -526,6 +549,7 @@ export async function loadCargoSuites(root: string): Promise<Suite[]> {
         // beside them.
         {
           bins: ["cf-harness"],
+          packages: ["harness-binary"],
           for: server.map(({ unit }) => unit),
         },
         CF,
@@ -541,7 +565,7 @@ export async function loadCargoSuites(root: string): Promise<Suite[]> {
     cargoSuite({
       id: "cargo-ignored",
       variant: "ignored",
-      ...RUNTIME,
+      ...runtime,
       targets: named([FABRIC, RELEASE]),
       ignored: "only",
       builds: [CF],
@@ -571,14 +595,14 @@ export async function loadCargoSuites(root: string): Promise<Suite[]> {
     cargoSuite({
       id: "cargo-faults",
       variant: "faults",
-      ...RUNTIME,
+      ...runtime,
       targets: named(FAULTS),
       features: ["harness-binary/faults"],
     }),
     cargoSuite({
       id: "cargo-clock",
       variant: "faults",
-      ...RUNTIME,
+      ...runtime,
       targets: named([CLOCK]),
       features: ["harness-binary/faults"],
       jobs: 1,

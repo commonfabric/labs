@@ -9,12 +9,13 @@
  * A pull request's lanes run the units the change edits and a budget of
  * tests chosen by score, so a test that imports a changed module can go
  * unrun until the default branch runs everything. This reads which test
- * files the change reaches through their imports, packs the pull request's
+ * files the change reaches through their imports, and which Rust tests it
+ * reaches through the crates they are built from, packs the pull request's
  * plan with the lanes' own code, and takes away every test that plan runs.
  * What is left is chosen nearest the change first, passing over each unit
  * that would take the run past `--seconds` of what the manifest says the
  * work costs. The run ends with a summary of what ran, what failed, and what was
- * left out.
+ * left out, naming every unit left out.
  *
  * The change is everything the working tree differs from the merge base
  * by, committed or not, since that is what the pull request will carry.
@@ -100,14 +101,11 @@ import { changeReach, MODULE_EXTENSIONS } from "./typecheck.ts";
  */
 export const GAP_SECONDS = 600;
 
-/** How many left-out units a report names before counting the rest. */
-const NAMED_LEFT_OUT = 10;
-
 const USAGE = `usage: test-gap [--dry-run] [--base <ref>] [--seconds <n>]
 
-Runs the tests the change in this working tree reaches through its imports
-that a pull request's default CI selection would not run, nearest the change
-first, passing over each test unit that would take the run past <n> seconds
+Runs the tests the change in this working tree reaches, through imports or
+through Rust crates, that a pull request's default CI selection would not run,
+nearest the change first, passing over each test unit that would take the run past <n> seconds
 of work as the test-selection manifest prices it (default ${GAP_SECONDS}).
 
   --dry-run      print what would run, and run nothing
@@ -211,12 +209,31 @@ export function sourceModules(
 }
 
 /**
+ * How many steps each unit of `suites` is from the change to `changed` through
+ * what it is built from, as its suite's `stepsFrom` says, by
+ * `<suite>\t<unit>`.
+ */
+export function unitSteps(
+  suites: readonly Suite[],
+  changed: ReadonlySet<string>,
+): Map<string, number> {
+  return new Map(
+    suites.flatMap((suite) =>
+      [...suite.stepsFrom?.(changed) ?? []].map(([unit, steps]) =>
+        [`${suite.id}\t${unit}`, steps] as const
+      )
+    ),
+  );
+}
+
+/**
  * The units `reach`, what `changeReach()` made of the change to `changed`,
  * reaches, each as `<suite>\t<unit>` against the number of steps between it
- * and the change. `sources` is what `unitSources()` says each unit runs.
+ * and the change. `sources` is what `unitSources()` says each unit runs, and
+ * `built` what `unitSteps()` says of the change.
  *
- * A unit is as far from the change as the nearest of the files it runs, and
- * a unit the change touches, or one of whose files it touches, is at no
+ * A unit is as far from the change as the nearest of the files it runs and of
+ * what it is built from, and a unit the change touches, or one of whose files it touches, is at no
  * steps. A change reaching everything
  * reaches every unit that runs a file, at one step. A unit running no file,
  * such as a repository gate, is reached only by a change
@@ -227,15 +244,16 @@ export function unitsReached(
   changed: ReadonlySet<string>,
   reach: ReadonlyMap<string, number> | "everything",
   sources: ReadonlyMap<string, readonly string[]>,
+  built: ReadonlyMap<string, number> = new Map(),
 ): Map<string, number> {
   const reached = new Map<string, number>();
   for (const [key, files] of sources) {
     const unit = key.slice(key.indexOf("\t") + 1);
-    let distance: number | undefined;
+    let distance = built.get(key);
     if (changed.has(unit) || files.some((file) => changed.has(file))) {
       distance = 0;
     } else if (reach === "everything") {
-      distance = files.length === 0 ? undefined : 1;
+      if (files.length > 0) distance = 1;
     } else {
       for (const file of files) {
         const hops = reach.get(file);
@@ -525,30 +543,42 @@ function unitLine(unit: GapUnit): string {
     `${unit.partly ? " the pull request skips" : ""})`;
 }
 
+/** `count` things called `noun`. */
+function counted(count: number, noun: string): string {
+  return `${count} ${noun}${count === 1 ? "" : "s"}`;
+}
+
+/** How many units and tests `units` holds, in words. */
+function sizeOf(units: readonly GapUnit[]): string {
+  const tests = units.reduce((sum, unit) => sum + unit.selections.length, 0);
+  return `${counted(units.length, "test unit")} with ${counted(tests, "test")}`;
+}
+
 /**
- * The lines naming the units left out, the first few of each kind by name:
- * those the budget left out, and those a workstation runs none of.
+ * The lines naming every unit left out: those the budget left out, and those
+ * a workstation runs none of, under the reason. The last line counts both, so
+ * that the end of a long output says how much did not run.
  */
 function leftOutLines(gap: Gap): string[] {
-  const named = <T>(items: readonly T[], line: (item: T) => string) => {
-    const rest = items.length - NAMED_LEFT_OUT;
-    return [
-      ...items.slice(0, NAMED_LEFT_OUT).map((item) => line(item)),
-      ...(rest > 0 ? [`  and ${rest} more`] : []),
-    ];
-  };
+  if (gap.over.length + gap.apart.length === 0) return [];
+  const byReason = Map.groupBy(gap.apart, ({ reason }) => reason);
   return [
     ...(gap.over.length === 0 ? [] : [
       `test-gap: left out ${gap.over.length} test unit(s) the change ` +
       `reaches, which would take the run past its ` +
       `${duration(gap.budgetSeconds)} budget; --seconds raises it:`,
-      ...named(gap.over, unitLine),
+      ...gap.over.map(unitLine),
     ]),
-    ...(gap.apart.length === 0 ? [] : [
-      `test-gap: left out ${gap.apart.length} test unit(s) the change ` +
-      `reaches that this machine does not run:`,
-      ...named(gap.apart, ({ unit, reason }) => `${unitLine(unit)}: ${reason}`),
+    ...[...byReason].flatMap(([reason, units]) => [
+      `test-gap: left out ${units.length} test unit(s) the change ` +
+      `reaches that this machine does not run (${reason}):`,
+      ...units.map(({ unit }) => unitLine(unit)),
     ]),
+    `test-gap: neither the pull request nor this run covers ` +
+    `${sizeOf([...gap.over, ...gap.apart.map(({ unit }) => unit)])}: ` +
+    `${sizeOf(gap.over)} left out for the time limit, and ` +
+    `${sizeOf(gap.apart.map(({ unit }) => unit))} that this machine does ` +
+    `not run.`,
   ];
 }
 
@@ -993,7 +1023,12 @@ export async function main(
     manifest,
     suites,
     ci,
-    reached: unitsReached(changed, reach(changed), sources),
+    reached: unitsReached(
+      changed,
+      reach(changed),
+      sources,
+      unitSteps(suites, changed),
+    ),
     budgetSeconds: options.seconds,
     registry: repository.capabilities,
     lacking: await machineLacks(repository.capabilities, root),

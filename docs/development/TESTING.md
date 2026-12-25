@@ -103,16 +103,19 @@ deno task test-gap --dry-run   # what would run, and what it is projected to cos
 deno task test-gap             # run it
 ```
 
-It finds the test files the change reaches through their imports, takes away
-every test the pull request's default selection runs, and runs the rest,
-choosing them nearest the change first and passing over any that would take
-the run past ten minutes of work as the selection's cost model prices it.
+It finds the test files the change reaches through their imports, and the Rust
+test programs of a changed crate and of every crate that depends on it, takes
+away every test the pull request's default selection runs, and runs the rest,
+choosing them nearest the change first and passing over any that would take the
+run past ten minutes of work as the selection's cost model prices it.
 `--seconds` sets another budget, and `--base` the ref the change is measured
-against. A run that runs tests ends with the block described in
-[What a run ends with](#what-a-run-ends-with).
-After it come anything the run could not clean up, the failing tests that
-pull requests hold back as too flaky, which do not fail the run, and the test
-units left out, among them any this machine lacks something for.
+against. A run that runs tests ends with the block described in [What a run ends
+with](#what-a-run-ends-with). After it come anything the run could not clean up,
+the failing tests that pull requests hold back as too flaky, which do not fail
+the run, and the test units left out by name, among them any this machine lacks
+something for. The last line says how many units and tests neither the pull
+request nor the run covers. Read it before you write that every test the change
+reaches has passed.
 [Running locally what a pull request leaves out](test-selection.md#running-locally-what-a-pull-request-leaves-out)
 has the detail. A `ci:` label on the pull request makes continuous integration
 itself run more or less; `AGENTS.md`, "Instructions for committing to this

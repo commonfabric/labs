@@ -116,6 +116,26 @@ describe("cargo", () => {
         .toContain("review-lockfile");
     });
 
+    it("says how far a change is from the test programs of a crate and of the crates using it", async () => {
+      const suites = await loadCargoSuites(ROOT);
+      const steps = (id: string, file: string) =>
+        suites.find((suite) => suite.id === id)!.stepsFrom!(new Set([file]));
+      const server = steps("cargo", "runtime/core/server/src/lib.rs");
+      const program = "runtime/core/server/tests/t_tgt_15.rs";
+      expect(server.get(program)).toBe(1);
+      expect(server.get("runtime/core/workloads/src/lib.rs")).toBe(2);
+      expect(server.has("runtime/core/store/tests/store.rs")).toBe(false);
+      expect(steps("cargo", program)).toEqual(new Map());
+      // The server's tests start the harness, and the harness's test of the
+      // Fabric provider starts `cf`.
+      const harness = "runtime/core/harness/cf-harness";
+      expect(steps("cargo", `${harness}/src/lib.rs`).has(program)).toBe(true);
+      expect(
+        steps("cargo-ignored", "runtime/core/cf/src/main.rs")
+          .get(`${harness}/tests/fabric.rs`),
+      ).toBe(2);
+    });
+
     it("reaches the lints through what they read and the formatting through nothing", async () => {
       const checks = (await loadCargoSuites(ROOT))
         .find(({ id }) => id === "cargo-checks")!;

@@ -604,10 +604,11 @@ deno task test-gap [--dry-run] [--base <ref>] [--seconds <n>]
 
 A pull request's lanes run the units the change edits, whatever the
 topology maps the change onto, and `DISCRETIONARY_SECONDS` of tests chosen by
-score. A test that imports a changed module is in none of those unless its
-score chose it, so the first run to try it can be the one on the default
-branch. This command runs such tests on a workstation, before the pull
-request exists. `--dry-run` prints what it would run and runs nothing.
+score. A test that imports a changed module, or a Rust test program built from a
+changed crate, is in none of those unless its score chose it, so the first run
+to try it can be the one on the default branch. This command runs such tests on
+a workstation, before the pull request exists. `--dry-run` prints what it would
+run and runs nothing.
 
 It works in three steps.
 
@@ -628,9 +629,18 @@ It works in three steps.
    declares, such as the test files of a member that runs whole or of a
    browser half, every file beside a shell suite's scripts together with the
    module `cf` runs, since a step can source, call or deploy any of them, or
-   the pattern a compatibility gate judges. A unit running no file, such as a
-   repository gate, is reached only by a change touching it; the units its
-   suite maps a change onto are mandatory in the lanes already.
+   the pattern a compatibility gate judges. A Rust test program is reached
+   through its crate as well, by its suite's `stepsFrom`: a crate is one step
+   from a change to a file in its directory, or to a file outside that `READS`
+   in `tasks/test-topology/cargo.ts` says its build reads, and every crate that
+   depends on it is one step further out. A file that only test programs are
+   written in reaches those programs alone, and the workspace's manifest,
+   lockfile and toolchain reach every crate. The tests that start `cf` or a
+   server without being built by Cargo are not reached through a crate, and
+   neither is a Rust test through another file that it opens, such as a pattern.
+   A unit running no file, such as a repository gate, is reached only by a
+   change touching it; the units its suite maps a change onto are mandatory in
+   the lanes already.
 2. **What the pull request runs.** The plan is the one the lanes of a pull
    request with no `ci:` label would pack, from `planOver` in
    `base/ci/src/ci-lane.ts`, against the manifest the checked-out commit
@@ -654,8 +664,10 @@ workstation and its checkout are as their owner set them up. Each such
 capability says instead what the machine lacks of what it would provide, and a
 unit whose suite needs something the machine lacks is set apart before the
 budget is charged, so that a failure the machine causes is not reported as the
-change's. A dry run lists such units, with what is missing, among those left
-out.
+change's. A dry run names such units, under what is missing, among those left
+out. Every unit left out is named, and the last line of the output says how many
+units and tests neither the pull request nor the run covers: how many the time
+limit left out, and how many this machine does not run.
 
 Each batch is judged by `judgeBatch` in `base/ci/src/ci-lane.ts`, as a pull
 request's lane judges it, with the tests a flake rate excuses on the default

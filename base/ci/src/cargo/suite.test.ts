@@ -70,6 +70,22 @@ describe("cargoSuite()", () => {
     expect(suite.sourcesOf?.("core/none.rs")).toEqual([]);
   });
 
+  it("returns how far a change is from each target through its crate and what its batch builds", () => {
+    const changed = new Set(["core/sums/src/lib.rs"]);
+    expect(suiteOf().stepsFrom?.(changed)).toEqual(new Map());
+    const steps = (reached: Record<string, number>) =>
+      suiteOf({
+        builds: [{ bins: ["till"], packages: ["till"], for: [WHOLE] }],
+        reach: (files) =>
+          new Map(files === changed ? Object.entries(reached) : []),
+      }).stepsFrom?.(changed);
+    expect(steps({ sums: 1 })).toEqual(new Map([[LIB, 1], [WHOLE, 1]]));
+    expect(steps({ till: 1 })).toEqual(new Map([[WHOLE, 2]]));
+    expect(steps({ sums: 4, till: 2 })).toEqual(
+      new Map([[LIB, 4], [WHOLE, 3]]),
+    );
+  });
+
   it("says a test is written in the files of the nearest module enclosing it that has a file", () => {
     const suite = suiteOf();
     const at = (n: string) =>

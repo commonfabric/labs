@@ -47,6 +47,7 @@ import {
   sourceModules,
   unitSources,
   unitsReached,
+  unitSteps,
   workstationRegistry,
 } from "./test-gap.ts";
 import { LABS } from "./ci-repository.ts";
@@ -309,6 +310,19 @@ describe("test-gap", () => {
     });
   });
 
+  describe("unitSteps()", () => {
+    it("returns what each suite says of the change, under its own name", () => {
+      const changed = new Set(["lib.rs"]);
+      const suite: Suite = {
+        ...bakery({ "a.rs": [], "b.rs": [] }),
+        stepsFrom: (files) => new Map(files === changed ? [["a.rs", 2]] : []),
+      };
+      expect(unitSteps([suite, bakery({ "c.rs": [] })], changed)).toEqual(
+        new Map([["bakery\ta.rs", 2]]),
+      );
+    });
+  });
+
   describe("unitsReached()", () => {
     // `near.test.ts` is one step from the change and `far.test.ts` three.
     // The member's unit runs `member/a.test.ts`, two steps out, and
@@ -334,6 +348,22 @@ describe("test-gap", () => {
         new Map([
           ["bakery\tnear.test.ts", 1],
           ["bakery\tfar.test.ts", 3],
+          ["bakery\tmember", 2],
+        ]),
+      );
+    });
+
+    it("returns a unit reached through what it is built from, at the nearer of both ways", () => {
+      const built = new Map([
+        ["bakery\tnear.test.ts", 2],
+        ["bakery\tfar.test.ts", 2],
+        ["bakery\tother.test.ts", 1],
+      ]);
+      expect(unitsReached(new Set(["lib.ts"]), reach, sources, built)).toEqual(
+        new Map([
+          ["bakery\tnear.test.ts", 1],
+          ["bakery\tfar.test.ts", 2],
+          ["bakery\tother.test.ts", 1],
           ["bakery\tmember", 2],
         ]),
       );
@@ -1132,6 +1162,51 @@ describe("test-gap", () => {
       );
     });
 
+    it("names every unit left out, under each reason once, and ends with their number", () => {
+      const units = (kind: string, count: number) =>
+        Array.from({ length: count }, (_, at) => ({
+          suite: "bakery",
+          unit: `${kind}-${at}.rs`,
+          hops: 1,
+          selections: [{
+            entry: entry("a test", `${kind}-${at}.rs`),
+            reason: "changed" as const,
+            repeats: 1,
+          }],
+          partly: false,
+        }));
+      const lines = describeGap(
+        {
+          reached: 31,
+          covered: 0,
+          chosen: [],
+          over: units("dear", 20),
+          apart: [
+            ...units("rust", 10).map((unit) => ({ unit, reason: "no Cargo" })),
+            { unit: units("mount", 1)[0]!, reason: "no FUSE" },
+          ],
+          projectedSeconds: 0,
+          budgetSeconds: 60,
+        },
+        1,
+        "main",
+      );
+      const named = lines.filter((line) => line.startsWith("  "));
+      expect(named.length).toBe(31);
+      expect(named).toContain(
+        "  dear-19.rs (bakery; 1 step from the change; 1 test)",
+      );
+      for (const reason of ["no Cargo", "no FUSE"]) {
+        expect(lines.filter((line) => line.includes(reason)).length).toBe(1);
+      }
+      expect(lines.at(-1)).toBe(
+        "test-gap: neither the pull request nor this run covers 31 test " +
+          "units with 31 tests: 20 test units with 20 tests left out for " +
+          "the time limit, and 11 test units with 11 tests that this " +
+          "machine does not run.",
+      );
+    });
+
     it("returns that nothing runs where nothing was chosen", () => {
       expect(
         describeGap(
@@ -1196,9 +1271,8 @@ describe("test-gap", () => {
       expect(lines).toContain("  could not remove /tmp/x: busy");
       expect(lines).toContain("  unit/bakery: flaky > fails");
       expect(lines.join("\n")).toContain(
-        "that this machine does not run:\n" +
-          "  fuse-exec.sh exec (cli-fuse; 1 step from the change; 0 tests): " +
-          "no FUSE",
+        "that this machine does not run (no FUSE):\n" +
+          "  fuse-exec.sh exec (cli-fuse; 1 step from the change; 0 tests)",
       );
       expect(lines.join("\n")).toContain(
         "far.test.ts (bakery; 2 steps from the change; 0 tests)",

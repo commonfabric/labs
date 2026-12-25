@@ -18,6 +18,7 @@ import {
   writeBatchSkipList,
 } from "../test-topology/suite.ts";
 import type { CargoPlan, IgnoredTests, PlannedCoverage } from "./plan.ts";
+import type { CrateReach } from "./reach.ts";
 import { type CargoTarget, featuresOff } from "./targets.ts";
 
 /** The driver a batch of a suite of Rust tests runs. */
@@ -31,6 +32,9 @@ const DRIVER = path.fromFileUrl(new URL("./run.ts", import.meta.url));
 export interface CargoBuild {
   /** The binaries it builds, by name. */
   bins: readonly string[];
+
+  /** The packages holding them. A change that reaches one reaches `for`. */
+  packages?: readonly string[];
 
   /**
    * The units whose tests need what it builds. A batch holding none of them
@@ -106,6 +110,9 @@ export interface CargoSuiteOptions {
 
   /** What its coverage is gated on, where anything is. */
   measured?: readonly MeasuredSet[];
+
+  /** How far a change is from the workspace's crates. */
+  reach?: CrateReach;
 
   /** How many of its tests run at once. Absent, one for each processor. */
   jobs?: number;
@@ -186,6 +193,26 @@ export function cargoSuite(options: CargoSuiteOptions): Suite {
 
     sourcesOf(unit) {
       return byUnit.get(unit)?.sources ?? [];
+    },
+
+    stepsFrom(changed) {
+      const crates = options.reach?.(changed) ?? new Map<string, number>();
+      const steps = new Map<string, number>();
+      const reach = (unit: string, at: number | undefined) => {
+        const was = steps.get(unit) ?? Infinity;
+        if (at !== undefined && at < was) steps.set(unit, at);
+      };
+      for (const target of options.targets) {
+        reach(target.unit, crates.get(target.package));
+      }
+      for (const { packages, for: units } of options.builds ?? []) {
+        for (const name of packages ?? []) {
+          const at = crates.get(name);
+          if (at === undefined) continue;
+          for (const unit of units) reach(unit, at + 1);
+        }
+      }
+      return steps;
     },
 
     // A target run whole is one test, written in all its files. Any other
