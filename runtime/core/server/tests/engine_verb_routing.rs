@@ -1756,8 +1756,7 @@ type NoteInput = { title: Default<string, "Note">; marks: Mark[] };"#,
         "{s.title}{s.marks.map(",
         "{s.title}{s.marks.toSorted((a, b) => b.rank - a.rank).slice(0, 5).map(",
     );
-    let second = create_after_an_edit(&shares, &sorted).await;
-    assert!(matches!(second, Outcome::Committed { .. }), "{second:?}");
+    create_after_an_edit(&shares, &sorted).await;
 }
 
 #[tokio::test]

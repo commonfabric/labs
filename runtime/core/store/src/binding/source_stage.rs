@@ -11,6 +11,9 @@ const ROWS_PER_TURN: u32 = 128;
 // Deleting a row changes a leaf of every index, under a lower ceiling.
 const ROWS_PER_RECLAIM: u32 = 32;
 
+/// The stored and the next schema of each relation whose rows a save rewrites.
+type Rewrites = BTreeMap<RelationId, (Schema, Schema)>;
+
 impl Store {
     /// Fills a private table for each changed relation of the plans, which one
     /// transaction installs. Returns `None` for a plan whose rows that
@@ -95,7 +98,7 @@ impl Store {
         &self,
         plan: &ExecutablePlan,
         seen: &BTreeSet<RelationId>,
-    ) -> Result<(BTreeMap<RelationId, (Schema, Schema)>, usize)> {
+    ) -> Result<(Rewrites, usize)> {
         let db = &self.db;
         let mut changed = BTreeMap::new();
         let mut rows = 0;

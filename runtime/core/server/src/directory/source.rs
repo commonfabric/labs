@@ -47,6 +47,9 @@ use commonfabric_core_verify::{
 fn way_out(reason: CreatedRefusal) -> &'static str {
     match reason {
         CreatedRefusal::KeptList(_) => "Undo the change of that list",
+        CreatedRefusal::RetiredList(_) => {
+            "They keep their rows and go on working. The new list begins without any"
+        }
         _ => {
             "Undo that change, or give the pattern another name. Its instances then keep their \
              version, and the new pattern begins without any"
@@ -111,6 +114,10 @@ fn created_cause(reason: CreatedRefusal, lock: &PlanLock) -> String {
         ),
         CreatedRefusal::KeptList(relation) => format!(
             "they use {}, which this version changes in a way that theirs cannot read or write",
+            named_list(relation)
+        ),
+        CreatedRefusal::RetiredList(relation) => format!(
+            "{} is a new one in this version, and their rows are in the old one",
             named_list(relation)
         ),
         CreatedRefusal::Connected => "they depend on other instances that cannot take it".into(),
@@ -683,13 +690,13 @@ impl Installed {
         if self.plans.is_empty() {
             return Err(None);
         }
-        let bytes = [compiled.plan_bytes.as_slice(), &compiled.debug_frame].concat();
-        let candidate = decode_plan(&bytes).map_err(|_| None)?;
+        let decode = |bytes: &[u8], debug: &[u8]| decode_plan(&[bytes, debug].concat());
+        let candidate = decode(&compiled.plan_bytes, &compiled.debug_frame).map_err(|_| None)?;
         let version = candidate.debug.ok_or(None)?.compiler_version;
         let installed = &self.source.compiler_version;
         let mut candidates = vec![candidate.executable];
         for link in &compiled.links {
-            let link = decode_plan(&link.plan_bytes).map_err(|_| None)?;
+            let link = decode(&link.plan_bytes, &link.debug_frame).map_err(|_| None)?;
             candidates.push(link.executable);
         }
         // Two patterns compare as different where their labels for a shared list

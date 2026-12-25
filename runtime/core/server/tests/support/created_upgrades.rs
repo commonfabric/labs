@@ -884,7 +884,9 @@ async fn a_save_can_add_to_a_list_that_kept_instances_use() {
 }
 
 /// A note whose pattern left the source still creates comments, of the version
-/// that it knows. The space keeps them in the tables of the later one.
+/// that it knows. The source keeps the lines of all comments under the name of
+/// the note, so it has another list for them now. The comments stay with the
+/// version that shows their lines.
 #[tokio::test]
 async fn an_earlier_instance_creates_instances_after_a_save() {
     let source = THREAD.replace(
@@ -893,34 +895,42 @@ async fn an_earlier_instance_creates_instances_after_a_save() {
     );
     let mut board = Board::new(&source).await;
     let note = board.make(60).await;
+    let first = board.create(note, "reply", 62).await;
+    let earlier = board.plan(first).await;
+    let texts = board.view("Comment.texts");
     let renamed = source
         .replace("export const Note = pattern", "export const Memo = pattern")
         .replace("= Note({", "= Memo({");
-    accepted(board.save_retiring(&renamed).await);
+    let stays = |notices: Vec<String>| {
+        let told = of_instances(&notices);
+        for part in [
+            "`Comment`",
+            "the list `lines` is a new one",
+            "keep their rows",
+        ] {
+            assert!(told.contains(part), "{told}");
+        }
+    };
+    stays(noticed(board.save_retiring(&renamed).await).1);
     let toned = renamed
         .replace(
             "rank:number}",
             r#"rank:number; tone:Default<string,"calm">}"#,
         )
         .replacen(ALL, SOME, 1);
-    accepted(board.save(&toned).await);
-    let comment = board.create(note, "reply", 61).await;
-    let texts = board.view("Comment.texts");
+    stays(noticed(board.save(&toned).await).1);
+    let second = board.create(note, "reply", 61).await;
+    let titled = edit(&toned, &[("<main>", "<main>Notes")]);
+    stays(noticed(board.save(&titled).await).1);
     for restarted in [false, true] {
         if restarted {
             board = board.restart().await;
         }
-        Board::holds(board.shown(1, comment, texts).await, "first line");
+        for comment in [first, second] {
+            assert_eq!(board.plan(comment).await, earlier);
+            Board::holds(board.shown(1, comment, texts).await, "first line");
+        }
     }
-    // The next save moves the comment.
-    let earlier = board.plan(comment).await;
-    accepted(
-        board
-            .save(&edit(&toned, &[("<main>", "<main>Notes")]))
-            .await,
-    );
-    assert_ne!(board.plan(comment).await, earlier);
-    Board::holds(board.shown(1, comment, texts).await, "first line");
     board.server.stop().await;
 }
 

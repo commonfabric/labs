@@ -34,6 +34,10 @@ pub enum CreatedRefusal {
     /// They stay on an earlier version, and that one cannot use the list that
     /// another pattern gives them once the save has changed it.
     KeptList(RelationId),
+    /// The new version keeps this list in place of one that the source has lost.
+    /// Their rows are in the old one. The patterns that share a list keep it
+    /// under the name of one of them, and that one can leave the source.
+    RetiredList(RelationId),
     /// They pass a list to instances that stay on an earlier version, or get
     /// one from them.
     Connected,
@@ -132,6 +136,16 @@ fn successor<'a>(
     found.find(|&name| name == path).or(first)
 }
 
+/// A list of the pattern that the new version keeps in another table, with the
+/// number of that one.
+fn replaced_list(old: &ExecutablePlan, new: &ExecutablePlan) -> Option<(RelationId, RelationId)> {
+    old.inputs.iter().find_map(|(id, input)| {
+        let before = passed_list(old, input.ty)?;
+        let next = passed_list(new, new.inputs.get(id)?.ty)?;
+        (before != next).then_some((before, next))
+    })
+}
+
 impl SpaceInstance {
     /// The locks of the sources whose created instances the space runs, by the
     /// hash of their bundle. A save compares each instance under its own lock.
@@ -212,6 +226,9 @@ impl SpaceInstance {
                     report,
                     current,
                 }),
+                // The author has said that nothing continues the old list, so
+                // its rows stay with the version that shows them.
+                Err(CreatedRefusal::RetiredList(_)) => {}
                 Err(reason) if current => {
                     return Ok(Err(SaveRefusal::Created { plan: from, reason }));
                 }
@@ -431,6 +448,21 @@ impl SpaceInstance {
         if let Some(change) = changes.find(|c| c.row_work() != RowWork::NoRowRewrite) {
             let target = Some(change.target);
             return Ok(Err(CreatedRefusal::MigrationRequired(target)));
+        }
+        if let Some((before, next)) = replaced_list(versions.old, versions.new) {
+            let key = RelationKey {
+                lineage: versions.old.header.lineage,
+                relation: before,
+            };
+            let filled = |s: &binding::Snapshot<'_>| {
+                Ok(s.relations().contains(&key) && !s.relation_is_empty(key)?)
+            };
+            if self.store.read(filled)? {
+                return Ok(Err(match after.declaration(before.0) {
+                    None => CreatedRefusal::RetiredList(next),
+                    Some(_) => CreatedRefusal::MigrationRequired(Some(Target::Relation(next))),
+                }));
+            }
         }
         // The tables can have the fields of a version between these two.
         let plan = versions.new.executable();

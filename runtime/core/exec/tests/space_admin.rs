@@ -1290,6 +1290,7 @@ fn save_over(
             lock: &names,
             previous_lock: previous,
             recompiled: recompiled.as_ref().map(|(bundle, plan)| (*bundle, plan)),
+            created: Default::default(),
             consumers: &[],
             diagnostics: vec![],
         })

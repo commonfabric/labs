@@ -78,7 +78,13 @@ const SAME: (&str, &str) = (
 /// shows and finds its own lines, and the ones it adds, as before the save.
 async fn check(lookup: &str, filter: &str) {
     let mut older = Older::new(&page(SAME.0, SAME.1)).await;
-    older.save(page(lookup, filter)).await;
+    let mut next = page(lookup, filter);
+    if filter.is_empty() {
+        // The table has each index that a pattern of the source needs, so the
+        // new card must not need one either.
+        next = next.replace(SAME.0, lookup).replace(SAME.1, "");
+    }
+    older.save(next).await;
     for (nonce, notes) in [
         (70, &["first note"][..]),
         (80, &["first note", "second note"]),

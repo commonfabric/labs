@@ -220,6 +220,10 @@ instances keep their last version and their data, and the new pattern begins
 without instances. The same happens to the instances of a pattern that you remove
 from the source.
 
+Several patterns can have lists whose rows are of one `interface`. If you retire
+the names of one of these patterns, existing instances of the others can keep
+their last version too, with their rows. The answer to the save then says so.
+
 An instance that keeps an earlier version goes on working. If you passed it a
 list and later add a field there, a row that the instance adds has the default of
 that field. A save that takes away or changes a field which the instance needs in
