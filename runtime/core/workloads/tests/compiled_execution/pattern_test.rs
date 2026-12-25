@@ -574,21 +574,21 @@ export const chat=test("dialog",t=>{
 }
 
 #[test]
-fn native_private_prompt_does_not_send() {
+fn native_private_prompt_is_sent_for_its_reader() {
     let report = run(
         r#"import {pattern,generateText,type PatternState,type Confidential,type CurrentPrincipal} from "@commonfabric/pattern-language";
 type Private<T>=Confidential<T,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;
 type State={secret:Private<string>};
-export default pattern((s:PatternState<State>):{error:Private<string>}=>{
+export default pattern((s:PatternState<State>):{answer:Private<string>}=>{
     const a=generateText({prompt:s.secret});
-    return {error:a.error ?? ""};
+    return {answer:a.result ?? ""};
 });"#,
         r#"import {test,mock,wait} from "@commonfabric/pattern-language/test";
 import P from "./main.tsx";
 export const check=test("private",t=>{
  const a=t.owner("ada");
  const p=P({secret:"private"});
- return [mock("model",{ok:"never sent"}),a.sees(p.error,"Denied"),wait(1),a.sees(p.error,"Denied")];
+ return [mock("model",{ok:"answered"}),a.sees(p.answer,""),wait(1),a.sees(p.answer,"answered")];
 });"#,
         1,
         None,
@@ -957,16 +957,16 @@ fn native_context_participates_in_identity_and_clearance() {
         r#"import {pattern,generateText,type PatternState,type Confidential,type CurrentPrincipal} from "@commonfabric/pattern-language";
 type Private<T>=Confidential<T,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;
 type State={secret:Private<string>};
-export default pattern((s:PatternState<State>):{error:Private<string>}=>{
+export default pattern((s:PatternState<State>):{answer:Private<string>}=>{
     const a=generateText({prompt:"run",context:{nested:[{title:s.secret}]}});
-    return {error:a.error ?? ""};
+    return {answer:a.result ?? ""};
 });"#,
         r#"import {test,mock,wait} from "@commonfabric/pattern-language/test";
 import P from "./main.tsx";
 export const check=test("private context",t=>{
  const a=t.owner("ada");
  const p=P({secret:"private"});
- return [mock("model",{ok:"never sent"}),a.sees(p.error,"Denied"),wait(1),a.sees(p.error,"Denied")];
+ return [mock("model",{ok:"answered"}),a.sees(p.answer,""),wait(1),a.sees(p.answer,"answered")];
 });"#,
         1,
         None,
