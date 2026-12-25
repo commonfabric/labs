@@ -4233,6 +4233,12 @@ enum Check {
     /// Two people see an instance that shows each of them the name in their own
     /// profile, and the space of one profile moves away.
     Profiles,
+    /// The space of the title closes while the page is open. It is `fenced` after
+    /// a failure, or in use. The page reads it itself, or through a third space.
+    Closes {
+        fenced: bool,
+        direct: bool,
+    },
     /// A press while the space of the title is in use, or one that makes a rule
     /// of the page run.
     Press {
@@ -4337,6 +4343,19 @@ export const Note=pattern((s:PatternState<State>)=>({rename:rename(s),title:s.na
     // request does not wait for the other space.
     for reads in [true, false] {
         let check = Check::Prompt {
+/// An open page keeps the title while its space is closed, also when another value
+/// of the page changes (XSPACE-56). A browser that connects again while the space
+/// is in use keeps it too (CLIENT-25).
+#[tokio::test]
+async fn an_open_page_keeps_the_title_of_a_space_that_closes() -> HostResult<()> {
+    for fenced in [false, true] {
+        for direct in [false, true] {
+            foreign_windows(RENAMED, Check::Closes { fenced, direct }).await?;
+        }
+    }
+    Ok(())
+}
+
             private: false,
             admitted: true,
             reads,
@@ -5147,6 +5166,7 @@ export const Rooms = pattern((s:PatternState<State>)=>{
                 Ok(live)
             })?;
         }
+            | Check::Closes { .. }
         if let Check::Prompt {
             private,
             admitted,
@@ -5562,8 +5582,11 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
         )
         .await?;
         let mut code = r#"
-import {pattern, type Default, type PatternState, type InstanceRef, UI} from "@commonfabric/pattern-language";
-export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>; own:Default<string,"Own">}>)=>({
+import {pattern, handler, type Default, type PatternState, type InstanceRef, UI} from "@commonfabric/pattern-language";
+type State={card:InstanceRef<{title:string}>; own:Default<string,"Own">};
+const change=handler<void,Pick<State,"own">>((_,s)=>{s.own="Changed";});
+export const Page=pattern((s:PatternState<State>)=>({
+    change:change(s),
     [UI]: <section><p>{s.own}</p><p>{s.card.title}</p></section>
 }));
 "#
@@ -5576,7 +5599,7 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>; own
             Check::Fenced {
                 middle: Middle::None,
                 ..
-            }
+            } | Check::Closes { direct: true, .. }
         );
         // A list of the closed space is missing alone too (VIEW-79).
         let lists = direct && !matches!(check, Check::Fenced { optional: true, .. });
@@ -5640,6 +5663,98 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>; own
             loop {
                 let ServerMessage::Frame(update) = socket::receive(&mut reader).await else {
                     panic!("Expected the renamed title")
+        if let Check::Closes { fenced, .. } = check {
+            let title = if direct { "Before" } else { "Before here" };
+            let mut shown = texts(&first.rows, false);
+            shown.retain(|text| text != "Own");
+            assert_eq!(shown, vec![title; shown.len()]);
+            assert!(!shown.is_empty());
+            // It would open again on its own after a moment.
+            let hold = std::sync::atomic::Ordering::Relaxed;
+            shared.hold_fences.store(true, hold);
+            let mut closed = Some(shared.turn(leaf).await.unwrap());
+            if fenced {
+                closed.take().unwrap().slot.fence(&std::fmt::Error);
+            }
+            let changed = async |reader: &mut _, expected: &str| {
+                loop {
+                    let ServerMessage::Frame(update) = socket::receive(reader).await else {
+                        panic!("Expected {expected}")
+                    };
+                    for delta in &update.deltas {
+                        assert_eq!(reasons(&delta.delta, true), []);
+                        assert_eq!(list_reasons(&delta.delta, true), []);
+                    }
+                    let mut deltas = update.deltas.iter();
+                    if deltas.any(|delta| has_text(&delta.delta, true, expected)) {
+                        break;
+                    }
+                }
+            };
+            let limit = std::time::Duration::from_secs(30);
+            // A press waits for a space that is in use, but not for a closed one.
+            let change = parse_lenient(&format!("{page}/change"), None)?;
+            if fenced {
+                let reply = client
+                    .call(&change, json!({}), [77; 32], &mut |_| Ok(false))
+                    .await?;
+                assert_eq!(reply["status"], "committed", "{reply}");
+                tokio::time::timeout(limit, changed(&mut reader, "Changed")).await?;
+            }
+            // Another connection has read nothing yet. It gets a gap for a closed
+            // space, and is told to ask again for one that is free in a moment.
+            let again = ClientMessage::Subscribe(SubscribeMessage {
+                sub_id: 1,
+                request_id: 41,
+                space: space(&page)?.to_vec(),
+                instance: instance.to_vec(),
+                view: lock.views.active["entry#Page.[UI]"],
+                parameters: vec![],
+                window: ViewWindow {
+                    cursor: vec![],
+                    count: 10,
+                },
+                held_plan_hashes: vec![],
+                positions: Some(first.positions),
+                include_changes: false,
+                session_values: vec![],
+            });
+            let mut other = socket::authenticate_url(format!("{endpoint}/ws"), 1).await;
+            let reply = exchange(&mut other, again.encode()?).await;
+            match &reply {
+                ServerMessage::First(first) if fenced => {
+                    let gaps = reasons(&first.rows, false);
+                    assert!(!gaps.is_empty());
+                    assert_eq!(gaps, vec![UnavailableReason::Syncing; gaps.len()]);
+                }
+                ServerMessage::Refusal(m) if !fenced => {
+                    assert!(matches!(m.reason, Refusal::Busy { .. }), "{reply:?}");
+                }
+                _ => panic!("{reply:?}"),
+            }
+            if fenced {
+                shared.reopen_fenced(shared.turn(leaf).await.unwrap());
+            }
+            drop(closed);
+            if !fenced {
+                let reply = client
+                    .call(&change, json!({}), [77; 32], &mut |_| Ok(false))
+                    .await?;
+                assert_eq!(reply["status"], "committed", "{reply}");
+                tokio::time::timeout(limit, changed(&mut reader, "Changed")).await?;
+            }
+            // The page still follows the space.
+            let rename = parse_lenient(&format!("{note}/rename"), None)?;
+            let reply = client
+                .call(&rename, json!({}), [78; 32], &mut |_| Ok(false))
+                .await?;
+            assert_eq!(reply["status"], "committed", "{reply}");
+            let title = if direct { "After" } else { "After here" };
+            tokio::time::timeout(limit, changed(&mut reader, title)).await?;
+            stop.cancel();
+            server.await??;
+            return Ok(());
+        }
                 };
                 let mut deltas = update.deltas.iter();
                 if deltas.any(|delta| has_text(&delta.delta, true, "After")) {
@@ -5655,9 +5770,9 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>; own
             if middle == Middle::Fallback {
                 assert!(has_text(&first.rows, false, "Nothing here"));
             } else {
-                assert_eq!(reasons(&first.rows), [UnavailableReason::Syncing]);
+                assert_eq!(reasons(&first.rows, false), [UnavailableReason::Syncing]);
             }
-            assert_eq!(list_reasons(&first.rows), missing);
+            assert_eq!(list_reasons(&first.rows, false), missing);
             // A single read ends with the same page. It is not told to try again.
             let read = SubscribeMessage {
                 sub_id: 1,
@@ -5684,8 +5799,8 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>; own
                 panic!("Expected the page")
             };
             assert!(has_text(&single.rows, false, "Own"));
-            assert_eq!(reasons(&single.rows), reasons(&first.rows));
-            assert_eq!(list_reasons(&single.rows), missing);
+            assert_eq!(reasons(&single.rows, false), reasons(&first.rows, false));
+            assert_eq!(list_reasons(&single.rows, false), missing);
             // Without a watcher the test would wait for a frame that never comes.
             drop(shared.turn(space(&page)?).await.unwrap());
             assert!(shared.watchers.lock().unwrap().contains_key(&leaf));
@@ -5970,9 +6085,9 @@ export const Book = pattern((s:PatternState<State>)=>({
     }
 
     /// Why each list of the page that is not available is missing.
-    fn list_reasons(rows: &[u8]) -> Vec<UnavailableReason> {
+    fn list_reasons(rows: &[u8], delta: bool) -> Vec<UnavailableReason> {
         use commonfabric_core_protocol::payload::{Edit, decode_projection};
-        let changes = decode_projection(rows, false).unwrap();
+        let changes = decode_projection(rows, delta).unwrap();
         let edits = changes.into_values().flatten();
         edits
             .filter_map(|edit| match edit {
@@ -5983,9 +6098,9 @@ export const Book = pattern((s:PatternState<State>)=>({
     }
 
     /// Why each value of the page that is not available is missing.
-    fn reasons(rows: &[u8]) -> Vec<UnavailableReason> {
+    fn reasons(rows: &[u8], delta: bool) -> Vec<UnavailableReason> {
         use commonfabric_core_protocol::payload::{Edit, decode_projection};
-        let changes = decode_projection(rows, false).unwrap();
+        let changes = decode_projection(rows, delta).unwrap();
         let updates = changes.values().flatten().filter_map(|edit| match edit {
             Edit::Update { fields, .. } => Some(fields),
             _ => None,
@@ -6406,7 +6521,7 @@ export default Page;
         "headings" => vec![UnavailableReason::Syncing],
         _ => vec![],
     };
-    assert_eq!(reasons(&baseline.rows), missing);
+    assert_eq!(reasons(&baseline.rows, false), missing);
     let ServerMessage::Frame(refresh) = socket::receive(&mut socket).await else {
         panic!("Missing provider refresh")
     };
