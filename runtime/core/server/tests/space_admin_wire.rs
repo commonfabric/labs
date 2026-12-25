@@ -1955,6 +1955,13 @@ fn assert_wish_refused(reply: &FrameMessage, name: &str) {
     );
 }
 
+/// The view opens and says that its value is withheld. Returns its rows.
+async fn withheld_rows(socket: &mut Socket, app: Space, view: u32) -> Vec<u8> {
+    let rows = rows(socket, app, view, None).await;
+    assert!(instance_bindings::withholds(&rows, false), "{rows:?}");
+    rows
+}
+
 async fn assert_hidden(socket: &mut Socket, app: Space, view: u32) {
     assert!(matches!(
         read(socket, app, view, vec![], None).await,
@@ -2066,6 +2073,89 @@ async fn public_profile_with_confidential_user_draft() {
 #[tokio::test]
 async fn public_profile_with_confidential_session_draft() {
     public_profile("PerSession").await;
+}
+
+/// VIEW-83. A page keeps the row whose price its reader may not read. What the
+/// reader receives is the same for every price.
+#[tokio::test]
+async fn a_withheld_price_leaves_the_same_page_for_every_price() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {handler, isRefused, pattern, UI, type Confidential, type Default, type PatternState,
+    type Verb}
+    from '@commonfabric/pattern-language';
+type Mine = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER"}];
+type State = {items: Default<{name: string; price: Confidential<string, Mine>}[], []>};
+const add = handler<void,State>((_, s) => { s.items.push({name: "Pear", price: "ninety"}); });
+const raise = handler<void,State>((_, s) => { for (const item of s.items) item.price = "twelve"; });
+const Card = pattern((s: PatternState<{name: string; price: string; press: Verb<void>}>) => ({
+    [UI]: <p>Card of {s.name}: {s.price} {s.price === "ninety" ? "low" : "high"}</p>
+}));
+export const Prices = pattern((s: PatternState<State>) => ({
+    add: add(s), raise: raise(s),
+    [UI]: <ul>{s.items.map((item) => <li title={item.price}>
+        {item.name}: {item.price} {item.price === "ninety" ? "cheap" : "dear"}
+        {isRefused(item.price) && <b>Ask Alice</b>}
+        <Card name={`Dear ${item.name}`} price={item.price} press={add(s)}/>
+    </li>)}</ul>
+}));
+export default Prices;
+"#
+    .replace("OWNER", &did(&id(1)));
+    let (frame, lock, target) =
+        instantiate_bound_root(&server, "main.tsx", &[("main.tsx", &source)], |_| {
+            Default::default()
+        })
+        .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let app = (target.0, instance.as_slice().try_into().unwrap());
+    let mut owner = server.connect(1).await;
+    let grant = SpaceVerb::Grant(person(3), Role::Reader);
+    commit(&mut owner, target, 4, grant).await;
+    let mut reader = server.connect(3).await;
+    let holds = |rows: &[u8], text: &str| {
+        let wide: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        rows.windows(text.len()).any(|at| at == text.as_bytes())
+            || rows.windows(wide.len()).any(|at| at == wide)
+    };
+    let view = lock.views.active["entry#Prices.[UI]"];
+    let mut pages = vec![];
+    for (nonce, (verb, price)) in [("add", "ninety"), ("raise", "twelve")]
+        .into_iter()
+        .enumerate()
+    {
+        invoke_unit(&mut owner, app, verb, nonce as u8 + 5).await;
+        let mut shown = vec![];
+        for person in [1, 3] {
+            let url = format!("ws://{}/ws", server.addr);
+            let mut tab = socket::authenticate_url(url, person).await;
+            let response = read(&mut tab, app, view, vec![], None).await;
+            let ServerMessage::First(first) = response else {
+                panic!("{verb}: {response:?}")
+            };
+            let page = first.dictionaries.identifiers;
+            let cards = commonfabric_core_abi::resolve::mount_delivery(&page, false).unwrap();
+            let cards = cards.windows.into_iter().map(|at| page[at].to_vec());
+            let cards: Vec<_> = cards.collect();
+            assert_eq!(cards.len(), 1, "{verb}");
+            assert!(holds(&cards[0], "Dear Pear"), "{verb}");
+            let priced = holds(&first.rows, price) && holds(&page, price);
+            assert_eq!(priced, person == 1, "{verb}");
+            assert!(person == 1 || !holds(&first.rows, price) && !holds(&page, price));
+            shown.push((first.rows, cards));
+        }
+        // The same page for a reader without a browser.
+        let response = read(&mut reader, app, view, vec![], None).await;
+        let ServerMessage::First(first) = response else {
+            panic!("{verb}: {response:?}")
+        };
+        pages.push((shown.remove(1), first.rows));
+    }
+    assert_eq!(pages[0], pages[1]);
+    server.stop().await;
 }
 
 #[tokio::test]
@@ -2232,7 +2322,9 @@ export const Profile = pattern((s: PatternState<State>) => ({
     invoke_unit(&mut owner, app, "add", 5).await;
     assert_value(&rows(&mut owner, app, people, None).await, principal(1));
     if requires_reader {
-        assert_hidden(&mut server.connect(2).await, app, people).await;
+        // The list opens, and the other person's name is withheld (LABEL-92).
+        let reply = read(&mut server.connect(2).await, app, people, vec![], None).await;
+        instance_bindings::assert_withheld(reply, &did(&id(1)));
     } else {
         assert_value(
             &rows(&mut server.connect(2).await, app, people, None).await,
@@ -7242,6 +7334,7 @@ async fn a_label_that_the_runtime_loosened_reaches_stored_rows_and_spares_carrie
     let app = notes.app;
     invoke_unit(&mut notes.owner, app, "write", 5).await;
     invoke_unit(&mut notes.owner, app, "take", 6).await;
+    let constant = || Value::text(&"a constant".into());
     let mut reader = notes.server.connect(3).await;
     for view in [note, copy] {
         assert_hidden(&mut reader, app, view).await;
@@ -7260,15 +7353,10 @@ async fn a_label_that_the_runtime_loosened_reaches_stored_rows_and_spares_carrie
     // Both fields were written before the save. The constant has no label of its
     // own. The copy carries the label that its source had when it was read.
     let mut reader = notes.server.connect(3).await;
-    assert_value(
-        &rows(&mut reader, app, note, None).await,
-        Value::text(&"a constant".into()),
-    );
-    assert_hidden(&mut reader, app, copy).await;
-    assert_value(
-        &rows(&mut notes.owner, app, copy, None).await,
-        Value::text(&"a constant".into()),
-    );
+    assert_value(&rows(&mut reader, app, note, None).await, constant());
+    let hidden = withheld_rows(&mut reader, app, copy).await;
+    assert!(!contains_value(&hidden, constant()));
+    assert_value(&rows(&mut notes.owner, app, copy, None).await, constant());
     notes.server.stop().await;
 }
 
@@ -7484,7 +7572,7 @@ async fn a_value_written_back_before_the_runtime_opens_a_field_stays_closed() {
     let shown = rows(&mut notes.owner, app, done, None).await;
     assert_value(&shown, Value::Bool(false));
     let mut reader = notes.server.connect(3).await;
-    assert_hidden(&mut reader, app, done).await;
+    withheld_rows(&mut reader, app, done).await;
     notes.server.stop().await;
 }
 

@@ -648,8 +648,8 @@ impl Runner<'_> {
 
     /// Renders the view of every instance that computes a style, for each
     /// session that can read it, and reports a declaration that no style can
-    /// hold. On a server, such a view shows nothing, which a test that reads
-    /// only outputs would miss. This runs no rule and starts no request.
+    /// hold. A page goes on without such a style, which a test that reads only
+    /// outputs would miss. This runs no rule and starts no request.
     pub(super) fn check_styles(&mut self) -> Result<()> {
         for index in 0..self.instances.len() {
             let computed = self.instances[index]
@@ -741,6 +741,10 @@ impl Runner<'_> {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
+        let hit = hit.ok_or_else(|| {
+            let hint = self.parts_hint(index, &tree.parts, &target.role, &target.name);
+            format!("control not found; received [{}]{hint}", visible())
+        })?;
         let RenderedControl {
             tag,
             template,
@@ -750,10 +754,7 @@ impl Runner<'_> {
             name,
             presses,
             ..
-        } = hit.ok_or_else(|| {
-            let hint = self.parts_hint(index, &tree.parts, &target.role, &target.name);
-            format!("control not found; received [{}]{hint}", visible())
-        })?;
+        } = hit;
         if matches!(action, Activation::Lacks) || found.next().is_some() {
             return Err(format!(
                 "unexpected or ambiguous control; received [{}]",
@@ -791,6 +792,29 @@ impl Runner<'_> {
             };
             if !matches!(*disabled.value, Value::Bool(false) | Value::Undefined) {
                 return Ok(Some(execution::refused(ReasonClass::Evidence)));
+            }
+        }
+        // A control whose value its viewer may not see takes no input (VIEW-83). The
+        // browser closes the same controls (`runtime/client/src/render/withheld.ts`).
+        let entered = matches!(
+            tag.as_str(),
+            "cf-checkbox"
+                | "cf-input"
+                | "cf-message-input"
+                | "cf-select"
+                | "cf-submit-input"
+                | "cf-textarea"
+                | "input"
+                | "select"
+                | "textarea"
+        );
+        for property in ["checked", "initialValue", "value"] {
+            if entered
+                && attributes.contains_key(&Text::from(property))
+                && *tree.attribute(hit, property)?.1.value
+                    == Value::Reason(commonfabric_core_ir::plan::UnavailableReason::Refused)
+            {
+                return Ok(None);
             }
         }
         if let (Activation::Press, Some(presses), None) = (action, presses, review) {

@@ -12,6 +12,7 @@ import type { Welcome } from "../protocol/mod.ts";
 import type { EventValue, InstanceRef, RenderEvent } from "../render/change.ts";
 import type { GuestNode, ValueShape } from "../render/ir.ts";
 import { restoreNames } from "../render/names.ts";
+import { UnavailableValue } from "../render/sinks.ts";
 import type { GuestEventResult, GuestHost } from "./bridge.ts";
 import { createGuestMount } from "./mount.ts";
 import type { GuestBindings, GuestSnapshot } from "./snapshot.ts";
@@ -304,8 +305,17 @@ export function compiledGuestHost(
       for (const { hole, shape, kind, name } of node.bindings) {
         if (hole === undefined) continue;
         if (!values.has(hole)) return;
+        // The guest is told why an input is missing, and gets the others.
+        const value = values.get(hole);
+        if (value instanceof UnavailableValue) {
+          if (kind === "input" || kind === "collection") {
+            const { reason: unavailable } = value;
+            snapshot.inputs![name] = { unavailable, label: "public" };
+          } else if (kind === "presence" || kind === "participants") return;
+          continue;
+        }
         if (kind === "collection") {
-          const rows = values.get(hole);
+          const rows = value;
           if (!Array.isArray(rows)) return;
           const { cursor, count } = windows[name];
           snapshot.collections![name] = {
@@ -332,7 +342,7 @@ export function compiledGuestHost(
           };
           continue;
         }
-        const data = restoreNames(shape, values.get(hole));
+        const data = restoreNames(shape, value);
         switch (kind) {
           case "input":
             snapshot.inputs![name] = labeled(data);
@@ -432,7 +442,9 @@ export function bindGuest(
     write(hole: number, value: unknown) {
       const binding = node.bindings.find((b) => b.hole === hole)!;
       if (binding.kind === "attribute") {
-        element.setAttribute(binding.name, String(value));
+        if (value instanceof UnavailableValue) {
+          element.removeAttribute(binding.name);
+        } else element.setAttribute(binding.name, String(value));
       }
       values.set(hole, value);
       refresh?.();

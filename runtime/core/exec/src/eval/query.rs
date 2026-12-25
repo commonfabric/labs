@@ -525,10 +525,10 @@ impl Read<'_, '_> {
             let value = self
                 .evaluator
                 .query_parameter(id, parameter, &mut caller, self.labels)?;
-            // Each expression that uses a failed value fails by itself, and so
-            // does one that uses a wish whose offer is unavailable. Another
-            // value that is refused or not there yet stops the query, and so
-            // does a required wish that nothing answers.
+            // Each expression that uses a failed or withheld value fails by itself,
+            // and so does one that uses a wish whose offer is unavailable. Another
+            // value that is not there yet stops the query, and so does a
+            // required wish that nothing answers.
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(input) = self.isolated_wish(query, parameter, &value) {
                 // If the view cannot be computed after all, this is why.
@@ -538,7 +538,9 @@ impl Read<'_, '_> {
                 params.push((parameter.id, (parameter, value)));
                 continue;
             }
-            let failed = self.evaluator.isolated && value.failed();
+            // Where a query asks whether a wish is refused, its guard decides.
+            let guarded = query.guards.iter().any(|g| g.parameter == parameter.id);
+            let failed = self.goes_on_without(parameter, &value) && !(guarded && value.withheld());
             if matches!(*value.value, Value::Reason(_))
                 && !failed
                 && matches!(parameter.source, ParameterSource::Input { .. })
@@ -1523,11 +1525,17 @@ impl Read<'_, '_> {
                     let named;
                     let (handle, array, member) = match source {
                         ArraySource::Member(handle, interface, field, mark) => {
-                            let array = self
-                                .evaluator
-                                .world
+                            let world = self.evaluator.world;
+                            let slot = (*handle, *interface, Some(*field));
+                            let failed = || {
+                                // A list that failed is the reason that its rows have.
+                                let status = world.member_unavailable.get(&slot);
+                                status.filter(|status| status.failed())
+                            };
+                            let array = world
                                 .member_values
-                                .get(&(*handle, *interface, Some(*field)))
+                                .get(&slot)
+                                .or_else(failed)
                                 .ok_or(Refusal::Refused)?;
                             let mut value = array.clone();
                             value.label = self
@@ -1924,8 +1932,13 @@ impl Read<'_, '_> {
         self.charge(args.len() + 1)?;
         let mut bound = args.to_vec();
         bound.push(row.record.clone());
+        let before = self.observation.clone();
         let (result, _) = self.call_row(function, bound, guarded, inputs)?;
         let record = if filter {
+            if !args.iter().any(Datum::has_failure) && self.omits(&result, row)? {
+                self.observation = before;
+                return Ok(None);
+            }
             self.known(&result)?;
             self.observe(&result.label)?;
             match *result.value {
@@ -2302,27 +2315,51 @@ impl Read<'_, '_> {
                 relation: key.relation,
                 field: *field,
             };
-            if self.evaluator.isolated && cfc::lost(self.evaluator.plan(), place, stored) {
-                let slot = (key.relation, *field);
-                let label = self.evaluator.world.field_labels.get(&slot);
-                let mut label = label.ok_or(Refusal::Refused)?.clone();
-                if let Some(absence) = stored {
-                    let joined = self.labels.join_ids(&label, &absence.label);
+            let slot = (key.relation, *field);
+            let declared = self.evaluator.world.field_labels.get(&slot);
+            let mut label = declared.ok_or(Refusal::Refused)?.clone();
+            // A view goes on without a value that is lost or lacks its evidence.
+            let missing = if !self.evaluator.isolated {
+                None
+            } else if cfc::lost(self.evaluator.plan(), place, stored) {
+                Some(UnavailableReason::Error)
+            } else {
+                let evidence = stored.map_or(&label, |value| &value.label);
+                let world = self.evaluator.world;
+                (!cfc::has_evidence(world, &column.ty, evidence, self.labels)?)
+                    .then_some(UnavailableReason::Refused)
+            };
+            let value = if let Some(reason) = missing {
+                if let Some(stored) = stored {
+                    let joined = self.labels.join_ids(&label, &stored.label);
                     label = joined.map_err(|_| Refusal::Refused)?;
                 }
-                fields.insert(
-                    field.0,
-                    Datum::new(Value::Reason(UnavailableReason::Error), label),
-                );
+                Datum::new(Value::Reason(reason), label)
+            } else {
+                cfc::project_field(
+                    self.evaluator.world,
+                    (key.relation, *field),
+                    &column.ty,
+                    stored,
+                    self.labels,
+                )?
+            };
+            // A view shows the row without a field that its reader may not
+            // read. Neither the field's label nor its state is observed, nor
+            // that the row lacks it.
+            if self.evaluator.isolated
+                && !cfc::readable(&value, self.evaluator.session.clearance(), self.labels)
+                    .map_err(|_| Refusal::Refused)?
+            {
+                let withheld = cfc::withheld(&self.shared, self.evaluator.session, self.labels)
+                    .map_err(|_| Refusal::Refused)?;
+                fields.insert(field.0, withheld);
                 continue;
             }
-            let value = cfc::project_field(
-                self.evaluator.world,
-                (key.relation, *field),
-                &column.ty,
-                stored,
-                self.labels,
-            )?;
+            if missing.is_some() {
+                fields.insert(field.0, value);
+                continue;
+            }
             let mut remaining = self.fuel.remaining();
             let reason = crate::availability::nested(&value, self.labels, &mut remaining, 0)
                 .map_err(|error| {
@@ -2429,13 +2466,33 @@ impl Read<'_, '_> {
 
     fn parameter(&mut self, id: ParameterId, params: &Params<'_>) -> Result<Datum, Refusal> {
         let (declaration, value) = params.get(&id).ok_or(Refusal::InvalidInput)?;
-        let failed = self.evaluator.isolated && value.failed();
-        if self.evaluator.world.reasons.contains_key(&id)
-            || !failed && !self.meets_integrity(self.parameter_integrity(declaration)?, value)?
-        {
+        if self.evaluator.world.reasons.contains_key(&id) {
             return Err(Refusal::Refused);
         }
-        Ok(value.clone())
+        if self.goes_on_without(declaration, value) {
+            return Ok(value.clone());
+        }
+        let requirement = self.parameter_integrity(declaration)?;
+        // A view goes on without an input that lacks its evidence (LABEL-92).
+        if self.evaluator.isolated {
+            return self.guarded_integrity(requirement, value.clone());
+        }
+        if self.meets_integrity(requirement, value)? {
+            Ok(value.clone())
+        } else {
+            Err(Refusal::Refused)
+        }
+    }
+
+    /// Whether a view goes on without this argument. A parent passes a value that
+    /// failed or that the reader may not read, and the rest of the child stays.
+    fn goes_on_without(&self, parameter: &Parameter, value: &Datum) -> bool {
+        let Evaluator { plan, world, .. } = self.evaluator;
+        // The host has no value for a wish that nothing answers.
+        let unanswered = matches!(parameter.source, ParameterSource::Input { input }
+            if plan.inputs.get(&input).is_none_or(|input| input.wish.is_some())
+                && !world.inputs.contains_key(&input));
+        self.evaluator.isolated && value.failed() && !(value.withheld() && unanswered)
     }
 
     fn parameter_integrity(&self, declaration: &Parameter) -> Result<Option<PolicyId>, Refusal> {
@@ -2484,10 +2541,9 @@ impl Read<'_, '_> {
         if self.meets_integrity(requirement, &value)? {
             Ok(value)
         } else {
-            Ok(Datum::new(
-                Value::Reason(UnavailableReason::Refused),
-                self.shared.clone(),
-            ))
+            // The reason depends on the label of the value that lacks the evidence.
+            let reason = Value::Reason(UnavailableReason::Refused);
+            Ok(Datum::new(reason, value.label))
         }
     }
 
@@ -2626,8 +2682,9 @@ impl Read<'_, '_> {
     fn complete(&mut self, value: &Datum) -> Result<(), Refusal> {
         if self.evaluator.isolated && value.has_failure() {
             let label = value.joined_label(self.labels);
+            let reason = value.reason().unwrap_or(UnavailableReason::Error);
             self.counts.unavailable = Some(crate::availability::Unavailable {
-                reason: UnavailableReason::Error.into(),
+                reason: reason.into(),
                 label: label.map_err(|_| Refusal::Refused)?,
             });
             return Err(Refusal::Refused);
@@ -2725,12 +2782,14 @@ impl Read<'_, '_> {
     }
 
     fn predicate(&mut self, function: FunctionId, row: &OutputRow) -> Result<bool, Refusal> {
-        let (value, shared) = self.call_observed(
-            function,
-            vec![row.record.clone()],
-            &[],
-            QueryInputs::default(),
-        )?;
+        let before = self.observation.clone();
+        let args = vec![row.record.clone()];
+        let (value, shared) = self.call_row(function, args, &[], QueryInputs::default())?;
+        if self.omits(&value, row)? {
+            self.observation = before;
+            return Ok(false);
+        }
+        self.known(&value)?;
         if let Some(source) = shared {
             self.evaluator.record_reuse(source);
         } else {
@@ -2740,6 +2799,35 @@ impl Read<'_, '_> {
             Value::Bool(result) => Ok(result),
             _ => Err(Refusal::InvalidInput),
         }
+    }
+
+    /// Whether a filter with this answer leaves the row out because its reader
+    /// may not read a field that the filter needs (VIEW-82). The host records
+    /// the row as it records one that the scan leaves out.
+    fn omits(&mut self, answer: &Datum, row: &OutputRow) -> Result<bool, Refusal> {
+        if !answer.withheld() || !row.record.has_failure() {
+            return Ok(false);
+        }
+        let Some(id) = self.queries.last() else {
+            return Ok(false);
+        };
+        let nodes = &self.evaluator.plan().queries[id].nodes;
+        let key = nodes.iter().enumerate().find_map(|(at, node)| {
+            let Operator::Scan { relation, .. } = node.operator else {
+                return None;
+            };
+            let key = RowKey {
+                relation,
+                id: row.id,
+            };
+            let held = self.evaluator.world.rows.contains_key(&key);
+            (held && self.may_omit(NodeId(at as u32))).then_some(key)
+        });
+        let Some(key) = key else {
+            return Ok(false);
+        };
+        self.evaluator.audit.ok_or(Refusal::Refused)?(&key)?;
+        Ok(true)
     }
 
     fn derive(&mut self, site: SiteId, value: &Datum, derive: DerivedKey) -> Result<Id, Refusal> {

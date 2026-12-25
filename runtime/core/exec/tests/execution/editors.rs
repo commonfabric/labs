@@ -277,8 +277,9 @@ fn private_selection_requires_both_clearances_for_every_local_writer() {
     }
 }
 
+/// The rest of the view stays when one of its targets may not have its value.
 #[test]
-fn release_keeps_fetch_and_unreviewed_targets_strict_and_reports_only_coordinates() {
+fn release_empties_fetch_and_unreviewed_targets_and_reports_only_coordinates() {
     use commonfabric_core_exec::cfc::{Cause, SinkKind, diagnose};
     let mut labels = LabelDictionary::new();
     let reader = session(&labels, "owner", 1);
@@ -392,7 +393,7 @@ fn release_keeps_fetch_and_unreviewed_targets_strict_and_reports_only_coordinate
                 &mut labels,
             )
         });
-        assert_eq!(result, Err(Refusal::Refused));
+        assert_eq!(result, Ok(()));
         assert_eq!(
             cause,
             Some(Cause::SinkCheck {

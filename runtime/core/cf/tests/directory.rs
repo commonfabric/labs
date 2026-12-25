@@ -4438,33 +4438,49 @@ export const Lists = pattern((s:PatternState<State>)=>({
     assert!(column(&s.ok(&["read", &format!("{app}/leftKeys")])).is_empty());
 }
 
+/// The rows of these collections have an owner or a writer, which a creation cannot
+/// name. An empty list has no rows. It is the default that the collection declares.
 #[test]
-fn a_private_collection_default_cannot_be_replaced_at_creation() {
-    let s = Server::start();
-    let source = APPENDED
+fn a_private_or_protected_collection_takes_an_empty_list_at_creation() {
+    let private = APPENDED
         .replace("type Default", "type Default, type PerUser")
         .replace(
             "items:Default<Item[],[]>",
             "items:PerUser<Default<Item[],[]>>",
         );
-    let (space, app, saved) = install_newest(&s, &source);
-    assert!(column(&s.ok(&["read", &format!("{app}/keys")])).is_empty());
-    let lock: Value = serde_json::from_str(saved["lock"].as_str().unwrap()).unwrap();
-    let relation = lock["relations"]["active"]["entry#List.items"].to_string();
-    let field = lock["fields"][&relation]["active"]["key"].to_string();
-    for items in [json!([]), json!([{(field):"c"}])] {
-        let rejected = s.run(
-            1,
-            &[
-                "instantiate",
-                &space,
-                saved["lineage"].as_str().unwrap(),
-                "--bindings",
-                &json!({"items":items}).to_string(),
-            ],
-            4,
+    let protected = APPENDED
+        .replace(
+            "type Default",
+            "type Default, type AuthoredByCurrentUser, type WriteAuthorizedBy",
+        )
+        .replace(
+            "{key:string};\ntype State",
+            "{key:AuthoredByCurrentUser<WriteAuthorizedBy<string, typeof fill>>};\ntype State",
         );
-        assert_eq!(rejected["class"], "invalid");
+    for source in [private, protected] {
+        let s = Server::start();
+        let (space, app, saved) = install_newest(&s, &source);
+        let keys = |app: &str| column(&s.ok(&["read", &format!("{app}/keys")]));
+        assert!(keys(&app).is_empty());
+        let lock: Value = serde_json::from_str(saved["lock"].as_str().unwrap()).unwrap();
+        let relation = lock["relations"]["active"]["entry#List.items"].to_string();
+        let field = lock["fields"][&relation]["active"]["key"].to_string();
+        let create = |items: Value, code| {
+            let bindings = json!({"items":items}).to_string();
+            let lineage = saved["lineage"].as_str().unwrap();
+            s.run(
+                1,
+                &["instantiate", &space, lineage, "--bindings", &bindings],
+                code,
+            )
+        };
+        let empty = create(json!([]), 0);
+        let empty = empty["instance"].as_str().unwrap();
+        assert!(keys(empty).is_empty());
+        let added = call(&s, &format!("{empty}/fill"), json!({"0":["c"]}));
+        assert_eq!(added["status"], "committed");
+        assert_eq!(keys(empty), ["c"]);
+        assert_eq!(create(json!([{(field):"c"}]), 4)["class"], "invalid");
     }
 }
 

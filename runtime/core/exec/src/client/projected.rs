@@ -130,6 +130,15 @@ pub fn member(value: &Datum) -> Option<Id> {
     }
 }
 
+/// Whether a value refers to an instance or to a pattern.
+fn refers(value: &Datum) -> bool {
+    let value = match &*value.value {
+        Value::Some(inner) => inner,
+        _ => value,
+    };
+    matches!(*value.value, Value::Reference(_))
+}
+
 /// Read the selected export under the same display ceiling as a text hole.
 pub(crate) fn slot_text(
     eval: &Evaluator,
@@ -270,7 +279,9 @@ fn hidden_region(
                     default,
                 } => {
                     let selected = |row: &crate::eval::OutputRow| {
+                        // A selector without a value shows no arm.
                         let value = row.fields()?.get(&def.holes[selector].field.0);
+                        let value = value.filter(|value| value.reason().is_none());
                         Ok(value.map(|value| render::selected(value, arms, *default)))
                     };
                     let hidden: Vec<_> = if id != template {
@@ -598,6 +609,11 @@ impl Windows {
                 return Err(Refusal::Missing);
             };
             let fields = row.fields()?;
+            // A reference that is withheld or unavailable leaves its slot empty.
+            let shown = |field: FieldId| {
+                let value = fields.get(&field.0)?;
+                (!value.withheld() && !value.empties_child()).then_some(value)
+            };
             let mut parent_slot = SlotRef {
                 instance: owner.clone(),
                 slot: m.slot,
@@ -610,7 +626,7 @@ impl Windows {
                 TemplateNode::Application { sub_plan, bindings } => {
                     let site = &host.sub_plans[sub_plan];
                     if let Some(field) = reference {
-                        let Some(reference) = fields.get(&field.0) else {
+                        let Some(reference) = shown(field) else {
                             continue;
                         };
                         let reference = match &*reference.value {
@@ -661,7 +677,7 @@ impl Windows {
                     interface, member, ..
                 } => {
                     let field = definition.holes[member].field;
-                    let Some(value) = fields.get(&field.0) else {
+                    let Some(value) = shown(field) else {
                         continue;
                     };
                     if self::member(value) != Some(m.instance) {
@@ -783,12 +799,18 @@ impl Windows {
                 .get(&place.template)
                 .ok_or(Refusal::Missing)?;
             let slots = sites(&definition.root);
-            let Some(TemplateNode::MemberView { member: hole, .. }) =
-                slots.get(place.slot as usize)
-            else {
-                return Err(Refusal::InvalidInput);
+            let field = match slots.get(place.slot as usize) {
+                Some(TemplateNode::MemberView { member, .. }) => {
+                    Some(definition.holes[member].field)
+                }
+                Some(TemplateNode::Application { sub_plan, .. }) => {
+                    match host.interface.ref_sites.get(sub_plan) {
+                        Some(Binding::Column { field }) => Some(*field),
+                        _ => None,
+                    }
+                }
+                _ => return Err(Refusal::InvalidInput),
             };
-            let field = definition.holes[hole].field;
             let owner = self.addresses.iter().find(|(p, addr)| {
                 let node = if parent == 0 {
                     nodes.get(addr).copied()
@@ -803,8 +825,10 @@ impl Windows {
                             && node.row.as_ref().is_some_and(|row| {
                                 // A pending gesture can have cleared the reference.
                                 row.id == place.row
-                                    && row.fields().is_ok_and(|fields| {
-                                        fields.get(&field.0).and_then(member).is_some()
+                                    && field.is_none_or(|field| {
+                                        row.fields().is_ok_and(|fields| {
+                                            fields.get(&field.0).is_some_and(refers)
+                                        })
                                     })
                             })
                     })

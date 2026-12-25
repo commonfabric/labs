@@ -313,6 +313,22 @@ pub(crate) fn observe(
         .map_err(|_| Refusal::Refused)
 }
 
+/// Stands in a view for a field that the reader may not read (VIEW-83). `place`
+/// is the label of what the reader does see, such as the row. Only the reader
+/// may read the answer, which is the same for every value of the field.
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/161
+pub(crate) fn withheld(
+    place: &TimedLabel,
+    reader: &Session,
+    labels: &mut LabelDictionary,
+) -> Result<Datum, KernelFault> {
+    let label = reader.viewer_label(labels)?;
+    Ok(Datum::new(
+        Value::Reason(ir::UnavailableReason::Refused),
+        labels.join_ids(place, &label)?,
+    ))
+}
+
 /// Adds the label that the plan declares for the place of a value.
 pub(crate) fn declare(
     labels: &mut LabelDictionary,
@@ -407,6 +423,23 @@ pub(crate) fn lost(
         )
 }
 
+/// Whether a value with this label has the integrity that its field requires of
+/// a read (LABEL-92). A view goes on without a value that has not.
+pub(crate) fn has_evidence(
+    world: &World,
+    ty: &ir::FieldType,
+    stored: &TimedLabel,
+    labels: &LabelDictionary,
+) -> Result<bool, Refusal> {
+    let Some(policy) = ty.requires_integrity else {
+        return Ok(true);
+    };
+    let floor = world.integrity.get(&policy).ok_or(Refusal::Refused)?;
+    labels
+        .satisfies_integrity_id(floor, stored)
+        .map_err(|_| Refusal::Refused)
+}
+
 /// Applies field policy to an encoded value without decoding its payload.
 pub(crate) fn project_label(
     world: &World,
@@ -415,11 +448,7 @@ pub(crate) fn project_label(
     declared: &TimedLabel,
     labels: &mut LabelDictionary,
 ) -> Result<TimedLabel, Refusal> {
-    if let Some(floor) = ty.requires_integrity
-        && !labels
-            .satisfies_integrity_id(world.integrity.get(&floor).ok_or(Refusal::Refused)?, stored)
-            .map_err(|_| Refusal::Refused)?
-    {
+    if !has_evidence(world, ty, stored, labels)? {
         return Err(Cause::Integrity.refused());
     }
     declare(labels, stored, declared)
@@ -804,7 +833,7 @@ mod exchange;
 pub use exchange::{reader_fact, records as exchange_records, with_release_reader};
 
 mod parts;
-pub use parts::{PartPolicies, integrity_floor, meets_requirements, unwrap_singleton};
+pub use parts::{PartPolicies, integrity_floor, unwrap_singleton, withhold_unmet};
 
 mod sinks;
 pub use sinks::sink_allowed;

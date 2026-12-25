@@ -422,32 +422,36 @@ async fn exercise_on(source: &str, follow: bool, route: Route) -> HostResult<()>
         }
         Ok((tab, reply))
     };
-    let refused = |i| match source {
-        PRIVATE => i == 1,
-        RELEASED => route == Route::Directory,
-        _ => false,
-    };
+    let refused = source == RELEASED && route == Route::Directory;
     let mut sockets = vec![];
     for (i, &instance) in instances.iter().enumerate() {
         let (tab, reply) = subscribe(instance, 1).await?;
-        if refused(i) {
+        if refused {
             assert!(matches!(reply, ServerMessage::Refusal(_)), "{reply:?}");
-        } else {
-            let ServerMessage::First(first) = reply else {
-                panic!("{reply:?}")
-            };
-            if source == ROSTER {
-                assert!(contains(&first.rows, "administrator"));
-            }
-            assert!(contains(&first.rows, ["first-title", "second-title"][i]));
-            assert!(!contains(&first.rows, ["second-title", "first-title"][i]));
-            assert!(!contains(&first.rows, "restricted"));
-            if [PRIVATE, RELEASED].contains(&source) {
-                assert!(first_drawing::redacts(&first.rows, key(1).did().as_str()));
-            }
-            if source == PRIVATE {
-                assert!(first_drawing::withholds_an_address(&first.rows));
-            }
+            sockets.push(tab);
+            continue;
+        }
+        let ServerMessage::First(first) = reply else {
+            panic!("{reply:?}")
+        };
+        if source == ROSTER {
+            assert!(contains(&first.rows, "administrator"));
+        }
+        // A page opens without the title that its viewer may not read.
+        let withheld = source == PRIVATE && i == 1;
+        let own = contains(&first.rows, ["first-title", "second-title"][i]);
+        assert_eq!(own, !withheld);
+        assert!(!contains(&first.rows, ["second-title", "first-title"][i]));
+        assert!(!contains(&first.rows, "restricted"));
+        if [PRIVATE, RELEASED].contains(&source) && !withheld {
+            assert!(first_drawing::redacts(&first.rows, key(1).did().as_str()));
+        }
+        if source == PRIVATE {
+            // The viewer may read neither link.
+            assert_eq!(
+                first_drawing::withheld(&first.rows),
+                1 + usize::from(withheld)
+            );
         }
         sockets.push(tab);
     }
@@ -459,7 +463,7 @@ async fn exercise_on(source: &str, follow: bool, route: Route) -> HostResult<()>
             assert_eq!(demands, 0);
             assert_eq!(live.engine.as_ref().unwrap().active(), 2);
         } else {
-            assert_eq!(demands, (0..2).filter(|&i| !refused(i)).count());
+            assert_eq!(demands, if refused { 0 } else { 2 });
         }
         let store = live.core.store();
         let row = store

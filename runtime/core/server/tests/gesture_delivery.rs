@@ -559,6 +559,404 @@ export default pattern((s: PatternState<State>) => ({
     app.shutdown().await;
 }
 
+/// Only the owner of a price and of the note may read them. The page, the row, its
+/// heading and the children stay for everyone else. The browser draws the first
+/// child, and the server the second one, because it takes a handler.
+#[tokio::test]
+async fn a_withheld_field_leaves_the_rest_of_its_row_and_of_its_child() {
+    let owner = socket::key(1).did().to_string();
+    let source = r#"
+import {
+  type Confidential, type Default, handler, isRefused, pattern, type PatternState,
+  type PerSpace, UI, type Verb,
+} from "@commonfabric/pattern-language";
+type Owner = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER" }];
+interface Item { name: string; price: Confidential<string, Owner> }
+interface State {
+  items: PerSpace<Default<Item[], []>>;
+  note: PerSpace<Confidential<Default<string, "">, Owner>>;
+}
+const add = handler<void, State>((_, s) => {
+  s.items.push({ name: "Pear", price: "ninety" });
+  s.note = "ninety";
+});
+const raise = handler<void, State>((_, s) => {
+  for (const item of s.items) item.price = "twelve";
+  s.note = "twelve";
+});
+const Card = pattern((s: PatternState<{ name: string; price: string; TAKES }>) => ({
+  [UI]: <section>
+    <em>{s.name}</em><i title={s.price}>{s.price}</i><b>{s.price === "ninety" ? "low" : "high"}</b>
+  </section>,
+}));
+const Label = pattern((s: PatternState<{ item: Item }>) => ({
+  [UI]: <h3 title={s.item.price}>{s.item.name}: {s.item.price}</h3>,
+}));
+const Note = pattern((s: PatternState<{ text: string; TAKES }>) => ({
+  [UI]: <h4>Note: {s.text}</h4>,
+}));
+const Tag = pattern((s: PatternState<{ fruit: { name: string; price: string }; TAKES }>) => ({
+  [UI]: <h5>{s.fruit.name}: {s.fruit.price}</h5>,
+}));
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <button onClick={add(s)}>Add</button>
+    <button onClick={raise(s)}>Raise</button>
+    <h2>{s.items.length} fruits</h2>
+    <p title={s.note}>{s.note}</p>
+    <Note text={s.note} GIVES />
+    <ul>{s.items.map((item) => <li>
+      <span>{item.name}</span><code title={item.price}>{item.price}</code>
+      {isRefused(item.price) && <strong>Ask the owner</strong>}
+      <Card name={`Dear ${item.name}`} price={item.price} GIVES />
+      <Label item={item} />
+      <Tag fruit={{ name: item.name, price: item.price }} GIVES />
+    </li>)}</ul>
+  </main>,
+}));"#
+        .replace("OWNER", &owner);
+    for (takes, gives) in [("", ""), ("press: Verb<void>;", "press={add(s)}")] {
+        let source = source.replace("TAKES", takes).replace("GIVES", gives);
+        let mut app = Harness::install(compile(&source), &[1, 2]).await;
+        let mut seen = vec![];
+        for (button, price, size) in [("Add", "ninety", "low"), ("Raise", "twelve", "high")] {
+            let result = app.fire(0, click(button)).await;
+            assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+            app.reload(1).await;
+            let withheld = "Not shown to you";
+            for (viewer, shown, size) in [(0, price, size), (1, withheld, withheld)] {
+                let view = app.view(viewer);
+                assert_eq!(view.one("h2").text, "1 fruits", "{takes}");
+                assert_eq!(view.one("span").text, "Pear", "{takes}");
+                assert_eq!(view.one("em").text, "Dear Pear", "{takes}");
+                assert_eq!(texts(view, "b"), [size], "{takes}");
+                assert_eq!(view.one("h3").text, format!("Pear: {shown}"), "{takes}");
+                // The record that the page makes is withheld as a whole (VIEW-80).
+                let name = if viewer == 0 { "Pear" } else { withheld };
+                assert_eq!(view.one("h5").text, format!("{name}: {shown}"), "{takes}");
+                assert_eq!(view.one("h4").text, format!("Note: {shown}"), "{takes}");
+                for tag in ["p", "code", "i"] {
+                    let place = view.one(tag);
+                    assert_eq!(place.text, shown, "{takes}");
+                    let title = place.attributes.get("title").map(String::as_str);
+                    assert_eq!(title, (viewer == 0).then_some(price), "{takes}");
+                }
+                assert_eq!(view.all("strong").count(), viewer, "{takes}");
+            }
+            assert!(app.receives(1, price).await);
+            assert!(!app.receives(2, price).await);
+            seen.push(format!("{:?}", app.view(1)));
+        }
+        assert_eq!(seen[0], seen[1], "{takes}");
+        app.shutdown().await;
+    }
+}
+
+/// Each control shows one text, which only its author may see. The other person's
+/// controls are closed (VIEW-83), so that nobody replaces a text unseen. They open
+/// and close with the text's author, on a page that stays open.
+#[tokio::test]
+async fn a_control_whose_value_is_withheld_takes_no_input() {
+    let source = include_str!("../../../shell/test/withheld-controls.fixture.tsx");
+    let bound = [
+        ("cf-input", "cf-input", json!({"value": "typed"})),
+        ("cf-textarea", "cf-input", json!({"value": "typed"})),
+        ("select", "change", json!(null)),
+        ("cf-checkbox", "cf-change", json!({"checked": true})),
+        ("input", "input", json!(null)),
+        ("textarea", "input", json!(null)),
+    ];
+    let mut app = Harness::everyone_writes(compile(source), &[1, 2]).await;
+    let new_text = || on("cf-textarea", "cf-input", json!({"value": "new"})).nth(1);
+    for (author, take, text) in [
+        (0, Some("Pear"), "pear"),
+        (1, Some("Plum"), "plum"),
+        (0, None, "new"),
+    ] {
+        // A control without a `value` stays the way to write without reading.
+        let result = app.fire(author, take.map_or_else(new_text, click)).await;
+        assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+        let other = 1 - author;
+        app.shows(other, "Not shown to you").await;
+        let writes = app.view(author).one("h2").text.clone();
+        for (tag, event, detail) in &bound {
+            let closed = app.view(other).all(tag).next().unwrap().clone();
+            // The person tries each control that lets them.
+            if !closed.disabled {
+                app.fire(other, on(tag, event, detail.clone()).nth(0)).await;
+            }
+            assert_eq!(app.view(author).one("p").text, text, "{tag}");
+            assert_eq!(app.view(author).one("h2").text, writes, "{tag}");
+            assert!(closed.disabled, "{tag}");
+            assert_eq!(closed.value, "", "{tag}");
+            let open = app.view(author).all(tag).next().unwrap();
+            assert!(!open.disabled, "{tag}");
+            if *tag != "cf-checkbox" {
+                assert_eq!(open.value, text, "{tag}");
+            }
+        }
+        let notes = |viewer| texts(app.view(viewer), "span");
+        assert_eq!(notes(other), ["Not shown to you"; 6]);
+        assert!(notes(author).is_empty());
+        let unbound = app.view(other).all("cf-textarea").nth(1).unwrap();
+        assert!(!unbound.disabled);
+    }
+    app.shutdown().await;
+}
+
+/// A withheld value has nothing whose integrity a part could test, so the part
+/// stays (LABEL-92). A press that sends the value is still refused (VIEW-84),
+/// although the handler does not look at it.
+#[tokio::test]
+async fn a_part_that_requires_integrity_stays_beside_a_withheld_value() {
+    let owner = socket::key(1).did().to_string();
+    let source = r#"
+import {
+  type AuthoredByCurrentUser, type Confidential, type Default, handler, pattern,
+  type PatternState, type PerSession, type RequiresIntegrity, UI, type Verb,
+  type WriteAuthorizedBy,
+} from "@commonfabric/pattern-language";
+type Owner = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER" }];
+type ByOwner = readonly [{ kind: "authored-by"; subject: "OWNER" }];
+type Written = AuthoredByCurrentUser<WriteAuthorizedBy<Default<string, "">, typeof add>>;
+interface State { title: Written; plain: Default<string, "loose">; note: Confidential<Written, Owner> }
+const add = handler<void, State>((_, s) => {
+  s.title = "Pear";
+  s.note = "ninety";
+});
+interface MemoState {
+  text: RequiresIntegrity<string, ByOwner>;
+  presses: PerSession<Default<number, 0>>;
+}
+const use = handler<{ text: string }, Pick<MemoState, "presses">>((_, s) => {
+  s.presses = s.presses + 10;
+});
+const skip = handler<void, Pick<MemoState, "presses">>((_, s) => {
+  s.presses = s.presses + 1;
+});
+const Memo = pattern((s: PatternState<MemoState & { TAKES }>) => ({
+  [UI]: <section>
+    <h4>Memo: {s.text}</h4>
+    <i>{s.presses} presses</i>
+    <button onClick={() => use(s)({ text: s.text })}>Use</button>
+    <button onClick={skip(s)}>Skip</button>
+  </section>,
+}));
+const Signed = pattern((s: PatternState<{ text: RequiresIntegrity<string, ByOwner>; TAKES }>) => ({
+  [UI]: <h5>{s.text}</h5>,
+}));
+const Loose = pattern((s: PatternState<{ text: RequiresIntegrity<string, ByOwner>; TAKES }>) => ({
+  [UI]: <h6>Beside: {s.text}</h6>,
+}));
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <button onClick={add(s)}>Add</button>
+    <h2>{s.title}</h2>
+    <Memo text={s.note} GIVES />
+    <Signed text={s.title} GIVES />
+    <Loose text={s.plain} GIVES />
+  </main>,
+}));"#
+        .replace("OWNER", &owner);
+    // The browser draws a part, and the server one that takes a handler. A page
+    // opens only if no part that the server draws shows a session field.
+    let count = "<i>{s.presses} presses</i>";
+    let verb = ("press: Verb<void>;", "press={add(s)}", "");
+    for (takes, gives, shows) in [("", "", count), verb] {
+        let source = source.replace("TAKES", takes).replace("GIVES", gives);
+        let source = source.replace(count, shows);
+        let mut app = Harness::install(compile(&source), &[1, 2]).await;
+        let result = app.fire(0, click("Add")).await;
+        assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+        app.reload(1).await;
+        for (viewer, shown, used) in [(0, "ninety", 10), (1, "Not shown to you", 0)] {
+            let view = app.view(viewer);
+            assert_eq!(view.one("h2").text, "Pear", "{takes}");
+            assert_eq!(view.one("h4").text, format!("Memo: {shown}"), "{takes}");
+            assert_eq!(texts(view, "h5"), ["Pear"], "{takes} {viewer}");
+            // Nobody vouches for this text, so nobody gets it. Its part stays.
+            let beside = texts(view, "h6");
+            assert_eq!(beside, ["Beside: Not shown to you"], "{takes} {viewer}");
+
+            // A press that changes only the session can stay in the browser. The
+            // server then reports no outcome, so the count shows whether it ran.
+            let presses = [("Use", used), ("Skip", used + 1)];
+            for (press, presses) in presses.into_iter().filter(|_| !shows.is_empty()) {
+                app.fire(viewer, click(press)).await;
+                let count = format!("{presses} presses");
+                assert_eq!(app.view(viewer).one("i").text, count, "{takes} {press}");
+            }
+        }
+        assert!(app.receives(1, "ninety").await);
+        assert!(!app.receives(2, "ninety").await);
+        app.shutdown().await;
+    }
+}
+
+/// A handler of the page writes a private field, and the page passes the field to
+/// a part. The page opens for a reader who may not have the field (VIEW-83).
+#[tokio::test]
+async fn a_part_with_a_private_field_that_the_page_writes_leaves_the_page() {
+    let source = r#"
+import {
+  type Confidential, type Default, handler, pattern, type PatternState, type PerSession, UI,
+} from "@commonfabric/pattern-language";
+type Owner = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER" }];
+interface State { title: Default<string, "">; note: Confidential<Default<string, "">, Owner> }
+const add = handler<void, State>((_, s) => { s.note = "ninety"; });
+const Memo = pattern((s: PatternState<{ text: string; OWN }>) => ({
+  [UI]: <h4>Memo: {s.text}</h4>,
+}));
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main><button onClick={add(s)}>Add</button><h2>Pear</h2><Memo text={s.note} /></main>,
+}));"#
+        .replace("OWNER", socket::key(1).did().as_ref());
+    // The browser draws a part, and the server one that has a field of its own.
+    for own in ["", "presses: PerSession<Default<number, 0>>;"] {
+        let mut app = Harness::install(compile(&source.replace("OWN", own)), &[1, 2]).await;
+        app.fire(0, click("Add")).await;
+        for (viewer, shown) in [(0, "ninety"), (1, "Not shown to you")] {
+            app.reload(viewer).await;
+            let view = app.view(viewer);
+            assert_eq!(view.one("h2").text, "Pear", "{own} {viewer}");
+            assert_eq!(
+                view.one("h4").text,
+                format!("Memo: {shown}"),
+                "{own} {viewer}"
+            );
+        }
+        assert!(!app.receives(2, "ninety").await, "{own}");
+        app.shutdown().await;
+    }
+}
+
+/// Two people write a row each, and a row's text requires its viewer as author. The
+/// other person's text is withheld alone (LABEL-92), as a list item and in a child.
+/// So is a stored field that nobody vouches for.
+#[tokio::test]
+async fn a_text_without_its_evidence_leaves_the_rest_of_its_row() {
+    let source = r#"
+import {
+  type AuthoredByCurrentUser, type CurrentPrincipal, type Default, handler, isRefused,
+  pattern, type PatternState, type PerSpace, type RequiresIntegrity, UI,
+  type WriteAuthorizedBy,
+} from "@commonfabric/pattern-language";
+type Author = readonly [{ kind: "authored-by"; subject: CurrentPrincipal }];
+type Own = RequiresIntegrity<AuthoredByCurrentUser<WriteAuthorizedBy<string, typeof add>>, Author>;
+interface Item { name: string; text: Own }
+interface State {
+  items: PerSpace<Default<Item[], []>>;
+  note: PerSpace<RequiresIntegrity<Default<string, "loose">, Author>>;
+}
+const add = handler<{ name: string }, Pick<State, "items">>(({ name }, s) => {
+  s.items.push({ name, text: `my ${name}` });
+});
+const Card = pattern((s: PatternState<{ name: string; text: RequiresIntegrity<string, Author> }>) => ({
+  [UI]: <b>{s.name}: {s.text}</b>,
+}));
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <button onClick={() => add(s)({ name: "Pear" })}>Pear</button>
+    <button onClick={() => add(s)({ name: "Plum" })}>Plum</button>
+    <h2>{s.items.length} fruits</h2>
+    <h4>Note: {s.note}</h4>
+    <ul>{s.items.map((item) => <li>
+      <span>{item.name}</span><i title={item.text}>{item.text}</i>
+      {isRefused(item.text) && <strong>By somebody else</strong>}
+      <Card name={item.name} text={item.text} />
+    </li>)}</ul>
+  </main>,
+}));"#;
+    let mut app = Harness::everyone_writes(compile(source), &[1, 2]).await;
+    for (writer, name) in [(0, "Pear"), (1, "Plum")] {
+        let result = app.fire(writer, click(name)).await;
+        assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+    }
+    for viewer in [0, 1] {
+        app.reload(viewer).await;
+        let withheld = "Not shown to you";
+        let shown = |n: usize, own: &'static str| if n == viewer { own } else { withheld };
+        let (pear, plum) = (shown(0, "my Pear"), shown(1, "my Plum"));
+        let view = app.view(viewer);
+        assert_eq!(view.one("h2").text, "2 fruits");
+        assert_eq!(view.one("h4").text, format!("Note: {withheld}"));
+        assert_eq!(texts(view, "span"), ["Pear", "Plum"]);
+        assert_eq!(texts(view, "i"), [pear, plum]);
+        let cards = [format!("Pear: {pear}"), format!("Plum: {plum}")];
+        assert_eq!(texts(view, "b"), cards);
+        let titled = view.all("i").map(|i| i.attributes.contains_key("title"));
+        assert_eq!(titled.collect::<Vec<_>>(), [viewer == 0, viewer == 1]);
+        assert_eq!(view.all("strong").count(), 1);
+    }
+    app.shutdown().await;
+}
+
+/// A person edits a row that holds a price that only its owner may read. The
+/// row is written again as a whole, and the price stays as it was.
+#[tokio::test]
+async fn an_edit_beside_a_withheld_field_keeps_its_value_and_its_label() {
+    let owner = socket::key(1).did().to_string();
+    let source = r#"
+import {
+  type Confidential, type Default, handler, pattern, type PatternState, type PerSpace, UI,
+} from "@commonfabric/pattern-language";
+type Owner = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER" }];
+interface Item { name: string; price: Confidential<string, Owner>; tip?: Confidential<string, Owner> }
+interface State {
+  items: PerSpace<Default<Item[], []>>;
+  note: PerSpace<Confidential<Default<string, "">, Owner>>;
+  edits: PerSpace<Default<number, 0>>;
+}
+const add = handler<void, State>((_, s) => {
+  s.items.push({ name: "Pear", price: "ninety", tip: "ripe" });
+  s.note = "dear";
+});
+const rename = handler<void, State>((_, s) => {
+  for (const item of s.items) item.name = "Plum";
+  s.edits = s.edits + 1;
+});
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <button onClick={add(s)}>Add</button>
+    <button onClick={rename(s)}>Rename</button>
+    <h2>{s.edits} edits</h2>
+    <p>{s.note}</p>
+    <ul>{s.items.map((item) => <li>
+      <span>{item.name}</span><code>{item.price}</code><i>{item.tip}</i>
+    </li>)}</ul>
+  </main>,
+}));"#
+        .replace("OWNER", &owner);
+    let mut app = Harness::install(compile(&source), &[1, 2]).await;
+    let result = app.fire(0, click("Add")).await;
+    assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+    app.reload(1).await;
+    assert_eq!(app.view(1).one("span").text, "Pear");
+    let result = app.fire(1, click("Rename")).await;
+    assert!(
+        matches!(result.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        result.outcome
+    );
+    let withheld = "Not shown to you";
+    let places = [("code", "ninety"), ("i", "ripe"), ("p", "dear")];
+    for viewer in [0, 1] {
+        app.reload(viewer).await;
+        let view = app.view(viewer);
+        assert_eq!(view.one("h2").text, "1 edits");
+        assert_eq!(view.one("span").text, "Plum");
+        for (tag, value) in places {
+            let shown = if viewer == 0 { value } else { withheld };
+            assert_eq!(view.one(tag).text, shown, "{tag}");
+        }
+    }
+    for (_, value) in places {
+        assert!(app.receives(1, value).await);
+        assert!(!app.receives(2, value).await);
+    }
+    app.shutdown().await;
+}
+
 #[tokio::test]
 async fn unions_reach_text_attributes_and_reviews_as_the_characters_they_name() {
     let source = r#"
@@ -4962,21 +5360,20 @@ export const App = pattern((s: PatternState<State>) => ({ content: s.content, re
                 decl.output("content").unwrap(),
                 &mut Default::default(),
             );
-            assert_eq!(
-                result.is_ok(),
-                names.contains(&viewer),
-                "{viewer} at {revision}"
+            let output = result.unwrap();
+            assert_eq!(output.rows.len(), 1);
+            let value = output.rows[0].fields().unwrap().values().next().unwrap();
+            let expected = if names.contains(&viewer) {
+                Value::Text("private".into())
+            } else {
+                Value::Reason(commonfabric_core_ir::plan::UnavailableReason::Refused)
+            };
+            assert_eq!(*value.value, expected, "{viewer} at {revision}");
+            assert!(
+                labels
+                    .can_access_id(frame.session.clearance(), &value.label)
+                    .unwrap()
             );
-            if let Ok(output) = result {
-                assert_eq!(output.rows.len(), 1);
-                let value = output.rows[0].fields().unwrap().values().next().unwrap();
-                assert_eq!(*value.value, Value::Text("private".into()));
-                assert!(
-                    labels
-                        .can_access_id(frame.session.clearance(), &value.label)
-                        .unwrap()
-                );
-            }
         }
     }
 }

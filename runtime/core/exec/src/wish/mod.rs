@@ -2,7 +2,7 @@
 
 use crate::{
     Datum, Refusal, Value, VerifiedPlan, World, cfc,
-    eval::{Evaluator, QueryOutput, types},
+    eval::{EvalCounters, Evaluator, QueryOutput, types},
 };
 pub use commonfabric_core_ir::identity::home_space;
 use commonfabric_core_ir::{
@@ -256,6 +256,7 @@ impl Evaluator<'_> {
                 labels,
             )
             .map_err(|_| Unavailable::Refused)?;
+        let mut counters = EvalCounters::default();
         let mut output = Evaluator::new(
             &provider,
             &world,
@@ -269,9 +270,15 @@ impl Evaluator<'_> {
             &[],
             labels,
             1_048_576,
-            &mut Default::default(),
+            &mut counters,
         )
-        .map_err(|_| Unavailable::Refused)?;
+        .map_err(|_| {
+            if counters.clearance_denied {
+                Unavailable::Withheld
+            } else {
+                Unavailable::Refused
+            }
+        })?;
         // A browser reads what its server resolved and attaches no root.
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(reader) = self.world.wishes.local

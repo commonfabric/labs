@@ -15,7 +15,7 @@ use commonfabric_core_exec::{
 };
 use commonfabric_core_ir::identity::Id;
 use commonfabric_core_kernel::{Clearance, Label};
-use commonfabric_core_server::exec_core::composition::Frame;
+use commonfabric_core_server::exec_core::composition::{Frame, ReferenceSite, SpaceAccess};
 use commonfabric_core_store::{
     binding,
     events::{Admission, EventTarget},
@@ -611,12 +611,12 @@ impl Runner<'_> {
             0,
         );
         let declaration = source.declaration(source.source.plans.len() - 1)?;
-        let role = self.role(actor).ok_or("missing role")?;
-        let site = commonfabric_core_server::exec_core::composition::ReferenceSite {
+        let access = SpaceAccess::new(self.role(actor), false).ok_or("missing role")?;
+        let site = ReferenceSite {
             selected: None,
             handle: id,
             interface,
-            role,
+            access,
             audience: self.labels.public(),
             path: Default::default(),
         };
@@ -1028,18 +1028,18 @@ impl Runner<'_> {
             views::walk(&plan, &request, read).map_err(|e| format!("projection refused: {e:?}"))?;
             let mut evaluator = snapshot();
             evaluator.query_bindings = Some(&inputs);
-            if let Err(error) = views::check(
+            views::check(
                 evaluator,
                 &request,
                 snap.display.clone(),
                 &image,
                 &mut self.labels,
-            ) {
-                let delivered = views::restore(&plan, &image, &mut self.labels).map_err(debug)?;
-                return Err(match refused_style(&plan, &delivered, view) {
-                    Some(declaration) => format!("{REFUSED_STYLE} `{declaration}`"),
-                    None => format!("display refused: {error:?}"),
-                });
+            )
+            .map_err(|error| format!("display refused: {error:?}"))?;
+            // A page goes on without such a style, and a test names it.
+            let delivered = views::restore(&plan, &image, &mut self.labels).map_err(debug)?;
+            if let Some(declaration) = refused_style(&plan, &delivered, view) {
+                return Err(format!("{REFUSED_STYLE} `{declaration}`"));
             }
         } else {
             read(view, None)
@@ -2762,7 +2762,7 @@ export const check = test("read a code", t => {
     // A viewer who may not read the code is told the same in both cases
     // (VIEW-83).
     let refused = [3, 4].map(|step| runner.step(&test.steps[step].action).unwrap_err());
-    assert_eq!(refused, ["query refused: Refused"; 2]);
+    assert_eq!(refused, ["Refused"; 2]);
     for step in [5, 6] {
         runner.step(&test.steps[step].action).unwrap();
     }

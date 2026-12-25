@@ -301,6 +301,39 @@ impl Machine<'_, '_, '_> {
         Ok(value)
     }
 
+    /// Stands in a view for a value that its reader may not read. The answer is
+    /// for the reader alone, and says what the run already depends on.
+    pub(super) fn withheld(&mut self) -> Step<Datum> {
+        let place = self.operation_label()?;
+        Ok(crate::cfc::withheld(
+            &place,
+            self.environment.session,
+            self.labels,
+        )?)
+    }
+
+    /// Whether the reader of a view may read this field, whatever it holds. This
+    /// observes nothing, since the answer can be for the reader alone.
+    fn may_read_field(
+        &mut self,
+        key: &RowKey,
+        field: FieldId,
+        declared: &TimedLabel,
+    ) -> Step<bool> {
+        let clearance = self.environment.session.clearance();
+        if !self.labels.can_access_id(clearance, declared)? {
+            return Ok(false);
+        }
+        let stored = self
+            .row(key)
+            .and_then(|row| row.fields.get(&field))
+            .cloned();
+        Ok(match stored {
+            Some(value) => crate::cfc::readable(&value, clearance, self.labels)?,
+            None => true,
+        })
+    }
+
     fn read_stored_field(&mut self, key: &RowKey, field: FieldId, link: &Datum) -> Step<Datum> {
         let column = FieldUse {
             relation: key.relation,
@@ -318,6 +351,15 @@ impl Machine<'_, '_, '_> {
             .get(&(key.relation, field))
             .ok_or_else(Failure::policy_unavailable)?
             .clone();
+        if self.isolated && !self.may_read_field(key, field, &declared)? {
+            self.existence(key, link)?;
+            let value = self.withheld()?;
+            if self.trace_reads {
+                let place = (key.clone(), field);
+                self.overlay.reads.fields.insert(place, value.clone());
+            }
+            return Ok(value);
+        }
         self.use_read_label(&declared)?;
         let row = self.existence(key, link)?;
         let mut value = row
@@ -333,7 +375,7 @@ impl Machine<'_, '_, '_> {
             .ok_or_else(Failure::invalid_plan)?;
         if self.isolated && crate::cfc::lost(self.plan, column, Some(&value)) {
             self.use_read_label(&value.label)?;
-            return Err(Failure::unavailable());
+            return Err(Failure::unavailable(UnavailableReason::Error));
         }
         // RULING-PENDING(LABEL-95) Moving a stored position can reveal
         // a later edit whose label differs from the original selection.
@@ -381,7 +423,14 @@ impl Machine<'_, '_, '_> {
                 .fields
                 .insert((key.clone(), field), value.clone());
         }
-        self.check_field_integrity(&definition.ty, &value.label)?;
+        if !self.has_integrity(definition.ty.requires_integrity, &value.label)? {
+            // A view goes on without a value that lacks its evidence (LABEL-92).
+            return if self.isolated {
+                self.withheld()
+            } else {
+                Err(Failure::read_refused())
+            };
+        }
         self.remember_representation(&value)?;
         let observed = self.operation_label()?;
         value.label = self.overwrite_label(&observed, &value.label)?;
@@ -567,14 +616,22 @@ impl Machine<'_, '_, '_> {
         requirement: Option<PolicyId>,
         label: &TimedLabel,
     ) -> Step<()> {
-        if let Some(requirement) = requirement {
-            self.operand(label)?;
-            self.branch_on()?;
-            if !self.meets_requirement(requirement, label)? {
-                return Err(Failure::read_refused());
-            }
+        if self.has_integrity(requirement, label)? {
+            Ok(())
+        } else {
+            Err(Failure::read_refused())
         }
-        Ok(())
+    }
+
+    /// Whether a value with this label has the integrity that a read requires.
+    /// The run then depends on the label, whatever the answer is.
+    fn has_integrity(&mut self, requirement: Option<PolicyId>, label: &TimedLabel) -> Step<bool> {
+        let Some(requirement) = requirement else {
+            return Ok(true);
+        };
+        self.operand(label)?;
+        self.branch_on()?;
+        self.meets_requirement(requirement, label)
     }
 
     fn principal(&mut self) -> Step<Text> {

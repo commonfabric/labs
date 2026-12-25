@@ -930,7 +930,7 @@ impl<'a> Evaluator<'a> {
                 binding,
             ));
         }
-        let data = data.ok_or(Refusal::Missing)?;
+        data.ok_or(Refusal::Missing)?;
         if let InputKind::Reference { writes, .. } = &def.kind
             && !matches!(
                 self.plan.types[def.ty.0 as usize],
@@ -952,22 +952,77 @@ impl<'a> Evaluator<'a> {
                 binding,
             ));
         }
+        let value = self.stored_input(row, *field, &binding, labels)?;
+        Ok(with_presence(self.plan(), def.ty, value))
+    }
+
+    /// Reads the field that holds an input. `binding` is the label of the link to it.
+    fn stored_input(
+        &self,
+        row: &RowKey,
+        field: FieldId,
+        binding: &TimedLabel,
+        labels: &mut LabelDictionary,
+    ) -> Result<Datum, Refusal> {
         let declared = self
             .world
             .field_labels
-            .get(&(row.relation, *field))
+            .get(&(row.relation, field))
             .ok_or(Refusal::Refused)?;
-        let value = data.fields.get(field);
+        let data = self.world.rows.get(row).ok_or(Refusal::Missing)?;
+        let value = data.fields.get(&field);
         let value = self
             .session_inputs
-            .and_then(|inputs| inputs.get(&(row.clone(), *field)))
+            .and_then(|inputs| inputs.get(&(row.clone(), field)))
             .or(value);
         let mut value = value
             .cloned()
             .unwrap_or_else(|| Datum::new(Value::Undefined, labels.public()));
         value.label = cfc::declare(labels, &value.label, declared)?;
-        value.label = cfc::observe(labels, &value.label, &binding)?;
-        Ok(with_presence(self.plan(), def.ty, value))
+        value.label = cfc::observe(labels, &value.label, binding)?;
+        // A view goes on without an input that its reader may not read. Whether
+        // the instance is there, its label says itself (VIEW-83).
+        if self.isolated {
+            let clearance = self.session.clearance();
+            let refused = |_| Refusal::Refused;
+            if labels.can_access_id(clearance, binding).map_err(refused)? {
+                if !cfc::readable(&value, clearance, labels).map_err(refused)? {
+                    return cfc::withheld(binding, self.session, labels).map_err(refused);
+                }
+                // A child can take the value in an input that requires no evidence
+                // (LABEL-92).
+                let relation = self.plan.relations.get(&row.relation);
+                let column = relation.and_then(|r| r.fields.get(&field));
+                if column.is_some_and(|column| {
+                    cfc::has_evidence(self.world, &column.ty, &value.label, labels) != Ok(true)
+                }) {
+                    cfc::Cause::Integrity.refused();
+                    let reason = Value::Reason(UnavailableReason::Refused);
+                    return Ok(Datum::new(reason, value.label));
+                }
+            }
+        }
+        Ok(value)
+    }
+
+    /// Reads the field that `link` names, for a child that takes its value. The
+    /// reader of the view may lack the value, and the child then goes on without it.
+    pub fn passed_field(
+        &self,
+        (row, field): (&RowKey, FieldId),
+        link: &TimedLabel,
+        labels: &mut LabelDictionary,
+    ) -> Result<Datum, Refusal> {
+        self.as_view().stored_input(row, field, link, labels)
+    }
+
+    /// Reads an input that a view passes to its child.
+    pub fn passed_input(
+        &self,
+        id: InputId,
+        labels: &mut LabelDictionary,
+    ) -> Result<Datum, Refusal> {
+        self.as_view().input(id, labels)
     }
 
     /// Reads an input that holds a list, for a view that shows its elements.
@@ -978,6 +1033,7 @@ impl<'a> Evaluator<'a> {
             Value::Array(_) => return Ok(input),
             Value::Some(list) => list.clone(),
             Value::Undefined => Datum::new(Value::Array(vec![]), input.label.clone()),
+            Value::Reason(_) => return Err(Refusal::Refused),
             _ => return Err(Refusal::InvalidInput),
         };
         list.label = cfc::observe(labels, &list.label, &input.label)?;

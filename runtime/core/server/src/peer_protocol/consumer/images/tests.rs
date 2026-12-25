@@ -40,6 +40,7 @@ fn key(instance: u8) -> ImageKey {
         authority: ADA.1,
         exports: Arc::new(["name".to_owned()].into()),
         path: [HERE].into(),
+        open_levels: 1,
     }
 }
 
@@ -508,6 +509,113 @@ fn images_past_the_byte_limit_are_unavailable() {
     held.now += RETRY;
     held.cache.expire(held.now);
     assert!(held.pending(&key(2)));
+}
+
+impl Held {
+    /// Shows an image for `key` that has `levels` levels.
+    fn show_levels(&mut self, stream: &StreamKey, key: &ImageKey, levels: usize, cut: Cut) {
+        let image = ExportImage { levels, ..image() };
+        let until = self.now + LEASE;
+        let arrived = [(key.clone(), (image, 100))].into();
+        let shown = self
+            .cache
+            .publish(stream, cut, until, arrived, [], self.now);
+        shown.unwrap();
+    }
+
+    /// Asks for an image at each depth, and returns the depths that are watched.
+    fn asks(&mut self, depths: std::ops::RangeInclusive<u8>) -> Vec<u8> {
+        for depth in depths {
+            let _ = self.cache.need(&key(1).below(depth), self.now);
+        }
+        let keys = self.cache.entries.keys();
+        keys.map(|key| key.open_levels).collect()
+    }
+}
+
+/// XSPACE-59. A new image replaces the old one for all depths together.
+#[test]
+fn one_image_serves_every_depth_that_has_room_for_it() {
+    for first in [1, 4] {
+        let (mut held, asked) = (Held::new(), key(1).below(first));
+        let stream = held.need(&asked);
+        assert_eq!(held.asks(1..=16), [first]);
+        assert!((1..=16).all(|depth| held.pending(&key(1).below(depth))));
+
+        // The image has two levels, so it needs room for them.
+        held.show_levels(&stream, &asked, 2, at(1, 0, 5));
+        for position in [5, 6] {
+            held.show_levels(&stream, &asked, 2, at(1, 0, position));
+            for depth in 1..=16 {
+                let shown = held.cut(&key(1).below(depth));
+                let expected = (depth <= 14).then_some(at(1, 0, position));
+                assert_eq!(shown, expected, "{depth}");
+            }
+        }
+        assert_eq!(held.asks(1..=16), [first, 15, 16]);
+        assert_eq!(held.cache.streams.len(), 1);
+    }
+}
+
+/// XSPACE-59. An image that used all the levels that it had can lack an instance.
+/// Which depth asked first makes no difference for what the others show.
+#[test]
+fn an_image_that_was_cut_short_serves_its_own_depth() {
+    for first in 1..=4 {
+        let (mut held, asked) = (Held::new(), key(1).below(first));
+        let stream = held.need(&asked);
+        assert_eq!(held.asks(1..=4), [first]);
+        held.show_levels(&stream, &asked, 16 - usize::from(first), at(1, 0, 5));
+        for depth in 1..=4 {
+            let shown = held.cut(&key(1).below(depth));
+            assert_eq!(shown.is_some(), depth == first, "{first}, {depth}");
+        }
+        // The others now ask together.
+        assert_eq!(held.asks(1..=4), [1, 2, 3, 4]);
+    }
+}
+
+/// XSPACE-49. A refusal concerns the viewer and not the depth. Everything else that
+/// names an image keeps images apart.
+#[test]
+fn only_the_depth_of_a_read_is_shared() {
+    let (mut held, asked) = (Held::new(), key(1).below(2));
+    let grace = (PrincipalId([9; 32]), ADA.1);
+    let bounded = (ADA.0, [3; 32]);
+    let sessions = [session(), session()];
+    held.cache.admit(grace, &sessions[0]);
+    held.cache.admit(bounded, &sessions[1]);
+    let stream = held.need(&asked);
+    held.show_levels(&stream, &asked, 0, at(1, 0, 5));
+    assert_eq!(held.cut(&asked.below(1)), Some(at(1, 0, 5)));
+    let apart = [
+        ImageKey {
+            viewer: grace.0,
+            ..asked.below(1)
+        },
+        ImageKey {
+            authority: bounded.1,
+            ..asked.below(1)
+        },
+        ImageKey {
+            exports: Arc::new(["title".to_owned()].into()),
+            ..asked.below(1)
+        },
+        ImageKey {
+            path: [HERE, [0x22; 32]].into(),
+            ..asked.below(1)
+        },
+        key(2),
+    ];
+    for other in &apart {
+        assert!(held.pending(other), "{other:?}");
+        let _ = held.cache.need(other, held.now);
+    }
+    assert_eq!(held.cache.entries.len(), 1 + apart.len());
+
+    held.cache.refuse(&asked, held.now);
+    assert!((1..=16).all(|depth| held.refused(&key(1).below(depth))));
+    assert!(apart.iter().all(|other| held.pending(other)));
 }
 
 #[test]

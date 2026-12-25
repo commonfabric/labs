@@ -79,28 +79,29 @@ pub fn integrity_floor(
     Ok(floor)
 }
 
-/// Returns true if each value that a page gives to an input of `part` has the
+/// Withholds each value that a page gives to an input of `part` without the
 /// integrity that the input requires, by the floors of the part (§8.10.3,
-/// `08-10-validation-at-boundaries.md`).
-pub fn meets_requirements(
+/// `08-10-validation-at-boundaries.md`). The rest of the part goes on without
+/// it, as without a value that its viewer may not read (VIEW-83).
+pub fn withhold_unmet(
     part: &ir::ExecutablePlan,
     floors: &ir::PlanTable<ir::PolicyId, Clearance>,
-    inputs: &ir::PlanTable<ir::InputId, Datum>,
+    inputs: &mut ir::PlanTable<ir::InputId, Datum>,
     labels: &LabelDictionary,
-) -> bool {
-    let met = inputs.iter().all(|(id, value)| {
+) {
+    for (id, value) in inputs.iter_mut() {
         let required = part.inputs.get(id).and_then(|i| i.requires_integrity);
-        required.is_none_or(|policy| {
+        let met = required.is_none_or(|policy| {
             floors
                 .get(&policy)
                 .is_some_and(|floor| labels.satisfies_integrity_id(floor, &value.label) == Ok(true))
-        })
-    });
-    if !met {
-        // Only the diagnosis needs it. The part shows nothing.
-        super::Cause::Integrity.refused();
+        });
+        if !met && !value.withheld() {
+            super::Cause::Integrity.refused();
+            let reason = Value::Reason(ir::UnavailableReason::Refused);
+            *value = Datum::new(reason, value.label.clone());
+        }
     }
-    met
 }
 
 impl Session {

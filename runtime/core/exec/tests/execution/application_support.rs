@@ -276,7 +276,7 @@ fn a_cycle_and_repeated_roots_deliver_each_target_once() {
 }
 
 #[test]
-fn either_clearance_can_withhold_a_row_and_its_descendants_like_an_absent_target() {
+fn either_clearance_can_withhold_a_row_or_a_field_with_its_descendants() {
     for membership in [false, true] {
         let mut f = Fixture::new();
         let private = Label {
@@ -297,8 +297,19 @@ fn either_clearance_can_withhold_a_row_and_its_descendants_like_an_absent_target
             target.fields.get_mut(&KEY).unwrap().label = label;
         }
         f.world.rows.insert(key(3), target);
-        assert_eq!(f.pack("reader", "other").unwrap(), absent);
-        assert_eq!(f.pack("other", "reader").unwrap(), absent);
+        for (viewer, display) in [("reader", "other"), ("other", "reader")] {
+            let mut packed = f.pack(viewer, display).unwrap();
+            if !membership {
+                // The row stays without the field (VIEW-83).
+                let row = packed.support.remove(&key(3)).unwrap();
+                let field = &row.fields[&KEY.0];
+                assert_eq!(field.reason, Some(UnavailableReason::Refused));
+                assert_eq!(field.value, None);
+                // The row that its public link names stays too.
+                assert!(packed.support.remove(&key(1)).is_some());
+            }
+            assert_eq!(packed, absent);
+        }
         let allowed = f.pack("reader", "reader").unwrap();
         assert!(allowed.support.contains_key(&key(1)));
         let row = &allowed.support[&key(3)];
@@ -433,7 +444,7 @@ fn nested_links_share_one_budget_including_distinct_missing_targets() {
 }
 
 #[test]
-fn a_nested_label_withholds_the_entire_target_and_traversal_stops_there() {
+fn a_nested_label_withholds_the_entire_field_and_traversal_stops_there() {
     let mut f = Fixture::new();
     let mut target = f.world.rows.remove(&key(3)).unwrap();
     let absent = f.pack("reader", "other").unwrap();
@@ -450,7 +461,13 @@ fn a_nested_label_withholds_the_entire_target_and_traversal_stops_there() {
         Datum::new(Value::Array(vec![child]), f.labels.public()),
     );
     f.world.rows.insert(key(3), target);
-    assert_eq!(f.pack("reader", "other").unwrap(), absent);
+    let mut packed = f.pack("reader", "other").unwrap();
+    let row = packed.support.remove(&key(3)).unwrap();
+    assert_eq!(
+        row.fields[&LINKS.0].reason,
+        Some(UnavailableReason::Refused)
+    );
+    assert_eq!(packed, absent);
     let allowed = f.pack("reader", "reader").unwrap();
     assert_eq!(
         allowed.support[&key(3)].fields[&LINKS.0].labels,

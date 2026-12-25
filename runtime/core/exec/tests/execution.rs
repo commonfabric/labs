@@ -4095,7 +4095,7 @@ fn stored_expiry_is_inclusive_and_support_never_contributes_to_a_group() {
 }
 
 #[test]
-fn release_checks_the_subscribed_projection_even_when_its_field_is_derived() {
+fn release_empties_a_target_of_the_subscribed_projection_that_may_not_have_its_value() {
     let mut plan = fixture();
     let mut unrelated = plan.templates[&TemplateId(0)].clone();
     unrelated.holes.get_mut(&HoleId(0)).unwrap().sink = SinkClass::Url;
@@ -4124,15 +4124,21 @@ fn release_checks_the_subscribed_projection_even_when_its_field_is_derived() {
             policy: &first.policy,
             session: &first.session,
         };
-        assert_eq!(release.first(&first, &[], &[], false).is_ok(), !active);
+        assert!(release.first(&first, &[], &[], false).is_ok());
         let mut only_support = first.clone();
         only_support.rows.clear();
-        assert_eq!(
+        assert!(
             release
                 .first(&only_support, &first.rows, &[], false)
-                .is_ok(),
-            !active
+                .is_ok()
         );
+        let mut core = BrowserCore::default();
+        core.first(first).unwrap();
+        let batch = core.tick(1000.).unwrap();
+        let shown = batch.changes.iter().any(
+            |c| matches!(c, Change::SetHole { value, .. } if *value.value != Value::Undefined),
+        );
+        assert_eq!(shown, !active);
     }
 }
 

@@ -338,13 +338,28 @@ impl Datum {
         join_nested_labels(self.label.clone(), self.children(), labels)
     }
 
-    /// Whether this value is a failed computation, which a view goes on
-    /// without (VIEW-79). No other reason is a failure.
+    /// Whether this value is a failed computation or withheld from the reader.
+    /// A view goes on without it (VIEW-79). No other reason is a failure.
     pub(crate) fn failed(&self) -> bool {
-        matches!(*self.value, Value::Reason(UnavailableReason::Error))
+        self.withheld() || matches!(*self.value, Value::Reason(UnavailableReason::Error))
     }
 
-    /// Whether this value or one that it holds is a failed computation.
+    /// Whether the reader of the view may not have this value (VIEW-83).
+    pub(crate) fn withheld(&self) -> bool {
+        matches!(*self.value, Value::Reason(UnavailableReason::Refused))
+    }
+
+    /// Whether a child that receives this value as an input shows nothing
+    /// (LANG-92). It goes on without a value that is withheld, and without a
+    /// withheld part of a value (VIEW-83).
+    pub fn empties_child(&self) -> bool {
+        match *self.value {
+            Value::Reason(reason) => reason != UnavailableReason::Refused,
+            _ => self.children().any(Self::empties_child),
+        }
+    }
+
+    /// Whether this value or one that it holds is failed or withheld.
     pub(crate) fn has_failure(&self) -> bool {
         self.failed() || self.children().any(Self::has_failure)
     }

@@ -446,9 +446,9 @@ impl Machine<'_, '_, '_> {
         if matches!(op, BoolEq { .. } | EnumEq { .. }) {
             // A comparison with a value that is not available has no answer. In
             // a view it ends only its own expression (VIEW-79).
-            if left.reason().or(right.reason()).is_some() {
+            if let Some(reason) = left.reason().or(right.reason()) {
                 return Err(if self.isolated {
-                    Failure::unavailable()
+                    Failure::unavailable(reason)
                 } else {
                     Failure::invalid_value()
                 });
@@ -611,7 +611,7 @@ impl Machine<'_, '_, '_> {
                 let (arguments, unspent) = match self.inspected_args(frame, *op, arguments) {
                     Err(Failure(kind))
                         if *op == LibraryOpId::UNAVAILABLE
-                            && matches!(*kind, FailureKind::Unavailable) =>
+                            && matches!(*kind, FailureKind::Unavailable(_)) =>
                     {
                         self.branch_on()?;
                         return self.immutable_result(Value::Bool(true));
@@ -657,7 +657,7 @@ impl Machine<'_, '_, '_> {
                                 .ok_or_else(Failure::invalid_plan)?;
                             let budget = self.fuel.remaining();
                             let mut remaining = budget;
-                            let result = if let Some(source) = source {
+                            let result = if let Some(Ok(source)) = source {
                                 let result = source.call(
                                     self.environment,
                                     contract,
@@ -672,16 +672,14 @@ impl Machine<'_, '_, '_> {
                                 self.overlay.reads.read_member(handle, plain);
                                 result.map(|answer| (answer.value, answer.bytes))
                             } else {
+                                let window = kind == LibraryOpId::MEMBER_WINDOW;
                                 let slot = (handle, interface, Some(field));
-                                let plain = world.plain_members.contains(&slot);
+                                // A query can have the number of a field.
+                                let plain = window && world.plain_members.contains(&slot);
                                 self.overlay.reads.read_member(handle, plain);
-                                let array = world
-                                    .member_values
-                                    .get(&slot)
-                                    .filter(|_| kind == LibraryOpId::MEMBER_WINDOW);
+                                let array = world.member_values.get(&slot).filter(|_| window);
                                 let Some(array) = array else {
                                     // An instance without values has no queries either.
-                                    let window = kind == LibraryOpId::MEMBER_WINDOW;
                                     let slot = (handle, interface, window.then_some(field));
                                     let name = if window {
                                         contract.outputs.get(&field).map(|o| &o.name)
@@ -689,10 +687,12 @@ impl Machine<'_, '_, '_> {
                                         let query = contract.queries.get(&ExportQueryId(field.0));
                                         query.map(|q| &q.name)
                                     };
-                                    return self.missing_member(
-                                        world.member_unavailable.get(&slot),
-                                        name.map(|name| &name.current),
-                                    );
+                                    let status = match source {
+                                        Some(Err(status)) => Some(status),
+                                        _ => world.member_unavailable.get(&slot),
+                                    };
+                                    return self
+                                        .missing_member(status, name.map(|name| &name.current));
                                 };
                                 crate::eval::member::window(
                                     array,
@@ -890,6 +890,13 @@ impl Machine<'_, '_, '_> {
                 // A row can lack the field, and a view then goes on without it.
                 let unavailable = match unavailable {
                     None => match self.read_field(key, *field, &link) {
+                        // Only the reader may read this answer. The read has
+                        // observed everything else.
+                        Ok(value) if value.withheld() => {
+                            self.operand(&value.label)?;
+                            self.branch_on()?;
+                            Some(UnavailableReason::Refused)
+                        }
                         Ok(_) => None,
                         Err(failure) if self.isolated => Some(failure.reason().ok_or(failure)?),
                         Err(failure) => return Err(failure),
@@ -1522,8 +1529,8 @@ impl Machine<'_, '_, '_> {
             native::disclosure(row, self.labels).ok_or_else(Failure::policy_unavailable)?;
         self.operand(&disclosure)?;
         // A prompt that could not be computed is not sent (VIEW-80).
-        if row.has_failure() {
-            return Err(Failure::unavailable());
+        if let Some(reason) = row.reason() {
+            return Err(Failure::unavailable(reason));
         }
         let mut label = self.operation_label()?;
         let reply = if Request::idle(payload) {

@@ -8931,6 +8931,41 @@ fn viewer_role_is_private_to_view_evaluation() {
     );
 }
 
+// LANG-92: a view can ask about any value whether its viewer may read it.
+#[test]
+fn a_view_asks_whether_a_value_of_any_type_is_refused() {
+    use commonfabric_core_ir::plan::{Operation, UnavailableReason};
+    let (_, plan) = accepted(&request(
+        r#"
+        import {isRefused, pattern, UI, type Default, type PatternState} from "@commonfabric/pattern-language";
+        type Item = {name: string; price: number; sold: boolean; note?: string};
+        export default pattern((s: PatternState<{title: string; items: Default<Item[], []>}>) => ({
+            [UI]: <div title={isRefused(s.title) ? "Private" : s.title}>
+                {s.items.map((item) => <p>
+                    {isRefused(item.price) ? "Ask" : item.price}
+                    {isRefused(item.note) ? "Private" : item.note}
+                    {isRefused(item.sold) && <b>{item.name}</b>}
+                    {isRefused(item.price * 2) ? "Unknown" : item.price * 2}
+                </p>)}
+            </div>
+        }));"#,
+    ));
+    let asked = plan
+        .functions
+        .iter()
+        .flat_map(|function| &function.body.instructions)
+        .filter(|instruction| {
+            matches!(
+                instruction.operation,
+                Operation::ReasonIs {
+                    reason: UnavailableReason::Refused,
+                    ..
+                }
+            )
+        });
+    assert!(asked.count() >= 5);
+}
+
 // T-PLAN-25, the row of PLAN-101 for a window, and PLAN-102
 #[test]
 fn a_window_over_a_number_field_declares_its_index_and_is_a_view() {
