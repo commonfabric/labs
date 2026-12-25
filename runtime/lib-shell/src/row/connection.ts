@@ -17,6 +17,7 @@ import {
 
 import { browserSupport } from "../../../client/src/boot/manifest.ts";
 import { EngineSession } from "../../../client/src/driver/engine.ts";
+import { arrivedAt } from "../../../client/src/host/session-sockets.ts";
 import { directorySocket } from "../../../client/src/host/transport.ts";
 import {
   encodeDelegation,
@@ -90,7 +91,7 @@ export async function connectDevice(
       if (message.kind === "challenge" && !proof) {
         if (!message.offers.includes("first-view")) firstView = undefined;
         serverTime = message.time;
-        started = performance.now();
+        started = arrivedAt(socket);
         proof = device.open(
           base,
           identity,
@@ -103,6 +104,7 @@ export async function connectDevice(
             ...firstView ? ["first-view" as const] : [],
           ],
           homeRoot,
+          started,
         );
         const { message: open } = proof;
         socket.send(
