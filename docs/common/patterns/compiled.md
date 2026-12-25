@@ -56,10 +56,15 @@ that would send the failed value is refused, and a child that would receive it
 is not shown. In a row of a list, such as `<li>{price(order)}</li>`, only that
 row's value is missing. An object keeps its other properties when one of them
 failed, and an array that holds a failed element, such as `orders.map(price)`,
-is unavailable as a whole. A list whose filter, order or
-number of rows cannot be computed makes the whole view unavailable. So does a
-statement that only checks something, such as `check(state.total)`. Inside the
-function of a row, such a statement makes only that row's values unavailable.
+is unavailable as a whole. A list whose filter, order or number of rows cannot
+be computed shows "This list is not available." in its place, and nothing while
+it waits for a value that still loads. The rest of the view stays. If the failure
+depends on a value that the person may not see, the whole view is unavailable. A
+list without rows shows nothing, so a reader can tell the two apart. Use
+`isUnavailable` with the value that the filter needs to show your own text. A
+statement that only checks something, such as `check(state.total)`, makes the
+whole view unavailable. Inside the function of a row, such a statement makes only
+that row's values unavailable.
 
 A loop, search or lookup table above a list runs once for the list, however many
 rows use its result, and not at all for a list without rows. Work that depends on
@@ -77,8 +82,8 @@ the results of work above the list, and of its own work that is the same for
 every row, do not count, however many there are.
 
 To hide a child, use a conditional such as
-`{state.ready ? <p>Ready</p> : null}`. The literal `null` can go on either
-side. When that side is selected, the child and its controls are absent.
+`{state.ready ? <p>Ready</p> : null}`. The literal `null`, or `undefined`, can
+go on either side. When that side is selected, the child and its controls are absent.
 
 Make changes in synchronous handlers. Type handler and callback parameters
 explicitly. Use string literal unions or tagged records for state variants.
@@ -418,9 +423,9 @@ the same space was bound with `instantiate` or `cf bind`. They do not see a
 reader in another space, or one whose reference a handler stored. Once the
 field is gone, that reader gets none of the provider's fields and queries until
 the provider has the field again. What shows them stays empty, and the rest of
-the page stays. Only a list whose filter, order or number of rows needs one of
-them makes the whole page unavailable. Use `isUnavailable` to show something
-else in either place. A handler that reads one of them is refused, and the
+the page stays. A list whose filter, order or number of rows needs one of them
+shows "This list is not available." Use `isUnavailable` to show something else
+in either place. A handler that reads one of them is refused, and the
 message names the field or query. When the reader declares the exported value as
 optional, it reads `undefined` instead.
 Tuples and the members of a tagged union are matched whole, so adding a field
@@ -573,6 +578,29 @@ export const Board = pattern((state: PatternState<State>) => ({
   ),
 }));
 ```
+
+A field that can be absent or `null`, such as `card?: InstanceRef<…>`, shows
+nothing while it holds no instance. To show something else instead, write
+`{state.card || <p>No card yet</p>}`. `??` works too for a field that is never
+`null`. As everywhere in a pattern, it replaces only an absent value.
+
+The two sides of a condition in braces can show different kinds of values. One
+can be an element and the other an instance, a text or a `map`, as in
+`{state.open ? state.card : <p>Closed</p>}`. A `map` cannot stand before `||`,
+because a list without rows is a value too: ask for the length, as in
+`{state.rows.length > 0 ? state.rows.map(…) : <p>None</p>}`.
+`{state.open && state.title}` shows nothing while `state.open` is false. The same
+holds for what a `map` in braces returns for each entry.
+
+Two results differ from React. A boolean shows as `true` or `false`, so write
+`{state.open ? "yes" : "no"}`. `{state.count && state.title}` shows nothing for
+a count of 0, where React shows the 0.
+
+A list of texts, numbers or booleans in braces shows them one after the other,
+with nothing between them. An entry that is absent or `null` adds nothing. A
+row, a record, a `Map` or a `Set` cannot stand in braces, nor can a list of
+instances that is no `map`. Write the field to show, or a `map` that says what
+to show of each entry.
 
 The instance can use any pattern that exports the declared fields and a
 `[UI]`. Its controls work as on its own page, except for shared editors and
@@ -1163,9 +1191,9 @@ is an offer of another type, or one that this person may not read, either wish
 is unavailable. An expression that uses it then shows nothing, and the rest of
 the page stays. That also holds for a comparison with `undefined`. To show
 something else, ask `isUnavailable` first, and offer to make a profile only
-where the wish reads as `undefined`. If the page shows a list whose `filter`
-uses the wish, the whole page is refused. Show such a list only where
-`isUnavailable` is false:
+where the wish reads as `undefined`. A list whose `filter`
+uses the wish shows "This list is not available." instead. Show such a list only
+where `isUnavailable` is false:
 
 ```tsx
 // Shown at module scope.
@@ -2043,6 +2071,16 @@ same template. Put `data-ui-action="Reserve"` and `onClick={commit(state)}`
 on the button. Use `discloses={[state.savedDate, state.savedItems]}` when
 the date and item list are the two strings under review. Show each disclosed
 value in the same template.
+
+In a list, the event can also send other fields of the item that the control is
+in. An example is `onClick={() => reserve({ price: slot.price })}` on a control
+that discloses `slot.name`. If the price is another one when the event arrives,
+the press is refused, and the person is told that the page changed. A handler
+reads its state when the event arrives, so it can find a newer value there. Send
+in the event what the person decided on. If the exact value matters to them,
+disclose it too. A press right after typing waits in the page, and only what the
+control discloses is fixed at that moment.
+
 `TrustedActionUiContract<T, "Reserve", "Bakery">` requires the gesture
 independently of any restriction on which handler writes the field.
 
