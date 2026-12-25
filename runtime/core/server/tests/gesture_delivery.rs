@@ -1417,6 +1417,106 @@ async fn a_new_session_takes_no_draft_from_a_tab_without_the_plan() {
     app.shutdown().await;
 }
 
+/// A list of people. `person` declares one, `added` is the person that a press
+/// adds, and `row` draws one.
+fn people(person: &str, added: &str, row: &str) -> String {
+    format!(
+        r#"import {{ handler, pattern, UI, type Default, type PatternState }} from "@commonfabric/pattern-language";
+interface Person {{ {person} }}
+interface State {{ people: Default<Person[], []> }}
+const add = handler<void, State>((_, s) => {{ s.people.push({{ {added} }}); }});
+export const People = pattern((s: PatternState<State>) => ({{
+  [UI]: <div>
+    <button type="button" onClick={{add(s)}}>Add</button>
+    {{s.people.map((person) => {row})}}
+  </div>
+}}));
+"#
+    )
+}
+
+/// Shows `first` and makes each of the `saves`, while one page is open and
+/// another one has no connection. Both must show `[after the save, after one
+/// more press]`.
+///
+/// A page keeps its rows and their positions while it has no connection
+/// (CLIENT-7). The changes since then belong to the version that runs now, so a
+/// page that shows another version gets the whole view (SERVER-18).
+async fn pages_show_saves(first: &str, before: &str, saves: &[(&str, [&str; 2])]) -> Harness {
+    let compiled = compile(first);
+    let lock = compiled.updated_lock.clone();
+    let app = Harness::install(compiled, &[1, 2]).await;
+    // The next save extends this one. The server starts again so that the
+    // views open after it.
+    let mut saved = socket::save_pattern(app.addr, installed::id(7), &lock, 1, first).await;
+    let mut app = app.restart(compile(first), &[1, 2]).await;
+    let added = app.fire(0, click("Add")).await;
+    assert!(matches!(added.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(1).one("div").text, before);
+
+    for (source, after) in saves {
+        let offline = app.go_offline().await;
+        let (revision, lock) = saved;
+        saved = socket::save_pattern(app.addr, installed::id(7), &lock, revision, source).await;
+        // The save ends the connection of an open page, which connects again.
+        app.ended(0).await;
+        app.reconnect(0).await;
+        assert_eq!(app.view(0).one("div").text, after[0]);
+        let added = app.fire(0, click("Add")).await;
+        assert!(matches!(added.outcome, Some(Outcome::Committed { .. })));
+        app.come_back(offline).await;
+        for index in 0..2 {
+            assert_eq!(app.view(index).one("div").text, after[1]);
+        }
+    }
+    app
+}
+
+#[tokio::test]
+async fn a_page_shows_a_new_field_that_was_saved_while_it_had_no_connection() {
+    let second = people(
+        "name: string; nick?: string",
+        "name: \"Grace\", nick: \"Amazing\"",
+        "<b>{person.nick ?? person.name}!</b>",
+    );
+    let app = pages_show_saves(
+        &people("name: string", "name: \"Ada\"", "<p>{person.name}</p>"),
+        "AddAda",
+        &[(&second, ["AddAda!", "AddAda!Amazing!"])],
+    )
+    .await;
+    app.shutdown().await;
+}
+
+// LIFE-17: the second save brings back the first version, whose plan the pages
+// still hold.
+#[tokio::test]
+async fn a_page_shows_an_exchange_and_its_return_that_were_saved_while_it_had_no_connection() {
+    let person = "name: string; town: string";
+    let first = people(
+        person,
+        "name: \"Ada\", town: \"London\"",
+        "<p>Name {person.name} town {person.town}.</p>",
+    );
+    let exchanged = people(
+        person,
+        "name: \"Grace\", town: \"New York\"",
+        "<p>Town {person.town} name {person.name}.</p>",
+    );
+    let turned = [
+        "AddTown London name Ada.",
+        "AddTown London name Ada.Town New York name Grace.",
+    ];
+    let both = "AddName Ada town London.Name Grace town New York.";
+    let all = format!("{both}Name Ada town London.");
+    let saves = [(exchanged.as_str(), turned), (first.as_str(), [both, &all])];
+    let mut app = pages_show_saves(&first, "AddName Ada town London.", &saves).await;
+    // A new page asks for the plan of the first version.
+    app.reload(0).await;
+    assert_eq!(app.view(0).one("div").text, all);
+    app.shutdown().await;
+}
+
 /// The page sends session values without their labels. It therefore keeps a
 /// draft that only one person may read, and the server refuses the handler.
 #[tokio::test]
@@ -1779,8 +1879,9 @@ const keep = handler<void, State>((_, s) => {
 });
 const show = handler<void, State>((_, s) => { s.open = s.stops.at(0); });
 const report = handler<void, State>((_, s) => {
+  const caption = s.open === undefined ? "Nothing is open" : s.open.name;
   const photo = s.photos.at(0);
-  if (photo !== undefined) photo.caption = s.open === undefined ? "Nothing is open" : s.open.name;
+  if (photo !== undefined) photo.caption = caption;
 });
 const remove = handler<void, State>((_, s) => {
   const stop = s.stops.at(0);
@@ -1864,6 +1965,64 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
         matches!(references[..], [stop, also] if stop == also),
         "{photo:?}"
     );
+}
+
+/// Each person has their own stops, and everyone sees the photos. A person who
+/// cannot see a stop that a photo names sees the same after it is removed, and
+/// their open page gets no more updates than for a new name of the stop.
+#[tokio::test]
+async fn a_removed_row_sends_nothing_to_a_person_who_could_not_see_it() {
+    let source = r#"import { type Default, handler, isUnavailable, pattern, type PatternState, type PerUser, UI } from "@commonfabric/pattern-language";
+interface Stop { name: string }
+interface Photo { caption: string; stop: Stop; also?: Stop }
+type State = { stops: PerUser<Default<Stop[], []>>; photos: Default<Photo[], []> };
+const add = handler<void, State>((_, s) => { s.stops.push({ name: "Harbor" }); });
+const photo = handler<{ stop: Stop }, State>(({ stop }, s) => { s.photos.push({ caption: "Boats", stop, also: stop }); });
+const rename = handler<void, State>((_, s) => { for (const stop of s.stops) stop.name = "Market"; });
+const remove = handler<void, State>((_, s) => {
+  const stop = s.stops.at(0);
+  if (stop !== undefined) s.stops.remove(stop);
+});
+const caption = handler<void, State>((_, s) => { for (const p of s.photos) p.caption = "Ships"; });
+export default pattern((s: PatternState<State>) => {
+  const link = photo(s);
+  return { link, [UI]: <main>
+    <button onClick={add(s)}>Add</button>
+    {s.stops.map((stop) => <button onClick={() => link({ stop })}>Photo</button>)}
+    <button onClick={rename(s)}>Rename</button>
+    <button onClick={remove(s)}>Remove</button>
+    <button onClick={caption(s)}>Caption</button>
+    {s.photos.map((p) => <p><i>{p.caption}</i><em>{isUnavailable(p.stop.name) ? "not here" : p.stop.name}</em><strong>{p.also?.name ?? "none"}</strong></p>)}
+  </main> };
+});"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    let texts = |app: &Harness, viewer: usize| {
+        let view = app.view(viewer);
+        assert!(!view.refused, "{viewer}");
+        ["i", "em", "strong"].map(|tag| view.one(tag).text.clone())
+    };
+    let press = async |app: &mut Harness, name: &str| {
+        let done = app.fire(0, click(name)).await;
+        let committed = matches!(done.outcome, Some(Outcome::Committed { .. }));
+        assert!(committed, "{name}: {:?}", done.outcome);
+        done.broadcasts
+    };
+    press(&mut app, "Add").await;
+    press(&mut app, "Photo").await;
+    assert_eq!(texts(&app, 0), ["Boats", "Harbor", "Harbor"]);
+    let hidden = texts(&app, 1);
+    assert_eq!(hidden[..2], ["Boats", "not here"]);
+    let mut updates = Vec::new();
+    for name in ["Rename", "Remove", "Add"] {
+        updates.push(press(&mut app, name).await);
+        assert_eq!(texts(&app, 1), hidden, "{name}");
+    }
+    assert_eq!(updates, [0, 0, 0]);
+    assert_eq!(texts(&app, 0)[1], "not here");
+    // The page still gets what its person may see.
+    assert_eq!(press(&mut app, "Caption").await, 1);
+    assert_eq!(texts(&app, 1)[0], "Ships");
+    app.shutdown().await;
 }
 
 /// Photos name a stop and an earlier photo. `READS` is what the page asks.

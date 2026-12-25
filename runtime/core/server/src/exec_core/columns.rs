@@ -171,14 +171,10 @@ pub(crate) fn share(
     (fields, labels): (&mut BTreeMap<u32, Stored>, &mut BTreeMap<u32, u32>),
     default: Stored,
     existence: u32,
-    (prior, label): (Option<Stored>, Option<u32>),
 ) {
     if default != ABSENT || def.ty.optional {
-        return put(fields, labels, field, default, existence);
+        put(fields, labels, field, default, existence);
     }
-    fields.extend(prior.map(|value| (field.0, value)));
-    labels.remove(&field.0);
-    labels.extend(label.map(|label| (field.0, label)));
 }
 
 /// Gives a scoped field of a row the reader's own value.

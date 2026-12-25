@@ -1372,15 +1372,15 @@ impl Live {
                         );
                         // A branch holds no row of a relation that declares
                         // authorship or writers. The check precedes any write.
-                        // This server may not decode the plan that declares
-                        // the rows (LIFE-98).
+                        // The server may not know the declarations of a row
+                        // (LIFE-100).
                         let refused = match &committed {
                             Err(AdminError::History(HistoryError::PolicyUnavailable(_))) => {
                                 Some(ReasonClass::Policy)
                             }
-                            Err(AdminError::History(HistoryError::Undecoded(_))) => {
-                                Some(ReasonClass::Unavailable)
-                            }
+                            Err(AdminError::History(
+                                HistoryError::Undecoded(_) | HistoryError::AmbiguousPlan(_),
+                            )) => Some(ReasonClass::Unavailable),
                             _ => None,
                         };
                         if let Some(class) = refused {
@@ -3419,10 +3419,25 @@ impl Execution<'_> {
                 .get(interface)
                 .and_then(|contract| contract.verbs.get(verb))
                 .ok_or(ReasonClass::Invalid)?;
-            let (id, owner) = live
-                .member_owner(peer, *id.as_bytes(), &contract_verb.name)
-                .map_err(|_| ReasonClass::Unavailable)?
-                .ok_or(ReasonClass::NotFound)?;
+            let passed = live
+                .member_owner(
+                    peer,
+                    &live.path_reader(peer, None),
+                    *id.as_bytes(),
+                    &contract_verb.name,
+                )
+                .map_err(|_| ReasonClass::Unavailable)?;
+            // The input decides where the receiver stores something, so everybody who
+            // may read that place would learn which instance the input names (CFC
+            // §14.3.5). The reason is the same wherever the input leads.
+            if passed.label != Default::default() {
+                let mut refused = declined(Disposition::Refused {
+                    reason: call::Reason::new(ReasonClass::Policy),
+                })?;
+                refused.0.commit_decision.record_observation(observation);
+                return Ok(refused);
+            }
+            let (id, owner) = passed.owner.ok_or(ReasonClass::NotFound)?;
             let forwarded = forwarded.insert(owner);
             let mut routed = entry.clone();
             let Change::SendMember(member, ..) = &mut routed.change else {
@@ -3622,7 +3637,7 @@ impl Execution<'_> {
                     matches!(atom, IntegrityAtom::PolicyCertified { enforcer: None, .. })
                 }) {
                     true => reviewed,
-                    false => has(IntegrityAtom::is_authorship),
+                    false => has(IntegrityAtom::is_of_one_value),
                 };
             if installed.branch.is_some() || !admitted {
                 return Err(ReasonClass::Policy);
@@ -3916,6 +3931,14 @@ impl Execution<'_> {
                 _ => None,
             })
             .collect();
+        let created: std::collections::BTreeSet<_> = run
+            .changes
+            .iter()
+            .filter_map(|entry| match &entry.change {
+                Change::Create(key, _) => Some(key),
+                _ => None,
+            })
+            .collect();
         let mut indexes = BTreeMap::new();
         for k in changed {
             if borrowed.contains(&k.relation) {
@@ -3998,8 +4021,7 @@ impl Execution<'_> {
                 .row_order
                 .get(&k)
                 .map(|(i, _)| i.to_be_bytes().to_vec());
-            let mut before = std::mem::take(&mut stored.fields);
-            let before_labels = std::mem::take(&mut stored.field_labels);
+            stored.rewrite(def, created.contains(&k));
             stored.labels.existence = class(&row.existence)?;
             for (&field, v) in &row.fields {
                 let column = FieldUse {
@@ -4014,6 +4036,8 @@ impl Execution<'_> {
                     {
                         return Err(ReasonClass::Policy);
                     }
+                    stored.fields.remove(&field.0);
+                    stored.field_labels.remove(&field.0);
                     continue;
                 }
                 if def.scope == Scope::PerSpace
@@ -4069,23 +4093,17 @@ impl Execution<'_> {
                             _ => return Err(ReasonClass::Policy),
                         }
                     }
-                    let label = before_labels.get(&field.0).copied();
-                    let kept = (before.remove(&field.0), label);
                     let existence = stored.labels.existence;
                     let stored = (&mut stored.fields, &mut stored.field_labels);
-                    columns::share((field, def), stored, default, existence, kept);
+                    columns::share((field, def), stored, default, existence);
                     continue;
                 }
-                if !written.contains(&(&k, field))
-                    && client::has_optional_reference(plan, &def.fields[&field].ty)
-                    && let Some(value) = before.remove(&field.0)
-                {
-                    stored.fields.insert(field.0, value);
-                    if let Some(&label) = before_labels.get(&field.0) {
-                        stored.field_labels.insert(field.0, label);
-                    }
+                // The event may have read less than is stored: it reads a
+                // reference to a removed row as absent (DATA-15).
+                if !written.contains(&(&k, field)) && stored.has_stored(field.0) {
                     continue;
                 }
+                stored.fields.remove(&field.0);
                 stored.field_labels.insert(
                     field.0,
                     class_for(&v.label, def.fields[&field].write_ceiling)?,

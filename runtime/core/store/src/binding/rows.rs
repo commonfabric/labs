@@ -67,6 +67,26 @@ pub struct Row {
 }
 
 impl Row {
+    /// Prepares the stored row for an event that writes it again. The row keeps
+    /// the fields of `relation`, with value and label. The event then replaces
+    /// those that it wrote (DATA-15). A row that it `created` keeps none.
+    pub fn rewrite(&mut self, relation: &commonfabric_core_ir::plan::RelationDef, created: bool) {
+        let keeps = |id: &u32| {
+            !created
+                && relation
+                    .fields
+                    .contains_key(&commonfabric_core_ir::plan::FieldId(*id))
+        };
+        self.fields.retain(|id, _| keeps(id));
+        self.field_labels.retain(|id, _| keeps(id));
+    }
+
+    /// Whether the row has stored this field, also as absent. It has not if an
+    /// update of the pattern added the field after the last write.
+    pub fn has_stored(&self, field: u32) -> bool {
+        self.fields.contains_key(&field) || self.field_labels.contains_key(&field)
+    }
+
     /// STORE-73 includes only existence and the fields that decide this key.
     /// The caller resolves class IDs in the dictionary of the current write.
     pub fn index_label<'a>(
@@ -76,8 +96,36 @@ impl Row {
         resolve: impl Fn(u32) -> Option<&'a commonfabric_core_kernel::FactoredLabel>,
     ) -> Option<commonfabric_core_kernel::FactoredLabel> {
         use commonfabric_core_ir::plan::{IndexDef, OrderColumn, RelationSource, SearchIndexId};
+        let keys = match index {
+            Index::Owner => vec![],
+            Index::Inverse(id) => vec![id],
+            Index::Declared(id) => match relation.indexes.get(&SearchIndexId(id))? {
+                IndexDef::Owner => vec![],
+                IndexDef::Inverse { reference } => vec![reference.0],
+                IndexDef::Ordered { keys } => keys
+                    .iter()
+                    .filter_map(|key| match (&key.column, &relation.source) {
+                        (OrderColumn::Field { field }, _) => Some(field.0),
+                        (OrderColumn::InputOrder, RelationSource::Occurrences { order, .. }) => {
+                            Some(order.0)
+                        }
+                        _ => None,
+                    })
+                    .collect(),
+                _ => return None,
+            },
+        };
+        self.key_label(keys, resolve)
+    }
+
+    /// Joins the labels of the columns `keys`, by which an index orders this row.
+    pub(crate) fn key_label<'a>(
+        &self,
+        keys: impl IntoIterator<Item = u32>,
+        resolve: impl Fn(u32) -> Option<&'a commonfabric_core_kernel::FactoredLabel>,
+    ) -> Option<commonfabric_core_kernel::FactoredLabel> {
         let mut label = resolve(self.labels.existence)?.clone();
-        let mut include = |id: u32| {
+        for id in keys {
             let field = self
                 .field_labels
                 .get(&id)
@@ -93,29 +141,6 @@ impl Row {
                     .map_or(self.labels.link, |r| r.link);
                 label = label.join(resolve(link)?);
             }
-            Some(())
-        };
-        match index {
-            Index::Owner => (),
-            Index::Inverse(id) => include(id)?,
-            Index::Declared(id) => match relation.indexes.get(&SearchIndexId(id))? {
-                IndexDef::Owner => (),
-                IndexDef::Inverse { reference } => include(reference.0)?,
-                IndexDef::Ordered { keys } => {
-                    for key in keys {
-                        match key.column {
-                            OrderColumn::Field { field } => include(field.0)?,
-                            OrderColumn::InputOrder => {
-                                if let RelationSource::Occurrences { order, .. } = relation.source {
-                                    include(order.0)?;
-                                }
-                            }
-                            OrderColumn::RowIdentity => (),
-                        }
-                    }
-                }
-                _ => return None,
-            },
         }
         Some(label)
     }
