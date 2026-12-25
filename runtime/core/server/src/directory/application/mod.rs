@@ -8,7 +8,7 @@ pub(crate) use compose::{Program, Trail, passed_on, unavailable_instance};
 pub use inputs::attach;
 mod context;
 mod demand;
-pub(crate) use demand::{Missing, Requests};
+pub(crate) use demand::{Askers, Missing, Requests};
 pub(crate) mod inputs;
 mod layout;
 mod pattern;
@@ -2051,8 +2051,10 @@ impl Execution<'_> {
                     &self.application.effects,
                     self.core.map(|core| {
                         let roles = SpaceRoles::new(core.store().members());
-                        let payer = roles.payer(core.space_id(), actor);
-                        (roles, payer)
+                        let session = peer
+                            .filter(|peer| peer.session.principal == actor)
+                            .map(|peer| &peer.verified);
+                        Askers::of(actor, session, core.space_id(), roles)
                     }),
                 ));
                 provider_expiry.include(host.expiry());

@@ -2243,7 +2243,12 @@ export const Note=pattern((_s:PatternState<{}>)=>{
                 &classes,
                 &session,
                 &effects,
-                Some((roles.clone(), payer)),
+                Some(Askers {
+                    roles: roles.clone(),
+                    space: [3; 32],
+                    people: vec![creator],
+                    payer,
+                }),
             ));
             assert_eq!(requests.expiry().0, end);
             world.requests = Some(requests.clone());

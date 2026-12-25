@@ -8,7 +8,7 @@ use crate::{
     HostResult,
     connectors::{Counted, Rates, Registry, Service, UnsentRequests, note_refusal},
     directory::CreationPolicy,
-    lifecycle::now,
+    lifecycle::{chain::Verified, now},
     protocol::{ReasonClass, Unsupported},
     queue::journal,
 };
@@ -20,10 +20,10 @@ use commonfabric_core_exec::{
     outbox::{
         DerivedRequestKey, DerivedRequests, OutboxCheck, SinkSpec,
         derived::{Asking, Binding, Demand, DerivedFailure, Site, request_digest},
-        native,
+        native, sender_facts,
     },
     requests::{Asked, Classes, Host},
-    roles::SpaceRoles,
+    roles::{Role, SpaceRoles, role},
     space_instance::{PrincipalId, SpaceInstance},
 };
 use commonfabric_core_ir::{identity::Id, plan::*};
@@ -53,6 +53,45 @@ pub(crate) struct Missing {
     pub held_until: Option<u64>,
 }
 
+/// The people whose access a page's requests can have.
+pub(crate) struct Askers {
+    pub roles: SpaceRoles,
+    pub space: [u8; 32],
+
+    /// The principal of the session if it may read the space, and then the
+    /// person whom the session reads for.
+    pub people: Vec<PrincipalId>,
+
+    /// For whom the requests count.
+    pub payer: PrincipalId,
+}
+
+impl Askers {
+    /// The people of a session. Their requests count for the first of them.
+    pub(crate) fn of(
+        actor: PrincipalId,
+        session: Option<&Verified>,
+        space: [u8; 32],
+        roles: SpaceRoles,
+    ) -> Self {
+        let reads = |person| role(person, &roles).is_some_and(Role::can_read);
+        let own = reads(actor) && session.is_none_or(|session| session.admits_space(&roles));
+        let person = session
+            .filter(|session| session.admits_read_space(&roles))
+            .and_then(|session| session.reader(&space))
+            .filter(|&person| person != actor && reads(person));
+        let people = own.then_some(actor).into_iter().chain(person);
+        let people = people.collect::<Vec<_>>();
+        let payer = roles.payer(space, *people.first().unwrap_or(&actor));
+        Self {
+            roles,
+            space,
+            people,
+            payer,
+        }
+    }
+}
+
 /// Who reads the values that need the requests.
 #[derive(Clone, Copy)]
 pub(in crate::directory) struct Reader<'a> {
@@ -80,9 +119,20 @@ impl<'a> Reader<'a> {
         })
     }
 
-    fn payer(&self, core: &SpaceInstance) -> PrincipalId {
+    /// Whose access the requests can have, and for whom they count.
+    fn askers(&self, core: &SpaceInstance) -> Askers {
         let roles = SpaceRoles::new(core.store().members());
-        roles.payer(core.space_id(), self.payer.unwrap_or(self.actor))
+        let space = core.space_id();
+        // The rule of another person can run in this session.
+        let session = self
+            .peer
+            .filter(|peer| peer.session.principal == self.actor)
+            .map(|peer| &peer.verified);
+        let mut askers = Askers::of(self.actor, session, space, roles);
+        if let Some(payer) = self.payer {
+            askers.payer = askers.roles.payer(space, payer);
+        }
+        askers
     }
 
     /// A rule reads whether or not its writer is still connected (EFFECT-19).
@@ -104,6 +154,8 @@ pub(in crate::directory) struct Activation {
     time: i64,
     /// The responses whose requests can pass in a later interval.
     waits: RefCell<BTreeSet<[u8; 32]>>,
+    /// The person whose access each request has.
+    people: RefCell<BTreeMap<[u8; 32], PrincipalId>>,
 }
 
 /// Binds the compiler's linked effect, receiver and relation together.
@@ -242,6 +294,7 @@ impl Subscription {
                 limits,
                 time,
                 waits: Default::default(),
+                people: Default::default(),
             });
         }
         (!calls.is_empty()).then_some(calls)
@@ -388,12 +441,10 @@ impl Activation {
             &viewer.classes,
             &session,
             &execution.application.effects,
-            execution.core.map(|core| {
-                let roles = SpaceRoles::new(core.store().members());
-                (roles, reader.payer(core))
-            }),
+            execution.core.map(|core| reader.askers(core)),
         );
         self.waits.borrow_mut().clear();
+        self.people.borrow_mut().clear();
         let mut arguments = vec![];
         let mut refused = ReasonClass::Policy;
         for asked in &self.asked {
@@ -428,13 +479,15 @@ impl Activation {
                     return Err(ReasonClass::Invalid);
                 }
                 request.label = record.label.clone();
-                requests
-                    .key(self.id, &request, &mut viewer.labels)
+                let (_, person) = requests
+                    .ask(self.id, &request, &mut viewer.labels)
                     .map_err(|_| ReasonClass::Policy)?;
                 requests
                     .reserve(&self.limits)
                     .map_err(|_| ReasonClass::Budget)?;
-                Ok(transfer(&record, &viewer.labels, labels)?)
+                let argument = transfer(&record, &viewer.labels, labels)?;
+                self.people.borrow_mut().insert(asked.response, person);
+                Ok(argument)
             };
             match accept() {
                 Ok(argument) => arguments.push(argument),
@@ -664,10 +717,8 @@ impl Live {
             &queued,
             &self.application.effects,
         );
-        let asking = Asking {
-            person: reader.actor,
-            payer: reader.payer(&self.core),
-        };
+        let payer = reader.askers(&self.core).payer;
+        let people = call.people.take();
         let mut store = self.core.into_store()?;
         let mut changed = false;
         // A later interval has a new rate, and what could not be read can be
@@ -685,7 +736,7 @@ impl Live {
             let mut binding = call.binding.clone();
             let left = call.limits.iter().map(|limit| {
                 let rates = self.application.effects.rates();
-                let sent = rates.sent(limit.what, asking.payer, time as u64);
+                let sent = rates.sent(limit.what, payer, time as u64);
                 limit.requests.saturating_sub(sent)
             });
             binding.max_requests = left.min().unwrap_or(0);
@@ -717,7 +768,12 @@ impl Live {
                         consumer: reader.consumer,
                         row,
                     },
-                    asking,
+                    // A request that no page computed has only the access of
+                    // the session.
+                    Asking {
+                        person: people.get(&row).copied().unwrap_or(reader.actor),
+                        payer,
+                    },
                     request.request_label,
                     request.payload_bytes,
                     time as u64,
@@ -738,7 +794,7 @@ impl Live {
                     for limit in &call.limits {
                         let interval = (time as u64, limit.end(time as u64));
                         let rates = self.application.effects.rates();
-                        rates.add(limit.what, asking.payer, interval, sent);
+                        rates.add(limit.what, payer, interval, sent);
                     }
                     waits.extend(keys.iter().filter_map(|(key, row)| {
                         (derived.refusal(key) == Some(&DerivedFailure::Budget)).then_some(*row)
@@ -832,7 +888,8 @@ struct Route {
 /// requests that have none. The projection sends nothing itself.
 pub(crate) struct Requests {
     time: i64,
-    viewer: Clearance,
+    /// The people who can ask, with what is known of each.
+    askers: Vec<(PrincipalId, Clearance)>,
 
     /// For whom the requests count.
     payer: Option<PrincipalId>,
@@ -861,7 +918,7 @@ impl Requests {
         classes: &commonfabric_core_store::labels::LabelStore,
         caller: &commonfabric_core_exec::cfc::Session,
         effects: &Registry,
-        space: Option<(SpaceRoles, PrincipalId)>,
+        space: Option<Askers>,
     ) -> Self {
         let plan = verified.executable();
         let time = (policy.time * 1000) as i64;
@@ -874,7 +931,7 @@ impl Requests {
                     if session_binding(plan, policy, rule.query) {
                         return Err("Unsupported");
                     }
-                    let (roles, _) = space.as_ref().ok_or("Unsupported")?;
+                    let roles = &space.as_ref().ok_or("Unsupported")?.roles;
                     let (site, service) = find_site(verified, policy.instance, id, effects)?;
                     let sink = service.spec.clone();
                     let open = if !sink.repeatable {
@@ -901,10 +958,15 @@ impl Requests {
                 (id, route())
             })
             .collect();
+        let askers = space.iter().flat_map(|space| {
+            let facts = |&person| sender_facts(Some(space.space), &space.roles, person);
+            let known = move |person| (*person, caller.clearance().knowing(facts(person)));
+            space.people.iter().map(known)
+        });
         Self {
             time,
-            viewer: caller.clearance().clone(),
-            payer: space.map(|(_, payer)| payer),
+            askers: askers.collect(),
+            payer: space.map(|space| space.payer),
             routes,
             classes: Classes::new(classes),
             sent: Default::default(),
@@ -981,6 +1043,28 @@ impl Requests {
     }
 }
 
+impl Requests {
+    /// Returns the key of the response, and the first person whose access lets the
+    /// request go to the service.
+    fn ask(
+        &self,
+        rule: RuleId,
+        request: &native::Request,
+        labels: &mut LabelDictionary,
+    ) -> Result<(DerivedRequestKey, PrincipalId), &'static str> {
+        let route = self.route(rule)?;
+        let recipient = route.sink.recipient;
+        let mut may_send =
+            |asking| labels.may_send(asking, &request.label, recipient) == Ok(Access::Allowed);
+        let asker = self.askers.iter().find(|(_, asking)| may_send(asking));
+        let (person, _) = asker.ok_or("Denied")?;
+        let shape = labels.resolve(&request.label).map_err(|_| "Denied")?;
+        let class = self.classes.name(shape).ok_or("Denied")?;
+        let key = request.key(&route.site, route.sink.sink_id, class, self.time as u64);
+        Ok((key, *person))
+    }
+}
+
 impl Host for Requests {
     /// Whoever reads the answer has to be allowed to ask, so the person for whom
     /// the request counts is not needed here.
@@ -990,14 +1074,7 @@ impl Host for Requests {
         request: &native::Request,
         labels: &mut LabelDictionary,
     ) -> Result<DerivedRequestKey, &'static str> {
-        let route = self.route(rule)?;
-        let sent = labels.may_send(&self.viewer, &request.label, route.sink.recipient);
-        if sent != Ok(Access::Allowed) {
-            return Err("Denied");
-        }
-        let shape = labels.resolve(&request.label).map_err(|_| "Denied")?;
-        let class = self.classes.name(shape).ok_or("Denied")?;
-        Ok(request.key(&route.site, route.sink.sink_id, class, self.time as u64))
+        self.ask(rule, request, labels).map(|(key, _)| key)
     }
 
     fn absent(

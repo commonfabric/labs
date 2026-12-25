@@ -66,6 +66,15 @@ impl SinkSpec {
     }
 }
 
+/// What is known of a person whose access decides what a request can carry.
+/// A page asks with the same facts, so it shows no request as pending that is
+/// refused later.
+pub fn sender_facts(space: Option<[u8; 32]>, roles: &SpaceRoles, person: PrincipalId) -> Vec<Atom> {
+    let name = MlDsa65Did::from_digest(person.0).to_string();
+    let reader = space.and_then(|space| reader_fact(space, &name, role(person, roles)));
+    [Atom::User(name)].into_iter().chain(reader).collect()
+}
+
 /// Whether somebody may send a request, and what it may carry.
 struct Senders<'a> {
     sinks: &'a BTreeMap<SinkId, SinkSpec>,
@@ -111,11 +120,7 @@ impl<'a> Senders<'a> {
         value: &TimedLabel,
         now_ms: i64,
     ) -> bool {
-        let name = MlDsa65Did::from_digest(person.0).to_string();
-        let mut facts = vec![Atom::User(name.clone())];
-        if let Some(space) = self.space {
-            facts.extend(reader_fact(space, &name, role(person, &self.roles)));
-        }
+        let facts = sender_facts(self.space, &self.roles, person);
         let now = u64::try_from(now_ms / 1000).unwrap_or(0);
         let person = make_principal(now, &facts);
         let asking = Clearance::new(&person, &[], self.labels.position());

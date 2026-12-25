@@ -5,7 +5,7 @@ use commonfabric_core_exec::{Datum, Refusal, VerifiedPlan, World, wish};
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_store::instances::{ExternalInstance, Instance};
 
-use crate::lifecycle::chain::Verified;
+use crate::{directory::application::Askers, lifecycle::chain::Verified};
 use std::sync::{Mutex, RwLock};
 
 enum Home {
@@ -1095,6 +1095,12 @@ impl Roots {
             return actor.principal;
         }
         self.reader(actor).unwrap_or(actor.principal)
+    }
+
+    /// The people whose access the requests of a page can have.
+    pub(super) fn askers(&self, actor: ActingSession) -> Askers {
+        let session = self.sessions.get(&actor.id);
+        Askers::of(actor.principal, session, self.space, self.roles.clone())
     }
 
     pub(super) fn can_read(&self, actor: ActingSession) -> bool {
