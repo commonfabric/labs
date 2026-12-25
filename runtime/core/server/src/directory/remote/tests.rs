@@ -14,7 +14,7 @@ use commonfabric_core_abi::administration::Options;
 use commonfabric_core_compiler::{
     CompileRequest, CompileResponse, CompiledPlan, LockMode, compile_in_process,
 };
-use commonfabric_core_exec::{Datum, Value};
+use commonfabric_core_exec::{Datum, Reference, RowKey, Value};
 use commonfabric_core_ir::plan::{PlanHash, TypeDef, ViewId};
 use commonfabric_core_kernel::Atom;
 use commonfabric_core_protocol::{
@@ -149,6 +149,27 @@ const ROOM: &str = r#"
 import {pattern, type PatternState} from "@commonfabric/pattern-language";
 export default pattern((s:PatternState<{name:string;place:string}>)=>({
     room:{floor:"tiles",name:s.name,place:s.place}
+}));
+"#;
+
+/// Stores lines, and gives the lines of its cards. One verb changes the line that
+/// it gets, and the other reads the cards itself.
+const LINES: &str = r#"
+import {pattern, handler, type PatternState, type InstanceRef,
+    type Default} from "@commonfabric/pattern-language";
+interface Line {text:string}
+type Entry = {card:InstanceRef<{texts:Line[]}>};
+type State = {lines:Default<Line[],[]>; cards:Default<Entry[],[]>};
+const fill = handler<{text:string},State>(({text},s)=>{s.lines.push({text});});
+const addCard = handler<Entry,State>(({card},s)=>{s.cards.push({card});});
+const mark = handler<{line:Line},State>(({line},_)=>{line.text="marked";});
+const markAll = handler<{text:string},State>(({text},s)=>{
+    for (const row of s.cards) for (const line of row.card.texts) line.text=text;
+});
+export default pattern((s:PatternState<State>)=>({
+    fill:fill(s), addCard:addCard(s), mark:mark(s), markAll:markAll(s),
+    texts:s.lines, own:s.lines.map(line=>line.text),
+    given:s.cards.map(row=>({lines:row.card.texts}))
 }));
 "#;
 
@@ -765,6 +786,33 @@ impl Host {
             }
         }
         assert_eq!(found.len(), 1);
+        Ok(found.remove(0))
+    }
+
+    /// Subscribes to an output and returns the one stored row that it names.
+    async fn named(&self, client: &mut Client, output: &str) -> HostResult<RowKey> {
+        let reply = self.answer(client, output).await?;
+        let ServerMessage::First(first) = reply else {
+            panic!("no first delivery: {reply:?}")
+        };
+        let mut found = vec![];
+        for edit in decode_projection(&first.rows, false)
+            .unwrap()
+            .values()
+            .flatten()
+        {
+            let Edit::Update { fields, .. } = edit else {
+                continue;
+            };
+            for field in fields.values().flatten() {
+                let rows = field.references.iter();
+                found.extend(rows.map(|(&id, &relation)| RowKey {
+                    relation,
+                    id: Id::from_bytes(id),
+                }));
+            }
+        }
+        assert_eq!(found.len(), 1, "{output}: {found:?}");
         Ok(found.remove(0))
     }
 
@@ -1728,5 +1776,45 @@ async fn a_file_here_that_another_server_names_follows_the_label_it_states() -> 
     host.peers.answer(RemoteLookup::Unavailable);
     let fetched = fetch().await?;
     assert!(matches!(fetched, Fetched::Unavailable), "{fetched:?}");
+    Ok(())
+}
+
+/// The other server chooses the identities in what it sends, and one of them can be
+/// that of a line here. A page sends a line that it shows back with an event.
+#[tokio::test]
+async fn another_server_cannot_name_a_row_of_the_page() -> HostResult<()> {
+    let host = Host::with(LINES, RemoteLookup::Refused).await?;
+    let (mut client, mut page) = (host.connect(), host.connect());
+    let text = |text: &str| Argument::Text(text.into());
+    let fill = host.event("fill", text("first"), 1);
+    committed(host.settle(&mut client, fill).await?);
+    let own = host.named(&mut client, "texts").await?;
+
+    let line = Value::Reference(Reference::Row(own.clone()));
+    let lines = |public| Value::Array(vec![Datum::new(line, public)]);
+    host.peers.answer(ready(image(LINES, "texts", lines, 1)));
+    let mut editor = host.connect();
+    committed(host.settle(&mut editor, host.remote("addCard", 2)).await?);
+
+    // The page shows the line of the card and sends it to its handler.
+    let given = host.named(&mut page, "given").await?;
+    let mark = |line: &RowKey, id| {
+        let line = Argument::Row(line.relation.0, *line.id.as_bytes());
+        host.event("mark", line, id)
+    };
+    let outcome = host.settle(&mut page, mark(&given, 3)).await?;
+    let texts = host.subscribe(&mut host.connect(), "own").await?;
+    assert_eq!(texts, ["first"], "{outcome:?}");
+    assert_ne!(given, own);
+
+    // A handler that commits reads nothing from another server.
+    let all = host.event("markAll", text("all"), 4);
+    let outcome = host.settle(&mut editor, all).await?;
+    assert_eq!(rejected(outcome), ReasonClass::Unavailable);
+
+    // The same handler changes the line when the page sends its own.
+    committed(host.settle(&mut client, mark(&own, 5)).await?);
+    let texts = host.subscribe(&mut host.connect(), "own").await?;
+    assert_eq!(texts, ["marked"]);
     Ok(())
 }
