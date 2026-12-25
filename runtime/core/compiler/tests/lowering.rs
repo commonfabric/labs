@@ -2260,7 +2260,7 @@ import {pattern,type PatternState,type PerUser} from '@commonfabric/pattern-lang
 export default pattern((s:PatternState<{tag:PerUser<string>}>)=>({tag:s.tag}));
 "#,
     );
-    assert_eq!(notices(&state), []);
+    assert!(notices(&state).is_empty());
     for field in [
         "tag:PerUser<string>",
         "tag:PerSession<number|null>",
