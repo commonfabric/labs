@@ -632,7 +632,7 @@ impl Release<'_> {
         message: &'a First,
         support: &'a [ConfirmedRow],
         labels: &'a [(u32, Label)],
-        paint: Option<&[(PlanHash, Arc<InstalledPlan>)]>,
+        paint: Option<&[(PlanHash, SharedPlan)]>,
         views: views::Image,
     ) -> Result<CheckedFirst<'a>, Refusal> {
         if message.subscription.plan != self.plan.hash()
@@ -850,7 +850,7 @@ impl First {
         labels: &[(u32, Label)],
         support: &[ConfirmedRow],
         changes: views::Changes,
-        installed: &[(PlanHash, Arc<InstalledPlan>)],
+        installed: &[(PlanHash, SharedPlan)],
     ) -> Result<BrowserBatch, Refusal> {
         let mut core = BrowserCore::default();
         // A browser does not endorse an operation, so it can show less.
