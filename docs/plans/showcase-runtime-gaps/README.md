@@ -37,11 +37,11 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 30 | A page shows that a call of `once` is done | SHOW-47 | being given to the session that changes `once` | | ☐ | | | ☐ | ☐ | not for the builder; asked on 24 December; found while SHOW-18 was run again |
 | 31 | A copy button with private text of another space does not take the page away | SHOW-48 | Showcase builder | | ☐ | | | ☐ | ☐ | with item 29; the builder finds out whether 1.5 or 3.5 of the layering plans repairs it |
 | 32 | A page that got too large says so, and can be repaired | SIDE-167 | fix session "pages" | | ☐ | | | ☐ | ☐ | not for the builder; that session takes it after its current repair |
-| 34 | The shell does not write the address before the content |  | Showcase confirmer | | ☐ | | | ☐ | ☐ | not started; TypeScript only, taken next |
+| 34 | The shell does not write the address before the content |  | Showcase confirmer | `claude/late-address-write` | ☐ | | | ☐ | ☐ | building: written and tested, the gain is being measured |
 | 35 | Socket, key storage and worker start at once |  |  | | ☐ | | | ☐ | ☐ | not started; with labs#11134 |
 | 36 | Old history is trimmed after the answer |  | Showcase builder | | ☐ | | | ☐ | ☐ | claimed; starts while items 6, 7 and 33 wait for builds |
-| 37 | A plan from an older compiler is compiled again |  |  | | ☐ | | | ☐ | ☐ | not started; extends draft #11237 |
-| 38 | The rows of a short list go to the page |  |  | | ☐ | | | ☐ | ☐ | not started; step 1 of the plan in #11304; the largest effect on presses; waits for the ruling of REPLICA-10 |
+| 37 | A plan from an older compiler is compiled again |  | session "updates-server-recompile" | | ☐ | | | ☐ | ☐ | after #11237; the owner first counts which compiler changes save work |
+| 38 | The rows of a short list go to the page |  | session "incremental-views" | | ☐ | | | ☐ | ☐ | being examined; step 1 of the plan in #11304; the largest effect on presses; waits for the ruling of REPLICA-10 |
 | 39 | A verb that a parent passes in can be predicted |  |  | | ☐ | | | ☐ | ☐ | not started; part of step 2 of #11304 |
 | 40 | The first view is drawn from the server's list of changes |  |  | | ☐ | | | ☐ | ☐ | not started |
 | 41 | The first message is smaller |  |  | | ☐ | | | ☐ | ☐ | not started; compression waits for an answer in the specification |

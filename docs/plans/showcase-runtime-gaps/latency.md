@@ -89,7 +89,9 @@ and 1.
 **Fault.** A stored pattern does not profit from a better compiler. The same source, saved again, needs 65% fewer
 instructions for a press in Nine Assumptions, 18% fewer in Two Sleeves and 14% fewer in One Paragraph.
 **Build.** labs#11237 (draft) compiles refused and outdated plans again, but says "No plan is replaced for its age alone".
-Extend it: compile again in the background when the compiler is newer, with the same checks as an update.
+Extend it, with the same checks as an update. Not each newer compiler makes everything compile again: a line of
+`PLAN_CHANGES` (`core/compiler/src/version.rs`) gets a mark when installed patterns are to have that change. #10885 probably
+gave the savings above, which has to be counted first.
 **Until then,** save the showcase patterns again after each update of the server.
 **Confirm.** After an update of the server, a press needs as much work as in a fresh installation.
 
