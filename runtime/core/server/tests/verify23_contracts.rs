@@ -429,7 +429,7 @@ async fn save_source(
         condition: Some(if revision == 1 {
             Condition::First
         } else {
-            Condition::ExpectedRevision(1)
+            Condition::ExpectedRevision(u64::from(revision) - 1)
         }),
         client_event_id: Some(vec![revision; 32]),
         ..Default::default()
@@ -1401,4 +1401,92 @@ async fn t_conn_14_ident_14_profile_grant_and_revocation_survive_restart() {
         )
     ));
     check_list(&mut owner, app, &desc).await;
+}
+
+#[tokio::test]
+async fn what_a_page_says_of_a_search_in_a_long_list() {
+    const PLAIN: &str = r#"
+import {pattern,handler,UI,isUnavailable,searchText,type PatternState,type Default} from '@commonfabric/pattern-language';
+interface Item {title:string;body:string}
+interface State {items:Default<Item[],[]>}
+const add=handler<{},State>((_,s)=>{ s.items.push({title:"alpha result",body:"needle"}); });
+const fill=handler<{},State>((_,s)=>{
+    for(let i=0;i<500;i++) s.items.push({title:"row",body:"other"});
+});
+export const List=pattern((s:PatternState<State>)=>{
+    CONST
+    return {add:add(s), fill:fill(s), count:s.items.length, [UI]:<div>PAGE</div>};
+});
+"#;
+    const LIST: &str = "{found.slice(0,10).map(hit=><p>{hit.row.title}</p>)}";
+    let dir = tempfile::tempdir().unwrap();
+    let server = Deployment::launch(dir.path(), false);
+    let mut owner = server.connect(1).await;
+    let start = PLAIN.replace("CONST", "").replace("PAGE", "start");
+    let (_, app, desc, mut lock) = list_source(&mut owner, 10, start).await;
+    for n in 0..21 {
+        receipt(&invoke(&mut owner, call(app, &desc, 20 + n, "fill")).await);
+    }
+    receipt(&invoke(&mut owner, call(app, &desc, 50, "add")).await);
+    let found = r#"const found=searchText(s.items,"needle",{fields:r=>[r.body]});"#;
+    let pages = [
+        ("list", found.to_string(), LIST.to_string()),
+        (
+            "isUnavailable",
+            found.into(),
+            format!("{{isUnavailable(found)&&<b>preparing</b>}}{LIST}"),
+        ),
+        (
+            "length of the search",
+            found.into(),
+            format!("{{found.length===0&&<b>No results</b>}}{LIST}"),
+        ),
+        (
+            "length of its first rows",
+            format!("{found} const first=found.slice(0,10);"),
+            "{first.length===0?<b>No results</b>:first.map(hit=><p>{hit.row.title}</p>)}".into(),
+        ),
+        (
+            "length of the shown list",
+            format!("{found} const shown=found.slice(0,10).map(hit=><p>{{hit.row.title}}</p>);"),
+            "{shown.length===0?<b>No results</b>:shown}".into(),
+        ),
+    ];
+    let mut revision = 1;
+    for (name, constant, page) in pages {
+        let source = PLAIN.replace("CONST", &constant).replace("PAGE", &page);
+        let begun = std::time::Instant::now();
+        let saved = save_source(&mut owner, app.0, lock.clone(), revision + 1, source).await;
+        revision += 1;
+        lock = saved.0;
+        println!("LONG {name}: saved in {:?}", begun.elapsed());
+        let desc = describe(&mut owner, app).await;
+        for wait in [0, 10] {
+            tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+            let (url, view) = (format!("ws://{}/ws", server.addr), export(&desc, "[UI]"));
+            let begun = std::time::Instant::now();
+            let first = tokio::spawn(async move {
+                let browser = socket::authenticate_url(url, 1).await;
+                socket::subscription(browser, app.0.to_vec(), app.1.to_vec(), false, view)
+                    .await
+                    .1
+            })
+            .await;
+            match first {
+                Ok(first) => println!(
+                    "LONG {name}, {wait} s later: hit {}, preparing {}, no results {}, {:?}",
+                    shows_result(&first.rows),
+                    contains_text(&first.rows, "preparing"),
+                    contains_text(&first.rows, "No results"),
+                    begun.elapsed()
+                ),
+                Err(error) => println!("LONG {name}, {wait} s later: refused, {error:?}"),
+            }
+        }
+    }
+}
+
+fn contains_text(rows: &[u8], text: &str) -> bool {
+    let text: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    rows.windows(text.len()).any(|part| part == text)
 }
