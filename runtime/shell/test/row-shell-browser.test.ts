@@ -10,6 +10,7 @@ import { didFromDigest } from "@commonfabric/lib-shell/row";
 import {
   decodeServerMessage,
   FrameReader,
+  FrameWriter,
 } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
@@ -263,10 +264,38 @@ async function placeInstance(
       address: `cf://${base.host}/${did}/cfrow1:${instance}`,
       embed: false,
     });
-    return { route, file, space };
+    return { route, file, space, instance };
   } finally {
     await driver.close();
   }
+}
+
+/** The argument tag of an instance in another space. */
+const externalInstance = 29;
+
+/** Calls a verb whose only argument is an instance in another space. */
+async function nameInstance(
+  driver: RowDriver,
+  instance: string,
+  name: string,
+  other: { space: string; instance: string },
+) {
+  // The session can name an instance only after it has seen it.
+  await driver.forSpace(other.space).describe(other.instance);
+  const target = await driver.describe(instance);
+  const verb = target.exports.find((e) => e.name === name);
+  if (verb?.kind !== "verb" || verb.event.kind !== "record") {
+    throw new Error("Missing verb");
+  }
+  const argument = new FrameWriter("payload");
+  argument.u32(1);
+  argument.u32(verb.event.fields[0].id);
+  argument.u8(externalInstance);
+  argument.bytes(Uint8Array.fromHex(other.space));
+  argument.bytes(Uint8Array.fromHex(other.instance));
+  const options = { instance, planHash: target.planHash };
+  const reply = await driver.call(verb.id, argument.finish(), options);
+  expect(reply.kind).toBe("committed");
 }
 
 /** Saves source with its imported siblings and opens a new instance in a fresh space or beside the installed root. */
@@ -537,20 +566,34 @@ describe("directory instances", { ignore: unavailable }, () => {
         async (deployment, _, assets) => {
           const dir = dirname(assets);
           const { url, identity } = deployment;
-          const make = (writer?: string, signer?: SigningKey) =>
-            createSpace(url, identity, ada.key, undefined, writer, signer);
-          const { space } = await make(ben.key.did);
-          // The key of a person is the key of their home too.
-          const home = spaceDatabase(
-            dir,
-            (await make(undefined, ada.key)).space,
+          // Ada may use both spaces, and Ben only the first.
+          const { space } = await createSpace(
+            url,
+            identity,
+            ada.key,
+            undefined,
+            ben.key.did,
           );
-          const { route, file } = await placeInstance(
-            new URL("./waiting-changes.fixture.tsx", import.meta.url),
-            { ...deployment, space },
-            dir,
-            ada,
+          const source = new URL(
+            "./waiting-changes.fixture.tsx",
+            import.meta.url,
           );
+          const place = (space: string) =>
+            placeInstance(source, { ...deployment, space }, dir, ada);
+          const elsewhere = await place(deployment.space);
+          const { route, file, instance } = await place(space);
+          const closed = spaceDatabase(dir, elsewhere.space);
+          const driver = await RowDriver.connectDirectory(
+            url,
+            ada.key,
+            identity,
+            space,
+          );
+          try {
+            await nameInstance(driver, instance, "connect", elsewhere);
+          } finally {
+            await driver.close();
+          }
           const other = join(dir, "other.key");
           await Deno.writeFile(other, ben.seed, { mode: 0o600 });
           const context = await page.context().browser()!.newContext();
@@ -568,8 +611,8 @@ describe("directory instances", { ignore: unavailable }, () => {
           return {
             space,
             async stopped() {
-              await Deno.rename(home, home + ".aside");
-              await Deno.mkdir(home);
+              await Deno.rename(closed, closed + ".aside");
+              await Deno.mkdir(closed);
             },
             async visit() {
               for (const name of ["Join", "Sign", "Publish", "Tick"]) {
@@ -578,19 +621,20 @@ describe("directory instances", { ignore: unavailable }, () => {
               await reader.getByText("Tea is done").waitFor({
                 timeout: 90_000,
               });
-              // What reads Ada's home waits, and so does what follows from it.
-              const waiting = /cannot be opened now\. 3 changes are not saved/;
+              // What names the other space waits, and so does what follows.
+              const waiting =
+                /waits for another space\. 3 changes are not saved/;
               await page.getByText(waiting).waitFor({ timeout: 60_000 });
               await reader.getByText("Published: nothing").waitFor();
               expect(await reader.getByText("People: 0").count()).toBe(1);
 
-              await Deno.remove(home);
-              await Deno.rename(home + ".aside", home);
+              await Deno.remove(closed);
+              await Deno.rename(closed + ".aside", closed);
               // The server waits up to 30 seconds before it tries again.
-              await reader.getByText("Published: Plan of a guest").waitFor({
+              await reader.getByText("Published: Signed plan").waitFor({
                 timeout: 90_000,
               });
-              await reader.getByText("People: 1").waitFor();
+              await reader.getByText("People: 2").waitFor();
             },
           };
         },

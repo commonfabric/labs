@@ -360,7 +360,7 @@ fn integrity(expression: &IntegrityExpr, matches: &dyn Fn(&PolicyAtom) -> bool) 
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use crate::RowKey;

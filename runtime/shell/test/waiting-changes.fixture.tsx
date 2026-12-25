@@ -1,22 +1,22 @@
 // @jsxImportSource @commonfabric/pattern-language
 // @jsxImportSourceTypes @commonfabric/pattern-language
 
-/** Two buttons read the person's home. The others change the space alone. */
+/** Two buttons name an instance of another space. The others need only this one. */
 
 import {
   type Default,
   handler,
   type InstanceRef,
-  isUnavailable,
   pattern,
   type PatternState,
   type PerSpace,
   UI,
-  type Wish,
 } from "@commonfabric/pattern-language";
 
-interface Profile {
-  profile?: { displayName: string };
+type Plan = InstanceRef<{ title: string }>;
+
+interface Guest {
+  plan: Plan;
 }
 
 interface Item {
@@ -25,30 +25,31 @@ interface Item {
 }
 
 interface State {
-  profile?: Wish<InstanceRef<Profile>, "home", "profile">;
+  other?: Plan;
   title: PerSpace<Default<string, "Plan">>;
   published: PerSpace<Default<string, "nothing">>;
-  people: PerSpace<Default<{ name: string }[], []>>;
+  people: PerSpace<Default<Guest[], []>>;
   items: PerSpace<Default<Item[], []>>;
 }
 
-/** A person whose home offers no profile is a guest. */
-function nameIn(profile: State["profile"]): string {
-  if (profile === undefined || isUnavailable(profile.profile)) return "a guest";
-  return profile.profile?.displayName ?? "a guest";
-}
-
-const join = handler<void, Pick<State, "profile" | "people">>((_, state) => {
-  state.people.push({ name: nameIn(state.profile) });
+const connect = handler<Guest, Pick<State, "other">>(({ plan }, state) => {
+  state.other = plan;
 });
 
-const sign = handler<void, Pick<State, "profile" | "title">>((_, state) => {
-  state.title = `Plan of ${nameIn(state.profile)}`;
+const join = handler<Guest, Pick<State, "people">>(({ plan }, state) => {
+  state.people.push({ plan });
 });
+
+const sign = handler<Guest, Pick<State, "title" | "people">>(
+  ({ plan }, state) => {
+    state.title = "Signed plan";
+    state.people.push({ plan });
+  },
+);
 
 const publish = handler<void, Pick<State, "title" | "published">>(
   (_, state) => {
-    state.published = state.title;
+    state.published = `${state.title}`;
   },
 );
 
@@ -66,8 +67,22 @@ export default pattern((state: PatternState<State>) => ({
       <h1>{state.title}</h1>
       <p>Published: {state.published}</p>
       <p>People: {state.people.length}</p>
-      <button type="button" onClick={join(state)}>Join</button>
-      <button type="button" onClick={sign(state)}>Sign</button>
+      {state.other !== undefined && (
+        <p>
+          <button
+            type="button"
+            onClick={() => join(state)({ plan: state.other! })}
+          >
+            Join
+          </button>
+          <button
+            type="button"
+            onClick={() => sign(state)({ plan: state.other! })}
+          >
+            Sign
+          </button>
+        </p>
+      )}
       <button type="button" onClick={publish(state)}>Publish</button>
       <button type="button" onClick={add(state)}>Add</button>
       <ul>
@@ -82,10 +97,11 @@ export default pattern((state: PatternState<State>) => ({
       </ul>
     </section>
   ),
+  title: state.title,
+  connect: connect(state),
   join: join(state),
   sign: sign(state),
   publish: publish(state),
   add: add(state),
   published: state.published,
-  names: state.people.map((person) => person.name),
 }));
