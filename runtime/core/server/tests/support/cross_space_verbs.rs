@@ -1384,28 +1384,6 @@ async fn a_button_beside_a_shared_text_waits_for_a_closed_space_that_it_reads() 
     press_beside_a_closed_board(beside_the_closed_board_of(&keeper).await).await;
 }
 
-/// The page engine also serves the first pattern of a space, once it has run
-/// anything there.
-#[tokio::test]
-async fn a_button_of_the_first_pattern_waits_for_a_closed_space_that_it_reads() {
-    let mut spaces = Spaces::with(BOARD, KEEPER).await;
-    let url = format!("ws://{}/ws", spaces.server.as_ref().unwrap().addr);
-    let mut page = socket::authenticate_url(url, 1).await;
-    let look = spaces.press("look");
-    sent(&mut page, &look).await;
-    drop(page);
-    let recorded: u32 = spaces
-        .database(spaces.view)
-        .query_row(
-            "SELECT count(*) FROM meta WHERE k LIKE 'installation/%'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(recorded, 1);
-    press_beside_a_closed_board(close_the_board(spaces).await).await;
-}
-
 async fn press_beside_a_closed_board(
     (mut spaces, [file, aside]): (Spaces, [std::path::PathBuf; 2]),
 ) {

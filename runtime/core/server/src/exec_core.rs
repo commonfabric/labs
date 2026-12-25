@@ -38,6 +38,9 @@ pub(crate) mod mounts;
 pub(crate) trait DirectoryLinks: Send + Sync {
     fn columns(&self) -> Option<Arc<std::sync::Mutex<columns::SessionColumns>>>;
     fn busy(&self) -> bool;
+    /// After how many milliseconds an event that needs `space` can be sent
+    /// again, or `None` if this host cannot serve the space.
+    fn returns_in_ms(&self, space: [u8; 32]) -> Option<u32>;
     fn inside(&self, store: &Store, handle: [u8; 32]) -> Option<String>;
     fn outside(&self, url: &str) -> bool;
     #[allow(clippy::too_many_arguments)]
@@ -2674,8 +2677,13 @@ impl BrowserBindings {
 }
 
 impl Bindings for BrowserBindings {
-    fn left_unsettled(&self) -> bool {
-        self.unread.lock().unwrap().is_some()
+    fn unsettled(&self, session: SessionId) -> Option<Outcome> {
+        let space = (*self.unread.lock().unwrap())?;
+        let links = self.directory_links.get(&session);
+        Some(match links.and_then(|links| links.returns_in_ms(space)) {
+            Some(retry_after_ms) => Outcome::Busy { retry_after_ms },
+            None => crate::queue::rejected(ReasonClass::Unavailable),
+        })
     }
 
     fn restore_subscriptions(&self, worlds: &mut Worlds) {
@@ -3392,7 +3400,7 @@ impl Bindings for BrowserBindings {
                     .unwrap_or(binding::Error::Format("Event preparation failed"))
             })?;
         // An error ends the batch before it writes anything.
-        if self.left_unsettled() {
+        if self.unread.lock().unwrap().is_some() {
             return Err(binding::Error::Format("An event reads a closed space"));
         }
         if scoped {
@@ -3790,9 +3798,10 @@ pub trait Bindings {
         events: &[AdmittedRequest],
         report: BatchReport,
     ) -> HostResult<BatchDelivery>;
-    /// Whether the last event ended without an outcome.
-    fn left_unsettled(&self) -> bool {
-        false
+    /// What `session` gets as the answer to an event of the last batch, if that
+    /// batch ended without an outcome.
+    fn unsettled(&self, _session: SessionId) -> Option<Outcome> {
+        None
     }
     fn redeliver(outcome: EventOutcome) -> HostResult<Outcome> {
         let disposition = match outcome {
@@ -4637,19 +4646,18 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
         };
         let report = match report {
             Ok(report) => report,
-            // Its sender can repeat an event that is rejected.
-            Err(_) if self.bindings.left_unsettled() => {
-                resources.worlds.reset(self);
-                complete();
-                let reject = |_| crate::queue::rejected(ReasonClass::Unavailable);
-                return Ok(BatchDelivery {
-                    outcomes: events.iter().map(reject).collect(),
-                    ..Default::default()
-                });
-            }
             Err(error) => {
                 resources.worlds.reset(self);
-                return Err(error.into());
+                let unsettled = |event: &AdmittedRequest| self.bindings.unsettled(event.session.id);
+                let Some(outcomes) = events.iter().map(unsettled).collect::<Option<Vec<_>>>()
+                else {
+                    return Err(error.into());
+                };
+                complete();
+                return Ok(BatchDelivery {
+                    outcomes,
+                    ..Default::default()
+                });
             }
         };
         self.bindings.commit_columns(&report);

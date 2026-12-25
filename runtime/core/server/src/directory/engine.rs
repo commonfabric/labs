@@ -705,6 +705,14 @@ impl crate::exec_core::DirectoryLinks for Destinations {
     fn busy(&self) -> bool {
         !self.reads.lock().unwrap().busy.is_empty()
     }
+    fn returns_in_ms(&self, space: SpaceId) -> Option<u32> {
+        let directory = self.directory.upgrade()?;
+        let peer = self.peer.upgrade()?;
+        let soon = peer.limits.retry_after_ms;
+        directory
+            .returns(space)
+            .then(|| directory.fenced_for_ms(space).unwrap_or(soon))
+    }
     fn inside(&self, store: &Store, handle: SpaceId) -> Option<String> {
         use commonfabric_core_address::{Address, Entity};
         use commonfabric_core_ir::identity::Id;
@@ -1549,14 +1557,9 @@ impl Live {
             }
             let unread = engine.core.borrow().take_unread();
             if let Some(space) = unread {
+                let directory = self.application.directory.upgrade();
+                *repeats = directory.is_some_and(|directory| directory.returns(space));
                 self.finish_links();
-                self.application.busy_sources.get_mut().insert(space);
-                let outcome =
-                    self.before_admission(peer, crate::protocol::ReasonClass::Unavailable);
-                *repeats = matches!(outcome, crate::protocol::Outcome::Busy { .. });
-                for reply in &mut replies {
-                    reply.kind = outcome.clone();
-                }
                 self.application.forget_reads();
             }
             self.release_frames(
