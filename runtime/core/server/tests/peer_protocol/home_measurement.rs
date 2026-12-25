@@ -179,10 +179,27 @@ impl Real {
                 instance: made.row(),
             };
             let root = Argument::Text(made.instance.to_string().as_str().into());
-            let fields = [("root", root), ("target", target)].into();
-            real.event(&mut session, "addProfile", fields, 5000 + n)
-                .await;
-            session.committed().await;
+            let fields: BTreeMap<_, _> = [("root", root), ("target", target)].into();
+            // The first answer can come before this server has asked the other
+            // one. The page then sends the event again.
+            let mut left = 40;
+            loop {
+                let fields = fields.clone();
+                real.event(&mut session, "addProfile", fields, 5000 + n)
+                    .await;
+                match session.outcome().await {
+                    Outcome::Committed { .. } => break,
+                    Outcome::Receipt(receipt)
+                        if matches!(receipt.disposition, Disposition::Committed { .. }) =>
+                    {
+                        break;
+                    }
+                    other if left == 0 => panic!("{other:?}"),
+                    other => eprintln!("AGAIN {other:?}"),
+                }
+                left -= 1;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
         }
         drop(owner);
         real
