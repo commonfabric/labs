@@ -5,7 +5,7 @@
 use super::{BrowserPolicy, Execution, InstancePlan, Live, Peer, ProviderExpiry, Subscription};
 use crate::{
     HostResult,
-    connectors::{Registry, Service, note_refusal},
+    connectors::{Registry, Service, Unsent, note_refusal},
     directory::CreationPolicy,
     lifecycle::now,
     protocol::ReasonClass,
@@ -18,7 +18,7 @@ use commonfabric_core_exec::{
     eval::{Evaluator, constant_datum},
     outbox::{
         DerivedRequestKey, DerivedRequests, OutboxCheck, PayerConfig, SinkSpec,
-        derived::{Binding, Demand, Site, request_digest},
+        derived::{Binding, Demand, DerivedFailure, Site, request_digest},
         native,
     },
     requests::{Asked, Classes, Host},
@@ -42,6 +42,8 @@ use std::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Missing {
     pub rule: RuleId,
+    /// The row that the response would have.
+    pub response: [u8; 32],
     /// The caller arguments of the rule's query.
     pub rows: Vec<RowKey>,
     /// Covers the control flow that reached the request.
@@ -637,7 +639,13 @@ impl Live {
         );
         let mut store = self.core.into_store()?;
         let mut changed = false;
-        let complete = !call.waits.get() && !matches!(prepared, Err(ReasonClass::Budget));
+        // A later interval has a new rate, and what could not be read can be
+        // there by then. No other refusal ends by itself.
+        let mut complete = !call.waits.get()
+            && !matches!(
+                prepared,
+                Err(ReasonClass::Budget | ReasonClass::Unavailable)
+            );
         if let Ok((overlay, requests, effects)) = prepared
             && overlay.commit_decision.applied()
             && overlay.upserts.is_empty()
@@ -647,6 +655,7 @@ impl Live {
         {
             let mut derived = DerivedRequests::new(call.site.clone(), call.binding.clone());
             let mut unanswered = BTreeSet::new();
+            let mut keys = vec![];
             for request in requests {
                 let key = DerivedRequestKey {
                     instance: target.instance,
@@ -666,6 +675,7 @@ impl Live {
                     continue;
                 }
                 unanswered.insert(row);
+                keys.push(key);
                 derived.demand(
                     Demand {
                         consumer: reader.consumer,
@@ -688,6 +698,9 @@ impl Live {
                     let report = derived.fire(&mut outbox, &check, queued)?;
                     self.application.pending |= !report.outbox.is_empty();
                     changed = !report.changed.is_empty();
+                    complete &= !keys
+                        .iter()
+                        .any(|key| derived.refusal(key) == Some(&DerivedFailure::Budget));
                     store = Self::install_batch(
                         &mut self.engine,
                         &mut self.application,
@@ -702,7 +715,27 @@ impl Live {
         self.application.replenish(&mut store)?;
         self.core = SpaceInstance::open(store, settings.sender_role)?;
         settings.configure(&mut self.core);
-        if changed {
+        // The page computes a request itself, and it cannot see that its rule
+        // did not make the same one.
+        let mut failed = false;
+        let settled = complete && reader.reads();
+        for asked in call.asked.iter().filter(|_| settled) {
+            let relation = call.site.relation;
+            let mut reader = self.reader.borrow_mut();
+            let stored = reader.read(|s| s.get(relation, &asked.response))?;
+            let unsent = self.application.effects.unsent();
+            if stored.is_some() {
+                unsent.remove(&asked.response);
+            } else {
+                failed |= unsent.insert(asked.response);
+            }
+        }
+        if failed {
+            let name = &call.installed.plan.effects[&EffectId(call.id.0)].sink;
+            let name = String::from_utf8_lossy(name.index_key());
+            note_refusal(&name, "its rule could not make the request of a page");
+        }
+        if changed || failed {
             self.publish_response(target.instance)?;
         }
         Ok((self, changed, complete))
@@ -753,8 +786,10 @@ pub(crate) struct Requests {
     missing: RefCell<BTreeMap<Id, Missing>>,
     /// The stored responses without an answer that the projection reads.
     waiting: RefCell<BTreeSet<[u8; 32]>>,
-    /// Whether a request over the rate reads as pending and not as an error.
+    /// Whether a request that can still be sent reads as pending and not as an
+    /// error.
     waits: Cell<bool>,
+    unsent: Unsent,
 }
 
 impl Requests {
@@ -818,12 +853,13 @@ impl Requests {
             missing: Default::default(),
             waiting: Default::default(),
             waits: Cell::new(false),
+            unsent: effects.unsent().clone(),
         }
     }
 
-    /// Makes a request over the rate read as pending from now on. A rule waits
-    /// for it (VIEW-69), and an event made from a passing error would be
-    /// permanent.
+    /// Makes a request over the rate, or one that its rule did not make, read as
+    /// pending from now on. A rule waits for it (VIEW-69), and an event made
+    /// from a passing error would be permanent.
     pub(super) fn wait_over_rate(&self) {
         self.waits.set(true);
     }
@@ -919,8 +955,14 @@ impl Host for Requests {
         } else {
             Err("Budget")
         };
+        let response = *asked.response.as_bytes();
+        let sent = if self.waits.get() || !self.unsent.contains(&response) {
+            Ok(())
+        } else {
+            Err("Unsent")
+        };
         if let Some(missing) = self.missing.borrow().get(&asked.response) {
-            return missing.held_until.map_or(Ok(()), |_| over_rate);
+            return missing.held_until.map_or(sent, |_| over_rate);
         }
         let label = labels
             .resolve(&asked.label)
@@ -936,6 +978,7 @@ impl Host for Requests {
             asked.response,
             Missing {
                 rule: asked.rule,
+                response,
                 rows: asked.rows,
                 label,
                 held_until: admitted
@@ -943,7 +986,7 @@ impl Host for Requests {
                     .map(|_| interval_end(budget, self.time as u64)),
             },
         );
-        admitted.or(over_rate)
+        admitted.map_or(over_rate, |()| sent)
     }
 
     // A failed response gets no other answer.

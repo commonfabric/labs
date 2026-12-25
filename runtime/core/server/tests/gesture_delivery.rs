@@ -3179,6 +3179,25 @@ export default pattern((s: PatternState<State>) => {{ {body} }});
     )
 }
 
+/// How long a page can go without an update while it waits for answers. Many
+/// tests run at the same time, so this is much longer than an update takes.
+const LONGEST_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Counts the requests by their state, and the answers that no commit has taken
+/// yet. The server can have the store open.
+fn stored_requests(root: &std::path::Path) -> Vec<(String, i64)> {
+    use rusqlite::{Connection, OpenFlags};
+
+    let store = installed::path(root, 7);
+    let store = Connection::open_with_flags(store, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let count = "SELECT 'requests in state ' || state, count(*) FROM outbox GROUP BY state
+        UNION ALL SELECT 'waiting answers', count(*) FROM outbox_responses
+            JOIN events USING (ingress) WHERE outcome IS NULL";
+    let mut query = store.prepare(count).unwrap();
+    let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)));
+    rows.unwrap().collect::<Result<_, _>>().unwrap()
+}
+
 /// Returns the size of each commit that sent requests, in commit order.
 fn request_commits(
     root: &std::path::Path,
@@ -3272,7 +3291,17 @@ async fn answers_for_a_viewer(count: usize) -> Vec<usize> {
                 .unwrap();
             let mut shown = BTreeSet::new();
             while shown.len() < if click == 1 { count } else { 1 } {
-                let ServerMessage::Frame(frame) = socket::receive(&mut browser).await else {
+                let update = tokio::time::timeout(LONGEST_WAIT, socket::receive(&mut browser));
+                let Ok(update) = update.await else {
+                    panic!(
+                        "No update for {LONGEST_WAIT:?} after click {click}. The page shows {} \
+                         answers, the service got {} prompts, and the store has {:?}",
+                        shown.len(),
+                        prompts.lock().unwrap().len(),
+                        stored_requests(dir.path())
+                    )
+                };
+                let ServerMessage::Frame(frame) = update else {
                     panic!("Expected an update")
                 };
                 let prompts = prompts.lock().unwrap();
@@ -3298,6 +3327,76 @@ async fn answers_for_a_viewer(count: usize) -> Vec<usize> {
     assert_eq!(prompts.last().unwrap(), "one more");
     assert_eq!(prompts.iter().collect::<BTreeSet<_>>().len(), count + 1);
     request_commits(dir.path(), &site)
+}
+
+/// A page computes a request that is larger than one commit may be, so its rule
+/// cannot store it (SIDE-202). The page reads an error, and not "pending" for
+/// good, and asks again when the text changes.
+#[tokio::test]
+async fn a_request_that_its_rule_cannot_make_reads_as_an_error() {
+    use commonfabric_core_abi::Core;
+    use commonfabric_core_ir::plan::{HandlerId, PlanHash};
+    use commonfabric_core_server::{launch, protocol::ServerMessage};
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let source = r#"import { type Default, generateText, handler, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+type State = { text: Default<string, "">; copies: Default<number, 0> };
+const grow = handler<void, State>((_, s) => { s.text = "0123456789".repeat(100000); s.copies = 10; });
+const shrink = handler<void, State>((_, s) => { s.text = "short"; s.copies = 1; });
+export default pattern((s: PatternState<State>) => {
+  const answer = generateText({ prompt: s.copies === 0 ? undefined : s.text.repeat(s.copies) });
+  return {
+    grow: grow(s),
+    shrink: shrink(s),
+    [UI]: <div>
+      <button onClick={grow(s)}>Grow</button>
+      <button onClick={shrink(s)}>Shrink</button>
+      <p>{answer.pending ? "waiting" : answer.error ?? answer.result ?? "idle"}</p>
+    </div>,
+  };
+});"#;
+    let compiled = compile(source);
+    let dir = tempfile::tempdir().unwrap();
+    let DemandServer {
+        ready,
+        task,
+        service,
+        ..
+    } = serve_demand(dir.path(), source, &compiled, "model").await;
+    let launch::Ready {
+        address: addr,
+        stop,
+        ..
+    } = ready;
+    let prompts = std::sync::Arc::<std::sync::Mutex<Vec<String>>>::default();
+    let service = tokio::spawn(answer_prompts(service, prompts.clone(), Default::default()));
+    let hash = PlanHash(compiled.plan_hash);
+    let lock = &compiled.updated_lock;
+    let ui = lock.views.active[&format!("{}.[UI]", compiled.root)];
+    let (mut browser, _) = socket::connect_view(addr, 7, hash, 1, false, ui).await;
+    for (click, name, shown) in [(1, "grow", "Unsent"), (2, "shrink", "<short>")] {
+        let mut event = socket::browser_event(&browser, 7, hash, &[click; 32]);
+        event.handler = HandlerId(lock.handlers.active[&format!("entry#{name}")]);
+        event.arguments.clear();
+        let event = Message::Binary(Core::encode_event(&event).unwrap().into());
+        browser.send(event).await.unwrap();
+        loop {
+            let update = tokio::time::timeout(LONGEST_WAIT, socket::receive(&mut browser));
+            let update = update.await;
+            let update = update.unwrap_or_else(|_| panic!("The page never shows {shown:?}"));
+            let ServerMessage::Frame(frame) = update else {
+                panic!("Expected an update")
+            };
+            if frame.deltas.iter().any(|d| has_text(&d.delta, shown)) {
+                break;
+            }
+        }
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    service.abort();
+    assert_eq!(*prompts.lock().unwrap(), ["short"]);
 }
 
 /// Runs a verb from a connection that has ended its only subscription.
