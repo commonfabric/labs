@@ -30,7 +30,7 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 25 | A button can use an action of an instance of which the page shows nothing else | SHOW-44 | fix session "button fixes" | | ✅ | #11024 | `a8dd398ca1` | ✅ | ✅ | works at `db9bcb85f0` |
 | 26 | A button in another view can use an action that also writes a tab value | SHOW-4 | fix session "button fixes" | | ☐ | | | ☐ | ☐ | #11018 is merged, so it can start; decided: the value belongs to the tab in which the button is pressed; still broken after #10874 |
 | 27 | A refused press leaves the page as it is | SHOW-32 | | | ☐ | | | ☐ | ☐ | not started; happens in every run of the script |
-| 28 | A row that uses many shared values is not refused as too large | SHOW-45 | session of #10885 | | ☐ | | | ☐ | ☐ | asked on 23 December; since #10885, not #10882 |
+| 28 | A row that uses many shared values is not refused as too large | SHOW-45 | session of #10885 | | ✅ | #11100 | `52589691a0` | ✅ | ✅ | checked at `f034f2df12`, which contains it |
 | 29 | A list that uses an unavailable value is missing only at its own place | SHOW-46 | Showcase builder | `claude/showcase-withheld-field` | ☐ | #11165 | | ☐ | ☐ | building change 1.5 of `docs/plans/runtime-layers/01-reasons.md`, with SHOW-51 (draft #11165); then 1.6 with SHOW-46 and item 31, on the list form that step 19 of `language-and-runtime-features.md` builds |
 | 30 | A page shows that a call of `once` is done | SHOW-47 | being given to the session that changes `once` | | ☐ | | | ☐ | ☐ | not for the builder; asked on 24 December; found while SHOW-18 was run again |
 | 31 | A copy button with private text of another space does not take the page away | SHOW-48 | Showcase builder | | ☐ | | | ☐ | ☐ | with item 29; the builder finds out whether 1.5 or 3.5 of the layering plans repairs it |
@@ -607,13 +607,16 @@ It is not the work limit of #10882. The most that a finished showcase uses of th
   line 1 of the entry tells an author nothing.
 
 **Confirm.**
-- [ ] `refused-63.tsx` compiles, and so does the same page with 70 values.
-- [ ] A row shows the same numbers with 62 and with 63 values, and they change when `names` changes.
-- [ ] The shared work still runs once for the list and not once for each row, also above the limit. If it does not, the pull
-  request says what a list of 1,000 rows then costs.
-- [ ] A filter with many shared values compiles too (`selection.rs` calls the same function).
-- [ ] The 17 entries of the finished showcases compile.
-- [ ] A function that an author writes with more than 64 parameters gets a message with the limit and the line.
+- [x] `refused-63.tsx` compiles, and so do rows with 70 values. Older builds refuse both (`0c0cebf9be`).
+- [x] Rows with 62, 63 and 70 values show the right numbers in Chrome with 1,000 rows, compared with numbers that a separate
+  script computes. They change when `names` changes, also on an open page.
+- [x] The shared work runs once: #11100 measures 449,591 units of fuel for 63 values and 1,000 rows, and 32,593,340 if each row
+  repeats the work. I did not measure the fuel again. The four pages with 1,000 or 500 rows opened in 1.5 to 2.4 seconds.
+- [x] A filter with 70 shared values compiles and picks the right rows (`filter70.tsx`), also after a change on an open page.
+- [x] 19 of the 21 entries of the showcases compile. The other two are both in Do You Know Anyone and fail for another reason:
+  an unused function there passes a possibly absent value to `Number`. Newer builds also check unused functions. That is a
+  repair for the page.
+- [x] A function with 65 parameters (`params65.tsx`) gets an error with its line, the number 65 and the limit 64.
 
 ### 29. A list that uses an unavailable value is missing only at its own place
 
@@ -800,7 +803,11 @@ Run on `main` at `eaf2a5ecd3` with a server and people made for this. The browse
 | SIDE-22 | The message of a handler that throws is not shown in the browser | **Works** at `db9bcb85f0` ([`retests/thrown-message`](cases/retests/thrown-message)). The message appears, and the next good press removes it |
 | SHOW-1 | Calls into another space | **Works** at `0c0cebf9be` ([`retests/call-another-space`](cases/retests/call-another-space)). Two people pressed both buttons, one that calls through a handler and one that calls the verb directly. The page and the board both went from 0 to 6 |
 | SHOW-25 | Private text in an avatar or a copy button empties the page | **The avatar works** at `0c0cebf9be` ([`retests/private-avatar`](cases/retests/private-avatar)): a baker sees the initials. A person who is not a baker still gets "Pattern subscription refused" for the whole page, and gets the same when the name is plain text, so this is not about the avatar (SHOW-51). A copy button with text that the pattern declares `Confidential` is refused by the compiler, which names the property and the value. **Still broken:** text of another space. Item 31 |
+| labs#11099 | A lookup that only a part of a page declares | **Works** at `f034f2df12`. Two people each see their own name, from their home |
+| labs#11108 | Letters disappear while a person types | **Works** at `f034f2df12`. 32 letters typed quickly into a tab value, three times, on a computer with a load above 200. None was lost |
+| labs#11113 | A reader presses a button that calls another space | **Works** at `f034f2df12`. The person may only read the page's space. The count of the board went from 0 to 1 |
+| labs#11115 | A new instance with a changed field closes the space | **Works** at `f034f2df12`. The event is refused with `unavailable`, the log names the pattern, an open page stays, and the next event is saved |
 
-All finished showcases also compile at `0c0cebf9be`.
+All finished showcases also compile at `0c0cebf9be`, and all but Do You Know Anyone at `f034f2df12` (item 28).
 
 SHOW-28, 29 and 33 are small and have no item yet. SHOW-35 has an owner, see above. Whoever takes one adds a line to the status table.
