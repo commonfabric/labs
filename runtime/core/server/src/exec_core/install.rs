@@ -283,6 +283,8 @@ pub(super) struct State {
     pub inputs: BTreeMap<InputId, FieldUse>,
     pub rows: Vec<SeedRow>,
     pub bound: seed::Bound,
+    /// The last batch that bound an input again.
+    pub rebound: Option<u64>,
 }
 
 impl State {
@@ -576,6 +578,7 @@ impl BrowserBindings {
                 root.map(|root| s.bindings(root.id)).transpose()
             })?;
             state.bound = seed::bound_columns(&state.inputs, &bindings.unwrap_or_default());
+            state.rebound = space.last_rebinding(owner);
         }
         self.reference_consumers.clear();
         self.programs.clear();
@@ -678,6 +681,7 @@ impl BrowserBindings {
                     descriptor: vec![],
                     rows: vec![],
                     bound: Default::default(),
+                    rebound: space.last_rebinding(instance.id),
                 },
             );
         }
@@ -1043,6 +1047,7 @@ impl BrowserBindings {
                         inputs,
                         rows: current.rows,
                         bound,
+                        rebound: None,
                     },
                 )
                 .is_some()
