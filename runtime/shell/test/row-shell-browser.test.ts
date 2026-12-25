@@ -306,6 +306,19 @@ function viewRequest(payload: string | Uint8Array) {
   return message.kind === "subscribe" ? message : undefined;
 }
 
+/** Makes the browser refuse to store unconfirmed actions from the next load. */
+function failStorage(page: Page) {
+  return page.addInitScript(() => {
+    const { put } = IDBObjectStore.prototype;
+    IDBObjectStore.prototype.put = function (value, key) {
+      if (String(key).startsWith("cf.pending.")) {
+        throw new DOMException("Full", "QuotaExceededError");
+      }
+      return put.call(this, value, key);
+    };
+  });
+}
+
 /** Waits until the server has answered every action made on the page. */
 function settled(page: Page) {
   return page.evaluate(() =>
@@ -666,84 +679,102 @@ describe("directory instances", { ignore: unavailable }, () => {
       },
     );
   });
-  it("stays ended when its connection closes after the page could not be drawn again (T-CONN-10)", async () => {
-    await exerciseInstance(
-      new URL("./session-list.fixture.tsx", import.meta.url),
-      async (page) => {
-        const input = page.locator("cf-input input");
-        await input.waitFor();
-        const instance = page.url().split("cfrow1:")[1];
-        const socket = new URL("/ws", page.url());
-        socket.protocol = "ws:";
-        const withheld = Promise.withResolvers<() => void>();
-        const closing = Promise.withResolvers<() => void>();
-        let state: "open" | "withholding" | "lost" | "refused" = "open";
-        await page.routeWebSocket(socket.href, (route) => {
-          const server = route.connectToServer();
-          const close = () => {
-            route.close();
-            server.close();
-          };
-          if (state === "refused") {
-            route.onClose(() => closing.resolve(close));
-          }
-          route.onMessage((message) => {
-            if (
-              state === "withholding" &&
-              sentEvent(message)?.instance === instance
-            ) {
-              state = "lost";
-              withheld.resolve(close);
-              return;
+  for (const stored of [true, false]) {
+    it(`stays ended when its connection closes after the page could not be drawn again, and ${stored ? "keeps" : "names"} the unanswered action (T-CONN-10)`, async () => {
+      await exerciseInstance(
+        new URL("./session-list.fixture.tsx", import.meta.url),
+        async (page) => {
+          const input = page.locator("cf-input input");
+          await input.waitFor();
+          const instance = page.url().split("cfrow1:")[1];
+          const socket = new URL("/ws", page.url());
+          socket.protocol = "ws:";
+          const withheld = Promise.withResolvers<() => void>();
+          const closing = Promise.withResolvers<() => void>();
+          let state: "open" | "withholding" | "lost" | "refused" = "open";
+          await page.routeWebSocket(socket.href, (route) => {
+            const server = route.connectToServer();
+            const close = () => {
+              route.close();
+              server.close();
+            };
+            if (state === "refused") {
+              route.onClose(() => closing.resolve(close));
             }
-            // The page draws itself again when the server refuses the view
-            // that it moves to the new connection.
-            const request = state === "lost" && viewRequest(message);
-            if (request && request.instance === instance) {
-              state = "refused";
-              route.send(Buffer.from(encodeMessage({
-                kind: "refusal",
-                seq: 1n,
-                subId: request.subId,
-                requestId: request.requestId,
-                reason: "refused",
-              })));
-            } else server.send(message);
+            route.onMessage((message) => {
+              if (
+                state === "withholding" &&
+                sentEvent(message)?.instance === instance
+              ) {
+                state = "lost";
+                withheld.resolve(close);
+                return;
+              }
+              // The page draws itself again when the server refuses the view
+              // that it moves to the new connection.
+              const request = state === "lost" && viewRequest(message);
+              if (request && request.instance === instance) {
+                state = "refused";
+                route.send(Buffer.from(encodeMessage({
+                  kind: "refusal",
+                  seq: 1n,
+                  subId: request.subId,
+                  requestId: request.requestId,
+                  reason: "refused",
+                })));
+              } else server.send(message);
+            });
+            server.onMessage((message) => route.send(message));
           });
-          server.onMessage((message) => route.send(message));
-        });
-        await page.reload();
-        await input.pressSequentially("Milk");
-        await page.locator('span:text-is("Milk")').waitFor();
-        await settled(page);
-        state = "withholding";
-        await page.getByRole("button", { name: "Add item" }).click();
-        const lose = await withheld.promise;
-        // The page cannot be drawn again on an open connection.
-        await page.evaluate(() => {
-          globalThis.IntersectionObserver = class {
-            constructor() {
-              throw new Error("Not drawn");
-            }
-          } as unknown as typeof IntersectionObserver;
-        });
-        lose();
-        const why = page.getByText("Could not reconnect: Not drawn");
-        await why.waitFor();
-        const close = await closing.promise;
-        state = "open";
-        close();
-        await page.evaluate(() => new Promise(requestAnimationFrame));
-        expect(await page.getByText("Connection interrupted").count()).toBe(0);
-        expect(await why.count()).toBe(1);
-        await page.getByText("1 change is kept in this tab").waitFor();
-        await page.getByRole("button", { name: "Reconnect" }).click();
-        const milk = page.locator('p:text-is("Milk")');
-        await milk.waitFor();
-        expect(await milk.count()).toBe(1);
-      },
-    );
-  });
+          if (!stored) await failStorage(page);
+          await page.reload();
+          await input.pressSequentially("Milk");
+          await page.locator('span:text-is("Milk")').waitFor();
+          await settled(page);
+          state = "withholding";
+          await page.getByRole("button", { name: "Add item" }).click();
+          const lose = await withheld.promise;
+          // The page cannot be drawn again on an open connection.
+          await page.evaluate(() => {
+            globalThis.IntersectionObserver = class {
+              constructor() {
+                throw new Error("Not drawn");
+              }
+            } as unknown as typeof IntersectionObserver;
+          });
+          lose();
+          if (!stored) {
+            const dialog = page.getByRole("dialog");
+            await dialog.getByText("could not be saved").waitFor();
+            const actions = dialog.getByRole("listitem");
+            expect(await actions.count()).toBe(1);
+            expect(await actions.textContent()).toContain(instance);
+            await dialog.getByRole("button", {
+              name: "Continue without saving",
+            })
+              .click();
+          }
+          const why = page.getByText("Could not reconnect: Not drawn");
+          await why.waitFor();
+          const close = await closing.promise;
+          state = "open";
+          close();
+          await page.evaluate(() => new Promise(requestAnimationFrame));
+          expect(await page.getByText("Connection interrupted").count()).toBe(
+            0,
+          );
+          expect(await why.count()).toBe(1);
+          expect(await page.getByText("1 change is kept in this tab").count())
+            .toBe(stored ? 1 : 0);
+          await page.getByRole("button", { name: "Reconnect" }).click();
+          const milk = page.locator('p:text-is("Milk")');
+          await input.waitFor();
+          if (stored) await milk.waitFor();
+          expect(await milk.count()).toBe(stored ? 1 : 0);
+        },
+      );
+    });
+  }
   for (
     const cause of ["a build that cannot be verified", "a failed reconnect"]
   ) {
@@ -778,15 +809,7 @@ describe("directory instances", { ignore: unavailable }, () => {
               server.onMessage((message) => route.send(message));
             });
             if (!stored) {
-              await page.addInitScript(() => {
-                const { put } = IDBObjectStore.prototype;
-                IDBObjectStore.prototype.put = function (value, key) {
-                  if (String(key).startsWith("cf.pending.")) {
-                    throw new DOMException("Full", "QuotaExceededError");
-                  }
-                  return put.call(this, value, key);
-                };
-              });
+              await failStorage(page);
             }
             await page.reload();
             await input.pressSequentially("Milk");
