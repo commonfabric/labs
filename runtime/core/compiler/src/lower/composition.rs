@@ -936,16 +936,10 @@ pub(super) fn declarations<'a>(
                                 "name the allocated relation directly",
                             )
                         })?;
+                    // Each row takes the next number of the site (DATA-17),
+                    // so all places that add to one list can share it.
                     let path = format!("{name}/row-create:{target}");
-                    if sites.values().any(|s| s == &path) {
-                        return Err(graph.error(
-                            module,
-                            site.span,
-                            "PLAN-12",
-                            "indistinguishable allocation sites, use separate declarations",
-                        ));
-                    }
-                    if fresh {
+                    if !decl.derived_sites.contains(&path) {
                         decl.derived_sites.push(path.clone());
                     }
                     counted.insert((key.0.clone(), key.1));

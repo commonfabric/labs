@@ -1,6 +1,6 @@
-//! Checks that a request, a search, required integrity, a `fetch` in a handler,
-//! and a child or an instance made through a reference keep their identifiers
-//! when other sites are added, removed or moved (PLAN-12).
+//! Checks that a request, a search, required integrity, a `fetch` and a `push`
+//! in a handler, and a child or an instance made through a reference keep their
+//! identifiers when other sites are added, removed or moved (PLAN-12).
 #![cfg(not(target_arch = "wasm32"))]
 
 use commonfabric_core_compiler::*;
@@ -1652,5 +1652,32 @@ fn a_shorthand_property_names_the_whole_identifier() {
             call(&format!("{{{name}: {name}}}")),
             "{name:?}"
         );
+    }
+}
+
+/// The rows of an event have one count for each list, so every `push` to the
+/// list has the site that a lock with a single one records.
+#[test]
+fn pushes_to_one_list_share_their_site() {
+    let source = |body: &str| {
+        format!(
+            r#"import {{handler, pattern, type PatternState}} from "@commonfabric/pattern-language";
+type State = {{notes: {{text: string}}[]; log: {{text: string}}[]}};
+const save = handler<{{text: string}}, State>(({{text}}, s) => {{ {body} }});
+export default pattern((s: PatternState<State>) => ({{save: save(s), notes: s.notes.length, log: s.log.length}}));"#
+        )
+    };
+    let [note, none] = ["text", r#""none""#].map(|t| format!("s.notes.push({{text: {t}}});"));
+    let log = "s.log.push({text});";
+    let base = first(&source(&[&note, log].concat())).updated_lock;
+    for body in [
+        format!("if (text) {{ {note} }} else {{ {none} }} {log}"),
+        format!("{none} {log} {note} {note}"),
+        format!(
+            "const one = () => {{ {none} }}; const two = () => {{ {note} }}; one(); two(); {log}"
+        ),
+    ] {
+        let plan = compiled(compile(&source(&body), Some(&base), LockMode::Check));
+        assert_eq!(plan.updated_lock, base, "{body}");
     }
 }
