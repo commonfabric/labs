@@ -612,7 +612,20 @@ fn prepared_scan(
 ) {
     let mut plan = fixture();
     scan_template(&mut plan, REL, ROW);
-    let hash = write(dir, &plan);
+    prepared_plan(dir, &plan)
+}
+
+fn prepared_plan(
+    dir: &std::path::Path,
+    plan: &ExecutablePlan,
+) -> (
+    ExecSpaceCore,
+    Store,
+    LabelStore,
+    ActingSession,
+    SubscribeMessage,
+) {
+    let hash = write(dir, plan);
     let plans = Arc::new(PlanAssets::catalog(dir, hash, &[]).unwrap());
     let actor = ActingSession {
         id: SessionId(1),
@@ -706,6 +719,129 @@ fn a_directory_scan_activates_only_its_owner_and_reloads_after_a_write() -> Host
     )?;
     assert_eq!(frame.deltas.len(), 1);
     assert_eq!(count(&core), 2);
+    Ok(())
+}
+
+/// A page loads its rows only after a change to something that it shows or to
+/// its reader, or when one of its rows expires. A row whose label ends at some
+/// time has no position for that, so its page loads its rows at each change.
+#[test]
+fn a_page_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
+    #[derive(Clone, Copy, Debug)]
+    enum Change {
+        None,
+        Row(RelationId, u8),
+        Labeled(RelationId, u8),
+        Role(Role),
+    }
+    let dir = tempfile::tempdir()?;
+    let mut plan = fixture();
+    scan_template(&mut plan, REL, ROW);
+    let hidden = RelationId(57);
+    let mut extra = plan.relations[&REL].clone();
+    extra.row_type = TypeId(plan.types.len() as u32);
+    plan.types.push(plan.types[ROW.0 as usize].clone());
+    plan.relations.insert(hidden, extra);
+    let (mut core, mut store, mut labels, actor, request) = prepared_plan(dir.path(), &plan);
+    let instance: [u8; 32] = request.instance.as_slice().try_into()?;
+    let hash = store
+        .read(|s| s.instance(Id::from_bytes(instance)))?
+        .unwrap()
+        .plan;
+    let state = core.bindings.installations.get_mut(&instance).unwrap();
+    Arc::make_mut(&mut state.selection).directory = Some(install::DirectoryInputs::unbound(
+        instance,
+        actor.principal,
+        hash,
+    ));
+    let write = |store: &mut Store, relation, id, expiry, label| -> HostResult<()> {
+        let relation = key(&plan, relation);
+        let mut row = empty([id; 32], instance, 0, &store.indexes(relation)?);
+        row.version = 1;
+        row.expiry = expiry;
+        row.labels.existence = label;
+        row.fields.insert(KEY.0, Stored::Int(i64::from(id)));
+        store.write(|w| w.upsert(relation, &row))?;
+        Ok(())
+    };
+    let now = policy_time(&Sequencer::open(&mut store, Default::default())?)?;
+    let ends = Label {
+        confidentiality: vec![vec![Atom::Expires(now as u64 / 1000 + 1000)]],
+        ..Default::default()
+    };
+    let ends = labels.intern_labels(&mut store, &[ends])?[0];
+    write(&mut store, REL, 1, None, 0)?;
+    write(&mut store, REL, 2, Some(now / 1000 + 100), 0)?;
+    let sequencer = Sequencer::open(&mut store, Default::default())?;
+    let read = CoreRead {
+        worlds: &mut Worlds::default(),
+        sequencer: &sequencer,
+        labels: &mut labels,
+    };
+    let ViewReply::Delivery(_) = core.subscribe(read, actor, request)? else {
+        panic!("Missing delivery")
+    };
+    drop(sequencer);
+
+    let mut revision = 0;
+    // The change, the seconds since the start, and what they cost and show.
+    for (change, time, [loads, deltas, rows]) in [
+        (Change::Row(hidden, 3), 0, [0, 0, 2]),
+        (Change::Row(REL, 4), 1, [1, 1, 3]),
+        (Change::Row(hidden, 5), 2, [0, 0, 3]),
+        (Change::None, 2, [0, 0, 3]),
+        // The row can be read in the second in which it expires.
+        (Change::Row(hidden, 6), 100, [0, 0, 3]),
+        (Change::Row(hidden, 7), 101, [1, 1, 2]),
+        (Change::Row(hidden, 8), 102, [0, 0, 2]),
+        (Change::Role(Role::Reader), 103, [1, 1, 2]),
+        (Change::Row(hidden, 9), 104, [0, 0, 2]),
+        (Change::Labeled(REL, 10), 105, [1, 1, 3]),
+        (Change::Row(hidden, 11), 106, [1, 0, 3]),
+    ] {
+        let mut changed = vec![];
+        match change {
+            Change::None => {}
+            Change::Role(role) => {
+                store.set_member(
+                    commonfabric_core_store::members::Subject::Principal(actor.principal),
+                    Some(role),
+                )?;
+                core.bindings.roots.roles =
+                    commonfabric_core_exec::roles::SpaceRoles::new(store.members());
+            }
+            Change::Row(relation, id) | Change::Labeled(relation, id) => {
+                let label = matches!(change, Change::Labeled(..)).then_some(ends);
+                write(&mut store, relation, id, None, label.unwrap_or(0))?;
+                revision += 1;
+                changed.push((key(&plan, relation), [id; 32]));
+                core.bindings
+                    .revisions
+                    .insert(key(&plan, relation), revision);
+            }
+        }
+        let sequencer = Sequencer::open(&mut store, Default::default())?;
+        world::LOADS.set(0);
+        let frame = core.bindings.refresh(
+            actor.id,
+            &sequencer,
+            &mut labels,
+            now + time * 1000,
+            None,
+            vec![],
+            &changed,
+            // A worker of a batch starts without a copy.
+            &mut Worlds::default(),
+            &mut vec![],
+        )?;
+        let case = format!("{change:?} after {time} s");
+        if !cursor::check_loads() {
+            assert_eq!(world::LOADS.get().min(1), loads, "{case}");
+        }
+        assert_eq!(frame.deltas.len(), deltas, "{case}");
+        let shown = &core.bindings.peers[&actor.id].recipient.views(1).unwrap()[&(VIEW, 0)];
+        assert_eq!(shown.rows.len(), rows, "{case}");
+    }
     Ok(())
 }
 

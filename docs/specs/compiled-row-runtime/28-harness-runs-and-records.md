@@ -232,7 +232,13 @@ and this section is built on its proposal.
   ([EFFECT-64](10-effects-and-agents.md)), which it finds from the person's
   principal. It reaches each request through its notice's reference
   ([READ-14](19-interface-and-reads.md)). It takes no request of a person it
-  holds no chain for. For each request it takes:
+  holds no chain for. The configuration lists the profiles that a person's
+  requests may name. A request gets the one that it names, or the first where it
+  names none. Two harnesses that act for one person can list different profiles
+  and do not know each other's. So a request that names a profile outside the
+  list waits for a stated time, in which another harness can claim it. After
+  that time the harness claims it and records a failure, and sends no model
+  request. For each request it takes:
 
   1. It claims the request by a verb whose guard on the row's version
      admits one claimant ([STORE-22](06-store-and-commit.md)). The claim
@@ -547,7 +553,11 @@ Each test runs through
   the row holds the second one's result. With it killed and not restarted, the
   second harness takes the request after the lease ends, its first prompt
   says an earlier run may have acted, and the pattern holds one result and
-  both claimants.
+  both claimants. One harness that lists two profiles serves a request that
+  names none with the first and a request that names the second with the second.
+  A request that names a third is left to a harness that claims it in the stated
+  time. If none does, the pattern reads an error and the gateway receives
+  nothing for it.
 - **T-RUN-13. Exit and failure.** `run` exits with the status of RUN-23 for
   each terminal state, and a failure at each boundary names that boundary
   and shows the model nothing of the operator's detail. A session in
