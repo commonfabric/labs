@@ -808,10 +808,10 @@ fn a_page_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
         match change {
             Change::None => {}
             Change::Role(role) => {
-                store.set_member(
-                    commonfabric_core_store::members::Subject::Principal(actor.principal),
-                    Some(role),
-                )?;
+                use commonfabric_core_store::members::Subject;
+                let other = Subject::Principal(PrincipalId([7; 32]));
+                store.set_member(other, Some(Role::Owner))?;
+                store.set_member(Subject::Principal(actor.principal), Some(role))?;
                 core.bindings.roots.roles =
                     commonfabric_core_exec::roles::SpaceRoles::new(store.members());
             }
