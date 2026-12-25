@@ -8743,6 +8743,64 @@ fn protect(dir: &Path, instance: Space) {
     store.write(|w| w.label_instance(id, class)).unwrap();
 }
 
+// LABEL-38. An event can name an instance that lacks a value which its handler reads.
+// Only a person who may know of the instance is told so. Anybody else gets the answer
+// for an instance that does not exist.
+#[tokio::test]
+async fn an_event_does_not_tell_that_a_protected_instance_exists() {
+    use super::part_lookups::send;
+    use commonfabric_core_protocol::argument::Argument;
+    let source = r#"
+import {handler,pattern,type Default,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+type Noted = {title:string;note:string};
+type State = {log:Default<string,"none">};
+const read = handler<{card:InstanceRef<Noted>},State>(({card},s)=>{s.log=card.note;});
+export const Page = pattern((s:PatternState<State>)=>({read:read(s),log:s.log}));
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let space = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
+    let writer = SpaceVerb::Grant(person(2), Role::Writer);
+    commit(&mut owner, space, 10, writer).await;
+    let lock = pattern(&mut owner, space, TITLED, 11).await;
+    let title = [("title", text("first"))];
+    let shared = instance(&mut owner, space, &lock, 12, &title).await;
+    let private = instance(&mut owner, space, &lock, 13, &title).await;
+    let lock = pattern(&mut owner, space, source, 14).await;
+    let page = instance(&mut owner, space, &lock, 15, &[]).await;
+    drop(owner);
+    server.stop().await;
+    protect(dir.path(), private);
+
+    let server = Server::start(dir.path(), 99).await;
+    let absent = (space.0, [9; 32]);
+    let (lacking, unknown) = (ReasonClass::Handler, ReasonClass::NotFound);
+    let mut n = 20;
+    for (who, answers) in [
+        (1, [lacking, lacking, unknown]),
+        (2, [lacking, unknown, unknown]),
+    ] {
+        let mut caller = server.connect(who).await;
+        for (card, answer) in [shared, private, absent].into_iter().zip(answers) {
+            n += 1;
+            let address = format!(
+                "cf://{}/{}/cfrow1:{}",
+                server.addr,
+                did(&card.0),
+                hex::encode(card.1)
+            );
+            let found = lookup_address(&mut caller, address).await;
+            let known = matches!(found, Resolved::Found { .. });
+            assert_eq!(known, answer == lacking, "{who}: {found:?}");
+            let card = vec![("card", Argument::Handle(card.1))];
+            let refusal = send(&mut caller, page, "read", n, card).await;
+            assert_eq!(refusal, Some(answer), "{who}");
+        }
+    }
+    server.stop().await;
+}
+
 // LABEL-32. A public field and a wish can name an instance that only one person may
 // know of. What that person reads through them keeps the label of the instance's
 // existence, and is the same whether or not a private field names the instance too.
