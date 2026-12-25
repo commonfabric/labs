@@ -2192,19 +2192,22 @@ fn an_administrative_row_write_starts_a_build_over_its_collection_again() {
         };
         s.clear_text_site(site.id).unwrap();
         s.build_text_index(site, &definition, R).unwrap();
-        let mut read = vec![];
-        let mut step = |s: &mut Store| {
+        let read_rows = std::cell::RefCell::new(vec![]);
+        // A maintenance turn, as a mounted space takes it.
+        let step = |s: &mut Store| {
+            if !s.text_build_turn() {
+                s.maintain_text_indexes().unwrap();
+                return false;
+            }
             let build = s.next_text_build().unwrap();
             s.advance_text_build(build, |_, row| {
-                read.push(row.id[0]);
+                read_rows.borrow_mut().push(row.id[0]);
                 Ok(())
             })
             .unwrap()
         };
-        // The numbers, their end, and the entries.
-        for _ in 0..3 {
-            assert!(!step(&mut s));
-        }
+        // Until the first entries are there.
+        while !step(&mut s) && read_rows.borrow().is_empty() {}
         let key = RelationKey {
             relation: changed,
             ..R
@@ -2223,7 +2226,7 @@ fn an_administrative_row_write_starts_a_build_over_its_collection_again() {
             )
             .unwrap();
         while !step(&mut s) {}
-        assert_eq!(read, reads, "{changed:?}");
+        assert_eq!(read_rows.take(), reads, "{changed:?}");
         assert!(published_text(&s, R.lineage).contains(&DIRECTORY_TEXT));
     }
 }
