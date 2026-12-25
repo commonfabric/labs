@@ -752,7 +752,7 @@ impl Live {
             named,
         )?;
         // An event on a branch reads no other instance.
-        if installed.branch.is_some() && capture.is_none() {
+        if installed.branch.is_some() && execution.capture.is_none() {
             return Some(current);
         }
         self.compose_projection(peer, installed, skip, current, &Trail::new(instance))
