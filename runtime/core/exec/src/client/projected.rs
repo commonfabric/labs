@@ -400,9 +400,7 @@ impl PartialEq for Basis {
             && *space_members == new.space_members
             && *access == new.access
             && *bindings == new.bindings
-            // The order of patterns is also what sorts them. A second function
-            // for their equality would add about a kilobyte to the module.
-            && floors.cmp(&new.floors).is_eq()
+            && *floors == new.floors
             && *targets == new.targets
             && *inputs == new.inputs
             && *children == new.children
