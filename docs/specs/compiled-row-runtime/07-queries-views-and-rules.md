@@ -845,11 +845,13 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   not a failure: the rule waits for it. Where a change of another space asked
   for the evaluation, a space that the rule or its handler reads and that is
   occupied with other work is not a failure either. The rule is evaluated again
-  once that space is free. If the changed space has by then a later change that
-  asks for the same evaluation, the earlier one no longer sends an event that
-  has the principal of a person. It is as if the later change had come before
-  the evaluation began: the next evaluation that somebody who may write causes
-  sends what is due, for that person (VIEW-90). An event of a person that the
+  once that space is free. If the changed space has a later change that asks for
+  the same evaluation by the time the rule runs, the earlier one no longer sends
+  an event that has the principal of a person. It is as if the later change had
+  come before the evaluation began: the next evaluation that somebody who may
+  write causes sends what is due, for that person (VIEW-90). So where the later
+  change is by somebody who may not write in the space of the rule, the event
+  waits for the next change by a person who may. An event of a person that the
   budget still holds back (VIEW-69) is refused then. A rule that still has to
   read the changed space waits too while that space is sealed for a move. If
   that space leaves the server, the next evaluation with another cause sends
@@ -897,7 +899,12 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
 - **VIEW-70.** An event carries the number of rule firings between it and
   the gesture, response, or schedule that started the chain. The engine
   sets that number when it creates the firing, and no caller supplies it. A
-  firing past a stated limit is refused and recorded.
+  firing past a stated limit is refused and recorded. A change that wakes a
+  rule in another space passes its number on, so a chain through several
+  spaces has the same limit. An evaluation reads the last state of every space
+  that it watches. If changes of other spaces wait, it counts from the least
+  number among the change it runs for, the earlier ones of the same space that
+  this change replaced, and those that arrived after it.
 - **VIEW-71.** A rule with a schedule records the time it is next due. When
   its space parks, that time and the spaces its trigger watches are written
   to the directory of parked spaces (STORE-60), so the rule fires in a space

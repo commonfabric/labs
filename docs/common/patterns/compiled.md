@@ -48,6 +48,9 @@ Sorting stored rows requires a comparator.
 in a handler or in a function at module scope, on an array that this code made
 itself
 ([Work with local arrays and records](#work-with-local-arrays-and-records)).
+A handler changes a list of the state by its name: `s.rows.push(row)` adds a
+row, and `s.tags = [...s.tags, tag]` replaces a list of plain values. A function
+that adds rows is declared in the handler.
 
 If a function that computes a displayed value throws, that value shows nothing
 and the rest of the view stays. Use `isUnavailable` to show something in its
@@ -286,7 +289,10 @@ the earlier version. A new list is no problem, because it gets a table of its
 own.
 
 If you remove the created pattern from the source, its instances stay too. The
-pages that refer to them still show them.
+pages that refer to them still show them. If the server cannot load the version
+of an instance that a page draws, only the place of that instance is unavailable,
+and the rest of the page stays. If the page reads an exported value of such an
+instance, ask `isUnavailable` first.
 
 ```tsx
 // Shown as a compiled pattern.
@@ -2560,5 +2566,10 @@ for revision guards and examples.
 
 An entry with `interface:` in its name is what the pattern declares of another
 one, such as the type in `InstanceRef<Board>`. The rest of the name changes with
-that type. Pass `--rename` for these entries, because an existing connection has
-their ID. After `--retire`, the save is refused while an instance is connected.
+that type. If an update changes one such entry, it keeps its ID and there is
+nothing to confirm. If it changes several at once, confirm which new entry
+continues which earlier one with `--rename exports:OLD=NEW`. That can happen with
+one type too, because the entry of a type also changes with each such type inside
+it. The entries of the type's verbs and policies follow by their names, so a verb
+with a new name gets a new ID. An existing connection has the ID of the type, so
+after `--retire` the save is refused while an instance is connected.
