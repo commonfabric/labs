@@ -1209,14 +1209,9 @@ impl<'a> Pair<'a> {
             }
         }
         self.argument_names(verb_arguments, &b.verb_arguments);
-        for (_, x, y) in self.both(
-            Kind::Interface,
-            "argument names",
-            |id| id.0,
-            member_arguments,
-            &b.member_arguments,
-        ) {
-            self.argument_names(x, y);
+        let none = PlanMap::new();
+        for (x, y) in zip(member_arguments, &b.member_arguments).into_values() {
+            self.argument_names(x.unwrap_or(&none), y.unwrap_or(&none));
         }
         let exported = [Kind::Interface; 2];
         self.members("sequence", sequences, &b.sequences, |id| id.0, exported);

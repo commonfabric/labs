@@ -899,14 +899,14 @@ fn a_call_finds_the_arguments_of_its_verb_by_name() {
     let caller = naming(&["from", "to"]);
     let old = verify_plan(&caller).unwrap();
     let sent = Arguments::exported(&caller, VERB).unwrap();
-    let cases: [(&[&str], [Option<u32>; 2], bool); 4] = [
-        (&["from", "to"], [Some(0), Some(1)], true),
-        (&["amount", "from", "to"], [Some(1), Some(2)], true),
-        (&["receiver", "sender"], [None, None], false),
-        (&["from", "receiver"], [Some(0), None], false),
-    ];
-    for (names, slots, fits) in cases {
-        let called = naming(names);
+    for (names, slots) in [
+        (vec!["from", "to"], [Some(0), Some(1)]),
+        (vec!["amount", "from", "to"], [Some(1), Some(2)]),
+        (vec!["receiver", "sender"], [None, None]),
+        (vec!["from", "receiver"], [Some(0), None]),
+    ] {
+        let fits = !slots.contains(&None);
+        let called = naming(&names);
         let next = verify_plan(&called).unwrap();
         let received = Arguments::received(&called, HANDLER).unwrap();
         let found = [0, 1].map(|id| Some(sent.slot(FieldId(id), &received)?.0));

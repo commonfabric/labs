@@ -1097,8 +1097,9 @@ fn calls_references(plan: &ExecutablePlan, handler: &HandlerDef) -> bool {
 /// CALL-8. Returns the installed plan where a browser event formed under an
 /// earlier plan may run in it. The handler the event names is its retry target
 /// (STORE-15), so the event runs that handler or none: both plans must export
-/// it as the same verb, with an equal argument contract. Returns the arguments
-/// as well, under the numbers that the installed plan gives their names.
+/// it as the same verb, and the installed one must take each sent argument,
+/// found by its name where both plans state names. Returns the arguments as
+/// well, under the numbers of the installed plan.
 pub(super) fn upgraded_plan(
     live: &Live,
     peer: &Peer,
