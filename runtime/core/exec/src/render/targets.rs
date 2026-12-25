@@ -30,11 +30,10 @@ pub(crate) fn bound_text(
     let Some(declared) = world.field_labels.get(&slot) else {
         return false;
     };
-    // The presence of an optional text can carry its label alone.
     let Ok((value, label)) = content(datum, labels) else {
         return false;
     };
-    if value.label != *declared && label != *declared {
+    if !has_field_label(&value.label, &label, declared, labels) {
         return false;
     }
     let Some(stored) = world.rows.get(key).and_then(|row| row.fields.get(field)) else {
@@ -61,8 +60,23 @@ pub(crate) fn bound_text(
         return false;
     };
     matches!(*value.value, Value::Text(_))
-        && content(&projected, labels)
-            .is_ok_and(|(stored, label)| stored.value == value.value && label == *declared)
+        && content(&projected, labels).is_ok_and(|(stored, label)| {
+            stored.value == value.value && has_field_label(&stored.label, &label, declared, labels)
+        })
+}
+
+/// Whether a text is no more confidential than its field and has the integrity
+/// that the field declares. The presence of an optional text can carry the
+/// confidentiality alone, so `joined` has the labels of the wrappers as well.
+/// The author of a text adds integrity to it.
+fn has_field_label(
+    text: &TimedLabel,
+    joined: &TimedLabel,
+    declared: &TimedLabel,
+    labels: &mut LabelDictionary,
+) -> bool {
+    labels.declare(declared, joined).as_ref() == Ok(declared)
+        && labels.join_ids(text, declared).as_ref() == Ok(declared)
 }
 
 /// The value inside the wrappers of an optional one, and the label of both.
@@ -248,6 +262,45 @@ fn target_holes(node: &TemplateNode, targets: &mut PlanTable<HoleId, Target>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use commonfabric_core_kernel::{Atom, IntegrityAtom, Label};
+
+    /// CLIENT-62: the author of a text adds integrity. A wrapper with a reader
+    /// of its own says something that the field does not allow the control.
+    #[test]
+    fn a_text_has_the_label_of_its_field_unless_a_wrapper_adds_a_reader() {
+        let mut labels = LabelDictionary::new();
+        let mut label = |readers: &[&str], author: Option<&str>| {
+            let user = |name: &&str| vec![Atom::User((*name).into())];
+            let author = author.map(|name| IntegrityAtom::AuthoredBy {
+                sender: name.into(),
+                message_id: None,
+            });
+            let label = Label {
+                confidentiality: readers.iter().map(user).collect(),
+                integrity: author.into_iter().collect(),
+            };
+            labels.intern(label).unwrap()
+        };
+        let field = label(&["ada"], None);
+        let public = label(&[], None);
+        let typed = label(&[], Some("ada"));
+        let shown = label(&["ada"], Some("ada"));
+        let other = label(&["ben"], None);
+        let both = label(&["ada", "ben"], None);
+        for (text, joined, expected) in [
+            (&field, &field, true),
+            (&typed, &field, true),
+            (&shown, &shown, true),
+            (&field, &both, false),
+            (&other, &other, false),
+        ] {
+            let same = has_field_label(text, joined, &field, &mut labels);
+            assert_eq!(same, expected, "{text:?} {joined:?}");
+        }
+        // A field that asks for an author takes no text without one.
+        assert!(has_field_label(&shown, &field, &shown, &mut labels));
+        assert!(!has_field_label(&public, &field, &shown, &mut labels));
+    }
 
     #[test]
     fn values_held_by_the_shell_are_local_to_the_viewer() {
