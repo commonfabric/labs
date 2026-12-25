@@ -4,7 +4,8 @@
 use super::*;
 use crate::{exec_core, plans::verified::Declared, protocol::ReasonClass, resolve::Passed};
 use commonfabric_core_exec::space_instance::{
-    AdminError, InitialState, PrincipalId, initial_occurrence, stored_value,
+    AdminError, InitialState, PrincipalId, following::plan_lock_in, initial_occurrence,
+    stored_value,
 };
 use commonfabric_core_kernel::{Clearance, FactoredLabel, Label, MemoPosition, make_principal};
 use commonfabric_core_store::{
@@ -502,28 +503,26 @@ impl Inputs {
     ) -> Result<InitialState> {
         let identity = store.space_identity()?;
         let mut classes = LabelStore::open(store).map_err(refusal(ReasonClass::Invalid))?;
-        let roles = roles(plan, &self.bindings, Some(&classes)).ok_or_else(invalid)?;
-        // Compare authenticated role assignments after resolving all
-        // arguments, independent of their order on the wire.
-        for (&input, binding) in &self.bindings {
-            if let Source::Instance(edge) = &binding.source
-                && edge.consumer == edge.provider
-                && matches!(
-                    plan.types[plan.inputs[&input].ty.0 as usize],
-                    TypeDef::Reference {
-                        kind: RefKind::Collection { .. }
-                    }
-                )
-            {
-                let owner = store.read(|s| s.bindings(Id::from_bytes(edge.instance)))?;
-                if self::roles(plan, &owner, Some(&classes)).as_ref() != Some(&roles) {
-                    return Err(invalid());
-                }
-            }
+        let known = resolve_roles(
+            parameters(plan),
+            &self.bindings,
+            // The instance has no rows yet.
+            &Present::default(),
+            &References::new(),
+            Some(&classes),
+        );
+        if known.values().any(Option::is_none) {
+            return Err(invalid());
         }
+        let roles = people(known);
         let mut users = BTreeSet::from([did(&actor.0)]);
         users.extend(roles.values().flatten().cloned());
-        let mut shapes = Vec::new();
+        let mut kept = BTreeMap::new();
+        for (&id, def) in &plan.policies {
+            let shape = exec_core::audience(&lasting(def), &did(&actor.0), &roles);
+            kept.insert(id, shape.map_err(|_| invalid())?);
+        }
+        let mut shapes: Vec<_> = kept.values().cloned().collect();
         for name in users {
             for def in plan.policies.values() {
                 shapes.push(exec_core::audience(def, &name, &roles).map_err(|_| invalid())?);
@@ -538,7 +537,12 @@ impl Inputs {
             })
             .map_err(refusal(ReasonClass::Invalid))?;
         let mut policy = BrowserPolicy::default();
-        bind_roles(plan, &self.bindings, &mut policy, &classes, actor).ok_or_else(invalid)?;
+        bind_roster(plan, &roles, &mut policy, &classes, actor).ok_or_else(invalid)?;
+        let mut stored = BTreeMap::new();
+        for (id, label) in kept {
+            let shape = label.try_into().map_err(|_| invalid())?;
+            stored.insert(id, classes.find_class(&shape).ok_or_else(invalid)?);
+        }
         // RULING-PENDING(IDENT-26) Collection inputs materialize as
         // rows. Preserve each declared restriction and add the floor to
         // both membership and values before their first publication.
@@ -546,7 +550,7 @@ impl Inputs {
         if let Some(floor) = &self.floor
             && !self.collections.is_empty()
         {
-            for class in policy.bindings.values().copied().chain([0]) {
+            for class in stored.values().copied().chain([0]) {
                 let shape = classes
                     .class_shape(class)
                     .and_then(bindings::portable)
@@ -560,6 +564,7 @@ impl Inputs {
             }
         }
         let stamp = |id| raised.get(&id).copied().unwrap_or(id);
+        let declared = |id: PolicyId| stamp(stored[&id]);
         let mut rows = vec![];
         for (&relation, seeds) in &self.collections {
             let key = RelationKey {
@@ -568,7 +573,7 @@ impl Inputs {
             };
             let indexes = store.indexes(key)?;
             let rel = &plan.relations[&relation];
-            let label = stamp(rel.policies.existence.map_or(0, |p| policy.bindings[&p]));
+            let label = rel.policies.existence.map_or(stamp(0), declared);
             for (i, fields) in seeds.iter().enumerate() {
                 let mut row = initial_occurrence(
                     &identity,
@@ -581,7 +586,7 @@ impl Inputs {
                 );
                 for (&id, column) in &rel.fields {
                     if let Some(p) = column.floor.or(rel.policies.declared_floor) {
-                        row.field_labels.insert(id.0, stamp(policy.bindings[&p]));
+                        row.field_labels.insert(id.0, declared(p));
                     } else if self.floor.is_some() {
                         row.field_labels.insert(id.0, stamp(0));
                     }
@@ -603,7 +608,8 @@ impl Inputs {
         }
         let mut labels = LabelDictionary::new();
         let mut map = BTreeMap::new();
-        for &class in policy.bindings.values().chain(raised.values()) {
+        let used = policy.bindings.values().chain(stored.values());
+        for &class in used.chain(raised.values()) {
             let shape = classes
                 .class_shape(class)
                 .and_then(bindings::portable)
@@ -637,8 +643,30 @@ fn policy_parameters<'a>(
         .flat_map(|a| &a.parameters)
 }
 
+/// The part of a policy that a row keeps from its creation. Who has a role can
+/// change, and each read adds the readers that the role has then, so a clause that
+/// names a role is left out. A clause that names the person who creates the row
+/// stays whole, because a read puts its own reader in that place.
+fn lasting(policy: &PolicyDef) -> PolicyDef {
+    let mut policy = policy.clone();
+    policy.confidentiality.clauses.retain(|clause| {
+        let names = |wanted: fn(&AtomParameter) -> bool| {
+            let mut parameters = clause.alternatives.iter().flat_map(|a| &a.parameters);
+            parameters.any(wanted)
+        };
+        names(|p| matches!(p, AtomParameter::Context { .. }))
+            || !names(|p| matches!(p, AtomParameter::Input { .. }))
+    });
+    policy
+}
+
 pub(super) fn uses_principal(plan: &ExecutablePlan) -> bool {
-    parameters(plan).any(|p| {
+    plan.policies.values().any(names_reader)
+}
+
+/// Whether the readers of a policy depend on who reads.
+pub(crate) fn names_reader(policy: &PolicyDef) -> bool {
+    policy_parameters(std::iter::once(policy)).any(|p| {
         matches!(
             p,
             AtomParameter::Context {
@@ -652,25 +680,233 @@ pub(crate) fn uses_roles(plan: &ExecutablePlan) -> bool {
     parameters(plan).any(|p| matches!(p, AtomParameter::Input { .. }))
 }
 
-/// The people that each role names, or `None` where a role has nobody or not
-/// everyone may read who has it. A name can have an author, as one that a person
-/// chose in a page does.
-pub(crate) fn roles(
-    plan: &ExecutablePlan,
-    bindings: &BTreeMap<InputId, Binding>,
-    labels: Option<&LabelStore>,
-) -> Option<BTreeMap<InputId, Vec<String>>> {
-    roles_with_references(plan, bindings, &References::new(), labels)
+/// The stored value of each input that names the people of a role, with its label
+/// classes. An input without a stored value is left out and has the value of its
+/// binding. `None` stands for an input whose field is not known, and it names
+/// nobody.
+type People = BTreeMap<InputId, Option<(Value, BTreeSet<u32>)>>;
+
+/// What stored rows say now about who has the roles of an instance. A handler can
+/// change the people of a role, and the binding keeps the ones that the instance
+/// was given.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Present {
+    values: People,
+
+    /// The bindings and the stored values of the instances that lend this one a
+    /// collection.
+    lenders: Vec<(BTreeMap<InputId, Binding>, People)>,
 }
 
+impl Present {
+    /// Finds them among the rows that a branch has of `instance`. A page on a branch
+    /// does not show a collection of another instance.
+    pub fn of_rows(
+        plan: &ExecutablePlan,
+        lock: Option<&[u8]>,
+        instance: [u8; 32],
+        bindings: &BTreeMap<InputId, Binding>,
+        rows: &[ConfirmedRow],
+    ) -> Self {
+        let mut values = People::new();
+        for (input, place) in role_places(plan, lock, bindings) {
+            let Some(place) = place else {
+                values.insert(input, None);
+                continue;
+            };
+            let mut rows = rows.iter().filter(|row| row.relation == place.relation);
+            let row = rows.find(|row| row.row.owner == instance);
+            if let Some(found) = row.and_then(|row| stored_people(&row.row, place.field)) {
+                values.insert(input, Some(found));
+            }
+        }
+        Self {
+            values,
+            lenders: vec![],
+        }
+    }
+
+    /// Reads them from the store. `lenders` are the instances that lend this one a
+    /// collection, and they have the same pattern.
+    pub fn stored(
+        snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
+        plan: &ExecutablePlan,
+        lock: Option<&[u8]>,
+        instance: Id,
+        bindings: &BTreeMap<InputId, Binding>,
+        lenders: &BTreeSet<Id>,
+    ) -> commonfabric_core_store::binding::Result<Self> {
+        let mut present = Self {
+            values: people_in(snapshot, plan, lock, instance, bindings)?,
+            lenders: vec![],
+        };
+        for &lender in lenders {
+            let bindings = snapshot.bindings(lender)?;
+            let values = people_in(snapshot, plan, lock, lender, &bindings)?;
+            present.lenders.push((bindings, values));
+        }
+        Ok(present)
+    }
+}
+
+/// Reads the stored values of one instance.
+fn people_in(
+    snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
+    plan: &ExecutablePlan,
+    lock: Option<&[u8]>,
+    instance: Id,
+    bindings: &BTreeMap<InputId, Binding>,
+) -> commonfabric_core_store::binding::Result<People> {
+    let mut values = People::new();
+    let relations = snapshot.relations();
+    for (input, place) in role_places(plan, lock, bindings) {
+        let Some(place) = place else {
+            values.insert(input, None);
+            continue;
+        };
+        let key = RelationKey {
+            lineage: plan.header.lineage,
+            relation: place.relation,
+        };
+        // A release can introduce a relation before it has any rows.
+        if !relations.contains(&key) {
+            continue;
+        }
+        // An instance has one shared row of a relation that holds inputs.
+        let rows = snapshot.collection_ids(key, instance.as_bytes())?;
+        let row = rows.first().map(|id| snapshot.get(key, id)).transpose()?;
+        let row = row.flatten().map(commonfabric_core_store::image::Row::from);
+        if let Some(found) = row.and_then(|row| stored_people(&row, place.field)) {
+            values.insert(input, Some(found));
+        }
+    }
+    Ok(values)
+}
+
+/// The value of a field, with every label class that it has in its row.
+fn stored_people(
+    row: &commonfabric_core_store::image::Row,
+    FieldId(field): FieldId,
+) -> Option<(Value, BTreeSet<u32>)> {
+    let value = row.fields.get(&field)?.clone();
+    let own = row.field_labels.get(&field).copied();
+    let own = own.unwrap_or(row.labels.derived);
+    let (declared, existence) = (row.labels.declared, row.labels.existence);
+    let classes = [own, declared, existence, row.labels.link];
+    Some((value, classes.into()))
+}
+
+/// The instances of the same pattern that lend this one a collection. What a role
+/// protects here is for the people whom the role has in all of them.
+pub(crate) fn lenders(
+    plan: &ExecutablePlan,
+    bindings: &BTreeMap<InputId, Binding>,
+) -> BTreeSet<Id> {
+    let collection = |input: &InputId| {
+        plan.inputs.get(input).is_some_and(|def| {
+            matches!(
+                plan.types[def.ty.0 as usize],
+                TypeDef::Reference {
+                    kind: RefKind::Collection { .. }
+                }
+            )
+        })
+    };
+    let lender = |(input, binding): (&InputId, &Binding)| match &binding.source {
+        Source::Instance(edge) if edge.consumer == edge.provider && collection(input) => {
+            Some(Id::from_bytes(edge.instance))
+        }
+        _ => None,
+    };
+    if !uses_roles(plan) {
+        return BTreeSet::new();
+    }
+    bindings.iter().filter_map(lender).collect()
+}
+
+/// The stored fields of the inputs that name the people of a role, or `None` for
+/// each of them if the lock does not tell. A field that each person or session has
+/// for themselves is left out, because it says nothing about the others.
+fn role_places(
+    plan: &ExecutablePlan,
+    lock: Option<&[u8]>,
+    bindings: &BTreeMap<InputId, Binding>,
+) -> BTreeMap<InputId, Option<FieldUse>> {
+    let mut used = BTreeSet::new();
+    for parameter in parameters(plan) {
+        if let AtomParameter::Input { input } = parameter {
+            used.insert(*input);
+        }
+    }
+    if used.is_empty() {
+        return BTreeMap::new();
+    }
+    let lock = lock.and_then(|lock| PlanLock::parse(std::str::from_utf8(lock).ok()?).ok());
+    let Some(places) = lock.and_then(|lock| input_columns(plan, &lock, bindings)) else {
+        return used.into_iter().map(|input| (input, None)).collect();
+    };
+    let shared = |place: &FieldUse| {
+        plan.relations[&place.relation].scope == Scope::PerSpace
+            && !plan.interface.field_scopes.contains_key(place)
+    };
+    places
+        .into_iter()
+        .filter(|(input, place)| used.contains(input) && shared(place))
+        .map(|(input, place)| (input, Some(place)))
+        .collect()
+}
+
+/// The addresses of the rows that hold [`role_places`]. A row can have either of
+/// two, and it need not exist yet.
+pub(crate) fn role_rows(
+    plan: &ExecutablePlan,
+    lock: Option<&[u8]>,
+    bindings: &BTreeMap<InputId, Binding>,
+    instance: [u8; 32],
+    identity: &SpaceIdentity,
+) -> Vec<(RelationId, [u8; 32])> {
+    let owner = Id::from_bytes(instance);
+    let places = role_places(plan, lock, bindings).into_values();
+    places
+        .flatten()
+        .flat_map(|FieldUse { relation, .. }| {
+            let state =
+                exec_core::install::space_state(identity, owner, plan.header.lineage, relation);
+            [client::session_key(instance, relation, 0).id, state]
+                .map(|id| (relation, *id.as_bytes()))
+        })
+        .collect()
+}
+
+/// The people that each role names. There are none if not everyone may read who
+/// has the role, so nobody reads what it protects. A name can have an author, as
+/// one that a person chose in a page does.
 pub(crate) fn roles_with_references(
     plan: &ExecutablePlan,
     bindings: &BTreeMap<InputId, Binding>,
+    present: &Present,
     references: &References,
     labels: Option<&LabelStore>,
-) -> Option<BTreeMap<InputId, Vec<String>>> {
-    resolve_roles(parameters(plan), bindings, references, labels)
+) -> BTreeMap<InputId, Vec<String>> {
+    people(resolve_roles(
+        parameters(plan),
+        bindings,
+        present,
+        references,
+        labels,
+    ))
 }
+
+/// Who may read what each role protects.
+pub(crate) fn people(roles: Roles) -> BTreeMap<InputId, Vec<String>> {
+    let people = |(role, people): (_, Option<_>)| (role, people.unwrap_or_default());
+    roles.into_iter().map(people).collect()
+}
+
+/// The people of each role. A role has `None` if it is not bound, if it has
+/// expired, or if not everyone may read who has it. An instance that shows a
+/// collection of another one has the people whom the role has in both.
+pub(crate) type Roles = BTreeMap<InputId, Option<Vec<String>>>;
 
 /// The policies that a plan declares for the values of one of its inputs: for
 /// the existence of the row, for all of its fields and for this one.
@@ -719,75 +955,96 @@ pub(crate) fn current(policies: &[&PolicyDef], references: &References, time: u6
     })
 }
 
-/// The members of the roles that these policies use. None if a role is not bound,
-/// has expired or has no members at this snapshot, or if not everyone may know them.
+/// The members at this snapshot of the roles that these policies use.
 /// `plan` returns the plan of an instance that supplies one, as in [`reference`].
 pub(crate) fn policy_roles(
     snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
     labels: &mut LabelStore,
     policies: &[&PolicyDef],
     bindings: &BTreeMap<InputId, Binding>,
+    present: &Present,
     plan: impl Fn(PlanHash) -> commonfabric_core_store::binding::Result<Option<Declared>>,
-) -> commonfabric_core_store::binding::Result<Option<BTreeMap<InputId, Vec<String>>>> {
+) -> commonfabric_core_store::binding::Result<Roles> {
     let used = || policy_parameters(policies.iter().copied());
     let mut references = References::new();
     for parameter in used() {
         let AtomParameter::Input { input } = parameter else {
             continue;
         };
-        let Some(binding) = bindings.get(input) else {
-            return Ok(None);
-        };
-        if let Some(role) = reference(snapshot, labels, binding, &plan, |_| true)? {
+        if let Some(binding) = bindings.get(input)
+            && let Some(role) = reference(snapshot, labels, binding, &plan, |_| true)?
+        {
             references.insert(*input, role);
         }
     }
-    if !current(policies, &references, crate::lifecycle::now() / 1000) {
-        return Ok(None);
-    }
+    let now = (crate::lifecycle::now() / 1000) as i64;
+    references.retain(|_, role| role.expiry.is_none_or(|end| end >= now));
     let labels = Some(&*labels);
-    Ok(resolve_roles(used(), bindings, &references, labels))
+    Ok(resolve_roles(
+        used(),
+        bindings,
+        present,
+        &references,
+        labels,
+    ))
 }
 
 fn resolve_roles<'a>(
     parameters: impl Iterator<Item = &'a AtomParameter>,
     bindings: &BTreeMap<InputId, Binding>,
+    present: &Present,
     references: &References,
     labels: Option<&LabelStore>,
-) -> Option<BTreeMap<InputId, Vec<String>>> {
-    let mut roles = BTreeMap::new();
+) -> Roles {
+    let none = References::new();
+    let people = |input: &InputId| {
+        let mut people = role_people(input, bindings, &present.values, references, labels)?;
+        for (bindings, values) in &present.lenders {
+            let theirs = role_people(input, bindings, values, &none, labels)?;
+            people.retain(|name| theirs.contains(name));
+        }
+        Some(people)
+    };
+    let roles = parameters.filter_map(|parameter| match parameter {
+        AtomParameter::Input { input } => Some((*input, people(input))),
+        _ => None,
+    });
+    roles.collect()
+}
+
+/// The people that a role has in one instance.
+fn role_people(
+    input: &InputId,
+    bindings: &BTreeMap<InputId, Binding>,
+    present: &People,
+    references: &References,
+    labels: Option<&LabelStore>,
+) -> Option<Vec<String>> {
     let public = |class| labels.map_or(class == 0, |labels| labels.is_public(class));
     let principal = |v: &Value| {
         commonfabric_core_exec::space_instance::binding_principal(v).map(|did| did.to_string())
     };
-    for p in parameters {
-        let AtomParameter::Input { input } = p else {
-            continue;
-        };
-        let value = match &bindings.get(input)?.source {
-            Source::Value(v) if public(v.label) => &v.value,
-            Source::Reference(_) => {
-                let reference = references.get(input)?;
-                if !reference.is_public() {
-                    return None;
-                }
-                &reference.value
+    let bound = bindings.get(input).map(|binding| &binding.source);
+    let value = match (bound, present.get(input)) {
+        (Some(Source::Reference(_)), _) => {
+            let reference = references.get(input)?;
+            if !reference.is_public() {
+                return None;
             }
-            _ => return None,
-        };
-        let names = match value {
-            // An empty roster is a valid binding, but the instance has no
-            // resolvable audience until the role has a member again.
-            Value::Array(items) if items.is_empty() => return None,
-            Value::Array(items) => items
-                .iter()
-                .map(|v| principal(v.as_ref()?))
-                .collect::<Option<Vec<_>>>()?,
-            v => vec![principal(v)?],
-        };
-        roles.insert(*input, names);
+            &reference.value
+        }
+        (Some(Source::Value(_)) | None, Some(Some((value, classes))))
+            if classes.iter().all(|&class| public(class)) =>
+        {
+            value
+        }
+        (Some(Source::Value(v)), None) if public(v.label) => &v.value,
+        _ => return None,
+    };
+    match value {
+        Value::Array(items) => items.iter().map(|v| principal(v.as_ref()?)).collect(),
+        v => Some(vec![principal(v)?]),
     }
-    Some(roles)
 }
 
 pub(crate) type References = BTreeMap<InputId, Reference>;
@@ -804,7 +1061,10 @@ pub(crate) struct Reference {
 
     /// What the provider's plan declares, and who has the roles that it names.
     rules: Vec<PolicyDef>,
-    roles: BTreeMap<InputId, Vec<String>>,
+    pub roles: BTreeMap<InputId, Vec<String>>,
+
+    /// The addresses of the provider's rows that say who has these roles.
+    pub role_rows: Vec<[u8; 32]>,
 
     /// The evidence that the field's type requires, and what the value has.
     required: Option<IntegrityExpr>,
@@ -912,10 +1172,18 @@ pub(crate) fn reference(
         return Ok(None);
     };
     let names_role = |p: &AtomParameter| matches!(p, AtomParameter::Input { .. });
-    let bindings = if policy_parameters(rules.iter()).any(names_role) {
-        snapshot.bindings(source)?
+    let (bindings, present, role_rows) = if policy_parameters(rules.iter()).any(names_role) {
+        let bindings = snapshot.bindings(source)?;
+        let lock = plan_lock_in(snapshot, src.plan)?;
+        let lock = lock.as_deref();
+        // The row belongs to the source, so the people of the source count.
+        let present = Present::stored(snapshot, &plan, lock, source, &bindings, &BTreeSet::new())?;
+        let identity = snapshot.space_identity()?;
+        let rows = role_rows(&plan, lock, &bindings, edge.instance, &identity);
+        let rows = rows.into_iter().map(|(_, id)| id).collect();
+        (bindings, present, rows)
     } else {
-        BTreeMap::new()
+        Default::default()
     };
     let instance = snapshot.instance_label(source)?.unwrap_or(0);
     Ok((|| {
@@ -958,13 +1226,15 @@ pub(crate) fn reference(
         Some(Reference {
             value: value.clone(),
             stored: label,
-            roles: resolve_roles(
+            roles: people(resolve_roles(
                 policy_parameters(rules.iter()),
                 &bindings,
+                &present,
                 &References::new(),
                 Some(labels),
-            )?,
+            )),
             rules,
+            role_rows,
             required,
             evidence: evidence.try_into().ok()?,
             position: labels.position(),
@@ -1008,17 +1278,6 @@ pub(crate) fn readable(
         .then_some(())
 }
 
-pub(super) fn bind_roles(
-    plan: &ExecutablePlan,
-    bindings: &BTreeMap<InputId, Binding>,
-    policy: &mut BrowserPolicy,
-    store: &LabelStore,
-    actor: PrincipalId,
-) -> Option<()> {
-    let roles = roles(plan, bindings, Some(store))?;
-    bind_roster(plan, &roles, policy, store, actor)
-}
-
 pub(crate) fn bind_roster(
     plan: &ExecutablePlan,
     roles: &BTreeMap<InputId, Vec<String>>,
@@ -1039,13 +1298,13 @@ pub(crate) fn bind_roster(
     Some(())
 }
 
-/// Checks the source and role assignments before lending a collection.
+/// Finds the instance that lends a collection, and checks that it may.
+/// [`Present::stored`] finds who may read what a role protects in it.
 pub(crate) fn collection_owner(
     snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
     plan: &ExecutablePlan,
     relation: RelationId,
     bindings: &mut BTreeMap<InputId, Binding>,
-    labels: Option<&LabelStore>,
     live: impl Fn(Id) -> bool,
 ) -> commonfabric_core_store::binding::Result<Option<[u8; 32]>> {
     let def = &plan.relations[&relation];
@@ -1063,17 +1322,13 @@ pub(crate) fn collection_owner(
                 ));
             };
             let source = Id::from_bytes(edge.instance);
-            if edge.consumer == edge.provider {
-                let owner = snapshot.bindings(source)?;
-                if snapshot.instance_label(source)?.unwrap_or(0) != 0
-                    || owner.contains_key(&input)
-                    || inputs::roles(plan, &owner, labels)
-                        .is_none_or(|roles| Some(roles) != inputs::roles(plan, bindings, labels))
-                {
-                    return Err(commonfabric_core_store::binding::Error::Format(
-                        "Changed collection authority",
-                    ));
-                }
+            if edge.consumer == edge.provider
+                && (snapshot.instance_label(source)?.unwrap_or(0) != 0
+                    || snapshot.bindings(source)?.contains_key(&input))
+            {
+                return Err(commonfabric_core_store::binding::Error::Format(
+                    "Changed collection authority",
+                ));
             }
             if edge.interface != row_type.0
                 || edge.label != 0
@@ -1531,6 +1786,7 @@ mod tests {
             stored: Default::default(),
             rules: vec![],
             roles: BTreeMap::new(),
+            role_rows: vec![],
             required: None,
             evidence: Default::default(),
             position: Default::default(),
@@ -1539,6 +1795,64 @@ mod tests {
         let references = References::from([(role, ends)]);
         for (input, time, expected) in [(role, 100, true), (role, 101, false), (other, 101, true)] {
             assert_eq!(current(&[&uses(input)], &references, time), expected);
+        }
+    }
+
+    /// A stored list counts before the one of the binding. A role has only people
+    /// whom every instance that lends a collection has too, and nobody if it is not
+    /// known where the list is stored.
+    #[test]
+    fn a_role_has_the_people_of_the_stored_lists() {
+        use commonfabric_core_store::instances::Labeled;
+        let role = InputId(1);
+        let person = |n: u8| did(&[n; 32]);
+        let list = |people: &[u8]| {
+            let people = people
+                .iter()
+                .map(|&n| Some(Value::Text(person(n).into_bytes())));
+            Value::Array(people.collect())
+        };
+        let bound = |people: &[u8]| {
+            let (label, value) = (0, list(people));
+            let binding = Binding {
+                source: Source::Value(Labeled { label, value }),
+                fields: BTreeMap::new(),
+                allow_skip: false,
+            };
+            BTreeMap::from([(role, binding)])
+        };
+        let stored = |people: &[u8]| {
+            let found = Some((list(people), BTreeSet::from([0])));
+            People::from([(role, found)])
+        };
+        let private = Some((list(&[1]), BTreeSet::from([0, 7])));
+        let (private, unknown) = ([(role, private)].into(), [(role, None)].into());
+        let none = People::new();
+        let cases = [
+            (none.clone(), vec![], Some(vec![1, 2])),
+            (stored(&[3, 2]), vec![], Some(vec![3, 2])),
+            (stored(&[]), vec![], Some(vec![])),
+            (private, vec![], None),
+            (unknown, vec![], None),
+            (
+                none.clone(),
+                vec![(bound(&[2, 3]), none.clone())],
+                Some(vec![2]),
+            ),
+            (
+                none.clone(),
+                vec![(bound(&[1]), stored(&[4, 2]))],
+                Some(vec![2]),
+            ),
+            (none.clone(), vec![(BTreeMap::new(), none.clone())], None),
+        ];
+        for (n, (values, lenders, expected)) in cases.into_iter().enumerate() {
+            let present = Present { values, lenders };
+            let parameters = [AtomParameter::Input { input: role }];
+            let none = References::new();
+            let found = resolve_roles(parameters.iter(), &bound(&[1, 2]), &present, &none, None);
+            let expected = expected.map(|people| people.into_iter().map(person).collect());
+            assert_eq!(found, Roles::from([(role, expected)]), "case {n}");
         }
     }
 }

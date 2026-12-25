@@ -16,7 +16,7 @@ use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_verify::VerifiedPlan;
 use std::{rc::Rc, sync::Arc};
 
-use super::{Execution, InstancePlan, Offer, Peer, compose::Program, cursor};
+use super::{Capture, Execution, InstancePlan, Offer, Peer, compose::Program, cursor};
 use crate::{exec_core::demand, protocol::ReasonClass};
 
 /// The rows of a root, with labels of the dictionary of the event that reads
@@ -116,7 +116,9 @@ impl Execution<'_> {
             return Ok(());
         };
         let read = |views: &[ViewId], labels: &mut LabelDictionary| {
-            live.execution().project_with(
+            let mut execution = live.execution();
+            execution.capture = Some(Capture::Member);
+            execution.project_with(
                 peer.session.principal,
                 Some(peer),
                 *root.id.as_bytes(),

@@ -2521,6 +2521,14 @@ impl Snapshot<'_> {
         retained_plan(self.db, hash)
     }
 
+    /// The identity that the names of this space's rows come from, as in
+    /// [`Store::space_identity`].
+    pub fn space_identity(&self) -> Result<commonfabric_core_ir::identity::SpaceIdentity> {
+        Ok(commonfabric_core_ir::identity::SpaceIdentity::new(
+            &self.db.identity()?.instance_id,
+        ))
+    }
+
     /// Attributes work from an auxiliary read connection to this snapshot's reader.
     pub fn add_work(&self, work: Work) {
         self.db.add_work(work);

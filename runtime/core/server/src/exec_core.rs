@@ -3398,12 +3398,13 @@ impl BrowserBindings {
         exports_changed: bool,
     ) -> HostResult<BatchDelivery> {
         let mut delivery = BatchDelivery::default();
-        self.refresh_references(
+        let instances = self.refresh_references(
             resources.sequencer.store(),
             resources.labels,
             resources.worlds,
             &report,
         )?;
+        self.register_roles(resources.sequencer, resources.labels, &instances)?;
         let root = self.root.as_ref().ok_or("Missing image")?;
         self.publication.changed(root, &report.changed);
         self.publication

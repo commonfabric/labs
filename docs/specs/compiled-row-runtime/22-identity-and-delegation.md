@@ -275,8 +275,16 @@ enum Covered<T> { All, Only(Vec<T>) }
   does not keep a person's root key in storage after the device has its
   delegation. It asks for the root key, from a passkey, a recovery phrase,
   or a key file, when it issues or revokes a delegation, and at no other
-  time. The browser shell issues a 30-day device delegation locally and
-  presents it with the device's first `open` (CONN-8). A saved delegation
+  time. The browser shell makes the device's key in the browser's key
+  store, which signs with the private key and gives it to no script. It
+  issues a 30-day device delegation locally and presents it with the
+  device's first `open` (CONN-8). The delegation covers every space and
+  verb with the `owner` role, and permits no further delegation. In a
+  browser whose key store has no ML-DSA-65, the page stores the key's seed
+  and the delegation lasts at most 7 days, also where a service issues it
+  (IDENT-27). A seed that a page has stored
+  is replaced by a key in the key store, under the same identifier, as
+  soon as the browser can hold it. A saved delegation
   that names no server is discarded, and one for another server is not used:
   the person signs in again. The root key signs
   the delegation and the personal genesis. Only the device opens a

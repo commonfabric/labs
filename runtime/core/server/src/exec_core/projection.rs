@@ -1502,6 +1502,9 @@ impl ExecSpaceCore {
             || plan.inputs.values().any(|i| i.wish.is_some())
             || !plan.interface.field_scopes.is_empty()
             || !current.controls.is_empty()
+            // The old rows would be read with the people of today, so nothing
+            // would tell the page to drop what its reader may not read any more.
+            || crate::directory::application::inputs::uses_roles(plan)
         {
             return Err("Subscription requires a fresh baseline".into());
         }

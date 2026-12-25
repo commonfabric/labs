@@ -236,7 +236,7 @@ impl PathReader<'_> {
             return Ok(None);
         };
         let class = edge.map_or(0, |(_, class, _)| class);
-        let label = self.delegate_label(store, hash, plan, input, &bindings, class)?;
+        let label = self.delegate_label(store, (id, hash), plan, input, &bindings, class)?;
         Ok(label.map(|(label, follows)| {
             let next = edge.filter(|(.., known)| *known && follows);
             (label, next.map(|(instance, ..)| instance), follows)
@@ -246,7 +246,7 @@ impl PathReader<'_> {
     fn delegate_label(
         &self,
         store: &Store,
-        hash: PlanHash,
+        (id, hash): (Identifier, PlanHash),
         plan: &ExecutablePlan,
         input: InputId,
         bindings: &BTreeMap<InputId, Binding>,
@@ -256,6 +256,7 @@ impl PathReader<'_> {
             directory::application::{input_columns, inputs},
             exec_core::install::installed_lock,
         };
+        use commonfabric_core_exec::space_instance::following::plan_lock_in;
         // Only a plan with policies needs its lock, which tells the column.
         let policies = if plan.policies.is_empty() {
             vec![]
@@ -274,7 +275,9 @@ impl PathReader<'_> {
             return Ok(Some((Label::default(), true)));
         }
         let mut labels = LabelStore::open(store)?;
+        let executable = plan;
         let roles = store.read(|s| {
+            let lock = plan_lock_in(s, hash)?;
             let plan = |hash| {
                 let bytes = s.plan_bytes(hash)?;
                 Ok(bytes.and_then(|bytes| match self.plans {
@@ -282,9 +285,13 @@ impl PathReader<'_> {
                     None => declared(hash, &bytes),
                 }))
             };
-            inputs::policy_roles(s, &mut labels, &policies, bindings, plan)
+            let saved = lock.as_deref();
+            let id = Id::from_bytes(id);
+            let lenders = inputs::lenders(executable, bindings);
+            let present = inputs::Present::stored(s, executable, saved, id, bindings, &lenders)?;
+            inputs::policy_roles(s, &mut labels, &policies, bindings, &present, plan)
         })?;
-        Ok(roles.and_then(|roles| self.input_label(&policies, &roles, class, &labels)))
+        Ok(self.input_label(&policies, &inputs::people(roles), class, &labels))
     }
 }
 

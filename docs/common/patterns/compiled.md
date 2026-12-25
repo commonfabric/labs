@@ -48,6 +48,9 @@ Sorting stored rows requires a comparator.
 in a handler or in a function at module scope, on an array that this code made
 itself
 ([Work with local arrays and records](#work-with-local-arrays-and-records)).
+A handler changes a list of the state by its name: `s.rows.push(row)` adds a
+row, and `s.tags = [...s.tags, tag]` replaces a list of plain values. A function
+that adds rows is declared in the handler.
 
 If a function that computes a displayed value throws, that value shows nothing
 and the rest of the view stays. Use `isUnavailable` to show something in its
@@ -286,7 +289,10 @@ the earlier version. A new list is no problem, because it gets a table of its
 own.
 
 If you remove the created pattern from the source, its instances stay too. The
-pages that refer to them still show them.
+pages that refer to them still show them. If the server cannot load the version
+of an instance that a page draws, only the place of that instance is unavailable,
+and the rest of the page stays. If the page reads an exported value of such an
+instance, ask `isUnavailable` first.
 
 ```tsx
 // Shown as a compiled pattern.
@@ -378,8 +384,8 @@ A new instance starts with public data only:
   text. Leave the collection out, and add the rows through a verb of the new
   instance in a later event.
 - An input that names the readers of the new instance, as `UserRole<"owner">`
-  uses it, must name at least one person. Otherwise the event is refused with
-  `invalid`.
+  uses it, can name nobody. Nobody then reads what the role protects, also not
+  the person who made the instance.
 - A web address that a person typed opens as an outside link only from a field
   that their event wrote, or from a row that it added with `push`. An address in
   an argument or a first row does not open.
@@ -1460,11 +1466,42 @@ For an audience supplied as a principal or roster input named `participants`,
 use `Confidential<string, readonly [UserRole<"participants">]>`.
 Each listed principal can satisfy that clause. Everyone must be able to read who
 is listed, but it does not matter who chose the names. Use `AnyOf` for
-alternatives across several inputs. In a composed instance a committed change to
-the bound `participants: Principal[]` field changes the audience on the next
-snapshot. Restrict who can edit that field. A list inside an unrelated row
-cannot supply this binding. To manage access to a whole room, use a separate
+alternatives across several inputs. The audience is whoever the stored field
+`participants: Principal[]` names now. When a handler of the pattern changes that
+field, open pages follow: they lose the value or get it. An event that changes
+the field is itself decided by the people from before it, so nobody joins and
+sends something for the new audience in one press. Restrict who can edit that
+field. A list inside an unrelated row cannot supply this binding, and the input
+cannot be linked to such a list. To manage access to a whole room, use a separate
 space and change its membership.
+
+A list with nobody in it means that nobody reads the value yet, and so does a
+list that not everyone may read. The rest of the instance works as usual. A
+person who may write the field can also write it then, although they cannot read
+it afterward. Whoever comes into the list later reads what was written before.
+
+An instance can show a list that belongs to another instance of the same pattern.
+Each role then has the people who have it in both instances.
+
+Take somebody off the list, and they no longer read a field that names the role
+alone. That does not hold for every value. A value can keep the people whom a
+role had when the value was written. That happens to an event argument that
+declares readers itself, to what a handler copies or computes from a protected
+field, and to a row that a new instance gets if one clause names both the role
+and `CurrentPrincipal`. Such a value does not open to somebody who comes into the
+list later. If its field also names `CurrentPrincipal` in the same clause, as in
+"the person who writes it or a baker", **somebody who has left the list still
+reads it**. This is a known fault, SIDE-323.
+
+To end somebody's access, store the value in a field whose readers are the role
+alone, `Confidential<string, readonly [UserRole<"participants">]>`, or use a
+separate space and take the person out of it. Neither takes back what they have
+already received. An event argument that only the people of a role may read is
+refused if its sender is not one of them.
+
+An instance that names a role needs a value for that input when it is made. Pass
+an empty list, also if the input has a default.
+
 Test removal from the audience as well as admission. A view filter alone
 cannot enforce confidentiality.
 
@@ -2534,5 +2571,10 @@ for revision guards and examples.
 
 An entry with `interface:` in its name is what the pattern declares of another
 one, such as the type in `InstanceRef<Board>`. The rest of the name changes with
-that type. Pass `--rename` for these entries, because an existing connection has
-their ID. After `--retire`, the save is refused while an instance is connected.
+that type. If an update changes one such entry, it keeps its ID and there is
+nothing to confirm. If it changes several at once, confirm which new entry
+continues which earlier one with `--rename exports:OLD=NEW`. That can happen with
+one type too, because the entry of a type also changes with each such type inside
+it. The entries of the type's verbs and policies follow by their names, so a verb
+with a new name gets a new ID. An existing connection has the ID of the type, so
+after `--retire` the save is refused while an instance is connected.
