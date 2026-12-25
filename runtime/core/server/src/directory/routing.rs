@@ -6,7 +6,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -204,16 +204,21 @@ impl Drop for Peer {
 }
 
 /// A queued event that its session has to send again, because it was answered
-/// `busy` in its turn.
+/// `busy`.
 struct Repeat {
     event: Vec<u8>,
+    /// The event's place among those of the space's queue. Earlier ones that
+    /// still wait there go on. Zero if none can.
+    order: u64,
     /// When the session's later events stop waiting for it.
     until: std::time::Instant,
 }
 
 impl Repeat {
     /// Bounds the wait for a client that does not send the event again.
-    const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+    /// A test sends the event again at its own pace.
+    const WAIT: std::time::Duration =
+        std::time::Duration::from_secs(if cfg!(test) { 60 } else { 5 });
 }
 
 #[derive(Default)]
@@ -586,32 +591,46 @@ impl Peer {
     /// Makes the later events of this session in `space` wait until it sends
     /// `event` again, so that they keep their order (SERVER-21). An event that
     /// did not come from the queue does not return through it.
-    fn await_repeat(&self, admission: &Admission, space: SpaceId, event: &[u8]) {
-        if admission.aside.is_none() {
-            return;
+    pub(super) fn await_repeat(&self, admission: &Admission, space: SpaceId, event: &[u8]) {
+        if admission.aside.is_some() {
+            self.await_repeat_at(space, event, 0);
         }
+    }
+
+    /// Makes the events after place `order` wait until `event` comes again. If
+    /// they wait for an earlier event already, it stays that one. An event that
+    /// came again and has to wait once more keeps its first place.
+    fn await_repeat_at(&self, space: SpaceId, event: &[u8], mut order: u64) {
         let now = std::time::Instant::now();
         let mut repeats = self.repeats.lock().unwrap();
         repeats.retain(|_, repeat| now < repeat.until);
-        repeats.insert(
-            space,
-            Repeat {
-                event: event.to_vec(),
-                until: now + Repeat::WAIT,
-            },
-        );
+        if let Some(repeat) = repeats.get(&space) {
+            if repeat.event == event {
+                order = order.min(repeat.order);
+            } else if repeat.order < order {
+                return;
+            }
+        }
+        let repeat = Repeat {
+            event: event.to_vec(),
+            order,
+            until: now + Repeat::WAIT,
+        };
+        repeats.insert(space, repeat);
     }
 
-    /// Whether `event` has to wait for an earlier event of this session.
-    fn awaits_repeat(&self, space: SpaceId, event: &[u8]) -> bool {
+    /// Whether `event` at place `order` has to wait for an earlier event of
+    /// this session.
+    fn awaits_repeat(&self, space: SpaceId, event: &[u8], order: u64) -> bool {
         let mut repeats = self.repeats.lock().unwrap();
-        let waits = repeats.get(&space).is_some_and(|repeat| {
-            repeat.event != event && std::time::Instant::now() < repeat.until
-        });
-        if !waits {
+        let Some(repeat) = repeats.get(&space) else {
+            return false;
+        };
+        if repeat.event == event || std::time::Instant::now() >= repeat.until {
             repeats.remove(&space);
+            return false;
         }
-        waits
+        repeat.order < order
     }
 
     /// Answers a post-commit gate refusal without acknowledging `Committed`:
@@ -1505,7 +1524,38 @@ struct Waiting {
     extensions: Options,
     done: tokio::sync::oneshot::Sender<HostResult<()>>,
     bytes: usize,
+    /// Rises with each event that joins a queue.
+    order: u64,
     fetches: Fetches,
+    /// How often this event has waited for a copy of the space's log.
+    log_waits: usize,
+}
+
+/// What an event waits for without holding its space's turn.
+enum Aside {
+    /// Images of instances on other servers.
+    Images(super::remote::Missing),
+    /// The end of a copy of the log, and whether it left almost nothing. A copy
+    /// that panics drops the sender.
+    Log(tokio::sync::oneshot::Receiver<bool>),
+}
+
+/// How the wait of an event outside its space's turn ended.
+enum Resume {
+    Again,
+    /// Almost nothing of the log is left, so the event copies it in its turn.
+    LogCopied,
+    /// Its images did not arrive in time. It ends unsettled.
+    Late,
+}
+
+/// What a turn does with a space's queue.
+enum Next {
+    Batch(Vec<Waiting>),
+    /// The event waits outside the turn until the log is copied.
+    Aside(Box<Waiting>),
+    /// The first event has waited often enough. The turn copies the rest.
+    EmptyLog,
 }
 
 #[derive(Default)]
@@ -1515,8 +1565,9 @@ pub(super) struct Pending {
     in_flight: usize,
     /// Whether a task drains the queue.
     running: bool,
-    /// The sessions whose first event waits for a remote image. The rest of
-    /// each queue waits behind that event, so the session's order holds.
+    /// The sessions whose first event waits for a remote image or for a copy of
+    /// the log. The rest of each queue waits behind that event, so the session's
+    /// order holds.
     aside: BTreeMap<SpaceId, std::collections::VecDeque<Waiting>>,
     aside_bytes: usize,
 }
@@ -1546,7 +1597,7 @@ impl Fetches {
 }
 
 /// An event that settled nothing because it lacks remote images.
-struct SetAside {
+pub(super) struct SetAside {
     request: Request,
     extensions: Options,
     /// Counts the event against its sender's share of the queue.
@@ -1555,12 +1606,22 @@ struct SetAside {
 }
 
 impl Pending {
+    /// The batches of an import are larger than this and what people cause by
+    /// hand is mostly smaller. How much an event writes is known only after it
+    /// ran.
+    const LARGE: usize = 32 * 1024;
+    /// The copy that is running can leave out the last large commit, and the
+    /// next one leaves out what others save meanwhile. A third leaves so
+    /// little that the event copies the rest in its turn.
+    const MAX_LOG_WAITS: usize = 3;
     const MAX_ASIDE_PER_SESSION: usize = 8;
     const MAX_ASIDE: usize = 64;
 
     /// Holds `item` behind the event its session waits for, without its
-    /// permit, so that the space can be sealed. Returns it if no room is left.
-    fn hold(&mut self, mut item: Waiting) -> Option<Waiting> {
+    /// permit, so that the space can be sealed. Returns it to be answered
+    /// `busy` if no room is left. The session's later events are then returned
+    /// too, until it sends this one again (SERVER-21).
+    fn hold(&mut self, space: SpaceId, mut item: Waiting) -> Option<Waiting> {
         let session = self.aside.get(&item.peer.id).map_or(0, |held| held.len());
         if session >= Self::MAX_ASIDE_PER_SESSION
             || self.aside.values().map(|held| held.len()).sum::<usize>() >= Self::MAX_ASIDE
@@ -1571,6 +1632,12 @@ impl Pending {
                     .max_queue_bytes
                     .saturating_sub(self.aside_bytes)
         {
+            let event = &item.event().client_event_id;
+            item.peer.await_repeat_at(space, event, item.order);
+            return Some(item);
+        }
+        let event = &item.event().client_event_id;
+        if item.peer.awaits_repeat(space, event, item.order) {
             return Some(item);
         }
         item.permit = None;
@@ -1776,15 +1843,19 @@ impl Shared {
         let Request::View(ClientMessage::Event(m), _) = &request else {
             unreachable!()
         };
+        // Zero is before every place.
+        static ORDER: AtomicU64 = AtomicU64::new(1);
         let id: SpaceId = m.space.as_slice().try_into()?;
         let (done, wait) = tokio::sync::oneshot::channel();
         {
             let mut pending = self.pending.lock().unwrap();
             let lane = pending.entry(id).or_default();
+            let order = ORDER.fetch_add(1, Ordering::Relaxed);
             let Some(bytes) = lane.charge(&peer, m) else {
                 if lane.idle() {
                     pending.remove(&id);
                 }
+                peer.await_repeat_at(id, &m.client_event_id, order);
                 peer.defer(&request);
                 return Ok(());
             };
@@ -1796,12 +1867,13 @@ impl Shared {
                 extensions,
                 done,
                 bytes,
+                order,
                 fetches: Fetches::default(),
+                log_waits: 0,
             };
             if lane.aside.contains_key(&item.peer.id) {
-                if let Some(item) = lane.hold(item) {
-                    item.peer.defer(&item.request);
-                    return Ok(());
+                if let Some(item) = lane.hold(id, item) {
+                    item.defer();
                 }
             } else {
                 lane.bytes += bytes;
@@ -1827,25 +1899,35 @@ impl Shared {
         }
     }
 
-    /// Waits for the images `item` lacks without holding the space's turn or
-    /// a permit. Later events of its session wait behind it.
+    /// Waits for what `item` lacks without holding the space's turn or a
+    /// permit. Later events of its session wait behind it.
     fn set_aside(
         self: &Arc<Self>,
         id: SpaceId,
         mut item: Waiting,
-        missing: super::remote::Missing,
+        lacks: Aside,
         lookups: &Arc<crate::http::LookupPool>,
     ) {
-        let Some(deadline) = item.fetches.next() else {
-            item.unavailable();
-            return;
+        let deadline = match lacks {
+            Aside::Images(_) => {
+                let Some(deadline) = item.fetches.next() else {
+                    item.unavailable();
+                    return;
+                };
+                Some(deadline)
+            }
+            // The images that it has can lapse meanwhile, so it may fetch again.
+            Aside::Log(_) => {
+                item.fetches = Fetches::default();
+                None
+            }
         };
         let session = item.peer.id;
         let mut deferred = Vec::new();
         {
             let mut pending = self.pending.lock().unwrap();
             let lane = pending.get_mut(&id).unwrap();
-            if let Some(item) = lane.hold(item) {
+            if let Some(item) = lane.hold(id, item) {
                 deferred.push(item);
             } else {
                 for item in std::mem::take(&mut lane.queue) {
@@ -1854,22 +1936,40 @@ impl Shared {
                         continue;
                     }
                     lane.bytes -= item.bytes;
-                    deferred.extend(lane.hold(item));
+                    deferred.extend(lane.hold(id, item));
                 }
                 let shared = self.clone();
                 let lookups = lookups.clone();
                 self.tasks.spawn(async move {
-                    let arrived = tokio::select! {
+                    let wait = async {
+                        match lacks {
+                            Aside::Images(missing) => {
+                                shared.images(missing).await;
+                                Resume::Again
+                            }
+                            Aside::Log(copied) => match copied.await {
+                                Ok(true) => Resume::LogCopied,
+                                _ => Resume::Again,
+                            },
+                        }
+                    };
+                    let late = async {
+                        match deadline {
+                            Some(deadline) => tokio::time::sleep_until(deadline).await,
+                            None => std::future::pending().await,
+                        }
+                    };
+                    let resume = tokio::select! {
                         biased;
                         _ = shared.stop.cancelled() => {
                             let mut pending = shared.pending.lock().unwrap();
                             pending.get_mut(&id).map(|lane| lane.unhold(session));
                             return;
                         }
-                        () = shared.images(missing) => true,
-                        () = tokio::time::sleep_until(deadline) => false,
+                        resume = wait => resume,
+                        () = late => Resume::Late,
                     };
-                    shared.resume_aside(id, session, arrived, &lookups);
+                    shared.resume_aside(id, session, resume, &lookups);
                 });
             }
         }
@@ -1893,12 +1993,12 @@ impl Shared {
     }
 
     /// Queues a session's events again, ahead of the others and each under a
-    /// fresh permit. An event whose images did not arrive ends unsettled.
+    /// fresh permit.
     fn resume_aside(
         self: &Arc<Self>,
         id: SpaceId,
         session: SpaceId,
-        arrived: bool,
+        resume: Resume,
         lookups: &Arc<crate::http::LookupPool>,
     ) {
         let mut pending = self.pending.lock().unwrap();
@@ -1906,7 +2006,16 @@ impl Shared {
             return;
         };
         let mut held = lane.unhold(session);
-        let expired = if arrived { None } else { held.pop_front() };
+        let mut expired = None;
+        match resume {
+            Resume::Again => {}
+            Resume::LogCopied => {
+                if let Some(first) = held.front_mut() {
+                    first.log_waits = Pending::MAX_LOG_WAITS;
+                }
+            }
+            Resume::Late => expired = held.pop_front(),
+        }
         let mut admitted = Vec::new();
         let mut refused = Vec::new();
         for mut item in held {
@@ -1950,8 +2059,8 @@ impl Shared {
             let shared = self.clone();
             let result = lookups.lookup(move || shared.drain_pending(turn)).await;
             let ended = result.is_err();
-            if let Ok(Some((item, missing))) = result {
-                self.set_aside(id, item, missing, &lookups);
+            if let Ok(Some((item, lacks))) = result {
+                self.set_aside(id, item, lacks, &lookups);
             }
             let mut pending = self.pending.lock().unwrap();
             let lane = pending.get_mut(&id).expect("running lane");
@@ -1984,37 +2093,90 @@ impl Shared {
         release.and(sources)
     }
 
-    // Returns the event that has to wait for remote images, if any.
-    fn drain_pending(
-        self: &Arc<Self>,
-        mut turn: Turn,
-    ) -> Option<(Waiting, super::remote::Missing)> {
-        let id = turn.id;
-        let mut batch = Vec::new();
+    /// Takes the next events of a space out of its queue. A large event does not
+    /// start while the log is `full`, because copying it can take seconds and small
+    /// commits of others can go on meanwhile.
+    fn next_batch(&self, id: SpaceId, full: bool) -> Next {
+        let mut next = Next::Batch(Vec::new());
         let mut deferred = Vec::new();
+        let mut pending = self.pending.lock().unwrap();
+        let lane = pending.get_mut(&id).unwrap();
+        let limits = commonfabric_core_store::sequencer::BatchLimits::default();
+        let mut remaining = limits.max_bytes;
+        while let Next::Batch(batch) = &mut next
+            && let Some(item) = lane.queue.front()
         {
-            let mut pending = self.pending.lock().unwrap();
-            let lane = pending.get_mut(&id).unwrap();
-            let limits = commonfabric_core_store::sequencer::BatchLimits::default();
-            let mut remaining = limits.max_bytes;
-            while let Some(item) = lane.queue.front() {
-                if item.peer.awaits_repeat(id, &item.event().client_event_id) {
-                    lane.bytes -= item.bytes;
-                    deferred.extend(lane.queue.pop_front());
-                    continue;
-                }
-                if !batch.is_empty() && (item.bytes > remaining || batch.len() >= limits.max_events)
+            let event = &item.event().client_event_id;
+            if item.peer.awaits_repeat(id, event, item.order) {
+                lane.bytes -= item.bytes;
+                deferred.extend(lane.queue.pop_front());
+                continue;
+            }
+            let large = item.bytes > Pending::LARGE;
+            if let Some(first) = batch.first() {
+                // A large event is the first of its batch or follows another.
+                if item.bytes > remaining
+                    || batch.len() >= limits.max_events
+                    || (first.bytes <= Pending::LARGE && large)
                 {
                     break;
                 }
-                remaining = remaining.saturating_sub(item.bytes);
-                lane.in_flight += 1;
-                batch.push(lane.queue.pop_front().unwrap());
+            } else if full && large {
+                if item.log_waits >= Pending::MAX_LOG_WAITS {
+                    next = Next::EmptyLog;
+                    break;
+                }
+                let mut item = lane.queue.pop_front().unwrap();
+                lane.bytes -= item.bytes;
+                item.log_waits += 1;
+                next = Next::Aside(Box::new(item));
+                break;
             }
+            remaining = remaining.saturating_sub(item.bytes);
+            lane.in_flight += 1;
+            batch.push(lane.queue.pop_front().unwrap());
         }
+        drop(pending);
         for item in deferred {
             item.defer();
         }
+        next
+    }
+
+    // Returns the event that has to wait outside the turn, if any.
+    fn drain_pending(self: &Arc<Self>, mut turn: Turn) -> Option<(Waiting, Aside)> {
+        let id = turn.id;
+        let store = turn.slot.live.as_ref().map(|live| live.core.store());
+        // An error of the log shows in the commit, which reports it.
+        let mut full = store.is_some_and(|store| store.log_is_full().unwrap_or_default());
+        let mut batch = loop {
+            match self.next_batch(id, full) {
+                Next::Batch(batch) => break batch,
+                Next::Aside(item) => {
+                    let (done, copied) = tokio::sync::oneshot::channel();
+                    if let Some(live) = &turn.slot.live {
+                        // Without a copy, the wait ends because `done` drops.
+                        let _ = live.core.store().copy_log(move |copied| {
+                            let _ = done.send(copied);
+                        });
+                    }
+                    return Some((*item, Aside::Log(copied)));
+                }
+                Next::EmptyLog => {
+                    use commonfabric_core_store::binding::Error;
+                    let reset = turn.slot.live.as_ref()?.core.store().reset_wal();
+                    match reset {
+                        // If a reader is in the way, the commit still has room,
+                        // unless small ones have filled the log meanwhile.
+                        Ok(()) | Err(Error::CheckpointBusy) => full = false,
+                        Err(error) => {
+                            turn.slot.fence(&error);
+                            return None;
+                        }
+                    }
+                }
+            }
+        };
         // The first event settles in this turn whichever way the batch goes,
         // and delivery of its effects can go on past it.
         turn.permit = batch.first_mut()?.permit.take();
@@ -2131,7 +2293,9 @@ impl Shared {
                 extensions,
                 done,
                 bytes,
+                order,
                 fetches,
+                log_waits,
                 ..
             } = batch.pop().unwrap();
             let aside = Arc::new(Mutex::new(None));
@@ -2167,9 +2331,11 @@ impl Shared {
                         extensions,
                         done,
                         bytes,
+                        order,
                         fetches,
+                        log_waits,
                     };
-                    return Some((item, missing));
+                    return Some((item, Aside::Images(missing)));
                 }
                 _ => {
                     let _ = done.send(result);
@@ -6484,7 +6650,7 @@ pub(crate) struct Admission {
     presented: Option<Presentation>,
     /// Receives the event if it lacks remote images. A caller that sets none
     /// has the event answered as unavailable.
-    aside: Option<Arc<Mutex<Option<SetAside>>>>,
+    pub(super) aside: Option<Arc<Mutex<Option<SetAside>>>>,
     /// Set while a view is read if its session stops waiting. Only a request
     /// that opens a view or moves its window has one, never a save or a rule.
     pub(crate) left: Option<Left>,
@@ -7445,19 +7611,32 @@ pub(super) mod tests {
         let expect = |remaining: Duration| {
             let repeat = Repeat {
                 event: first.to_vec(),
+                order: 7,
                 until: Instant::now() + remaining,
             };
             peer.repeats.lock().unwrap().insert(space, repeat);
         };
 
         expect(Duration::from_secs(60));
-        assert!(peer.awaits_repeat(space, &later));
-        assert!(!peer.awaits_repeat(other, &later));
-        assert!(!peer.awaits_repeat(space, &first));
-        assert!(!peer.awaits_repeat(space, &later));
+        assert!(peer.awaits_repeat(space, &later, 8));
+        assert!(!peer.awaits_repeat(other, &later, 8));
+        // The events that the session sent before it go on.
+        assert!(!peer.awaits_repeat(space, &[0; 32], 6));
+        assert!(!peer.awaits_repeat(space, &first, 9));
+        assert!(!peer.awaits_repeat(space, &later, 10));
 
         expect(Duration::ZERO);
-        assert!(!peer.awaits_repeat(space, &later));
+        assert!(!peer.awaits_repeat(space, &later, 8));
+
+        // The earliest of several events is the one to wait for.
+        peer.await_repeat_at(space, &first, 11);
+        peer.await_repeat_at(space, &later, 12);
+        assert!(peer.awaits_repeat(space, &later, 13));
+        // It keeps its place if it comes again and finds no room.
+        peer.await_repeat_at(space, &first, 14);
+        assert!(peer.awaits_repeat(space, &later, 13));
+        assert!(!peer.awaits_repeat(space, &first, 15));
+        assert!(!peer.awaits_repeat(space, &later, 16));
         Ok(())
     }
 

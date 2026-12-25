@@ -115,6 +115,11 @@ T-CLIENT-40
 T-STORE-32
 T-STORE-33
 
+# A large write waits for the log outside the turn (STORE-94). Run by
+# store/tests/store.rs, server/src/directory/create.rs and
+# server/src/directory/remote/tests.rs.
+T-STORE-34
+
 # Tool providers: the sources that a run read (TOOL-6). Run by
 # harness/loop/tests/turn.rs, harness/records/tests/schemas.rs,
 # harness/skills/src/lib.rs and harness/cf-harness/tests/fabric.rs.
