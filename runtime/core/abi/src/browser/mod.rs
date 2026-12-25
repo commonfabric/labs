@@ -542,6 +542,13 @@ fn plans(bytes: &[u8]) -> Result<Vec<PlanBytes>> {
 
 use evidence::decode as decode_binary;
 
+/// Stands in place of a window's parent and precedes an ordinal of the policy before.
+/// That window follows here unchanged.
+pub const SAME_WINDOW: u32 = u32::MAX;
+
+/// As [`SAME_WINDOW`], but the ordinal of its parent precedes that of the window.
+pub const MOVED_WINDOW: u32 = u32::MAX - 1;
+
 // Only the trusted host marks a negotiated live frame. Match both tables
 // before allowing a reference to allocate a copy of a confirmed window.
 fn reusable_subscription(fragment: u8, table: &[u8], deltas: &[u8]) -> Option<u32> {
@@ -703,14 +710,17 @@ fn read_policy(
         let mut next = 0;
         Some(list(read, |r| {
             let parent = r.u32()?;
-            if parent == u32::MAX {
+            if parent == SAME_WINDOW || parent == MOVED_WINDOW {
+                let moved = (parent == MOVED_WINDOW).then(|| r.u32()).transpose()?;
                 let index = r.u32()? as usize;
                 if index < next {
                     return Err(Error::Encoding);
                 }
                 let mount = prior.and_then(|p| p.get(index)).ok_or(Error::Encoding)?;
                 next = index + 1;
-                return Ok(mount.clone());
+                let mut mount = mount.clone();
+                mount.parent = moved.unwrap_or(mount.parent);
+                return Ok(mount);
             }
             let mount = commonfabric_core_exec::client::views::Mount {
                 parent,

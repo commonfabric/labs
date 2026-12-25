@@ -114,7 +114,10 @@ named features.
   unchanged policy or reference unchanged child windows in the preceding
   confirmed policy on that socket. A parent ordinal of `0xffffffff` followed
   by a zero-based index copies that complete window, including its parent
-  and labels. Indices increase strictly. A first delivery establishes a new
+  and labels. Indices increase strictly. With `mount-moves` as well, a parent
+  ordinal of `0xfffffffe` followed by a new parent ordinal and an index copies
+  that window with the new parent, so that a row added to a list does not send
+  the parts inside the other rows again. A first delivery establishes a new
   baseline and carries no references. A receipt replay without its delta
   discards the policy table.
   The optional `lock-edits` feature allows a client to confirm declaration

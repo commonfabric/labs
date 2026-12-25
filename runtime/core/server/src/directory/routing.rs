@@ -6122,8 +6122,12 @@ impl Live {
         }
         {
             let mut ids = peer.ids.lock().unwrap();
-            if let Some(compact) = ids.batch(self.core.space_id(), &registered, policies)
-                && changes.is_empty()
+            if let Some(compact) = ids.batch(
+                self.core.space_id(),
+                &registered,
+                policies,
+                peer.verified.mount_moves,
+            ) && changes.is_empty()
                 && ended.is_empty()
                 && peer.verified.mount_reuse
                 && let ServerMessage::Frame(frame) = &mut message

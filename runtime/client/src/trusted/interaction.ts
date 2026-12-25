@@ -891,6 +891,7 @@ export const understoodFeatures = [
   "presence",
   "release-session",
   "mount-reuse",
+  "mount-moves",
   "first-view",
   "d52",
   compactEvidence,
