@@ -102,7 +102,7 @@ A writer sends a raw body to `POST /api/upload` with the session token in
 media type in `Content-Type`. Supply the returned receipt with the file in the
 event.
 
-A session can instead send `{"address":"https://…"}` to
+A person's session can instead send `{"address":"https://…"}` to
 `POST /api/upload/address` with the same authorization and space headers. The
 server downloads a PNG, JPEG, GIF or WebP picture of at most `max_file_bytes`
 from that address and returns the receipt of an upload. It connects only to
@@ -112,20 +112,16 @@ a host that does not answer within 30 seconds, and a reply with an error status
 all get 422. A host with no direct route to the internet answers 422, since the
 server uses no proxy.
 
-An agent's session can do this too. **The server does not check whether the
-address that an agent sends holds private data that the agent has read** (Q29 in
-`docs/specs/compiled-row-runtime/decisions.md`).
-
-| Status | Meaning                                                                       |
-| ------ | ----------------------------------------------------------------------------- |
-| 400    | The space or the body is malformed, or the body is over 10,000 bytes.         |
-| 401    | The session is not open.                                                      |
-| 403    | Uploads are off, or the role is below `writer`.                               |
-| 413    | The picture is larger than `max_file_bytes`.                                  |
-| 415    | The reply is not a picture of a listed type.                                  |
-| 422    | No picture came from the address. The answer does not say why.                |
-| 429    | The person's quota is used, a download for them is running, or 16 are in all. |
-| 503    | The space is busy. Repeat the request.                                        |
+| Status | Meaning                                                                        |
+| ------ | ------------------------------------------------------------------------------ |
+| 400    | The space or the body is malformed, or the body is over 10,000 bytes.          |
+| 401    | The session is not open.                                                       |
+| 403    | Uploads are off, the role is below `writer`, or the session acts for a person. |
+| 413    | The picture is larger than `max_file_bytes`.                                   |
+| 415    | The reply is not a picture of a listed type.                                   |
+| 422    | No picture came from the address. The answer does not say why.                 |
+| 429    | The person's quota is used, a download for them is running, or 16 are in all.  |
+| 503    | The space is busy. Repeat the request.                                         |
 
 For `POST /api/fetch`, use the same authorization header and a JSON body with
 the delivered `space`, `instance`, `view`, `row`, `column`, and any nested
