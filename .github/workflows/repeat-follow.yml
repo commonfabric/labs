@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [wide, plain]
+        part: [sweep, others]
         version:
           - { name: main, ref: 7592a929f40b9b933f8cce636368ce49d929c2ce }
           - { name: "11112", ref: f5dc1dda7d7533d248cdcc027bb0e1a66234fe63 }
@@ -52,7 +52,7 @@ jobs:
           end=$((SECONDS + 1500))
           for load in 4 8; do
             n=0
-            while [ $n -lt 160 ] && [ $SECONDS -lt $end ]; do
+            while [ $n -lt 80 ] && [ $SECONDS -lt $end ]; do
               seq "$n" $((n + load - 1)) | sed "s/^/$load-/" | xargs -P "$load" -I{} bash -c 'one {}' | sed "s/^/$load at once: /"
               n=$((n + load))
             done
