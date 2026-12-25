@@ -208,6 +208,9 @@ interface PageOptions {
   /** The page also has a message input that names the same text. */
   readonly withMessage?: boolean;
 
+  /** Until its answer, a press of the button shows the text of the field. */
+  readonly withPending?: boolean;
+
   /**
    * The page draws the server's changes with this price, and the core keeps the
    * delivery until the test calls `render()`. The delivery holds "$10".
@@ -233,6 +236,7 @@ async function page(
     elsewhere,
     withName,
     withMessage,
+    withPending,
     drawn,
     linked,
   }: PageOptions = {},
@@ -285,8 +289,12 @@ async function page(
       templateHash: row,
       discloses,
     }) as const;
-  const reviewed = (node: number, holes: readonly number[]) =>
-    element("button", [], surface, [
+  const reviewed = (
+    node: number,
+    holes: readonly number[],
+    attributes: [string, Attribute][] = [],
+  ) =>
+    element("button", [], [...surface, ...attributes], [
       ["click", { ...binding(), target: target(node, holes) }],
     ]);
   const name: TemplateNode = {
@@ -335,13 +343,29 @@ async function page(
           [reports, edit],
         ]),
         element("b", [{ kind: "Hole", hole: 1 }]),
-        reviewed(3, discloses),
+        reviewed(
+          3,
+          discloses,
+          withPending
+            ? [["data-pending-group", constant(0)], ["data-pending-text", {
+              kind: "Hole",
+              hole: 2,
+            }]]
+            : [],
+        ),
+        ...withPending
+          ? [element("span", [], [["data-pending-output", constant(0)]])]
+          : [],
         ...withList ? [listNode] : [],
         ...withName ? [name] : [],
         ...withMessage ? [message] : [],
         ...linked ? [parameter] : [],
       ],
-    }, [{ kind: "ComponentProperty", property: "value" }, { kind: "Text" }]),
+    }, [
+      { kind: "ComponentProperty", property: "value" },
+      { kind: "Text" },
+      { kind: "Attribute" },
+    ]),
     constants,
   }, {
     key: key(2, plan),
@@ -362,7 +386,10 @@ async function page(
     parent: { kind: "root" },
   };
   let templates = screen;
-  let changes: Change[] = [mount];
+  let changes: Change[] = [
+    mount,
+    ...withPending ? [setHole(1, 2, "")] : [],
+  ];
 
   /** Lets a core that keeps the first delivery take it. */
   const worker = Promise.withResolvers<void>();
@@ -675,6 +702,14 @@ async function page(
         "true";
     },
 
+    /** What the page shows of a press that has no answer yet. */
+    get pending() {
+      const [output] = root.elements("span");
+      return output.getAttribute("aria-busy") === "true"
+        ? output.textContent
+        : undefined;
+    },
+
     /** Types into the field. One that reports `input` does so at once. */
     type(value: string) {
       field.value = value;
@@ -928,6 +963,33 @@ describe("a press on a reviewed control", () => {
     expect(f.text.textContent).toBe("Sent");
     expect(f.sent).toHaveLength(2);
   });
+
+  for (const drawn of [undefined, "$10"]) {
+    const what = drawn ? "the server's drawing" : "a slow worker";
+    it(`shows the text typed just before it on ${what}`, async () => {
+      await using f = await page([1], "input", {
+        inWorker: true,
+        withPending: true,
+        drawn,
+      });
+      f.predictions.push([setHole(1, 0, "Hello"), setHole(1, 2, "Hello")]);
+      f.type("Hello");
+      await f.press();
+      if (drawn) {
+        expect(f.pending).toBeUndefined();
+        await f.render();
+      }
+      expect(f.taken).toEqual(["Hello", "press"]);
+      expect(f.sent).toHaveLength(2);
+      expect(f.pending).toBe("Hello");
+      f.type("Next");
+      await f.settled();
+      expect(f.pending).toBe("Hello");
+      f.deliver({}, [committed(1), committed(2)]);
+      await f.settled();
+      expect(f.pending).toBeUndefined();
+    });
+  }
 
   it("is refused when another text took the place of the typed one", async () => {
     await using f = await page();

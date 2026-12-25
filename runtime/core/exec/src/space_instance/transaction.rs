@@ -338,27 +338,34 @@ impl SpaceInstance {
 }
 
 impl SpaceInstance {
+    /// When the oldest batch that this space keeps was written. Returns nothing if
+    /// it keeps only the newest one, which stays at any age.
+    pub fn oldest_history_ms(&self) -> binding::Result<Option<i64>> {
+        use commonfabric_core_store::log;
+        self.store.read(|s| {
+            let floor = log::history_floor(s)?.max(1);
+            if floor >= s.image_positions()?.batch {
+                return Ok(None);
+            }
+            log::batch_time(s, floor).map(Some)
+        })
+    }
+
     /// Advances a bounded amount of history on a writer turn. A branch pins
     /// its base, a request pins the batch that sent it until its answer is
     /// applied or it expires, and clock skew extends the lifetime of every
-    /// retry key.
-    pub fn retain_outcomes(&mut self, now_ms: i64, lead: u64) -> binding::Result<()> {
+    /// retry key. Returns whether the oldest kept batch is a newer one now.
+    pub fn retain_outcomes(&mut self, now_ms: i64, lead: u64) -> binding::Result<bool> {
         use commonfabric_core_store::{binding::Retention, history::Branch, log, outbox};
         let window = AdmissionConfig::default()
             .retry_window_ms
             .saturating_add(lead);
-        let keep = self.store.read(|s| {
-            let head = s.image_positions()?;
-            let floor = log::history_floor(s)?.max(1);
-            if floor >= head.batch {
-                return Ok(None);
-            }
-            let time = log::batch_time(s, floor)?;
-            Ok((time < now_ms.saturating_sub_unsigned(window)).then_some(head.batch))
-        })?;
-        let Some(mut keep_from) = keep else {
-            return Ok(());
-        };
+        let old = |time| time < now_ms.saturating_sub_unsigned(window);
+        if !self.oldest_history_ms()?.is_some_and(old) {
+            return Ok(false);
+        }
+        let floor = self.store.read(log::history_floor)?.max(1);
+        let mut keep_from = self.store.read(|s| Ok(s.image_positions()?.batch))?;
         if let Some(owner) = self.owners().next() {
             const INVALID_PIN: Error = Error::Format("Cannot read retention pins");
             for id in self.branch_ids(owner).map_err(|_| INVALID_PIN)? {
@@ -372,6 +379,7 @@ impl SpaceInstance {
         if let Some(batch) = self.store.read(|s| outbox::oldest_unanswered(s, now_ms))? {
             keep_from = keep_from.min(batch);
         }
+        let mut reached = floor;
         for _ in 0..2 {
             let progress = match self.store.retain_and_reclaim(Retention {
                 now_ms,
@@ -385,10 +393,11 @@ impl SpaceInstance {
                 result => result?,
             };
             self.admin.retain_receipts(progress.history_floor);
+            reached = progress.history_floor;
             if progress.retry_pending || progress.history_floor >= keep_from {
                 break;
             }
         }
-        Ok(())
+        Ok(reached > floor)
     }
 }
