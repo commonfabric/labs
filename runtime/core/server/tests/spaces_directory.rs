@@ -335,6 +335,68 @@ async fn a_revocation_ends_an_agents_month_of_access_at_once() {
 }
 
 #[tokio::test]
+async fn a_delegation_that_home_holds_is_rejected_and_leaves_no_record() {
+    let temp = tempfile::tempdir().unwrap();
+    let start = now() / 1000 * 1000;
+    let link = Delegation::issue(
+        &key(1),
+        key(2).did().clone(),
+        Some(key(99).did().clone()),
+        Kind::Represents,
+        Scope::ALL,
+        start,
+        Some(start + 60_000),
+    )
+    .unwrap();
+    let arguments = commonfabric_core_abi::space::arguments(
+        &[(1, call::Value::Bytes(link.encode().unwrap()))].into(),
+    )
+    .unwrap();
+    let server = Server::start(temp.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let home = (id(1), create(&mut owner, &genesis(1, 1, start)).await);
+    let record = |n| {
+        event(
+            home,
+            n,
+            SpaceVerbId::RecordDelegation,
+            arguments.clone(),
+            None,
+        )
+    };
+    assert!(matches!(
+        invoke(&mut owner, record(7)).await.outcomes[0].kind,
+        Outcome::Committed { .. }
+    ));
+
+    let file = sharded_path(&temp.path().join("directory/data"), home.0).join("space.sqlite");
+    let store =
+        rusqlite::Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    // Every connection sees another's commit as a new version.
+    let version = || -> i64 {
+        store
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .unwrap()
+    };
+    let before = version();
+    for _ in 0..2 {
+        assert!(matches!(
+            &invoke(&mut owner, record(8)).await.replies[0].kind,
+            Outcome::Rejected { reason } if reason.class() == ReasonClass::Guard
+        ));
+    }
+    assert_eq!(version(), before);
+    // The same event still returns its own outcome.
+    assert!(matches!(
+        invoke(&mut owner, record(7)).await.outcomes[0].kind,
+        Outcome::Committed { .. }
+    ));
+    drop(store);
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn t_space_1_signed_creation_is_serialized_and_survives_restart() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
