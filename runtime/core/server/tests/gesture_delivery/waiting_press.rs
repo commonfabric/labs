@@ -271,3 +271,44 @@ export default pattern((s: PatternState<State>) => {
     assert_eq!(waits, ["Both", "First"]);
     app.shutdown().await;
 }
+
+/// The answer to the first press takes away the buttons of all places. The
+/// second one sends nothing, and the page says so.
+#[tokio::test]
+async fn a_press_says_that_its_button_is_gone() {
+    let source = r#"
+import { type Default, handler, pattern, type PatternState, type PerSession, UI } from "@commonfabric/pattern-language";
+interface State {
+  places: Default<{ name: string }[], []>;
+  taken: Default<{ name: string }[], []>;
+  held: PerSession<Default<string, "">>;
+}
+const lay = handler<void, State>((_, s) => {
+  s.places.push({ name: "a" });
+  s.places.push({ name: "b" });
+});
+const hold = handler<void, State>((_, s) => { s.held = "x"; });
+const take = handler<{ name: string }, State>(({ name }, s) => {
+  if (s.held === "" || s.places.length === 0) throw new Error("Nothing to place.");
+  s.taken.push({ name });
+  s.held = "";
+});
+export default pattern((s: PatternState<State>) => {
+  const taken = take(s);
+  return { [UI]: <main>
+    <button onClick={lay(s)}>Lay</button><button onClick={hold(s)}>Hold</button>
+    {s.held !== "" && <div>{s.places.map((place) =>
+      <button onClick={() => taken({ name: place.name })}>{place.name}</button>)}</div>}
+    {s.taken.map((place) => <p>{place.name}</p>)}
+  </main> };
+});"#;
+    let mut app = Harness::install(compile(source), &[1]).await;
+    committed(&app.fire(0, click("Lay")).await);
+    app.fire(0, click("Hold")).await;
+    let [first, second] = both(&mut app, click("a"), click("b")).await;
+    committed(&first);
+    assert!(second.outcome.is_none(), "{:?}", second.outcome);
+    assert!(app.view(0).refused);
+    assert_eq!(texts(app.view(0), "p"), ["a"]);
+    app.shutdown().await;
+}
