@@ -760,18 +760,13 @@ pub(crate) fn policy_roles(
 ) -> commonfabric_core_store::binding::Result<Roles> {
     let used = || policy_parameters(policies.iter().copied());
     let now = (crate::lifecycle::now() / 1000) as i64;
-    let mut references = References::new();
-    for parameter in used() {
-        let AtomParameter::Input { input } = parameter else {
-            continue;
-        };
-        if let Some(binding) = bindings.get(input)
-            && let Some(role) = reference(snapshot, labels, binding, &plan, |_| true)?
-            && role.expiry.is_none_or(|end| end >= now)
-        {
-            references.insert(*input, role);
-        }
-    }
+    let mut lookup = Lookup {
+        plan: &plan,
+        live: &|_| true,
+        links: MAX_LINKS,
+    };
+    let mut references = linked_roles(&mut lookup, snapshot, labels, used(), bindings)?;
+    references.retain(|_, role| role.expiry.is_none_or(|end| end >= now));
     let labels = Some(&*labels);
     Ok(resolve_roles(used(), bindings, &references, labels))
 }
@@ -784,10 +779,12 @@ fn same_roles(
     second: &BTreeMap<InputId, Binding>,
     labels: Option<&LabelStore>,
 ) -> bool {
-    let field = |bindings: &BTreeMap<InputId, Binding>, input| match &bindings.get(input)?.source {
-        Source::Reference(link) => Some((link.instance, link.relation, link.row, link.field)),
-        _ => None,
-    };
+    let field =
+        |bindings: &BTreeMap<InputId, Binding>, input: &InputId| match &bindings.get(input)?.source
+        {
+            Source::Reference(link) => Some((link.instance, link.relation, link.row, link.field)),
+            _ => None,
+        };
     let unlinked = |parameter: &&AtomParameter| {
         let AtomParameter::Input { input } = parameter else {
             return true;
@@ -859,6 +856,9 @@ pub(crate) struct Reference {
     position: MemoPosition,
 
     pub expiry: Option<i64>,
+
+    /// The instances of the field and of the roles that decide who may read it.
+    pub sources: BTreeSet<[u8; 32]>,
 }
 
 impl Reference {
@@ -919,12 +919,64 @@ pub(crate) fn reference(
     plan: impl Fn(PlanHash) -> commonfabric_core_store::binding::Result<Option<Declared>>,
     live: impl Fn(Id) -> bool,
 ) -> commonfabric_core_store::binding::Result<Option<Reference>> {
+    let mut lookup = Lookup {
+        plan: &plan,
+        live: &live,
+        links: MAX_LINKS,
+    };
+    linked_field(&mut lookup, snapshot, labels, binding)
+}
+
+/// The people who may read a linked field can come from another linked field. A
+/// lookup follows this many links, so it ends if they lead in a circle.
+const MAX_LINKS: usize = 64;
+
+struct Lookup<'a> {
+    plan: &'a dyn Fn(PlanHash) -> commonfabric_core_store::binding::Result<Option<Declared>>,
+    live: &'a dyn Fn(Id) -> bool,
+
+    /// How many more links this lookup follows.
+    links: usize,
+}
+
+/// The linked values of the roles that `parameters` name.
+fn linked_roles<'a>(
+    lookup: &mut Lookup<'_>,
+    snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
+    labels: &mut LabelStore,
+    parameters: impl Iterator<Item = &'a AtomParameter>,
+    bindings: &BTreeMap<InputId, Binding>,
+) -> commonfabric_core_store::binding::Result<References> {
+    let mut references = References::new();
+    for parameter in parameters {
+        if let AtomParameter::Input { input } = parameter
+            && !references.contains_key(input)
+            && let Some(binding) = bindings.get(input)
+            && let Some(role) = linked_field(lookup, snapshot, labels, binding)?
+        {
+            references.insert(*input, role);
+        }
+    }
+    Ok(references)
+}
+
+fn linked_field(
+    lookup: &mut Lookup<'_>,
+    snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
+    labels: &mut LabelStore,
+    binding: &Binding,
+) -> commonfabric_core_store::binding::Result<Option<Reference>> {
     use commonfabric_core_store::labels::LabelPosition;
     let Source::Reference(edge) = &binding.source else {
         return Ok(None);
     };
+    let Some(links) = lookup.links.checked_sub(1) else {
+        return Ok(None);
+    };
+    lookup.links = links;
     let source = Id::from_bytes(edge.instance);
-    if edge.writable || !live(source) || binding.fields.values().any(|f| *f != edge.field) {
+    if edge.writable || !(lookup.live)(source) || binding.fields.values().any(|f| *f != edge.field)
+    {
         return Ok(None);
     }
     let Some(src) = snapshot.instance(source)? else {
@@ -949,7 +1001,7 @@ pub(crate) fn reference(
         relation: key.relation,
         field: FieldId(edge.field),
     };
-    let Some(plan) = plan(src.plan)? else {
+    let Some(plan) = (lookup.plan)(src.plan)? else {
         return Ok(None);
     };
     if plan.interface.field_scopes.contains_key(&column) {
@@ -964,6 +1016,19 @@ pub(crate) fn reference(
     } else {
         BTreeMap::new()
     };
+    let references = linked_roles(
+        lookup,
+        snapshot,
+        labels,
+        policy_parameters(rules.iter()),
+        &bindings,
+    )?;
+    let mut sources = BTreeSet::from([edge.instance]);
+    let mut expiry = stored.expiry.map(|t| t.0);
+    for role in references.values() {
+        sources.extend(&role.sources);
+        expiry = expiry.into_iter().chain(role.expiry).min();
+    }
     let instance = snapshot.instance_label(source)?.unwrap_or(0);
     Ok((|| {
         let value = stored.fields.get(&edge.field)?;
@@ -1008,14 +1073,15 @@ pub(crate) fn reference(
             roles: people(resolve_roles(
                 policy_parameters(rules.iter()),
                 &bindings,
-                &References::new(),
+                &references,
                 Some(labels),
             )),
             rules,
             required,
             evidence: evidence.try_into().ok()?,
             position: labels.position(),
-            expiry: stored.expiry.map(|t| t.0),
+            expiry,
+            sources,
         })
     })())
 }
@@ -1559,6 +1625,7 @@ mod tests {
             evidence: Default::default(),
             position: Default::default(),
             expiry: Some(100),
+            sources: BTreeSet::new(),
         };
         let references = References::from([(role, ends)]);
         for (input, time, expected) in [(role, 100, true), (role, 101, false), (other, 101, true)] {

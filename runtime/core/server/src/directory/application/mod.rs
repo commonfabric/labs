@@ -1448,7 +1448,7 @@ impl Execution<'_> {
         }
         let mut references = inputs::References::new();
         for (&input, binding) in &bindings {
-            if let Source::Reference(edge) = &binding.source {
+            if let Source::Reference(_) = &binding.source {
                 let live = self.live?;
                 let peer = peer?;
                 if installed.branch.is_some()
@@ -1480,7 +1480,7 @@ impl Execution<'_> {
                 {
                     return None;
                 }
-                dependencies.insert(edge.instance);
+                dependencies.extend(&reference.sources);
                 references.insert(input, reference);
             } else {
                 inputs::readable(binding, &store, &clearance)?;
