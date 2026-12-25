@@ -2327,6 +2327,54 @@ async fn an_agent_reads_the_texts_of_the_main_page_within_its_limit() {
     server.stop().await;
 }
 
+/// A page in a browser and a program find the text of a main page that the space gets
+/// while they are open.
+#[tokio::test]
+async fn an_open_read_finds_a_main_page_that_the_space_gets_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let space = space_for_root(&mut owner).await;
+    let source = EXPORTS_PRIVATE_TEXTS.replace("OWNER", &did(&id(1)));
+    let read = pattern(&mut owner, space, &source, 11).await;
+    let from = instance(&mut owner, space, &read, 12, &[]).await;
+    let source = r#"
+import {pattern,type PatternState,type Wish,UI} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{open?:Wish<string,"space","open">}>)=>({
+    [UI]: <p>{s.open ?? "absent"}</p>
+}));
+"#;
+    let page = pattern(&mut owner, space, source, 13).await;
+    let app = instance(&mut owner, space, &page, 14, &[]).await;
+    let source = r#"
+import {pattern,type Default,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{open:Default<string,"shared-1">}>)=>({open:s.open}));
+"#;
+    let main = save_as(&mut owner, space, source, 15, true).await;
+
+    let mut program = server.connect(1).await;
+    let view = read.views.active["entry#Page.open"];
+    let first = open_view(&mut program, subscription(from.0, from.1, view)).await;
+    assert!(carries(&first, "open absent"), "{first:?}");
+    let browser = watch(&server, 1, app, &page, "absent").await;
+
+    let args = [
+        (1, Value::Bytes(lineage(&main).0.to_vec())),
+        (2, Value::Record(Default::default())),
+        (3, Value::Bool(true)),
+    ];
+    let args = arguments(&args.into()).unwrap();
+    let make = event(space, 16, SpaceVerbId::Instantiate, args, None);
+    created(&invoke_when_free(&mut owner, make).await);
+    for (name, mut reader) in [("a program", program), ("a browser", browser)] {
+        let limit = std::time::Duration::from_secs(8);
+        let frame = tokio::time::timeout(limit, socket::receive(&mut reader)).await;
+        let frame = frame.unwrap_or_else(|_| panic!("{name} still shows no main page"));
+        assert!(carries(&frame, "shared-1"), "{name}: {frame:?}");
+    }
+    server.stop().await;
+}
+
 /// A main page whose private text is a field of another instance.
 const LINKS_A_TEXT: &str = r#"
 import {pattern,type Default,type PatternState} from "@commonfabric/pattern-language";

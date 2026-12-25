@@ -206,6 +206,8 @@ impl Live {
                 .and_then(|name| Offer::read(&mut reader, self, None, name));
             if let Some(Offer::NoRoot) = offer {
                 reading.found = Found::Nothing;
+                // No instance stands for a root to come, so the space itself does.
+                reading.dependencies.insert(self.core.space_id());
             }
             return reading;
         };
