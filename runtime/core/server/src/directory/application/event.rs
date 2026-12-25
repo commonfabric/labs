@@ -3663,10 +3663,11 @@ impl Execution<'_> {
                 .map_err(|_| ReasonClass::Policy)?;
             // A verb that another instance calls cannot make a call itself: only
             // the first send of an event is delivered, and no other can be stored
-            // with its changes below. The rule of `Analysis::stores` in exec/src/across/page.rs depends on
-            // this: a handler may clear a draft together with its call, and the
-            // argument of the calling instance is then no stored data. Whoever
-            // lets such a verb make a call has to change that rule too.
+            // with its changes below. The rule of `Analysis::stores` in
+            // exec/src/across/page.rs depends on this: a handler may clear a
+            // draft together with its call, and the argument of the calling
+            // instance is then no stored data. Whoever lets such a verb make a
+            // call has to change that rule too.
             let mut changes = run.changes.iter();
             if changes.any(|entry| matches!(entry.change, Change::SendMember(..))) {
                 return Err(ReasonClass::Policy);
