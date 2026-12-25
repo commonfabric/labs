@@ -68,7 +68,11 @@ interface Body {
 export interface Message {
   room: string;
   body?: Body;
+
+  /** Not shown. Earlier versions stored the text "Just now" here. */
   stamp: string;
+
+  /** When it was sent, in seconds since 1970. */
   sent: number;
   replies: number;
   edited: boolean;
@@ -128,12 +132,17 @@ export interface Conversation extends Chat {
 
 /** Shared rows, personal selections and session editors. */
 export interface Chat {
+  /** Name from the latest rename. Empty until an owner confirms the first. */
   title: TrustedActionWrite<
-    Default<string, "Design studio">,
+    Default<string, "">,
     typeof retitle,
     "RenameRoom",
     "FabriChat"
   >;
+
+  /** Name that the room is created with. The page shows it until a rename. */
+  firstTitle: Default<string, "Design studio">;
+
   direct: Default<string, "group">;
   uploads: PerUser<Default<PendingFile[], []>>;
   files: Default<SharedFile[], []>;
@@ -153,6 +162,9 @@ export interface Chat {
   quote?: PerUser<Message>;
   picked?: PerUser<Card>;
   editing?: PerSession<Message>;
+
+  /** Changed text of the message in `editing`. Absent until it is changed. */
+  revision?: PerSession<string>;
   pending?: PerUser<Message>;
   strip: PerUser<Default<boolean, false>>;
   replyDraft: PerSession<Default<string, "">>;
@@ -167,6 +179,7 @@ type Selection = Pick<
   | "pending"
   | "strip"
   | "editing"
+  | "revision"
   | "picked"
   | "quote"
 >;
@@ -195,6 +208,7 @@ export const select = handler<
       if (target.body === undefined || target.body.author !== issuer) {
         throw new Error("Only the author can edit.");
       }
+      if (s.editing !== target) s.revision = undefined;
       s.editing = target;
       s.picked = undefined;
       s.quote = undefined;
@@ -261,6 +275,13 @@ type Bubble = {
   quoted: string;
 };
 
+/** Day and time of a message. A pattern does not learn its reader's time zone. */
+export function sentAt(m: Message): string {
+  return `${
+    new Date(m.sent * 1000).toISOString().slice(0, 16).replace("T", " ")
+  } UTC`;
+}
+
 /** The text shown for a quoted message, which can be deleted later. */
 export function quotedText(m: Message): string {
   return m.status === "live" ? m.body?.text ?? "" : "Message deleted";
@@ -270,7 +291,7 @@ export function quotedText(m: Message): string {
 export function bubble(m: Message, viewer: Principal): Bubble {
   return {
     name: m.body?.name ?? "",
-    stamp: m.stamp,
+    stamp: sentAt(m),
     own: m.body?.author === viewer,
     edited: m.edited,
     live: m.status === "live",
@@ -344,7 +365,7 @@ type Submission = Pick<
 
 /** Closes only the editor for the committed message. */
 export function finishEdit(
-  s: PatternState<Pick<Chat, "editing" | "draft">>,
+  s: PatternState<Pick<Chat, "editing" | "revision">>,
   target: Message,
 ) {
   target.edited = true;
@@ -352,13 +373,13 @@ export function finishEdit(
   // reference is absent from the event. Preserve a different open editor.
   if (s.editing === undefined || s.editing === target) {
     s.editing = undefined;
-    s.draft = "";
+    s.revision = undefined;
   }
 }
 
 type EditState = Pick<
   Chat,
-  "editing" | "draft" | "messages" | "current" | "profile" | "pending"
+  "editing" | "revision" | "messages" | "current" | "profile" | "pending"
 >;
 
 /** Binds the signed save to the displayed row even if the selection changes. */
@@ -377,11 +398,12 @@ export const saveEdit: (s: EditState) => Verb<{ message: Message }> = handler<
       !s.messages.includes(message) || message.room !== s.current ||
       message.status !== "live"
     ) throw new Error("Only the author can edit.");
+    const text = s.revision ?? body.text;
     if (
-      s.draft.trim() === "" && message.card === undefined &&
+      text.trim() === "" && message.card === undefined &&
       message.file === undefined
     ) throw new Error("Empty message.");
-    body.text = s.draft;
+    body.text = text;
     finishEdit(s, message);
   },
 );
@@ -463,7 +485,7 @@ export const submit: (state: Submission) => Verb<Write> = handler<
       room: key,
       body,
       sent: time,
-      stamp: "Just now",
+      stamp: "",
       edited: false,
       status: "live",
       root,
