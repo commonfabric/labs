@@ -43,6 +43,7 @@ commonfabric-core-address = { path = "../address" }
 commonfabric-core-exec = { path = "../exec" }
 commonfabric-core-kernel = { path = "../kernel" }
 commonfabric-core-server = { path = "../server", features = ["measure"] }
+commonfabric-core-verify = { path = "../verify", features = ["measure"] }
 harness-fabric = { path = "../harness/fabric" }
 harness-kit = { path = "../harness/kit" }
 harness-loop = { path = "../harness/loop" }
