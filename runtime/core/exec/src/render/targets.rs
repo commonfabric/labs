@@ -46,7 +46,10 @@ fn field_text(
 ) -> bool {
     let world = evaluator.world;
     let Some((key, field)) = world.inputs.get(&editor.input) else {
-        return false;
+        // The page has no row for this input, so the server computed the value.
+        // It compared the text with its field when it packed the page
+        // (`views::pack_output`), for all arms of the control together.
+        return evaluator.delivered.is_some() && fits_editor(editor, evaluator, datum, labels);
     };
     let Some(relation) = evaluator.plan().relations.get(&key.relation) else {
         return false;
@@ -97,6 +100,27 @@ fn field_text(
         && fits_field(&text(&projected).label, declared, labels)
 }
 
+/// Whether a text may go into the field that its control edits, judged by the
+/// declarations of the plan. An arm of a conditional control can edit a field
+/// other than the one that the text comes from.
+fn fits_editor(
+    editor: commonfabric_core_verify::TextEditor,
+    evaluator: &crate::eval::Evaluator,
+    datum: &Datum,
+    labels: &mut LabelDictionary,
+) -> bool {
+    let relations = &evaluator.plan().relations;
+    let mut owners = relations
+        .iter()
+        .filter(|(_, r)| r.row_type == editor.row_type);
+    let (Some((&id, relation)), None) = (owners.next(), owners.next()) else {
+        return false;
+    };
+    let declared = evaluator.world.field_labels.get(&(id, editor.field));
+    matches!(relation.scope, Scope::PerSession | Scope::PerUser)
+        && declared.is_some_and(|declared| fits_field(&text(datum).label, declared, labels))
+}
+
 /// The value inside the wrappers of an optional one.
 fn text(datum: &Datum) -> &Datum {
     let mut value = datum;
@@ -106,11 +130,12 @@ fn text(datum: &Datum) -> &Datum {
     value
 }
 
-/// Whether a text is no more confidential than its field and has the integrity
-/// that the field declares. A wrapper can carry the confidentiality of an
-/// optional text. The sink check demands that the viewer can read the wrapper.
+/// Whether a text is no more confidential than its field. The projection of the
+/// stored value checks the integrity that the field requires. A wrapper can
+/// carry the confidentiality of an optional text. The sink check demands that
+/// the viewer can read the wrapper.
 fn fits_field(text: &TimedLabel, declared: &TimedLabel, labels: &mut LabelDictionary) -> bool {
-    labels.join_ids(text, declared).as_ref() == Ok(declared)
+    labels.declare(declared, text).as_ref() == Ok(declared)
 }
 
 /// The label of an optional value and of its wrappers.
@@ -325,9 +350,10 @@ mod tests {
         for (text, expected) in cases {
             assert_eq!(fits_field(&text, &field, &mut labels), expected, "{text:?}");
         }
-        // A field that asks for an author takes no text without one.
-        assert!(fits_field(&authored, &authored, &mut labels));
-        assert!(!fits_field(&field, &authored, &mut labels));
+        // The label of a field can have an author too.
+        for text in [&field, &authored] {
+            assert!(fits_field(text, &authored, &mut labels));
+        }
     }
 
     #[test]

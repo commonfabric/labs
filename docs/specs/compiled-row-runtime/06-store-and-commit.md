@@ -120,7 +120,9 @@ CREATE INDEX r_4f2a_exp   ON r_4f2a (expiry) WHERE expiry IS NOT NULL;
   viewer's read seeks once per class the viewer may read and never reads an
   index entry of a class that is withheld from it. The partial index on
   `expiry` is the one index with no label class. Only the engine's expiry
-  sweep reads it (VIEW-38), and no viewer's read does.
+  sweep reads it (VIEW-38), and no viewer's read does. A table has the
+  indexes that the installed plan declares. An instance that runs an earlier
+  plan reads without the ones that its table lacks (LIFE-15).
 - **STORE-73.** An index's visibility class is the class of everything that
   decides whether a row may appear at a key of that index: the row's
   existence label, the label of each field in the key, and, for a key that
@@ -368,6 +370,14 @@ bounded (CORE-111), so the time one batch can take is bounded.
   removals, minted identifiers and their ordinals, increments of an
   allocator row, outbox entries, and rule firings. A refused or faulted
   event contributes none of them. It writes its outcome and nothing else.
+  An event with a row that its table cannot hold is refused with
+  `unavailable`. Such a row lacks a required field, or has a value of another
+  type, a field that the table does not have, or not one visibility class for
+  each index. An input whose value comes from a wish or from another instance
+  has a label and no value in the row, which does not lack that field. If a
+  later save gives the field no such source, the row keeps the label until a
+  handler writes a value. If the save gives the required field a default, that
+  is its value.
 - **STORE-24.** A batch is an optimization. Its rows, labels, refusals,
   outcomes, and the firings of rules that fire for each occurrence are those
   of the same events committed one at a time in the same order. A rule that
@@ -897,6 +907,10 @@ Every table that only grows has a rule that shortens it.
   also in a space that no connector serves. An answer whose batch is gone does
   not run and settles alone. A row that waits for it takes the error of an
   expired request, so its view can ask again.
+  The history window is 30 days unless the deployment states another. A
+  removed row, an earlier value of a field and the rows of a removed instance
+  leave the space's file when the window has passed. An open branch keeps the
+  history that it began from, and the owner's list of branches says so.
 - **STORE-65.** Both the retry window and the reviewed-render validity
   window `render_validity_ms` ([CLIENT-68](09-client-and-rendering.md)) are
   no longer than the history window, so an outcome is kept for as long as
@@ -988,8 +1002,9 @@ after the database is closed and reopened.
   window is refused.
 - **T-STORE-6. A fault leaves nothing.** A handler mints identifiers,
   increments an allocator row, enqueues an outbox entry, and then faults, or
-  runs out of fuel, or is refused by the commit check. The next event sees
-  the allocator and the ordinals as they were.
+  runs out of fuel, or is refused by the commit check, or writes a row that
+  its table cannot hold. The next event sees the allocator and the ordinals
+  as they were.
 - **T-STORE-7. Sync.** On the reference machine, the sync the binding makes
   reaches stable media. On macOS the pragmas of STORE-50 are set on every
   connection.
@@ -1190,10 +1205,19 @@ after the database is closed and reopened.
   sequencer starts another while the sync is in flight is decided by the
   sustained-load figures, and it makes STORE-28 discard more than one
   batch.
-- **The retention windows.** The history window and the retry window have
-  no chosen values. Undo and owner recovery in
-  [Lifecycle and migration](13-lifecycle-and-migration.md) depend on the
-  first.
+- **The retry window** has no chosen value.
+- **A lifetime that a pattern declares.** The history window is one time for
+  a whole space. A value whose label has an expiry stops being readable at
+  that time (LABEL-64), but STORE-64 keeps its earlier copies until the
+  window has passed. How an author declares a lifetime, and whether the
+  history of such a value goes with it, is not designed.
+- **Verifying a store after a deletion.** The store keeps no hash chain
+  (STORE-2), so a deletion breaks none today. The signatures in the batch
+  log do go with their records, and what was signed before the history floor
+  can then no longer be checked. A scheme that makes the store verifiable has
+  to say what remains of a deleted value, so that the rest can still be
+  checked and nobody can recover or guess the value from what remains. A
+  plain digest of a short value can be guessed.
 - **When a relation is loaded.** STORE-38 loads on a pass or a join. A
   relation that receives many keyed lookups and is never scanned stays in
   SQLite. Whether a count of lookups should also load it is decided by the

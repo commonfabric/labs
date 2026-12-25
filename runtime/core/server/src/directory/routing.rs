@@ -280,8 +280,9 @@ impl Peer {
         )
     }
 
-    /// The server's own session for `principal`, with which a rule loads what
-    /// it reads as the instance's creator (VIEW-90). Nothing is sent to it.
+    /// The server's own session for `principal`. A rule uses it to load what it
+    /// reads as the instance's creator (VIEW-90). A call from another space uses
+    /// it to act as its person (XSPACE-70). Nothing is sent to it.
     pub(super) fn detached(principal: PrincipalId) -> HostResult<Arc<Self>> {
         let (registry, verified, token) = crate::lifecycle::Sessions::detached(principal)?;
         let authority = commonfabric_core_address::Authority::new("localhost", None)
@@ -332,11 +333,29 @@ impl Peer {
             return None;
         }
         let person = self.verified.reader(&live.core.space_id())?;
-        live.core.role(person)?.can_read().then_some(person)
+        (live.core.role(person)?.can_read()
+            && self
+                .verified
+                .admits_read_space(&commonfabric_core_exec::roles::SpaceRoles::new(
+                    live.core.store().members(),
+                )))
+        .then_some(person)
+    }
+
+    /// The role under which the session itself is sent data of the space.
+    /// A bound below the space's readers leaves none (IDENT-17). It does not
+    /// limit [`Self::access`], since a write only moves data upward.
+    pub(super) fn direct_read(&self, live: &Live) -> Option<Role> {
+        self.access(live).filter(|_| {
+            self.verified
+                .admits_space(&commonfabric_core_exec::roles::SpaceRoles::new(
+                    live.core.store().members(),
+                ))
+        })
     }
 
     pub(super) fn read_access(&self, live: &Live) -> Option<Role> {
-        self.access(live)
+        self.direct_read(live)
             .max(self.reader(live).map(|_| Role::Reader))
     }
 
@@ -745,6 +764,19 @@ impl Peer {
         }
     }
 }
+
+/// A queued event did not run, because its session ended first. The session
+/// knows why it ended and what its client may still learn.
+#[derive(Debug)]
+pub(crate) struct SessionEnded;
+
+impl std::fmt::Display for SessionEnded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Session ended")
+    }
+}
+
+impl std::error::Error for SessionEnded {}
 
 pub(super) type Watchers = BTreeMap<SpaceId, BTreeMap<(SpaceId, SpaceId), Weak<Peer>>>;
 
@@ -2003,7 +2035,7 @@ impl Shared {
                     Default::default(),
                 )
             } else {
-                Err("Session ended".into())
+                Err(SessionEnded.into())
             };
             let held = aside.lock().unwrap().take();
             match held {
@@ -3928,6 +3960,10 @@ impl Shared {
                         shared.finish_sources(&mut live)?;
                         Ok(live)
                     })?;
+                    let live = destination.slot.live.as_ref();
+                    if live.is_some_and(|live| live.application.pending) {
+                        shared.deliver(destination);
+                    }
                 }
                 Ok((notice, delivered))
             })
@@ -4195,6 +4231,11 @@ impl Shared {
                 | ClientMessage::Unsubscribe(_),
                 _,
             ) if branch.is_none() => peer.read_access(live),
+            Request::Describe(_)
+            | Request::Resolve(..)
+            | Request::View(ClientMessage::Subscribe(_) | ClientMessage::Window(_), _) => {
+                peer.direct_read(live)
+            }
             _ => peer.access(live),
         };
         let invitation = matches!(&request,Request::View(ClientMessage::Subscribe(m),o) if m.instance == live.instance && m.view==5 && o.once)
@@ -4651,7 +4692,7 @@ impl Shared {
                 }),
             Request::Describe(m) if m.instance == live.instance => {
                 let mut description = views::describe(m.request_id, access, peer, live);
-                description.existence = peer.verified.entry(Default::default());
+                description.existence = peer.verified.entry(views::space_label(live, peer));
                 if let Some(merge) = description.exports.iter_mut().find(|e| e.name == "merge") {
                     merge.result = Some(super::admin::merge_result());
                 }
@@ -5020,10 +5061,11 @@ impl Shared {
                             return Err(error);
                         }
                     };
+                    // Reads the disposition before the session's bound can hide it.
+                    let committed = matches!(&result,crate::protocol::Outcome::Receipt(r) if matches!(r.disposition,crate::protocol::Disposition::Committed{..}));
                     if let crate::protocol::Outcome::Receipt(r) = &mut result {
                         live.space_observation(peer, m.handler, r)?;
                     }
-                    let committed = matches!(&result,crate::protocol::Outcome::Receipt(r) if matches!(r.disposition,crate::protocol::Disposition::Committed{..}));
                     if committed && branch.is_none() {
                         if let Err(error) = self.refresh_following(live) {
                             slot.fence(&*error);
@@ -5145,6 +5187,8 @@ impl Shared {
                             return Err(error);
                         }
                     };
+                // Reads the disposition before the session's bound can hide it.
+                let committed = matches!(&result,crate::protocol::Outcome::Receipt(r) if matches!(r.disposition,crate::protocol::Disposition::Committed{..}));
                 match &mut result {
                     crate::protocol::Outcome::Receipt(r) => {
                         live.space_observation(peer, m.handler, r)?;
@@ -5155,7 +5199,6 @@ impl Shared {
                     }
                     _ => {}
                 }
-                let committed = matches!(&result,crate::protocol::Outcome::Receipt(r) if matches!(r.disposition,crate::protocol::Disposition::Committed{..}));
                 if committed && verb == SpaceVerbId::RevokeDelegation {
                     let publish = || {
                         for record in live.core.store().revocations(actor)? {
@@ -5342,14 +5385,20 @@ impl Shared {
                         return Ok(());
                     }
                 }
+                // A session whose bound hides the space is never sent its
+                // root, yet may write there (IDENT-17). The root is then
+                // tested as any other instance it was not sent. Admission
+                // still refuses each reference it was not sent.
+                let hidden = || peer.access(live).is_some() && peer.direct_read(live).is_none();
                 if branch.is_none()
                     && m.plan.is_some()
                     && !peer.ids.lock().unwrap().permits(m)
-                    && (live
-                        .reader
-                        .borrow_mut()
-                        .read(|s| s.root_instance())?
-                        .is_some_and(|r| r.id.as_bytes() == m.instance.as_slice())
+                    && (!hidden()
+                        && live
+                            .reader
+                            .borrow_mut()
+                            .read(|s| s.root_instance())?
+                            .is_some_and(|r| r.id.as_bytes() == m.instance.as_slice())
                         || m.instance
                             .as_slice()
                             .try_into()
@@ -6469,7 +6518,10 @@ pub(super) mod tests {
         use commonfabric_core_identity::{Covered, Delegation, Kind, Scope};
         let delegated = matches!(
             case,
-            AuthorityCase::Delegate | AuthorityCase::DelegateWriter | AuthorityCase::Revoked
+            AuthorityCase::Delegate
+                | AuthorityCase::DelegateWriter
+                | AuthorityCase::DelegateVerbs(_)
+                | AuthorityCase::Revoked
         );
         let owner = SigningKey::from_seed(&[seed; 32]);
         let signer = SigningKey::from_seed(&[if delegated { 4 } else { seed }; 32]);
@@ -6482,10 +6534,13 @@ pub(super) mod tests {
             let start = crate::lifecycle::now() / 1000 * 1000;
             let scope = Scope {
                 reads: Some(vec![owner.did().clone()]),
-                verbs: if matches!(case, AuthorityCase::DelegateWriter) {
-                    Covered::All
-                } else {
-                    Covered::Only(vec![])
+                verbs: match case {
+                    AuthorityCase::DelegateWriter => Covered::All,
+                    AuthorityCase::DelegateVerbs(verbs) => {
+                        let verbs = verbs.iter().map(|&(lineage, verb)| (lineage, verb.into()));
+                        Covered::Only(verbs.collect())
+                    }
+                    _ => Covered::Only(vec![]),
                 },
                 ..Scope::ALL
             };
@@ -15310,6 +15365,77 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
+    /// A verb of a relay sends an event to a board in the same space. A session
+    /// that has less access than its person needs the verb of the board as well
+    /// (IDENT-14). A value that it states has the limit of what it may read
+    /// (IDENT-26), and a send cannot carry a limit yet.
+    #[tokio::test]
+    async fn a_limited_session_sends_an_event_to_another_instance() -> HostResult<()> {
+        use crate::protocol::ReasonClass;
+        use commonfabric_core_protocol::argument::Argument;
+        let relay = r#"
+import {pattern,handler,type PatternState,type InstanceRef,type Verb} from "@commonfabric/pattern-language";
+type Board=InstanceRef<{add:Verb<{by:number}>}>;
+interface State {board?:Board}
+const connect=handler<{board:Board},State>(({board},s)=>{s.board=board;});
+const addTwo=handler<void,State>((_,{board})=>{if(board!==undefined)board.add({by:2});});
+const pass=handler<{by:number},State>(({by},{board})=>{if(board!==undefined)board.add({by});});
+export const Relay=pattern((s:PatternState<State>)=>({connect:connect(s),addTwo:addTwo(s),pass:pass(s)}));"#;
+        let board = r#"
+import {pattern,handler,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {lines:Default<{by:number}[],[]>}
+const add=handler<{by:number},State>(({by},s)=>{s.lines.push({by});});
+export const Board=pattern((s:PatternState<State>)=>({count:s.lines.length,add:add(s)}));"#;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, person, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let relay = RuleSpace::install(&directory, &person, relay, |_| {}).await?;
+        let board = relay.beside(&directory, &person, board).await?;
+        let shared = &directory.shared;
+        let mut turn = shared.turn(relay.id).await.unwrap();
+        turn.slot.wake(shared, relay.id)?;
+        // A session can only name an instance that it has received.
+        person.ids.lock().unwrap().sent(board.id, board.instance);
+        let handle = Some(Argument::Handle(board.instance));
+        relay.submit_with(shared, &mut turn, (1, &person), "connect", handle)?;
+
+        let by = || {
+            Some(Argument::Number(commonfabric_core_ir::plan::Number::new(
+                1.0,
+            )))
+        };
+        let (sender, receiver) = (relay.plan.header.lineage.0, board.plan.header.lineage.0);
+        let covered = vec![(sender, "addTwo"), (sender, "pass"), (receiver, "add")].leak();
+        let (own, all) = (&covered[..2], &covered[..]);
+        let (mut lines, mut n) = (0, 1);
+        for (limits, verb, argument, admitted) in [
+            (AuthorityCase::Direct, "pass", by(), true),
+            (AuthorityCase::Within(relay.id), "pass", by(), true),
+            (AuthorityCase::DelegateWriter, "addTwo", None, true),
+            (AuthorityCase::DelegateVerbs(all), "addTwo", None, true),
+            (AuthorityCase::DelegateVerbs(all), "pass", by(), false),
+            (AuthorityCase::DelegateVerbs(own), "addTwo", None, false),
+            (AuthorityCase::Verb(sender, "addTwo"), "addTwo", None, false),
+        ] {
+            n += 1;
+            let (_lease, session, _output) = connect_writer(&host, limits);
+            let event = (n, &session);
+            let reason = relay.refusal(shared, &mut turn, event, verb, argument)?;
+            let expected = (!admitted).then_some(ReasonClass::Policy);
+            assert_eq!(reason, expected, "event {n}");
+            lines += usize::from(admitted);
+            let store = turn.slot.live.as_ref().unwrap().core.store();
+            let rows = store.read(|s| s.scan_relation(board.relation("by")))?;
+            assert_eq!(rows.len(), lines, "event {n}");
+        }
+        Ok(())
+    }
+
     /// A handler refuses because of a field that only the person it runs as may
     /// read. The commit is another member's than the creator's.
     #[tokio::test]
@@ -16052,11 +16178,33 @@ export const Pages=pattern((s:PatternState<State>)=>{
             directory: &super::super::Directory,
             peer: &Arc<Peer>,
             seed: u8,
+            compiled: CompiledRules,
+            edit: impl FnOnce(&mut commonfabric_core_ir::plan::ExecutablePlan),
+        ) -> HostResult<Self> {
+            let (id, _) = create_seeded(directory, peer, seed)?;
+            Self::install_in(directory, peer, (id, 33), compiled, edit).await
+        }
+
+        /// Installs another pattern in the same space.
+        async fn beside(
+            &self,
+            directory: &super::super::Directory,
+            peer: &Arc<Peer>,
+            code: &str,
+        ) -> HostResult<Self> {
+            let compiled = compile_rules(code);
+            Self::install_in(directory, peer, (self.id, 34), compiled, |_| {}).await
+        }
+
+        /// Creates an instance in the space `id` for the event `n`.
+        async fn install_in(
+            directory: &super::super::Directory,
+            peer: &Arc<Peer>,
+            (id, n): (SpaceId, u8),
             (request, mut compiled): CompiledRules,
             edit: impl FnOnce(&mut commonfabric_core_ir::plan::ExecutablePlan),
         ) -> HostResult<Self> {
             use commonfabric_core_ir::plan;
-            let (id, _) = create_seeded(directory, peer, seed)?;
             let mut plan = plan::decode_executable(&compiled.plan_bytes)?;
             edit(&mut plan);
             let mut full = plan::decode_plan(&compiled.with_debug())?;
@@ -16068,6 +16216,7 @@ export const Pages=pattern((s:PatternState<State>)=>{
             let lock = compiled.updated_lock.clone();
             let lineage = plan.header.lineage;
             let mut turn = directory.shared.turn(id).await.unwrap();
+            turn.slot.wake(&directory.shared, id)?;
             let live = turn.slot.live.as_mut().unwrap();
             live.save_system(peer.session, lineage, request, compiled)?;
             let created = crate::lifecycle::now();
@@ -16079,7 +16228,7 @@ export const Pages=pattern((s:PatternState<State>)=>{
                     &Default::default(),
                     false,
                     created as i64,
-                    Some((&[33; 32], live.position + 1)),
+                    Some((&[n; 32], live.position + 1)),
                 )
                 .unwrap()
                 .instance_id
@@ -16127,10 +16276,24 @@ export const Pages=pattern((s:PatternState<State>)=>{
             &self,
             shared: &Shared,
             turn: &mut Turn,
-            (n, peer): (u8, &Arc<Peer>),
+            event: (u8, &Arc<Peer>),
             name: &str,
             argument: Option<commonfabric_core_protocol::argument::Argument>,
         ) -> HostResult<()> {
+            let refusal = self.refusal(shared, turn, event, name, argument)?;
+            assert_eq!(refusal, None, "{name}");
+            Ok(())
+        }
+
+        /// Makes the same call, and returns why the event was refused.
+        fn refusal(
+            &self,
+            shared: &Shared,
+            turn: &mut Turn,
+            (n, peer): (u8, &Arc<Peer>),
+            name: &str,
+            argument: Option<commonfabric_core_protocol::argument::Argument>,
+        ) -> HostResult<Option<crate::protocol::ReasonClass>> {
             let mut verbs = self.plan.interface.verbs.iter();
             let (verb, _) = verbs
                 .find(|(_, v)| v.name.current.index_key() == name.as_bytes())
@@ -16151,13 +16314,26 @@ export const Pages=pattern((s:PatternState<State>)=>{
                 owning_row: None,
                 dependencies: vec![],
             };
+            let mut refusal = None;
             turn.slot.update(|live| {
                 let effects = live.application.effects.clone();
                 let (live, outcome, publication) =
                     live.application_event(peer, &message, &shared.policy, &effects, None)?;
-                assert!(publication.is_some(), "{name}: {outcome:?}");
+                if publication.is_none() {
+                    refusal = Some(match outcome {
+                        Some(Outcome::Refused { reason } | Outcome::Rejected { reason }) => {
+                            reason.class()
+                        }
+                        Some(Outcome::Receipt(receipt)) => match &receipt.disposition {
+                            call::Disposition::Refused { reason } => reason.class(),
+                            other => panic!("{name}: {other:?}"),
+                        },
+                        other => panic!("{name}: {other:?}"),
+                    });
+                }
                 Ok(live)
-            })
+            })?;
+            Ok(refusal)
         }
 
         /// Adds copies of a row of `relation` under the identifiers in
@@ -18848,6 +19024,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         DelegateWriter,
         /// A session that covers one verb.
         Verb([u8; 32], &'static str),
+        /// A delegate that covers these verbs.
+        DelegateVerbs(&'static [([u8; 32], &'static str)]),
         /// A session that covers one space.
         Within(SpaceId),
         Revoked,
@@ -20300,3 +20478,7 @@ export const Work=pattern((s:PatternState<State>)=>{
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/support/answers.rs"]
+mod answers;

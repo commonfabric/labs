@@ -86,8 +86,11 @@ The profile starts with these restrictions. Edit `profiles.json` to change them.
 `--fabric FILE` adds an entry of the built-in `fabric` provider to the profile.
 The file holds that one object, as a profile's `providers` lists it. The command
 refuses an entry of any other kind, because the entry of a tool endpoint holds a
-secret. The public ceiling still applies, so a session reads public rows alone
-until you raise both labels.
+secret. The public ceiling still applies. A session under it is shown nothing of
+a space that not everyone can read, and the provider refuses to open there. To
+work in such a space, name the person in the profile's `ceiling` and in the
+gateway's `service` label. The second change sends that person's private data to
+the gateway's model provider.
 
 ## The harness's home
 
@@ -143,13 +146,25 @@ the socket or with `--stdio`. Give `configuration.json` a `requests` array with
 one entry for each person and request pattern the worker serves. Each entry has
 these fields.
 
-| Field         | Meaning                                                                                                                                                                                                                                         |
-| ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `fabric`      | The Fabric provider settings. Set `target` to the instance address of `HarnessRequests`, `deployment` to the deployment DID, `identity` to the worker's seed file, `delegation` to the ordered link files and `journal` to a private directory. |
-| `home`        | Set to `true` to follow the issuer's private Home notices. The worker resolves each request against the signed stock queue plan at the same deployment. Defaults to `false` for a direct queue.                                                 |
-| `profile`     | The named profile for this queue. Its ceiling declares the read bound of the acts-for session. Any Fabric provider in the profile or its children uses the same deployment, key and delegation.                                                 |
-| `lease_ms`    | The lease to claim and renew, in milliseconds. The default is 30000. The engine clock advances in whole seconds. Choose a duration longer than one second and within the connector's cap.                                                       |
-| `progress_ms` | The minimum interval between progress writes in milliseconds. The default is 1000.                                                                                                                                                              |
+| Field         | Meaning                                                                                                                                                                                                                                                                                                                |
+| ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `fabric`      | The Fabric provider settings. Set `target` to the instance address of `HarnessRequests`, `deployment` to the deployment DID, `identity` to the worker's seed file, `delegation` to the ordered link files and `journal` to a private directory.                                                                        |
+| `home`        | Set to `true` to follow the issuer's private Home notices. The worker resolves each request against the signed stock queue plan at the same deployment. Defaults to `false` for a direct queue.                                                                                                                        |
+| `profiles`    | The named profiles that a request may ask for, at least one. A request that names none gets the first. The ceiling of each declares the read bound of its runs. Any Fabric provider in a profile or its children uses the same deployment, key and delegation. `profile` with one name does the same as a list of one. |
+| `lease_ms`    | The lease to claim and renew, in milliseconds. The default is 30000. The engine clock advances in whole seconds. Choose a duration longer than one second and within the connector's cap.                                                                                                                              |
+| `progress_ms` | The minimum interval between progress writes in milliseconds. The default is 1000.                                                                                                                                                                                                                                     |
+| `unlisted_ms` | How long a request that names a profile outside the list waits before the worker ends it with an error, in milliseconds. The default is 60000. Another harness of the same person can claim it in that time.                                                                                                           |
+
+One person needs one queue. A pattern names a profile with `profile` in the
+options of `agent()`, so one harness can do the work of patterns that need
+different tools or limits. The worker follows the queue under the ceilings of
+all listed profiles together, so the delegation has to cover them together. The
+worker sends no model request for a profile that its queue does not list. If no
+other harness claims such a request within `unlisted_ms`, the worker claims it
+and the pattern gets an error. The worker's standard error names the request and
+the profile. A harness that has its limit of runs in flight claims nothing until
+one ends. So where two harnesses of one person list different profiles, set
+`unlisted_ms` in both to more than the longest wait for a free place.
 
 A request gives no direct command, whoever wrote its text. A prompt part whose
 label names another person or an outside source is quoted material, and every
@@ -181,10 +196,15 @@ exposes `claim`, `renew`, `reportProgress` and `recordResult` to workers. For a
 request with progress enabled, the worker sends the latest `report_progress`
 message in each interval. A refused progress write leaves the run in flight. The
 worker intersects the profile's read bound with the request's `readCeiling`
-before opening the run and writing to the queue. A structured request supplies
-the schema that `submit_result` must satisfy. The schema is the pattern's text,
-so the model reads it in a part of the prompt. That part has the response label
-of the request, or none where the response label is public.
+before opening the run and writing to the queue. In a space that not everyone
+can read, the worker reads the queue as the requester, and every part of the
+prompt and the inputs carry the space's readers. A profile with a public ceiling
+then fails a structured request before the first model request, and leaves a
+request of the direct protocol pending with a message in the log. A structured
+request supplies the schema that `submit_result` must satisfy. The schema is the
+pattern's text, so the model reads it in a part of the prompt. That part has the
+response label of the request, or none where the response label is public and
+everyone can read the space.
 
 The requester can stop a request with the pattern's `cancel` verb or
 [`cf agent cancel`](../../../../docs/development/cf.md#agent-requests). The
@@ -228,9 +248,10 @@ and it goes in the profile's `providers`:
 ```
 
 `delegation` holds the link files in issuer order. The profile's `ceiling`
-bounds what the session reads. To read the person's own data, its
-confidentiality names that person. The entry can also allow the target's own
-exports by name. The harness reads these settings from the profile alone.
+bounds what the session reads. To read the person's own data, or anything in a
+space that not everyone can read, its confidentiality names that person. The
+local home is such a space. The entry can also allow the target's own exports by
+name. The harness reads these settings from the profile alone.
 
 ## Who may give a command
 
