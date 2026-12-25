@@ -1715,13 +1715,13 @@ export default pattern((s: PatternState<State>) => ({
   rename: rename(s), title: s.title,
   [UI]: <main><Memo text={s.title} rename={rename(s)} /></main>,
 }));"#,
-        r#"import { control, test } from "@commonfabric/pattern-language/test";
+        r#"import { button, control, test } from "@commonfabric/pattern-language/test";
 import P from "./main.tsx";
 export const uses = test("uses", (t) => { const a = t.owner("Ada"); const p = P({}); return [
-  a.clicks(control("button", "Use")), a.sees(control("status", "Part").textContent, " 0"),
-  a.sends(p.rename, { text: "Pear" }), a.clicks(control("button", "Use")),
+  a.presses(button("Use")), a.sees(control("status", "Part").textContent, " 0"),
+  a.sends(p.rename, { text: "Pear" }), a.presses(button("Use")),
   a.sees(control("status", "Part").textContent, "Pear 1"),
-  a.clicks(control("button", "Eat")), a.sees(p.title, "Core"),
+  a.presses(button("Eat")), a.sees(p.title, "Core"),
   a.sees(control("status", "Part").textContent, "Core 1") ]; });"#,
     );
     run(dir.path(), &["main.test.ts"], 0);
