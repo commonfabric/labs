@@ -185,9 +185,14 @@ impl DirectoryInputs {
                     .and_then(|bytes| declared(hash, &bytes)),
             })
         };
+        let reader = assets.installed_plan(self.plan);
         let mut references = inputs::References::new();
         for (&input, binding) in self.external() {
-            let Some(reference) = inputs::reference(snapshot, labels, binding, plan, &live)? else {
+            let optional = reader.is_some_and(|asset| {
+                inputs::optional(asset.installed.verified().executable(), input)
+            });
+            let found = inputs::reference(snapshot, labels, binding, optional, plan, &live)?;
+            let Some(reference) = found else {
                 return Ok(None);
             };
             references.insert(input, reference);
