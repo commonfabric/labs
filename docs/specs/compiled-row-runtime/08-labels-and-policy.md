@@ -741,7 +741,9 @@ timing the engine reports, and an audit record.
   inside a `map` has the label of its own row where the rows are evaluated one
   at a time ([VIEW-110](07-queries-views-and-rules.md#rules)), and the label of
   the whole list elsewhere. So has a request that is made for such an event, and
-  a row that fails does not hold back the requests of the others.
+  a row that fails does not hold back the requests of the others. Whether an
+  event is sent depends on the whole key, so the event and the answer of a call
+  of `once` or `agent` also have the label of each value in the key.
 - **LABEL-37.** A viewer who may read an order's flavor and not its delivery
   note can read a list of flavors, unless the note decided which orders are
   listed or how they are sorted.
@@ -820,7 +822,9 @@ none (D6).
   plan of the instance that owns the rows states the requirements of the field,
   resolved with that instance's inputs and with the person who created it. The
   handler that writes is one of the recipient's plan, so a write policy that
-  names a handler of the owner does not admit it (LABEL-103).
+  names a handler of the owner does not admit it (LABEL-103). A protected field
+  that the handler leaves out of a new row gets the default of the owner's plan
+  (LANG-120), so the recipient does not choose that value.
 
   An instance that reads such a collection shows a row by the rules of its own
   plan. Where the owner names the readers by a role, that plan has to name the

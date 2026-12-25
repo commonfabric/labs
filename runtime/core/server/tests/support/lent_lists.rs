@@ -410,6 +410,59 @@ async fn a_card_writes_an_owners_list_for_the_owner_of_the_page_only() {
     }
 }
 
+/// LANG-120. Nobody writes the default of a field that a card leaves out, so anybody may
+/// add the row. The value is the one that the page declares now, also for an older card.
+#[tokio::test]
+async fn a_card_adds_a_row_with_the_default_that_the_page_declares() {
+    let source = |default: &str| {
+        let line = format!(
+            r#"interface Line {{text:string;approval:Cfc<Default<string,"{default}">,{{ownerPrincipal:CurrentPrincipal}}>;note:WriteAuthorizedBy<Default<string,"nobody">,typeof sign>}}"#
+        );
+        SOURCE
+            .replace("LINES", "Line[]")
+            .replace("interface Line {text:string}", &line)
+            .replace("s.lines.remove(line);", "line.approval=\"granted\";")
+            .replace("line.text=to;", "line.note=to;")
+            .replace(
+                "const own = handler",
+                "const sign:(state:State)=>Verb<void> = handler<void,State>((_,s)=>{\
+                 for (const line of s.lines) line.note=\"signed\";});\nconst own = handler",
+            )
+            .replace("own:own(s), make", "sign:sign(s), own:own(s), make")
+            .replace(
+                "({text:l.text})), counted",
+                "({text:l.text,approval:l.approval,note:l.note})), counted",
+            )
+    };
+    let mut desk = Desk::install(&source("open")).await;
+    let page = desk.page;
+    let card = desk.make(page, "make").await;
+    let shown = ["open", "waiting", "granted", "nobody", "signed"];
+    assert_eq!(desk.press(2, card, "add", "Milk").await, None);
+    assert_eq!(desk.read(1, page, shown).await, [1, 0, 0, 1, 0]);
+
+    let saved = upgrade(&mut desk.owner, page, &source("waiting"), &desk.lock, 3, 1).await;
+    let SaveResult::Accepted { .. } = &saved else {
+        panic!("{saved:?}")
+    };
+    assert_eq!(desk.press(2, card, "add", "Bread").await, None);
+    assert_eq!(desk.read(1, page, shown).await, [1, 1, 0, 2, 0]);
+
+    // These handlers give the fields a value. Only the owner of the page may give an
+    // approval, and only a handler of the page a note.
+    let refusal = desk.press(2, card, "remove", "Milk").await;
+    assert_eq!(refusal, Some(ReasonClass::Policy));
+    assert_eq!(desk.press(1, card, "remove", "Milk").await, None);
+    let n = desk.next();
+    let texts = vec![
+        ("from", Argument::Text("Milk".into())),
+        ("to", Argument::Text("signed".into())),
+    ];
+    let outcome = attempt(&mut desk.owner, card, "change", n, texts).await;
+    assert_eq!(refused(&outcome), Some(ReasonClass::Policy));
+    assert_eq!(desk.read(1, page, shown).await, [0, 1, 1, 2, 0]);
+}
+
 /// A page with a list whose texts only its team may read. A card gets its team from the
 /// page, a part of that team, or another one.
 const TEAM: &str = r#"
