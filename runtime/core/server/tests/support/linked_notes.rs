@@ -154,6 +154,29 @@ async fn notes_that_link_back_show_each_other() {
     server.stop().await;
 }
 
+/// A text that takes the text of a note that cannot be read has no value either.
+/// It does not say that the note is gone.
+#[tokio::test]
+async fn a_text_that_needs_an_unavailable_note_is_unavailable() {
+    let whole = NOTE.replace(
+        r#"isUnavailable(n.note.shown)?"-":"+").join("")"#,
+        r#"n.note.shown).join("")"#,
+    );
+    assert_ne!(whole, NOTE);
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut notes = Notes::new(&server, &whole, 3).await;
+    // Notes 0 and 1 link to each other, so the text of each needs itself.
+    for (from, to) in [(0, vec![1, 2]), (1, vec![0])] {
+        notes.link(from, to).await;
+    }
+    let (rows, _) = notes.open(&server, 0).await;
+    assert_value(&rows, text("gone"));
+    assert_value(&rows, text("note 2 "));
+    assert!(!contains_value(&rows, text("note 1 ")));
+    server.stop().await;
+}
+
 /// A value can depend on whether a linked note has a page, and not read any of
 /// its values.
 #[tokio::test]

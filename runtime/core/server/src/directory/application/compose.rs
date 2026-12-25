@@ -1954,6 +1954,10 @@ impl Trail {
         if self.crossed || self.depth() > 0 {
             let count = self.indirect.get();
             if count >= MAX_INDIRECT {
+                if count == MAX_INDIRECT {
+                    crate::exec_core::diagnostics::left_out(&self.levels[0], MAX_INDIRECT);
+                    self.indirect.set(count + 1);
+                }
                 return None;
             }
             self.indirect.set(count + 1);
