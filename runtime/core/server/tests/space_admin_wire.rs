@@ -982,13 +982,12 @@ async fn authority_is_rechecked_for_every_directory_request() {
             .scoped(1, vec![], Some(scope.encode().unwrap()))
             .await;
         assert!(matches!(control, Control::Welcome { .. }));
-        subscribe(&mut s, target, 1).await;
         if scope.reads.is_some() {
-            assert!(matches!(
-                read(&mut s, target, 3, vec![], None).await,
-                ServerMessage::Refusal(_)
-            ));
+            for view in 1..=3 {
+                assert_hidden(&mut s, target, view).await;
+            }
         } else {
+            subscribe(&mut s, target, 1).await;
             subscribe(&mut s, target, 3).await;
         }
         assert!(matches!(
@@ -1129,6 +1128,22 @@ export const List = pattern((s:PatternState<State>)=>({
         .scoped(1, vec![], Some(scope.encode().unwrap()))
         .await;
     assert!(matches!(control, Control::Welcome { .. }));
+    // The space has no `everyone` entry, so a public bound is sent none of it.
+    assert!(Described::decode(&exchange(&mut limited, describe.clone()).await).is_none());
+    assert_hidden(&mut limited, app, export("count").id).await;
+    assert!(!matches!(
+        invoke(&mut limited, call(6, "edit")).await.outcomes[0].kind,
+        Outcome::Committed { .. }
+    ));
+    // A bound that names the owner is sent the interface, under its own role.
+    let scope = Scope {
+        reads: Some(vec![key(1).did().clone()]),
+        ..scope
+    };
+    let (mut limited, control) = server
+        .scoped(1, vec![], Some(scope.encode().unwrap()))
+        .await;
+    assert!(matches!(control, Control::Welcome { .. }));
     let limited_desc = Described::decode(&exchange(&mut limited, describe).await).unwrap();
     assert!(
         limited_desc
@@ -1142,7 +1157,7 @@ export const List = pattern((s:PatternState<State>)=>({
         ServerMessage::First(_)
     ));
     assert!(matches!(
-        invoke(&mut limited, call(6, "edit")).await.outcomes[0].kind,
+        invoke(&mut limited, call(10, "edit")).await.outcomes[0].kind,
         Outcome::Refused { .. }
     ));
     let refused = invoke(&mut sender, call(4, "edit")).await;
@@ -1155,10 +1170,12 @@ export const List = pattern((s:PatternState<State>)=>({
         matches!(accepted.outcomes[0].kind, Outcome::Committed { .. }),
         "{accepted:?}"
     );
-    assert!(matches!(
-        read(&mut owner, app, export("count").id, vec![], None).await,
-        ServerMessage::First(_)
-    ));
+    // Only `manage` by the owner and `add` by the sender took effect. The
+    // outcome of an edit under the public bound does not say so itself.
+    assert_value(
+        &rows(&mut owner, app, export("count").id, None).await,
+        Value::Number(2f64.to_bits()),
+    );
     server.stop().await;
 }
 
@@ -5935,6 +5952,15 @@ async fn instance_exports_protect_private_reads_and_public_writes() {
         SpaceVerb::Grant(Subject::Everyone, Role::Reader),
     )
     .await;
+    // The view is data of its own space too, which has no `everyone` entry.
+    assert_hidden(&mut limited, book.app, titles).await;
+    commit(
+        &mut owner,
+        book.target,
+        9,
+        SpaceVerb::Grant(Subject::Everyone, Role::Reader),
+    )
+    .await;
     assert_value(
         &rows(&mut limited, book.app, titles, None).await,
         Value::text(&"Note".into()),
@@ -6283,9 +6309,13 @@ export const Counter=pattern((s:PatternState<State>)=>({increment:increment(s),v
     );
 }
 
+#[path = "support/configured_references.rs"]
+mod configured_references;
 #[path = "support/cross_space_verbs.rs"]
 mod cross_space_verbs;
 
+#[path = "support/editor_page_instances.rs"]
+mod editor_page_instances;
 #[path = "support/instance_bindings.rs"]
 mod instance_bindings;
 #[path = "support/older_fields.rs"]

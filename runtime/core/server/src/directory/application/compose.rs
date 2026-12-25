@@ -566,7 +566,9 @@ fn root_prefix(path: &str) -> Option<&str> {
     }
 }
 
-fn declaration_name<'a>(plan: &'a ExecutablePlan, lock: &'a PlanLock) -> Option<&'a str> {
+/// Finds the name of a pattern by what it exports and takes. The lock names these
+/// for the pattern alone.
+fn exported_name<'a>(plan: &'a ExecutablePlan, lock: &'a PlanLock) -> Option<&'a str> {
     let root_view = crate::http::root_view(plan);
     if let Some(root) = lock.views.active.iter().find_map(|(path, n)| {
         let id = ViewId(*n);
@@ -577,7 +579,7 @@ fn declaration_name<'a>(plan: &'a ExecutablePlan, lock: &'a PlanLock) -> Option<
     }) {
         return Some(root);
     }
-    if let Some(root) = lock.exports.active.iter().find_map(|(path, n)| {
+    lock.exports.active.iter().find_map(|(path, n)| {
         let rest = path
             .strip_prefix("verb:")
             .filter(|_| plan.interface.verbs.contains_key(&VerbId(*n)))
@@ -586,7 +588,11 @@ fn declaration_name<'a>(plan: &'a ExecutablePlan, lock: &'a PlanLock) -> Option<
                     .filter(|_| plan.inputs.contains_key(&InputId(*n)))
             })?;
         root_prefix(rest)
-    }) {
+    })
+}
+
+fn declaration_name<'a>(plan: &'a ExecutablePlan, lock: &'a PlanLock) -> Option<&'a str> {
+    if let Some(root) = exported_name(plan, lock) {
         return Some(root);
     }
     if let Some((root, _, _, _)) = crate::exec_core::cursor::singletons(plan, lock).next() {
@@ -619,6 +625,40 @@ impl Program {
             lock,
             name,
         })
+    }
+
+    /// The program of the pattern that a place of this one names.
+    pub(crate) fn part(&self, place: SubPlanUseId) -> Option<Self> {
+        match self.declaration().plan.sub_plans.get(&place)?.target {
+            SubPlanTarget::Plan { hash } => self.with(hash),
+            SubPlanTarget::Reference { .. } => None,
+        }
+    }
+
+    /// The program of another pattern of the same source.
+    pub(super) fn with(&self, hash: PlanHash) -> Option<Self> {
+        let plan = self.assets.entries.get(&hash)?.installed.verified();
+        let name = declaration_name(plan.executable(), &self.lock)?.to_owned();
+        Some(Self {
+            assets: self.assets.clone(),
+            hash,
+            lock: self.lock.clone(),
+            name,
+        })
+    }
+
+    /// Finds the pattern of this source that had the plan `earlier` in another
+    /// version of it. A source cannot link its own plan.
+    pub(super) fn successor(&self, earlier: &VerifiedPlan) -> Option<Self> {
+        let lineage = self.declaration().plan.header.lineage;
+        let name = exported_name(earlier.executable(), &self.lock)?;
+        let (&hash, _) = self.assets.entries.iter().find(|&(&hash, asset)| {
+            let plan = asset.installed.verified();
+            hash != self.hash
+                && plan.header.lineage == lineage
+                && exported_name(plan.executable(), &self.lock) == Some(name)
+        })?;
+        self.with(hash)
     }
 
     pub(crate) fn input_name(&self, id: InputId) -> Option<&str> {
@@ -1294,7 +1334,7 @@ impl Live {
         labels: &mut LabelDictionary,
     ) -> Option<HostResult<ProviderExpiry>> {
         let (handle, interface, known) = edge;
-        let role = peer.access(self)?;
+        let role = peer.direct_read(self)?;
         if !role.can_read() {
             if peer.verified.live(now()).is_ok() {
                 world
@@ -1402,7 +1442,7 @@ impl Live {
             Some((live, address)) => (live, address.instance, Some(address)),
             None => (self, handle, None),
         };
-        let role = peer.access(live)?;
+        let role = peer.direct_read(live)?;
         if !role.can_read() {
             if external.is_some() && peer.verified.live(now()).is_ok() {
                 host.world
@@ -2417,7 +2457,7 @@ impl Live {
                                 interface,
                                 audience: existence.clone(),
                                 path,
-                                role: peer.access(self)?,
+                                role: peer.direct_read(self)?,
                             },
                             &declaration,
                             || selected.query_plan(None),
@@ -2481,7 +2521,7 @@ impl Live {
                         interface,
                         audience: existence.clone(),
                         path: Label::default(),
-                        role: peer.access(self)?,
+                        role: peer.direct_read(self)?,
                     };
                     frame
                         .project_reference(
@@ -3116,7 +3156,7 @@ pub(super) fn capture(
     installed: &InstancePlan,
     entry: &Staged,
     frame: &Frame,
-    origins: &BTreeMap<SubPlanUseId, pattern::Origin>,
+    origins: &pattern::Origins,
     class: impl Fn(&commonfabric_core_kernel::TimedLabel) -> Option<u32>,
 ) -> HostResult<Child> {
     let Change::CreateInstance { target, instance } = &entry.change else {
@@ -3125,42 +3165,26 @@ pub(super) fn capture(
     let Value::Reference(Reference::Pattern { use_id, bindings }) = &*target.value else {
         return Err("Missing configuration".into());
     };
-    let origin = origins.get(use_id).ok_or("Unknown configuration")?;
-    let source = live
-        .instance_plan(peer, *origin.id.as_bytes(), None)
-        .ok_or("Missing configurator")?;
+    let origin = origins.get(*use_id).ok_or("Unknown configuration")?;
     let host = Program::load(live, installed).ok_or("Missing host")?;
-    let source = Program::load(live, &source).ok_or("Missing origin")?;
-    let d = source.declaration();
-    let SubPlanTarget::Plan { hash } = d.plan.sub_plans[use_id].target else {
-        return Err("Invalid configuration".into());
-    };
-    let plan = source
-        .assets
-        .entries
-        .get(&hash)
-        .ok_or("Missing child")?
-        .installed
-        .verified();
-    let name = declaration_name(plan.executable(), &source.lock).ok_or("Missing declaration")?;
-    let child = Declaration {
-        plan,
-        lock: &source.lock,
-        name,
-    };
+    let mut patterns = pattern::Patterns::default();
+    let child = patterns.find(live, origin);
+    let child = child.ok_or("Unavailable configuration")?;
+    let child = child.declaration();
     let mut endpoints = BTreeMap::new();
-    for v in bindings.values() {
+    for (&input, v) in bindings {
         let Value::Reference(Reference::Handle(id)) = *v.value else {
             return Err("Missing handle".into());
         };
-        if !entry.bound_verbs.contains_key(&id) {
-            endpoints.insert(
-                id,
-                live.instance_plan(peer, *id.as_bytes(), None)
-                    .ok_or("Missing provider")?
-                    .hash,
-            );
+        if entry.bound_verbs.contains_key(&id) {
+            continue;
         }
+        // `find` has checked the instances that the reference itself binds.
+        if !origin.bindings.contains_key(&input) && !patterns.fits(live, &child, input, v) {
+            return Err("Unusable instance".into());
+        }
+        let provider = live.instance_plan(peer, *id.as_bytes(), None);
+        endpoints.insert(id, provider.ok_or("Missing provider")?.hash);
     }
     let class = |l: &commonfabric_core_kernel::TimedLabel| -> HostResult<u32> {
         class(l).ok_or_else(|| "Missing capture label".into())
@@ -3168,7 +3192,7 @@ pub(super) fn capture(
     if target.label != entry.label || instance.label != entry.label {
         return Err("Inconsistent instance label".into());
     }
-    let captured = frame.capture(&host.declaration(), &d, &child, entry, &endpoints, class)?;
+    let captured = frame.capture(&host.declaration(), &child, entry, &endpoints, class)?;
     Ok(Child {
         label: class(&entry.label)?,
         plan: child.plan.executable().clone(),

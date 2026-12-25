@@ -582,9 +582,12 @@ name.
   release
   ([FOLLOW-16](25-releases-and-following.md#learning-of-a-release)). A
   reference that names an earlier version makes an instance of the
-  version the space holds. An upgrade that removes or changes the type of
-  an input some stored pattern reference binds is refused, as LIFE-12
-  refuses any upgrade that would break stored state.
+  version the space holds. An upgrade can remove a pattern that a stored
+  pattern reference names, or remove or change an input that it binds. The
+  upgrade is not refused for that. The reference stays stored and equal to
+  itself, but it makes no instance, and a site that applies it shows
+  nothing. The other fields of the row that holds it, and the other rows,
+  are not affected.
 
 - **DATA-79.** A verb reference names a verb of an instance, or a handler
   with its state bound. It holds the instance, the handler, and a

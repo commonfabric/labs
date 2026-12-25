@@ -457,9 +457,22 @@ to enter on a device, and IDENT-10 alone would let them link none.
 - **IDENT-17.** A session may narrow itself. When it opens, a client may
   state a scope for the session
   ([CONN-8](17-connection-and-compatibility.md#opening-a-session)), and
-  the server applies it as IDENT-14 applies a link. A session that states
-  a bound on reads is sent nothing above it, and a session whose stated
-  scope the server cannot apply is refused when it opens.
+  the server applies it as IDENT-14 applies a link. A session that
+  states a bound on reads is sent nothing above it, and a session whose
+  stated scope the server cannot apply is refused when it opens. What a
+  space governs because it has no label (D38) is within the bound only
+  where the space's readers are: where everyone may read the space, or
+  the bound names one of its readers or the session's own principal.
+  This covers rows, interfaces, the space's own views and outcomes. An
+  event is accepted below that, and its outcome is then `Undisclosed`
+  (CALL-16). Such an event names its target instance although the session
+  was not sent it, provided the instance's existence label is within the
+  bound. An instance above the bound gets the answer a missing one gets.
+  The verbs of the space instance need a bound that names the session's
+  own principal, except those for requests
+  ([EFFECT-85](10-effects-and-agents.md)).
+  Every row or instance the event passes still has to have been sent to
+  the session (CLIENT-18).
 - **IDENT-26.** When an `acts-for` session states a bound on reads in
   `open`, every argument of every event it submits carries at least that
   confidentiality, including nested values and captured session inputs.
