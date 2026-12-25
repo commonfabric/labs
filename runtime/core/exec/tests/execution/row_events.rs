@@ -108,30 +108,39 @@ fn a_row_the_writer_may_not_read_stops_only_its_own_event() {
 /// is sent a second time.
 #[test]
 fn a_key_of_a_fixed_text_stays_the_same_when_another_text_is_added() {
-    let markers = |key: &str| {
-        let mut tasks = Tasks::new(&format!(
+    const OPEN: &str = r#"type State = "open" | "sent";
+const state = (text: string): State => text === "a" ? "open" : "sent";"#;
+    const SWAPPED: &str = r#"type State = "open" | "sent";
+const state = (text: string): State => text === "a" ? "sent" : "open";"#;
+    // The new text comes before the others in the order of the plan.
+    const LATER: &str = r#"type State = "open" | "later" | "sent";
+const state = (text: string): State => text === "a" ? "open" : text === "z" ? "later" : "sent";"#;
+    const TEXT: &str = r#"const state = (text: string): string => text === "a" ? "open" : "sent";"#;
+    let markers = |functions: &str, key: &str| {
+        let list = format!(
             "{{ send, list: s.tasks.map((t) => once(send, {{ note: t.text }}, {key}).pending) }}"
-        ));
+        );
+        let mut tasks = Tasks::with_functions(functions, &list);
+        let mut types = tasks.plan.types.iter();
+        let is_fixed = types.any(|ty| {
+            matches!(ty, TypeDef::Enum { cases } if cases.values().any(|text| *text == "open".into()))
+        });
+        assert_eq!(is_fixed, functions != TEXT);
         for (row, text) in [(1, "a"), (2, "b")] {
             tasks.insert(row, PUBLIC, text, None);
         }
         let events = send(&mut tasks).unwrap().events.into_iter();
-        events
-            .map(|event| (event.owner, event.marker))
-            .collect::<BTreeMap<_, _>>()
+        let markers: Vec<_> = events.map(|event| (event.owner, event.marker)).collect();
+        assert_eq!(markers.len(), 2);
+        markers.into_iter().collect::<BTreeMap<_, _>>()
     };
-    let before = r#"(t.text === "a" ? "open" : "sent")"#;
-    let after = r#"(t.text === "a" ? "open" : t.text === "z" ? "later" : "sent")"#;
-    assert_eq!(markers(before).len(), 2);
-    assert_eq!(markers(before), markers(after));
-    // The same text has the same key where its type is `string`.
-    let text = r#"`${t.text === "a" ? "open" : "sent"}`"#;
-    assert_eq!(markers(before), markers(text));
-    let record = |key: &str| markers(&format!("{{ of: t, state: {key} }}"));
-    assert_eq!(record(before), record(after));
-    let swapped = markers(r#"(t.text === "a" ? "sent" : "open")"#);
-    for (row, marker) in markers(before) {
-        assert_ne!(swapped[&row], marker);
+    for key in ["state(t.text)", "{ of: t, state: state(t.text) }"] {
+        let before = markers(OPEN, key);
+        assert_eq!(before, markers(LATER, key), "{key}");
+        assert_eq!(before, markers(TEXT, key), "{key}");
+        for (row, marker) in markers(SWAPPED, key) {
+            assert_ne!(before[&row], marker, "{key}");
+        }
     }
 }
 
