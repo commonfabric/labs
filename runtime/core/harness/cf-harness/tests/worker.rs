@@ -78,25 +78,36 @@ fn run_leased(pattern: &mut Pattern, world: &World, lease: u64) -> Worker {
 
 #[test]
 fn a_private_key_refuses_a_public_profile_before_dispatch() {
-    let pattern = Pattern::private_key();
-    let world = World::new(
-        vec![
-            calls("submit_result", json!({"result":"done"})),
-            says("done"),
-        ],
-        json!({}),
-    );
-    let mut worker = pattern.start(&world, 2, 30_000);
-    let result = worker.event(RESULT);
-    assert!(world.gateway.recorded().is_empty());
-    pattern.check_arguments(
-        &worker,
-        &result,
-        "Your agent did not run. The text for it holds something that its settings or the limit of \
-         this request do not let it see.",
-    );
-    // At its start the worker names the command that lifts the public ceiling.
-    worker.reports("cf-harness config person --profile main");
+    // The connector's row says that the text itself is public. In another queue
+    // the text has the label of the row.
+    for (connector, reason) in [
+        (
+            true,
+            "Your agent did not run. Its request holds something that its settings do not let it \
+             see. The profile's `ceiling` says what it may see.",
+        ),
+        (
+            false,
+            "Your agent did not run. The text for it, in the field `promptParts`, holds something \
+             that its settings do not let it see. The profile's `ceiling` says what it may see.",
+        ),
+    ] {
+        let mut pattern = Pattern::private_key();
+        pattern.connector = connector;
+        let world = World::new(
+            vec![
+                calls("submit_result", json!({"result":"done"})),
+                says("done"),
+            ],
+            json!({}),
+        );
+        let mut worker = pattern.start(&world, 2, 30_000);
+        let result = worker.event(RESULT);
+        assert!(world.gateway.recorded().is_empty());
+        pattern.check_arguments(&worker, &result, reason);
+        // At its start the worker names the command that lifts the public ceiling.
+        worker.reports("cf-harness config person --profile main");
+    }
 }
 
 /// A request of the direct protocol has no task. The scenario

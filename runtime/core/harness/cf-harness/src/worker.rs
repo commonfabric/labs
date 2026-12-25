@@ -107,6 +107,14 @@ const PRIVATE_QUEUE: &str = "Your agent did not run. Not everyone can read this 
     the profile's `ceiling` and in the gateway's `service` label. The command `cf-harness config \
     person` does both.";
 
+// A request that states a limit of its own holds nothing above that limit
+// (`stock`). So only the profile can be the reason for these two.
+const TEXT_ABOVE_CEILING: &str = "Your agent did not run. The text for it, in the field \
+    `promptParts`, holds something that its settings do not let it see. The profile's `ceiling` \
+    says what it may see.";
+const REQUEST_ABOVE_CEILING: &str = "Your agent did not run. Its request holds something that its \
+    settings do not let it see. The profile's `ceiling` says what it may see.";
+
 pub(crate) fn reserved(key: &IdempotencyKey) -> bool {
     key.as_str().starts_with(PREFIX)
 }
@@ -993,17 +1001,12 @@ impl Worker {
         if task.parts.is_empty() {
             return Err("Missing prompt parts".into());
         }
-        if (self.unbounded(row) && !can_write(&row.response.0, &self.ceiling.0))
-            || task
-                .parts
-                .iter()
-                .any(|(_, label)| !can_write(&self.held(label).0, &self.ceiling.0))
-        {
-            return Err(
-                "Your agent did not run. The text for it holds something that its settings or \
-                 the limit of this request do not let it see."
-                    .into(),
-            );
+        let above = |label: &Label| !can_write(&label.0, &self.ceiling.0);
+        if task.parts.iter().any(|(_, label)| above(&self.held(label))) {
+            return Err(TEXT_ABOVE_CEILING.into());
+        }
+        if self.unbounded(row) && above(&row.response) {
+            return Err(REQUEST_ABOVE_CEILING.into());
         }
         let mut profile = self.service.profile(name).ok_or("Missing profile")?.clone();
         profile.ceiling = self.ceiling.clone();
