@@ -2093,6 +2093,65 @@ fn a_policy_names_its_sole_handler_beside_its_write_conditions() {
     assert_eq!(policy(&[]).sole_handler(), None);
 }
 
+#[test]
+fn a_write_observes_a_replaced_text_and_another_persons_value() {
+    let policy = |parameter| PolicyDef {
+        integrity: IntegrityExpr::None,
+        confidentiality: Confidentiality {
+            clauses: [PolicyClause {
+                alternatives: [PolicyAtom {
+                    kind: 0,
+                    parameters: vec![parameter],
+                    guards: Default::default(),
+                    evidence: Default::default(),
+                }]
+                .into(),
+            }]
+            .into(),
+        },
+        authorship: None,
+        represented_principal: None,
+        authorized_writers: None,
+    };
+    let actor = AtomParameter::Context {
+        value: ContextValue::Principal,
+    };
+    let (personal, named) = (PolicyId(1), PolicyId(2));
+    let mut plan = generated_plan(0).executable;
+    plan.policies = [
+        (personal, policy(actor)),
+        (named, policy(AtomParameter::Int { value: 1 })),
+    ]
+    .into();
+    let relation = plan.relations.get_mut(&RELATION).unwrap();
+    relation.scope = Scope::PerSpace;
+    relation.policies.existence = None;
+    relation.policies.declared_floor = None;
+    let mut observes = |floor, storage, scope: Option<Scope>| {
+        let relation = plan.relations.get_mut(&RELATION).unwrap();
+        let field = relation.fields.get_mut(&FIELD).unwrap();
+        (field.floor, field.storage) = (floor, storage);
+        let scopes = scope.map(|scope| {
+            let column = FieldUse {
+                relation: RELATION,
+                field: FIELD,
+            };
+            (column, scope)
+        });
+        plan.interface.field_scopes = scopes.into_iter().collect();
+        plan.observes_replaced(RELATION, FIELD)
+    };
+    for floor in [None, Some(named)] {
+        assert!(!observes(floor, StorageClass::Column, None));
+        assert!(observes(floor, StorageClass::CollaborativeText, None));
+    }
+    assert!(observes(Some(personal), StorageClass::Column, None));
+    // Each person replaces only their own value.
+    let own = Some(Scope::PerUser);
+    assert!(!observes(Some(personal), StorageClass::Column, own));
+    assert!(plan.observes_replaced(RelationId(99), FIELD));
+}
+
 /// A plan whose last constant is the shape of
 /// `{ kind: "a"; list?: number[]; mark?: true } | { kind: "b"; "é.": [string, "x" | "y"] }`.
 fn json_plan() -> (ExecutablePlan, ConstantId) {

@@ -2948,6 +2948,7 @@ impl<'a> Lower<'a, '_> {
             site.instruction -= if mapped { 1 } else { 2 };
             self.sinks.push(Sink {
                 write: false,
+                observes_replaced: false,
                 direct: None,
                 destination: Trace::new(),
                 site,

@@ -318,11 +318,29 @@ fn a_late_observation_affects_a_write_staged_before_the_guard() {
 }
 
 #[test]
-fn admission_observes_the_previous_label_of_another_overwritten_field() {
-    let handler = Handler::guarded("s.visible = 1; s.secret = 2;");
-    handler.check(CLOSED, false, PublicWrites(2));
-    handler.check(CLOSED, true, WriteRefused);
-    assert_eq!(handler.flows[0].decision, Decision::DecidedAtRunTime);
+fn a_replaced_value_does_not_limit_the_other_writes() {
+    for policy in ["MaxConfidentiality", "Confidential"] {
+        for body in [
+            "s.visible = 1; s.secret = 2;",
+            "s.secret = 2; s.visible = 1;",
+        ] {
+            let handler = Handler::guarded_by(policy, body);
+            for private in [false, true] {
+                handler.check(CLOSED, private, PublicWrites(2));
+            }
+            for flow in &handler.flows {
+                assert_eq!(flow.decision, Decision::Allowed, "{policy} {body}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_private_condition_limits_every_write_that_it_decides() {
+    let body = "if (s.gate) { if (s.secret > 0) { s.visible = 1; s.secret = 2; } }";
+    let handler = Handler::guarded(body);
+    handler.check(OPEN_ONE, false, PublicWrites(2));
+    handler.check(OPEN_ONE, true, WriteRefused);
 }
 
 #[test]

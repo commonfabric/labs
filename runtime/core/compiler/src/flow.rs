@@ -127,6 +127,8 @@ pub(crate) struct Assignment {
 #[derive(Clone)]
 pub(crate) struct Sink {
     pub write: bool,
+    /// The write depends on the label of the value that it replaces.
+    pub observes_replaced: bool,
     /// Only a direct assignment to the current handler's state.
     pub direct: Option<Assignment>,
     pub site: InstructionSite,
@@ -164,13 +166,14 @@ impl<'a> Batch<'a> {
         budget: &mut Budget,
     ) -> Result<Self, Error> {
         let mut restricted = false;
-        // Admission observes the prior labels of overwritten fields.
-        // Different ceilings can make even two constant writes depend
+        // Some writes observe the label of the value that they replace.
+        // Different ceilings can then make even two constant writes depend
         // on live storage. The source report sees only declared reads.
         let mut writes = sinks.iter().filter(|s| s.write);
-        let mut live_admission = writes
-            .next()
-            .is_some_and(|first| writes.any(|s| s.ceiling != first.ceiling));
+        let mut live_admission = sinks.iter().any(|s| s.observes_replaced)
+            && writes
+                .next()
+                .is_some_and(|first| writes.any(|s| s.ceiling != first.ceiling));
         for read in branch.iter().chain(
             sinks
                 .iter()

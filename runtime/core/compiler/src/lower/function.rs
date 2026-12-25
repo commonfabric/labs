@@ -1243,9 +1243,13 @@ impl<'a> Lower<'a, '_> {
         ]
         .into_iter()
         .flatten()
-        .collect();
+        .collect::<Vec<_>>();
+        let personal = |id| self.plan.policies[id].confidentiality.names_actor();
         Sink {
             write: true,
+            observes_replaced: def
+                .is_some_and(|def| def.storage == StorageClass::CollaborativeText)
+                || ceiling.iter().any(personal),
             direct: None,
             destination: Trace::new(),
             site,

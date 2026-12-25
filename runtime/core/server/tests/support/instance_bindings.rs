@@ -1402,6 +1402,57 @@ export const Page = pattern((s:PatternState<State>)=>({
     server.stop().await;
 }
 
+/// One "Save" changes a field that everyone reads and one that only its owner
+/// reads. The value that was private before decides neither.
+#[tokio::test]
+async fn a_handler_changes_a_public_and_a_private_field_of_an_existing_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, target, 10, grant).await;
+    let source = r#"
+import {pattern,handler,type PatternState,type Confidential,type Default,type Principal,type UserRole,UI} from "@commonfabric/pattern-language";
+type Private<T> = Confidential<T, readonly [UserRole<"owner">]>;
+type State = {owner:Principal;draft:Private<Default<string,"draft price">>;items:Default<{title:string;price:Private<string>}[],[]>};
+const add = handler<void,State>((_,s)=>{s.items.push({title:"first title",price:"first price"});});
+const keep = handler<void,State>((_,s)=>{for(const item of s.items) item.price=s.draft;});
+const save = handler<void,State>((_,s)=>{
+    for(const item of s.items) { item.title="second title"; item.price="second price"; }
+});
+const reversed = handler<void,State>((_,s)=>{
+    for(const item of s.items) { item.price="third price"; item.title="third title"; }
+});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), keep:keep(s), save:save(s), reversed:reversed(s), prices:s.items.map(item=>({price:item.price})),
+    [UI]: <div>{s.items.map(item=><p>{item.title}</p>)}</div>
+}));
+"#;
+    let page = pattern(&mut owner, target, source, 1).await;
+    let role = [("owner", text(&did(&id(1))))];
+    let app = instance(&mut owner, target, &page, 2, &role).await;
+    invoke_unit(&mut owner, app, "add", 3).await;
+    // This value brings its own label.
+    invoke_unit(&mut owner, app, "keep", 6).await;
+    let titles = page.views.active["entry#Page.[UI]"];
+    let prices = page.views.active["entry#Page.prices"];
+    let mut reader = server.connect(2).await;
+    for (verb, nonce, order) in [("save", 7, "second"), ("reversed", 9, "third")] {
+        invoke_unit(&mut owner, app, verb, nonce).await;
+        let shown = rows(&mut reader, app, titles, None).await;
+        assert!(holds(&shown, &format!("{order} title")), "{verb}");
+        let price = format!("{order} price");
+        assert!(
+            holds(&rows(&mut owner, app, prices, None).await, &price),
+            "{verb}"
+        );
+        let reply = exchange(&mut reader, subscription(app.0, app.1, prices)).await;
+        assert!(!holds(&reply, &price), "{verb}");
+        invoke_unit(&mut owner, app, "keep", nonce + 1).await;
+    }
+    server.stop().await;
+}
+
 /// A rule runs for a person who has no session, and an event on a branch stores
 /// no value for a person or a session. A new row can have only the default
 /// there.

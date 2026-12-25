@@ -425,6 +425,7 @@ impl<'a> Lower<'a, '_> {
         });
         self.sinks.push(Sink {
             write: false,
+            observes_replaced: false,
             direct: None,
             destination: Trace::new(),
             site: frame.site(),
