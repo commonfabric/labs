@@ -729,7 +729,7 @@ impl Snapshot {
             partition: partition(actor),
             ..Default::default()
         };
-        let lock = core.lineage_lock(root.lineage)?;
+        let lock = core.instance_lock(root.lineage, root.plan)?;
         let relations = plan
             .relations
             .iter()
