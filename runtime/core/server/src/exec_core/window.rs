@@ -40,7 +40,11 @@ type Evaluation = (
 
 pub(crate) struct Window {
     pub lease: super::WindowLease,
+    /// The last change to a relation of the plan, in any instance.
     revision: u64,
+    /// The instances whose rows the page shows, and the last change to them.
+    /// `None` stands for all instances.
+    shown: Option<(BTreeSet<[u8; 32]>, u64)>,
     pub plan: Arc<PlanAsset>,
     pub session_independent: bool,
     pub delivery: Option<Delivery>,
@@ -85,6 +89,7 @@ impl ExecSpaceCore {
         Some(Window {
             lease,
             revision: 0,
+            shown: None,
             slot: ViewId(request.view),
             session_independent: cursor::session_independent(&plan),
             plan,
@@ -109,8 +114,28 @@ impl Window {
             .unwrap_or_default()
     }
 
-    pub(crate) fn changed(&self, engine: &ExecSpaceCore) -> bool {
+    /// The last change to the rows that a person can have in `instances`.
+    fn revision_in(
+        &self,
+        engine: &ExecSpaceCore,
+        instances: &BTreeSet<[u8; 32]>,
+        person: [u8; 32],
+    ) -> u64 {
+        let relations = self.plan.relations.iter().flat_map(|(&id, relation)| {
+            let owner = move |i| crate::directory::application::owner(i, person, relation.scope);
+            let key = super::key(&self.plan, id);
+            instances
+                .iter()
+                .map(move |&i| engine.bindings.revisions.of(key, owner(i)))
+        });
+        relations.max().unwrap_or_default()
+    }
+
+    pub(crate) fn changed(&self, engine: &ExecSpaceCore, person: [u8; 32]) -> bool {
         self.revision != self.revision(engine)
+            && self.shown.as_ref().is_none_or(|(instances, last)| {
+                *last != self.revision_in(engine, instances, person)
+            })
     }
 
     pub(crate) fn observe(
@@ -118,9 +143,15 @@ impl Window {
         engine: &ExecSpaceCore,
         pins: &super::WindowTargets,
         targets: BTreeSet<super::Target>,
+        instances: Option<BTreeSet<[u8; 32]>>,
+        person: [u8; 32],
     ) {
         self.lease.update(engine, pins, targets);
         self.revision = self.revision(engine);
+        self.shown = instances.map(|instances| {
+            let last = self.revision_in(engine, &instances, person);
+            (instances, last)
+        });
     }
     pub(crate) fn sources(
         &mut self,

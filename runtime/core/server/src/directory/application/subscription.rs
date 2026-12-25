@@ -698,8 +698,17 @@ impl Subscription {
                 }
             }
         }
+        // Rows of a configured instance can have the person who wrote them as
+        // their owner, so each change to the relations counts for its page.
+        let configured = installed.ui.as_ref().is_some_and(super::Ui::configured);
+        let instances = (!configured).then(|| {
+            let read = dependencies.iter().copied();
+            read.chain([self.instance]).collect()
+        });
         live.with_space_engine(|engine| {
-            self.window.observe(engine, &rendered.pins, targets);
+            let person = peer.session.principal.0;
+            self.window
+                .observe(engine, &rendered.pins, targets, instances, person);
             Ok(())
         })
         .ok()?;

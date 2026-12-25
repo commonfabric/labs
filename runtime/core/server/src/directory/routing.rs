@@ -5842,7 +5842,9 @@ impl Live {
                                     && (branch.is_some()
                                         || !self
                                             .with_space_engine(|engine| {
-                                                Ok(read.window.changed(engine))
+                                                Ok(read
+                                                    .window
+                                                    .changed(engine, peer.session.principal.0))
                                             })
                                             .unwrap_or(true))
                             {

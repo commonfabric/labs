@@ -43,8 +43,26 @@ export const Page = pattern((s:PatternState<{poll:InstanceRef<{shown:string}>}>)
 }));
 "#;
 
+/// Sends its votes to a poll.
+const VOTER: &str = r#"
+import {pattern,handler,type InstanceRef,type PatternState,type Verb} from "@commonfabric/pattern-language";
+type State = {poll:InstanceRef<{vote:Verb<void>}>};
+const vote = handler<void,State>((_,s)=>{s.poll.vote();});
+export const Page = pattern((s:PatternState<State>)=>({vote:vote(s)}));
+"#;
+
 /// The pages that the server computed for a change.
 static COMPUTED: AtomicUsize = AtomicUsize::new(0);
+
+/// Starts the count. It belongs to the process.
+fn observe() {
+    let set = OBSERVER.set(|event| {
+        if let Observation::Refresh(_) = event {
+            COMPUTED.fetch_add(1, SeqCst);
+        }
+    });
+    assert!(set.is_ok());
+}
 
 struct Tab {
     person: u8,
@@ -92,8 +110,16 @@ impl Tab {
     }
 }
 
-/// A space with the poll, where people 1, 3, 4 and 5 may write.
-async fn poll(server: &Server) -> (Socket, Space, Space, PlanLock) {
+/// A space where people 1, 3, 4 and 5 may write, with an instance of `POLL`.
+struct Poll {
+    owner: Socket,
+    space: Space,
+    topic: [(&'static str, Value); 1],
+    app: Space,
+    lock: PlanLock,
+}
+
+async fn poll(server: &Server) -> Poll {
     let (mut owner, space) = setup(server).await;
     for member in 3..=5 {
         let grant = SpaceVerb::Grant(person(member), Role::Writer);
@@ -105,24 +131,29 @@ async fn poll(server: &Server) -> (Socket, Space, Space, PlanLock) {
     let lock = pattern(&mut owner, space, POLL, 3).await;
     let topic = [("topic", address(server, topic))];
     let app = instance(&mut owner, space, &lock, 4, &topic).await;
-    (owner, space, app, lock)
+    Poll {
+        owner,
+        space,
+        topic,
+        app,
+        lock,
+    }
 }
 
 #[tokio::test]
 async fn a_personal_press_computes_only_the_pages_of_that_person() {
-    // The counter belongs to the process.
     if !plan_loads::alone() {
         return;
     }
-    let set = OBSERVER.set(|event| {
-        if let Observation::Refresh(_) = event {
-            COMPUTED.fetch_add(1, SeqCst);
-        }
-    });
-    assert!(set.is_ok());
+    observe();
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
-    let (mut owner, _, app, lock) = poll(&server).await;
+    let Poll {
+        mut owner,
+        app,
+        lock,
+        ..
+    } = poll(&server).await;
     let mut tabs = vec![];
     // The person who presses has two tabs open.
     for person in [1, 1, 3, 4, 5] {
@@ -177,7 +208,12 @@ async fn a_personal_press_computes_only_the_pages_of_that_person() {
 async fn a_personal_press_reaches_a_page_that_reads_the_instance() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
-    let (mut owner, space, app, _) = poll(&server).await;
+    let Poll {
+        mut owner,
+        space,
+        app,
+        ..
+    } = poll(&server).await;
     let lock = pattern(&mut owner, space, READER, 5).await;
     let there = [("poll", address(&server, app))];
     let reader = instance(&mut owner, space, &lock, 6, &there).await;
@@ -194,5 +230,48 @@ async fn a_personal_press_reaches_a_page_that_reads_the_instance() {
     let mut other = server.connect(3).await;
     invoke_unit(&mut other, app, "count", 20).await;
     tabs[1].shows("reads mine 1").await;
+    server.stop().await;
+}
+
+/// Instances of one pattern keep their rows in the same tables.
+#[tokio::test]
+async fn a_press_in_one_instance_computes_no_page_of_another() {
+    if !plan_loads::alone() {
+        return;
+    }
+    observe();
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let Poll {
+        mut owner,
+        space,
+        topic,
+        app,
+        lock,
+    } = poll(&server).await;
+    let other = instance(&mut owner, space, &lock, 5, &topic).await;
+    let voter = pattern(&mut owner, space, VOTER, 6).await;
+    let there = [("poll", address(&server, app))];
+    let voter = instance(&mut owner, space, &voter, 7, &there).await;
+    let mut tabs = vec![];
+    for (person, app) in [(1, app), (3, app), (1, other), (3, other)] {
+        let mut tab = Tab::open(&server, person, app, &lock).await;
+        tab.shows("0 votes").await;
+        tabs.push(tab);
+    }
+    let before = COMPUTED.load(SeqCst);
+    for n in 1..=3 {
+        // The last vote comes from an instance of another pattern.
+        let sender = if n == 3 { voter } else { app };
+        invoke_unit(&mut owner, sender, "vote", 10 + n).await;
+        for tab in &mut tabs[..2] {
+            tab.shows(&format!("{n} votes")).await;
+        }
+    }
+    invoke_unit(&mut owner, other, "vote", 20).await;
+    for tab in &mut tabs[2..] {
+        tab.shows("1 votes").await;
+    }
+    assert_eq!(COMPUTED.load(SeqCst) - before, 4 * 2);
     server.stop().await;
 }
