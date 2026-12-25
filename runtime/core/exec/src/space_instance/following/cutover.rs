@@ -363,6 +363,18 @@ impl SpaceInstance {
         )
     }
 
+    /// Returns true if a compiler is recorded that gives the plan of this
+    /// version from its bundle (LIFE-97).
+    pub(in crate::space_instance) fn compared_release(
+        &self,
+        saved: &Saved,
+    ) -> binding::Result<bool> {
+        let Some(bundle) = saved.bundle_id else {
+            return Ok(false);
+        };
+        Ok(release_compiler(&self.store, saved.plan_hash, bundle)?.is_some())
+    }
+
     /// Records that compiler `version` gave `plan` from `bundle` (LIFE-97).
     /// Only a server that compiled the bundle itself can know this. It stays
     /// true for every release with this plan and bundle, and no other.
