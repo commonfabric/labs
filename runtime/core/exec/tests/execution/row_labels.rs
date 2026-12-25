@@ -884,3 +884,182 @@ fn a_list_that_skips_withheld_rows_labels_each_shown_row_on_its_own() {
     assert_eq!(output.existence, own);
     assert_eq!(skipped, [row_id(3)]);
 }
+
+/// What a reader of public data sees of each value that a view draws in a row
+/// with the statements `body`. The private text of the row is `secret`.
+fn drawn(body: &str, secret: &str) -> Vec<String> {
+    let functions = r#"
+const kind = (text: string): number => { if (text === "a") return 1; return 2; };
+const add = (to: string[], text: string): number => { if (text === "a") to.push("b"); return 0; };
+const addTwice = (to: string[], text: string): number => add(to, "z") + add(to, text);
+const addFor = (to: string[], text: string): number => { for (const one of text) to.push(one); return 0; };
+const set = (to: Map<string, string>, text: string): number => { if (text === "a") to.set("k", "v"); return 0; };
+const same = (list: string[]): string[] => list;
+const drop = (from: string[][], text: string): number => { if (text === "a") from.pop(); return 0; };
+const assigned = (text: string): number => { let n = 1; if (text === "a") { n = 2; } return n; };
+const counted = (text: string): number => { let n = 0; ["a", "b"].forEach((one) => { if (one === text) n += 1; }); return n; };
+const units = (text: string): number => { let n = 0; while (n < text.length) n += 1; return n; };
+const demand = (text: string): void => { if (text === "a") throw new Error("a"); };
+"#;
+    let list = format!("{{ [UI]: <main>{{s.tasks.map((t) => {{ {body} }})}}</main> }}");
+    let mut tasks = Tasks::with_functions(functions, &list);
+    tasks.insert(3, private(), secret, None);
+    let public = tasks.labels.public();
+    let rows = tasks.view().unwrap().rows;
+    // The row covers everything that was read for it, whatever its values say.
+    assert_ne!(rows[0].record.label, public, "{body}");
+    let Value::Record(fields) = &*rows[0].record.value else {
+        return vec!["#".into()];
+    };
+    let fields = fields.values().map(|field| {
+        let mut text = String::new();
+        show(field, &public, &mut text);
+        text
+    });
+    fields.collect()
+}
+
+/// A condition on a private value decides which value its own expression has.
+/// One function computes all expressions of a row, and the others are not
+/// private because of it, in whichever order they stand (LABEL-31).
+#[test]
+fn a_private_condition_of_a_view_leaves_the_other_expressions_public() {
+    let rank = "{t.rank}";
+    let mut public = drawn("return <i title={t.text}>{t.rank}</i>;", "a");
+    assert_eq!(public.remove(0), "#");
+    assert_ne!(public, ["#"]);
+    for condition in [
+        r#"{t.text === "a" ? "x" : "y"}"#,
+        r#"{t.text === "a" ? kind(t.text) : t.rank}"#,
+        "{kind(t.text)}",
+        "{assigned(t.text)}",
+        "{counted(t.text)}",
+        "{units(t.text)}",
+        // This one fails for one of the texts.
+        r#"{"x".repeat(t.text === "a" ? -1 : 1)}"#,
+        r#"{["a", "b"].filter((one) => one === t.text).length}"#,
+        r#"{["a", "b"].map((one) => one === t.text ? "x" : one).join("")}"#,
+        r#"{["a", "b"].find((one) => one === t.text) ?? "none"}"#,
+        r#"{["a", "b"].findIndex((one) => one === t.text)}"#,
+        r#"{t.text !== "a" && <b>{t.text}</b>}"#,
+        r#"{t.text === "a" ? <b>{t.text}</b> : <i>{kind(t.text)}</i>}"#,
+    ] {
+        for (first, second) in [(condition, rank), (rank, condition)] {
+            let body = format!("return <p><i>{first}</i><i>{second}</i></p>;");
+            for secret in ["a", "z"] {
+                let mut seen = drawn(&body, secret);
+                seen.retain(|value| value != "#");
+                assert_eq!(seen, public, "{body} {secret}");
+            }
+        }
+    }
+}
+
+/// The same for a page that looks at the private text of one row of a list.
+#[test]
+fn a_total_over_a_private_text_leaves_the_rest_of_the_page_public() {
+    for total in [
+        r#"{s.tasks.filter((o) => o.text === "a").length}"#,
+        r#"{s.tasks.map((o) => o.text).join()}"#,
+        r#"{s.tasks.reduce((n, o) => n + o.text.length, 0)}"#,
+        r#"{s.tasks.some((o) => o.text === "a") ? "yes" : "no"}"#,
+    ] {
+        for (first, second) in [(total, "{s.saved.length}"), ("{s.saved.length}", total)] {
+            let list = format!("{{ [UI]: <main><i>{first}</i><i>{second}</i></main> }}");
+            for secret in ["a", "z"] {
+                let mut tasks = with_secret(&list, secret);
+                let public = tasks.labels.public();
+                let rows = tasks.view().unwrap().rows;
+                let Value::Record(fields) = &*rows[0].record.value else {
+                    panic!("a page without values")
+                };
+                let mut seen: Vec<_> = fields.values().map(|v| v.label == public).collect();
+                seen.sort();
+                assert_eq!(seen, [false, true], "{list} {secret}");
+            }
+        }
+    }
+}
+
+/// The rows of a list use one filter of a list together. A row gets the saved
+/// result with everything that the filter branched on.
+#[test]
+fn a_filter_that_rows_share_covers_its_result_in_each_row() {
+    let list = r#"{ [UI]: <main>{s.tasks.map((t) => <i>{s.tasks.filter((o) => o.text === "a" && o.rank !== t.rank).length}</i>)}</main> }"#;
+    for secret in ["a", "z"] {
+        let mut tasks = with_secret(list, secret);
+        let public = tasks.labels.public();
+        let rows = tasks.view().unwrap().rows;
+        assert_eq!(rows.len(), 4);
+        assert!(
+            rows.iter()
+                .all(|row| first_field(&row.record).label != public)
+        );
+    }
+}
+
+/// Whatever a private condition could have changed is private, also where the
+/// condition was not met and nothing changed.
+#[test]
+fn a_private_condition_of_a_view_covers_what_it_could_have_changed() {
+    let after = "return <i title={String(n)}>{own.length}</i>;";
+    for (change, shown) in [
+        // What is computed from the result of the condition.
+        (
+            r#"const n = t.text === "a" ? 1 : 2; const own = "x".repeat(n);"#,
+            after,
+        ),
+        // A list that a function receives, directly, from another function or in
+        // another container, and one that it changes while it goes over a list.
+        (r#"const own = ["b"]; const n = add(own, t.text);"#, after),
+        (
+            r#"const own = ["b"]; const n = addTwice(own, t.text);"#,
+            after,
+        ),
+        (
+            r#"const own = ["b"]; const n = addFor(own, t.text);"#,
+            after,
+        ),
+        (
+            r#"const own = ["b"]; const n = add(same(own), t.text);"#,
+            after,
+        ),
+        (
+            r#"const own = ["b"]; const box = { own }; const n = add(box.own, t.text);"#,
+            after,
+        ),
+        (
+            r#"const own = ["b"]; const n = ["a"].map((one) => add(own, t.text)).length;"#,
+            after,
+        ),
+        (
+            r#"const own = ["b"]; const n = t.text === "a" ? add(own, "a") : 0;"#,
+            after,
+        ),
+        (
+            r#"const all = [["b"]]; const own = all[0] ?? []; const n = all.map((one) => add(one, t.text)).length;"#,
+            after,
+        ),
+        (
+            r#"const own = new Map<string, string>(); own.set("b", "c"); const n = set(own, t.text);"#,
+            "return <i title={String(n)}>{[...own.keys()].length}</i>;",
+        ),
+        // The function takes the list out of another one and leaves it alone.
+        (
+            r#"const all = [["b"]]; const own = all[0] ?? []; const n = drop(all, t.text);"#,
+            after,
+        ),
+        // Whether the rest is computed at all.
+        ("demand(t.text);", "return <i>{t.rank}</i>;"),
+    ] {
+        let body = format!("{change} {shown}");
+        let [seen, other] = ["a", "z"].map(|secret| drawn(&body, secret));
+        assert_eq!(seen.last().map(String::as_str), Some("#"), "{body}");
+        // What is public beside it is the same for both texts.
+        let whole = |seen: &[String]| *seen == ["#"];
+        assert!(
+            seen == other || whole(&seen) || whole(&other),
+            "{body} {seen:?} {other:?}"
+        );
+    }
+}

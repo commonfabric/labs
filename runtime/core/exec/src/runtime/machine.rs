@@ -195,6 +195,9 @@ struct Frame<'a> {
     slots: Vec<Slot>,
     next: usize,
     control_dependent: bool,
+    /// The branch label from before the instruction that runs, where the
+    /// function computes expressions of a view.
+    before: Option<TimedLabel>,
 }
 
 impl<'a> Frame<'a> {
@@ -216,6 +219,7 @@ impl<'a> Frame<'a> {
             slots: arguments,
             next: 0,
             control_dependent: false,
+            before: None,
         })
     }
 
@@ -354,6 +358,8 @@ struct Machine<'p, 'e, 'k> {
     legacy_reasons: bool,
     /// A failed expression leaves the others of the same view available.
     isolated: bool,
+    /// What each instruction that a view ran under a new condition can assign.
+    expressions: isolation::Expressions,
     trace_reads: bool,
     positions: Option<Positions>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -474,6 +480,7 @@ pub(crate) fn execute(
         handed: query.handed,
         legacy_reasons,
         isolated: evaluator.isolated && handler.is_none(),
+        expressions: Default::default(),
     };
     #[cfg(not(target_arch = "wasm32"))]
     if let (Some(_), Some(counters)) = (handler, evaluator.allocations) {
@@ -666,11 +673,21 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(())
     }
 
+    fn branch_label(&self) -> TimedLabel {
+        self.branch.clone().unwrap_or_else(|| self.labels.public())
+    }
+
     fn with_branch(&mut self, mut value: Datum) -> Step<Datum> {
-        if let Some(branch) = &self.branch {
-            value.label = self.labels.observe(&value.label, branch)?;
-        }
+        self.branch_into(&mut value.label)?;
         Ok(value)
+    }
+
+    /// Adds what decided that the run is here.
+    fn branch_into(&mut self, label: &mut TimedLabel) -> Step<()> {
+        if let Some(branch) = &self.branch {
+            *label = self.labels.observe(label, branch)?;
+        }
+        Ok(())
     }
 
     fn datum(&mut self, slot: &Slot) -> Step<Datum> {
@@ -1164,6 +1181,9 @@ impl<'p> Machine<'p, '_, '_> {
             if let Some(instruction) = top.block.instructions.get(top.next) {
                 let pc = top.next as u32;
                 top.next += 1;
+                if self.isolated && calls == self.environment.depth {
+                    top.before = Some(self.branch_label());
+                }
                 let mut resumed = None;
                 let nested = match &instruction.operation {
                     Operation::Block { arm } => Some((0, &arm.body, &arm.arguments)),
@@ -1368,6 +1388,7 @@ impl<'p> Machine<'p, '_, '_> {
                 None => self.result(Value::Undefined, false)?,
             };
             frame.slots.push(slot);
+            self.end_expression(frame, &instruction.operation)?;
         }
         Ok(())
     }
@@ -1381,7 +1402,7 @@ impl<'p> Machine<'p, '_, '_> {
         depth: usize,
     ) -> Step<Datum> {
         self.branch_on()?;
-        let branch = self.branch.clone().unwrap_or_else(|| self.labels.public());
+        let branch = self.branch_label();
         let mut world = std::borrow::Cow::Borrowed(self.environment.world);
         if !self.overlay.staged.is_empty() {
             super::apply_rows(

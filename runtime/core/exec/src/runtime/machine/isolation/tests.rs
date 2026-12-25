@@ -39,7 +39,18 @@ export const Work = pattern((s: PatternState<{{ text: string }}>) => ({{ shown: 
 /// Runs `whole` as the expression of a view, where a failure stays within the
 /// statement that caused it.
 fn run(body: &str, text: &str) -> Value {
-    let plan = compiled(&format!(
+    shown(body, text, vec![], |_| ()).0
+}
+
+/// Runs `whole`, as changed by `edit`, in the same way for a text with these
+/// limits. Returns the value and whether everybody may read it.
+fn shown(
+    body: &str,
+    text: &str,
+    confidentiality: Vec<Vec<Atom>>,
+    edit: impl Fn(&mut Block),
+) -> (Value, bool) {
+    let mut plan = compiled(&format!(
         "const whole = (text: string): number => {{ {body} }};"
     ));
     let (whole, _) = plan
@@ -48,6 +59,7 @@ fn run(body: &str, text: &str) -> Value {
         .enumerate()
         .find(|(_, function)| !function.locals.is_empty())
         .unwrap();
+    edit(&mut plan.functions[whole].body);
     let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
     let mut labels = LabelDictionary::new();
     let public = labels.public();
@@ -68,10 +80,80 @@ fn run(body: &str, text: &str) -> Value {
     let evaluator = Evaluator::new(
         &verified, &world, &session, &identity, &bindings, &authority,
     );
-    let text = Datum::new(Value::Text(text.into()), public);
+    let limit = commonfabric_core_kernel::Label {
+        confidentiality,
+        integrity: vec![],
+    };
+    let limit = labels.intern(limit).unwrap();
+    let text = Datum::new(Value::Text(text.into()), limit);
     let function = FunctionId(whole as u32);
     let run = evaluator.capture_function(function, vec![text], &mut labels, 100_000);
-    (*run.unwrap().result.unwrap().value).clone()
+    let result = run.unwrap().result.unwrap();
+    ((*result.value).clone(), result.label == public)
+}
+
+/// What an expression branched on is in the label of what it could have
+/// decided, also for a text with which it decided nothing (LABEL-31).
+#[test]
+fn a_condition_stays_with_the_expression_and_what_it_can_change() {
+    let start = r#"let n = 1; let kept = 3; const list = ["a"];"#;
+    let counts = r#"const c = ["f", "g"].map((one) => { if (one === text) n = 2; return one; });"#;
+    let adds =
+        r#"const c = ["f", "g"].map((one) => { if (one === text) list.push("x"); return one; });"#;
+    for (step, shows, public) in [
+        (r#"const c = text === "f" ? 1 : 2;"#, "kept", true),
+        (r#"const c = text === "f" ? 1 : 2;"#, "c + kept", false),
+        (r#"const c = first(text);"#, "kept", true),
+        // It fails for one of the texts, and nothing needs its result.
+        (r#"first(text);"#, "kept", true),
+        (counts, "n", false),
+        (counts, "kept", true),
+        (adds, "list.length", false),
+        (adds, "kept", true),
+        // The statement has no result.
+        (r#"if (text === "f") n = 2;"#, "n", false),
+        (r#"while (n < text.length) n = n + 1;"#, "n", false),
+        // The rest runs for one of the texts alone.
+        (r#"if (text === "f") return 7;"#, "kept", false),
+        (r#"if (text === "f") throw new Error("f");"#, "kept", false),
+        (
+            r#"for (const one of ["f", "g"]) { if (one === text) return 7; }"#,
+            "kept",
+            false,
+        ),
+    ] {
+        let body = format!("{start} {step} return {shows};");
+        for text in ["f", "", "other"] {
+            let limits = vec![vec![Atom::User("reader".into())]];
+            let (_, seen) = shown(&body, text, limits, |_| ());
+            assert_eq!(seen, public, "{body} {text}");
+        }
+    }
+}
+
+/// A plan can end the function in a block that also gives a result. The
+/// compiler makes no such block today.
+#[test]
+fn a_condition_covers_the_rest_if_its_expression_can_end_the_function() {
+    let body = r#"let kept = 3; const c = text === "f" ? 7 : 2; return kept + 1;"#;
+    let ends = |block: &mut Block| {
+        let mut arms = block.instructions.iter_mut();
+        let yes = arms.find_map(|instruction| match &mut instruction.operation {
+            Operation::If { yes, .. } => Some(&mut yes.body),
+            _ => None,
+        });
+        let yes = yes.expect("the condition");
+        let Exit::Yield { value } = yes.exit.clone() else {
+            panic!("{:?}", yes.exit)
+        };
+        yes.exit = Exit::Return { value };
+    };
+    let number = |n: i32| Value::Number(Number::new(n.into()));
+    for (text, early, late) in [("f", 7, 4), ("other", 4, 4)] {
+        let limits = || vec![vec![Atom::User("reader".into())]];
+        assert_eq!(shown(body, text, limits(), |_| ()), (number(late), true));
+        assert_eq!(shown(body, text, limits(), ends), (number(early), false));
+    }
 }
 
 #[test]

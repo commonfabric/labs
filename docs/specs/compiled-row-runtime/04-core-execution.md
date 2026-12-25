@@ -415,8 +415,9 @@ on that value:
   the row a lookup did or did not find, the operands of a checked integer
   operation, and the condition of an assertion.
 
-The branch label never shrinks during a run. A call runs under its caller's
-branch label, and what the callee adds stays after it returns.
+The branch label never shrinks during a run, except where an expression of a
+view ends (LABEL-31). A call runs under its caller's branch label, and what the
+callee adds stays after it returns, with the same exception.
 
 **Rules of evaluation.**
 
@@ -494,8 +495,9 @@ branch label, and what the callee adds stays after it returns.
   discarded: writes, creations with the identifiers and order keys they
   would have minted, outbox entries, and sent events. Where a run computes
   several expressions of a view, the fault ends the expression it is in
-  (VIEW-79). What the run computes afterwards carries the fault's label too,
-  because the branch label only grows (LABEL-30).
+  (VIEW-79), and the other expressions do not carry its label (LABEL-31). If
+  more than one expression ends with it, what the run computes afterwards
+  carries the fault's label too (LABEL-30).
 - **CORE-59.** Fuel used carries the join of the labels of everything the
   run read.
 
