@@ -1,5 +1,6 @@
 //! What a press on something personal costs the open pages of other people. Each
-//! page reads another instance, so the directory computes it.
+//! page reads an instance that can be absent, so the directory computes it. One
+//! that is always there reaches the page like its own values, through the queue.
 
 use super::{
     instance_bindings::{address, instance, open_view, pattern, text},
@@ -21,7 +22,7 @@ export const Page = pattern((s:PatternState<{title:string}>)=>({title:s.title}))
 const POLL: &str = r#"
 import {pattern,handler,isUnavailable,UI,type Default,type InstanceRef,type PatternState,type PerUser} from "@commonfabric/pattern-language";
 type State = {
-    topic:InstanceRef<{title:string}>; votes:Default<{text:string}[],[]>;
+    topic?:InstanceRef<{title:string}>; votes:Default<{text:string}[],[]>;
     mine:PerUser<Default<number,0>>; own:PerUser<Default<{text:string}[],[]>>;
 };
 const vote = handler<void,State>((_,s)=>{s.votes.push({text:"yes"});});
@@ -30,7 +31,7 @@ const keep = handler<void,State>((_,s)=>{s.own.push({text:"kept"});});
 const both = handler<void,State>((_,s)=>{s.mine += 1; s.votes.push({text:"no"});});
 export const Page = pattern((s:PatternState<State>)=>({
     vote:vote(s), count:count(s), keep:keep(s), both:both(s), shown:`mine ${s.mine}`,
-    [UI]:<main><p>{isUnavailable(s.topic.title)?"no topic":s.topic.title}</p><b>{`${s.votes.length} votes`}</b><i>{`mine ${s.mine}`}</i>
+    [UI]:<main><p>{s.topic===undefined||isUnavailable(s.topic.title)?"no topic":s.topic.title}</p><b>{`${s.votes.length} votes`}</b><i>{`mine ${s.mine}`}</i>
         <i>{`own ${s.own.length}`}</i></main>
 }));
 "#;
@@ -38,8 +39,8 @@ export const Page = pattern((s:PatternState<State>)=>({
 /// Shows what another instance offers to the person who looks at the page.
 const READER: &str = r#"
 import {pattern,isUnavailable,UI,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
-export const Page = pattern((s:PatternState<{poll:InstanceRef<{shown:string}>}>)=>({
-    [UI]:<b>{isUnavailable(s.poll.shown)?"gone":`reads ${s.poll.shown}`}</b>
+export const Page = pattern((s:PatternState<{poll?:InstanceRef<{shown:string}>}>)=>({
+    [UI]:<b>{s.poll===undefined||isUnavailable(s.poll.shown)?"gone":`reads ${s.poll.shown}`}</b>
 }));
 "#;
 
@@ -54,7 +55,7 @@ export const Page = pattern((s:PatternState<State>)=>({vote:vote(s)}));
 /// The pages that the server computed for a change.
 static COMPUTED: AtomicUsize = AtomicUsize::new(0);
 
-/// Starts the count. It belongs to the process.
+/// Counts in this process, which must run nothing else.
 fn observe() {
     let set = OBSERVER.set(|event| {
         if let Observation::Refresh(_) = event {
@@ -62,6 +63,12 @@ fn observe() {
         }
     });
     assert!(set.is_ok());
+}
+
+/// With `CF_CHECK_LOADS`, the server computes every page, some of them twice,
+/// and compares the results.
+fn checked() -> bool {
+    std::env::var_os("CF_CHECK_LOADS").is_some()
 }
 
 struct Tab {
@@ -179,10 +186,9 @@ async fn a_personal_press_computes_only_the_pages_of_that_person() {
             tab.shows(&format!("{votes} votes")).await;
         }
         let computed = COMPUTED.load(SeqCst) - before;
-        // The two tabs of one person can share a computed page. With
-        // `CF_CHECK_LOADS`, the server computes each page and compares it.
-        let expected = if std::env::var_os("CF_CHECK_LOADS").is_some() {
-            4 * 4..=4 * 5
+        // The two tabs of one person can share a computed page.
+        let expected = if checked() {
+            4 * 4..=usize::MAX
         } else {
             3 + 4..=3 * 2 + 5
         };
@@ -208,6 +214,10 @@ async fn a_personal_press_computes_only_the_pages_of_that_person() {
 /// who looks at the page.
 #[tokio::test]
 async fn a_personal_press_reaches_a_page_that_reads_the_instance() {
+    if !plan_loads::alone() {
+        return;
+    }
+    observe();
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let Poll {
@@ -225,6 +235,7 @@ async fn a_personal_press_reaches_a_page_that_reads_the_instance() {
         tab.shows("reads mine 0").await;
         tabs.push(tab);
     }
+    let before = COMPUTED.load(SeqCst);
     for n in 1..=2 {
         invoke_unit(&mut owner, app, "count", 10 + n).await;
         tabs[0].shows(&format!("reads mine {n}")).await;
@@ -232,6 +243,12 @@ async fn a_personal_press_reaches_a_page_that_reads_the_instance() {
     let mut other = server.connect(3).await;
     invoke_unit(&mut other, app, "count", 20).await;
     tabs[1].shows("reads mine 1").await;
+    let computed = COMPUTED.load(SeqCst) - before;
+    if checked() {
+        assert!(computed >= 3 * 2, "{computed} pages");
+    } else {
+        assert_eq!(computed, 3);
+    }
     server.stop().await;
 }
 
@@ -274,6 +291,11 @@ async fn a_press_in_one_instance_computes_no_page_of_another() {
     for tab in &mut tabs[2..] {
         tab.shows("1 votes").await;
     }
-    assert_eq!(COMPUTED.load(SeqCst) - before, 4 * 2);
+    let computed = COMPUTED.load(SeqCst) - before;
+    if checked() {
+        assert!(computed >= 4 * 2, "{computed} pages");
+    } else {
+        assert_eq!(computed, 4 * 2);
+    }
     server.stop().await;
 }

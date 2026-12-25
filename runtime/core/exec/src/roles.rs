@@ -38,6 +38,14 @@ pub fn role(principal: PrincipalId, space: &SpaceRoles) -> Option<Role> {
     own.max(everyone.map(|r| r.min(Role::Writer)))
 }
 
+/// Whether every principal may read the space. A fenced relation admits none.
+pub fn everyone_reads(space: &SpaceRoles) -> bool {
+    matches!(
+        space.0.entries(PrincipalId([0; 32])),
+        Ok(Some((_, Some(role)))) if role.can_read()
+    )
+}
+
 /// Checks the actor before both a new designation and a retry. The exclusive
 /// writer keeps the relation stable through the root transaction.
 pub fn designate_root(
