@@ -753,10 +753,28 @@ prediction and dependency tracking still follow CLIENT-42 through CLIENT-51.
   are sent together in the next event. An unconfirmed edit is a pending
   event like any other (CLIENT-42 to CLIENT-51): it is shown, it is
   confirmed or refused by the server's outcome, and it is never dropped
-  without a report. An editor of an instance that the page shows
-  (CLIENT-41) is read-only and says so: the editor's address names the
-  page's subscription, a view and a hole, but not the instance, so the
-  server could store the change in a field of the page.
+  without a report. An editor addresses its text as a press addresses its
+  handler: by the space and the instance that the core gives for the template
+  on the page, the nested patterns around the template (a template, a row and
+  a slot for each), the plan, the view, the template, its row and the hole,
+  and by a number that the client gives to each editor on its page. So each
+  editor reaches its own field, in a conditional part, in each item of a
+  list, and in each place where the page shows an instance (CLIENT-41). The
+  server serves an address under the checks of the instance that it names.
+  An editor that gets no text from the server shows the text that its host
+  passes, is read-only, and says one of these reasons:
+  - The text is not shown to this person, or it does not exist. The client
+    cannot tell which.
+  - The page has changed and does not have the editor any more.
+  - The editor is in a nested pattern, whose shared text the server cannot
+    serve yet, or on a page that shows a branch or an earlier state.
+  - The session has 1,024 editors of the space open. The editor keeps the text that the
+    server sent last, and says that it shows no later changes.
+  - The server cannot open the text now.
+
+  When the part of
+  the page with an editor closes, the client still sends what the person
+  typed there. It shows a report with the text if the server refuses it.
 - **CLIENT-82.** A client that has an editor on a text field is sent that
   field's changes as edits with their versions and committed `span_token`
   slice coordinates, and not as the whole text
@@ -986,6 +1004,10 @@ require.
   gesture is refused with the message that the page changed. Another
   gesture is handled if the core still has its row and its control, as
   after any update that arrives just before a press.
+
+  A text editor on the applied list is read-only. It asks for its address
+  and opens its text after the core's first change list. An editor that this
+  list removes asks for nothing.
 
   A `subscribe` says whether the client needs this change list. It asks
   only for the first view of a worker that has rendered nothing yet, and
@@ -2151,7 +2173,11 @@ run in a native application in place of a browser.
   whose role is `reader` opens the editor, is shown both carets, and has
   none. With profile records passed to the editor, each caret shows its
   writer's name, a caret of a person with no record shows none, and each
-  caret has one color in every browser.
+  caret has one color in every browser. Text typed into the editors of the
+  two parts of one condition, of a list item, and of one instance that the
+  page shows in two places reaches its own field, and both places show it.
+  Letters typed just before a part closes are in the field when it opens
+  again.
 - **T-CLIENT-20. Bindings, evidence, and the first screen.** Two approval
   cards in one list show the same amount. Evidence signed for a gesture on
   the first is sent with an event that names the second, and is refused.

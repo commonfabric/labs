@@ -1743,6 +1743,7 @@ fn undo_subscribe(live: &mut Live, peer: &Peer, id: SpaceId, sub_id: u32) {
             live.remove_subscriber(peer.id);
         }
     }
+    live.forget_editors(peer, sub_id);
 }
 
 impl Shared {
@@ -4514,7 +4515,13 @@ impl Shared {
                 }
                 return Ok(());
             }
-            peer.refuse(&request);
+            if peer.engine && access.can_read() {
+                use commonfabric_core_abi::collaborative::End;
+                let answer = control.refusal(End::Unsupported).encode();
+                peer.send(answer.ok_or("Invalid editor denial")?);
+            } else {
+                peer.refuse(&request);
+            }
             return Ok(());
         }
         let mut invocation = None;
@@ -5143,6 +5150,9 @@ impl Shared {
                     if s.demands.is_empty() {
                         live.remove_subscriber(peer.id);
                     }
+                }
+                if live.forget_editors(peer, m.sub_id) {
+                    slot.update(Live::send_carets)?;
                 }
                 return Ok(());
             }
@@ -6640,6 +6650,10 @@ pub(super) mod tests {
     use crate::{
         lifecycle::{Deployment, open_bytes},
         protocol::{Outcome, SubscribeMessage, ViewWindow},
+    };
+    use commonfabric_core_abi::collaborative::{
+        Action, Delivery, EDIT, Editor, End, Occurrence, Request as Control, Selection, Step,
+        Submission, Update,
     };
     use commonfabric_core_abi::session::{ClientKind, Open};
     use commonfabric_core_exec::space_instance::{Genesis, SpaceInstance};
@@ -11202,6 +11216,17 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
         writer: &Peer,
         source: &str,
     ) -> HostResult<(SpaceId, u32, u32, [u8; 32])> {
+        install_with_event(live, writer, source, 33)
+    }
+
+    /// Installs a pattern whose instance is made by the event `id`. The same
+    /// event does not make a second instance in one space.
+    fn install_with_event(
+        live: &mut Live,
+        writer: &Peer,
+        source: &str,
+        id: u8,
+    ) -> HostResult<(SpaceId, u32, u32, [u8; 32])> {
         use commonfabric_core_compiler::{
             CompileRequest, CompileResponse, LockMode, compile_in_process,
         };
@@ -11213,12 +11238,12 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
             lock_mode: LockMode::Init,
             limits: Default::default(),
         };
-        let CompileResponse::Analyzed {
-            executable: Some(compiled),
-            ..
-        } = compile_in_process(&request)
-        else {
-            panic!()
+        let compiled = match compile_in_process(&request) {
+            CompileResponse::Analyzed {
+                executable: Some(compiled),
+                ..
+            } => compiled,
+            other => panic!("{other:?}"),
         };
         let plan = commonfabric_core_ir::plan::decode_executable(&compiled.plan_bytes)?;
         let hash = compiled.plan_hash;
@@ -11232,7 +11257,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
                 &Default::default(),
                 false,
                 crate::lifecycle::now() as i64,
-                Some((&[33; 32], live.position + 1)),
+                Some((&[id; 32], live.position + 1)),
             )
             .unwrap()
             .instance_id
@@ -11730,6 +11755,30 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
         Ok(first)
     }
 
+    /// Ends a subscription and drops what is still in the inbox.
+    fn close_view(
+        shared: &Shared,
+        turn: &mut Turn,
+        peer: &Arc<Peer>,
+        inbox: &mut DeliveryQueue,
+        sub_id: u32,
+    ) -> HostResult<()> {
+        shared.serve(
+            &mut turn.slot,
+            peer,
+            Request::View(
+                ClientMessage::Unsubscribe(crate::protocol::UnsubscribeMessage { sub_id }),
+                Default::default(),
+            ),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            &mut false,
+        )?;
+        while inbox.try_recv().is_ok() {}
+        Ok(())
+    }
+
     /// Sends an event to the space and returns whether it was committed.
     fn send_event(
         shared: &Shared,
@@ -11738,7 +11787,6 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
         inbox: &mut DeliveryQueue,
         event: crate::protocol::EventMessage,
     ) -> HostResult<bool> {
-        use commonfabric_core_abi::collaborative::Delivery;
         let event = crate::protocol::EventMessage {
             space: turn.id.to_vec(),
             session_values: vec![],
@@ -11765,89 +11813,673 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
         Ok(matches!(outcome.kind, Outcome::Committed { .. }))
     }
 
-    /// Opens a page and uses the address of each of its editors, in the order
-    /// of their numbers. Returns which ones the server knows. An editor that it
-    /// does not know gets no text and no room, and an edit changes no field.
-    fn known_editors(source: &str) -> HostResult<Vec<bool>> {
-        use commonfabric_core_abi::collaborative::{
-            Action, Delivery, EDIT, Editor, Request as Control, Submission, Update,
+    fn one(deliveries: Vec<Delivery>) -> Delivery {
+        let [delivery] = deliveries.try_into().unwrap();
+        delivery
+    }
+
+    /// The answer to a request about an editor.
+    fn ask_editor(
+        shared: &Shared,
+        turn: &mut Turn,
+        peer: &Arc<Peer>,
+        inbox: &mut DeliveryQueue,
+        editor: &Editor,
+        action: Action,
+    ) -> HostResult<Update> {
+        shared.serve(
+            &mut turn.slot,
+            peer,
+            Request::Editor(Control {
+                editor: editor.clone(),
+                action,
+            }),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            &mut false,
+        )?;
+        let answer = one(Delivery::decode(&inbox.try_recv()?.0).unwrap());
+        assert_eq!(answer.editor, *editor);
+        Ok(answer.update)
+    }
+
+    /// Asks for the text and the room of an editor and types at the start of
+    /// its text, which still has to be empty. Returns whether the server knows
+    /// the editor. The three answers have to agree.
+    fn type_into(
+        shared: &Shared,
+        turn: &mut Turn,
+        peer: &Arc<Peer>,
+        inbox: &mut DeliveryQueue,
+        page: &EditorPage,
+        editor: &Editor,
+        (id, typed): (u8, &str),
+    ) -> HostResult<bool> {
+        let text = ask_editor(shared, turn, peer, inbox, editor, Action::Snapshot)?;
+        let joined = ask_editor(shared, turn, peer, inbox, editor, Action::Join)?;
+        let change = commonfabric_core_ir::collaborative::Change {
+            from: 0,
+            to: 0,
+            insert: typed.encode_utf16().collect(),
         };
+        let arguments = Submission {
+            editor: editor.clone(),
+            base: 0,
+            changes: vec![change],
+        };
+        let event = crate::protocol::EventMessage {
+            instance: page.instance.to_vec(),
+            handler: EDIT,
+            plan: Some(page.plan.hash.0),
+            arguments: arguments.encode().unwrap(),
+            ..setter_message(id, "")
+        };
+        let edited = send_event(shared, turn, peer, inbox, event)?;
+        let Update::Presence { admitted, .. } = joined else {
+            panic!("expected the editor's room")
+        };
+        let open = !matches!(text, Update::Closed(_));
+        assert_eq!((open, admitted), (edited, edited));
+        Ok(edited)
+    }
+
+    /// Opens a page and uses the address of each of its editors, in the order
+    /// of their numbers, as a client without the feature `editor-occurrence`
+    /// does. Returns which ones the server knows. An editor that it does not
+    /// know gets no text and no room, and an edit changes no field.
+    fn known_editors(source: &str) -> HostResult<Vec<bool>> {
         let mut known = vec![];
         with_editor_page(source, |shared, turn, [(owner, inbox), _], page| {
-            let interface = &page.plan.plan.interface;
-            let regions = interface
-                .region_editors
-                .iter()
-                .map(|(id, holes)| (page.plan.plan.templates[id].view, holes));
-            let addresses: BTreeSet<_> = interface
-                .text_editors
-                .iter()
-                .map(|(&view, holes)| (view, holes))
-                .chain(regions)
-                .flat_map(|(view, holes)| holes.keys().map(move |hole| (hole.0, view.0)))
+            let plan = &page.plan.plan;
+            let addresses: BTreeSet<_> = (plan.shared_editors())
+                .map(|(template, hole, _)| (hole.0, plan.templates[&template].view.0))
                 .collect();
-            let root = crate::http::root_view(&page.plan.plan).unwrap().0;
+            let root = crate::http::root_view(plan).unwrap().0;
             open_view(shared, turn, owner, inbox, page.instance, root, 1)?;
             for (hole, view) in addresses {
                 let editor = Editor {
                     sub_id: 1,
                     view,
                     hole,
+                    at: None,
                 };
-                let mut request = |action| -> HostResult<Update> {
-                    shared.serve(
-                        &mut turn.slot,
-                        owner,
-                        Request::Editor(Control { editor, action }),
-                        Default::default(),
-                        Default::default(),
-                        Default::default(),
-                        &mut false,
-                    )?;
-                    Ok(Delivery::decode(&inbox.try_recv()?.0).unwrap().update)
-                };
-                let text = request(Action::Snapshot)? != Update::Closed;
-                let Update::Presence { admitted, .. } = request(Action::Join)? else {
-                    panic!("expected the editor's room")
-                };
-                let change = commonfabric_core_ir::collaborative::Change {
-                    from: 0,
-                    to: 0,
-                    insert: "typed".encode_utf16().collect(),
-                };
-                let arguments = Submission {
-                    editor,
-                    base: 0,
-                    changes: vec![change],
-                };
-                let edited = send_event(
-                    shared,
-                    turn,
-                    owner,
-                    inbox,
-                    crate::protocol::EventMessage {
-                        instance: page.instance.to_vec(),
-                        handler: EDIT,
-                        plan: Some(page.plan.hash.0),
-                        arguments: arguments.encode().unwrap(),
-                        ..setter_message(50 + hole as u8, "")
-                    },
-                )?;
-                assert_eq!((text, admitted), (edited, edited));
-                known.push(edited);
+                let typed = (50 + hole as u8, "typed");
+                known.push(type_into(
+                    shared, turn, owner, inbox, &page, &editor, typed,
+                )?);
             }
-            for (sub_id, (view, output)) in (2..).zip(&interface.outputs) {
-                let name = output.name.current.index_key();
-                if name == b"a" || name == b"b" {
-                    let value =
-                        open_view(shared, turn, owner, inbox, page.instance, view.0, sub_id)?;
-                    let edited = name == b"a" && known.contains(&true);
-                    assert_eq!(bytes_have_text(&value, "typed"), edited);
-                }
-            }
+            let stored = stored_texts(shared, turn, owner, inbox, &page)?;
+            let edited = if known.contains(&true) { "typed" } else { "" };
+            assert_eq!(stored, [edited, ""]);
             Ok(())
         })?;
         Ok(known)
+    }
+
+    /// The texts `a` and `b` of a page, as its own editors show them.
+    fn stored_texts(
+        shared: &Shared,
+        turn: &mut Turn,
+        peer: &Arc<Peer>,
+        inbox: &mut DeliveryQueue,
+        page: &EditorPage,
+    ) -> HostResult<[String; 2]> {
+        let mut texts = [const { String::new() }; 2];
+        for (sub_id, (view, output)) in (100..).zip(&page.plan.plan.interface.outputs) {
+            let Some(at) = ["a", "b"]
+                .iter()
+                .position(|name| output.name.current.index_key() == name.as_bytes())
+            else {
+                continue;
+            };
+            let bytes = open_view(shared, turn, peer, inbox, page.instance, view.0, sub_id)?;
+            close_view(shared, turn, peer, inbox, sub_id)?;
+            texts[at] = TYPED
+                .iter()
+                .filter(|text| bytes_have_text(&bytes, text))
+                .copied()
+                .collect();
+        }
+        Ok(texts)
+    }
+
+    /// Every text that a test types into an editor. None is a part of another.
+    const TYPED: [&str; 4] = ["typed", "first", "second", "third"];
+
+    /// The editors of a page, as a client with the feature addresses them.
+    fn placed_editors(space: SpaceId, page: &EditorPage, sub_id: u32) -> Vec<Editor> {
+        let plan = &page.plan.plan;
+        (plan.shared_editors().zip(1..))
+            .map(|((template, hole, _), mount)| Editor {
+                sub_id,
+                view: plan.templates[&template].view.0,
+                hole: hole.0,
+                at: Some(Occurrence {
+                    space,
+                    instance: page.instance,
+                    path: vec![],
+                    plan: page.plan.hash.0,
+                    template: template.0,
+                    row: None,
+                    mount,
+                }),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn each_editor_of_a_page_reaches_its_own_text() -> HostResult<()> {
+        let editor = "<cf-code-editor $value={s.a}/>";
+        let two = conditional_editor(editor, "Private", true);
+        let arms =
+            conditional_editor("", "Private", true).replace(": null", &format!(": {editor}"));
+        let rows = conditional_editor("", "Private", true).replace(
+            ": null",
+            ": <div>{s.items.map((item) => <p>{item.name}<cf-code-editor $value={s.a}/></p>)}</div>",
+        );
+        let rows = rows.replace("title:", "items: Default<{name:string}[],[]>; title:");
+        for source in [two, arms, rows] {
+            with_editor_page(&source, |shared, turn, [(owner, inbox), _], page| {
+                let root = crate::http::root_view(&page.plan.plan).unwrap().0;
+                open_view(shared, turn, owner, inbox, page.instance, root, 1)?;
+                let editors = placed_editors(turn.id, &page, 1);
+                assert_eq!(editors.len(), 2, "{source}");
+                for (editor, typed) in editors.iter().zip([(51, "first"), (52, "second")]) {
+                    assert!(type_into(shared, turn, owner, inbox, &page, editor, typed)?);
+                }
+                let mut stored = stored_texts(shared, turn, owner, inbox, &page)?;
+                stored.sort();
+                assert_eq!(stored, ["first", "second"], "{source}");
+                for (editor, text) in editors.iter().zip(["first", "second"]) {
+                    assert_eq!(
+                        ask_editor(shared, turn, owner, inbox, editor, Action::Snapshot)?,
+                        Update::Snapshot {
+                            version: 1,
+                            value: text.encode_utf16().collect(),
+                        }
+                    );
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_page_with_many_editors_of_one_text_gets_each_change_in_one_message() -> HostResult<()> {
+        let source = conditional_editor("<cf-code-editor $value={s.a}/>", "Private", true);
+        with_editor_page(&source, |shared, turn, [(owner, inbox), _], page| {
+            let root = crate::http::root_view(&page.plan.plan).unwrap().0;
+            open_view(shared, turn, owner, inbox, page.instance, root, 1)?;
+            // The first editor of the page shows another text.
+            let mut editor = placed_editors(turn.id, &page, 1)[1].clone();
+            const EDITORS: u32 = 1000;
+            for mount in 0..EDITORS {
+                editor.at.as_mut().unwrap().mount = mount;
+                ask_editor(shared, turn, owner, inbox, &editor, Action::Snapshot)?;
+            }
+            for id in [54, 55] {
+                let event = crate::protocol::EventMessage {
+                    space: turn.id.to_vec(),
+                    instance: page.instance.to_vec(),
+                    handler: page.verb,
+                    plan: Some(page.plan.hash.0),
+                    session_values: vec![],
+                    ..setter_message(id, &format!("text {id}"))
+                };
+                shared.serve(
+                    &mut turn.slot,
+                    owner,
+                    Request::View(ClientMessage::Event(event), Default::default()),
+                    Default::default(),
+                    Default::default(),
+                    Default::default(),
+                    &mut false,
+                )?;
+                let packets = std::iter::from_fn(|| inbox.try_recv().ok());
+                let messages: Vec<_> = packets.filter_map(|p| Delivery::decode(&p.0)).collect();
+                let [message] = &messages[..] else {
+                    panic!("{} messages", messages.len());
+                };
+                let mut mounts: Vec<_> = (message.iter())
+                    .map(|d| d.editor.at.as_ref().unwrap().mount)
+                    .collect();
+                mounts.sort_unstable();
+                assert!(mounts.into_iter().eq(0..EDITORS));
+                for delivery in message {
+                    assert_eq!(delivery.update, message[0].update);
+                }
+                assert!(matches!(message[0].update, Update::Edit { .. }));
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn an_address_that_no_part_of_the_page_has_is_unknown() -> HostResult<()> {
+        let page = conditional_editor("<cf-code-editor $value={s.a}/>", "Private", true);
+        with_editor_page(&page, |shared, turn, [(owner, inbox), _], page| {
+            let root = crate::http::root_view(&page.plan.plan).unwrap().0;
+            open_view(shared, turn, owner, inbox, page.instance, root, 1)?;
+            let editors = placed_editors(turn.id, &page, 1);
+            let step = Step {
+                template: 1,
+                row: [2; 32],
+                slot: 0,
+            };
+            // An address with one part that the page does not have, and what
+            // the client learns about it.
+            let mut wrong = vec![];
+            let mut change = |end, change: &dyn Fn(&mut Editor, &mut Occurrence)| {
+                let mut editor = editors[1].clone();
+                let mut at = editor.at.take().unwrap();
+                change(&mut editor, &mut at);
+                editor.at = Some(at);
+                wrong.push((editor, end));
+            };
+            change(End::Changed, &|_, at| at.space = [9; 32]);
+            change(End::Withheld, &|_, at| at.instance = [9; 32]);
+            change(End::Unsupported, &|_, at| at.path = vec![step]);
+            change(End::Changed, &|_, at| at.plan = [9; 32]);
+            change(End::Changed, &|_, at| at.template = u32::MAX);
+            change(End::Changed, &|editor, _| editor.sub_id = 2);
+            change(End::Changed, &|editor, _| editor.view = 9);
+            change(End::Changed, &|editor, _| editor.hole = 9);
+            for ((editor, end), id) in wrong.iter().zip(60..) {
+                assert_eq!(
+                    ask_editor(shared, turn, owner, inbox, editor, Action::Snapshot)?,
+                    Update::Closed(*end),
+                    "{editor:?}"
+                );
+                // A press does not name a subscription either.
+                if editor.sub_id == 1 {
+                    let typed = (id, "third");
+                    assert!(!type_into(
+                        shared, turn, owner, inbox, &page, editor, typed
+                    )?);
+                }
+            }
+            assert_eq!(stored_texts(shared, turn, owner, inbox, &page)?, ["", ""],);
+            Ok(())
+        })
+    }
+
+    /// Makes one more instance of the pattern of `card`.
+    fn another_card(
+        live: &mut Live,
+        owner: &Arc<Peer>,
+        card: &EditorPage,
+        id: u8,
+    ) -> HostResult<EditorPage> {
+        live.position += 1;
+        let made = live
+            .core
+            .instantiate_event(
+                owner.session,
+                card.plan.plan.header.lineage,
+                &Default::default(),
+                false,
+                crate::lifecycle::now() as i64,
+                Some((&[id; 32], live.position + 1)),
+            )
+            .unwrap();
+        let instance = *made.instance_id.as_bytes();
+        Ok(EditorPage {
+            instance,
+            verb: card.verb,
+            plan: live.instance_plan(owner, instance, None).unwrap(),
+        })
+    }
+
+    #[test]
+    fn an_editor_of_a_shown_instance_reaches_that_instance() -> HostResult<()> {
+        let source = conditional_editor("<cf-code-editor $value={s.a}/>", "Private", true);
+        with_editor_page(
+            &source,
+            |shared, turn, [(owner, inbox), (other, others)], page| {
+                let live = turn.slot.live.as_mut().unwrap();
+                let card = another_card(live, owner, &page, 34)?;
+                let root = crate::http::root_view(&page.plan.plan).unwrap().0;
+                open_view(shared, turn, owner, inbox, page.instance, root, 1)?;
+                open_view(shared, turn, other, others, page.instance, root, 1)?;
+
+                // The page has the card on it, so its address names the
+                // subscription of the page.
+                let editors = placed_editors(turn.id, &card, 1);
+                for (editor, typed) in editors.iter().zip([(51, "first"), (52, "second")]) {
+                    assert!(type_into(shared, turn, owner, inbox, &card, editor, typed)?);
+                }
+                assert_eq!(
+                    stored_texts(shared, turn, owner, inbox, &card)?,
+                    ["first", "second"]
+                );
+                assert_eq!(stored_texts(shared, turn, owner, inbox, &page)?, ["", ""]);
+
+                // Nobody else gets the private text of the card.
+                assert_eq!(
+                    ask_editor(shared, turn, other, others, &editors[0], Action::Snapshot)?,
+                    Update::Snapshot {
+                        version: 1,
+                        value: "first".encode_utf16().collect(),
+                    }
+                );
+                for action in [Action::Snapshot, Action::Join] {
+                    let answer = ask_editor(shared, turn, other, others, &editors[1], action)?;
+                    assert!(matches!(
+                        answer,
+                        Update::Closed(End::Withheld)
+                            | Update::Presence {
+                                admitted: false,
+                                ..
+                            }
+                    ));
+                }
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
+    fn an_instance_shown_twice_has_two_streams_of_one_text() -> HostResult<()> {
+        let source = conditional_editor("<cf-code-editor $value={s.a}/>", "Private", true);
+        with_editor_page(&source, |shared, turn, [(owner, inbox), _], page| {
+            let live = turn.slot.live.as_mut().unwrap();
+            let card = another_card(live, owner, &page, 34)?;
+            let root = crate::http::root_view(&page.plan.plan).unwrap().0;
+            open_view(shared, turn, owner, inbox, page.instance, root, 1)?;
+            let upper = &placed_editors(turn.id, &card, 1)[0];
+            let mut lower = upper.clone();
+            lower.at.as_mut().unwrap().mount = 9;
+            let lower = &lower;
+            for editor in [upper, lower] {
+                ask_editor(shared, turn, owner, inbox, editor, Action::Snapshot)?;
+            }
+            for (version, editor, typed) in [(1, upper, "first"), (2, lower, "second")] {
+                let change = commonfabric_core_ir::collaborative::Change {
+                    from: 0,
+                    to: 0,
+                    insert: typed.encode_utf16().collect(),
+                };
+                let id = 50 + version as u8;
+                let arguments = Submission {
+                    editor: editor.clone(),
+                    base: version - 1,
+                    changes: vec![change.clone()],
+                };
+                let event = crate::protocol::EventMessage {
+                    space: turn.id.to_vec(),
+                    instance: card.instance.to_vec(),
+                    handler: EDIT,
+                    plan: Some(card.plan.hash.0),
+                    arguments: arguments.encode().unwrap(),
+                    session_values: vec![],
+                    ..setter_message(id, "")
+                };
+                shared.serve(
+                    &mut turn.slot,
+                    owner,
+                    Request::View(ClientMessage::Event(event), Default::default()),
+                    Default::default(),
+                    Default::default(),
+                    Default::default(),
+                    &mut false,
+                )?;
+                // Both get the edit, and only its author the event.
+                let mut edits = vec![];
+                while let Ok(packet) = inbox.try_recv() {
+                    let deliveries = Delivery::decode(&packet.0).into_iter().flatten();
+                    edits.extend(deliveries.map(|d| (d.editor, d.update)));
+                }
+                let edit = |event| Update::Edit {
+                    version,
+                    event,
+                    changes: vec![change.clone()],
+                };
+                let sent = |other: &Editor| {
+                    let event = (editor == other).then(|| vec![id; 32]);
+                    (other.clone(), edit(event))
+                };
+                assert_eq!(edits, [sent(upper), sent(lower)]);
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_page_without_an_editor_opens_the_editor_of_an_instance_on_it() -> HostResult<()> {
+        let source = conditional_editor("<cf-code-editor $value={s.a}/>", "Private", true);
+        with_editor_page(&source, |shared, turn, [(owner, inbox), _], card| {
+            let live = turn.slot.live.as_mut().unwrap();
+            let (page, ..) = install_with_event(live, owner, DIRECTORY_MEMBER_VIEW, 34)?;
+            let plan = live.instance_plan(owner, page, None).unwrap();
+            let root = crate::http::root_view(&plan.plan).unwrap().0;
+            open_view(shared, turn, owner, inbox, page, root, 1)?;
+            // The directory serves this page itself.
+            assert!(
+                turn.slot.live.as_ref().unwrap().subscribers[&owner.id]
+                    .demands
+                    .contains_key(&1)
+            );
+
+            let editor = &placed_editors(turn.id, &card, 1)[1];
+            let text = |version, value: &str| Update::Snapshot {
+                version,
+                value: value.encode_utf16().collect(),
+            };
+            assert_eq!(
+                ask_editor(shared, turn, owner, inbox, editor, Action::Snapshot)?,
+                text(0, "")
+            );
+            // A button on the card writes the text while the editor is open.
+            let event = crate::protocol::EventMessage {
+                space: turn.id.to_vec(),
+                instance: card.instance.to_vec(),
+                handler: card.verb,
+                plan: Some(card.plan.hash.0),
+                session_values: vec![],
+                ..setter_message(41, "first")
+            };
+            shared.serve(
+                &mut turn.slot,
+                owner,
+                Request::View(ClientMessage::Event(event), Default::default()),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                &mut false,
+            )?;
+            let mut updates = vec![];
+            while let Ok(packet) = inbox.try_recv() {
+                let deliveries = Delivery::decode(&packet.0).into_iter().flatten();
+                updates.extend(deliveries.map(|d| (d.editor, d.update)));
+            }
+            let change = commonfabric_core_ir::collaborative::Change {
+                from: 0,
+                to: 0,
+                insert: "first".encode_utf16().collect(),
+            };
+            let edit = Update::Edit {
+                version: 1,
+                event: None,
+                changes: vec![change],
+            };
+            assert_eq!(updates, [(editor.clone(), edit)]);
+
+            // No stream is left when the page closes.
+            close_view(shared, turn, owner, inbox, 1)?;
+            fill_editor(shared, turn, owner, inbox, &card, 42, "second")?;
+            assert_eq!(
+                ask_editor(shared, turn, owner, inbox, editor, Action::Snapshot)?,
+                Update::Closed(End::Changed)
+            );
+            Ok(())
+        })
+    }
+
+    /// A person has the texts of two instances open, on a page that the engine
+    /// serves and on one that the directory serves. Another person removes one
+    /// of the instances, and nothing else is written.
+    #[test]
+    fn an_editor_ends_when_another_person_removes_its_instance() -> HostResult<()> {
+        let source = conditional_editor("<cf-code-editor $value={s.a}/>", "Private", true);
+        for mounted in [false, true] {
+            with_editor_page(
+                &source,
+                |shared, turn, [(owner, inbox), (other, others)], page| {
+                    let live = turn.slot.live.as_mut().unwrap();
+                    let shown = if mounted {
+                        install_with_event(live, owner, DIRECTORY_MEMBER_VIEW, 34)?.0
+                    } else {
+                        page.instance
+                    };
+                    let removed = another_card(live, owner, &page, 35)?;
+                    let kept = another_card(live, owner, &page, 36)?;
+                    let plan = live.instance_plan(owner, shown, None).unwrap();
+                    let space = live.instance;
+                    let root = crate::http::root_view(&plan.plan).unwrap().0;
+                    open_view(shared, turn, owner, inbox, shown, root, 1)?;
+                    open_view(shared, turn, other, others, shown, root, 1)?;
+                    let [ended, open] =
+                        [&removed, &kept].map(|card| placed_editors(turn.id, card, 1)[0].clone());
+                    for editor in [&ended, &open] {
+                        let text =
+                            ask_editor(shared, turn, other, others, editor, Action::Snapshot)?;
+                        assert!(matches!(text, Update::Snapshot { version: 0, .. }));
+                    }
+                    let mut updates = || {
+                        let mut updates = vec![];
+                        while let Ok(packet) = others.try_recv() {
+                            let deliveries = Delivery::decode(&packet.0).into_iter().flatten();
+                            updates.extend(deliveries.map(|d| (d.editor, d.update)));
+                        }
+                        updates
+                    };
+
+                    owner.ids.lock().unwrap().sent(turn.id, removed.instance);
+                    let remove = crate::protocol::EventMessage {
+                        instance: space.to_vec(),
+                        handler: SpaceVerbId::Remove as u32,
+                        arguments: commonfabric_core_abi::space::arguments(
+                            &[(1, call::Value::Bytes(removed.instance.to_vec()))].into(),
+                        )
+                        .unwrap(),
+                        ..setter_message(41, "")
+                    };
+                    assert!(send_event(shared, turn, owner, inbox, remove)?);
+                    assert_eq!(updates(), [(ended, Update::Closed(End::Withheld))]);
+
+                    // The other text stays open and gets the next change.
+                    let typed = (51, "first");
+                    assert!(type_into(shared, turn, owner, inbox, &kept, &open, typed)?);
+                    let change = commonfabric_core_ir::collaborative::Change {
+                        from: 0,
+                        to: 0,
+                        insert: "first".encode_utf16().collect(),
+                    };
+                    let edit = Update::Edit {
+                        version: 1,
+                        event: None,
+                        changes: vec![change],
+                    };
+                    assert_eq!(updates(), [(open, edit)]);
+                    Ok(())
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_page_that_closes_takes_its_caret_from_the_other_pages() -> HostResult<()> {
+        let source = conditional_editor("<cf-code-editor $value={s.a}/>", "Private", true);
+        with_editor_page(
+            &source,
+            |shared, turn, [(owner, inbox), (other, others)], card| {
+                let live = turn.slot.live.as_mut().unwrap();
+                let (page, ..) = install_with_event(live, owner, DIRECTORY_MEMBER_VIEW, 34)?;
+                let plan = live.instance_plan(owner, page, None).unwrap();
+                let root = crate::http::root_view(&plan.plan).unwrap().0;
+                let editor = &placed_editors(turn.id, &card, 1)[0];
+                open_view(shared, turn, owner, inbox, page, root, 1)?;
+                open_view(shared, turn, other, others, page, root, 1)?;
+                ask_editor(shared, turn, owner, inbox, editor, Action::Join)?;
+                ask_editor(shared, turn, other, others, editor, Action::Join)?;
+                let caret = Action::Publish(Selection {
+                    version: 0,
+                    from: 0,
+                    to: 0,
+                    name: vec![],
+                });
+                ask_editor(shared, turn, owner, inbox, editor, caret)?;
+                // Nothing else happens in the space after the page has closed.
+                close_view(shared, turn, owner, inbox, 1)?;
+                let mut carets = vec![];
+                while let Ok(packet) = others.try_recv() {
+                    for delivery in Delivery::decode(&packet.0).into_iter().flatten() {
+                        if let Update::Presence { records, .. } = delivery.update {
+                            carets.push(records.len());
+                        }
+                    }
+                }
+                assert_eq!(carets, [1, 0]);
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
+    fn an_instance_that_reads_another_one_saves_the_text_of_its_editor() -> HostResult<()> {
+        let source = r#"
+import {handler,pattern,type Default,type PatternState} from "@commonfabric/pattern-language";
+interface SourceState { status: Default<string,"ready"> }
+const set = handler<{value:string},SourceState>(({value},s)=>{ s.status = value; });
+export const Source = pattern((s: PatternState<SourceState>) => ({ status: s.status, set: set(s) }));
+"#;
+        let note = r#"
+import {handler,pattern,UI,type Default,type InstanceRef,type PatternState,type Text} from "@commonfabric/pattern-language";
+interface Source { status: string }
+interface NoteState { a: Default<Text,"">; source?: InstanceRef<Source> }
+const connect = handler<{source:InstanceRef<Source>},NoteState>(({source},s)=>{ s.source = source; });
+export const Note = pattern((s: PatternState<NoteState>) => ({
+    connect: connect(s),
+    status: s.source ? s.source.status : "none",
+    [UI]: <div><cf-code-editor $value={s.a}/></div>
+}));
+"#;
+        with_editor_page(note, |shared, turn, [(owner, inbox), _], note| {
+            use commonfabric_core_protocol::argument::{Argument, encode_arguments};
+            let live = turn.slot.live.as_mut().unwrap();
+            let (page, ..) = install_with_event(live, owner, DIRECTORY_MEMBER_VIEW, 34)?;
+            let plan = live.instance_plan(owner, page, None).unwrap();
+            let (source, ..) = install_with_event(live, owner, source, 35)?;
+            for instance in [note.instance, source] {
+                owner.ids.lock().unwrap().sent(turn.id, instance);
+            }
+            let connect = crate::protocol::EventMessage {
+                instance: note.instance.to_vec(),
+                handler: note.verb,
+                plan: Some(note.plan.hash.0),
+                arguments: encode_arguments(&[(0, Argument::Handle(source))].into()).unwrap(),
+                ..setter_message(41, "")
+            };
+            assert!(send_event(shared, turn, owner, inbox, connect)?);
+
+            // Only the page is subscribed, and it does not read the source.
+            let root = crate::http::root_view(&plan.plan).unwrap().0;
+            open_view(shared, turn, owner, inbox, page, root, 1)?;
+            let editor = &placed_editors(turn.id, &note, 1)[0];
+            let typed = (51, "first");
+            assert!(type_into(shared, turn, owner, inbox, &note, editor, typed)?);
+            assert_eq!(
+                ask_editor(shared, turn, owner, inbox, editor, Action::Snapshot)?,
+                Update::Snapshot {
+                    version: 1,
+                    value: "first".encode_utf16().collect(),
+                }
+            );
+            Ok(())
+        })
     }
 
     const CONFIDENTIAL_EDITOR: &str = r#"
@@ -12531,9 +13163,6 @@ export const Page = pattern((s: PatternState<PageState>) => ({
     }
 
     fn check_editor_stream(source: &str) -> HostResult<()> {
-        use commonfabric_core_abi::collaborative::{
-            Action, Delivery, Editor, Request as Control, Update,
-        };
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_lease, mut peer, mut output) = connect(&host);
         Arc::get_mut(&mut peer).unwrap().engine = true;
@@ -12559,6 +13188,7 @@ export const Page = pattern((s: PatternState<PageState>) => ({
             sub_id: 1,
             view: view.0,
             hole: holes.first_key_value().unwrap().0.0,
+            at: None,
         };
         subscribe_preview(shared, &mut turn, &peer, &mut output, instance, view.0, 1)?;
         let has_caret = || {
@@ -12584,30 +13214,29 @@ export const Page = pattern((s: PatternState<PageState>) => ({
                 Default::default(),
                 &mut false,
             )?;
-            Ok(Delivery::decode(&output.try_recv()?.0).unwrap().update)
+            Ok(one(Delivery::decode(&output.try_recv()?.0).unwrap()).update)
         };
         assert_eq!(
-            request(editor, Action::Snapshot)?,
+            request(editor.clone(), Action::Snapshot)?,
             Update::Snapshot {
                 version: 0,
                 value: vec![]
             }
         );
         assert!(matches!(
-            request(editor, Action::Join)?,
+            request(editor.clone(), Action::Join)?,
             Update::Presence { admitted: true, .. }
         ));
         assert_eq!(
             request(
                 Editor {
                     sub_id: 2,
-                    ..editor
+                    ..editor.clone()
                 },
                 Action::Snapshot
             )?,
-            Update::Closed
+            Update::Closed(End::Withheld)
         );
-        use commonfabric_core_abi::collaborative::{EDIT, Submission};
         let change = commonfabric_core_ir::collaborative::Change {
             from: 0,
             to: 0,
@@ -12644,9 +13273,9 @@ export const Page = pattern((s: PatternState<PageState>) => ({
             )?;
             let mut outcome = None;
             while let Ok(packet) = output.try_recv() {
-                if let Some(delivery) = Delivery::decode(&packet.0) {
+                if let Some(deliveries) = Delivery::decode(&packet.0) {
                     assert!(valid);
-                    assert!(edit.replace(delivery.update).is_none());
+                    assert!(edit.replace(one(deliveries).update).is_none());
                 } else {
                     let (frame, _) = FrameMessage::decode_batch(&packet.0)?;
                     for o in frame.outcomes {

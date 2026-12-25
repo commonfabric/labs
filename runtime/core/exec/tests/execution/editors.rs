@@ -883,3 +883,65 @@ fn a_nested_pattern_shows_private_text_only_in_properties_that_stay_with_the_vie
         );
     }
 }
+
+// DATA-82. The server sends carets only for the fields that this function names.
+#[test]
+fn the_fields_of_editors_in_parts_of_a_page_are_followed() {
+    let (mut plan, relation, input) = text_control(Scope::PerSpace, "cf-textarea", false);
+    let state = plan.relations.get_mut(&relation).unwrap();
+    let text = state.fields[&KEY].clone();
+    let columns = [KEY, FieldId(20), FieldId(21), FieldId(22)];
+    for column in columns {
+        let mut field = text.clone();
+        field.storage = StorageClass::CollaborativeText;
+        state.fields.insert(column, field);
+    }
+    let followed = |plan: &ExecutablePlan| -> Vec<FieldId> {
+        let inputs = (columns.into_iter().enumerate())
+            .map(|(i, field)| (InputId(input.0 + i as u32), FieldUse { relation, field }))
+            .collect();
+        let policy = BrowserPolicy {
+            inputs,
+            ..Default::default()
+        };
+        let fields = presence::fields(plan, &policy, VIEW);
+        fields.into_iter().map(|field| field.field).collect()
+    };
+    assert_eq!(followed(&plan), []);
+
+    // The view has one editor. A list item and both arms of a condition have
+    // one each. The list shows its own view again.
+    let edits = |i| PlanMap::from([(HoleId(0), InputId(input.0 + i))]);
+    plan.interface.text_editors.insert(VIEW, edits(0));
+    let [root, item, arm, other] = [0, 1, 2, 3].map(TemplateId);
+    let part = TemplateDef {
+        root: TemplateNode::Fragment { children: vec![] },
+        ..plan.templates[&root].clone()
+    };
+    for (i, template) in [(1, item), (2, arm), (3, other)] {
+        plan.templates.insert(template, part.clone());
+        plan.interface.region_editors.insert(template, edits(i));
+    }
+    plan.templates.get_mut(&root).unwrap().root = TemplateNode::Fragment {
+        children: vec![
+            TemplateNode::List {
+                view: VIEW,
+                item,
+                key: ElementIdentity::Input { from: NodeId(0) },
+                window: Window {
+                    order: vec![],
+                    anchor: WindowAnchor::Start,
+                    direction: Direction::Ascending,
+                    offset: None,
+                    count: QueryArgument::Constant { id: ConstantId(0) },
+                },
+            },
+            TemplateNode::Region {
+                selector: HoleId(0),
+                arms: [(1, arm)].into(),
+                default: Some(other),
+            },
+        ],
+    };
+    assert_eq!(followed(&plan), columns);
+}

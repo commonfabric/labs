@@ -70,6 +70,10 @@ impl Core {
                 read.u64()?;
                 return collaborative::map(read);
             }
+            if bytes[wire::HEADER.len()..].starts_with(&(u64::MAX - 2).to_le_bytes()) {
+                read.u64()?;
+                return self.locate(read);
+            }
             // A reserved non-finite prefix distinguishes a reviewed preview
             // from a committing gesture, even for a zero host clock.
             let preview = bytes[wire::HEADER.len()..].starts_with(&(u64::MAX - 1).to_le_bytes());

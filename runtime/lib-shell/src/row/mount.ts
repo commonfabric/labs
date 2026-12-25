@@ -48,6 +48,7 @@ import {
   DeviceHandshakeInterrupted,
 } from "./connection.ts";
 import type { DeviceIdentity } from "./device-identity.ts";
+import { unsavedNotices } from "./notices.ts";
 import {
   type Deployment,
   type Recovered,
@@ -263,6 +264,7 @@ export async function mountPattern(
     };
     const notice = new RefusalNotice(root, document.createElement("p"));
     const refused = (reason: Reason) => notice.show(refusalMessage(reason));
+    const unsaved = unsavedNotices(root);
     const guests = guestSession(
       server.base,
       sub.space,
@@ -395,6 +397,9 @@ export async function mountPattern(
           callbacks.onCommit?.();
         }
       },
+      onUnsavedText(notice) {
+        if (!closed) unsaved.show(notice);
+      },
       onError: session.errors(
         assets.wasm,
         () => closed ? undefined : current,
@@ -435,6 +440,7 @@ export async function mountPattern(
         session.releaseBaseline(sub.space, sub.subId);
         session.releaseRecovered(forwardRecovered);
         notice.remove();
+        unsaved.close();
         provider.remove();
         return closing;
       },

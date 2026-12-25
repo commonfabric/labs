@@ -410,6 +410,8 @@ function fixture(
       writer.u32(behind);
       return writer.finish();
     },
+    encodeLocate: () => success(),
+    decodeLocate: () => [],
     decodeSubmit: decodeBatch,
     decodeChanges: decodeBatch,
     encodeDelivery(bytes, _ordinal, mode) {

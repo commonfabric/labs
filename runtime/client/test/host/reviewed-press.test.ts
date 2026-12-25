@@ -500,6 +500,8 @@ async function page(
         taken.push(payload?.value ?? payload?.message ?? "press");
         return none;
       },
+      encodeLocate: () => none,
+      decodeLocate: () => [],
       decodeSubmit: batch,
       decodeChanges: batch,
       encodeDelivery: (bytes) => bytes,

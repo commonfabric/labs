@@ -287,13 +287,13 @@ interface Destination {
   readonly list?: List;
 }
 
-/**
- * Whether a template mounted here belongs to an instance that the page shows or
- * to a pattern nested in it, and not to the page's own plan.
- */
-function embedded({ owner, slot }: Destination): boolean {
-  while (slot?.kind !== "slot" && owner) ({ owner, slot } = owner);
-  return slot?.kind === "slot";
+/** A template on the page, which the core can find by `instance`. */
+export interface PaintedTemplate {
+  readonly instance: InstanceRef;
+  readonly key: TemplateKey;
+
+  /** Whether it is the template of the page itself, inside no other one. */
+  readonly top: boolean;
 }
 
 /** A mounted control that asks for a review, with the values that it shows. */
@@ -396,17 +396,11 @@ export interface RendererOptions {
   /** Uploads selections and reads files for the mounted session. */
   readonly files?: FileSession;
 
-  /**
-   * Binds a code editor to the coordinates of its value hole. `embedded` says
-   * that the template belongs to an instance or a pattern inside the page, whose
-   * views and holes are counted separately from the page's own.
-   */
+  /** Binds a code editor to the value hole it has in a painted template. */
   readonly bindEditor?: (
     element: DomElement,
-    planHash: string,
-    view: number,
+    painted: PaintedTemplate,
     hole: HoleId,
-    embedded: boolean,
   ) => (() => void) | undefined;
 }
 
@@ -864,10 +858,12 @@ export class Renderer {
           if (element.localName !== "cf-code-editor") continue;
           const release = this.#options.bindEditor(
             element,
-            templateKey.planHash,
-            view,
+            {
+              instance,
+              key: templateKey,
+              top: destination.owner === undefined,
+            },
             hole,
-            embedded(destination),
           );
           if (release) cleanups.push(release);
         }

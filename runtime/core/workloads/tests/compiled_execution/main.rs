@@ -1178,14 +1178,13 @@ fn fabrichat_routes_thread_input_and_keeps_both_drafts_private() {
             _ => None,
         })
         .unwrap();
-    let gesture = commonfabric_core_exec::client::Gesture {
-        instance: render::InstanceRef::Explicit(instance),
-        binding: 0,
-        event_type: "cf-input".into(),
-        handles: Default::default(),
-        payload: Default::default(),
-    };
-    let (_, binding, _) = tree.event(&editor, &gesture).unwrap();
+    let (_, mounted, template, _) = tree
+        .mounted(&render::InstanceRef::Explicit(instance))
+        .unwrap();
+    assert_eq!(mounted, hash);
+    let template = &editor.executable().templates[&template];
+    let (name, binding) = render::event_binding(&template.root, &mut 0).unwrap();
+    assert_eq!(*name, "cf-input".into());
     let EventBindingTarget::Handler { handler } = binding.target else {
         panic!()
     };

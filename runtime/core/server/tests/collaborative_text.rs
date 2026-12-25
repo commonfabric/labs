@@ -21,6 +21,7 @@ use commonfabric_core_ir::{collaborative::Change, plan::decode_hashed_executable
 use commonfabric_core_server::protocol::{ClientMessage, EventMessage, Outcome, ServerMessage};
 use futures_util::{SinkExt, StreamExt};
 use socket::Socket;
+use std::collections::BTreeSet;
 use tokio_tungstenite::tungstenite::Message;
 
 async fn send(s: &mut Socket, bytes: Vec<u8>) {
@@ -35,14 +36,32 @@ async fn next(s: &mut Socket) -> Update {
             .unwrap()
             .unwrap()
             .into_data();
-        if let Some(d) = Delivery::decode(&bytes) {
-            return d.update;
+        if let Some(mut deliveries) = Delivery::decode(&bytes) {
+            assert_eq!(deliveries.len(), 1);
+            return deliveries.remove(0).update;
         }
         let ServerMessage::Frame(frame) = ServerMessage::decode(&bytes).unwrap() else {
             panic!("Unexpected message")
         };
         assert!(frame.outcomes.is_empty(), "{:?}", frame.outcomes);
     }
+}
+
+/// The outcome of the edit that the person on `s` sent.
+async fn outcome(s: &mut Socket) -> Outcome {
+    let reply = async {
+        loop {
+            let ServerMessage::Frame(mut frame) = socket::receive(s).await else {
+                panic!("Unexpected message")
+            };
+            if let Some(reply) = frame.outcomes.pop() {
+                return reply.kind;
+            }
+        }
+    };
+    tokio::time::timeout(socket::LIMIT, reply)
+        .await
+        .expect("waiting for the outcome of an edit")
 }
 
 fn selection() -> Selection {
@@ -100,8 +119,12 @@ async fn exercise_editors(source: &str) {
         sub_id: 1,
         view: view.0,
         hole: holes.keys().next().unwrap().0,
+        at: None,
     };
-    let request = |action| Request { editor, action }.encode().unwrap();
+    let request = |action| {
+        let editor = editor.clone();
+        Request { editor, action }.encode().unwrap()
+    };
     let path = dir.path().join("note.plan");
     std::fs::write(&path, &executable.plan_bytes).unwrap();
     let assets = commonfabric_core_server::http::PlanAssets::load(&[path]).unwrap();
@@ -144,7 +167,7 @@ async fn exercise_editors(source: &str) {
             }
         );
     }
-    assert!(matches!(next(&mut alice).await,Update::Presence{records,..} if records.is_empty()));
+    // A person who joins has no caret yet, so nobody else is told.
     send(&mut bob, request(Action::Publish(selection()))).await;
     let Update::Presence { records, .. } = next(&mut alice).await else {
         panic!("Missing publisher")
@@ -177,15 +200,13 @@ async fn exercise_editors(source: &str) {
         }
     );
     send(&mut bob, request(Action::Join)).await;
-    for socket in [&mut bob, &mut alice] {
-        assert_eq!(
-            next(socket).await,
-            Update::Presence {
-                admitted: true,
-                records: vec![]
-            }
-        );
-    }
+    assert_eq!(
+        next(&mut bob).await,
+        Update::Presence {
+            admitted: true,
+            records: vec![]
+        }
+    );
     send(&mut bob, request(Action::Publish(selection()))).await;
     assert!(
         matches!(next(&mut alice).await, Update::Presence { records, .. } if records.len() == 1)
@@ -222,7 +243,7 @@ async fn exercise_editors(source: &str) {
                 .as_millis() as f64,
             owning_row: None,
             arguments: Submission {
-                editor,
+                editor: editor.clone(),
                 base: 0,
                 changes: vec![Change {
                     from: 1,
@@ -262,10 +283,7 @@ async fn exercise_editors(source: &str) {
                 ..
             }
         ));
-        let ServerMessage::Frame(f) = socket::receive(author).await else {
-            panic!("Missing outcome")
-        };
-        assert!(matches!(f.outcomes[0].kind, Outcome::Committed { .. }));
+        assert!(matches!(outcome(author).await, Outcome::Committed { .. }));
     }
     send(&mut bob, edit(66)).await;
     assert_eq!(
@@ -288,10 +306,7 @@ async fn exercise_editors(source: &str) {
             ..
         }
     ));
-    assert!(matches!(
-        socket::receive(&mut bob).await,
-        ServerMessage::Frame(_)
-    ));
+    assert!(matches!(outcome(&mut bob).await, Outcome::Committed { .. }));
     send(&mut bob, request(Action::Snapshot)).await;
     assert_eq!(
         next(&mut bob).await,
@@ -335,9 +350,63 @@ async fn exercise_editors(source: &str) {
             value: "aABbc".encode_utf16().collect()
         }
     );
+    // A page opens all of its editors at once.
+    let (page, _) = connect(2).await;
+    let (template, ..) = plan.shared_editors().next().unwrap();
+    let (mut requests, mut answers) = page.inner.split();
+    let open = async {
+        for mount in 0..MAX_STREAMS as u32 {
+            for action in [Action::Snapshot, Action::Join] {
+                let editor = Editor {
+                    at: Some(Occurrence {
+                        space: installed::id(1),
+                        instance,
+                        path: vec![],
+                        plan: hash.0,
+                        template: template.0,
+                        row: None,
+                        mount,
+                    }),
+                    ..editor.clone()
+                };
+                let request = Request { editor, action }.encode().unwrap();
+                requests
+                    .feed(Message::Binary(request.into()))
+                    .await
+                    .unwrap();
+            }
+        }
+        requests.flush().await.unwrap();
+    };
+    let opened = async {
+        let (mut texts, mut rooms) = (BTreeSet::new(), BTreeSet::new());
+        while texts.len() < MAX_STREAMS || rooms.len() < MAX_STREAMS {
+            let bytes = answers.next().await.unwrap().unwrap().into_data();
+            let Some(deliveries) = Delivery::decode(&bytes) else {
+                ServerMessage::decode(&bytes).expect("the session goes on");
+                continue;
+            };
+            for Delivery { editor, update } in deliveries {
+                let mount = editor.at.unwrap().mount;
+                assert!(match update {
+                    Update::Snapshot { version: 2, .. } => texts.insert(mount),
+                    Update::Presence { admitted: true, .. } => rooms.insert(mount),
+                    other => panic!("{other:?}"),
+                });
+            }
+        }
+    };
+    let both = async { tokio::join!(open, opened) };
+    tokio::time::timeout(socket::LIMIT, both)
+        .await
+        .expect("waiting for the editors of a page");
     drop((alice, bob));
     stop.send(()).unwrap();
-    task.await.unwrap().unwrap();
+    let ended = tokio::time::timeout(socket::LIMIT, task).await;
+    ended
+        .expect("waiting for the server to stop")
+        .unwrap()
+        .unwrap();
     // Only the two edits advance the durable queue.
     installed::wait_for_park(installed::path(dir.path(), 1));
     assert_eq!(durable_batch(), before + 2);

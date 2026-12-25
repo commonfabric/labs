@@ -23,6 +23,7 @@ import {
   packagedAssets,
   root,
   run,
+  type WebSocketRoute,
   withServer,
 } from "../../client/integration/browser.ts";
 import { buildFixture } from "../../client/scripts/native-fixture.ts";
@@ -40,6 +41,9 @@ import { publishFiles } from "./row-shell-directory.ts";
 const entry = fromFileUrl(new URL("patterns/system/home/main.tsx", root));
 const chatRoom = "patterns/system/fabrichat/main.tsx";
 const chatManager = "patterns/system/fabrichat/manager.tsx";
+const sharedTexts = fromFileUrl(
+  new URL("./shared-texts.fixture.tsx", import.meta.url),
+);
 const plainFields = fromFileUrl(
   new URL("./plain-text-fields.fixture.tsx", import.meta.url),
 );
@@ -2933,6 +2937,82 @@ it("does not report the text of another person when the field is left", () =>
     for (const each of [page, other]) {
       expect(await each.locator('h2:text-is("Newest")').count()).toBe(1);
     }
+  }));
+
+/** Types at the end of the shared editor with this number. */
+async function typeInEditor(page: Page, index: number, text: string) {
+  const editor = page.locator("cf-code-editor textarea:not([readonly])");
+  await editor.nth(index).evaluate((area: HTMLTextAreaElement) => {
+    area.focus();
+    area.setSelectionRange(area.value.length, area.value.length);
+  });
+  await page.keyboard.type(text);
+}
+
+it("keeps two people in one shared text when one of them reconnects", () =>
+  withPatterns(async ({ page, install, open, writer, secondDevice }) => {
+    const address = await install(sharedTexts, "root");
+    await writer(address);
+    const sockets: WebSocketRoute[] = [];
+    let online = Promise.resolve();
+    await page.routeWebSocket("**/*", async (route) => {
+      await online;
+      route.connectToServer();
+      sockets.push(route);
+    });
+    await open(address);
+    await page.getByRole("button", { name: "Notes" }).click();
+    const other = await secondDevice(address);
+    const people = [page, other];
+    for (const each of people) {
+      const editors = each.locator("cf-code-editor textarea:not([readonly])");
+      await editors.nth(1).waitFor();
+    }
+    /** Waits until both pages show this text in the editor. */
+    const shows = async (index: number, text: string) => {
+      for (const each of people) {
+        await each.waitForFunction(
+          ([index, text]) => {
+            const areas = document.querySelectorAll("cf-code-editor");
+            const editor = areas[index as number];
+            const area = editor?.querySelector("textarea") ??
+              editor?.shadowRoot?.querySelector("textarea");
+            return area?.value === text;
+          },
+          [index, text] as const,
+        );
+      }
+    };
+    await typeInEditor(page, 0, "Milk");
+    await shows(0, "Milk");
+    await typeInEditor(other, 0, " and tea");
+    await shows(0, "Milk and tea");
+    await typeInEditor(other, 1, "Bring");
+    await shows(1, "Bring");
+
+    const back = Promise.withResolvers<void>();
+    online = back.promise;
+    const lost = sockets.splice(0);
+    expect(lost.length).toBeGreaterThan(0);
+    await Promise.all(lost.map((socket) => socket.close()));
+    const interruption = page.getByText("Connection interrupted.");
+    await interruption.first().waitFor();
+    // The other person goes on without the first one.
+    await typeInEditor(other, 0, " for two");
+    await typeInEditor(other, 1, " cups");
+    await settled(other);
+    back.resolve();
+    await shows(0, "Milk and tea for two");
+    await shows(1, "Bring cups");
+    await interruption.first().waitFor({ state: "detached" });
+
+    await typeInEditor(page, 0, ".");
+    await shows(0, "Milk and tea for two.");
+    await typeInEditor(other, 1, "!");
+    await shows(1, "Bring cups!");
+    await page.reload();
+    await shows(0, "Milk and tea for two.");
+    await shows(1, "Bring cups!");
   }));
 
 const LETTER = "runtime/shell/test/message-press.fixture.tsx";

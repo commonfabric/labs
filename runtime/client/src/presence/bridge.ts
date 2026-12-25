@@ -16,6 +16,20 @@ function equal(a: Bytes | undefined, b: Bytes | undefined) {
     !!a && !!b && a.length === b.length && a.every((v, i) => v === b[i]);
 }
 
+/**
+ * The caret room of a page with one shared text. The editors of a page with
+ * more than one use the text stream's own rooms, because a room does not name
+ * the editors of its text.
+ */
+function caretRoom(
+  rooms: ReadonlyMap<string, RoomSnapshot>,
+): RoomSnapshot | undefined {
+  const carets = Array.from(rooms.values()).filter((m) =>
+    m.room.channel === "caret"
+  );
+  return carets.length === 1 ? carets[0] : undefined;
+}
+
 /** Keeps publication and incoming snapshots outside the event transcript. */
 export class PresenceBridge {
   readonly #enabled: boolean;
@@ -110,11 +124,8 @@ export class PresenceBridge {
     }
     const rooms = this.#rooms.get(message.subId);
     if (!rooms) return false;
-    const carets = Array.from(rooms.values()).filter((m) =>
-      m.room.channel === "caret"
-    );
-    if (carets.length !== 1) return false;
-    const m = carets[0]!;
+    const m = caretRoom(rooms);
+    if (!m) return false;
     if (message.action === "join") this.#snapshot(message.subId, m);
     if (!("label" in m)) return true;
     if (message.action === "leave") {
@@ -149,6 +160,8 @@ export class PresenceBridge {
   #snapshot(id: number, m: RoomSnapshot) {
     const entries = this.#store.entries(m.room).filter((e) => !e.own);
     if (m.room.channel === "caret") {
+      const rooms = this.#rooms.get(id);
+      if (!rooms || !caretRoom(rooms)) return;
       const peers: Peer[] = [];
       for (const e of entries) {
         if (e.value.length !== 16) continue;

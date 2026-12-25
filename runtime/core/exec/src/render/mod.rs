@@ -668,7 +668,7 @@ fn collect_constants(
 }
 
 /// The renderer's depth-first, per-template event index.
-pub(crate) fn event_binding<'a>(
+pub fn event_binding<'a>(
     node: &'a TemplateNode,
     index: &mut usize,
 ) -> Option<(&'a Text, &'a EventBinding)> {

@@ -54,6 +54,9 @@ struct Output {
     handoff: Option<mpsc::OwnedPermit<Outbound>>,
     pending: VecDeque<Packet>,
     clearing: usize,
+    /// Pending updates of editors. One change can reach every editor of a page,
+    /// so only their bytes are limited.
+    editing: usize,
     bytes: usize,
     max_bytes: usize,
     max_messages: usize,
@@ -70,8 +73,11 @@ impl Output {
         }
     }
 
-    fn fits(&self, size: usize) -> bool {
-        self.pending.len() - self.clearing < self.max_messages
+    /// Whether the session has room for one more packet. Only the bytes of an
+    /// editor's packet count.
+    fn fits(&self, kind: PacketKind, size: usize) -> bool {
+        let counted = self.pending.len() - self.clearing - self.editing;
+        (kind == PacketKind::Editor || counted < self.max_messages)
             && size <= self.max_bytes - self.bytes
     }
 
@@ -117,6 +123,9 @@ impl Output {
         if packet.kind == PacketKind::Terminal {
             self.clearing += 1;
         }
+        if packet.kind == PacketKind::Editor {
+            self.editing += 1;
+        }
         self.pending.push_back(packet);
         self.notify();
     }
@@ -137,6 +146,7 @@ enum PacketKind {
     Delta,
     Reply,
     Terminal,
+    Editor,
 }
 
 /// Carried with a single checked batch, never inferred from the viewer.
@@ -229,6 +239,7 @@ impl Session {
                 handoff: None,
                 pending: VecDeque::new(),
                 clearing: 0,
+                editing: 0,
                 replies_due: 0,
                 subscriptions: BTreeMap::new(),
             }),
@@ -352,15 +363,22 @@ impl Session {
         true
     }
 
-    pub(crate) fn editor(&self, message: commonfabric_core_abi::collaborative::Delivery) {
+    /// Queues updates, each with the editors that get it.
+    pub(crate) fn editors(
+        &self,
+        updates: &[(
+            commonfabric_core_abi::collaborative::Update,
+            Vec<commonfabric_core_abi::collaborative::Editor>,
+        )],
+    ) {
+        let messages = match commonfabric_core_abi::collaborative::pack(updates) {
+            Ok(messages) => messages.into_iter().map(Some).collect(),
+            Err(_) => vec![None],
+        };
         let mut output = self.output.lock().expect("session output lock");
-        self.deliver(
-            &mut output,
-            message.encode(),
-            PacketKind::Reply,
-            vec![],
-            None,
-        );
+        for message in messages {
+            self.deliver(&mut output, message, PacketKind::Editor, vec![], None);
+        }
     }
 
     // A waiter or retry can have different clearance from the session
@@ -473,7 +491,7 @@ impl Session {
                     kind = PacketKind::Terminal;
                 }
                 if let Ok(bytes) = message.encode()
-                    && output.fits(bytes.len())
+                    && output.fits(kind, bytes.len())
                 {
                     output.push(Packet {
                         origin,
@@ -568,12 +586,12 @@ impl Session {
             output.hand_off(packet);
             return;
         }
-        if kind != PacketKind::Terminal && !output.fits(packet.queued_bytes()) {
+        if kind != PacketKind::Terminal && !output.fits(kind, packet.queued_bytes()) {
             output.invalidate(&[]);
             if kind == PacketKind::Delta {
                 return;
             }
-            if !output.fits(packet.queued_bytes()) {
+            if !output.fits(kind, packet.queued_bytes()) {
                 self.closed.cancel();
                 return;
             }
@@ -601,6 +619,9 @@ impl Session {
             output.bytes -= packet.queued_bytes();
             if packet.kind == PacketKind::Terminal {
                 output.clearing -= 1;
+            }
+            if packet.kind == PacketKind::Editor {
+                output.editing -= 1;
             }
             packet
         };
@@ -690,6 +711,48 @@ mod tests {
         ids.mount([1; 32], head);
         assert!(ids.contains([1; 32], [2; 32]));
         assert!(!ids.contains([1; 32], [8; 32]));
+    }
+
+    #[test]
+    fn a_full_session_still_gets_the_packets_of_an_editor() {
+        use crate::protocol::{EventOutcome, Outcome, Reason, ReasonClass};
+        use commonfabric_core_abi::collaborative::{Editor, End, Update};
+        let principal = PrincipalId([1; 32]);
+        let (session, _rx) = Session::authenticated(
+            ActingSession {
+                id: SessionId(1),
+                principal,
+            },
+            principal,
+            1,
+            4096,
+            Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+        );
+        let reply = || {
+            ServerMessage::Frame(FrameMessage {
+                outcomes: vec![EventOutcome {
+                    client_event_id: vec![1],
+                    kind: Outcome::Rejected {
+                        reason: Reason::new(ReasonClass::Policy),
+                    },
+                }],
+                ..Default::default()
+            })
+        };
+        session.send(reply());
+        for hole in 0..2 {
+            let editor = Editor {
+                sub_id: 1,
+                view: 1,
+                hole,
+                at: None,
+            };
+            session.editors(&[(Update::Closed(End::Changed), vec![editor])]);
+        }
+        assert!(!session.closed.is_cancelled());
+        assert_eq!(session.output.lock().unwrap().pending.len(), 3);
+        session.send(reply());
+        assert!(session.closed.is_cancelled());
     }
 
     #[test]
