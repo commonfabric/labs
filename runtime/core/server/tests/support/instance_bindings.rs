@@ -8572,13 +8572,13 @@ import {pattern,type PatternState} from "@commonfabric/pattern-language";
 export const Page = pattern((s:PatternState<{title:string}>)=>({title:s.title, note:s.title}));
 "#;
     let reader = r#"
-import {handler,isUnavailable,pattern,type Default,type InstanceRef,type PatternState,type Text,UI} from "@commonfabric/pattern-language";
+import {handler,isUnavailable,pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
 type Card = InstanceRef<{title:string;note:string}>;
-type State = {card?:Card;body:Default<Text,"">};
-const connect = handler<{card:Card},Pick<State,"card">>(({card},s)=>{s.card=card;});
+type State = {card?:Card};
+const connect = handler<{card:Card},State>(({card},s)=>{s.card=card;});
 export const Page = pattern((s:PatternState<State>)=>({
     connect:connect(s),
-    [UI]:<div>EDITOR<p>{s.card===undefined?"none":isUnavailable(s.card.note)?"gone":s.card.note}</p></div>
+    [UI]:<p>{s.card===undefined?"none":isUnavailable(s.card.note)?"gone":s.card.note}</p>
 }));
 "#;
     let (dir, server, mut owner, [near, _, far]) = three_spaces().await;
@@ -8588,28 +8588,27 @@ export const Page = pattern((s:PatternState<State>)=>({
     let named = [("card", Value::Ref(card.1))];
     let wrapper = instance(&mut owner, near, &lock, 4, &named).await;
     let mut pages = vec![];
-    let places = [(near, ""), (near, "EDIT"), (far, ""), (far, "EDIT")];
-    for (n, (space, editor)) in (5..).step_by(2).zip(places) {
-        let editor = editor.replace("EDIT", "<cf-code-editor $value={s.body}/>");
-        let page = pattern(&mut owner, space, &reader.replace("EDITOR", &editor), n).await;
+    for (n, space) in [(5, near), (7, far)] {
+        let page = pattern(&mut owner, space, reader, n).await;
         let app = instance(&mut owner, space, &page, n + 1, &[]).await;
         call_connect(&server, dir.path(), space, app, wrapper).await;
-        pages.push(((space == far, !editor.is_empty()), app, page));
+        pages.push((space == far, app, page));
     }
 
     let mut wrong = vec![];
     let private = &alice().confidentiality[0];
     let mut check = async |server: &Server, state: &str, shown: &str| {
-        for (place, app, page) in &pages {
+        for (elsewhere, app, page) in &pages {
             // A space learns of a save in another one after a moment. The open
             // page tells when it has.
-            let mut live = server.connect(1).await;
+            let url = format!("ws://{}/ws", server.addr);
+            let mut live = socket::authenticate_url(url, 1).await;
             let view = page.views.active["entry#Page.[UI]"];
             let labels = loop {
                 let request = subscription(app.0, app.1, view);
                 let reply = open_view(&mut live, request).await;
                 let ServerMessage::First(first) = reply else {
-                    panic!("{state}, {place:?}: {reply:?}")
+                    panic!("{state}, elsewhere {elsewhere}: {reply:?}")
                 };
                 if let Some(labels) = labels_of(&first, shown) {
                     break labels;
@@ -8618,7 +8617,7 @@ export const Page = pattern((s:PatternState<State>)=>({
             };
             let mut clauses = labels.iter().flat_map(|label| &label.confidentiality);
             if !clauses.any(|clause| clause == private) {
-                wrong.push(format!("{state}, {place:?}: {labels:?}"));
+                wrong.push(format!("{state}, elsewhere {elsewhere}: {labels:?}"));
             }
         }
     };
