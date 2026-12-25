@@ -142,7 +142,7 @@ async fn installed(
     (space, instance, lock)
 }
 
-async fn described(socket: &mut Socket, (space, instance): Space) -> Described {
+pub(super) async fn described(socket: &mut Socket, (space, instance): Space) -> Described {
     let describe = Describe {
         request_id: 1,
         space,

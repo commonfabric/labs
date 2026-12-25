@@ -455,7 +455,33 @@ impl Branch {
         }
     }
 
-    /// Reads the executor's row, subject to live membership and raised floors.
+    /// Loads the live declarations and those that the branch proposes.
+    /// `actor` can have the first own rows on this branch.
+    fn policy(&self, store: &Store, actor: PrincipalId) -> Result<Policy> {
+        let people = self.events.iter().map(|event| event.principal);
+        Ok(Policy::load(store, &self.overrides)?.with_people(people.chain([actor.0])))
+    }
+
+    /// Prepares to read rows for `actor`, subject to live membership. The
+    /// store does not change before the last read.
+    pub fn reader<'b, 's>(
+        &'b self,
+        store: &'s Store,
+        actor: PrincipalId,
+        clearance: &'s Clearance,
+    ) -> Result<BranchReader<'b, 's>> {
+        self.current(store)?;
+        authorize(store, actor, Role::Reader)?;
+        Ok(BranchReader {
+            branch: self,
+            store,
+            actor,
+            clearance,
+            policy: self.policy(store, actor)?,
+        })
+    }
+
+    /// Reads one row as `BranchReader::get` does.
     pub fn get(
         &self,
         store: &Store,
@@ -464,19 +490,7 @@ impl Branch {
         relation: RelationKey,
         id: &RowId,
     ) -> Result<Option<&Row>> {
-        self.current(store)?;
-        authorize(store, actor, Role::Reader)?;
-        let row = self.lookup(relation, id);
-        if let Some(row) = row {
-            let mut policy = Policy::load(store, &self.overrides)?;
-            let mut effective = row.clone();
-            policy.prepare(relation, &mut effective, None, None, Action::Inspect)?;
-            policy.check_read(&effective, clearance, actor)?;
-            if !policy.failures.is_empty() {
-                return Err(Error::Floors(policy.failures));
-            }
-        }
-        Ok(row)
+        self.reader(store, actor, clearance)?.get(relation, id)
     }
 
     /// Resolves a member under live floors. A private column withholds its
@@ -492,14 +506,14 @@ impl Branch {
         use labels::LabelPosition::*;
         self.current(store)?;
         authorize(store, actor, Role::Reader)?;
-        let mut policy = Policy::load(store, &self.overrides)?;
+        let mut policy = self.policy(store, actor)?;
         let Some(mut row) = self.lookup(relation, id).cloned() else {
-            if !policy.public_absence(relation, *id)? {
+            if !policy.public_absence(store, relation, *id)? {
                 return Err(Error::Unauthorized(actor));
             }
             return Ok(None);
         };
-        policy.prepare(relation, &mut row, None, None, Action::Inspect)?;
+        policy.prepare(store, relation, &mut row, None, None, Action::Inspect)?;
         if !policy.failures.is_empty() {
             return Err(Error::Floors(policy.failures));
         }
@@ -591,7 +605,7 @@ impl Branch {
     ) -> Result<EventOutcome> {
         let actor = PrincipalId(event.principal);
         authorize(store, actor, Role::Writer)?;
-        let mut policy = Policy::load(store, &self.overrides)?;
+        let mut policy = self.policy(store, actor)?;
         let mut writes = BTreeMap::new();
         let mut effects = vec![];
         if overlay.commit_decision.applied() {
@@ -603,6 +617,7 @@ impl Branch {
             }
             for (relation, row) in overlay.upserts {
                 policy.prepare(
+                    store,
                     relation,
                     &mut row.clone(),
                     None,
@@ -616,7 +631,7 @@ impl Branch {
                     if row.issuer.is_some_and(|issuer| issuer != actor.0) {
                         authorize(store, actor, Role::Owner)?;
                     }
-                    policy.delete(relation, row, &[])?;
+                    policy.delete(store, relation, row, &[])?;
                 }
                 writes.insert((relation, id), None);
             }
@@ -679,6 +694,29 @@ impl Branch {
     }
 }
 
+/// Reads rows of a branch for one person.
+pub struct BranchReader<'b, 's> {
+    branch: &'b Branch,
+    store: &'s Store,
+    actor: PrincipalId,
+    clearance: &'s Clearance,
+    policy: Policy,
+}
+
+impl<'b> BranchReader<'b, '_> {
+    /// Returns the executor's row. Its own label and the declarations of its
+    /// plan can still withhold it or one of its values, which a projection
+    /// decides. Only policies that no projection knows are checked here.
+    pub fn get(&mut self, relation: RelationKey, id: &RowId) -> Result<Option<&'b Row>> {
+        let row = self.branch.lookup(relation, id);
+        if let Some(row) = row {
+            self.policy
+                .check_raised(self.store, relation, row, self.clearance, self.actor)?;
+        }
+        Ok(row)
+    }
+}
+
 /// One result per input, in branch order, including ordinary refusals.
 #[derive(Debug, Default)]
 pub struct MergeReport {
@@ -718,7 +756,7 @@ pub fn merge_branch(
         for (relation, rows) in rows {
             for mut row in rows {
                 let before = row.clone();
-                policy.prepare(relation, &mut row, None, None, Action::Inspect)?;
+                policy.prepare(store, relation, &mut row, None, None, Action::Inspect)?;
                 if before != row {
                     overlay.upserts.push((relation, row));
                 }
