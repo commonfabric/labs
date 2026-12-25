@@ -342,7 +342,6 @@ impl Subscription {
         branch: Option<u64>,
     ) -> bool {
         self.is_browser()
-            && peer.read_access(live).is_some_and(|role| role.can_read())
             && live
                 .instance_plan(peer, self.instance, branch)
                 .is_some_and(|p| p.hash != self.hash)
