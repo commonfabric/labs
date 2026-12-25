@@ -9,6 +9,7 @@ import {
   type Compared,
   compareRowPlans,
   type Difference,
+  type PlanChanges,
   planChanges,
   report,
   versionFault,
@@ -68,6 +69,19 @@ async function writeList(root: string, lines: string[]) {
     ["const PLAN_CHANGES: &[&str] = &[", ...lines, "];", ""].join("\n"),
   );
 }
+
+/** Writes the file `name` of the compiler's folder of plan changes. */
+async function writeChange(root: string, name: string, text: string) {
+  const path = join(root, "runtime/core/compiler/plan-changes", name);
+  await Deno.mkdir(dirname(path), { recursive: true });
+  await Deno.writeTextFile(path, text);
+}
+
+/** The changes of plans with these lines, in files `1.txt`, `2.txt`, … */
+const changes = (...lines: string[]): PlanChanges => ({
+  closed: ["Closed."],
+  files: new Map(lines.map((line, index) => [`${index + 1}.txt`, line])),
+});
 
 /**
  * Writes a compiler that edits the source with the sed expression `edit`
@@ -240,10 +254,11 @@ describe("compare-row-plans", () => {
           .map(({ kind }) => kind);
         expect(kinds).toContain("identifier retired");
         const names = "[identifier retired, integrity relaxed, refused]";
-        expect(versionFault([], ["One."], [shelf])).toContain(
-          `"One. ${names}"`,
+        expect(versionFault(changes(), changes("One."), [shelf])).toContain(
+          `\nOne. ${names}`,
         );
-        expect(versionFault([], [`One. ${names}`], [shelf])).toBeUndefined();
+        expect(versionFault(changes(), changes(`One. ${names}`), [shelf]))
+          .toBeUndefined();
       }, LABELLED);
     });
 
@@ -387,7 +402,7 @@ describe("compare-row-plans", () => {
   });
 
   describe("planChanges()", () => {
-    it("returns as many lines as the compiler's version says", async () => {
+    it("returns as many changes as the compiler's version says", async () => {
       const compiler = await compilerPath();
       await withTree(async (root) => {
         const out = join(root, "out");
@@ -397,7 +412,8 @@ describe("compare-row-plans", () => {
         }).output();
         expect(success).toBe(true);
         const manifest = await Deno.readTextFile(join(out, "manifest.json"));
-        expect(await planChanges(REPO_ROOT)).toHaveLength(
+        const { closed, files } = await planChanges(REPO_ROOT);
+        expect(closed.length + files.size).toBe(
           JSON.parse(manifest).compilerVersion,
         );
       });
@@ -405,17 +421,27 @@ describe("compare-row-plans", () => {
 
     it("returns nothing for sources from before the list", async () => {
       await withTree(async (root) => {
-        expect(await planChanges(root)).toEqual([]);
+        expect(await planChanges(root)).toEqual({
+          closed: [],
+          files: new Map(),
+        });
       });
     });
 
     it("returns each line, also one with quotes or brackets in it", async () => {
       await withTree(async (root) => {
         await writeList(root, ['    "One.",', '    "Two `a[0];` \\"b\\".",']);
-        expect(await planChanges(root)).toEqual([
-          "One.",
-          'Two `a[0];` \\"b\\".',
-        ]);
+        await writeChange(root, "push-by-name.txt", 'Four "a[0]". [writers]\n');
+        await writeChange(root, "11402.txt", "Three.\n");
+        await writeChange(root, "README.md", "# How to\n\nadd a file.\n");
+        await writeChange(root, ".DS_Store", "\0");
+        expect(await planChanges(root)).toEqual({
+          closed: ["One.", 'Two `a[0];` \\"b\\".'],
+          files: new Map([
+            ["11402.txt", "Three."],
+            ["push-by-name.txt", 'Four "a[0]". [writers]'],
+          ]),
+        });
       });
     });
 
@@ -436,10 +462,28 @@ describe("compare-row-plans", () => {
         }
       });
     });
+
+    it("refuses a file with anything but one line", async () => {
+      for (const text of ["", "\n", "One.", "One.\nTwo.\n", " One.\n"]) {
+        await withTree(async (root) => {
+          await writeChange(root, "1.txt", text);
+          await expect(planChanges(root)).rejects.toThrow("one line");
+        });
+      }
+    });
+
+    it("refuses a file that the compiler does not count", async () => {
+      for (const name of ["1.md", "1", "Two.txt", "a b.txt", "a/1.txt"]) {
+        await withTree(async (root) => {
+          await writeChange(root, name, "One.\n");
+          await expect(planChanges(root)).rejects.toThrow("not a name");
+        });
+      }
+    });
   });
 
   describe("checkVersion()", () => {
-    it("compares the lists of two trees", async () => {
+    it("compares the changes of two trees", async () => {
       await withTree(async (base) => {
         await withTree(async (changed) => {
           const differ = [compared("a/main.ts", [{}])];
@@ -448,10 +492,10 @@ describe("compare-row-plans", () => {
           await expect(checkVersion(base, changed, differ)).rejects.toThrow(
             "no new version",
           );
-          await writeList(changed, ['    "One.",', '    "Two.",']);
+          await writeChange(changed, "2.txt", "Two.\n");
           await checkVersion(base, changed, differ);
           await expect(checkVersion(changed, base, [])).rejects.toThrow(
-            'The line "Two."',
+            '2.txt` is missing or changed. It held "Two."',
           );
         });
       });
@@ -462,68 +506,83 @@ describe("compare-row-plans", () => {
     const differ = [compared("a/main.ts", [{}]), compared("b/main.ts", [])];
     const same = [compared("a/main.ts", [])];
 
-    it("accepts a change of plans that adds a line", () => {
-      expect(versionFault(["a"], ["a", "b"], differ)).toBeUndefined();
+    it("accepts a change of plans that adds a file", () => {
+      expect(versionFault(changes("a"), changes("a", "b"), differ))
+        .toBeUndefined();
     });
 
-    it("accepts a line where no pattern shows the change", () => {
-      expect(versionFault(["a"], ["a", "b"], same)).toBeUndefined();
-      expect(versionFault(["a"], ["a"], same)).toBeUndefined();
+    it("accepts a file where no pattern shows the change", () => {
+      expect(versionFault(changes("a"), changes("a", "b"), same))
+        .toBeUndefined();
+      expect(versionFault(changes("a"), changes("a"), same)).toBeUndefined();
     });
 
-    it("asks for a line where a plan differs and none was added", () => {
-      expect(versionFault(["a"], ["a"], differ)).toContain(
-        '    "<What changes.>",',
-      );
+    it("asks for a file where a plan differs and none was added", () => {
+      const fault = versionFault(changes("a"), changes("a"), differ);
+      expect(fault).toContain("add the file `runtime/core/compiler/plan-");
+      expect(fault?.split("\n").at(-1)).toBe("<What changes.>");
     });
 
-    it("asks for each effect that the new line does not name", () => {
+    it("asks for each effect that the new file does not name", () => {
       const entries = [
         compared("a/main.ts", [looser("floor"), WRITERS]),
         compared("b/main.ts", [looser("floor")], { failure: "refused" }),
       ];
       const all = "[confidentiality relaxed, refused, writers]";
-      expect(versionFault([], ["One."], entries)?.split("\n").slice(1)).toEqual(
-        [
-          "- confidentiality relaxed: a/main.ts, b/main.ts",
-          "- refused: b/main.ts",
-          "- writers: a/main.ts",
-          expect.stringContaining("use this as the last line"),
-          `    "One. ${all}",`,
-          expect.stringContaining("loosens a label of stored data"),
-        ],
+      expect(
+        versionFault(changes(), changes("One."), entries)?.split("\n").slice(1),
+      ).toEqual([
+        "- confidentiality relaxed: a/main.ts, b/main.ts",
+        "- refused: b/main.ts",
+        "- writers: a/main.ts",
+        expect.stringMatching(
+          /correct the file `.*\/1\.txt`, with this line:$/,
+        ),
+        `One. ${all}`,
+        expect.stringContaining("loosens a label of stored data"),
+      ]);
+      const partly = versionFault(
+        changes(),
+        changes("One. [writers]"),
+        entries,
       );
-      const partly = versionFault([], ["One. [writers]"], entries);
       expect(partly).not.toContain("- writers");
-      expect(partly).toContain(`    "One. ${all}",`);
-      const none = versionFault([], [], entries);
-      expect(none).toContain("add this as the last line");
-      expect(none).toContain(`    "<What changes.> ${all}",`);
-      expect(versionFault([], [`One. ${all}`], entries)).toBeUndefined();
+      expect(partly).toContain(`\nOne. ${all}\n`);
+      const none = versionFault(changes(), changes(), entries);
+      expect(none).toContain(`\n<What changes.> ${all}\n`);
+      expect(versionFault(changes(), changes(`One. ${all}`), entries))
+        .toBeUndefined();
     });
 
-    it("reads the effects at the end of every line that is added", () => {
+    it("reads the effects at the end of every file that is added", () => {
       const entries = [compared("a/main.ts", [WRITERS], { relocked: "no" })];
       const lines = ["One. [writers]", "Two. [refused]"];
-      expect(versionFault([], lines, entries)).toBeUndefined();
-      expect(versionFault([], ["One. [writers]", "Two."], entries)).toContain(
-        '    "Two. [refused]",',
-      );
+      expect(versionFault(changes(), changes(...lines), entries))
+        .toBeUndefined();
+      expect(
+        versionFault(changes(), changes("One. [writers]", "Two."), entries),
+      ).toMatch(/- refused: .*\n.* the change that has it: .*1\.txt.*2\.txt`$/);
       for (
         const line of ["Other writers, not refused.", "[writers, refused] One."]
       ) {
-        expect(versionFault([], [line], entries)).toContain("- writers");
+        expect(versionFault(changes(), changes(line), entries)).toContain(
+          "- writers",
+        );
       }
-      const later = versionFault(lines, [...lines, "Three."], entries);
-      expect(later).toContain('    "Three. [refused, writers]",');
+      const later = versionFault(
+        changes(...lines),
+        changes(...lines, "Three."),
+        entries,
+      );
+      expect(later).toContain("\nThree. [refused, writers]");
     });
 
     it("asks to name a plan that only one compiler makes", () => {
       const entry = compared("a/main.ts", [
         { kind: "only on one side", urgent: true, part: "linked plan" },
       ]);
-      expect(versionFault([], ["One."], [entry])).toContain(
-        '    "One. [only on one side]",',
+      expect(versionFault(changes(), changes("One."), [entry])).toContain(
+        "\nOne. [only on one side]",
       );
     });
 
@@ -531,7 +590,7 @@ describe("compare-row-plans", () => {
       const entries = [1, 2, 3, 4, 5, 6, 7].map((n) =>
         compared(`${n}.ts`, [WRITERS])
       );
-      expect(versionFault([], ["One."], entries)).toContain(
+      expect(versionFault(changes(), changes("One."), entries)).toContain(
         "- writers: 1.ts, 2.ts, 3.ts, 4.ts, 5.ts and 2 more\n",
       );
     });
@@ -540,7 +599,7 @@ describe("compare-row-plans", () => {
       const integrity = { ...looser("floor"), kind: "integrity relaxed" };
       for (const difference of [looser("view"), integrity, WRITERS]) {
         const entry = compared("a/main.ts", [difference]);
-        const fault = versionFault([], ["One."], [entry]);
+        const fault = versionFault(changes(), changes("One."), [entry]);
         expect(fault).toContain("does not name");
         expect(fault).not.toContain("Do not merge");
       }
@@ -550,10 +609,11 @@ describe("compare-row-plans", () => {
       const entry = compared("a/main.ts", [{
         kind: "confidentiality tightened",
       }]);
-      expect(versionFault(["a"], ["a", "b"], [entry])).toBeUndefined();
+      expect(versionFault(changes("a"), changes("a", "b"), [entry]))
+        .toBeUndefined();
     });
 
-    it("asks for a line where a pattern or an earlier plan is refused", () => {
+    it("asks for a file where a pattern or an earlier plan is refused", () => {
       for (
         const found of [
           { refused: [{ plan: "root", reason: "no such rule" }] },
@@ -562,25 +622,39 @@ describe("compare-row-plans", () => {
         ]
       ) {
         const refused = [{ ...compared("a/main.ts", []), ...found }];
-        for (const after of [["a"], ["a", "b"]]) {
-          expect(versionFault(["a"], after, refused)).toContain(
+        for (const after of [changes("a"), changes("a", "b")]) {
+          expect(versionFault(changes("a"), after, refused)).toContain(
             "- refused: a/main.ts",
           );
         }
-        expect(versionFault(["a"], ["a", "b [refused]"], refused))
+        expect(versionFault(changes("a"), changes("a", "b [refused]"), refused))
           .toBeUndefined();
       }
     });
 
     it("does not ask where only the base compiler refuses a pattern", () => {
       const entry = { ...compared("a/main.ts", []), uncompared: "refused" };
-      expect(versionFault(["a"], ["a"], [entry])).toBeUndefined();
+      expect(versionFault(changes("a"), changes("a"), [entry])).toBeUndefined();
     });
 
-    it("names a line that is gone, changed or moved", () => {
-      for (const after of [[], ["b"], ["b", "a"], ["b", "a", "c"]]) {
-        expect(versionFault(["a"], after, same)).toContain('The line "a"');
+    it("names a file that is gone, renamed or changed", () => {
+      const renamed = { ...changes(), files: new Map([["one.txt", "a"]]) };
+      for (const after of [changes(), changes("b"), renamed]) {
+        expect(versionFault(changes("a"), after, same)).toContain(
+          '1.txt` is missing or changed. It held "a"',
+        );
       }
+    });
+
+    it("keeps the closed list as it is", () => {
+      const list = (...closed: string[]) => ({ closed, files: new Map() });
+      for (const after of [list(), list("b"), list("b", "a")]) {
+        expect(versionFault(list("a"), after, same)).toContain('The line "a"');
+      }
+      expect(versionFault(list("a"), list("a", "b"), differ)).toContain(
+        'Move the line "b" to a file',
+      );
+      expect(versionFault(list(), list("a"), same)).toBeUndefined();
     });
   });
 });
