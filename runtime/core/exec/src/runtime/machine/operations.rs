@@ -1278,6 +1278,9 @@ impl Machine<'_, '_, '_> {
                 use commonfabric_core_ir::identity::Id;
                 let event = self.frozen_arg(frame, *event)?;
                 let key = self.frozen_arg(frame, *key)?;
+                // A new key is what sends an event, so the event has the label
+                // of everything in the key (LABEL-119).
+                self.inspect(&key, false)?;
                 let owner = if let Some(slot) = owner {
                     let row = self.arg(frame, *slot)?;
                     let Value::Reference(Reference::Row(key)) = &*row.value else {
