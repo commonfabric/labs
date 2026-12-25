@@ -755,9 +755,19 @@ pub fn update_image(
     targets: Targets,
 ) -> Result<(), Refusal> {
     let public = &dictionary.public();
-    let unsettled = decode_rows(world, policy, plan, rows, classes, public, targets)?;
+    let referring = decode_rows(world, policy, plan, rows, classes, public, targets)?;
+    let unsettled = referring.unheld.into_iter().chain(referring.held);
     world.partial |= matches!(targets.missing, MissingTarget::Unknown);
     settle_rows(world, policy, plan, unsettled, dictionary, targets)
+}
+
+/// The decoded rows that refer to other rows.
+#[derive(Default)]
+pub struct Unsettled {
+    /// Rows with a reference whose target the image did not hold.
+    pub unheld: Vec<RowKey>,
+    /// The others. Their targets exist, but a reader may not know of them.
+    pub held: Vec<RowKey>,
 }
 
 /// Decodes the changed rows of an image whose other rows can still follow.
@@ -770,7 +780,7 @@ pub fn decode_rows(
     classes: &PlanTable<u32, TimedLabel>,
     public: &TimedLabel,
     targets: Targets,
-) -> Result<Vec<RowKey>, Refusal> {
+) -> Result<Unsettled, Refusal> {
     let label = |class: u32| {
         if class == 0 {
             Ok(public.clone())
@@ -778,7 +788,7 @@ pub fn decode_rows(
             classes.get(&class).cloned().ok_or(Refusal::Refused)
         }
     };
-    let mut unsettled = vec![];
+    let mut unsettled = Unsettled::default();
     for confirmed in rows {
         if confirmed.expired(policy.time) {
             continue;
@@ -807,7 +817,8 @@ pub fn decode_rows(
         let mut decoder = Decoder {
             plan,
             targets,
-            unsettled: false,
+            refers: false,
+            unheld: false,
         };
         let mut fields = Vec::with_capacity(row.fields.len());
         for (id, value) in row.fields {
@@ -824,8 +835,10 @@ pub fn decode_rows(
             )?;
             fields.push((id, decoder.value(field.ty.ty, value, &field_label, 0)?));
         }
-        if decoder.unsettled {
-            unsettled.push(key.clone());
+        if decoder.unheld {
+            unsettled.unheld.push(key.clone());
+        } else if decoder.refers {
+            unsettled.held.push(key.clone());
         }
         // The populated prefix is in field order. Append absent slots and
         // merge once, even when all of their IDs precede the populated ones.
@@ -859,7 +872,7 @@ pub fn settle_rows(
     world: &mut World,
     policy: &super::BrowserPolicy,
     plan: &ExecutablePlan,
-    unsettled: Vec<RowKey>,
+    unsettled: impl IntoIterator<Item = RowKey>,
     labels: &mut LabelDictionary,
     targets: Targets,
 ) -> Result<(), Refusal> {
@@ -1329,7 +1342,8 @@ pub(super) fn decode(
             held: references,
             missing: MissingTarget::Refused,
         },
-        unsettled: false,
+        refers: false,
+        unheld: false,
     };
     decoder.value(ty, value, label, depth)
 }
@@ -1337,9 +1351,10 @@ pub(super) fn decode(
 struct Decoder<'a> {
     plan: &'a ExecutablePlan,
     targets: Targets<'a>,
-    /// Whether a reference names a row that the image lacks, or that it has and
-    /// this reader may not know of.
-    unsettled: bool,
+    /// Whether a value refers to a row.
+    refers: bool,
+    /// Whether it refers to one that `targets` does not hold.
+    unheld: bool,
 }
 
 /// The stored relations of a type whose rows another row can refer to.
@@ -1580,7 +1595,10 @@ impl References<'_> {
 
 impl Decoder<'_> {
     fn row(&mut self, row_type: TypeId, id: &[u8; 32]) -> Result<RowKey, Refusal> {
-        let relation = match (self.targets.held.get(id), self.targets.missing) {
+        let held = self.targets.held.get(id);
+        self.refers = true;
+        self.unheld |= held.is_none();
+        let relation = match (held, self.targets.missing) {
             (Some(&relation), _) => {
                 let def = self.plan.relations.get(&relation);
                 def.filter(|def| def.row_type == row_type).map(|_| relation)
@@ -1588,7 +1606,6 @@ impl Decoder<'_> {
             (None, MissingTarget::Refused) => None,
             (None, _) => homes(self.plan, row_type).map(|(id, _)| id).next(),
         };
-        self.unsettled = true;
         Ok(RowKey {
             relation: relation.ok_or(Refusal::Refused)?,
             id: parse_id(id),
