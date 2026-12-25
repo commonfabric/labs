@@ -1,13 +1,80 @@
 [
     {
         "pulls": [
-            "linked-notes-1"
+            11284,
+            11290
         ],
-        "commit": "66417c6cdbab214975ee4c2d7b5cacccba0e4449",
         "kinds": [
             "previous deployment",
             "rust 1/2",
-            "rust 2/2"
+            "rust 2/2",
+            "clippy",
+            "own checks"
+        ],
+        "previous": [
+            "a9e73e4a30"
+        ],
+        "extra": [
+            "patterns"
+        ]
+    },
+    {
+        "pulls": [
+            11243
+        ],
+        "kinds": [
+            "previous deployment",
+            "rust 1/2",
+            "rust 2/2",
+            "clippy"
+        ],
+        "previous": [
+            "a9e73e4a30"
+        ]
+    },
+    {
+        "pulls": [
+            11295
+        ],
+        "kinds": [
+            "previous deployment",
+            "rust 1/2",
+            "rust 2/2",
+            "clippy",
+            "own checks"
+        ],
+        "previous": [
+            "a9e73e4a30"
+        ],
+        "extra": [
+            "one-index-set",
+            "one-index-set-large",
+            "while-saving"
+        ]
+    },
+    {
+        "pulls": [
+            11155
+        ],
+        "kinds": [
+            "previous deployment",
+            "rust 1/2",
+            "rust 2/2",
+            "clippy"
+        ],
+        "previous": [
+            "a9e73e4a30"
+        ]
+    },
+    {
+        "pulls": [
+            11063
+        ],
+        "kinds": [
+            "previous deployment",
+            "rust 1/2",
+            "rust 2/2",
+            "clippy"
         ],
         "previous": [
             "a9e73e4a30"
