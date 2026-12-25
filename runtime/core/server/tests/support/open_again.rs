@@ -57,15 +57,19 @@ async fn two_pages(server: &Server, shown: &str) -> (Socket, Space, PlanLock, Ve
     let modules = [("main.tsx", source.as_str())];
     let (mut owner, lock, space) = save_first(server, 1, 1, "main.tsx", &modules, true).await;
     let view = lock.views.active["entry#Page.[UI]"];
-    let mut pages = vec![];
-    for name in ["root", "another instance"] {
-        let app = match name {
-            "root" => root_instance(&mut owner, space, &lock, 2).await,
-            _ => instance(&mut owner, space, &lock, 3, &[]).await,
-        };
+    let apps = [
+        ("root", root_instance(&mut owner, space, &lock, 2).await),
+        (
+            "another instance",
+            instance(&mut owner, space, &lock, 3, &[]).await,
+        ),
+    ];
+    for (n, (_, app)) in apps.iter().enumerate() {
         let text = Argument::Text("card".into());
-        let n = 10 + pages.len() as u8;
-        call(&mut owner, app, "add", n, vec![("text", text)]).await;
+        call(&mut owner, *app, "add", 10 + n as u8, vec![("text", text)]).await;
+    }
+    let mut pages = vec![];
+    for (name, app) in apps {
         let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
         let title = format!("{name} {shown:?}");
         let held = first(&mut tab, &title, subscription(app.0, app.1, view)).await;
@@ -125,7 +129,10 @@ async fn an_open_view_is_sent_again_on_the_same_identifier() {
 async fn a_save_lets_an_open_view_subscribe_again() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
-    let (mut owner, space, lock, pages) = two_pages(&server, CARDS).await;
+    let (mut owner, space, lock, mut pages) = two_pages(&server, CARDS).await;
+    for page in &mut pages {
+        page.again(20, true).await;
+    }
     let options = options(4, Condition::ExpectedRevision(1));
     let next = page("two", CARDS);
     let (saved, _) = save_next(&mut owner, space, &next, &lock, options).await;
@@ -146,10 +153,10 @@ async fn a_save_lets_an_open_view_subscribe_again() {
     let ServerMessage::Refusal(end) = end else {
         panic!("{end:?}")
     };
-    assert_eq!((end.sub_id, end.request_id), (other.view, 9));
+    assert_eq!((end.sub_id, end.request_id), (other.view, 20));
     let busy = Refusal::Busy { retry_after_ms: 0 };
     assert_eq!(end.reason, busy);
-    let reply = other.again(20, true).await;
+    let reply = other.again(21, true).await;
     assert_ne!(reply.dictionaries.plans, other.held.dictionaries.plans);
     server.stop().await;
 }
