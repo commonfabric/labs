@@ -939,21 +939,25 @@ async fn a_call_fails_until_both_patterns_use_the_same_argument_names() {
     assert_eq!(refused(&hidden), Some(ReasonClass::NotFound), "{hidden:?}");
 
     // The lock numbers another pattern and its verbs under a hash of what the
-    // caller expects of it. The author confirms that the earlier numbers end.
+    // caller expects of it. A connection has that number, so the author confirms
+    // that the new hash continues the earlier one.
     let page = connected.page.clone();
-    let sections = [("handlers", &page.handlers), ("exports", &page.exports)];
-    let retired = sections
-        .iter()
-        .flat_map(|(section, names)| names.active.keys().map(move |name| (section, name)))
-        .filter(|(_, name)| name.contains("interface:"))
-        .map(|(section, name)| LockEdit {
-            section: section.to_string(),
-            name: name.clone(),
-            rename_to: None,
-        })
-        .collect();
     let caller = transferring(["sender", "receiver"]);
-    let notices = connected.save_with(&page, &caller, 9, retired).await;
+    let [from, to] = [&page, &initial_lock(&caller)].map(|lock| {
+        let mut names = lock.exports.active.keys();
+        names.find(|n| n.starts_with("interface:")).unwrap().clone()
+    });
+    let renamed = [
+        ("exports", "", ""),
+        ("handlers", "", ".transfer"),
+        ("handlers", "provide:", ".transfer"),
+    ]
+    .map(|(section, before, after)| LockEdit {
+        section: section.into(),
+        name: format!("{before}{from}{after}"),
+        rename_to: Some(format!("{before}{to}{after}")),
+    });
+    let notices = connected.save_with(&page, &caller, 9, renamed.into()).await;
     assert_eq!(notices, []);
     assert_eq!(refused(&connected.send(10).await), None);
     connected.shows("Ann sent to Bob").await;
@@ -6023,14 +6027,26 @@ export const Page = pattern((s:PatternState<State>,{viewer})=>({
 }));
 "#;
 
+/// Returns the lock that the first compile of a source makes.
+fn initial_lock(source: &str) -> PlanLock {
+    compile(source, None).updated_lock
+}
+
 /// Compiles the saved source again to read the numbers of its types.
 fn compiled(source: &str, lock: &PlanLock) -> commonfabric_core_ir::plan::ExecutablePlan {
-    use commonfabric_core_compiler::{CompileRequest, CompileResponse, compile_in_process};
+    let plan = compile(source, Some(lock)).plan_bytes;
+    commonfabric_core_ir::plan::decode_executable(&plan).unwrap()
+}
+
+fn compile(source: &str, lock: Option<&PlanLock>) -> commonfabric_core_compiler::CompiledPlan {
+    use commonfabric_core_compiler::{
+        CompileRequest, CompileResponse, LockMode, compile_in_process,
+    };
     let request = CompileRequest {
         entry: "main.tsx".into(),
         modules: [("main.tsx".into(), source.into())].into(),
-        lock: Some(lock.clone()),
-        lock_mode: commonfabric_core_compiler::LockMode::Update,
+        lock: lock.cloned(),
+        lock_mode: lock.map_or(LockMode::Init, |_| LockMode::Update),
         limits: Default::default(),
         edits: Default::default(),
     };
@@ -6042,7 +6058,7 @@ fn compiled(source: &str, lock: &PlanLock) -> commonfabric_core_ir::plan::Execut
     else {
         panic!("{result:?}")
     };
-    commonfabric_core_ir::plan::decode_executable(&compiled.plan_bytes).unwrap()
+    *compiled
 }
 
 /// Builds a value that a type accepts.
