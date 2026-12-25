@@ -2817,8 +2817,14 @@ impl Execution<'_> {
                     let target = self.foreign_instance(&external, id);
                     // Only a handler that reads what a lookup found needs it (LANG-114).
                     let wished = !edges.contains(&(id, interface));
-                    let absent = |world: &mut _, audience| {
+                    let absent = |world: &mut commonfabric_core_exec::World, audience| {
                         let reason = live.absence(target);
+                        // One in a space that is closed is there once the space reopens.
+                        if let Some(target) = target
+                            && matches!(reason, UnavailableReason::Syncing)
+                        {
+                            world.withheld.instance(id, target.space);
+                        }
                         unavailable_instance(world, plan, id, interface, audience, reason);
                     };
                     if let Some(target) = target
