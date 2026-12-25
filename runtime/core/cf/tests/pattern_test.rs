@@ -715,7 +715,7 @@ export default pattern((s: PatternState<State>) => {
       <button aria-label={s.color}>Labeled color</button>
       <button onClick={toggle(s)}>{shown}</button>
       <select aria-label={s.spare} />
-      <cf-badge interactive label={s.color} onClick={toggle(s)} />
+      <cf-chip interactive label={s.color} onClick={toggle(s)} />
       <section data-ui-pattern="Card" data-ui-event-integrity="Card">
         <button data-ui-action="Save" discloses={[shown, s.color]} onClick={save(s)}>Save</button>
       </section>

@@ -2050,12 +2050,11 @@ run in a native application in place of a browser.
   attribute, a script from another origin, one from a `data:` location, and an
   image and a video from another origin, and the page adds an inline script, a
   script from a `blob:` location, and a `base` element while it runs. None of
-  the scripts runs, no request reaches
-  the other origin, and the page's base address does not change. The same
-  markup runs on the same page sent with no policy. Under the policy, a person
-  signs in, a pattern with a guest frame is drawn and commits, and Members,
-  History, Inspector, an update of the build, and the embedded form of the
-  page work with no violation reported.
+  the scripts runs, no request reaches the other origin, and the page's base
+  address does not change. The same markup runs on the same page sent with no
+  policy. Under the policy, a person signs in, a pattern with a guest frame is
+  drawn and commits, and Members, History, Inspector, an update of the build,
+  and the embedded form of the page work with no violation reported.
 - **T-CLIENT-38. A long burst.** A page produces 45 events at once against a
   server that answers one at a time. The server never holds more than 16 of
   them unread, also after it answers some with `busy` and after the

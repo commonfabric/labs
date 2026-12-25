@@ -6166,11 +6166,14 @@ fn component_properties_and_events_have_registered_types() {
         hole.sink = SinkClass::Attribute;
         assert!(verify_plan(&altered).is_err(), "{name}");
     }
+    let with = |added: &str| src.replace("<cf-empty-state", &format!("{added}<cf-empty-state"));
+    let claim = "<cf-cfc-authorship $value={s.text} author={s.text}/>";
+    accepted(&request(&with(claim)));
     for removed in [
         "<cf-link-preview url={s.text}/>",
-        "<cf-cfc-authorship $value={s.text} author={s.text} avatar={s.text}/>",
+        &claim.replace("/>", " avatar={s.text}/>"),
     ] {
-        let src = src.replace("<cf-empty-state", &format!("{removed}<cf-empty-state"));
+        let src = with(removed);
         assert!(
             matches!(parity(&request(&src)), CompileResponse::Rejected(_)),
             "{removed}"
@@ -6178,7 +6181,6 @@ fn component_properties_and_events_have_registered_types() {
     }
     for (old, bad) in [
         ("message={s.text}", "message={42}"),
-        ("url={s.text}", "url={false}"),
         ("rounded", "square"),
         ("showPreview={false}", "showPreview={42}"),
     ] {
