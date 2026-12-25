@@ -56,23 +56,33 @@ function ticket(s: PatternState<State>, id = next(s)): string {
   return `#${id}`;
 }
 
+/** Changes the list of the record that it gets. */
+function grow(box: { sizes: number[]; note?: string }): string {
+  box.sizes.push(2);
+  return `${box.sizes.length}${box.note ?? ""}`;
+}
+
 const issue = handler<void, State>((_, s) => {
   const own = [1, 2, 3].map(() => `${ticket(s)}/${s.tens}`);
-  s.tickets = `${own.join(" ")} ${ticket(s, 0)}`;
+  const sizes = [1];
+  const box = { sizes };
+  s.tickets = `${own.join(" ")} ${ticket(s, 0)} ${grow(box)}/${sizes.length}`;
 });
 
-function fields({ title, size }: Item): string {
+type Named = { title: string; size?: number };
+
+function fields({ title, size }: Named): string {
   return `${title} ${size === undefined ? "none" : size}`;
 }
 
-function early(item: Item, now: boolean) {
+function early(item: Named, now: boolean) {
   if (now) return { title: "early" };
   return item;
 }
 
 /** Reads both fields of records that are written without a size. */
 function completed(): string[] {
-  const full: Item = { title: "full", size: 4 };
+  const full: Named = { title: "full", size: 4 };
   const bare = { title: "bare" };
   const list = [{ title: "listed" }, full];
   const absent = list.find(({ title }) => title === "absent");

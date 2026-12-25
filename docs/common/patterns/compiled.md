@@ -225,7 +225,8 @@ in the state type, as in `Default<number, 0>`. A default for a whole event or
 for a whole value in a `toSorted` comparator is refused.
 
 A record that you write in place can leave out the optional fields of the type
-that a function reads. For `function weigh(item: Item)`, the call
+that a function reads. For
+`function weigh(item: { title: string; size?: number })`, the call
 `weigh({ title: "Flour" })` compiles. So does `weigh(flour)` after
 `const flour = { title: "Flour" }`. For any other value, declare its type with
 the field, as in `size?: number`. The compiler names the field to add, because

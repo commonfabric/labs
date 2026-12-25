@@ -19,7 +19,7 @@ export const absent = test("a default stands for what is absent", (t) => {
     ada.sends(app.count, undefined),
     ada.sees(app.tens, 1),
     ada.sends(app.issue, undefined),
-    ada.sees(app.tickets, "#2/2 #3/3 #4/4 #0"),
+    ada.sees(app.tickets, "#2/2 #3/3 #4/4 #0 2/2"),
   ];
 });
 
