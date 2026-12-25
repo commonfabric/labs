@@ -107,8 +107,8 @@ async fn a_press_on_a_new_row_reaches_no_other_row() {
 
 /// The browser can take a press later than the person made it. By then another
 /// person can have closed the list, and the server can have answered the first
-/// press. The held press is on the button of the new row, or on one that reads
-/// the row that the first press chose.
+/// press. The held press is on a button that reads the row that the first press
+/// chose, or on one that names that row itself.
 #[tokio::test]
 async fn a_held_press_reaches_no_row_in_another_place() {
     let mut found = vec![];
@@ -119,8 +119,14 @@ async fn a_held_press_reaches_no_row_in_another_place() {
         (r#"{ put("other"); put("late"); }"#, &["other:", "late:"]),
     ] {
         let add = format!(r#"if (s.open) put("mine"); else {late}; s.chosen = s.lines.at(-1);"#);
-        let source = lines("PerSpace", &add);
-        for button in ["Strike", "Mark"] {
+        // The list shows a new row only after the answer. The value of the tab
+        // names it at once.
+        let source = lines("PerSpace", &add).replace(
+            "    {s.lines.map",
+            "    {s.chosen ? <button onClick={() => marked({ line: s.chosen })}>Chosen</button> : null}
+    {s.lines.map",
+        );
+        for button in ["Strike", "Chosen"] {
             for list in [List::Kept, List::Closed] {
                 for answered in [false, true] {
                     let mut app = Harness::install(compile(&source), &[1, 2]).await;
