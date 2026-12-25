@@ -355,10 +355,35 @@ pub(super) struct Library<'a> {
     state: &'a [SessionOverlay],
     bases: PlanTable<PlanHash, Result<World, Refusal>>,
     support: crate::runtime::RowTable<Row>,
+    unwritten: crate::runtime::Unwritten,
     members: crate::runtime::RowTable<Row>,
     minimum: PlanTable<(InterfaceId, Id), (ExportFieldId, Datum)>,
     pages: Vec<Page>,
     count: Cell<usize>,
+}
+
+/// Recognizes the fields that nobody has written in a row that the server sent
+/// for a child. The server withholds any other value that lacks its evidence.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn mark_shown(
+    world: &World,
+    plan: &ExecutablePlan,
+    key: &RowKey,
+    row: &Row,
+    unwritten: &mut crate::runtime::Unwritten,
+    labels: &LabelDictionary,
+) -> Result<(), Refusal> {
+    let relation = plan.relations.get(&key.relation).ok_or(Refusal::Missing)?;
+    for (&field, value) in &row.fields {
+        let column = relation.fields.get(&field).ok_or(Refusal::Missing)?;
+        if column.ty.requires_integrity.is_some()
+            && !value.failed()
+            && !crate::cfc::has_evidence(world, &column.ty, &value.label, labels)?
+        {
+            unwritten.mark(key, field, value);
+        }
+    }
+    Ok(())
 }
 
 type MemberText = ((InterfaceId, Id), (ExportFieldId, Datum));
@@ -473,6 +498,10 @@ impl<'a> Library<'a> {
         }
         let parent = evaluator.plan();
         let mut support = views::restore_support(parent, image, request, labels)?;
+        let mut unwritten = evaluator.world.unwritten.clone();
+        for (key, row) in &support {
+            mark_shown(evaluator.world, parent, key, row, &mut unwritten, labels)?;
+        }
         for (key, row) in &evaluator.world.rows {
             if !evaluator.in_scope(key) {
                 continue;
@@ -497,15 +526,14 @@ impl<'a> Library<'a> {
             for (&field, value) in &row.fields {
                 let ty = &parent.relations[&key.relation].fields[&field].ty;
                 // A view withholds this value, so no member shows it.
-                if !crate::cfc::has_evidence(evaluator.world, ty, &value.label, labels)? {
+                if !crate::cfc::shows(evaluator.world, (key, field), ty, value, labels)? {
                     continue;
                 }
                 fields.insert(
                     field,
-                    crate::cfc::project_field(
+                    crate::cfc::show_field(
                         evaluator.world,
                         (key.relation, field),
-                        ty,
                         Some(value),
                         labels,
                     )?,
@@ -542,6 +570,7 @@ impl<'a> Library<'a> {
         }
         Ok(Self {
             support,
+            unwritten,
             members,
             plans: &core.plans,
             policy,
@@ -697,6 +726,7 @@ impl render::Snapshot for Library<'_> {
                     pending.push(value);
                 }
                 world.rows.insert(key.clone(), row.clone());
+                world.unwritten.copy(&self.unwritten, key);
             }
             for child in value.children() {
                 pending.push(child);
@@ -748,6 +778,11 @@ impl render::Snapshot for Library<'_> {
                         }),
                     );
                 }
+                let mut unwritten = std::mem::take(&mut world.unwritten);
+                if let Some(live) = live {
+                    mark_shown(&world, plan, &row, live, &mut unwritten, labels)?;
+                }
+                world.unwritten = unwritten;
                 let current = world.rows.get_mut(&row).ok_or(Refusal::Missing)?;
                 if live.is_none()
                     && let Some(c) = column.default
@@ -756,9 +791,11 @@ impl render::Snapshot for Library<'_> {
                         return Err(Refusal::InvalidInput);
                     };
                     let label = &world.field_labels[&(field.relation, field.field)];
-                    current
-                        .fields
-                        .insert(field.field, crate::eval::constant_datum(value, label));
+                    let first = crate::eval::constant_datum(value, label);
+                    if column.ty.requires_integrity.is_some() {
+                        world.unwritten.mark(&row, field.field, &first);
+                    }
+                    current.fields.insert(field.field, first);
                 }
                 world
                     .partitions

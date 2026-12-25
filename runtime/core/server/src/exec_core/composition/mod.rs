@@ -187,7 +187,12 @@ impl State {
                     let Constant::Value { value, .. } = &plan.constants[c.0 as usize] else {
                         return Err("Bad default".into());
                     };
-                    commonfabric_core_exec::eval::constant_datum(value, &labels.public())
+                    let first =
+                        commonfabric_core_exec::eval::constant_datum(value, &labels.public());
+                    if col.ty.requires_integrity.is_some() {
+                        base.unwritten.mark(&key, f, &first);
+                    }
+                    first
                 } else if col.ty.optional || plan.inputs[&input].wish.is_some() {
                     Datum::new(Value::Undefined, labels.public())
                 } else {
@@ -389,6 +394,7 @@ impl State {
         world.inputs = self.base.inputs.clone();
         world.rows = self.base.rows.clone();
         world.row_order = self.base.row_order.clone();
+        world.unwritten = self.base.unwritten.clone();
         // A confidentiality floor on a certified singleton is part of that field's
         // label. Joining with an unrelated, uncertified value would discard its evidence.
         for (input, (key, field)) in &self.base.inputs {
@@ -545,6 +551,10 @@ impl State {
                     relation: row.relation,
                     field,
                 };
+                // Nobody has written it, so nobody has a value of their own.
+                if world.unwritten.contains(row, field, v) {
+                    continue;
+                }
                 let values = match plan
                     .interface
                     .field_scopes
@@ -568,6 +578,9 @@ impl State {
                         _ => None,
                     })
                     .unwrap_or_else(|| Datum::new(Value::Undefined, data.existence.clone()));
+                if rel.fields[&field].ty.requires_integrity.is_some() {
+                    world.unwritten.mark(row, field, &initial);
+                }
                 let slot = (row.clone(), field);
                 let position = world.positions.remove(&slot).map(|source| {
                     let state = world.text.get_mut(&source).unwrap();
@@ -587,6 +600,7 @@ impl State {
         self.revision += 1;
         self.base.rows = world.rows;
         self.base.row_order = world.row_order;
+        self.base.unwritten = world.unwritten;
         self.base.text = world.text;
         self.base.positions = world.positions;
         Ok(())

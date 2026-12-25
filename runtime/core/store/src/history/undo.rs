@@ -221,9 +221,17 @@ fn prepare(store: &Store, target: u64, input: Input) -> Result<(EventOverlay, Po
             }
             let mut row = current.unwrap().clone();
             for &field in &selected {
+                let labeled = row.field_labels.contains_key(&field);
                 restore(&mut row.fields, &before.fields, field);
                 restore(&mut row.field_labels, &before.field_labels, field);
                 restore(&mut row.reference_labels, &before.reference_labels, field);
+                // Nobody has written a field without a label (LABEL-92). An undo
+                // cannot make that true again.
+                if labeled && row.fields.contains_key(&field) {
+                    row.field_labels
+                        .entry(field)
+                        .or_insert(before.labels.derived);
+                }
             }
             policy.prepare(
                 store,

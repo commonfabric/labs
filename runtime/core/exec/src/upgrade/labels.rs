@@ -124,7 +124,12 @@ impl Classes {
             if let Some(value) = given.value {
                 row.fields.insert(given.field, value);
             }
-            row.field_labels.insert(given.field, class(given.label?)?);
+            let class = class(given.label?)?;
+            // A missing label records that nobody has written the field.
+            let requires = def.fields[&FieldId(given.field)].ty.requires_integrity;
+            if requires.is_none() || class != row.labels.derived {
+                row.field_labels.insert(given.field, class);
+            }
         }
         Ok(())
     }

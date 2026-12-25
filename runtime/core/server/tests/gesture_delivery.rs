@@ -666,6 +666,127 @@ async fn a_control_whose_value_is_withheld_takes_no_input() {
     app.shutdown().await;
 }
 
+/// A pattern's default text belongs to the pattern. Everybody sees it in an open
+/// control until somebody writes, also if that person writes the same text
+/// (LABEL-92). A write to another field of the row leaves it as it is.
+#[tokio::test]
+async fn a_default_that_nobody_has_written_is_shown_in_an_open_control() {
+    let source = include_str!("../../../shell/test/withheld-controls.fixture.tsx");
+    let mut app = Harness::everyone_writes(compile(source), &[1, 2]).await;
+    let tags = ["cf-input", "cf-textarea", "input", "textarea"];
+    let beside = || on("input", "input", json!(null)).nth(0);
+    for writes in 0..3 {
+        for viewer in [0, 1] {
+            app.reload(viewer).await;
+            let view = app.view(viewer);
+            assert_eq!(view.one("h2").text, format!("{writes} writes"));
+            assert_eq!(view.one("p").text, "loose");
+            assert_eq!(view.all("span").count(), 0);
+            for tag in tags {
+                let control = view.all(tag).next().unwrap();
+                assert_eq!((control.disabled, &*control.value), (false, "loose"));
+            }
+        }
+        if writes < 2 {
+            let result = app.fire(writes, beside()).await;
+            assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+        }
+    }
+    let typed = on("cf-input", "cf-input", json!({"value": "loose"}));
+    let result = app.fire(0, typed.nth(0)).await;
+    assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+    app.shows(1, "Not shown to you").await;
+    for reloaded in [false, true] {
+        if reloaded {
+            app.reload(0).await;
+            app.reload(1).await;
+        }
+        assert_eq!(app.view(0).one("p").text, "loose");
+        assert_eq!(app.view(1).one("p").text, "Not shown to you");
+        assert!(
+            tags.iter()
+                .all(|tag| !app.view(0).all(tag).next().unwrap().disabled)
+        );
+        assert!(
+            tags.iter()
+                .all(|tag| app.view(1).all(tag).next().unwrap().disabled)
+        );
+    }
+    app.shutdown().await;
+}
+
+/// An untouched default proves nothing about a person. The handler and the part
+/// that require evidence do without it, and a part that requires none shows it
+/// (LABEL-92, LABEL-93). A field that its reader may not have stays withheld.
+#[tokio::test]
+async fn a_default_that_nobody_has_written_proves_nothing() {
+    let owner = socket::key(1).did().to_string();
+    let source = r#"
+import {
+  type AuthoredByCurrentUser, type Confidential, type CurrentPrincipal, type Default, handler,
+  pattern, type PatternState, type PerSession, type PerUser, type RequiresIntegrity, UI,
+  type WriteAuthorizedBy,
+} from "@commonfabric/pattern-language";
+type Owner = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER" }];
+type Author = readonly [{ kind: "authored-by"; subject: CurrentPrincipal }];
+type Own<T> = RequiresIntegrity<AuthoredByCurrentUser<WriteAuthorizedBy<T, typeof write>>, Author>;
+interface State {
+  title: Own<Default<string, "loose">>;
+  secret: Confidential<Own<Default<string, "hidden">>, Owner>;
+  mine: PerUser<Own<Default<string, "own">>>;
+  other: PerUser<Default<number, 0>>;
+  tab: PerSession<Own<Default<string, "tab">>>;
+  copy: Default<string, "">;
+}
+const write = handler<void, State>((_, s) => { s.title = s.title; });
+const copy = handler<void, State>((_, s) => { s.copy = s.title; });
+const touch = handler<void, State>((_, s) => { s.other += 1; });
+const Strict = pattern((s: PatternState<{ text: RequiresIntegrity<string, Author> }>) => ({
+  [UI]: <h5>{s.text}</h5>,
+}));
+const Plain = pattern((s: PatternState<{ text: string }>) => ({ [UI]: <h6>{s.text}</h6> }));
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <button onClick={write(s)}>Write</button>
+    <button onClick={copy(s)}>Copy</button>
+    <button onClick={touch(s)}>Touch</button>
+    <h2>{s.title}</h2>
+    <h3>{s.secret}</h3>
+    <h4>{s.mine} {s.tab} {s.other}</h4>
+    <b>{s.title === "loose" ? "untouched" : "changed"}</b>
+    <i>{s.copy}</i>
+    <Strict text={s.title} />
+    <Plain text={s.title} />
+  </main>,
+}));"#
+        .replace("OWNER", &owner);
+    let mut app = Harness::everyone_writes(compile(&source), &[1, 2]).await;
+    let withheld = "Not shown to you";
+    for touched in 0..2 {
+        for viewer in [0, 1] {
+            app.reload(viewer).await;
+            let view = app.view(viewer);
+            assert_eq!(view.one("h2").text, "loose");
+            assert_eq!(view.one("h3").text, ["hidden", withheld][viewer]);
+            assert_eq!(view.one("h4").text, format!("own tab {touched}"));
+            assert_eq!(view.one("b").text, "untouched");
+            assert_eq!(view.one("h5").text, withheld);
+            assert_eq!(view.one("h6").text, "loose");
+        }
+        for viewer in [0, 1] {
+            for press in ["Copy", "Write"] {
+                let result = app.fire(viewer, click(press)).await;
+                assert!(!matches!(result.outcome, Some(Outcome::Committed { .. })));
+                assert_eq!(app.view(viewer).one("i").text, "");
+            }
+            let result = app.fire(viewer, click("Touch")).await;
+            assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+        }
+    }
+    assert!(!app.receives(2, "hidden").await);
+    app.shutdown().await;
+}
+
 /// A withheld value has nothing whose integrity a part could test, so the part
 /// stays (LABEL-92). A press that sends the value is still refused (VIEW-84),
 /// although the handler does not look at it.
@@ -794,7 +915,7 @@ export default pattern((s: PatternState<State>) => ({
 
 /// Two people write a row each, and a row's text requires its viewer as author. The
 /// other person's text is withheld alone (LABEL-92), as a list item and in a child.
-/// So is a stored field that nobody vouches for.
+/// Both see the default of a field that nobody has written.
 #[tokio::test]
 async fn a_text_without_its_evidence_leaves_the_rest_of_its_row() {
     let source = r#"
@@ -841,7 +962,7 @@ export default pattern((s: PatternState<State>) => ({
         let (pear, plum) = (shown(0, "my Pear"), shown(1, "my Plum"));
         let view = app.view(viewer);
         assert_eq!(view.one("h2").text, "2 fruits");
-        assert_eq!(view.one("h4").text, format!("Note: {withheld}"));
+        assert_eq!(view.one("h4").text, "Note: loose");
         assert_eq!(texts(view, "span"), ["Pear", "Plum"]);
         assert_eq!(texts(view, "i"), [pear, plum]);
         let cards = [format!("Pear: {pear}"), format!("Plum: {plum}")];

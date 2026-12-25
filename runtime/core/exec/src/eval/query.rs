@@ -2318,10 +2318,12 @@ impl Read<'_, '_> {
             } else if cfc::lost(self.evaluator.plan(), place, stored) {
                 Some(UnavailableReason::Error)
             } else {
-                let evidence = stored.map_or(&label, |value| &value.label);
                 let world = self.evaluator.world;
-                (!cfc::has_evidence(world, &column.ty, evidence, self.labels)?)
-                    .then_some(UnavailableReason::Refused)
+                let shown = match stored {
+                    Some(value) => cfc::shows(world, (key, *field), &column.ty, value, self.labels),
+                    None => cfc::has_evidence(world, &column.ty, &label, self.labels),
+                };
+                (!shown?).then_some(UnavailableReason::Refused)
             };
             let value = if let Some(reason) = missing {
                 if let Some(stored) = stored {
@@ -2329,6 +2331,8 @@ impl Read<'_, '_> {
                     label = joined.map_err(|_| Refusal::Refused)?;
                 }
                 Datum::new(Value::Reason(reason), label)
+            } else if self.evaluator.isolated {
+                cfc::show_field(self.evaluator.world, slot, stored, self.labels)?
             } else {
                 cfc::project_field(
                     self.evaluator.world,
@@ -2466,11 +2470,12 @@ impl Read<'_, '_> {
         if self.goes_on_without(declaration, value) {
             return Ok(value.clone());
         }
-        let requirement = self.parameter_integrity(declaration)?;
         // A view goes on without an input that lacks its evidence (LABEL-92).
         if self.evaluator.isolated {
+            let requirement = self.shown_integrity(declaration)?;
             return self.guarded_integrity(requirement, value.clone());
         }
+        let requirement = self.parameter_integrity(declaration)?;
         if self.meets_integrity(requirement, value)? {
             Ok(value.clone())
         } else {
@@ -2505,6 +2510,19 @@ impl Read<'_, '_> {
             .get(&input)
             .ok_or(Refusal::InvalidInput)?
             .requires_integrity)
+    }
+
+    /// What a view requires of this argument. It shows a field of its own
+    /// instance that nobody has written. An argument that a page gives to its
+    /// child is not such a field, so the child still requires the evidence.
+    fn shown_integrity(&self, declaration: &Parameter) -> Result<Option<PolicyId>, Refusal> {
+        let unwritten = matches!(declaration.source, ParameterSource::Input { input }
+            if self.evaluator.isolated && self.evaluator.unwritten_input(input));
+        if unwritten {
+            Ok(None)
+        } else {
+            self.parameter_integrity(declaration)
+        }
     }
 
     fn meets_integrity(
@@ -2552,9 +2570,7 @@ impl Read<'_, '_> {
         let mut ty = declaration.ty;
         let mut value = match self.evaluator.world.reasons.get(&id) {
             Some(reason) => reason.clone(),
-            None => {
-                self.guarded_integrity(self.parameter_integrity(declaration)?, value.clone())?
-            }
+            None => self.guarded_integrity(self.shown_integrity(declaration)?, value.clone())?,
         };
         for field in path {
             self.charge(1)?;

@@ -237,6 +237,7 @@ async function exerciseInstance(
   ) => Promise<void>,
   standalone = false,
   imports: readonly string[] = [],
+  first = (text: string) => text,
 ) {
   const seed = crypto.getRandomValues(new Uint8Array(32));
   const owner = new SigningKey(seed);
@@ -261,7 +262,12 @@ async function exerciseInstance(
           {
             entry,
             modules: new Map([
-              [entry, await Deno.readFile(source)],
+              [
+                entry,
+                new TextEncoder().encode(
+                  first(await Deno.readTextFile(source)),
+                ),
+              ],
               ...await Promise.all(
                 imports.map(async (name) =>
                   [name, await Deno.readFile(new URL(name, source))] as const
@@ -1052,8 +1058,12 @@ describe("directory instances", { ignore: unavailable }, () => {
   it("takes no input in a control whose text the person may not see, until they may", async () => {
     await exerciseInstance(
       new URL("./withheld-controls.fixture.tsx", import.meta.url),
-      async (page) => {
+      async (page, _key, update) => {
         const note = page.getByText("Not shown to you");
+        await page.getByRole("button", { name: "Plum" }).click();
+        await page.locator('p:text-is("plum")').waitFor();
+        // The next version asks for an author, whom this text does not have.
+        await update((text) => text);
         await note.first().waitFor();
         const names = [
           "cf-input input",
@@ -1071,13 +1081,34 @@ describe("directory instances", { ignore: unavailable }, () => {
         await page.getByRole("button", { name: "Pear" }).click();
         await page.locator('p:text-is("pear")').waitFor();
         // Only the button wrote.
-        await page.locator('h2:text-is("1 writes")').waitFor();
+        await page.locator('h2:text-is("2 writes")').waitFor();
         expect(await note.count()).toBe(0);
         for (const field of fields) expect(await field.isEnabled()).toBe(true);
         expect(await fields[0].inputValue()).toBe("pear");
         await fields[0].press("End");
         await fields[0].pressSequentially("s");
         await page.locator('p:text-is("pears")').waitFor();
+      },
+      false,
+      [],
+      (text) =>
+        text.replace(
+          "RequiresIntegrity<Written, Author>",
+          'Default<string, "loose">',
+        ),
+    );
+  });
+  it("shows a default in an open control, and the first person writes there", async () => {
+    await exerciseInstance(
+      new URL("./withheld-controls.fixture.tsx", import.meta.url),
+      async (page) => {
+        await page.locator('p:text-is("loose")').waitFor();
+        const field = page.locator("cf-input input").first();
+        expect(await field.inputValue()).toBe("loose");
+        await field.press("End");
+        await field.pressSequentially("r");
+        await page.locator('p:text-is("looser")').waitFor();
+        expect(await page.getByText("Not shown to you").count()).toBe(0);
       },
     );
   });

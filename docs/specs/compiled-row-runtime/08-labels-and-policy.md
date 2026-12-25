@@ -54,6 +54,16 @@ across viewers is in
   A value that is already withheld from the reader is not tested, because it
   holds nothing. A view also withholds the value from a part that it passes
   the field to, whether or not the part's input requires integrity.
+  A value that the pattern itself gives, such as a field's declared default,
+  belongs to the pattern and proves nothing about a person. While nobody has
+  written the field, a view shows this value although it does not meet the
+  requirement, and the control that shows it takes input. A handler, and a
+  part whose input requires the integrity, do not get it. The store records
+  this state as a field without a label of its own. Every write stores a label,
+  also a write of the same text, and an undo or a removal does not bring the
+  state back. A write to another field, or an update of the pattern that
+  leaves the row as it is, does not end it. A field with a label of its own that lacks the integrity is
+  withheld. This holds for the default of a row that a handler adds, too.
   Everything that holds for a withheld value holds here: a single value is
   unavailable and refused (VIEW-79), a row in a row-set read falls under
   the read's row mode (LABEL-40, VIEW-82), and an aggregate over the rows

@@ -1982,6 +1982,54 @@ export const status = test("staff editor", t => {
     }
 }
 
+/// Everybody sees the pattern's own text in an open field until somebody writes.
+/// The same text by a person is then withheld from everybody else.
+#[test]
+fn a_default_is_shown_in_an_open_field_until_somebody_writes_it() {
+    let dir = scenario(
+        r#"import {
+  type AuthoredByCurrentUser, type CurrentPrincipal, type Default, handler, pattern,
+  type PatternState, type RequiresIntegrity, UI, type WriteAuthorizedBy,
+} from "@commonfabric/pattern-language";
+type Author = readonly [{ kind: "authored-by"; subject: CurrentPrincipal }];
+interface State {
+  plan: RequiresIntegrity<
+    AuthoredByCurrentUser<WriteAuthorizedBy<Default<string, "No plan yet">, typeof write>>,
+    Author
+  >;
+  views: Default<number, 0>;
+}
+const write = handler<{ value: string }, State>(({ value }, s) => { s.plan = value; });
+const count = handler<void, State>((_, s) => { s.views += 1; });
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <p role="group" aria-label="Text">{s.plan}</p>
+    <input role="searchbox" aria-label="Plan" value={s.plan} onInput={write(s)} />
+    <button onClick={count(s)}>Count</button>
+  </main>,
+}));"#,
+        r#"import { button, control, test } from "@commonfabric/pattern-language/test";
+import Board from "./main.tsx";
+export const open = test("the first person writes, the second reads", (t) => {
+  const ana = t.owner("Ana");
+  const ben = t.writer("Ben");
+  Board();
+  const text = control("group", "Text").textContent;
+  return [
+    ben.presses(button("Count")),
+    ana.sees(text, "No plan yet"),
+    ben.sees(text, "No plan yet"),
+    ana.fills(control("searchbox", "Plan"), "No plan yet"),
+    ana.sees(text, "No plan yet"),
+    ben.sees(text, "Not shown to you"),
+    ben.fills(control("searchbox", "Plan"), "Mine"),
+    ana.sees(text, "No plan yet"),
+  ];
+});"#,
+    );
+    run(dir.path(), &["main.test.ts"], 0);
+}
+
 /// A person cannot fill a control whose value they may not see, whatever role the
 /// control has. The staff can.
 #[test]

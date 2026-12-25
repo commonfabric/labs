@@ -1,7 +1,10 @@
 // @jsxImportSource @commonfabric/pattern-language
 // @jsxImportSourceTypes @commonfabric/pattern-language
 
-/** Binds one text to each kind of control. Only its author may see the text. */
+/**
+ * Binds one text to each kind of control. Once somebody has written the text,
+ * only that person may see it.
+ */
 
 import {
   type AuthoredByCurrentUser,

@@ -956,6 +956,20 @@ impl<'a> Evaluator<'a> {
         Ok(with_presence(self.plan(), def.ty, value))
     }
 
+    /// Whether this input is a field of the instance that nobody has written.
+    pub(crate) fn unwritten_input(&self, id: InputId) -> bool {
+        let Some((row, field)) = self.world.inputs.get(&id) else {
+            return false;
+        };
+        let given = self
+            .session_inputs
+            .and_then(|inputs| inputs.get(&(row.clone(), *field)));
+        let stored = self.world.rows.get(row).and_then(|r| r.fields.get(field));
+        given
+            .or(stored)
+            .is_some_and(|value| self.world.unwritten.contains(row, *field, value))
+    }
+
     /// Reads the field that holds an input. `binding` is the label of the link to it.
     fn stored_input(
         &self,
@@ -994,7 +1008,7 @@ impl<'a> Evaluator<'a> {
                 let relation = self.plan.relations.get(&row.relation);
                 let column = relation.and_then(|r| r.fields.get(&field));
                 if column.is_some_and(|column| {
-                    cfc::has_evidence(self.world, &column.ty, &value.label, labels) != Ok(true)
+                    cfc::shows(self.world, (row, field), &column.ty, &value, labels) != Ok(true)
                 }) {
                     cfc::Cause::Integrity.refused();
                     let reason = Value::Reason(UnavailableReason::Refused);

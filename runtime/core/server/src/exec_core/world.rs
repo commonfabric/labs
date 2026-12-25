@@ -1069,6 +1069,7 @@ impl Worlds {
             entry.world.rows.remove(&row_key);
             entry.world.row_order.remove(&row_key);
             entry.world.partitions.remove(&row_key);
+            entry.world.unwritten.remove(&row_key);
             // A mutable borrow alone invalidates every cached predicate.
             if entry.world.tombstones.contains_key(&row_key) {
                 entry.world.tombstones.remove(&row_key);

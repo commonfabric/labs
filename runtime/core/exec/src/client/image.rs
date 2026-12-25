@@ -1,6 +1,6 @@
 //! Confirmed rows in the portable memory image.
 
-use crate::runtime::{RowTable, SnapshotTable};
+use crate::runtime::{RowTable, SnapshotTable, Unwritten};
 use crate::try_map;
 use std::{collections::BTreeMap, rc::Rc};
 
@@ -353,6 +353,7 @@ pub(super) struct Decoded {
     rows: SnapshotTable<Row>,
     order: SnapshotTable<(u64, TimedLabel)>,
     partitions: RowTable<Vec<u8>>,
+    unwritten: Unwritten,
 }
 
 #[derive(Clone, Default)]
@@ -508,6 +509,7 @@ impl Decoded {
         world.rows = self.rows.clone();
         world.row_order = self.order.clone();
         world.partitions = self.partitions.clone();
+        world.unwritten = self.unwritten.clone();
     }
 
     pub fn world(
@@ -540,6 +542,7 @@ impl RowIndex {
                         world.row_order.remove(&key);
                     }
                     world.partitions.remove(&key);
+                    world.unwritten.remove(&key);
                 }
             }
         }
@@ -593,6 +596,7 @@ impl Refresh<'_> {
             rows: world.rows.clone(),
             order: world.row_order.clone(),
             partitions: world.partitions.clone(),
+            unwritten: world.unwritten.clone(),
         };
         // Default session singletons belong to this invocation only.
         bind_inputs(&mut world, policy, plan, &public)?;
@@ -669,6 +673,7 @@ pub fn update_rows(
                 .insert(key.clone(), (u64::from_be_bytes(bytes), existence.clone()));
         }
         let mut fields = Vec::with_capacity(row.fields.len());
+        world.unwritten.remove(&key);
         for (id, value) in row.fields {
             let id = FieldId(id);
             // The table can have fields of a later plan than this one.
@@ -681,10 +686,13 @@ pub fn update_rows(
                     .copied()
                     .unwrap_or(row.labels.derived),
             )?;
-            fields.push((
-                id,
-                decode(plan, field.ty.ty, value, &field_label, references, 0)?,
-            ));
+            let value = decode(plan, field.ty.ty, value, &field_label, references, 0)?;
+            // Each write stores the label of its value. A value that the pattern
+            // itself gives has none in the store (LABEL-92).
+            if field.ty.requires_integrity.is_some() && !row.field_labels.contains_key(&id.0) {
+                world.unwritten.mark(&key, id, &value);
+            }
+            fields.push((id, value));
         }
         // The populated prefix is in field order. Append absent slots and
         // merge once, even when all of their IDs precede the populated ones.
@@ -895,7 +903,11 @@ fn bind_inputs(
                     // A plan literal has public provenance. Reads add the
                     // field floor. Storing that floor as prior data would taint
                     // every other write in a blind overwrite's atomic batch.
-                    fields.insert(column, crate::eval::constant_datum(value, public));
+                    let first = crate::eval::constant_datum(value, public);
+                    if def.ty.requires_integrity.is_some() {
+                        world.unwritten.mark(&key, column, &first);
+                    }
+                    fields.insert(column, first);
                 }
             }
             world.rows.insert(

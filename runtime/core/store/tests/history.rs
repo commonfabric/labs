@@ -288,6 +288,22 @@ fn an_undo_needs_only_the_plans_of_the_lineage_that_it_writes() {
     assert!(get(&store, 1).is_some());
 }
 
+/// LABEL-92. A field that nobody has written has no label of its own. An undo of
+/// the first write restores the value, and the field still counts as written.
+#[test]
+fn an_undo_does_not_make_a_field_unwritten_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = setup(&dir.path().join("space"));
+    submit(&mut store, 1, writes(vec![row(1, 1)], &[]));
+    let mut written = row(1, 2);
+    written.field_labels.insert(1, 0);
+    submit(&mut store, 2, writes(vec![written], &[]));
+    undo(&mut store, 2, input(3)).unwrap();
+    let restored = get(&store, 1).unwrap();
+    assert_eq!(restored.fields[&1], Value::Int(1));
+    assert_eq!(restored.field_labels.get(&1), Some(&0));
+}
+
 /// Two versions of a pattern without an installation of its own. The second
 /// one lets only the owner write the fields.
 fn versions() -> [ExecutablePlan; 2] {

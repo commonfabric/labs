@@ -423,7 +423,9 @@ impl Machine<'_, '_, '_> {
                 .fields
                 .insert((key.clone(), field), value.clone());
         }
-        if !self.has_integrity(definition.ty.requires_integrity, &value.label)? {
+        let world = &self.environment.world;
+        let shown = self.isolated && world.unwritten.contains(key, field, &value);
+        if !shown && !self.has_integrity(definition.ty.requires_integrity, &value.label)? {
             // A view goes on without a value that lacks its evidence (LABEL-92).
             return if self.isolated {
                 self.withheld()

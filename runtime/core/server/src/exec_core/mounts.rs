@@ -987,6 +987,7 @@ pub(crate) fn captured_world(
         partitions: parent.partitions.clone(),
         policies: Default::default(),
         rows: Default::default(),
+        unwritten: parent.unwritten.clone(),
         tombstones: parent.tombstones.clone(),
         existence: parent.existence.clone(),
         existence_ceilings: parent.existence_ceilings.clone(),

@@ -309,6 +309,48 @@ mod tracked {
     }
 }
 
+/// The stored fields that nobody has written, so that they hold the first value
+/// that the pattern gives them. A view shows such a value also where its field
+/// requires evidence about a person, because it tells nothing about one
+/// (LABEL-92). The store has no label of its own for such a field.
+#[derive(Clone, Default)]
+pub struct Unwritten(RowTable<Vec<(FieldId, Rc<super::Value>)>>);
+
+impl Unwritten {
+    pub fn mark(&mut self, key: &RowKey, field: FieldId, first: &Datum) {
+        let fields = self.0.entry(key.clone()).or_default();
+        fields.retain(|(id, _)| *id != field);
+        fields.push((field, first.value.clone()));
+    }
+
+    /// Whether `stored` is still the first value of this field. Every write
+    /// brings a value of its own, also where the two are equal.
+    pub fn contains(&self, key: &RowKey, field: FieldId, stored: &Datum) -> bool {
+        self.0.get(key).is_some_and(|fields| {
+            fields
+                .iter()
+                .any(|(id, first)| *id == field && Rc::ptr_eq(first, &stored.value))
+        })
+    }
+
+    /// Takes over what `other` knows about a row that both have.
+    pub(crate) fn copy(&mut self, other: &Self, key: &RowKey) {
+        if let Some(fields) = other.0.get(key) {
+            self.0.insert(key.clone(), fields.clone());
+        }
+    }
+
+    pub fn remove(&mut self, key: &RowKey) {
+        self.0.remove(key);
+    }
+
+    fn end(&mut self, key: &RowKey, field: FieldId) {
+        if let Some(fields) = self.0.get_mut(key) {
+            fields.retain(|(id, _)| *id != field);
+        }
+    }
+}
+
 /// A materialized row with a separate existence label and labeled absent slots.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Row {
@@ -541,6 +583,7 @@ pub struct World {
     pub partitions: RowTable<Vec<u8>>,
     pub policies: Versioned<PlanTable<PolicyId, TimedLabel>>,
     pub rows: SnapshotTable<Row>,
+    pub unwritten: Unwritten,
     pub tombstones: Versioned<RowTable<TimedLabel>>,
     /// The rows that the host left out because the reader of this snapshot may
     /// not see them. A listing omits such a row. A read of the row itself, or of
@@ -973,16 +1016,19 @@ pub fn apply_rows_tracking_order(
         match &entry.change {
             Change::Create(key, row) => {
                 world.rows.insert(key.clone(), row.clone());
+                world.unwritten.remove(key);
                 world.partitions.insert(key.clone(), partition.to_vec());
                 world.tombstones.remove(key);
             }
             Change::Set(key, field, value) => {
+                world.unwritten.end(key, *field);
                 if let Some(row) = world.rows.get_mut(key) {
                     row.fields.insert(*field, value.clone());
                 }
             }
             Change::Remove(key) => {
                 world.rows.remove(key);
+                world.unwritten.remove(key);
                 world.row_order.remove(key);
                 world.tombstones.insert(key.clone(), entry.label.clone());
             }

@@ -4275,7 +4275,10 @@ impl Execution<'_> {
                     stored.field_labels.insert(field.0, stored.labels.existence);
                     continue;
                 }
-                stored.field_labels.insert(field.0, class(&v.label)?);
+                // A write to another field leaves this one unwritten.
+                if !world.unwritten.contains(&k, field, v) {
+                    stored.field_labels.insert(field.0, class(&v.label)?);
+                }
                 if let Some(original) = originals.remove(&(k.clone(), field)) {
                     stored.fields.insert(field.0, original);
                     continue;

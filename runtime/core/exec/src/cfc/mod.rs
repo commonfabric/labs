@@ -398,10 +398,26 @@ pub(crate) fn project_field(
     labels: &mut LabelDictionary,
 ) -> Result<Datum, Refusal> {
     let declared = world.field_labels.get(&field).ok_or(Refusal::Refused)?;
+    let evidence = stored.map_or(declared, |value| &value.label);
+    if !has_evidence(world, ty, evidence, labels)? {
+        return Err(Cause::Integrity.refused());
+    }
+    show_field(world, field, stored, labels)
+}
+
+/// Gives a stored value the readers that its field declares. The caller has
+/// decided with [`shows`] that the view shows it.
+pub(crate) fn show_field(
+    world: &World,
+    field: (ir::RelationId, ir::FieldId),
+    stored: Option<&Datum>,
+    labels: &mut LabelDictionary,
+) -> Result<Datum, Refusal> {
+    let declared = world.field_labels.get(&field).ok_or(Refusal::Refused)?;
     let mut value = stored
         .cloned()
         .unwrap_or_else(|| Datum::new(Value::Undefined, declared.clone()));
-    value.label = project_label(world, ty, &value.label, declared, labels)?;
+    value.label = declare(labels, &value.label, declared)?;
     Ok(value)
 }
 
@@ -438,6 +454,20 @@ pub(crate) fn has_evidence(
     labels
         .satisfies_integrity_id(floor, stored)
         .map_err(|_| Refusal::Refused)
+}
+
+/// Whether a view shows this stored value as far as evidence goes: it has what
+/// its field requires, or nobody has written the field (LABEL-92).
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/176
+pub(crate) fn shows(
+    world: &World,
+    (key, field): (&RowKey, ir::FieldId),
+    ty: &ir::FieldType,
+    stored: &Datum,
+    labels: &LabelDictionary,
+) -> Result<bool, Refusal> {
+    Ok(world.unwritten.contains(key, field, stored)
+        || has_evidence(world, ty, &stored.label, labels)?)
 }
 
 /// Applies field policy to an encoded value without decoding its payload.

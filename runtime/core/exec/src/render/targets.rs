@@ -52,7 +52,8 @@ pub(crate) fn bound_text(
     let slot = (key.relation, *field);
     matches!(*value.value, Value::Text(_))
         && world.field_labels.get(&slot) == Some(&value.label)
-        && crate::cfc::project_field(world, slot, &column.ty, Some(stored), labels)
+        && crate::cfc::shows(world, (key, *field), &column.ty, stored, labels) == Ok(true)
+        && crate::cfc::show_field(world, slot, Some(stored), labels)
             .is_ok_and(|projected| projected == *value || projected == *datum)
 }
 

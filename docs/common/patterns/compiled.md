@@ -651,7 +651,13 @@ in the same way. A record that the page makes for a child, as in
 `fruit={{ name: item.name, price: item.price }}`, is withheld as a whole if one
 of its fields is, so give the child each field as its own prop. A field whose
 type requires evidence with `RequiresIntegrity` is withheld in the same way from
-a viewer for whom its value does not carry it.
+a viewer for whom its value does not carry it. The default that you declare for
+such a field is shown to everybody who may read the field, in an open control,
+until somebody writes the field. From then on it is withheld from a viewer for
+whom the new value lacks the evidence, also if the text is the same. The default
+proves nothing about a person: a handler that reads the field is refused, and a
+child whose input requires the evidence is shown without it. The default of a
+row that a handler adds is withheld.
 To show other words, ask for the field first:
 `isRefused(item.price) ? "Ask Ana for the price" : item.price`. If the `filter`
 of a list needs the field, the whole view is unavailable. A list that the

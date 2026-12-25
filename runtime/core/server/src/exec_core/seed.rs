@@ -140,6 +140,10 @@ impl BrowserBindings {
                             field,
                             checked(client::encode_field(plan, column.ty.ty, &datum))?,
                         );
+                        // The seed gave this value, so the field is written.
+                        if column.ty.requires_integrity.is_some() {
+                            row.field_labels.insert(field, row.labels.derived);
+                        }
                     }
                     if def
                         .fields

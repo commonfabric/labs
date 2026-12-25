@@ -419,7 +419,12 @@ impl Edits {
                 } else {
                     value
                 };
-                row.field_labels.insert(field.0, resolve(&value.label)?);
+                // A write to another field leaves this one unwritten.
+                if world.unwritten.contains(&row_key, *field, value) {
+                    row.field_labels.remove(&field.0);
+                } else {
+                    row.field_labels.insert(field.0, resolve(&value.label)?);
+                }
                 if !matches!(*value.value, Value::Undefined) {
                     row.fields.insert(
                         field.0,

@@ -858,8 +858,12 @@ pub(super) fn support_row(
             Some(value) => &value.label,
             None => declared.ok_or(Refusal::Refused)?,
         };
-        let mut value = if crate::cfc::has_evidence(evaluator.world, ty, evidence, labels)? {
-            crate::cfc::project_field(evaluator.world, slot, ty, stored, labels)?
+        let shown = match stored {
+            Some(value) => crate::cfc::shows(evaluator.world, (key, field), ty, value, labels)?,
+            None => crate::cfc::has_evidence(evaluator.world, ty, evidence, labels)?,
+        };
+        let mut value = if shown {
+            crate::cfc::show_field(evaluator.world, slot, stored, labels)?
         } else {
             let declared = declared.ok_or(Refusal::Refused)?;
             let label = labels.join_ids(evidence, declared);

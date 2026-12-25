@@ -187,7 +187,12 @@ impl Layout {
             if has(row, id) {
                 continue;
             }
-            row.field_labels.insert(*id, class(label)?);
+            let class = class(label)?;
+            // A missing label records that nobody has written the field.
+            let requires = table.fields[&FieldId(*id)].ty.requires_integrity;
+            if requires.is_none() || class != row.labels.derived {
+                row.field_labels.insert(*id, class);
+            }
             if let Some(value) = value {
                 row.fields.insert(*id, value.clone());
             }
@@ -256,7 +261,10 @@ pub(super) fn fit_earlier_plan(
             let Some(class) = label.and_then(|label| classes.find_class(&label)) else {
                 continue;
             };
-            row.field_labels.insert(given.field, class);
+            let requires = def.fields[&FieldId(given.field)].ty.requires_integrity;
+            if requires.is_none() || class != row.labels.derived {
+                row.field_labels.insert(given.field, class);
+            }
             if let Some(value) = given.value {
                 row.fields.insert(given.field, value);
             }
