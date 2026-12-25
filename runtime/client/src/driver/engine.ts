@@ -228,6 +228,12 @@ export class EngineSession {
       }
       return;
     }
+    // Only these fields find the view below. A kind that has none of them
+    // needs a branch of its own, or its views never get it.
+    message satisfies
+      | { subId: number }
+      | { requestId: number }
+      | { clientEventId: Bytes };
     if ("subId" in message && message.subId && this.#mounted(message.subId)) {
       this.#views.get(message.subId)?.receive(message, bytes);
       return;
