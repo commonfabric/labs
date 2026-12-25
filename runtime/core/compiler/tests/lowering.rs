@@ -1331,6 +1331,26 @@ export const App=pattern((s:PatternState<State&{lamp:InstanceRef<Lamp>}>)=>({[UI
     assert_eq!(notices(source), [at(6), at(7), at(8), at(11)]);
 }
 
+/// The part sends the event of the verb, so the handler can ask for less than the
+/// part gives, but not for more.
+#[test]
+fn a_part_can_send_an_instance_that_gives_more_than_the_handler_asks_for() {
+    let source = r#"import {UI,pattern,handler,type PatternState,type Default,type InstanceRef,type Verb} from '@commonfabric/pattern-language';
+type Thin={name:string};
+type Full={name:string;age:string};
+type State={who:InstanceRef<Full>;picked:Default<{name:string}[],[]>};
+const pick=handler<{peer:InstanceRef<ASKED>},State>(({peer},s)=>{s.picked.push({name:peer.name});});
+const Picker=pattern((s:PatternState<{who:InstanceRef<GIVEN>;pick:Verb<{peer:InstanceRef<GIVEN>}>}>)=>({[UI]:<button onClick={()=>s.pick({peer:s.who})}>{s.who.name}</button>}));
+export const App=pattern((s:PatternState<State>)=>({[UI]:<div><Picker who={s.who} pick={pick(s)}/></div>}));"#;
+    let source = |asked, given| source.replace("ASKED", asked).replace("GIVEN", given);
+    let compiled = |asked, given| match parity(&request(&source(asked, given))) {
+        CompileResponse::Analyzed { executable, .. } => executable.is_some(),
+        CompileResponse::Rejected(_) => false,
+    };
+    assert!(compiled("Thin", "Full"));
+    assert!(!compiled("Full", "Thin"));
+}
+
 #[test]
 fn output_derivations_do_not_export_unrelated_template_columns() {
     let (a, p) = accepted(&request(COUNTER));

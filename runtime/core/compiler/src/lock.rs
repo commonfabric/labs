@@ -783,12 +783,22 @@ impl Reconcile<'_> {
                 "invalid retirement",
             )?;
         }
+        // A save writes the numbers of a contract and of its members anew wherever they
+        // are stored, so a changed contract needs no decision.
+        let made = |name: &str| {
+            let member = match key {
+                "exports" => "member:",
+                "handlers" => "provide:interface:",
+                _ => "interface:",
+            };
+            label(name) || name.starts_with("interface:") || name.starts_with(member)
+        };
         if !self.mode.keeps_numbers() {
             let missing: Vec<_> = scope
                 .active
                 .keys()
                 .filter(|n| {
-                    !label(n)
+                    !made(n)
                         && !is_slice(key, n)
                         && !declared.contains(*n)
                         && !confirmed.contains(*n)
@@ -798,7 +808,7 @@ impl Reconcile<'_> {
             if !missing.is_empty() {
                 let added: Vec<_> = declared
                     .iter()
-                    .filter(|n| !label(n) && !scope.active.contains_key(*n))
+                    .filter(|n| !made(n) && !scope.active.contains_key(*n))
                     .cloned()
                     .collect();
                 if !added.is_empty() {

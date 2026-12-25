@@ -2,8 +2,13 @@
 
 use super::{InputId, PlanHash, SubscribeMessage, ViewId};
 use crate::protocol::{self, call::Limit};
-use commonfabric_core_exec::Refusal;
-use std::{error::Error, fmt};
+use commonfabric_core_exec::{Refusal, eval::member::Member};
+use std::{
+    collections::BTreeSet,
+    error::Error,
+    fmt,
+    sync::{Mutex, PoisonError},
+};
 
 #[derive(Debug)]
 pub(super) struct Failure {
@@ -136,26 +141,48 @@ pub(crate) fn provider(error: &(dyn Error + 'static)) {
     report(None, None, "composition", "provider", error);
 }
 
-/// Reports an instance that lacks what its reader requires (VIEW-80). The page
-/// shows only a gap.
-pub(crate) fn unfit(error: &super::composition::Unfit) {
-    eprintln!("{}", unfit_line(error.reader, error.provider));
-}
-
-fn unfit_line(reader: PlanHash, provider: PlanHash) -> String {
-    let short = |plan: PlanHash| crate::auth::hex(&plan.0[..6]);
-    format!(
-        "Instance unavailable plan={} provider={} reason=shape",
-        short(reader),
-        short(provider)
-    )
-}
-
 /// Reports a wish for another type than the one on offer (VIEW-79). The page
 /// shows only a gap. The line has the input's number and not the wished name,
 /// because not everyone who reads the log may read the pattern's source.
 pub(super) fn misfit(plan: PlanHash, input: InputId) {
     eprintln!("{}", misfit_line(plan, input));
+}
+
+/// Reports a field that an instance does not give as its reader asks for it. The
+/// reader's page shows only a gap. Each update of a page finds the same gaps for
+/// each instance and reader, so the server writes the line once.
+pub(crate) fn ungiven(reader: PlanHash, provider: PlanHash, member: Member) {
+    static WRITTEN: Mutex<BTreeSet<Gap>> = Mutex::new(BTreeSet::new());
+    let mut written = WRITTEN.lock().unwrap_or_else(PoisonError::into_inner);
+    if first(&mut written, (reader, provider, member)) {
+        eprintln!("{}", ungiven_line(reader, provider, member));
+    }
+}
+
+/// The reader, the provider and the field or query that the provider does not give.
+type Gap = (PlanHash, PlanHash, Member);
+
+/// How many gaps the server remembers. After that it starts over.
+const GAPS: usize = 4096;
+
+/// Whether `written` does not have the gap yet. Adds it.
+fn first(written: &mut BTreeSet<Gap>, gap: Gap) -> bool {
+    if written.contains(&gap) {
+        return false;
+    }
+    if written.len() >= GAPS {
+        written.clear();
+    }
+    written.insert(gap)
+}
+
+fn ungiven_line(reader: PlanHash, provider: PlanHash, member: Member) -> String {
+    let [reader, provider] = [reader, provider].map(|plan| crate::auth::hex(&plan.0[..6]));
+    let (kind, id) = match member {
+        Member::Window(field) => ("export", field.0),
+        Member::Method(query) => ("query", query.0),
+    };
+    format!("Export unavailable plan={provider} reader={reader} {kind}={id} reason=shape")
 }
 
 fn misfit_line(plan: PlanHash, input: InputId) -> String {
@@ -168,7 +195,25 @@ fn misfit_line(plan: PlanHash, input: InputId) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::ExportFieldId, *};
+
+    fn field(id: u32) -> Member {
+        Member::Window(ExportFieldId(id))
+    }
+
+    #[test]
+    fn a_missing_field_is_reported_once_for_its_reader_and_provider() {
+        let plan = |n: u8| PlanHash([n; 32]);
+        let mut written = BTreeSet::new();
+        assert!(first(&mut written, (plan(1), plan(2), field(3))));
+        assert!(!first(&mut written, (plan(1), plan(2), field(3))));
+        assert!(first(&mut written, (plan(1), plan(2), field(4))));
+        assert!(first(&mut written, (plan(2), plan(1), field(3))));
+        for id in 0..=GAPS as u32 {
+            first(&mut written, (plan(5), plan(6), field(id)));
+            assert!(written.len() <= GAPS);
+        }
+    }
 
     #[test]
     fn diagnostics_use_only_plan_metadata_and_fixed_variants() {
@@ -203,12 +248,12 @@ mod tests {
         assert_eq!(refusal(&limited(false)), protocol::Refusal::Refused);
         assert_eq!(refusal(&failure), protocol::Refusal::Refused);
         assert_eq!(
-            unfit_line(PlanHash([0xab; 32]), PlanHash([0xcd; 32])),
-            "Instance unavailable plan=abababababab provider=cdcdcdcdcdcd reason=shape"
-        );
-        assert_eq!(
             misfit_line(PlanHash([0xab; 32]), InputId(3)),
             "Wish unavailable plan=abababababab input=3 reason=shape"
+        );
+        assert_eq!(
+            ungiven_line(PlanHash([0xab; 32]), PlanHash([0xcd; 32]), field(4)),
+            "Export unavailable plan=cdcdcdcdcdcd reader=abababababab export=4 reason=shape"
         );
         let private = std::io::Error::other("private row value");
         assert_eq!(

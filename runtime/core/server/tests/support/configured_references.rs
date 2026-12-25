@@ -2,13 +2,13 @@
 //! over, and that an instance stores (DATA-72).
 
 use super::{
-    instance_bindings::{instance, pattern, upgrade},
-    part_lookups::{Tab, call, send, times},
+    instance_bindings::{fork_now, instance, open_view, pattern, save_next, upgrade, upgrade_on},
+    part_lookups::{Tab, call, send, send_on, times},
     *,
 };
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_ir::{identity::Id, plan::RelationId};
-use commonfabric_core_protocol::argument::Argument;
+use commonfabric_core_protocol::{administration::LockEdit, argument::Argument};
 use commonfabric_core_store::{binding::Store, schema::RelationKey};
 
 const TYPES: &str = r#"
@@ -36,6 +36,14 @@ const install = handler<{name:string;other:boolean},State>(({name,other},{chat,f
     chat.install({name, kind:Banner.bind({team}), form:Reply.bind({team})});
 });
 const rename = handler<Names,State>(({from,to},{chat})=>{chat.rename({from,to});});
+export const Page = pattern((s:PatternState<State>)=>({install:install(s),rename:rename(s)}));
+"#;
+
+/// The same source without its patterns and without a chat to offer them to.
+const NO_CHAT: &str = r#"
+type State = {first:InstanceRef<Team>;second:InstanceRef<Team>};
+const install = handler<{name:string;other:boolean},State>(()=>{});
+const rename = handler<Names,State>(()=>{});
 export const Page = pattern((s:PatternState<State>)=>({install:install(s),rename:rename(s)}));
 "#;
 
@@ -161,6 +169,13 @@ impl Room {
         instance(&mut self.owner, self.space, &self.installer, n, &bindings).await
     }
 
+    /// Lets the second person read the space.
+    async fn admit_reader(&mut self) {
+        let n = self.next();
+        let grant = SpaceVerb::Grant(person(2), Role::Reader);
+        commit(&mut self.owner, self.space, n, grant).await;
+    }
+
     /// Hands an offer for the first or the other team of an installer to the chat.
     async fn offer(&mut self, installer: Space, name: &str, other: bool) {
         assert_eq!(self.try_offer(installer, name, other).await, None);
@@ -224,11 +239,69 @@ impl Room {
 
     /// Opens the page of the chat for a person.
     async fn page_of(&self, person: u8, texts: &[&str]) -> Vec<usize> {
+        self.page_on(None, person, texts).await
+    }
+
+    async fn page_on(&self, branch: Option<u64>, person: u8, texts: &[&str]) -> Vec<usize> {
         let (app, lock) = &self.chat;
         let url = format!("ws://{}/ws", self.server.addr);
         let socket = socket::authenticate_url(url, person).await;
-        let (_, render) = Tab::show(socket, "the chat", *app, lock).await;
+        let (_, render) = Tab::show_on(socket, "the chat", *app, lock, branch).await;
         texts.iter().map(|text| times(&render, text)).collect()
+    }
+
+    /// Saves a source of the room again, unless it does not fit the patterns that
+    /// it is linked to. Keeps the lock and the revision of the last save.
+    async fn save(&mut self, source: &str, saved: &mut (PlanLock, u64)) -> bool {
+        self.save_without(source, saved, &[]).await
+    }
+
+    /// Saves a source that no longer has some of its patterns, although it has new
+    /// ones. The author confirms this for each name of theirs in the lock.
+    async fn save_without(
+        &mut self,
+        source: &str,
+        (lock, revision): &mut (PlanLock, u64),
+        removed: &[&str],
+    ) -> bool {
+        let sections = [
+            ("relations", &lock.relations),
+            ("derivedSites", &lock.derived_sites),
+            ("views", &lock.views),
+            ("templates", &lock.templates),
+            ("handlers", &lock.handlers),
+            ("exports", &lock.exports),
+        ];
+        let mut edits = vec![];
+        for (section, names) in sections {
+            // The compiler makes the names of an event's fields itself.
+            let names = names.active.keys().filter(|n| !n.starts_with("event:"));
+            for name in names.filter(|name| removed.iter().any(|part| name.contains(part))) {
+                edits.push(LockEdit {
+                    section: section.into(),
+                    name: name.clone(),
+                    rename_to: None,
+                });
+            }
+        }
+        let options = Options {
+            edits,
+            ..options(self.next(), Condition::ExpectedRevision(*revision))
+        };
+        let saved = save_next(&mut self.owner, self.space, source, lock, options).await;
+        match saved.0 {
+            SaveResult::Accepted { lock: next, .. } => {
+                *lock = PlanLock::parse(std::str::from_utf8(&next).unwrap()).unwrap();
+                *revision += 1;
+                true
+            }
+            SaveResult::Rejected { diagnostics } => {
+                let mut rules = diagnostics.iter().map(|d| d.rule.as_str());
+                assert!(rules.all(|rule| rule == "upgrade"), "{diagnostics:?}");
+                false
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     async fn restart(self) -> Self {
@@ -378,6 +451,205 @@ async fn a_page_that_shows_two_chats_shows_their_offers() {
     tab.follow("both chats", vec!["three", "Reds"]).await;
 }
 
+/// A pattern of another source reads fields of the instance that the offer binds,
+/// and of one that the chat supplies. The chat reads neither. A part of the offered
+/// pattern gets one of them too.
+#[tokio::test]
+async fn an_offer_shows_fields_of_the_instances_it_gets() {
+    let mut room = Room::new().await;
+    let types = changed(
+        TYPES,
+        &[(
+            "PatternRef<{},Shown>",
+            "PatternRef<{host:InstanceRef<Team>},Shown>",
+        )],
+    );
+    let team = changed(
+        TEAM,
+        &[
+            (
+                "export",
+                "const rename = handler<{to:string},{name:string}>(({to},s)=>{s.name=to;});\nexport",
+            ),
+            ("name:s.name,", "name:s.name,rename:rename(s),"),
+        ],
+    );
+    let banner = changed(
+        INSTALLER,
+        &[
+            (
+                "Banner = pattern((s:PatternState<{team:InstanceRef<Team>}>)",
+                "Host = pattern((s:PatternState<{host:InstanceRef<Team>}>)=>({[UI]:<i>{s.host.name+\" hosts\"}</i>}));
+const Plays = pattern((s:PatternState<{team:InstanceRef<Team>}>)=>({[UI]:<em>{s.team.name+\" plays\"}</em>}));
+const Banner = pattern((s:PatternState<{team:InstanceRef<Team>;host:InstanceRef<Team>}>)",
+            ),
+            ("<b>{s.team}</b>", "<b>{s.team.name}<Host host={s.host}/><Plays team={s.team}/></b>"),
+        ],
+    );
+    let chat = changed(
+        CHAT,
+        &[
+            ("type State = {", "type State = {host:InstanceRef<Team>;"),
+            ("<e.kind/>", "<e.kind host={s.host}/>"),
+        ],
+    );
+    let n = room.next();
+    let team = pattern(&mut room.owner, room.space, &format!("{types}{team}"), n).await;
+    let mut apps = [room.chat.0; 3];
+    for (app, name) in apps.iter_mut().zip(["Greens", "Whites", "Reds"]) {
+        let n = room.next();
+        let name = [("name", Value::text(&name.into()))];
+        *app = instance(&mut room.owner, room.space, &team, n, &name).await;
+    }
+    let n = room.next();
+    let lock = pattern(&mut room.owner, room.space, &format!("{types}{chat}"), n).await;
+    let [greens, whites, host] = apps;
+    let n = room.next();
+    let bindings = [("host", Value::Ref(host.1))];
+    let app = instance(&mut room.owner, room.space, &lock, n, &bindings).await;
+    room.chat = (app, lock.clone());
+    room.installers(&format!("{types}{banner}")).await;
+    let installer = room.installer([greens, whites]).await;
+    for (name, other) in [("one", false), ("copy", false), ("two", true)] {
+        room.offer(installer, name, other).await;
+    }
+    let (mut tab, render) = Tab::open(&room.server, "the chat", app, &lock).await;
+    // Each offer has a part of its own source that shows the team of that offer.
+    let texts = [
+        "one",
+        "copy",
+        "two",
+        "Greens plays",
+        "Whites plays",
+        "Reds hosts",
+    ];
+    let shown = texts.map(|text| times(&render, text));
+    assert_eq!(shown, [1, 1, 1, 2, 1, 3]);
+    // An open page shows the new value of a field.
+    for (team, name, text) in [
+        (greens, "Golds", "Golds plays"),
+        (host, "Blacks", "Blacks hosts"),
+    ] {
+        let n = room.next();
+        let to = vec![("to", Argument::Text(name.into()))];
+        call(&mut room.owner, team, "rename", n, to).await;
+        tab.follow("the chat", vec![text]).await;
+    }
+    // Only the offer that needs the removed instance shows nothing.
+    room.remove(whites).await;
+    let texts = [
+        "one",
+        "copy",
+        "two",
+        "Golds plays",
+        "Whites",
+        "Blacks hosts",
+    ];
+    assert_eq!(room.page(&texts).await, [1, 1, 1, 2, 0, 2]);
+}
+
+/// A branch has the offers that the chat had when the branch was made.
+#[tokio::test]
+async fn a_branch_shows_the_offers_of_its_chat() {
+    let mut room = Room::new().await;
+    let [reds, blues] = room.teams;
+    let installer = room.installer([reds, blues]).await;
+    room.offer(installer, "one", false).await;
+    room.offer(installer, "two", true).await;
+    let n = room.next();
+    let branch = Some(fork_now(&mut room.owner, room.space, n).await);
+    let texts = ["one", "two", "Reds", "Blues"];
+    assert_eq!(room.page_on(branch, 1, &texts).await, [1; 4]);
+    // What happens in the space afterwards does not change the branch.
+    room.rename(room.chat.0, "one", "first").await;
+    room.remove(blues).await;
+    let source = format!("{TYPES}{TEAM}").replace("<p>{s.name}", "<p>Team {s.name}");
+    let n = room.next();
+    let saved = upgrade(&mut room.owner, room.space, &source, &room.team, n, 1).await;
+    assert!(matches!(saved, SaveResult::Accepted { .. }), "{saved:?}");
+    let texts = ["one", "first", "Reds", "Blues", "Team "];
+    assert_eq!(room.page(&texts).await, [0, 1, 1, 0, 1]);
+    assert_eq!(room.page_on(branch, 1, &texts).await, [1, 0, 1, 1, 0]);
+    // A source that is saved on the branch changes its offers there only.
+    let source = format!("{TYPES}{INSTALLER}").replace("<b>{s.team}", "<b>From {s.team}");
+    let (n, lock) = (room.next(), &room.installer);
+    let saved = upgrade_on(&mut room.owner, room.space, &source, lock, n, 1, branch).await;
+    assert!(matches!(saved, SaveResult::Accepted { .. }), "{saved:?}");
+    // Both offers use one template, and a page gets its fixed text once.
+    let texts = ["one", "Reds", "Blues", "From "];
+    assert_eq!(room.page_on(branch, 1, &texts).await, [1; 4]);
+    assert_eq!(room.page(&["first", "Reds", "From "]).await, [1, 1, 0]);
+}
+
+/// A branch keeps an offer that the space has removed since, first its row and then
+/// the chat that held it.
+#[tokio::test]
+async fn a_branch_keeps_an_offer_that_the_space_removes() {
+    const DROP: &str = r#"
+const drop = handler<{name:string},State>(({name},s)=>{
+    const entry = s.entries.find(e=>e.name===name);
+    if (entry!==undefined) s.entries.remove(entry);
+});
+export const Page"#;
+    let mut room = Room::new().await;
+    let edits = [
+        ("\nexport const Page", DROP),
+        ("open:open(s),", "open:open(s), drop:drop(s),"),
+    ];
+    let source = format!("{TYPES}{}", changed(CHAT, &edits));
+    let n = room.next();
+    let lock = pattern(&mut room.owner, room.space, &source, n).await;
+    let n = room.next();
+    let app = instance(&mut room.owner, room.space, &lock, n, &[]).await;
+    room.chat = (app, lock);
+    let installer = room.installer(room.teams).await;
+    room.offer(installer, "one", false).await;
+    room.offer(installer, "two", true).await;
+    let n = room.next();
+    let branch = Some(fork_now(&mut room.owner, room.space, n).await);
+    let texts = ["one", "two", "Reds", "Blues"];
+    let n = room.next();
+    let name = vec![("name", Argument::Text("one".into()))];
+    call(&mut room.owner, app, "drop", n, name).await;
+    assert_eq!(room.page(&texts).await, [0, 1, 0, 1]);
+    assert_eq!(room.page_on(branch, 1, &texts).await, [1; 4]);
+    room.remove(app).await;
+    room.remove(installer).await;
+    assert_eq!(room.page_on(branch, 1, &texts).await, [1; 4]);
+    let room = room.restart().await;
+    assert_eq!(room.page_on(branch, 1, &texts).await, [1; 4]);
+}
+
+/// An event on a branch keeps the references of its row, also when the branch is
+/// merged.
+#[tokio::test]
+async fn an_event_on_a_branch_keeps_the_offer() {
+    let mut room = Room::new().await;
+    let installer = room.installer(room.teams).await;
+    room.offer(installer, "one", false).await;
+    let n = room.next();
+    let branch = fork_now(&mut room.owner, room.space, n).await;
+    let n = room.next();
+    let names = vec![
+        ("from", Argument::Text("one".into())),
+        ("to", Argument::Text("first".into())),
+    ];
+    let app = room.chat.0;
+    let sent = send_on(&mut room.owner, app, "rename", n, names, Some(branch)).await;
+    assert_eq!(sent, None);
+    let texts = ["one", "first", "Reds"];
+    assert_eq!(room.page_on(Some(branch), 1, &texts).await, [0, 1, 1]);
+    assert_eq!(room.page(&texts).await, [1, 0, 1]);
+    let n = room.next();
+    let merge = one(branch.to_le_bytes());
+    let merge = event(room.space, n, SpaceVerbId::Merge, merge, None);
+    let merged = invoke(&mut room.owner, merge).await;
+    assert_merge(result(&merged), &[None]);
+    assert_eq!(room.page(&texts).await, [0, 1, 1]);
+    room.open("first").await;
+    assert_eq!(room.export("titles", &["Reds"]).await, [1]);
+}
+
 /// An offer needs nothing from the instance that supplied it.
 #[tokio::test]
 async fn an_offer_stays_when_its_installer_is_removed() {
@@ -443,16 +715,74 @@ async fn an_offer_with_two_teams_keeps_them_apart() {
 /// its installer is removed.
 #[tokio::test]
 async fn an_offer_hides_the_private_name_of_its_team() {
-    let mut room = Room::new().await;
-    let [_, blues] = room.teams;
-    let n = room.next();
-    let grant = SpaceVerb::Grant(person(2), Role::Reader);
-    commit(&mut room.owner, room.space, n, grant).await;
+    hides_a_private_name(INSTALLER).await;
+}
+
+#[tokio::test]
+async fn an_offer_that_reads_a_private_name_hides_it() {
+    hides_a_private_name(&changed(INSTALLER, &[("<b>{s.team}", "<b>{s.team.name}")])).await;
+}
+
+/// The types with one for what only the first person may read.
+fn private_types() -> String {
     let owner = format!(
         "type Owner = readonly [{{type:\"https://commonfabric.org/cfc/atom/User\";subject:\"{}\"}}];\n",
         did(&id(1))
     );
-    let types = TYPES.replace("type Verb}", "type Verb,type Confidential}") + &owner;
+    TYPES.replace("type Verb}", "type Verb,type Confidential}") + &owner
+}
+
+/// A person who may not read which pattern was offered gets no page that shows it,
+/// as with any other private value. The names of the offers stay readable.
+#[tokio::test]
+async fn a_private_offer_is_painted_only_for_its_reader() {
+    let mut room = Room::new().await;
+    room.admit_reader().await;
+    let chat = changed(
+        CHAT,
+        &[
+            (
+                "kind:Kind;form:Form;used",
+                "kind:Confidential<Kind,Owner>;form:Form;used",
+            ),
+            // Whether an offer is stored must not depend on the private ones.
+            (
+                r#"if (name==="copy" || !s.entries.some(e=>e.kind===kind)) "#,
+                "",
+            ),
+        ],
+    );
+    let source = private_types() + &chat;
+    let n = room.next();
+    let lock = pattern(&mut room.owner, room.space, &source, n).await;
+    let n = room.next();
+    let app = instance(&mut room.owner, room.space, &lock, n, &[]).await;
+    room.chat = (app, lock);
+    let installer = room.installer(room.teams).await;
+    room.offer(installer, "one", false).await;
+    let texts = ["one", "Reds"];
+    assert_eq!(room.page(&texts).await, [1, 1]);
+    let (app, lock) = &room.chat;
+    let mut reader = room.server.connect(2).await;
+    let page = subscription(app.0, app.1, lock.views.active["entry#Page.[UI]"]);
+    let page = open_view(&mut reader, page).await;
+    let ServerMessage::Refusal(page) = page else {
+        panic!("{page:?}")
+    };
+    // This is today's rule for a page that shows a private value without a guard.
+    assert_eq!(page.reason, Refusal::NotFound);
+    let names = lock.views.active["entry#Page.names"];
+    let names = rows(&mut reader, *app, names, None).await;
+    assert_eq!(texts.map(|text| times(&names, text)), [1, 0]);
+}
+
+/// Offers one team whose name only its owner may read, and one with a public name.
+async fn hides_a_private_name(installer: &str) {
+    let mut room = Room::new().await;
+    room.installers(&format!("{TYPES}{installer}")).await;
+    let [_, blues] = room.teams;
+    room.admit_reader().await;
+    let types = private_types();
     let team = changed(
         TEAM,
         &[(
@@ -479,7 +809,6 @@ async fn an_offer_hides_the_private_name_of_its_team() {
 }
 
 /// A chat whose own source has the patterns that a second instance of it offers.
-/// A source whose patterns another source keeps cannot be saved again.
 struct OwnOffer {
     room: Room,
     source: String,
@@ -532,13 +861,9 @@ impl OwnOffer {
     }
 
     async fn save(&mut self, source: &str) {
-        let room = &mut self.room;
-        let n = room.next();
-        let saved = upgrade(&mut room.owner, room.space, source, &self.lock, n, 1).await;
-        let SaveResult::Accepted { lock, .. } = saved else {
-            panic!("{saved:?}")
-        };
-        self.lock = PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+        let mut lock = (self.lock.clone(), 1);
+        assert!(self.room.save(source, &mut lock).await);
+        self.lock = lock.0;
     }
 }
 
@@ -584,6 +909,185 @@ async fn an_offer_of_a_pattern_that_the_source_no_longer_has_gives_nothing() {
     own.save(&without).await;
     assert_eq!(own.room.page(&["one", "Reds"]).await, [1, 0]);
     assert_eq!(own.room.try_open("one").await, Some(ReasonClass::Policy));
+}
+
+/// The verb `install`, which takes references to patterns, links the two.
+#[tokio::test]
+async fn linked_patterns_can_be_saved_again() {
+    let mut room = Room::new().await;
+    let installer = room.installer(room.teams).await;
+    room.offer(installer, "one", false).await;
+    let [chat, offers] = [CHAT, INSTALLER].map(|text| format!("{TYPES}{text}"));
+    let mut chat_lock = (room.chat.1.clone(), 1);
+    let mut offers_lock = (room.installer.clone(), 1);
+    assert!(room.save(&chat, &mut chat_lock).await);
+    assert!(room.save(&offers, &mut offers_lock).await);
+    assert_eq!(room.page(&["one", "Reds"]).await, [1, 1]);
+    let chat = changed(&chat, &[("<li>{e.name}", "<li>{e.name+\".\"}")]);
+    // The offered patterns can also give more than the chat asks for.
+    let more: &[_] = &[
+        ("{title:string}", "{title:string;more:string}"),
+        (
+            "title:s.team.name,[UI]:<b>",
+            "title:s.team.name,more:\"\",[UI]:<b>Team ",
+        ),
+        (
+            "title:s.team.name,[UI]:<i>",
+            "title:\"The \"+s.team.name,more:\"\",[UI]:<i>",
+        ),
+    ];
+    assert!(room.save(&chat, &mut chat_lock).await);
+    let first = offers.clone();
+    let offers = changed(&offers, more);
+    assert!(room.save(&offers, &mut offers_lock).await);
+    // An offer from before gives the version that the space runs (DATA-78).
+    assert_eq!(room.page(&["one.", "Team ", "Reds"]).await, [1; 3]);
+    room.open("one").await;
+    assert_eq!(room.export("titles", &["The Reds"]).await, [1]);
+    room.offer(installer, "two", true).await;
+    // The page has the text of the banner once, for all entries.
+    let texts = ["one.", "two.", "Team ", "Reds", "Blues"];
+    assert_eq!(room.page(&texts).await, [1; 5]);
+    // The chat can ask for all that the other source gives. That source then has
+    // to give it until the chat asks for less again. The open form has a verb of
+    // the chat for a row that refers to the offered patterns.
+    let asks = changed(&chat, &more[..1]);
+    assert!(room.save(&asks, &mut chat_lock).await);
+    assert!(!room.save(&first, &mut offers_lock).await);
+    assert_eq!(room.page(&texts).await, [1; 5]);
+    assert!(room.save(&chat, &mut chat_lock).await);
+    assert!(room.save(&first, &mut offers_lock).await);
+    assert_eq!(room.page(&texts).await, [1, 1, 0, 1, 1]);
+}
+
+#[tokio::test]
+async fn a_save_with_another_contract_for_an_offer_is_refused() {
+    let mut room = Room::new().await;
+    let installer = room.installer(room.teams).await;
+    room.offer(installer, "one", false).await;
+    let [chat, offers] = [CHAT, INSTALLER].map(|text| format!("{TYPES}{text}"));
+    // The chat asks for a value that the offered patterns do not give.
+    let asks = changed(&chat, &[("{title:string}", "{title:string;more:string}")]);
+    let mut lock = (room.chat.1.clone(), 1);
+    assert!(!room.save(&asks, &mut lock).await);
+    // The offered form needs an input that the chat does not give.
+    let needs = changed(
+        &offers,
+        &[
+            (
+                "PatternRef<{done:Verb<void>}",
+                "PatternRef<{done:Verb<void>;note:string}",
+            ),
+            ("done:Verb<void>}>)", "done:Verb<void>;note:string}>)"),
+        ],
+    );
+    let mut lock = (room.installer.clone(), 1);
+    assert!(!room.save(&needs, &mut lock).await);
+    assert_eq!(room.page(&["one", "Reds"]).await, [1, 1]);
+    room.open("one").await;
+    // The link of a removed instance does not hold the two sources together.
+    room.remove(installer).await;
+    assert!(room.save(&needs, &mut lock).await);
+    assert_eq!(room.page(&["one", "Reds"]).await, [1, 1]);
+}
+
+/// The source can also leave out the input that the chat was bound to, and its
+/// patterns.
+#[tokio::test]
+async fn an_offer_stays_when_its_source_has_no_patterns() {
+    let mut room = Room::new().await;
+    let installer = room.installer(room.teams).await;
+    room.offer(installer, "one", false).await;
+    room.remove(installer).await;
+    let without = format!("{TYPES}{NO_CHAT}");
+    let mut lock = (room.installer.clone(), 1);
+    assert!(room.save(&without, &mut lock).await);
+    assert_eq!(room.page(&["one", "Reds"]).await, [1, 0]);
+    // The binding of the removed instance stops no later save of the two sources.
+    let without = changed(
+        &without,
+        &[(
+            "second:InstanceRef<Team>}",
+            "second:InstanceRef<Team>;more?:string}",
+        )],
+    );
+    assert!(room.save(&without, &mut lock).await);
+    let chat = changed(
+        &format!("{TYPES}{CHAT}"),
+        &[("<li>{e.name}", "<li>{e.name+\".\"}")],
+    );
+    let mut lock = (room.chat.1.clone(), 1);
+    assert!(room.save(&chat, &mut lock).await);
+    assert_eq!(room.page(&["one."]).await, [1]);
+}
+
+/// A page can stop asking for an instance that was removed.
+#[tokio::test]
+async fn a_page_can_leave_out_the_input_of_a_removed_instance() {
+    let mut room = Room::new().await;
+    let n = room.next();
+    let host = pattern(&mut room.owner, room.space, &format!("{TYPES}{HOST}"), n).await;
+    let [left, right] = room.teams;
+    let n = room.next();
+    let bound = [("left", Value::Ref(left.1)), ("right", Value::Ref(right.1))];
+    let page = instance(&mut room.owner, room.space, &host, n, &bound).await;
+    room.remove(right).await;
+    let one = changed(
+        &format!("{TYPES}{HOST}"),
+        &[
+            (";right:InstanceRef<{[UI]:JSX.Element}>", ""),
+            ("{s.right}", ""),
+        ],
+    );
+    let mut lock = (host, 1);
+    assert!(room.save(&one, &mut lock).await);
+    for restarted in [false, true] {
+        if restarted {
+            room = room.restart().await;
+        }
+        let (_, render) = Tab::open(&room.server, "one team", page, &lock.0).await;
+        assert_eq!(times(&render, "Reds"), 1);
+    }
+    let again = changed(&one, &[("<div>", "<div>Only ")]);
+    assert!(room.save(&again, &mut lock).await);
+    let (_, render) = Tab::open(&room.server, "one team", page, &lock.0).await;
+    assert_eq!(["Only ", "Reds"].map(|text| times(&render, text)), [1, 1]);
+}
+
+/// The chat keeps an offer that the changed source of its installer does not
+/// support. It shows the rest of the entry.
+#[tokio::test]
+async fn an_offer_from_before_an_unfit_change_cannot_be_opened() {
+    let second = "Reply.bind({team,other:second})";
+    let renamed: &[_] = &[
+        ("const Banner", "const Sign"),
+        ("Banner.bind", "Sign.bind"),
+        ("const Reply", "const Answer"),
+        ("Reply.bind", "Answer.bind"),
+    ];
+    let another_input: &[_] = &[
+        (
+            "done:Verb<void>}>)",
+            "done:Verb<void>;other:InstanceRef<Team>}>)",
+        ),
+        ("Reply.bind({team})", second),
+    ];
+    // Without its banner, or with it.
+    let gone = ["entry#Banner", "entry#Reply"];
+    for (change, removed, shown) in [(renamed, &gone[..], 0), (another_input, &[], 1)] {
+        let mut room = Room::new().await;
+        let installer = room.installer(room.teams).await;
+        room.offer(installer, "one", false).await;
+        let offers = changed(&format!("{TYPES}{INSTALLER}"), change);
+        let mut lock = (room.installer.clone(), 1);
+        assert!(room.save_without(&offers, &mut lock, removed).await);
+        assert_eq!(room.page(&["one", "Reds"]).await, [1, shown]);
+        assert_eq!(room.try_open("one").await, Some(ReasonClass::Policy));
+        room.offer(installer, "two", true).await;
+        assert_eq!(room.page(&["one", "two", "Blues"]).await, [1; 3]);
+        room.open("two").await;
+        assert_eq!(room.export("titles", &["Blues"]).await, [1]);
+    }
 }
 
 /// A chat on an earlier plan changes a row that has a field from the installed one,
