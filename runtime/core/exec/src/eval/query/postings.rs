@@ -332,7 +332,8 @@ impl Read<'_, '_> {
                 hits,
             }))
         };
-        if site.scan_only {
+        let outdated = functions.is_some_and(|f| f.outdated(self.evaluator.world));
+        if site.scan_only || outdated {
             return scan(self);
         }
         if let Some(page) = &page

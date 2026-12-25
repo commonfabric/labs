@@ -69,7 +69,7 @@ impl Access<'_> {
                 commonfabric_core_ir::plan::UnavailableReason::Syncing => Refusal::Missing,
                 _ => Refusal::Refused,
             })?),
-            None => self.world.rows.get(row),
+            None => self.world.target(row),
         };
         if let Some((source, column)) = self.world.positions.get(&(row.clone(), *field)) {
             let text = self

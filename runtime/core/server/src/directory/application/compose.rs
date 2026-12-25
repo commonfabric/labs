@@ -373,6 +373,8 @@ pub(in crate::directory) struct Foreign {
     expiry: ProviderExpiry,
     exports: Option<PreparedExports>,
     rows: Vec<ProviderRow>,
+    /// The relations of which `rows` has every row that the reader can have.
+    complete: std::collections::BTreeSet<RelationId>,
     policy: BrowserPolicy,
     classes: BTreeMap<u32, Label>,
     members: Option<Vec<commonfabric_core_exec::runtime::SpaceMember>>,
@@ -507,17 +509,22 @@ impl Foreign {
             .iter()
             .map(|row| row.read(head))
             .collect::<Option<Vec<_>>>()?;
-        let mut world = client::materialize(&policy, plan, rows, &mut labels, &classes).ok()?;
-        let id = Id::from_bytes(policy.instance);
-        world.issue_instance = Some(id);
-        inputs::attach(plan, &policy, &mut world)?;
-        Frame::prepare(plan, &mut world, &mut labels).ok()?;
-        world.wishes.reset(head.space);
         let session = BrowserSession {
             principal: did(&peer.session.principal.0),
             id: peer.id.to_vec(),
         };
         let (caller, _) = policy.session(&session, 0, &labels).ok()?;
+        let missing = client::MissingTarget::Gone {
+            loaded: &|r| self.complete.contains(&r),
+            reader: caller.clearance(),
+        };
+        let mut world =
+            client::materialize_with(&policy, plan, rows, &mut labels, &classes, missing).ok()?;
+        let id = Id::from_bytes(policy.instance);
+        world.issue_instance = Some(id);
+        inputs::attach(plan, &policy, &mut world)?;
+        Frame::prepare(plan, &mut world, &mut labels).ok()?;
+        world.wishes.reset(head.space);
         Some((
             Frame::directory(
                 self.program.hash,
@@ -1812,6 +1819,7 @@ impl Live {
                 expiry: nested.provider_expiry,
                 exports: prepared.then_some(exports),
                 rows,
+                complete: nested.complete.clone(),
                 policy: nested.policy.clone(),
                 classes,
                 members: entries,

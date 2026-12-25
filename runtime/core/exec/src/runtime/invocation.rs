@@ -52,9 +52,10 @@ impl Evaluator<'_> {
             .get(&handler)
             .ok_or_else(|| refuse(ReasonClass::NotFound))?;
         if args.first().is_some_and(|arg| !self.may_name(arg, labels))
-            || self
-                .session_inputs
-                .is_some_and(|inputs| inputs.values().any(|input| !self.may_name(input, labels)))
+            || self.session_inputs.is_some_and(|inputs| {
+                let mut inputs = inputs.values();
+                inputs.any(|input| !self.finds(input, self.gone, labels))
+            })
         {
             return Err(refuse(ReasonClass::NotFound));
         }

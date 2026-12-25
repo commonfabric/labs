@@ -643,6 +643,40 @@ fn t_store_9_windows_seek_past_repeated_external_keys() {
 }
 
 #[test]
+fn a_row_that_is_written_again_starts_from_its_stored_fields() {
+    /// A field that only a later plan has.
+    const LATER: u32 = 7;
+    let plan = plan();
+    let relation = &plan.relations[&RELATION.relation];
+    let mut stored = row(1, GRANTED);
+    stored.fields.insert(LATER, Value::number(1.0));
+    stored.field_labels = [(2, WITHHELD), (LATER, GRANTED)].into();
+    let reference = ReferenceLabels {
+        link: GRANTED,
+        supplier: GRANTED,
+        requirement: GRANTED,
+    };
+    stored.reference_labels = [(2, reference), (LATER, reference)].into();
+
+    let mut row = stored.clone();
+    row.rewrite(relation, false);
+    assert_eq!(row, stored);
+    row.fields.remove(&2);
+    // An optional field can be stored as absent. Its label says so.
+    assert_eq!([2, 25, LATER].map(|id| row.has_stored(id, true)), [true; 3]);
+    assert!(!row.has_stored(2, false));
+
+    // An event that replaces the row writes all fields that its plan has.
+    let mut row = stored;
+    row.rewrite(relation, true);
+    assert_eq!(
+        [2, 25, LATER].map(|id| row.has_stored(id, true)),
+        [false, false, true]
+    );
+    assert_eq!(row.reference_labels, [(LATER, reference)].into());
+}
+
+#[test]
 fn t_store_23_and_24_pack_nested_values_and_compare_absence_after_restart() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("space");
@@ -1038,6 +1072,47 @@ fn an_append_position_follows_the_rows_of_its_owner_and_partition() {
     assert_eq!(next(13, 0), Some(0), "an owner with no rows");
     assert_eq!(next(11, 0), None, "a row has no position");
     assert_eq!(next(12, 0), None, "a row can expire");
+}
+
+/// A page may load a part of a list only while every reference in the list names
+/// a row that is there, and that no clock can remove.
+#[test]
+fn the_references_of_a_list_resolve_until_a_row_that_they_name_is_removed() {
+    let mut store = Store::open_in_memory().unwrap();
+    store.install_plan(&plan()).unwrap();
+    let owner = id(99);
+    let resolve = |store: &Store, field| {
+        store
+            .read(|read| read.collection_references(RELATION, &owner, field, RELATION, &owner))
+            .unwrap()
+    };
+    let size = |store: &Store| {
+        let ids = store.read(|read| read.collection_ids(RELATION, &owner));
+        let len = store.read(|read| read.collection_len(RELATION, &owner));
+        assert_eq!(ids.unwrap().len(), len.unwrap());
+        store.read(|read| read.collection_len(RELATION, &owner))
+    };
+    // Each row names row 74.
+    let rows = [1, 2, 74].map(|number| row(number, 0));
+    store
+        .write(|write| rows.iter().try_for_each(|row| write.upsert(RELATION, row)))
+        .unwrap();
+    assert!(resolve(&store, 25));
+    assert!(!resolve(&store, 2), "a number is not a reference");
+    assert_eq!(size(&store).unwrap(), 3);
+
+    store
+        .write(|write| write.delete(RELATION, &id(74)))
+        .unwrap();
+    assert!(!resolve(&store, 25));
+    assert_eq!(size(&store).unwrap(), 2);
+
+    let mut expiring = row(74, 0);
+    expiring.expiry = Some(commonfabric_core_store::TimestampSecs(63));
+    store
+        .write(|write| write.upsert(RELATION, &expiring))
+        .unwrap();
+    assert!(!resolve(&store, 25), "the row can expire");
 }
 
 fn append_fallback(position: Option<u64>, expiry: Option<i64>) {

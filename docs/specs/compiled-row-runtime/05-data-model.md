@@ -180,7 +180,45 @@ A _reference_ is a value that names something. There are seven kinds:
 - **DATA-14.** Two references are equal when they name the same thing.
   Equality reads no row.
 - **DATA-15.** A reference whose target was removed reads as absent. It does
-  not fault, and it does not read as a row of defaults.
+  not fault, and it does not read as a row of defaults. An optional field
+  that holds such a reference is `undefined`, in a view and in a handler
+  that runs on the server. A field that is not optional has no absent
+  value, so what a view reads through it is unavailable in that place
+  (VIEW-79). That place is a whole list where the filter or the order of
+  the list reads through the field. A handler that reads through it is
+  refused (LANG-44). Everything that does not read through the reference
+  keeps its value, and the reference can be replaced and the row that holds
+  it removed. An event keeps the stored value and label of each field that it
+  does not write, whether or not it could read the field.
+
+  A browser cannot tell by itself which rows are gone. For the views that
+  it evaluates, the server names the rows that optional references in the
+  values of the page lead to and that this reader does not find, if the
+  session understands `removed-rows` (CONN-5). A handler that reads and
+  writes only `PerSession` fields sends nothing (CLIENT-52), so the server
+  learns of a reference that it copied from the next event that carries
+  it. Until then the tab still finds that reference. An event carries the
+  reference that the tab holds, also while the page shows it as absent, so
+  the server goes on naming the row. The rows of a `PerSession` list follow
+  the same rules. The server learns of a row that a handler adds to such a
+  list from the next event that carries the list.
+
+  Nothing in a reference says which collection held a row that is gone, so
+  a missing row can also be one that this reader may not know of. The field
+  reads as absent only if the label of the reference covers the label of
+  the collections of its type, since whoever reads the reference may then
+  know of the row. For a reference in a `PerSession` field, the clearance
+  of that session has to cover it instead. The field does not read as
+  absent if a role decides who may read such a collection, because the row
+  may have had other readers. Otherwise a read through the reference finds
+  nothing in that one place, under the label of those collections. Either
+  way, the outcome is the same for a row that exists and that this reader
+  may not know of. The label of the row itself decides whether the reader
+  may, together with the evidence that releases it. The list, the view and
+  an event that does not read through the reference are not affected
+  (VIEW-79). A search of a collection does not read through the reference.
+  It has no match for a row that is gone, and as a read of the whole
+  collection it fails while one of the rows is withheld (LABEL-39).
 - **DATA-16.** A reference into another space names the space and the
   target. Reading through it follows
   [Across spaces and servers](12-across-spaces-and-servers.md).
@@ -884,7 +922,11 @@ they typed.
   existing row changes. Two issuers who state the same thing hold two rows,
   and neither can change or remove the other's.
 - **T-DATA-20. Removal.** An option is removed. Votes that referred to it
-  read their reference as absent. A new option with the same name has a new
+  read their reference as absent, and the list of votes, an open page and an
+  event that reads a vote keep the rest, also after a restart. A vote can get
+  another option, and it can be removed. A reader who may not know of the
+  option reads the same through a vote before and after the removal. A new
+  option with the same name has a new
   identifier, and no vote refers to it. A derived list of mentions changes
   when the text it is computed from is edited.
 - **T-DATA-23. Shared text.** Three clients each make a generated sequence of

@@ -70,7 +70,9 @@ dedicated worker.
   view therefore carries the values that the tab gave to the session-scope
   fields that the view reads, encoded as in an `event`, and the `first` is
   evaluated with them. They carry no labels, so the client leaves out a value
-  that has a confidentiality label or refers to a row, and forgets it. It
+  that has a confidentiality label or refers to a row, and forgets it. It also
+  forgets each reference of the tab that reads as absent because its row is
+  missing (DATA-15), in a field that no such view reads too. It
   keeps, but does not send, values that are too large for the message, and a
   value that an event may have replaced, if the event has no outcome yet or
   ended without the client knowing which value it left. If it leaves out a
@@ -887,7 +889,10 @@ server's durable store (DATA-24).
   everybody may read each part of it that the message would state. The server
   refuses an event as `invalid` if its handler read a session-scope field or
   list that the message does not carry, or if it would store a reference to a
-  session-scope row. The values are bounded in bytes. An event over the bound is
+  session-scope row. The values can name a stored row that this session was
+  never sent, because the tab kept them from an earlier session. The handler
+  finds such a row only if the acting principal may read it. The values are
+  bounded in bytes. An event over the bound is
   refused as `budget` with the bound `event-bytes` (CALL-29).
 - **CLIENT-54.** A session-scope write by such a handler, such as clearing a
   draft after a send, belongs to the client. The server does not store it.

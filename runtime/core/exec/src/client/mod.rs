@@ -32,9 +32,13 @@ use commonfabric_core_ir::identity::Id;
 pub use prediction::{AllocationCause, Creation, Target};
 pub mod release;
 mod session;
+#[cfg(not(target_arch = "wasm32"))]
+pub use image::settle_tab_values;
 pub use image::{
-    ConfirmedRow, RowEdit, decode_field, encode_field, encode_result, materialize, session_key,
-    storage_columns, update_rows, valid_input,
+    ConfirmedRow, Gone, MissingTarget, Replaced, RowEdit, SessionValue, Targets, decode_field,
+    decode_rows, encode_field, encode_result, materialize, materialize_with,
+    optional_field_targets, optional_targets, session_key, settle_rows, storage_columns,
+    update_rows, valid_input,
 };
 pub use session::{SessionResult, session_values};
 pub use tab_lists::{TabLists, TabValues};
@@ -53,6 +57,9 @@ pub struct BrowserPolicy {
     pub mounts: Option<Vec<views::Mount>>,
     /// Member slots that have no window in `mounts`.
     pub undrawn: Vec<views::Undrawn>,
+    /// Rows that optional references in the values of the page name and that
+    /// this reader does not find (DATA-15), in ascending order.
+    pub removed: Vec<Id>,
     /// The instance owning the subscription's session rows.
     pub instance: [u8; 32],
     /// Durable event targets for independently installed children.
@@ -247,6 +254,20 @@ fn session_payload(
         field_payload(plan, ty, value, labels)?;
     }
     Ok(fields)
+}
+
+/// As `session_payload`, for an event. It carries the references that the tab
+/// holds, also those that read as absent in `world`.
+fn event_payload(
+    plan: &ExecutablePlan,
+    world: &World,
+    mut fields: SessionFields,
+    labels: &mut LabelDictionary,
+) -> Result<SessionFields, Refusal> {
+    for ((row, field), value) in fields.iter_mut() {
+        world.restore_reference(row, *field, value);
+    }
+    session_payload(plan, fields, labels)
 }
 
 /// The values of a tab's own fields.
@@ -644,6 +665,7 @@ impl BrowserCore {
             snapshot.views.keys().map(|key| key.0),
         );
         let policy = self.delivery_policy(id)?;
+        self.forget_removed(&request, &policy)?;
         let inputs = views::session_fields(verified.executable(), &policy, views.into_iter());
         let input = |edit: &Staged| match &edit.change {
             RowChange::Set(key, field, _) => {
@@ -727,6 +749,44 @@ impl BrowserCore {
             self.session_local.retain(|state| !state.edits.is_empty());
         }
         session_payload(verified.executable(), values, &mut self.labels).map(Some)
+    }
+
+    /// Clears the references of this tab that lead to a missing row. A new
+    /// session does not know that the tab has them, so nothing would tell the tab
+    /// again that the row is missing.
+    fn forget_removed(
+        &mut self,
+        request: &BrowserSubscription,
+        policy: &BrowserPolicy,
+    ) -> Result<(), Refusal> {
+        if policy.removed.is_empty() || self.session_local.is_empty() {
+            return Ok(());
+        }
+        let held = self.world(request, policy)?.held;
+        let forget = |key: &crate::RowKey, field: FieldId, value: &mut Datum| {
+            if let Some((shown, reference)) = held.get(&(key.clone(), field))
+                && value == reference
+            {
+                *value = shown.clone();
+            }
+        };
+        for overlay in &mut self.session_local {
+            if !overlay.belongs(request) {
+                continue;
+            }
+            for edit in &mut overlay.edits {
+                match &mut edit.change {
+                    RowChange::Set(key, field, value) => forget(key, *field, value),
+                    RowChange::Create(key, row) => {
+                        for (field, value) in row.fields.iter_mut() {
+                            forget(key, *field, value);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Marks the start of a new socket session before its first delivery.
@@ -1897,13 +1957,18 @@ impl BrowserCore {
                     Some(target),
                 ),
             };
-            let payload = session_payload(
+            let payload = event_payload(
                 verified.executable(),
+                &world,
                 session_values.clone(),
                 &mut self.labels,
             )?;
-            let stated =
-                tab_lists::payload(verified.executable(), lists.clone(), &mut self.labels)?;
+            let stated = tab_lists::payload(
+                verified.executable(),
+                &world,
+                lists.clone(),
+                &mut self.labels,
+            )?;
             if !preview {
                 self.pending.push(Pending {
                     id: event_id.clone(),
@@ -2291,6 +2356,19 @@ impl BrowserCore {
             request.plan,
             snapshot.policy.partition,
         );
+        if !policy.removed.is_empty() {
+            let browser = self.session.as_ref().ok_or(Refusal::Missing)?;
+            let (session, _) = policy.session(browser, 0, &self.labels)?;
+            let reader = session.clearance();
+            image::settle_removed(
+                &mut world,
+                policy,
+                plan.executable(),
+                Some(&snapshot.decoded.referring),
+                reader,
+                &mut self.labels,
+            )?;
+        }
         for ((sub, field), rows) in &self.presence {
             if *sub == request.id {
                 world.presence.insert(field.clone(), rows.clone());

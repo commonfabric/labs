@@ -1147,6 +1147,7 @@ impl Runner<'_> {
                             data.to_string()
                         };
                         let mut touched = std::collections::BTreeSet::new();
+                        let mut written = std::collections::BTreeSet::new();
                         for change in &run.changes {
                             let Change::Set(k, field, _) = &change.change else {
                                 return Ok(None);
@@ -1160,6 +1161,7 @@ impl Runner<'_> {
                                 return Ok(None);
                             }
                             touched.insert(k.clone());
+                            written.insert((k, *field));
                         }
                         apply_rows(&mut snap.world, &run.changes, &[]);
                         let mut writes = vec![];
@@ -1194,6 +1196,15 @@ impl Runner<'_> {
                                 return Ok(None);
                             }
                             for (&field, v) in &current.fields {
+                                // The stored value stays (DATA-15).
+                                if !written.contains(&(&k, field))
+                                    && row.has_stored(
+                                        field.0,
+                                        plan.relations[&k.relation].fields[&field].ty.optional,
+                                    )
+                                {
+                                    continue;
+                                }
                                 let ty = plan.relations[&k.relation].fields[&field].ty.ty;
                                 let Ok(encoded) = client::encode_field(&plan, ty, v) else {
                                     return Ok(None);

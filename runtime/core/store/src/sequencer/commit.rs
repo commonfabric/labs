@@ -121,6 +121,13 @@ impl PreparedBatch {
         let mut report = BatchReport {
             events_processed: self.events.len(),
             changed: self.rows.changes.keys().copied().collect(),
+            reshaped: self
+                .rows
+                .changes
+                .iter()
+                .filter(|(_, change)| change.reshapes())
+                .map(|((relation, _), _)| *relation)
+                .collect(),
             removed: self
                 .rows
                 .changes

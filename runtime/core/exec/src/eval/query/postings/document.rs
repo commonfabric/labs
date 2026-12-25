@@ -27,6 +27,9 @@ pub(super) struct Functions {
     /// Each comparison of a filter: the row's side and the parameter.
     pub parts: Vec<(FunctionId, QueryArgument)>,
     pub project: Option<FunctionId>,
+    /// The relations whose rows the optional references that the functions
+    /// read can name.
+    targets: BTreeSet<RelationId>,
     /// Every column that decides the document of a row.
     reads: PlanKeys<FieldId>,
 }
@@ -93,6 +96,7 @@ impl Functions {
             return None;
         }
         let mut reads = PlanKeys::new();
+        let mut targets = BTreeSet::new();
         let functions = [key]
             .into_iter()
             .chain(filter)
@@ -110,14 +114,32 @@ impl Functions {
             ) {
                 return None;
             }
-            reads.extend(plan.row_fields(function, relation, |_| true)?);
+            let fields = plan.row_fields(function, relation, |_| true)?;
+            let columns = &plan.relations[&relation].fields;
+            let types = fields.iter().map(|id| &columns[id].ty);
+            targets.extend(types.flat_map(|ty| client::optional_field_targets(plan, ty)));
+            reads.extend(fields);
         }
         Some(Self {
             key,
             filter,
             parts: parts.into_iter().map(|(f, p)| (f, p.clone())).collect(),
             project,
+            targets,
             reads,
+        })
+    }
+
+    /// Whether a reference that the functions read can name a row that this
+    /// reader does not find. It reads as absent then (DATA-15), and the
+    /// documents still have it, since removing its target writes no row here.
+    /// A document is made from the stored row alone, so it has the reference
+    /// also if the row is written while the target is gone. The documents are
+    /// therefore right again as soon as the reader finds every target.
+    pub fn outdated(&self, world: &World) -> bool {
+        self.targets.iter().any(|&relation| {
+            let mut gone = world.tombstones.range(RowKey::start(relation)..);
+            gone.next().is_some_and(|(key, _)| key.relation == relation)
         })
     }
 

@@ -25,7 +25,7 @@ use commonfabric_core_store::{
     instances::{ExternalInstance, Instance},
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Weak},
 };
 use tokio::sync::mpsc;
@@ -360,6 +360,20 @@ impl Engine {
                 returned,
                 columns_changed,
             );
+        }
+    }
+
+    /// Notes the rows that the values of the tab of `peer` name which a
+    /// committed event carried.
+    pub(super) fn carry(
+        &mut self,
+        peer: &Peer,
+        page: (SpaceId, commonfabric_core_ir::plan::PlanHash),
+        named: &BTreeMap<commonfabric_core_ir::plan::FieldUse, BTreeSet<[u8; 32]>>,
+    ) {
+        if let Some(client) = self.clients.get(&peer.id) {
+            let id = client.session.acting.id;
+            self.core.get_mut().carry(id, page, named);
         }
     }
 
