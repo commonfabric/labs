@@ -471,14 +471,13 @@ impl Live {
     }
 
     /// Whether the rules of `remote` also run for a later change, which finds
-    /// the same events, and `remote` holds none.
+    /// the same events. The creator's events that `remote` holds pass to it.
     fn replaced(&self, remote: &Option<Remote<'_>>) -> HostResult<bool> {
         let directory = self.application.directory.upgrade();
         let (Some(Remote { cause, .. }), Some(directory)) = (remote, directory) else {
             return Ok(false);
         };
-        Ok(directory.catalog.superseded(cause)?
-            && self.core.store().queued_issues(cause.id)?.is_empty())
+        directory.catalog.superseded(cause)
     }
 
     fn deferred_scan(&self, ingress: u64) -> HostResult<Option<DeferredScan>> {
