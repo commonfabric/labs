@@ -9891,6 +9891,106 @@ const rename = handler<AdmitsSender<{}>,State>((_,s)=>{s.renamed="yes";});
 export const Page = pattern((s:PatternState<State>)=>({title:s.title,renamed:s.renamed,rename:rename(s)}));
 "#;
 
+// IDENT-17, IDENT-24. A session with a bound that the readers of a space do not meet is
+// sent nothing of that space as itself. A page then shows a card of the space only if
+// the session reads for somebody, and it does not show the role that the session's own
+// person has there. The card is in the space of the page or in another one, and the
+// page reads it for the first time or has read it before.
+#[tokio::test]
+async fn a_page_does_not_show_a_role_beyond_the_bound_of_its_session() {
+    let (_dir, server, mut owner, [near, middle, _]) = three_spaces().await;
+    let grant = SpaceVerb::Grant(person(3), Role::Reader);
+    commit(&mut owner, near, 1, grant).await;
+    let mut pages = vec![];
+    let mut n = 2;
+    for (name, space) in [("near", near), ("other space", middle)] {
+        let lock = pattern(&mut owner, space, PASSED, n).await;
+        let card = instance(&mut owner, space, &lock, n + 1, &[("title", text("first"))]).await;
+        let card = if space == near {
+            Value::Ref(card.1)
+        } else {
+            address(&server, card)
+        };
+        n += 2;
+        for editing in [false, true] {
+            let content = r#"<p>{isUnavailable(s.card.title)?"withheld":s.card.title}</p>
+                <p>{isUnavailable(myRole(s.card))?"no role":myRole(s.card)}</p>"#;
+            let page = owned_page("card:InstanceRef<{title:string}>", content, editing)
+                .replace("import {", "import {myRole,");
+            let page = pattern(&mut owner, near, &page, n).await;
+            let app = instance(&mut owner, near, &page, n + 1, &[("card", card.clone())]).await;
+            n += 2;
+            pages.push((format!("{name}, editor {editing}"), app, page));
+        }
+    }
+
+    // The third person reads the space of the page and not the other one.
+    let bounds = [None, Some(vec![key(3).did().clone()]), Some(vec![])];
+    let grant = observations::read_grant_for(&[10, 11], false);
+    let mut tabs = vec![];
+    for reads_for in [None, Some(&grant[..])] {
+        for reads in &bounds {
+            let scope = Scope {
+                reads: reads.clone(),
+                ..Scope::ALL
+            };
+            let scope = reads.is_some().then(|| scope.encode().unwrap());
+            let url = format!("ws://{}/ws", server.addr);
+            tabs.push(socket::open_with_scope(url, 2, reads_for, scope).await);
+        }
+    }
+    let mut seen = vec![];
+    for again in [false, true] {
+        for (name, app, page) in &pages {
+            if again {
+                // A change of the page makes it read its card again.
+                let event = unit_event(&mut owner, *app, "copy", n).await;
+                n += 1;
+                let reply = invoke(&mut owner, event).await;
+                assert!(matches!(reply.outcomes[0].kind, Outcome::Committed { .. }));
+            }
+            let view = page.views.active["entry#Page.[UI]"];
+            let mut shown = vec![];
+            for tab in &mut tabs {
+                let mut reply = open_view(tab, subscription(app.0, app.1, view)).await;
+                while matches!(reply, ServerMessage::Frame(_)) {
+                    reply = ServerMessage::decode(&receive(tab).await).unwrap();
+                }
+                shown.push(match &reply {
+                    ServerMessage::First(first) => {
+                        let has = |text: &&str| {
+                            let text: Vec<u8> =
+                                text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                            [&first.rows, &first.support_rows]
+                                .iter()
+                                .any(|rows| rows.windows(text.len()).any(|part| part == text))
+                        };
+                        let texts = ["first", "withheld", "reader", "no role"];
+                        texts.into_iter().filter(has).collect::<Vec<_>>().join("+")
+                    }
+                    ServerMessage::Refusal(refusal) => format!("{:?}", refusal.reason),
+                    reply => panic!("{reply:?}"),
+                });
+            }
+            seen.push(format!("{name}: {}", shown.join(" | ")));
+        }
+    }
+    // A session without a bound, with a bound that the space of the page meets, and
+    // with one that no space meets. The last three also read for the owner.
+    let near =
+        "first+reader | first+reader | NotFound | first+reader | first+reader | first+no role";
+    let other =
+        "first+reader | withheld+no role | NotFound | first+reader | first+no role | first+no role";
+    let expected: Vec<_> = [("near", near), ("other space", other)]
+        .into_iter()
+        .flat_map(|(name, row)| {
+            [false, true].map(|editing| format!("{name}, editor {editing}: {row}"))
+        })
+        .collect();
+    assert_eq!(seen, [expected.clone(), expected].concat());
+    server.stop().await;
+}
+
 // IDENT-24, LANG-125. Someone who reads the space for a member sees what a page shows of
 // another instance, also if they may only send or are no member. The grant gives them no
 // role: the page shows their own, and they write only what their role admits. That the
