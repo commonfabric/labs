@@ -727,6 +727,7 @@ impl Queue {
 }
 
 pub(crate) fn rejected(class: ReasonClass) -> Outcome {
+    eprintln!("TRACE rejected {class:?}\n{}", std::backtrace::Backtrace::force_capture());
     Outcome::Rejected {
         reason: Reason::new(class),
     }

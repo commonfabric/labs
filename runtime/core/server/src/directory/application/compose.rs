@@ -809,6 +809,7 @@ impl Live {
                 // unmounted) marks the source unavailable/busy rather than
                 // silently reading it as absent and committing wrong state.
                 Err(_) => {
+                    eprintln!("TRACE acquire {}\n{}", crate::auth::did(&space), std::backtrace::Backtrace::force_capture());
                     worker.busy_sources.borrow_mut().insert(space);
                     // An earlier read could still use it.
                     if let Some(blocked) = worker.blocked.borrow_mut().get_mut(&space) {

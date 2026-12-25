@@ -1237,6 +1237,7 @@ impl Live {
                         .then_some(writes)
                         .ok_or(ReasonClass::Budget)
                 });
+                eprintln!("TRACE prepared {:?} awaits={} busy={:?}", prepared.as_ref().err(), self.application.awaits_image(), self.application.busy_sources.borrow().iter().map(|s| crate::auth::did(s)).collect::<Vec<_>>());
                 // A busy source or conflicting source cuts require a fresh
                 // evaluation. Leave the event ID available for retry.
                 let mut prepared = match prepared {
@@ -1798,6 +1799,7 @@ impl Live {
         class: ReasonClass,
     ) -> Outcome {
         let worker = &self.application;
+        eprintln!("TRACE before_admission {class:?} awaits={} busy={:?}\n{}", worker.awaits_image(), worker.busy_sources.borrow().iter().map(|s| crate::auth::did(s)).collect::<Vec<_>>(), std::backtrace::Backtrace::force_capture());
         let return_soon = || {
             worker.directory.upgrade().is_none_or(|directory| {
                 let sources = worker.busy_sources.borrow();
@@ -2815,6 +2817,7 @@ impl Execution<'_> {
                     // A page names an instance of another space by the handle
                     // that this space stored for it.
                     let target = self.foreign_instance(&external, id);
+                    eprintln!("TRACE edge {id:?} target={:?} elsewhere={:?} edges={} wishes={}", target.map(|t| crate::auth::did(&t.space)), target.map(|t| self.application.directory.upgrade().map(|d| d.elsewhere(t.space))), edges.len(), wishes.len());
                     // Only a handler that reads what a lookup found needs it (LANG-114).
                     let wished = !edges.contains(&(id, interface));
                     let absent = |world: &mut commonfabric_core_exec::World, audience| {
