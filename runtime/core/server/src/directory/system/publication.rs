@@ -206,6 +206,33 @@ fn install(
     Ok(plan)
 }
 
+/// The sweep for idle spaces can take a space whenever nobody has its turn.
+#[test]
+fn a_sweep_does_not_stop_the_publication_at_startup() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let root = tempfile::tempdir().unwrap();
+    let key = SigningKey::from_seed(&[9; 32]);
+    let policy = crate::directory::CreationPolicy {
+        creators: [(key.did().to_string(), 1)].into(),
+        ..Default::default()
+    };
+    let dir = Directory::open(root.path(), policy).unwrap();
+    for _ in 0..200 {
+        let published = AtomicBool::new(false);
+        let result = std::thread::scope(|threads| {
+            threads.spawn(|| {
+                while !published.load(Relaxed) {
+                    dir.park_idle(std::time::Duration::ZERO).unwrap();
+                }
+            });
+            let result = publish_patterns(&dir, &key, &[&HOME_ROOT]).map_err(|e| e.to_string());
+            published.store(true, Relaxed);
+            result
+        });
+        assert_eq!(result.map(|refused| refused.len()), Ok(0));
+    }
+}
+
 #[tokio::test]
 async fn startup_publishes_only_changed_bundles_and_parks_the_catalog() {
     let root = tempfile::tempdir().unwrap();
