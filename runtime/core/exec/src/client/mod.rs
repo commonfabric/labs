@@ -1708,6 +1708,7 @@ impl BrowserCore {
                             || decides && !session_local && prediction::lacks_row(&run) =>
                     {
                         observed.allocations = observed.extend_reads(run.observations);
+                        prediction::restore_found(&mut observed, &evaluator, &mut self.labels);
                         edits = run.changes;
                     }
                     // The handler refused the gesture, so nothing is sent.
