@@ -9,7 +9,7 @@ use std::{
 
 use commonfabric_core_ir::{
     bundle::content_hash,
-    plan::{PlanHash, PolicyDef, PolicyId, RelationDef},
+    plan::{PlanHash, PolicyDef, PolicyId, RelationDef, SearchIndexId},
 };
 
 use crate::{
@@ -94,10 +94,30 @@ impl Declarations {
         if has(&place) {
             return Ok(place);
         }
-        let installed = store.active_plan(relation.lineage)?;
-        let installed = installed.and_then(|plan| self.declaring(plan, relation));
+        let installed = self.installed(store, relation)?;
         let mut others = installed.into_iter().chain(0..self.retained.plans.len());
         Ok(others.find(has).unwrap_or(place))
+    }
+
+    /// Returns the plan that says by which columns the table orders an index.
+    /// That is the installed plan. Another version can give the index's number
+    /// to other columns, and then the entry of a row would get their label.
+    pub fn ordering(
+        &self,
+        store: &Store,
+        place: usize,
+        relation: RelationKey,
+        index: SearchIndexId,
+    ) -> Result<usize> {
+        let place = self.installed(store, relation)?.unwrap_or(place);
+        self.having(store, place, relation, |def| {
+            def.indexes.contains_key(&index)
+        })
+    }
+
+    fn installed(&self, store: &Store, relation: RelationKey) -> Result<Option<usize>> {
+        let plan = store.active_plan(relation.lineage)?;
+        Ok(plan.and_then(|plan| self.declaring(plan, relation)))
     }
 
     pub fn plan(&self, place: usize) -> &PlanDeclarations {
