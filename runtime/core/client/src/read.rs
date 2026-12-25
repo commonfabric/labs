@@ -687,6 +687,12 @@ impl FollowHandle {
         self.export.as_ref()
     }
 
+    /// The plan that the instance had when the view was opened. A delivery
+    /// under another plan is an error.
+    pub fn plan(&self) -> Option<Id> {
+        self.plan.map(|plan| plan.0)
+    }
+
     /// Waits for the next baseline or delta. Idle views have no deadline.
     pub async fn next(&mut self) -> ClientResult<TypedDelivery> {
         Ok(self.next_window().await?.0)
