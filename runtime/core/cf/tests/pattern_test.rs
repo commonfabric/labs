@@ -3331,8 +3331,13 @@ const sign = handler<void, State>((_, s) => {
 const plain = handler<void, State>((_, s) => { s.cards.push({ title: "plain" }); });
 const levelled = handler<void, State>((_, s) => { s.cards.push({ title: "a", level: 7 }); });
 const noted = handler<void, State>((_, s) => { s.cards.push({ title: "b", note: "forged" }); });
+const later = handler<void, State>((_, s) => {
+  s.cards.push({ title: "c" });
+  for (const card of s.cards) card.level = 7;
+});
 export default pattern((s: PatternState<State>) => ({
   cards: s.cards, sign: sign(s), plain: plain(s), levelled: levelled(s), noted: noted(s),
+  later: later(s),
 }));"#,
         r#"import { test } from "@commonfabric/pattern-language/test";
 import Page from "./main.tsx";
@@ -3346,6 +3351,11 @@ export const writer = test("a writer", (t) => {
   const page = Page({});
   return [ada.sends(page.noted, undefined).refused("policy"), ada.sees(page.cards, [])];
 });
+export const after = test("a write after the creation", (t) => {
+  const ada = t.owner("Ada");
+  const page = Page({});
+  return [ada.sends(page.later, undefined).refused("policy"), ada.sees(page.cards, [])];
+});
 export const declared = test("the declared default", (t) => {
   const ada = t.owner("Ada");
   const page = Page({});
@@ -3357,7 +3367,7 @@ export const declared = test("the declared default", (t) => {
     );
     assert_eq!(
         run(dir.path(), &["main.test.ts"], 0),
-        "seed 0\nPASS a press\nPASS a writer\nPASS the declared default\n"
+        "seed 0\nPASS a press\nPASS a writer\nPASS a write after the creation\nPASS the declared default\n"
     );
 }
 

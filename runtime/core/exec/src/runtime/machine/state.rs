@@ -722,15 +722,17 @@ impl Machine<'_, '_, '_> {
     /// starts with the declared default of a field that the handler left out.
     /// Nobody writes that value, so it needs neither the named writer nor the
     /// press (§8.15.4). `None` is such a default in an event that lacks one of
-    /// them. The requirement of an owner applies to a default too.
+    /// them. The requirement of an owner applies to a default too. A later write
+    /// to the field in the same event is not `creating` and meets every condition.
     fn write_evidence(
         &mut self,
         key: &RowKey,
         field: FieldId,
         ceiling: Option<PolicyId>,
+        creating: bool,
     ) -> Step<Option<Vec<IntegrityAtom>>> {
         let writer = self.writer_allowed(&Destination::Field(key.relation, field));
-        if self.is_default(key, field) {
+        if creating && self.is_default(key, field) {
             if let Some(id) = ceiling {
                 self.owner_condition(&self.plan.policies[&id])?;
             }
@@ -767,7 +769,7 @@ impl Machine<'_, '_, '_> {
         site: Option<&InstructionSite>,
     ) -> Step<()> {
         let column = &self.plan.relations[&key.relation].fields[&field];
-        let written = self.write_evidence(key, field, column.write_ceiling)?;
+        let written = self.write_evidence(key, field, column.write_ceiling, creating)?;
         let unwritten = written.is_none();
         let mut evidence = written.unwrap_or_default();
         if column.ty.requires_integrity.is_some()
