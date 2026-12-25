@@ -1859,7 +1859,8 @@ impl Browser {
             .ok()?;
             let ServerMessage::First(first) = ServerMessage::decode(
                 &commonfabric_core_abi::encode_first_for(&checked, &|label| {
-                    peer.verified.redact(label.clone())
+                    peer.verified
+                        .redact_page(label, &release.policy.access.listed)
                 })?,
             )
             .ok()?
@@ -1916,10 +1917,11 @@ fn encode_delta(
     (sub, release): (u32, Release<'_>),
     changes: views::Frames,
 ) -> Option<Vec<u8>> {
+    let listed = &release.policy.access.listed;
     let releases = [(sub, release)].into();
     let checked = CheckedFrame::check_views(frame, classes, recipient, &releases, changes).ok()?;
     let bytes = commonfabric_core_abi::encode_frame_for(&checked, &|label| {
-        peer.verified.redact(label.clone())
+        peer.verified.redact_page(label, listed)
     })?;
     let ServerMessage::Frame(mut frame) = ServerMessage::decode(&bytes).ok()? else {
         return None;

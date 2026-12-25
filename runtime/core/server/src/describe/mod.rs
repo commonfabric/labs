@@ -13,7 +13,7 @@ use commonfabric_core_store::events::PrincipalId;
 use commonfabric_core_verify::upgrade::Arguments;
 pub(crate) use delivery::Delivery;
 pub use space::{ROW, ReferencedRow};
-pub(crate) use space::{clearance, clearance_at, visible, visible_in};
+pub(crate) use space::{clearance, clearance_at, listed, visible, visible_in};
 
 fn name(text: &Text) -> Option<String> {
     String::from_utf16(&text.to_utf16()).ok()

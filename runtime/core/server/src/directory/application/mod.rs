@@ -1438,6 +1438,7 @@ impl Execution<'_> {
                 mount_members = Some(members.clone());
             }
         }
+        policy.access.listed = crate::describe::listed([actor], &store, time);
         let clearance = crate::describe::clearance_at(actor, &store, time);
         // Skip queries operate on the visible set before windowing. The rows
         // left out here still refuse a query that needs the whole collection.
@@ -1773,6 +1774,7 @@ impl Execution<'_> {
         } else {
             ProviderExpiry::plan(plan, policy.time)
         };
+        provider_expiry.include(ProviderExpiry(policy.access.listed.until));
         for row in &rows {
             provider_expiry.include(ProviderExpiry::row(row.row.expiry, policy.time));
             // Class validation already visits the loaded rows. Record only
@@ -2151,6 +2153,8 @@ impl Execution<'_> {
                 for reference in references.values() {
                     admitted(&reference.label(&did(&actor.0))?)?;
                 }
+                policy.access.listed = crate::describe::listed([actor, person], &store, time);
+                provider_expiry.include(ProviderExpiry(policy.access.listed.until));
                 let fact = commonfabric_core_kernel::Atom::User(did(&person.0));
                 policy.access.facts.push(fact.clone());
                 policy.access.display.push(fact);

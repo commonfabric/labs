@@ -607,6 +607,9 @@ impl Read<'_> {
         let plan = verified.executable();
         let expiry = demand.period_end(plan, self.policy.time);
         demand.expiry.include(expiry);
+        demand
+            .expiry
+            .include(ProviderExpiry(self.policy.access.listed.until));
         // The browser removes a row that expires from the views that it
         // evaluates itself.
         if !demand.remote.is_empty() {
@@ -1602,6 +1605,7 @@ impl ExecSpaceCore {
         };
         let classes = resume_classes(classes)?;
         let reader = take_reader(&mut policy);
+        let listed = policy.access.listed.clone();
         let baseline = client::First {
             policy: policy.clone(),
             session: peer.session.clone(),
@@ -1728,7 +1732,7 @@ impl ExecSpaceCore {
         }))?;
         let bytes = commonfabric_core_abi::encode_frame_for(
             &delivery,
-            &BrowserBindings::delivery_labels(&host.roots, &host.assets, peer, reader)?,
+            &BrowserBindings::delivery_labels(&host.roots, &host.assets, peer, reader, listed)?,
         )
         .ok_or("Invalid resume frame")?;
         let ServerMessage::Frame(frame) = ServerMessage::decode(&bytes)? else {

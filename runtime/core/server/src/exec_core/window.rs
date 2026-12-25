@@ -296,7 +296,7 @@ impl Window {
                 .ok()?;
             let ServerMessage::First(f) = ServerMessage::decode(
                 &commonfabric_core_abi::encode_first_for(&checked, &|label| {
-                    peer.verified.redact(label.clone())
+                    peer.verified.redact_page(label, &policy.access.listed)
                 })?,
             )
             .ok()?
@@ -367,6 +367,7 @@ impl Window {
                 edits: vec![],
             }],
         };
+        let listed = &release.policy.access.listed;
         let checked = CheckedFrame::check_views(
             &frame,
             classes,
@@ -377,7 +378,7 @@ impl Window {
         .ok()?;
         let ServerMessage::Frame(mut f) = ServerMessage::decode(
             &commonfabric_core_abi::encode_frame_for(&checked, &|label| {
-                peer.verified.redact(label.clone())
+                peer.verified.redact_page(label, listed)
             })?,
         )
         .ok()?

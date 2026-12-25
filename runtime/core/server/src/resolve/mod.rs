@@ -22,7 +22,7 @@ use commonfabric_core_ir::{
     identity::{Cause, Id, Partition, SpaceIdentity, mint},
     plan::*,
 };
-use commonfabric_core_kernel::{Atom, Clearance, FactoredLabel, Label, make_principal};
+use commonfabric_core_kernel::{Clearance, FactoredLabel, Label};
 use commonfabric_core_store::{
     LabelClassId,
     binding::{Row, Store},
@@ -513,12 +513,7 @@ impl Resolver<'_> {
     }
 
     fn clearance(&self, labels: &LabelStore) -> Clearance {
-        let facts = [Atom::User(did(&self.actor.0))];
-        Clearance::new(
-            &make_principal(crate::lifecycle::now() / 1000, &facts),
-            &[],
-            labels.position(),
-        )
+        crate::describe::clearance(self.actor, labels)
     }
 
     fn readable(

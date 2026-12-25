@@ -105,7 +105,7 @@ use crate::{
 };
 use commonfabric_core_exec::{
     Value,
-    cfc::{integrity_floor, unwrap_singleton, with_release_reader},
+    cfc::{Access, Listed, integrity_floor, unwrap_singleton, with_release_reader},
     client::{
         self, BrowserPolicy, BrowserSession, BrowserSubscription, ConfirmedRow,
         release::{CheckedFirst, CheckedFrame, Recipient, Release},
@@ -700,12 +700,21 @@ impl BrowserBindings {
         actor: ActingSession,
         time: i64,
     ) -> BrowserPolicy {
+        let time = time.max(0) as u64 / 1000;
+        let readers = [actor.principal]
+            .into_iter()
+            .chain(self.roots.reader(actor));
+        let access = Access {
+            listed: crate::describe::listed(readers, labels, time),
+            ..Default::default()
+        };
         BrowserPolicy {
             viewer_role: role(actor.principal, &self.roots.roles),
-            time: time.max(0) as u64 / 1000,
+            time,
             position: labels.position(),
             instance,
             partition: partition(actor.principal),
+            access,
             ..Default::default()
         }
     }
@@ -1942,6 +1951,7 @@ impl BrowserBindings {
         )?;
         let pos = read.sequencer.durable();
         let reader = take_reader(&mut policy);
+        let listed = policy.access.listed.clone();
         let first = client::First {
             policy: policy.clone(),
             request_id: request.request_id,
@@ -1970,7 +1980,7 @@ impl BrowserBindings {
         .map_err(|error| Failure::new("first_views", error))?;
         let reply = encode_first(
             &checked_first,
-            &Self::delivery_labels(&self.roots, &self.assets, peer, reader)?,
+            &Self::delivery_labels(&self.roots, &self.assets, peer, reader, listed)?,
         )?;
         checked(peer.recipient.admit(&checked_first))?;
         if !demand.missing_requests.is_empty() {
@@ -1999,8 +2009,15 @@ impl BrowserBindings {
         assets: &PlanAssets,
         peer: &'a Peer,
         reader: Option<Atom>,
+        listed: Listed,
     ) -> HostResult<impl Fn(&Label) -> Label + 'a> {
-        let expose = roots.projection(peer.actor, &peer.session.principal)?;
+        let redact = roots.projection(peer.actor, &peer.session.principal)?;
+        let expose = move |label: &Label| {
+            redact(&crate::lifecycle::chain::name_listed(
+                label.clone(),
+                &listed,
+            ))
+        };
         let mut records = BTreeMap::new();
         if reader.is_some() {
             for (_, asset) in assets.installed_plans() {
@@ -2106,6 +2123,8 @@ impl BrowserBindings {
             let mut applied_updates = Vec::new();
 
             let mut reader = None;
+            // The same for all subscriptions of the session.
+            let mut listed = Listed::default();
             let mut frame = client::Frame {
                 sequence: 1,
                 deltas: vec![],
@@ -2222,7 +2241,8 @@ impl BrowserBindings {
                 }
                 let role_changed = demand.viewer_role != policy.viewer_role
                     || ((plan.reads_membership() || demand.project_children)
-                        && demand.role_revision != self.publication.role_revision);
+                        && demand.role_revision != self.publication.role_revision)
+                    || demand.listed != policy.access.listed;
                 if demand.targets_read.iter().any(|target| matches!(target, Target::Handle(handle) if changed.iter().any(|(_,id)|id==handle))) {
                     demand.links = Default::default();
                 }
@@ -2420,6 +2440,7 @@ impl BrowserBindings {
                     .check_local(peer.actor, labels, classes.keys().copied())?;
                 let pos = head;
                 reader = take_reader(&mut policy).or(reader);
+                listed.clone_from(&policy.access.listed);
                 if let Some(reset) = reset {
                     resets.push((frame.deltas.len(), reset));
                 }
@@ -2462,7 +2483,7 @@ impl BrowserBindings {
             .map_err(|error| Failure::new("check_views", error))?;
             let bytes = {
                 let expose =
-                    Self::delivery_labels(&self.roots, &self.assets, peer, reader.clone())?;
+                    Self::delivery_labels(&self.roots, &self.assets, peer, reader.clone(), listed)?;
                 // A slow browser can still hold rows absent from the last checked
                 // image. Prepare its empty windows while the release is available.
                 for (index, action) in resets {
@@ -2506,6 +2527,7 @@ impl BrowserBindings {
                 let demand = peer.demand.get_mut(sub).expect("active demand");
                 demand.withdrawn = withdrawn.remove(sub);
                 demand.viewer_role = policy.viewer_role;
+                demand.listed.clone_from(&policy.access.listed);
                 demand.role_revision = self.publication.role_revision;
             }
             peer.presence_dirty |= presence_dirty;
@@ -5134,7 +5156,7 @@ impl RowAccess<'_> {
         }
         let relation = plan.relations.get(&key.relation)?;
         let name = subject(self.actor);
-        let facts = [Atom::User(name.clone())];
+        let facts = labels.reader_facts(self.actor, now);
         let principal = make_principal(now, &facts);
         let mut label = Label::default();
         let mut stored = |position| {

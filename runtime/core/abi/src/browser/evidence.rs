@@ -10,6 +10,8 @@ impl Binary for Policy {
             facts: Binary::read(input)?,
             display: Binary::read(input)?,
             required: Binary::read(input)?,
+            #[cfg(not(target_arch = "wasm32"))]
+            listed: Default::default(),
         }))
     }
     fn write(&self, out: &mut Writer) -> Result<()> {

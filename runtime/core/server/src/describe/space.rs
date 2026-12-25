@@ -9,9 +9,9 @@ use crate::{
     protocol::{ReadOptions, SubscribeMessage},
     resolve::{Resolver, space_instance},
 };
-use commonfabric_core_exec::{client::ConfirmedRow, space_instance::following};
+use commonfabric_core_exec::{cfc::Listed, client::ConfirmedRow, space_instance::following};
 use commonfabric_core_ir::identity::Id;
-use commonfabric_core_kernel::{Atom, Clearance, Label, make_principal};
+use commonfabric_core_kernel::{Clearance, Label, make_principal};
 use commonfabric_core_store::{binding::Store, labels::LabelStore, schema::Value};
 use std::collections::BTreeMap;
 
@@ -32,11 +32,23 @@ pub(crate) fn clearance(actor: PrincipalId, labels: &LabelStore) -> Clearance {
 }
 
 pub(crate) fn clearance_at(actor: PrincipalId, labels: &LabelStore, time: u64) -> Clearance {
-    Clearance::new(
-        &make_principal(time, &[Atom::User(did(&actor.0))]),
-        &[],
-        labels.position(),
-    )
+    let facts = labels.reader_facts(actor, time);
+    Clearance::new(&make_principal(time, &facts), &[], labels.position())
+}
+
+/// The lists of this space that name one of `readers` at `time`, in seconds.
+pub(crate) fn listed(
+    readers: impl IntoIterator<Item = PrincipalId>,
+    labels: &LabelStore,
+    time: u64,
+) -> Listed {
+    let mut listed = Listed::default();
+    for reader in readers {
+        listed.facts.extend(labels.lists().naming(reader, time));
+        let end = labels.lists().until(reader, time);
+        listed.until = listed.until.into_iter().chain(end).min();
+    }
+    listed
 }
 
 pub(crate) fn visible(store: &Store, actor: PrincipalId, labels: &LabelStore, id: Id) -> bool {

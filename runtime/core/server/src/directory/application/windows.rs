@@ -668,7 +668,9 @@ impl Live {
             {
                 commonfabric_core_protocol::payload::evidence::encode(
                     &mut record,
-                    &peer.verified.redact(label.clone()),
+                    &peer
+                        .verified
+                        .redact_page(label, &projection.policy.access.listed),
                 )
                 .ok()?;
             }

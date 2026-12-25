@@ -34,6 +34,8 @@ pub(super) struct Demand {
     pub waiting: crate::directory::application::Waiting,
     pub position: commonfabric_core_kernel::MemoPosition,
     pub viewer_role: Option<Role>,
+    /// The lists that named the readers at the last delivery.
+    pub listed: commonfabric_core_exec::cfc::Listed,
     pub role_revision: u64,
     pub links: links::LinkWindow,
     pub bindings: commonfabric_core_exec::eval::invalidation::Bindings,
@@ -706,6 +708,7 @@ impl Demand {
             waiting: Default::default(),
             position: policy.position,
             viewer_role: policy.viewer_role,
+            listed: policy.access.listed.clone(),
             role_revision: 0,
             links: Default::default(),
             bindings: Default::default(),

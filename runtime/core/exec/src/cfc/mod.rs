@@ -10,17 +10,32 @@ pub struct Access {
     pub facts: Vec<Atom>,
     pub display: Vec<Atom>,
     pub required: Vec<IntegrityPattern>,
+
+    /// Which lists of people name the readers. It stays on the server.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub listed: Listed,
+}
+
+/// The lists that name the readers of a page, as [`Atom::InGroups`] says it.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Listed {
+    pub facts: Vec<Atom>,
+
+    /// The last second in which all of them hold.
+    pub until: Option<i64>,
 }
 
 impl Access {
     pub fn clearances(&self, time: u64, position: MemoPosition) -> (Clearance, Clearance) {
         let resolve = |facts: &[Atom]| {
             #[cfg(not(target_arch = "wasm32"))]
-            if let Some(reader) = exchange::release_reader(facts) {
+            let facts = &{
                 let mut local = facts.to_vec();
-                local.push(reader);
-                return Clearance::new(&make_principal(time, &local), &self.required, position);
-            }
+                local.extend(exchange::release_reader(facts));
+                local.extend_from_slice(&self.listed.facts);
+                local
+            };
             Clearance::new(&make_principal(time, facts), &self.required, position)
         };
         (resolve(&self.facts), resolve(&self.display))

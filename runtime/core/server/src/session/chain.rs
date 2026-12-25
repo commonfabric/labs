@@ -5,7 +5,10 @@ use std::sync::Arc;
 
 use commonfabric_core_abi::session::{Closing, Open, Refused};
 use commonfabric_core_abi::space::Genesis;
-use commonfabric_core_exec::roles::{Role, SpaceRoles, everyone_reads, role};
+use commonfabric_core_exec::{
+    cfc::Listed,
+    roles::{Role, SpaceRoles, everyone_reads, role},
+};
 use commonfabric_core_identity::{
     Authority, Covered, Delegation, DelegationId, KeyOf, Kind, LineageId, MlDsa65Did, PublicKey,
     ReadAuthority, ReadDelegation, Revocation, Role as Ceiling, Scope, SpaceId, Target,
@@ -539,7 +542,28 @@ pub(crate) fn redact_for_viewer(
     label
 }
 
+/// Names a reader in place of each list that names them, as a page of theirs gets
+/// it. A label without them keeps its lists, which the page gets as commitments.
+pub(crate) fn name_listed(mut label: Label, listed: &Listed) -> Label {
+    for atom in label.confidentiality.iter_mut().flatten() {
+        let Atom::Group(group) = atom else { continue };
+        let reader = listed.facts.iter().find_map(|fact| match fact {
+            Atom::InGroups { principal, groups } if groups.contains(group) => Some(principal),
+            _ => None,
+        });
+        if let Some(reader) = reader {
+            *atom = Atom::User(reader.clone());
+        }
+    }
+    label
+}
+
 impl Verified {
+    /// The label as a page receives it whose readers are in `listed`.
+    pub(crate) fn redact_page(&self, label: &Label, listed: &Listed) -> Label {
+        self.redact(name_listed(label.clone(), listed))
+    }
+
     pub(crate) fn signer(&self) -> &MlDsa65Did {
         &self.signer
     }
