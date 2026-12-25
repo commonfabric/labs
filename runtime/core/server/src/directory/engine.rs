@@ -1313,7 +1313,10 @@ impl Live {
                 let available = {
                     let subs = peer.subs.lock().unwrap();
                     match subs.get(&m.sub_id) {
-                        None => subs.len() < peer.limits.max_subscriptions_per_session,
+                        None => {
+                            subs.len() < peer.limits.max_subscriptions_per_session
+                                && !peer.refused_elsewhere(id, m.sub_id)
+                        }
                         // Only the owning queue may replace a resumed baseline.
                         Some(space) => {
                             !once
@@ -1456,7 +1459,7 @@ impl Live {
             ClientMessage::Subscribe(m) if !once => Some(m.sub_id),
             ClientMessage::Unsubscribe(m) => {
                 peer.subs.lock().unwrap().remove(&m.sub_id);
-                peer.refused.lock().unwrap().remove(&m.sub_id);
+                peer.forget_refused(id, m.sub_id);
                 peer.rooms.lock().unwrap().retain(|e| e.sub_id != m.sub_id);
                 None
             }
@@ -1504,14 +1507,19 @@ impl Live {
         let engine = self.engine.as_mut().expect("active engine");
         if let Some(sub) = subscription {
             let session = engine.clients[&peer.id].session.acting.id;
-            let refused = crate::queue::SpaceCore::refused_views(engine.core.get_mut(), session);
+            let core = engine.core.get_mut();
+            let refused = crate::queue::SpaceCore::refused_views(core, session);
             let mut subs = peer.subs.lock().unwrap();
-            if engine.paused().is_subscribed(session, sub) {
-                subs.insert(sub, id.to_vec());
-                peer.refused.lock().unwrap().remove(&sub);
-            } else if refused.contains(&sub) {
+            if !refused.contains(&sub) {
+                peer.forget_refused(id, sub);
+                if engine.paused().is_subscribed(session, sub) {
+                    subs.insert(sub, id.to_vec());
+                }
+            } else {
                 subs.remove(&sub);
-                peer.refused_at(id, sub);
+                if let Some(extra) = peer.refused_at(id, sub, &refused) {
+                    crate::queue::SpaceCore::forget_refused(core, session, extra);
+                }
             }
         }
         if let Some(sub) = one_shot {

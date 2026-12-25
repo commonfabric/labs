@@ -3123,6 +3123,10 @@ impl Bindings for BrowserBindings {
         self.refused_views(id)
     }
 
+    fn forget_refused(&mut self, id: SessionId, sub: u32) {
+        self.forget_refused(id, sub);
+    }
+
     fn publish(&mut self, root: &image::Root) {
         self.root = Some(root.clone());
         self.publication.publish(&self.roots, root);
@@ -3623,7 +3627,8 @@ impl BrowserBindings {
                 }
             }
         }
-        let ready = self.take_changed(resources.labels, &report.changed, delivery_time);
+        let store = resources.sequencer.store();
+        let ready = self.take_changed(store, resources.labels, &report.changed, delivery_time);
         delivery.repeats.extend(ready);
         Ok(delivery)
     }
@@ -3638,6 +3643,8 @@ pub trait Bindings {
     fn refused_views(&self, _id: SessionId) -> Vec<u32> {
         vec![]
     }
+
+    fn forget_refused(&mut self, _id: SessionId, _sub: u32) {}
 
     fn resync_withdrawn(
         &mut self,
@@ -4290,6 +4297,10 @@ impl<B: Bindings> ExecSpaceCore<B> {
 impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
     fn refused_views(&self, id: SessionId) -> Vec<u32> {
         self.bindings.refused_views(id)
+    }
+
+    fn forget_refused(&mut self, id: SessionId, sub: u32) {
+        self.bindings.forget_refused(id, sub);
     }
 
     fn resync_withdrawn(

@@ -162,6 +162,9 @@ pub trait SpaceCore {
         vec![]
     }
 
+    /// Stops waiting for a commit that can bring back a refused subscription.
+    fn forget_refused(&mut self, _id: SessionId, _sub: u32) {}
+
     /// The checked empty window for a live subscription awaiting restoration.
     fn resync_withdrawn(
         &mut self,

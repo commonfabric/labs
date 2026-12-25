@@ -752,6 +752,60 @@ fn refused_first_image_rolls_back_new_and_replacement_registrations() -> HostRes
     Ok(())
 }
 
+/// The engine loads a list for a refused page up to a bound. It finds a new
+/// row of a longer list in the store, but no removed one.
+#[test]
+fn a_refused_page_loads_only_a_short_list() -> HostResult<()> {
+    for long in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let (mut core, mut store, labels, actor, request) = prepared_scan(dir.path());
+        let instance: [u8; 32] = request.instance.as_slice().try_into()?;
+        let relation = key(&fixture(), REL);
+        let indexes = store.indexes(relation)?;
+        let row = |n: u32| {
+            let mut id = [0; 32];
+            id[..4].copy_from_slice(&n.to_be_bytes());
+            let mut row = empty(id, instance, 0, &indexes);
+            row.version = 1;
+            row.fields.insert(KEY.0, Stored::Int(i64::from(n)));
+            row
+        };
+        let rows = u32::try_from(refused::MAX_LOADED_ROWS)? + u32::from(long);
+        store.write(|w| (1..=rows).try_for_each(|n| w.upsert(relation, &row(n))))?;
+
+        let time = {
+            let (mut worlds, mut labels) = (Worlds::default(), LabelStore::open(&store)?);
+            let sequencer = Sequencer::open(&mut store, Default::default())?;
+            let read = CoreRead {
+                worlds: &mut worlds,
+                sequencer: &sequencer,
+                labels: &mut labels,
+            };
+            let image = core.image.as_mut().unwrap();
+            core.bindings.keep_refused(image, &read, actor, &request)?;
+            policy_time(&sequencer)?
+        };
+        let root = core.image.as_ref().unwrap().sequenced().clone();
+        assert_eq!(root.relation(relation).is_some(), !long);
+        core.bindings.publish(&root);
+
+        let asked = vec![(actor.id, request.sub_id, request.request_id)];
+        let removed = row(1).id;
+        store.write(|w| w.delete(relation, &removed))?;
+        let changed = [(relation, removed)];
+        let ready = core.bindings.take_changed(&store, &labels, &changed, time);
+        assert_eq!(ready, if long { vec![] } else { asked.clone() });
+        if long {
+            let added = row(rows + 1);
+            store.write(|w| w.upsert(relation, &added))?;
+            let changed = [(relation, added.id)];
+            let ready = core.bindings.take_changed(&store, &labels, &changed, time);
+            assert_eq!(ready, asked);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn projection_reset_registers_only_surviving_browser_demand() -> HostResult<()> {
     let dir = tempfile::tempdir()?;

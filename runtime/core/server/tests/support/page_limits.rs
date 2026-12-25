@@ -1,7 +1,9 @@
 //! Pages whose view needs more than one evaluation may use (READ-20).
 
 use super::{
-    instance_bindings::{designate, instance, open_view, pattern, save_with, space_for_root},
+    instance_bindings::{
+        database, designate, instance, open_view, pattern, root_instance, save_with, space_for_root,
+    },
     part_lookups::call,
     *,
 };
@@ -370,5 +372,89 @@ async fn a_refused_page_that_nobody_waits_for_is_forgotten() {
     // Nobody is asked to subscribe before the answer to another request.
     opened(tabs[0].open(1, 3, 13).await, 3);
     refused(tabs[1].open(1, 3, 13).await, 3);
+    server.stop().await;
+}
+
+/// The page shows the largest rows of a list by an index, and `drop` removes
+/// those of one size. The queue serves the root of a space with it and
+/// reads the index, because of the button.
+const LARGEST: &str = r#"
+import {handler,pattern,UI,type Default,type PatternState} from "@commonfabric/pattern-language";
+interface Note {size:number}
+type State = {title:Default<string,"none">;notes:Default<Note[],[]>};
+const keep = handler<{size:number},State>(({size},s)=>{s.notes.push({size});});
+const drop = handler<{size:number},State>(({size},s)=>{
+    for (const note of s.notes.filter((note)=>note.size===size)) s.notes.remove(note);
+});
+const rename = handler<{},Pick<State,"title">>((_,s)=>{s.title="named";});
+export const Page = pattern((s:PatternState<State>)=>({
+    keep:keep(s), drop:drop(s),
+    [UI]: <main><button onClick={rename(s)}>{s.title}</button>{s.notes.toSorted((a,b)=>b.size-a.size).slice(0,2).map((note)=><p>{`size ${"x".repeat(note.size).length}`}</p>)}</main>
+}));
+"#;
+
+/// Fills the only collection with two rows in the space of a stopped server
+/// with copies of one of them, up to `rows`.
+fn copy_row(dir: &Path, space: [u8; 32], rows: usize) {
+    let db = rusqlite::Connection::open(database(dir, space)).unwrap();
+    let count = |table: &str| -> usize {
+        let sql = format!("SELECT count(*) FROM {table}");
+        db.query_row(&sql, [], |row| row.get(0)).unwrap()
+    };
+    let sql = "SELECT name FROM sqlite_schema s WHERE type='table' AND name GLOB 'r_*'
+        AND EXISTS (SELECT 1 FROM pragma_table_info(s.name) WHERE name='occurrence')";
+    let mut names = db.prepare(sql).unwrap();
+    let names = names.query_map([], |row| row.get::<_, String>(0)).unwrap();
+    let mut tables = names.map(Result::unwrap).filter(|name| count(name) == 2);
+    let (Some(table), None) = (tables.next(), tables.next()) else {
+        panic!("one collection with two rows")
+    };
+    let sql = "SELECT group_concat(name) FROM pragma_table_info(?) WHERE name!='id'";
+    let columns: String = db.query_row(sql, [&table], |row| row.get(0)).unwrap();
+    db.execute_batch(&format!(
+        "WITH RECURSIVE n(i) AS (VALUES(3) UNION ALL SELECT i+1 FROM n WHERE i<{rows})
+         INSERT INTO {table} SELECT randomblob(32),{columns} FROM (SELECT * FROM {table} LIMIT 1), n"
+    ))
+    .unwrap();
+    assert_eq!(count(&table), rows);
+}
+
+/// A page over a list that is too long to be loaded for a refused page alone.
+/// An event that looks for a row loads the list, so the browser is asked to
+/// subscribe again when the event removes the row.
+#[tokio::test]
+async fn a_page_over_a_long_list_opens_again_after_a_row_is_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let space = space_for_root(&mut owner).await;
+    let lock = PlanLock::new(hex::encode([42; 32])).unwrap();
+    let lock = save_with(&mut owner, space, LARGEST, 1, lock).await;
+    let app = root_instance(&mut owner, space, &lock, 21).await;
+    for n in [22, 23] {
+        call(&mut owner, app, "keep", n, size(1.0)).await;
+    }
+    drop(owner);
+    server.stop().await;
+    copy_row(dir.path(), app.0, 10_001);
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    call(&mut owner, app, "keep", 24, size(2e7)).await;
+    // A server that has started again has not loaded the list.
+    drop(owner);
+    server.stop().await;
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+
+    let pages = [(app, lock.clone()), (app, lock)];
+    let url = format!("ws://{}/ws", server.addr);
+    let mut tab = Tab {
+        socket: socket::authenticate_url(url, 1).await,
+        pages: &pages,
+    };
+    limited(tab.open(0, 1, 11).await);
+    call(&mut owner, app, "drop", 25, size(2e7)).await;
+    Tab::asks(tab.reply().await, 1, 11);
+    opened(tab.open(0, 1, 12).await, 1);
     server.stop().await;
 }

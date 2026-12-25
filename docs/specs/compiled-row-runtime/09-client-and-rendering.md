@@ -440,16 +440,17 @@ states what a committed outcome and a refusal carry:
   A `subscribe` that is refused with a bound is not lost. The client removes
   what the view showed, says which limit was reached, and keeps the
   subscription. The server keeps it too, as one of the session's
-  subscriptions, until the session ends, the client sends `unsubscribe`, a
-  new view of a session without a free subscription takes its place, or the
-  person may no longer read the space. When a commit changes, adds, or
-  removes a row of the view's own pattern that this person may read
-  completely, the server sends one `busy` that names the refused
-  `subscribe`, and the client subscribes again after the stated time of one
-  second. The server evaluates a refused view for no other reason, so it is
-  evaluated at most once per such commit and once per second. Other changes,
-  such as one to an instance of another pattern or the passing of time, send
-  no `busy`.
+  subscriptions, until the session ends, the client sends `unsubscribe`, the
+  session has no free subscription for it, or the person may no longer read
+  the space. When a commit changes, adds, or removes a row of the view's own
+  pattern that this person may read completely, the server sends one `busy`
+  that names the refused `subscribe`, and the client subscribes again after
+  the stated time of one second. The server evaluates a refused view for no
+  other reason, so it is evaluated at most once per such commit and once per
+  second. Other changes, such as one to an instance of another pattern or the
+  passing of time, send no `busy`. Neither does the removal of a row from a
+  long collection that the server has not loaded, because it cannot tell who
+  could read the row.
 - **CLIENT-26.** After a `plan-changed` outcome the client subscribes again,
   naming the plans it holds, and the `first` message carries the new plan.
   Views whose template hash changed are mounted again. The client does not
