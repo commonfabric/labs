@@ -101,8 +101,8 @@ fn a_private_key_refuses_a_public_profile_before_dispatch() {
 fn a_public_profile_ends_each_request_of_a_private_space_with_the_reason() {
     // The one without a task has the direct protocol.
     let mut direct = Pattern::new();
-    direct.history.push((2, now()));
-    direct.until = now() + 30_000;
+    direct.history.push((2, commonfabric_core_client::now()));
+    direct.until = commonfabric_core_client::now() + 30_000;
     for mut pattern in [Pattern::private_key(), direct] {
         pattern.space.confidentiality = vec![vec![commonfabric_core_kernel::Atom::User(did(1))]];
         let world = World::new(vec![says("done")], json!({}));
