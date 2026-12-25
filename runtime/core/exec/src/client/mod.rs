@@ -1742,6 +1742,14 @@ impl BrowserCore {
                 }
             }
         }
+        // A paint shows a pending event only through the holes that its binding
+        // predicts and through its presence fields.
+        let predicts = matches!(&binding.prediction, Prediction::Predict { holes } if !holes.is_empty())
+            || edits.iter().any(|edit| {
+                matches!(&edit.change, RowChange::Set(key, field, _)
+                    if verified.relations[&key.relation].fields[field].storage
+                        == StorageClass::Presence)
+            });
         let event = if session_local {
             if !edits.iter().all(|entry| entry.is_session(&verified)) {
                 return Err(Refusal::Refused);
@@ -1911,9 +1919,8 @@ impl BrowserCore {
                 session_values: payload,
             })
         };
-        // Without a handler to replay, the new pending event contributes no
-        // edits to the scene. Session-local edits have their own overlay.
-        let unchanged = !session_local && handler.is_none() && self.shows_current(time);
+        // Session-local edits have their own overlay, which every paint shows.
+        let unchanged = !session_local && !predicts && self.shows_current(time);
         let submit = |render: BrowserBatch| {
             publish(Submission {
                 render: render.roots,
@@ -3416,34 +3423,39 @@ mod tests {
     fn confirmed_submission_reuses_only_a_current_paint() {
         use crate::browser_fixture as fixture;
 
-        let mut plan = fixture::fixture();
-        fixture::scan_template(&mut plan, fixture::REL, fixture::ROW).prediction =
-            Prediction::ConfirmedOnly;
-        let view = plan.views.get_mut(&fixture::VIEW).unwrap();
-        view.inputs.push(ViewInput::TimeBucket { seconds: 60 });
-        let mut core = BrowserCore::default();
-        core.first(fixture::baseline(&plan)).unwrap();
-        core.tick(10_000.).unwrap();
-        let instance = (*core.subscriptions.nodes(1).keys().next().unwrap()).clone();
-        let click = || Gesture {
-            instance: instance.clone(),
-            binding: 0,
-            event_type: "click".into(),
-            handles: Default::default(),
-            payload: Default::default(),
+        // The second one runs its handler here, but no hole shows the result.
+        let hidden = Prediction::Predict {
+            holes: Default::default(),
         };
-        let painted = core.counters.clone();
-        assert!(painted.query_evaluations > 0);
-        // The view reads the minute, so it stays current until second 60.
-        for (index, now) in [10_001., 11_000., 59_999.].into_iter().enumerate() {
-            let submission = core.submit(click(), now).unwrap();
-            assert!(submission.render.changes.is_empty());
-            assert_eq!(submission.event.unwrap().id, core.pending[index].id);
-            assert_eq!(core.counters, painted);
-        }
+        for prediction in [Prediction::ConfirmedOnly, hidden] {
+            let mut plan = fixture::fixture();
+            fixture::scan_template(&mut plan, fixture::REL, fixture::ROW).prediction = prediction;
+            let view = plan.views.get_mut(&fixture::VIEW).unwrap();
+            view.inputs.push(ViewInput::TimeBucket { seconds: 60 });
+            let mut core = BrowserCore::default();
+            core.first(fixture::baseline(&plan)).unwrap();
+            core.tick(10_000.).unwrap();
+            let instance = (*core.subscriptions.nodes(1).keys().next().unwrap()).clone();
+            let click = || Gesture {
+                instance: instance.clone(),
+                binding: 0,
+                event_type: "click".into(),
+                handles: Default::default(),
+                payload: Default::default(),
+            };
+            let painted = core.counters.query_evaluations;
+            assert!(painted > 0);
+            // The view reads the minute, so it stays current until second 60.
+            for (index, now) in [10_001., 11_000., 59_999.].into_iter().enumerate() {
+                let submission = core.submit(click(), now).unwrap();
+                assert!(submission.render.changes.is_empty());
+                assert_eq!(submission.event.unwrap().id, core.pending[index].id);
+                assert_eq!(core.counters.query_evaluations, painted);
+            }
 
-        core.submit(click(), 60_000.).unwrap();
-        assert!(core.counters.query_evaluations > painted.query_evaluations);
+            core.submit(click(), 60_000.).unwrap();
+            assert!(core.counters.query_evaluations > painted);
+        }
     }
 
     #[test]
