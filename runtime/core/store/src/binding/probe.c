@@ -42,7 +42,7 @@ typedef struct {
 
 uint64_t cf_store_commit_starts(void);
 void cf_store_commit_ends(uint64_t commit);
-void cf_store_let_commits_pass(void);
+void cf_store_log_portion(void);
 void cf_store_copy_starts(void);
 void cf_store_copy_ends(void);
 #endif
@@ -76,8 +76,10 @@ typedef struct {
 #endif
 #ifdef __linux__
     sqlite3_int64 wal_portion_start;
-    /* Of the database file, while a checkpoint copies into it. */
+    /* Of the database file. A checkpoint is copying into it. */
     int copying;
+    /* The places that checkpoints have written since the last portion or sync.
+     * A checkpoint that does not reach the end of the log ends without one. */
     int place_count;
     sqlite3_int64 place_bytes;
     Place places[PORTION_PLACES];
@@ -203,12 +205,8 @@ FORWARD(CheckReservedLock, (sqlite3_file *file, int *result),
 static int FileControl(sqlite3_file *file, int command, void *arg) {
     ObservedFile *observed = (ObservedFile *)file;
 #ifdef __linux__
-    if (command == SQLITE_FCNTL_CKPT_START || command == SQLITE_FCNTL_CKPT_DONE) {
-        // The sync that follows a copy writes the places that are left.
+    if (command == SQLITE_FCNTL_CKPT_START || command == SQLITE_FCNTL_CKPT_DONE)
         observed->copying = command == SQLITE_FCNTL_CKPT_START;
-        observed->place_count = 0;
-        observed->place_bytes = 0;
-    }
 #endif
     return observed->methods->xFileControl(underlying(file), command, arg);
 }
@@ -338,27 +336,25 @@ static int write_places(ObservedFile *file, const Place *places, int count) {
                              SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE |
                              SYNC_FILE_RANGE_WAIT_AFTER);
     }
-    // A file system without the call leaves all the work to the sync. Any other
-    // error comes from the disk, and the kernel reports it only once: the next
-    // sync of this descriptor would succeed.
-    if (rc == 0 || errno == ENOSYS || errno == EINVAL || errno == ESPIPE) return SQLITE_OK;
-    return SQLITE_IOERR_WRITE;
+    // A system without the call leaves all the work to the sync. Any other error
+    // comes from the disk, also EINVAL, because the arguments are valid. The
+    // kernel reports it only once: the next sync of this descriptor would
+    // succeed.
+    return rc == 0 || errno == ENOSYS ? SQLITE_OK : SQLITE_IOERR_WRITE;
 }
 
-/* A checkpoint writes the pages in the order of the file. Otherwise its sync
- * would give the disk all of them at once, and a commit in another space
- * would wait behind them. */
+/* Without portions, the sync at the end of a checkpoint would give the disk all
+ * its pages at once, and a commit in another space would wait behind them. A
+ * checkpoint writes the pages in the order of the file. */
 static int copy_in_portions(ObservedFile *file, int size, sqlite3_int64 offset) {
-    Place *last = file->places + file->place_count - 1;
-    if (file->place_count > 0 && last->end == offset) {
-        last->end += size;
+    if (file->place_count > 0 && file->places[file->place_count - 1].end == offset) {
+        file->places[file->place_count - 1].end += size;
     } else {
         file->places[file->place_count++] = (Place){offset, offset + size};
     }
     file->place_bytes += size;
     if (file->place_count < PORTION_PLACES && file->place_bytes < PORTION_BYTES)
         return SQLITE_OK;
-    cf_store_let_commits_pass();
     cf_store_copy_starts();
     int rc = write_places(file, file->places, file->place_count);
     cf_store_copy_ends();
@@ -374,7 +370,7 @@ static int log_in_portions(ObservedFile *file) {
     Place log = {file->wal_portion_start, file->wal_write_end};
     if (log.end - log.start < PORTION_BYTES) return SQLITE_OK;
     file->wal_portion_start = log.end;
-    cf_store_let_commits_pass();
+    cf_store_log_portion();
     return write_places(file, &log, 1);
 }
 #endif
@@ -459,12 +455,14 @@ static int persist(int fd) {
 #endif
 }
 
-/* Large writes of other spaces let a commit pass whose log is one portion or
- * less. Larger commits are large writes themselves. */
-static int persist_commit(ObservedFile *file, int fd) {
+/* Syncs the log. Large writes of other spaces let a writer pass whose log is
+ * one portion or less. Larger commits are large writes themselves. The size is
+ * known only for a transaction with a budget. The few others are small. */
+static int persist_log(ObservedFile *file, int fd) {
 #ifdef __linux__
-    if (file->wal_frame_size != 0 &&
-        file->wal_write_end - file->last_synced_wal_size <= PORTION_BYTES) {
+    if (file->has_written &&
+        (file->wal_frame_size == 0 ||
+         file->wal_write_end - file->last_synced_wal_size <= PORTION_BYTES)) {
         uint64_t commit = cf_store_commit_starts();
         int rc = persist(fd);
         cf_store_commit_ends(commit);
@@ -627,6 +625,10 @@ static int Sync(sqlite3_file *file, int flags) {
 #if CF_TEST_IO
     process_syncs++;
 #endif
+#ifdef __linux__
+    observed->place_count = 0;
+    observed->place_bytes = 0;
+#endif
 #if defined(__APPLE__) || defined(__linux__)
     // SQLite can request SQLITE_SYNC_NORMAL for a FULL synchronous WAL.
     if (full || observed->is_wal) {
@@ -640,7 +642,7 @@ static int Sync(sqlite3_file *file, int flags) {
         // Open the record first, so that a failure still discards the commit.
         int rc = commit ? keep_synced_open(observed) : SQLITE_OK;
         if (rc == SQLITE_OK) {
-            rc = fail || (commit ? persist_commit(observed, fd) : persist(fd)) != 0
+            rc = fail || (observed->is_wal ? persist_log(observed, fd) : persist(fd)) != 0
                 ? SQLITE_IOERR_FSYNC : sync_directory(observed, inner);
         }
         if (rc != SQLITE_OK) {

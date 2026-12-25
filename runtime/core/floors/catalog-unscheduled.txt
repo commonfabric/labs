@@ -104,3 +104,5 @@ T-CLIENT-40
 
 # How large writes let commits pass.
 T-STORE-32
+T-STORE-33
+T-STORE-34

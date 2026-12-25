@@ -9,8 +9,8 @@ use std::{
     time::Duration,
 };
 
-/// The longest time that a portion waits for commits. A sync that stalls then
-/// holds up no copy, and a large write keeps at least 20 portions a second.
+/// The longest time that a portion waits for commits, so that a sync that
+/// stalls holds up no large write.
 const PATIENCE: Duration = Duration::from_millis(50);
 
 /// The commits and the copies of one disk.
@@ -72,12 +72,14 @@ impl Disk {
         }));
     }
 
-    /// Waits for the portions that other copies asked for earlier.
+    /// Waits for the portions that other copies asked for earlier, and then for
+    /// the commits, which may have come during those portions.
     fn copy_starts(&self) {
         let mut state = self.state();
         let copy = state.next_copy;
         state.next_copy += 1;
         drop(self.changed.wait_while(state, |state| state.copy != copy));
+        self.let_commits_pass();
     }
 
     fn copy_ends(&self) {
@@ -86,35 +88,50 @@ impl Disk {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests run beside each other, so a test that counts has its own disk.
+    static OWN: std::cell::Cell<Option<&'static Disk>> = const { std::cell::Cell::new(None) };
+}
+
+fn disk() -> &'static Disk {
+    #[cfg(test)]
+    if let Some(disk) = OWN.get() {
+        return disk;
+    }
+    &DISK
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn cf_store_commit_starts() -> u64 {
-    DISK.commit_starts()
+    disk().commit_starts()
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn cf_store_commit_ends(commit: u64) {
-    DISK.commit_ends(commit);
+    disk().commit_ends(commit);
 }
 
+/// Waits until a commit with a large log may write a portion of it.
 #[unsafe(no_mangle)]
-extern "C" fn cf_store_let_commits_pass() {
-    DISK.let_commits_pass();
+extern "C" fn cf_store_log_portion() {
+    disk().let_commits_pass();
 }
 
-/// Waits for the turn of this copy among the copies of all spaces. Its portion
-/// has to end with `cf_store_copy_ends()`.
+/// Waits until this copy may write a portion, which has to end with
+/// `cf_store_copy_ends()`.
 #[unsafe(no_mangle)]
 extern "C" fn cf_store_copy_starts() {
-    DISK.copy_starts();
+    disk().copy_starts();
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn cf_store_copy_ends() {
-    DISK.copy_ends();
+    disk().copy_ends();
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::{
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
         thread,
@@ -122,6 +139,65 @@ mod tests {
     };
 
     use super::*;
+
+    /// The commits and copies of the calling thread from now on.
+    pub(in crate::binding) struct OwnDisk(&'static Disk);
+
+    impl OwnDisk {
+        pub(in crate::binding) fn new() -> Self {
+            let disk = Box::leak(Box::new(Disk::new()));
+            OWN.set(Some(disk));
+            Self(disk)
+        }
+
+        /// How many small commits and portions of copies there were.
+        pub(in crate::binding) fn counts(&self) -> [u64; 2] {
+            let state = self.0.state();
+            [state.next_commit, state.copy]
+        }
+
+        /// Runs `write` while a commit waits for its sync all the time.
+        pub(in crate::binding) fn beside_a_stalled_commit(&self, write: impl FnOnce()) -> Duration {
+            let commit = self.0.commit_starts();
+            let start = Instant::now();
+            write();
+            self.0.commit_ends(commit);
+            start.elapsed()
+        }
+
+        pub(in crate::binding) const PATIENCE: Duration = PATIENCE;
+    }
+
+    impl Drop for OwnDisk {
+        fn drop(&mut self) {
+            OWN.set(None);
+        }
+    }
+
+    #[test]
+    fn a_copy_looks_for_commits_after_the_copies_before_it() {
+        let disk = Disk::new();
+        disk.copy_starts();
+        thread::scope(|scope| {
+            let second = scope.spawn(|| {
+                disk.copy_starts();
+                let waited = disk.state().commits.is_empty();
+                disk.copy_ends();
+                waited
+            });
+            while disk.state().next_copy < 2 {
+                thread::yield_now();
+            }
+            let commit = disk.commit_starts();
+            let start = Instant::now();
+            disk.copy_ends();
+            thread::sleep(PATIENCE / 5);
+            let in_time = start.elapsed() < PATIENCE;
+            disk.commit_ends(commit);
+            // A slow machine can use up the patience.
+            assert!(second.join().unwrap() || !in_time);
+        });
+    }
 
     #[test]
     fn a_portion_waits_for_a_commit_but_not_for_a_stalled_one() {

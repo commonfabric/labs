@@ -16,7 +16,7 @@ use commonfabric_core_ir::plan::{
 };
 use commonfabric_core_oplib::text::Text;
 use commonfabric_core_store::{
-    binding::{Error, Reader, ReferenceLabels, Row, RowLabels, Store, Window},
+    binding::{self, Error, Reader, ReferenceLabels, Row, RowLabels, Store, Window},
     image::Cursor,
     schema::{Index, RelationKey, Value},
 };

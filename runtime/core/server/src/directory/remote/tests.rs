@@ -854,7 +854,7 @@ async fn a_stalled_peer_holds_up_neither_other_sessions_nor_a_seal() -> HostResu
 /// A copy of the log can take seconds, and a person who saves meanwhile must
 /// not wait for it because somebody imports into the same space.
 #[tokio::test]
-async fn t_store_33_a_large_event_waits_for_the_log_without_the_turn() -> HostResult<()> {
+async fn t_store_34_a_large_event_waits_for_the_log_without_the_turn() -> HostResult<()> {
     use commonfabric_core_store::binding::COMMIT_PAGES;
 
     let host = Host::new(RemoteLookup::Refused).await?;
