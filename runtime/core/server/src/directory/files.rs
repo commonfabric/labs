@@ -198,7 +198,11 @@ fn verify(
         .ok()?
         .query_row("SELECT 1 FROM files WHERE hash=?", [file.hash], |_| Ok(()))
         .ok()?;
-    Some(Upload { id, received_at })
+    Some(Upload {
+        id,
+        received_at,
+        from_address: false,
+    })
 }
 
 /// Only this transition turns untrusted event data into a storable file.

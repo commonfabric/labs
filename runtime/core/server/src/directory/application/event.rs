@@ -5134,6 +5134,7 @@ fn refused_export_upload_leaves_no_classes() -> HostResult<()> {
         upload: Some(Box::new(Upload {
             id: [3; 32],
             received_at: 7,
+            from_address: false,
         })),
     };
     let shape =
