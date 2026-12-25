@@ -85,10 +85,13 @@ An ordinary pattern needs only these declarations:
 | One list, rows for some | `AllowListingSkip<Confidential<Row[], Readers>>` | the rows for them |
 | A field for some | `Confidential<T, Readers>` | "Not shown to you" in its place |
 
-- What a person stores in a place whose readers name `CurrentPrincipal` belongs
-  to the person who stores it. What somebody writes into a row that is there
-  already belongs to whoever added the row. Example: Ana adds a review for
-  herself and the baker, and can read the reply that the baker writes into it.
+- `CurrentPrincipal` is the current user: at a write whoever writes, and at a
+  read whoever reads. So what a person stores in a place whose readers name
+  `CurrentPrincipal` belongs to that person. A declaration on a collection is
+  about its rows, so the write that counts is the one that adds the row. What
+  somebody writes into the row later belongs to whoever added it. Example: Ana
+  adds a review for herself and the baker, and can read the reply that the baker
+  writes into it.
 - In a field that declares its readers, only a value that somebody stored has
   that limit. A default comes from the source of the pattern, so whoever may
   know the row may read it, and may know whether there is a value. So nothing
@@ -252,6 +255,12 @@ An ordinary pattern needs only these declarations:
       write `secret === "x" ? "Too dry" : ""` instead, because then there is a
       value either way. A `PerUser` or `PerSession` field needs no such check,
       since nobody else can see whether it has a value.
+    - _What requires the refusal:_ rule 1 of CFC §8.12.5, which specs#173 adds:
+      what decided a write has to fit the declared label of every path that the
+      write changes. Whether there is a value is the `shape` of the path
+      (§4.6.3). That rule 1 compares with `shape` where a value appears or is
+      cleared is not in specs#173 yet, and is asked for there. Until it merges, a
+      `SPEC-PENDING` marker names it.
     - _What the author sees:_ `cf check` and saving give the notice of change 2
       with the field and the private value that decides. The refusal of the
       press names both too, to whoever may read that value.
