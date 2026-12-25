@@ -89,8 +89,8 @@ let request, device;
 const describe = (d) => [d.principal, d.did, String(d.expires)];
 globalThis.host = {
   errors: [],connections:[],titles:[],addresses:[],urls:[],
-  request() {
-    request = row.DeviceIdentity.request(localStorage);
+  async request() {
+    request = await row.DeviceIdentity.request(localStorage);
     return request.did;
   },
   async accept(hex, principal) {
@@ -211,7 +211,7 @@ function delegation(
     kind: "represents",
     delegate,
     server,
-    scope: fullScope,
+    scope: { ...fullScope, further: false },
     notBefore,
     expires: notBefore + lifetimeMs,
   })).toHex();

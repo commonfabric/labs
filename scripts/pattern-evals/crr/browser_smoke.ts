@@ -73,11 +73,12 @@ interface Interaction {
 }
 
 const mainSelector = ".row-shell > main";
-// The shell reports a refused subscription beside the shell before it
-// can mount a view. A rejected action appears in the page's column of
-// messages. The shell of an older checkout puts it inside the mounted main.
+// The shell reports a refused subscription above the view, or beside a page
+// that it does not show. A rejected action appears in the column of messages of
+// the views. The shell of an older checkout puts it inside the mounted main.
 const refusalSelector = ".cf-notices [role=alert], " +
-  ".row-shell > main > [role=alert], body > .row-shell ~ p";
+  ".row-shell > main > [role=alert], .row-shell > .row-messages p, " +
+  "body > .row-shell ~ p";
 
 async function settle(page: Page) {
   if (await page.locator(refusalSelector).filter({ visible: true }).count()) {
