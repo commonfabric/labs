@@ -415,6 +415,10 @@ impl Fixture {
             ),
             (LibraryOpId(4), LibraryOp::Search("tokenize")),
             (LibraryOpId(5), LibraryOp::Collection(Family::Json, "parse")),
+            (
+                LibraryOpId(Profile::StringTrim as u32),
+                LibraryOp::String("trim"),
+            ),
         ]);
         let environment = Environment {
             delegate: self.delegate,
@@ -2500,11 +2504,11 @@ fn t_label_45_a_write_claims_only_what_its_origin_shows() {
 }
 
 /// LABEL-109. A stored text has the mark of its own value and not that of the
-/// text that it replaces.
+/// text that it replaces. A text without the spaces around it is still its own.
 #[test]
 fn a_stored_text_keeps_the_mark_that_a_person_entered_it() {
     let mark = vec![direct_event("did:alice".into())];
-    for entered in [true, false] {
+    for (entered, trim) in [(true, false), (false, false), (true, true), (false, true)] {
         let mut fixture = Fixture::new();
         let marked = fixture.labels.intern(Label {
             integrity: mark.clone(),
@@ -2528,11 +2532,19 @@ fn a_stored_text_keeps_the_mark_that_a_person_entered_it() {
         let relation = plan.relations.get_mut(&RELATION).unwrap();
         relation.fields.get_mut(&FIELD).unwrap().ty.ty = TEXT;
         let mut body = Body::new(&[OTHER, TEXT]);
+        let trimmed = body.add(
+            Operation::Library {
+                op: LibraryOpId(Profile::StringTrim as u32),
+                arguments: vec![v(1)],
+                regex: None,
+            },
+            Some(TEXT),
+        );
         body.add(
             Operation::RowSet {
                 row: v(0),
                 field: FIELD,
-                value: v(1),
+                value: if trim { trimmed } else { v(1) },
             },
             None,
         );
