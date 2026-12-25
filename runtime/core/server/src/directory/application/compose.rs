@@ -1712,6 +1712,11 @@ impl Live {
 /// it, a few instances that all refer to each other have many paths.
 const MAX_INDIRECT: usize = 16_384;
 
+/// The instances composed so far by this process.
+#[doc(hidden)]
+#[cfg(feature = "measure")]
+pub static COMPOSITIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// The levels from the root of a page to the instance being read or drawn. An
 /// application is on the level below its page and belongs to the same instance.
 #[derive(Clone)]
@@ -1816,6 +1821,8 @@ impl Execution<'_> {
         labels: &mut LabelDictionary,
         trail: &Trail,
     ) -> Option<Projection> {
+        #[cfg(feature = "measure")]
+        COMPOSITIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut current = self.project_with(
             peer.session.principal,
             Some(peer),
