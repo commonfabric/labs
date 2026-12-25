@@ -57,7 +57,7 @@ const append = handler<{text:string},State>(({text},s) => {s.notes.push({text});
 export const Profile = pattern((s: PatternState<State>) => ({append: append(s), notes: s.notes.length}));
 "#;
 
-/// A page that keeps the cards it makes, and shows their titles.
+/// A page that keeps the cards it makes, and shows their number.
 const CARDS: &str = r#"
 import {handler, pattern, type Default, type InstanceRef, type JSX, type PatternState, UI} from '@commonfabric/pattern-language';
 interface Bare {text: string}
@@ -70,7 +70,7 @@ const make = handler<{},State>((_,s) => {
     s.cards.push({piece});
 });
 export const Profile = pattern((s: PatternState<State>) => ({
-    make: make(s), titles: s.cards.map(card => ({text: card.piece.text})), [UI]: <main>{s.cards.length}</main>
+    make: make(s), count: s.cards.length, [UI]: <main>{s.cards.length}</main>
 }));
 "#;
 
@@ -226,6 +226,10 @@ async fn assert_closed(s: &Server<'_>, old: &Retained) {
 // The random addresses in the envelope can contain the same letters as
 // the title. Check every value the scalar projection actually returned.
 fn assert_title(read: serde_json::Value, expected: &str) {
+    assert_value(&read, &expected.into());
+}
+
+fn assert_value(read: &serde_json::Value, expected: &serde_json::Value) {
     let fields: Vec<_> = read["edits"]
         .as_array()
         .unwrap()
@@ -1871,18 +1875,38 @@ fn an_owner_makes_cards_again_after_a_release_changed_them() {
         let root = dir.path();
         let cli = setup(root);
         let mut space = RootSpace::bound(root, &cli, CARDS, "{}");
-        let titles = |space: &RootSpace| {
-            let read = space.server.call(1, &["read", &space.export("titles")]);
-            read.to_string().matches("a card").count()
+        // Reads each card at its own address, and the number on the page.
+        let assert_cards = |space: &RootSpace, expected: usize| {
+            let count = space.server.call(1, &["read", &space.export("count")]);
+            assert_value(&count, &serde_json::json!(expected as f64));
+            let page = count["address"].as_str().unwrap();
+            let page = page.strip_suffix("/count").unwrap();
+            let home = space.server.address(&space.path);
+            let listed = space.server.call(1, &["instances", &home]);
+            let cards: Vec<_> = listed["edits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|edit| edit["op"] == "place" && edit["address"] != page)
+                .map(|edit| format!("{}/text", edit["address"].as_str().unwrap()))
+                .collect();
+            assert_eq!(cards.len(), expected, "{listed}");
+            for card in cards {
+                assert_title(space.server.call(1, &["read", &card]), "a card");
+            }
         };
-        space.server.call(1, &["call", &space.export("make"), "{}"]);
-        assert_eq!(titles(&space), 1);
+        // With several cards, one is likely to have a lower ID than the page.
+        for _ in 0..3 {
+            space.server.call(1, &["call", &space.export("make"), "{}"]);
+        }
+        assert_cards(&space, 3);
 
         space.follow_release(release);
         let press = ["call", &space.export("make"), "{}"];
         let refused = space.server.command(1, &press).output().unwrap();
         let refused: serde_json::Value = serde_json::from_slice(&refused.stdout).unwrap();
         assert_eq!(refused["class"], "unavailable", "{refused}");
+        assert_cards(&space, 3);
 
         // The space holds the released source and its lock.
         let home = space.server.address(&space.path);
@@ -1897,8 +1921,8 @@ fn an_owner_makes_cards_again_after_a_release_changed_them() {
 
         space.save(own.unwrap_or(released));
         space.server.call(1, &["call", &space.export("make"), "{}"]);
-        assert_eq!(titles(&space), 2);
+        assert_cards(&space, 4);
         let space = space.restart(&cli);
-        assert_eq!(titles(&space), 2);
+        assert_cards(&space, 4);
     }
 }

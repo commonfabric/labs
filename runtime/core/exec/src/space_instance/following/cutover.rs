@@ -392,6 +392,23 @@ impl SpaceInstance {
             .write(|writer| projection::publish(writer, COMPILERS, rows))
     }
 
+    /// The instance that a release gives its plan, and with it every other
+    /// instance that no pattern created. A created one keeps its plan (LIFE-15).
+    fn release_anchor(&self, lineage: LineageId) -> binding::Result<Option<Id>> {
+        self.store.read(|s| {
+            for view in self.admin.instances.values() {
+                if view.lineage == lineage
+                    && view.owning_row.is_none()
+                    && s.binding_endpoint(view.instance_id)?
+                        .is_none_or(|(_, created)| !created)
+                {
+                    return Ok(Some(view.instance_id));
+                }
+            }
+            Ok(None)
+        })
+    }
+
     /// The owner uses a distinct ingress and receipt even if the automatic
     /// installation of this release already settled as refused.
     pub fn cutover_release(
@@ -459,12 +476,7 @@ impl SpaceInstance {
         } else {
             None
         };
-        let anchor = self
-            .admin
-            .instances
-            .values()
-            .find(|i| i.lineage == lineage && i.owning_row.is_none())
-            .map(|v| v.instance_id);
+        let anchor = self.release_anchor(lineage)?;
         let mut maps = if offer.replacement.is_some() {
             Some(projection::load(&self.store, MAPS)?)
         } else {
@@ -632,6 +644,49 @@ mod tests {
         assert_eq!(lock(second), Some(vec![2]));
         // The space holds no lock for this plan.
         assert_eq!(lock(unknown), Some(vec![2]));
+    }
+
+    #[test]
+    fn a_release_replaces_the_plan_of_an_instance_that_no_pattern_created() {
+        let mut space = space();
+        space.store.prepare_instances().unwrap();
+        let lineage = LineageId([3; 32]);
+        // The IDs sort the page behind one card and before the other.
+        let [first, page, last] = [1, 2, 3].map(|n| Id::from_bytes([n; 32]));
+        let add = |space: &mut SpaceInstance, id, created| {
+            let instance = Instance {
+                id,
+                plan: PlanHash([4; 32]),
+                owner: None,
+                lineage,
+            };
+            let bindings = Default::default();
+            space
+                .store
+                .write(|w| match created {
+                    true => w.create_linked(instance, &bindings),
+                    false => w.create_instance(instance, &bindings),
+                })
+                .unwrap();
+            space.admin.instances.insert(
+                id,
+                crate::space_instance::InstanceView {
+                    instance_id: id,
+                    lineage,
+                    owning_row: None,
+                    created_by: OWNER,
+                    delegate: None,
+                    created_at_position: 1,
+                    is_root: !created,
+                },
+            );
+        };
+        add(&mut space, first, true);
+        add(&mut space, last, true);
+        assert_eq!(space.release_anchor(lineage).unwrap(), None);
+        add(&mut space, page, false);
+        assert_eq!(space.release_anchor(lineage).unwrap(), Some(page));
+        assert_eq!(space.release_anchor(LineageId([5; 32])).unwrap(), None);
     }
 
     #[test]
