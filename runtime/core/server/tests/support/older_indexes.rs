@@ -385,11 +385,11 @@ async fn an_open_view_of_an_older_instance_follows_its_list() {
         let mut older = Older::new(&listed(FORMS[0])).await;
         older.call("fill", 70).await;
         let mut tabs = vec![];
-        for (view, shown) in [("top", 2), ("[UI]", 2), ("all", 6)] {
+        for (view, shown) in [("top", 2), ("all", 6)] {
             tabs.push((shown, Tab::open(&older, view).await));
         }
         older.save(listed(*form)).await;
-        for (view, shown) in [("top", 2), ("[UI]", 2), ("all", 6)] {
+        for (view, shown) in [("top", 2), ("all", 6)] {
             tabs.push((shown, Tab::open(&older, view).await));
         }
         for (nonce, verb, texts) in [

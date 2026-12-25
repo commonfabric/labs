@@ -2,7 +2,7 @@
 //! changed the fields of a list. All instances keep that list in one table,
 //! and the table has the fields of the installed plan.
 
-use super::instance_bindings::{instance, open_view, pattern, until};
+use super::instance_bindings::{instance, pattern, until};
 use super::*;
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_ir::{identity::Id, plan::RelationId};
@@ -136,22 +136,6 @@ impl Older {
         let rows = super::rows(&mut self.owner, self.card, view, None).await;
         let shown = contains_value(&rows, value.clone());
         assert!(shown, "no {value:?} in {}", String::from_utf8_lossy(&rows));
-    }
-
-    /// Opens the card in a new tab.
-    async fn draws(&self, texts: &[&str]) {
-        let view = self.lock.views.active["entry#Card.[UI]"];
-        let url = format!("ws://{}/ws", self.server.addr);
-        let mut tab = socket::authenticate_url(url, 1).await;
-        let request = subscription(self.card.0, self.card.1, view);
-        let first = match open_view(&mut tab, request).await {
-            ServerMessage::First(first) => first,
-            other => panic!("{other:?}"),
-        };
-        for value in texts {
-            let shown = contains_value(&first.rows, text(value));
-            assert!(shown, "no {value:?} of {texts:?} in {:?}", first.rows);
-        }
     }
 
     pub async fn restart(self) -> Self {
@@ -289,35 +273,61 @@ async fn an_older_instance_writes_rows_as_a_save_converts_them() {
     assert!(!own[0].fields.contains_key(&fields["mood"]));
 }
 
+/// The card shows such a field in each line, and in the line that it refers to.
 #[tokio::test]
 async fn an_older_instance_writes_rows_without_a_field_that_a_save_removed() {
-    let mut source = page("; note:string", r#", note:"n""#);
-    for (at, shown) in [
-        (
-            "[UI]: <p>card</p>",
-            r#"[UI]: <div>{s.lines.map(line=>
-                <p>{line.text}{isUnavailable(line.note) ? "no note" : line.note}</p>)}</div>"#,
-        ),
-        ("{handler,", "{handler,isUnavailable,"),
-    ] {
-        assert!(source.contains(at));
-        source = source.replace(at, shown);
+    fn source(field: &str, value: &str, note: &str, chosen: &str) -> String {
+        let own = "; chosen?:Line";
+        let first = format!(r#"[{{text:"first", rank:7{value}}}]"#);
+        let mut source = page_with(field, value, own, &first);
+        let views = format!(
+            r#"chosen:s.chosen === undefined ? "none" : {chosen},
+    noted:s.lines.map(line=>({{text:line.text, note:{note}}})), whole:s.lines, [UI]"#
+        );
+        for (at, with) in [
+            ("{handler,", "{handler,isUnavailable,"),
+            (
+                "whole:Line[]; ",
+                "whole:Line[]; chosen:string; noted:{text:string; note:string}[]; ",
+            ),
+            ("whole:s.lines, [UI]", &views),
+            (
+                "line.rank = line.rank + 1;",
+                "{ line.rank = line.rank + 1; s.chosen = line; }",
+            ),
+        ] {
+            assert_eq!(source.matches(at).count(), 1, "{at}");
+            source = source.replace(at, with);
+        }
+        source
     }
-    let mut older = Older::new(&source).await;
-    older.draws(&["first", "n"]).await;
-    older.save(page("", "")).await;
+    let guarded = |field: &str| format!(r#"isUnavailable({field}) ? "no note" : {field}"#);
+    let earlier = source(
+        "; note:string",
+        r#", note:"n""#,
+        &guarded("line.note"),
+        &guarded("s.chosen.note"),
+    );
+    let mut older = Older::new(&earlier).await;
+    older.shows("noted", text("n")).await;
+    older.call("change", 70).await;
+    older.shows("chosen", text("n")).await;
+    older.save(source("", "", r#""-""#, r#""-""#)).await;
     older.shows("lines", text("first")).await;
-    older.call("add", 70).await;
-    older.call("change", 71).await;
+    older.call("add", 71).await;
+    older.call("change", 72).await;
     older = older.restart().await;
+    // Only the field itself is missing in the lines that the card shows.
     older.shows("lines", text("added")).await;
-    // Only the field itself is missing in the lines that the card draws.
-    older.draws(&["first", "added", "no note"]).await;
+    for line in ["first", "added", "no note"] {
+        older.shows("noted", text(line)).await;
+    }
+    older.shows("chosen", text("no note")).await;
     let stopped = older.stop().await;
     let (rows, fields) = stopped.stored("entry#Page.lines");
     assert_eq!(rows.len(), 2);
     assert!(!fields.contains_key("note"));
-    assert_eq!(rows[0].fields[&fields["rank"]], Value::number(8.0));
+    assert_eq!(rows[0].fields[&fields["rank"]], Value::number(9.0));
 }
 
 /// The number of the index that the card uses stands for another key after the
