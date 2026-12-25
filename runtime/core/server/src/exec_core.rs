@@ -61,6 +61,8 @@ pub(crate) trait DirectoryLinks: Send + Sync {
         // Whether the result only reaches viewers. A handler gets a remote
         // reference without its values.
         _display: bool,
+        // The levels from the page to the reader.
+        _trail: &Trail,
     ) -> HostResult<
         Result<
             (
@@ -90,7 +92,7 @@ pub use world::Worlds;
 use crate::{
     HostResult,
     auth::did,
-    directory::application::ProviderExpiry,
+    directory::application::{ProviderExpiry, Trail},
     http::PlanAssets,
     plans::verified::{Declared, SpacePlans, declared},
     protocol::{
@@ -727,8 +729,8 @@ impl BrowserBindings {
         let mut policy = self.base_policy(instance, labels, actor, time);
         policy.inputs.clone_from(&state.inputs);
         if let Some(directory) = &state.selection.directory {
-            let person = self.roots.reader(actor);
-            if !directory.readable(actor.principal, person, labels, policy.time) {
+            let admits = self.roots.admits(actor, labels, policy.time);
+            if !directory.readable(&subject(actor.principal), admits, labels, policy.time) {
                 return Ok(None);
             }
             self.roots.check_shapes(
@@ -1171,6 +1173,7 @@ impl BrowserBindings {
             self.root.as_ref().ok_or("Missing image")?,
             Some(overlay),
         )?;
+        let trail = Trail::new(policy.instance);
         let direct = self.compose_inputs(
             &mut guard,
             actor,
@@ -1182,13 +1185,14 @@ impl BrowserBindings {
                 crate::describe::visible_in(overlay.durable_snapshot(), actor.principal, labels, id)
             },
             None,
-            0,
+            &trail,
         )?;
         let projection = &mut *guard;
         self.roots
             .check_local(actor, labels, projection.classes.keys().copied())?;
         self.bind_local_roles(
             plan,
+            self.roots.access(actor),
             &policy,
             &browser(&self.connections, actor),
             projection,
@@ -1310,6 +1314,7 @@ impl BrowserBindings {
             // The caller can pass a handle that only an unread wish resolves.
             &|_| true,
             None,
+            &trail,
         )?;
         // The sender has to look again before it acts on a row that the run of
         // an earlier event did not create where the sender expected it.
@@ -5289,7 +5294,9 @@ fn check_delivery(
             })
     };
     let requirements = policies.get(&target).copied().unwrap_or_default();
-    if !permits(requirements.disposition)
+    // An outcome with no label is governed by the space (D38, CALL-16).
+    if !authority.is_none_or(|authority| authority.admits_space(roles))
+        || !permits(requirements.disposition)
         || snapshot.instance_label(instance)?.is_some_and(|class| {
             !labels
                 .label(class)

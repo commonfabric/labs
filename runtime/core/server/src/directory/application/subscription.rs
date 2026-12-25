@@ -779,7 +779,7 @@ impl Subscription {
                 // Only the checked recipient can authorize a room. A refusal
                 // replaces all grants for this subscription with an empty set.
                 rooms.clear();
-                if let Some(cap) = peer.access(live).filter(|role| role.can_read())
+                if let Some(cap) = peer.direct_read(live).filter(|role| role.can_read())
                     && let Ok(grants) = self.window.recipient.presence_grants(sub, &verified, cap)
                 {
                     for (field, grant) in grants {
@@ -1204,8 +1204,21 @@ impl Projection {
             return None;
         };
         let mut resolved = classes.found.into_inner();
-        let mut selected = Vec::new();
-        for row in result.rows.drain(..) {
+        let mut selected: Vec<_> = result
+            .rows
+            .drain(..)
+            .map(|row| client::ConfirmedRow {
+                relation,
+                row: row.into(),
+            })
+            .collect();
+        live.reader
+            .borrow_mut()
+            .read(|s| {
+                super::layout::fit_earlier_plan(&installed.plan, s, &self.classes, &mut selected)
+            })
+            .ok()?;
+        for client::ConfirmedRow { row, .. } in &selected {
             for &id in row
                 .field_labels
                 .values()
@@ -1222,10 +1235,6 @@ impl Projection {
                     slot.insert(labels.intern(label).ok()?);
                 }
             }
-            selected.push(client::ConfirmedRow {
-                relation,
-                row: row.into(),
-            });
         }
         client::update_rows(
             &mut self.world,

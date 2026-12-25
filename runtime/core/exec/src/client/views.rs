@@ -108,9 +108,10 @@ pub struct Mount {
     pub changes: Changes,
 }
 
-/// The slot of a member that the server could not draw (CLIENT-41). `parent`
-/// counts as in [`Mount`]. The reason stays on the server, so a viewer cannot
-/// tell an instance that is missing from one that is refused.
+/// The slot of a member that the server could not draw, or of a sub-pattern that
+/// is too deep (CLIENT-41). `parent` counts as in [`Mount`]. The reason stays on
+/// the server, so a viewer cannot tell an instance that is missing from one that
+/// is refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Undrawn {
     pub parent: u32,
@@ -807,7 +808,7 @@ pub(super) fn support_row(
             return Err(Refusal::Refused);
         }
         let ty = &column.ty;
-        let value = crate::cfc::project_field(
+        let mut value = crate::cfc::project_field(
             evaluator.world,
             (key.relation, field),
             ty,
@@ -818,6 +819,9 @@ pub(super) fn support_row(
             if !crate::cfc::readable(&value, c, labels).map_err(|_| Refusal::Refused)? {
                 return Err(Refusal::Refused);
             }
+        }
+        if crate::cfc::lost(plan, address, Some(&value)) {
+            value = Datum::new(Value::Reason(UnavailableReason::Error), value.label);
         }
         fields.insert(field.0, Field::pack(plan, ty, &value, labels)?);
     }

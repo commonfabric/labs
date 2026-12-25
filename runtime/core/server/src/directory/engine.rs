@@ -731,7 +731,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             let turn = reads.target(&directory, target.space)?;
             let result = (|| {
                 let live = turn.slot.live.as_ref()?;
-                let role = peer.access(live).filter(|r| r.can_read())?;
+                let role = peer.direct_read(live).filter(|r| r.can_read())?;
                 let address = Address::new(
                     peer.authority.clone(),
                     Some(crate::auth::did(&target.space)),
@@ -795,6 +795,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         interface: commonfabric_core_ir::plan::InterfaceId,
         audience: &mut commonfabric_core_kernel::TimedLabel,
         display: bool,
+        trail: &super::application::Trail,
     ) -> HostResult<Result<(ExternalInstance, super::application::ProviderExpiry), UnavailableReason>>
     {
         let refused = Ok(Err(UnavailableReason::Refused));
@@ -829,14 +830,18 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             .or_default()
             .insert(target.space);
         reads.remote.begin(&peer, display);
+        let Some(trail) = trail.leave(*target.instance.as_bytes()) else {
+            return Ok(Err(UnavailableReason::Error));
+        };
         if directory.elsewhere(target.space) {
             if !display {
                 world.withheld.instance(handle, target.space);
                 return Ok(Ok((target, super::application::ProviderExpiry(None))));
             }
             let path = vec![self.space];
-            let Some(key) = super::remote::ImageKey::new(&peer, target, reader, interface, path)
-            else {
+            let above = trail.outer();
+            let key = super::remote::ImageKey::new(&peer, target, reader, interface, path, above);
+            let Some(key) = key else {
                 return refused;
             };
             let super::remote::RemoteLookup::Ready(image) =
@@ -844,12 +849,11 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             else {
                 return Ok(Err(reads.absence(&directory, &target)));
             };
-            // XSPACE-59. The provider followed these edges without knowing
-            // the edge that leads to it from here.
-            if image.hops >= super::wave::MAX_DERIVATION_HOPS
-                || image.sources.iter().any(|s| s.space_id == self.space)
-            {
-                return refused;
+            // The provider ended at the levels that were left for it (XSPACE-59).
+            // Its image takes no stack here.
+            trail.reach(image.levels);
+            if image.sources.iter().any(|s| s.space_id == self.space) {
+                return Ok(Err(UnavailableReason::Error));
             }
             let LinkReads {
                 observed, remote, ..
@@ -899,6 +903,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             (handle, interface, audience),
             target,
             labels,
+            &trail,
         );
         reads.reserved.extend(worker.sources.replace(reserved));
         worker.held.replace(path);
@@ -955,6 +960,9 @@ impl crate::exec_core::DirectoryLinks for Destinations {
 
 /// Reports a provider that failed, and says what its reader learns.
 fn failure(error: &(dyn std::error::Error + Send + Sync + 'static)) -> UnavailableReason {
+    if error.is::<super::application::Ended>() {
+        return UnavailableReason::Error;
+    }
     if let Some(unfit) = error.downcast_ref() {
         crate::exec_core::diagnostics::unfit(unfit);
         return UnavailableReason::Error;
@@ -1595,7 +1603,7 @@ impl Live {
         policy: &CreationPolicy,
         ended: &mut Vec<(u32, u32)>,
     ) -> HostResult<Self> {
-        if !peer.access(&self).is_some_and(|r| r.can_read()) {
+        if !peer.read_access(&self).is_some_and(|r| r.can_read()) {
             self.end_browser_reads(peer, ended);
             return self.disconnect(peer.id, policy);
         }
@@ -1676,10 +1684,11 @@ impl Live {
         if let Some(engine) = &mut self.engine {
             for client in engine.clients.values() {
                 if let Some(peer) = client.peer.upgrade() {
-                    if !self
-                        .core
-                        .role(peer.session.principal)
-                        .is_some_and(|r| r.can_read())
+                    let own = self.core.role(peer.session.principal);
+                    if !own.is_some_and(Role::can_read)
+                        && peer
+                            .access_by(&engine.id, |person| self.core.role(person))
+                            .is_none()
                     {
                         peer.update_presence(engine.id, |reads| *reads = Default::default());
                         peer.closed.cancel();

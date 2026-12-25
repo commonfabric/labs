@@ -2401,7 +2401,7 @@ async fn a_page_shows_the_texts_of_the_main_page_only_to_their_readers() {
         let mut seen = vec![];
         for (signer, bounded) in sessions {
             let grant =
-                bounded.map(|bounded| super::observations::read_grant_to(signer, 10, bounded));
+                bounded.map(|bounded| super::observations::read_grant_to(signer, &[10], bounded));
             let url = format!("ws://{}/ws", server.addr);
             let opened =
                 socket::open_with_reader(url, signer, socket::browser(), grant.as_deref()).await;
@@ -2974,7 +2974,7 @@ impl Wishing {
 
 /// Makes a branch at the last batch, which the history of the space lists. A
 /// reported position can be lower, because not every batch advances it.
-async fn fork_now(owner: &mut Socket, space: Space, n: u8) -> u64 {
+pub(super) async fn fork_now(owner: &mut Socket, space: Space, n: u8) -> u64 {
     let history = ids(&rows(owner, space, 10, None).await);
     let listed = |batch: &u64| history.contains(&content_hash(&batch.to_le_bytes()));
     let batch = (1..).take_while(listed).last().unwrap();
@@ -5027,7 +5027,7 @@ export const Page = pattern((s:PatternState<{{card:InstanceRef<{contract}>}}>)=>
 }
 
 /// Reads frames until one satisfies the test.
-async fn until(reader: &mut Socket, test: impl Fn(&FrameMessage, usize) -> bool) {
+pub(super) async fn until(reader: &mut Socket, test: impl Fn(&FrameMessage, usize) -> bool) {
     loop {
         let bytes = receive(reader).await;
         let (frame, ended) =
@@ -9350,7 +9350,7 @@ async fn an_open_page_sends_nothing_when_a_private_input_changes() {
 }
 
 /// Labels the existence of an instance as Alice's, while no server runs.
-fn protect(dir: &Path, instance: Space) {
+pub(super) fn protect(dir: &Path, instance: Space) {
     let class = intern(dir, instance.0, alice());
     let mut store = Store::open(database(dir, instance.0)).unwrap();
     let id = Id::from_bytes(instance.1);
@@ -9439,6 +9439,60 @@ export const Page = pattern((s:PatternState<{shown:InstanceRef<Titled>}>)=>({sho
         server.stop().await;
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+// XSPACE-59, LABEL-32. An instance that looks itself up reads nothing of itself. The
+// reason is as private as a value of the instance would be.
+#[tokio::test]
+async fn the_reason_of_a_lookup_that_closes_a_cycle_has_the_label_of_the_instance() {
+    let home = r#"
+import {pattern,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+type State = {shown:InstanceRef<{title:string}>};
+export const Page = pattern((s:PatternState<State>)=>({shown:s.shown}));
+"#;
+    let source = r#"
+import {isUnavailable,pattern,type InstanceRef,type PatternState,type Wish,UI} from "@commonfabric/pattern-language";
+type State = {title:string;itself?:Wish<InstanceRef<{title:string}>,"home","shown">};
+export const Page = pattern((s:PatternState<State>)=>({
+    title:s.title,
+    [UI]:<p>{s.itself===undefined ? "none" : isUnavailable(s.itself.title) ? "bound" : s.itself.title}</p>
+}));
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let mut space = genesis(1, 1, 7);
+    space.genesis.root = Some(commonfabric_core_ir::plan::LineageId([42; 32]));
+    space.genesis.sign(&key(1)).unwrap();
+    let place = (id(1), create(&mut owner, &space).await);
+    let page = pattern(&mut owner, place, source, 11).await;
+    let app = instance(&mut owner, place, &page, 12, &[("title", text("first"))]).await;
+    let lock = save_as(&mut owner, place, home, 13, true).await;
+    let root = instance(
+        &mut owner,
+        place,
+        &lock,
+        14,
+        &[("shown", Value::Ref(app.1))],
+    )
+    .await;
+    designate(&mut owner, root).await;
+    drop(owner);
+    for protected in [false, true] {
+        if protected {
+            server.stop().await;
+            protect(dir.path(), app);
+            server = Server::start(dir.path(), 99).await;
+        }
+        let first = shows(open(&server, 1, app, &page).await, "bound");
+        let labels = bound_labels(&first);
+        let own = &alice().confidentiality[0];
+        let private = labels
+            .iter()
+            .any(|label| label.confidentiality.contains(own));
+        assert_eq!(private, protected, "{labels:?}");
+    }
+    server.stop().await;
 }
 
 // LABEL-32, LANG-125. Whatever a page reads of an instance that only one person may
@@ -9601,12 +9655,252 @@ export const Page = pattern((s:PatternState<State>)=>({connect:connect(s), [UI]:
     }
 }
 
+/// A page that shows the text of a card, or of the main page of its space.
+fn showing(field: &str, read: &str) -> String {
+    r#"
+import {pattern,handler,UI,isUnavailable,type InstanceRef,type PatternState,type Wish} from "@commonfabric/pattern-language";
+type Card = {title:string};
+type State = {title:string;card?:InstanceRef<Card>;FIELD};
+const add = handler<{card:InstanceRef<Card>},State>(({card},s)=>{s.card=card;});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), [UI]:<ol><li>{READ}</li><li>{s.title}</li></ol>
+}));
+"#
+    .replace("FIELD", field)
+    .replace("READ", read)
+}
+
+/// A text that only the first person may read reaches the sessions that act or read
+/// for that person, on every way to it: the main page of a space, a lookup of what it
+/// exports, an instance of the space and an instance of another space. The limit of a
+/// session or of a grant withholds the text.
+#[tokio::test]
+async fn a_text_for_one_person_reaches_the_sessions_of_that_person() {
+    use commonfabric_core_protocol::argument::Argument;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut owner, space, class) = private_space(dir.path()).await;
+    let modules = [("main.tsx", CARD)];
+    let title = |lock: &PlanLock| {
+        let title = lock.exports.active["input:entry#Page.title"];
+        [(title, text("open"))].into()
+    };
+    let made = install_instance_of(&server, 1, 11, "main.tsx", &modules, title, false);
+    let (_, outside, other) = made.await;
+    let grant = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, other, 11, grant).await;
+    server.stop().await;
+    let far_class = intern(dir.path(), other.0, alice());
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let private = |class: u32| {
+        let value = [(1, text("secret")), (2, Value::Int(class.into()))];
+        [("title", Value::Record(value.into()))]
+    };
+    let lock = pattern(&mut owner, space, CARD, 12).await;
+    let root = instance(&mut owner, space, &lock, 13, &private(class)).await;
+    designate(&mut owner, root).await;
+    let near = instance(&mut owner, space, &lock, 14, &private(class)).await;
+    let far = instance(&mut owner, other, &outside, 15, &private(far_class)).await;
+
+    let card =
+        r#"s.card===undefined ? "none" : isUnavailable(s.card.title) ? "withheld" : s.card.title"#;
+    let lookup = r#"note?:Wish<string,"space","title">"#;
+    let far = Argument::ExternalInstance {
+        space: far.0,
+        instance: far.1,
+    };
+    let mut pages = vec![("main page", root, lock)];
+    for (n, name, field, read, card) in [
+        (20, "lookup", lookup, r#"s.note ?? "none""#, None),
+        (
+            30,
+            "near",
+            "other?:string",
+            card,
+            Some(Argument::Handle(near.1)),
+        ),
+        (40, "far", "other?:string", card, Some(far)),
+    ] {
+        let lock = pattern(&mut owner, space, &showing(field, read), n).await;
+        let app = instance(&mut owner, space, &lock, n + 1, &[("title", text("own"))]).await;
+        if let Some(card) = card {
+            super::part_lookups::call(&mut owner, app, "add", n + 2, vec![("card", card)]).await;
+        }
+        pages.push((name, app, lock));
+    }
+
+    let limit = |persons: Vec<_>| {
+        let scope = Scope {
+            reads: Some(persons),
+            ..Scope::ALL
+        };
+        Some(scope.encode().unwrap())
+    };
+    let agent = || {
+        let start = now() - 1000;
+        let deployment = Some(key(99).did().clone());
+        let (delegate, kind, end) = (key(2).did().clone(), Kind::ActsFor, Some(start + 55_000));
+        let grant = Delegation::issue(&key(1), delegate, deployment, kind, Scope::ALL, start, end);
+        vec![grant.unwrap().encode().unwrap()]
+    };
+    let first = || vec![key(1).did().clone()];
+    let mut seen = vec![];
+    for (name, app, lock) in &pages {
+        // The owner, the owner's agent, a reader of both spaces, and a session of
+        // that reader which reads the first space for the owner. A limit names
+        // nobody or the owner. An agent and a session with a limit are programs,
+        // because the server opens no page for them in a browser (change 8.2 of
+        // docs/plans/runtime-layers).
+        let sessions = [
+            (1, vec![], None, None),
+            (1, vec![], limit(vec![]), None),
+            (1, vec![], limit(first()), None),
+            (2, agent(), None, None),
+            (2, agent(), limit(vec![]), None),
+            (2, agent(), limit(first()), None),
+            (2, vec![], None, None),
+            (2, vec![], None, Some(false)),
+            (2, vec![], None, Some(true)),
+        ];
+        let mut shown = vec![];
+        for (signer, chain, scope, grant) in sessions {
+            let mut tab = if let Some(limited) = grant {
+                let url = format!("ws://{}/ws", server.addr);
+                let grant = super::observations::read_grant(10, limited);
+                let kind = socket::browser();
+                let open = socket::open_with_reader(url, signer, kind, Some(&grant));
+                open.await.0
+            } else {
+                let kind = if chain.is_empty() && scope.is_none() {
+                    socket::browser()
+                } else {
+                    ClientKind::Row
+                };
+                let base = vec!["base".into()];
+                let open =
+                    open_enrolled(server.addr, signer, kind, chain, scope, vec![], base, None);
+                open.await.0
+            };
+            let view = lock.views.active["entry#Page.[UI]"];
+            let reply = open_view(&mut tab, subscription(app.0, app.1, view)).await;
+            shown.push(match reply {
+                ServerMessage::First(page) => {
+                    let has = |text: &&str| {
+                        let text: Vec<u8> =
+                            text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                        [&page.rows, &page.support_rows]
+                            .iter()
+                            .any(|rows| rows.windows(text.len()).any(|part| part == text))
+                    };
+                    let texts = ["secret", "withheld", "none"];
+                    texts.into_iter().find(has).unwrap_or("nothing")
+                }
+                _ => "refused",
+            });
+        }
+        let [owner, agent, reader, profile] =
+            [0..3, 3..6, 6..7, 7..9].map(|who| shown[who].join(" "));
+        seen.push(format!("{name}: {owner} | {agent} | {reader} | {profile}"));
+    }
+    // The sessions in the order above. A session that acts or reads for the owner does
+    // not find what the main page exports for the owner, so only the rest of the page is
+    // there. A page that shows a value of its own space beyond the limit of its session
+    // is refused as a whole. Change 8.1 of docs/plans/runtime-layers gives such a session
+    // the lookup and the rest of the page.
+    let expected = [
+        "main page: secret refused secret | secret refused secret | refused | secret refused",
+        "lookup: secret nothing nothing | nothing nothing nothing | none | none none",
+        "near: secret withheld secret | secret withheld secret | withheld | secret withheld",
+        "far: secret refused secret | secret refused secret | withheld | withheld withheld",
+    ];
+    assert_eq!(seen, expected);
+    server.stop().await;
+}
+
 const PASSED: &str = r#"
 import {handler,pattern,type AdmitsSender,type Default,type PatternState} from "@commonfabric/pattern-language";
 type State = {title:string;renamed:Default<string,"no">};
 const rename = handler<AdmitsSender<{}>,State>((_,s)=>{s.renamed="yes";});
 export const Page = pattern((s:PatternState<State>)=>({title:s.title,renamed:s.renamed,rename:rename(s)}));
 "#;
+
+// IDENT-24, LANG-125. Someone who reads the space for a member sees what a page shows of
+// another instance, also if they may only send or are no member. The grant gives them no
+// role: the page shows their own, and they write only what their role admits. That the
+// list of members (LANG-129) needs a role of their own is how it works today and not a
+// rule. Change 8.1 of docs/plans/runtime-layers can give them the list of the person
+// whom they read for.
+#[tokio::test]
+async fn a_page_shows_another_instance_to_a_reader_for_a_member() {
+    let (_dir, server, mut owner, [near, ..]) = three_spaces().await;
+    let lock = pattern(&mut owner, near, PASSED, 1).await;
+    let note = instance(&mut owner, near, &lock, 2, &[("title", text("first"))]).await;
+    let content = r#"<p>{s.card.title}</p><button onClick={s.card.rename}>Rename</button>
+        <p>{isUnavailable(myRole(s.card))?"no role":myRole(s.card)}</p>
+        <p>{isUnavailable(members(s.card).length)?"no list":"the list"}</p>"#;
+    let mut n = 3;
+    let mut pages = vec![];
+    for editing in [false, true] {
+        let state = "card:InstanceRef<{title:string;rename:Verb<{}>}>";
+        let page = owned_page(state, content, editing)
+            .replace("import {", "import {members,myRole,type Verb,");
+        let page = pattern(&mut owner, near, &page, n).await;
+        let bound = [("card", Value::Ref(note.1))];
+        let app = instance(&mut owner, near, &page, n + 1, &bound).await;
+        n += 2;
+        pages.push((editing, app, page));
+    }
+    let url = format!("ws://{}/ws", server.addr);
+    let grant = observations::read_grant(10, false);
+    let changes = [
+        ("reader", None),
+        ("sender", Some(SpaceVerb::Grant(person(2), Role::Sender))),
+        ("no role", Some(SpaceVerb::Revoke(person(2)))),
+    ];
+    let mut wrong = vec![];
+    for (role, change) in changes {
+        if let Some(change) = change {
+            commit(&mut owner, near, n, change).await;
+            n += 1;
+        }
+        let kind = socket::browser();
+        let (mut tab, _) = socket::open_with_reader(url.clone(), 2, kind, Some(&grant)).await;
+        for (editing, app, page) in &pages {
+            let view = page.views.active["entry#Page.[UI]"];
+            let reply = open_view(&mut tab, subscription(app.0, app.1, view)).await;
+            let list = if role == "reader" {
+                "the list"
+            } else {
+                "no list"
+            };
+            for expected in ["first", role, list] {
+                if !matches!(&reply, ServerMessage::First(first)
+                    if contains_value(&first.rows, text(expected)))
+                {
+                    wrong.push(format!(
+                        "{role}, editor {editing}: not {expected} but {reply:?}"
+                    ));
+                }
+            }
+        }
+        for (target, verb, admitted) in [
+            (note, "rename", role != "no role"),
+            (pages[0].1, "copy", false),
+        ] {
+            n += 1;
+            let event = unit_event(&mut owner, target, verb, n).await;
+            let reply = invoke(&mut tab, event).await;
+            let committed = matches!(reply.outcomes[0].kind, Outcome::Committed { .. });
+            if committed != admitted {
+                wrong.push(format!("{role}, {verb}: {:?}", reply.outcomes[0].kind));
+            }
+        }
+        n += 1;
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    server.stop().await;
+}
 
 /// An instance that passes on [`PASSED`] through an input that only the first
 /// person may read, or through a public one.
@@ -10279,7 +10573,7 @@ export const Page = pattern(({card}:PatternState<State>)=>({...card}));
 // input for the reader alone needs their own right to read the space.
 #[tokio::test]
 async fn a_private_input_passes_on_its_fields_to_a_reader_for_its_owner() {
-    let (_dir, server, mut owner, [near, ..]) = three_spaces().await;
+    let (dir, server, mut owner, [near, ..]) = three_spaces().await;
     let lock = pattern(&mut owner, near, PASSED, 1).await;
     let note = instance(&mut owner, near, &lock, 2, &[("title", text("first"))]).await;
     let private = passing_on(true);
@@ -10326,6 +10620,44 @@ async fn a_private_input_passes_on_its_fields_to_a_reader_for_its_owner() {
         ("nobody", Some(SpaceVerb::Revoke(person(2)))),
     ];
     let mut wrong = vec![];
+
+    // IDENT-17. A session is sent nothing above the bound that it states, also
+    // if it reads for the owner and its own person is a reader of the space.
+    let member = client_of(&server, dir.path(), 2).await;
+    for granted in [false, true] {
+        let limited = commonfabric_core_client::Credentials {
+            signer: key(2),
+            chain: vec![],
+            scope: Some(Scope {
+                reads: Some(vec![]),
+                ..Scope::ALL
+            }),
+            deployment: Some(key(99).did().clone()),
+        };
+        let reads_for =
+            granted.then(|| commonfabric_core_identity::ReadDelegation::decode(&grant).unwrap());
+        let mut limited = member
+            .open_further_session_with_grant(Arc::new(limited), reads_for)
+            .await
+            .unwrap();
+        for (name, wrapper, ..) in &wrappers {
+            let title = format!(
+                "cf://{}/{}/cfrow1:{}/title",
+                server.addr,
+                did(&near.0),
+                hex::encode(wrapper.1)
+            );
+            let title = commonfabric_core_client::parse_lenient(&title, None).unwrap();
+            let found = limited.resolve(&title).await;
+            if found.is_ok() {
+                wrong.push(format!(
+                    "an input for {name}, limited, granted {granted}: {found:?}"
+                ));
+            }
+        }
+    }
+    drop(member);
+
     for (role, change) in changes {
         let member = change.is_none();
         if let Some(change) = change {

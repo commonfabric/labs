@@ -315,11 +315,13 @@ impl Inputs {
                 } else {
                     let Some(&id) = self.defaulted.get(&input) else {
                         // A scalar binding to a collection slot would leave
-                        // the instance unreadable even for an empty array.
-                        if collection_type(plan, def).is_some() {
-                            return Err(invalid());
-                        }
-                        return Ok(false);
+                        // the instance unreadable. An empty list needs none: the
+                        // slot starts without rows.
+                        return match (collection_type(plan, def), value) {
+                            (None, _) => Ok(false),
+                            (Some(_), Value::Array(items)) if items.is_empty() => Ok(true),
+                            _ => Err(invalid()),
+                        };
                     };
                     self.derived.insert(input);
                     id
@@ -846,8 +848,13 @@ impl Reference {
         self.expiry.is_some_and(|t| t < time as i64)
     }
 
-    pub fn readable(&self, reader: &str, clearance: &Clearance, time: u64) -> bool {
-        !self.expired(time) && self.label(reader).is_some_and(|l| clearance.allows(&l))
+    pub fn readable(
+        &self,
+        reader: &str,
+        admits: impl Fn(&FactoredLabel) -> bool,
+        time: u64,
+    ) -> bool {
+        !self.expired(time) && self.label(reader).is_some_and(|l| admits(&l))
     }
 
     fn has_evidence(&self, reader: &str) -> bool {
@@ -1007,7 +1014,7 @@ pub(crate) fn apply_references(
 pub(crate) fn readable(
     binding: &Binding,
     labels: &LabelStore,
-    clearance: &commonfabric_core_kernel::Clearance,
+    admits: impl Fn(&FactoredLabel) -> bool,
 ) -> Option<()> {
     let class = match &binding.source {
         Source::Value(value) => value.label,
@@ -1015,9 +1022,7 @@ pub(crate) fn readable(
         Source::Verb(edge) => edge.target.label,
         _ => return None,
     };
-    clearance
-        .allows(labels.dictionary().resolve(labels.label(class)?).ok()?)
-        .then_some(())
+    admits(labels.dictionary().resolve(labels.label(class)?).ok()?).then_some(())
 }
 
 pub(super) fn bind_roles(
@@ -1217,7 +1222,7 @@ fn validate_target(
     let target = live
         .instance_plan(peer, instance, None)
         .ok_or(ReasonClass::NotFound)?;
-    if !peer.access(live).is_some_and(|r| r.can_read())
+    if !peer.direct_read(live).is_some_and(|r| r.can_read())
         || live
             .core
             .store()
@@ -1484,15 +1489,26 @@ pub(in crate::directory) fn rebind(
         client::session_key(instance, relation, 0).id,
         exec_core::install::space_state(&live.application.identity, owner, key.lineage, relation),
     ] {
-        if let Some(mut row) = live.core.store().read(|s| s.get(key, id.as_bytes()))? {
+        // The instance can run an earlier plan than the table of the row.
+        let own = &plan.relations[&relation];
+        let plans = &live.application.plans;
+        let (row, table) = live.core.store().read(|s| {
+            let table = super::layout::installed_plan(plans, s, key, own)?;
+            Ok((s.get(key, id.as_bytes())?, table))
+        })?;
+        let table = table.as_ref().map(|(_, plan)| &plan.relations[&relation]);
+        let table = table.unwrap_or(own);
+        if !table.fields.contains_key(&FieldId(field)) {
+            continue;
+        }
+        if let Some(mut row) = row {
             if row.owner != instance || row.partition != 0 {
                 return Err(invalid());
             }
             row.fields.insert(field, value.clone());
             row.field_labels.insert(field, label);
             let labels = LabelStore::open(live.core.store()).map_err(|_| invalid())?;
-            exec_core::index_classes(&mut row, &plan.relations[&relation], &labels)
-                .map_err(|_| invalid())?;
+            exec_core::index_classes(&mut row, table, &labels).map_err(|_| invalid())?;
             result.push((key, row));
         }
     }

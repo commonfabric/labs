@@ -201,12 +201,11 @@ impl Read<'_> {
     }
 
     fn check_existence(&self) -> HostResult<()> {
-        if !crate::describe::visible(
-            self.store,
-            self.actor.principal,
-            self.labels,
-            Id::from_bytes(self.policy.instance),
-        ) {
+        let instance = Id::from_bytes(self.policy.instance);
+        if !self
+            .roots
+            .sees(self.actor, self.store, self.labels, instance)
+        {
             return Err("Instance unavailable".into());
         }
         Ok(())
@@ -390,9 +389,9 @@ impl Read<'_> {
                 self.policy,
                 self.labels,
                 columns::Source::Store(self.store),
-                &|id| crate::describe::visible(self.store, self.actor.principal, self.labels, id),
+                &|id| self.roots.sees(self.actor, self.store, self.labels, id),
                 Some(demand),
-                0,
+                &Trail::new(self.policy.instance),
             )?;
         }
         if mode != ProjectionMode::Historical && !demand.deferred.is_empty() {
@@ -483,12 +482,13 @@ impl Read<'_> {
             .check_local(self.actor, self.labels, projection.classes.keys().copied())?;
         self.host.bind_local_roles(
             plan,
+            self.roots.access(self.actor),
             self.policy,
             self.session,
             projection,
             self.labels,
             columns::Source::Store(self.store),
-            |id| crate::describe::visible(self.store, self.actor.principal, self.labels, id),
+            |id| self.roots.sees(self.actor, self.store, self.labels, id),
         )?;
         projection.classes.insert(0, projection.dictionary.public());
         let mut saved = BTreeMap::new();
@@ -565,6 +565,7 @@ impl Read<'_> {
                 &|id| Ok(self.store.read(|s| s.external_instance(id))?),
                 &|wish| has_editor || demand.wishes.contains(&wish),
                 Some((&mut demand.targets_read, &mut demand.expiry)),
+                &Trail::new(self.policy.instance),
             )?;
             if !externals.is_empty() || demand.targets_read.len() > before_handles {
                 demand.cache.park();
@@ -593,6 +594,10 @@ impl Read<'_> {
                 let stored_collection = |relation| {
                     !projection.expired.contains(&relation)
                         && !self.policy.inputs.values().any(|f| f.relation == relation)
+                };
+                // An older instance can declare an index that the table lacks.
+                let has_indexes = |relation| {
+                    snapshot.has_indexes(key(plan, relation), &plan.relations[&relation])
                 };
                 // SQLite indexes describe the head. Rewound projections read
                 // their materialized relations in the private image.
@@ -717,7 +722,9 @@ impl Read<'_> {
                             && plan.relations[&relation].scope == Scope::PerSpace
                             && !self.host.has_instances(self.policy.instance)
                         {
-                            scoped = if plan.interface.index_reads.contains_key(&view.query) {
+                            scoped = if plan.interface.index_reads.contains_key(&view.query)
+                                && has_indexes(relation)
+                            {
                                 evaluator.with_instance_prefix(
                                     view.query,
                                     snapshot,
@@ -736,7 +743,8 @@ impl Read<'_> {
                                         ((projection.loaded.contains(&r)
                                             || projection.activated.contains(&r)
                                             || missing_inputs.contains(&r))
-                                            && stored_collection(r))
+                                            && stored_collection(r)
+                                            && has_indexes(r))
                                         .then(|| directory.collection_instance(r))
                                     },
                                 )
@@ -779,7 +787,7 @@ impl Read<'_> {
                             reader = &bounded;
                         }
                         let source = source
-                            .filter(|_| !restrict_index)
+                            .filter(|&relation| !restrict_index && has_indexes(relation))
                             .map(|relation| indexed::Source::Sqlite(snapshot, key(plan, relation)));
                         let access = source.map(|s| indexed::Access {
                             source: s,
@@ -816,7 +824,9 @@ impl Read<'_> {
                                 dictionary,
                             )?;
                         }
-                        if !demand.member_interfaces.is_empty() {
+                        // Where the server draws the parts, it finds the plan
+                        // of each instance and marks one that it cannot draw.
+                        if !demand.member_interfaces.is_empty() && !demand.project_children {
                             provider.resolve_handles(id, &mut packed);
                         }
                         Ok(packed)

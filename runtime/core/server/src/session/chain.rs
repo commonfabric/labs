@@ -747,11 +747,23 @@ impl Verified {
                 .contains(&(lineage, verb.to_owned()))
     }
 
-    /// Reserved owner metadata is private to the access principal.
+    /// Reserved owner metadata is private to the access principal. The same
+    /// test covers what that principal's home space governs, since a home's
+    /// owner is always one of its readers.
     pub(crate) fn owner_metadata(&self) -> bool {
         self.admits_label(&Label {
             confidentiality: vec![vec![Atom::User(self.authority.issuer.to_string())]],
             ..Default::default()
+        })
+    }
+
+    /// Whether the read delegation admits what the person's home governs.
+    pub(crate) fn admits_read_home(&self) -> bool {
+        self.read.as_ref().is_some_and(|(_, r)| {
+            r.scope
+                .reads
+                .as_ref()
+                .is_none_or(|bound| bound.contains(&r.reads_for_principal))
         })
     }
 
@@ -818,6 +830,7 @@ impl Verified {
     ) -> Result<bool, Closing> {
         self.live(time)?;
         if self.role(space, members).is_some_and(Role::can_read)
+            && self.admits_space(members)
             && self.admits_label(label)
             && admits(self.access_principal(), label)
         {
@@ -825,9 +838,53 @@ impl Verified {
         }
         Ok(self.reader(&space.digest()).is_some_and(|person| {
             role(person, members).is_some_and(Role::can_read)
+                && self.admits_read_space(members)
                 && self.admits_read_label(label)
                 && admits(person, label)
         }))
+    }
+
+    /// Whether the stated bound admits what the space governs: data written
+    /// with no label, which has no class for [`Self::admits_label`] to test
+    /// (D38, IDENT-17). Every release from a space makes both tests.
+    pub(crate) fn admits_space(&self, members: &SpaceRoles) -> bool {
+        self.admits_roles(|id| role(id, members))
+    }
+
+    /// The same for a space that need not be open, whose roles `role` knows.
+    pub(crate) fn admits_roles(&self, role: impl Fn(PrincipalId) -> Option<Role>) -> bool {
+        Self::bound_admits_space(&self.authority.scope, self.access_principal(), role)
+    }
+
+    /// The same test under the bound of a read delegation.
+    pub(crate) fn admits_read_space(&self, members: &SpaceRoles) -> bool {
+        self.admits_read_roles(|id| role(id, members))
+    }
+
+    /// The same for a space that need not be open, whose roles `role` knows.
+    pub(crate) fn admits_read_roles(&self, role: impl Fn(PrincipalId) -> Option<Role>) -> bool {
+        self.read.as_ref().is_some_and(|(_, r)| {
+            let person = PrincipalId(r.reads_for_principal.digest());
+            Self::bound_admits_space(&r.scope, person, role)
+        })
+    }
+
+    // The space's label is one clause: its readers, and the viewer, who can be
+    // a `sender` shown its own outcomes (SHARE-15). It flows to the bound when
+    // everyone reads the space, or when the bound names one of those principals.
+    fn bound_admits_space(
+        scope: &Scope,
+        viewer: PrincipalId,
+        role: impl Fn(PrincipalId) -> Option<Role>,
+    ) -> bool {
+        scope.reads.as_ref().is_none_or(|bound| {
+            // No key has this principal, so only an entry for everyone gives it a role.
+            role(PrincipalId([0; 32])).is_some_and(Role::can_read)
+                || bound.iter().any(|id| {
+                    let id = PrincipalId(id.digest());
+                    id == viewer || role(id).is_some_and(Role::can_read)
+                })
+        })
     }
 
     pub(crate) fn admits_label(&self, label: &Label) -> bool {

@@ -5,7 +5,7 @@ use crate::try_map;
 use std::collections::BTreeMap;
 use std::{cmp::Ordering, rc::Rc};
 
-use crate::runtime::{ExecutionOrigin, Limit, QueryCursor, QueryInputs, QueryOrder};
+use crate::runtime::{ExecutionOrigin, Limit, Positions, QueryCursor, QueryInputs, QueryOrder};
 use commonfabric_core_ir::{
     identity::{Cause, Derivation, Id, SpaceIdentity, mint},
     plan::*,
@@ -202,6 +202,7 @@ pub(super) fn evaluate(
         omitted_fuel: 0,
         row_bytes: 0,
         unavailable: Vec::new(),
+        positions: Default::default(),
     };
     let result = read.query(query, arguments);
     // VIEW-8 includes the first refusal and its observation. Check headroom
@@ -316,6 +317,7 @@ impl Evaluator<'_> {
             omitted_fuel: 0,
             row_bytes: 0,
             unavailable: Vec::new(),
+            positions: Default::default(),
         };
         let (params, _) = read.parameters(id, query, arguments).ok()?;
         read.window_prefix(id, &params)
@@ -354,6 +356,8 @@ struct Read<'a, 'b> {
     omitted_fuel: u64,
     row_bytes: usize,
     unavailable: Vec<Unavailable>,
+    /// The lists that the functions of this evaluation search for a row.
+    positions: Positions,
 }
 
 /// The state of a read before a shortcut that may be abandoned.
@@ -1513,11 +1517,17 @@ impl Read<'_, '_> {
                     let named;
                     let (handle, array, member) = match source {
                         ArraySource::Member(handle, interface, field, mark) => {
-                            let array = self
-                                .evaluator
-                                .world
+                            let world = self.evaluator.world;
+                            let slot = (*handle, *interface, Some(*field));
+                            let failed = || {
+                                // A list that failed is the reason that its rows have.
+                                let status = world.member_unavailable.get(&slot);
+                                status.filter(|status| status.failed())
+                            };
+                            let array = world
                                 .member_values
-                                .get(&(*handle, *interface, Some(*field)))
+                                .get(&slot)
+                                .or_else(failed)
                                 .ok_or(Refusal::Refused)?;
                             let mut value = array.clone();
                             value.label = self
@@ -1531,6 +1541,9 @@ impl Read<'_, '_> {
                         ArraySource::Capture(parent, value) => (*parent, value, false),
                     };
                     self.known(array)?;
+                    if array.failed() {
+                        return Err(Refusal::Refused);
+                    }
                     let declaration = &self.evaluator.plan.inputs[input];
                     if !self.meets_integrity(declaration.requires_integrity, array)? {
                         return Err(Refusal::Refused);
@@ -2287,11 +2300,30 @@ impl Read<'_, '_> {
         let mut fields = PlanTable::new();
         for (field, column) in &definition.fields {
             self.charge(1)?;
+            let stored = row.fields.get(field);
+            let place = FieldUse {
+                relation: key.relation,
+                field: *field,
+            };
+            if self.evaluator.isolated && cfc::lost(self.evaluator.plan(), place, stored) {
+                let slot = (key.relation, *field);
+                let label = self.evaluator.world.field_labels.get(&slot);
+                let mut label = label.ok_or(Refusal::Refused)?.clone();
+                if let Some(absence) = stored {
+                    let joined = self.labels.join_ids(&label, &absence.label);
+                    label = joined.map_err(|_| Refusal::Refused)?;
+                }
+                fields.insert(
+                    field.0,
+                    Datum::new(Value::Reason(UnavailableReason::Error), label),
+                );
+                continue;
+            }
             let value = cfc::project_field(
                 self.evaluator.world,
                 (key.relation, *field),
                 &column.ty,
-                row.fields.get(field),
+                stored,
                 self.labels,
             )?;
             let mut remaining = self.fuel.remaining();
@@ -2615,6 +2647,7 @@ impl Read<'_, '_> {
         mut inputs: QueryInputs,
     ) -> Result<(Datum, Option<FunctionId>), Refusal> {
         inputs.trace_reads = self.counts.observations.is_some();
+        inputs.positions = Some(self.positions.clone());
         let mut scoped;
         let evaluator = if self.unavailable.is_empty() {
             if self.evaluator.world.reasons.is_empty() {
@@ -3447,6 +3480,7 @@ impl Evaluator<'_> {
             omitted_fuel: 0,
             row_bytes: 0,
             unavailable: Vec::new(),
+            positions: Default::default(),
         }
     }
 

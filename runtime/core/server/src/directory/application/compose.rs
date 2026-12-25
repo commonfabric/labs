@@ -4,13 +4,16 @@
 use super::*;
 use crate::{
     exec_core::composition::{
-        Declaration, Exported, Frame, MemberSelection, Unreadable, transfer_export,
+        Declaration, Exported, Frame, MemberSelection, SpaceAccess, Unreadable, transfer_export,
     },
     http::PlanAssets,
 };
 use commonfabric_core_exec::{Reference, Value};
 
-use crate::directory::remote::{ExportImage, ImageKey, RemoteLookup, SourceCut};
+use crate::directory::{
+    remote::{ExportImage, ImageKey, RemoteLookup, SourceCut},
+    wave::MAX_DERIVATION_HOPS,
+};
 use crate::exec_core::composition::Unfit;
 use crate::exec_core::{
     Handles, PublishedSpaceHead, columns::flag_key, readable_field, wished_handles,
@@ -210,24 +213,15 @@ pub(in crate::directory) struct Observation {
 }
 
 impl Worker {
-    /// XSPACE-59. An edge back into a space on the current path, or one
-    /// past the hop limit, is unavailable at once. Its turn is held by a
-    /// caller of this read, so waiting for it would never end.
+    /// XSPACE-59. An edge back into a space on the current path is unavailable
+    /// at once. Its turn is held by a caller of this read, so waiting for it
+    /// would never end. [`Trail`] limits how long the path is.
     fn follows(&self, space: Space) -> bool {
-        let held = self.held.borrow();
-        let follows =
-            held.len() < super::super::wave::MAX_DERIVATION_HOPS && !held.contains(&space);
-        if follows {
-            self.height.set(self.height.get().max(1));
-        } else {
+        let follows = !self.held.borrow().contains(&space);
+        if !follows {
             self.cuts.borrow_mut().insert(space);
         }
         follows
-    }
-
-    /// Counts the edge to a provider that itself read `height` edges deep.
-    fn rise(&self, height: usize) {
-        self.height.set(self.height.get().max(height + 1));
     }
 
     /// Takes over the edges a provider's read could not follow. An edge back
@@ -383,8 +377,8 @@ struct PreparedExports {
     /// Spaces read through images. A new image reaches this reader, but the
     /// prepared fields answer no later read.
     remote: std::collections::BTreeSet<Space>,
-    /// The number of edges on the longest path the provider followed.
-    height: usize,
+    /// The most levels that the provider had open below its own.
+    levels: usize,
     #[cfg(test)]
     after_read: RefCell<Option<crate::protocol::EventMessage>>,
 }
@@ -399,13 +393,12 @@ impl PreparedExports {
         Some(())
     }
 
-    /// A prepared value that read a space on the current path, or that ends
-    /// past the hop limit from here, would answer an edge that a cold read
+    /// A prepared value that read a space on the current path, or that has more
+    /// levels than fit below `trail`, would answer an edge that a cold read
     /// cuts. Both must give the same result.
-    fn crosses(&self, worker: &Worker) -> bool {
+    fn crosses(&self, worker: &Worker, trail: &Trail) -> bool {
         let held = worker.held.borrow();
-        held.len() + self.height >= super::super::wave::MAX_DERIVATION_HOPS
-            || held.iter().any(|space| self.sources.contains_key(space))
+        !trail.holds(self.levels) || held.iter().any(|space| self.sources.contains_key(space))
     }
 
     fn current(&self, worker: &Worker) -> bool {
@@ -857,8 +850,11 @@ impl Live {
             }
             let worker = &self.application;
             if !worker.follows(address.space) {
-                return None;
+                return ended();
             }
+            let Some(trail) = &trail.leave(*address.instance.as_bytes()) else {
+                return ended();
+            };
             worker
                 .remote_dependencies
                 .borrow_mut()
@@ -871,15 +867,25 @@ impl Live {
                 interface,
             );
             let directory = worker.directory.upgrade()?;
-            let elsewhere = directory.elsewhere(address.space);
             // The files of a space that left can still be open here.
-            if !elsewhere
-                && let Some(source) = worker.foreign.borrow().get(&key)
+            if directory.elsewhere(address.space) {
+                return self.project_remote(
+                    &directory,
+                    peer,
+                    host,
+                    reader,
+                    (handle, interface, known),
+                    address,
+                    labels,
+                    trail,
+                );
+            }
+            if let Some(source) = worker.foreign.borrow().get(&key)
                 && let Some(head) = directory.heads.get(address.space)
                 && source.current(Some(&head))
                 && source.exports.as_ref().is_none_or(|exports| {
                     !exports.dependencies_only
-                        && !exports.crosses(worker)
+                        && !exports.crosses(worker, trail)
                         && exports.current(worker)
                 })
                 && (!reader.reads_space_members() || source.members.is_some())
@@ -888,16 +894,20 @@ impl Live {
                 if !peer.active() || peer.verified.live(now()).is_err() {
                     return None;
                 }
-                let role = head
-                    .roles
-                    .role(peer.session.principal)?
-                    .min(peer.verified.cap());
-                if !role.can_read() {
+                let role = |person| head.roles.role(person);
+                let own = peer.own_role(role);
+                let access = if peer.shares(&source.audience, host.session.clearance()) {
+                    peer.access_by(&address.space, role)
+                } else {
+                    SpaceAccess::new(own, false)
+                };
+                let Some(access) = access else {
+                    own?;
                     host.world
                         .project_sender(handle, &did(&peer.session.principal.0), labels)
                         .ok()?;
                     return None;
-                }
+                };
                 let audience = labels.intern(source.audience.clone()).ok()?;
                 *known = audience.clone();
 
@@ -907,11 +917,11 @@ impl Live {
                     interface,
                     audience: audience.clone(),
                     path: Label::default(),
-                    role,
+                    access,
                 };
                 if let Some(exports) = &source.exports {
                     exports.record_sources(worker, address.space)?;
-                    worker.rise(exports.height);
+                    trail.reach(exports.levels);
                     #[cfg(test)]
                     if let Some(write) = exports.after_read.take() {
                         advance_source(worker, peer, write).unwrap();
@@ -969,17 +979,6 @@ impl Live {
                 }
                 return Some(Ok(source.expiry));
             }
-            if elsewhere {
-                return self.project_remote(
-                    &directory,
-                    peer,
-                    host,
-                    reader,
-                    (handle, interface, known),
-                    address,
-                    labels,
-                );
-            }
             let remote = self.acquire_source(address.space)?;
             let live = remote.slot.live.as_deref()?;
             let result = self.project_provider(
@@ -996,8 +995,16 @@ impl Live {
             self.observe(address.space)?;
             result
         } else {
+            let instance = *edge.0.as_bytes();
+            let Some(trail) = trail.enter(instance) else {
+                // The reason tells that the instance exists, as a value would.
+                if let Some(target) = self.instance_plan(peer, instance, None) {
+                    *edge.2 = labels.intern(target.existence.clone()).ok()?;
+                }
+                return ended();
+            };
             let context = (labels, dependencies);
-            self.project_provider(peer, host, reader, edge, None, context, trail)
+            self.project_provider(peer, host, reader, edge, None, context, &trail)
         }
     }
 
@@ -1024,8 +1031,10 @@ impl Live {
         if !peer.verified.covers(&target.space) || target.space == self.core.space_id() {
             return Err(NotFound);
         }
-        let key =
-            ImageKey::new(peer, target, reader, interface, self.remote_path()).ok_or(NotFound)?;
+        // A page that shows the instance itself reads the same image.
+        let path = self.remote_path();
+        let above = path.len();
+        let key = ImageKey::new(peer, target, reader, interface, path, above).ok_or(NotFound)?;
         let mut remote = worker.remote.borrow_mut();
         match remote.read(directory.remote.as_ref(), &key) {
             RemoteLookup::Ready(image)
@@ -1081,7 +1090,7 @@ impl Live {
             handle,
             (
                 viewer.as_str().into(),
-                commonfabric_core_store::schema::Role::Reader,
+                Some(commonfabric_core_store::schema::Role::Reader),
                 audience,
             ),
         );
@@ -1102,6 +1111,7 @@ impl Live {
         (handle, interface, known): (Id, InterfaceId, &mut commonfabric_core_kernel::TimedLabel),
         address: commonfabric_core_store::instances::ExternalInstance,
         labels: &mut LabelDictionary,
+        trail: &Trail,
     ) -> Option<HostResult<ProviderExpiry>> {
         let worker = &self.application;
         if !worker.remote.borrow().display {
@@ -1109,7 +1119,8 @@ impl Live {
             host.world.withheld.instance(handle, address.space);
             return Some(Ok(ProviderExpiry(None)));
         }
-        let key = ImageKey::new(peer, address, reader, interface, self.remote_path())?;
+        let path = self.remote_path();
+        let key = ImageKey::new(peer, address, reader, interface, path, trail.outer())?;
         let lookup = worker
             .remote
             .borrow_mut()
@@ -1117,15 +1128,12 @@ impl Live {
         let RemoteLookup::Ready(image) = lookup else {
             return None;
         };
-        // XSPACE-59. The provider followed these edges without knowing the
-        // path that leads to it from here.
+        // The provider ended at the levels that were left for it (XSPACE-59). Its
+        // image takes no stack here.
+        trail.reach(image.levels);
         {
             let held = worker.held.borrow();
             let mut cuts = worker.cuts.borrow_mut();
-            if held.len() + image.hops >= super::super::wave::MAX_DERIVATION_HOPS {
-                cuts.insert(address.space);
-                return None;
-            }
             let own = self.core.space_id();
             let mut cycles = image
                 .sources
@@ -1135,10 +1143,9 @@ impl Live {
                 .peekable();
             if cycles.peek().is_some() {
                 cuts.extend(cycles);
-                return None;
+                return ended();
             }
         }
-        worker.rise(image.hops);
         worker.record_image(address.space, &image)?;
         let projected = image.project(
             peer,
@@ -1224,9 +1231,10 @@ impl Live {
         }
         // The role does not depend on the inputs that lead to the fields.
         let viewer = did(&peer.session.principal.0).as_str().into();
-        world
-            .instance_roles
-            .insert(site.handle, (viewer, site.role, site.audience.clone()));
+        world.instance_roles.insert(
+            site.handle,
+            (viewer, site.access.role(), site.audience.clone()),
+        );
         let mut expiry = ProviderExpiry(None);
         for (owner, (installed, path, fields)) in owners {
             wrapper.2.insert(owner);
@@ -1236,8 +1244,19 @@ impl Live {
             let (frame, source) = if owner == instance {
                 (wrapper.0, &mut *wrapper.1)
             } else {
+                let Some(trail) = trail.enter(owner) else {
+                    let reference = (site.handle, site.interface);
+                    let audience = passed_on(labels, &site.audience, path).ok()?;
+                    unavailable_members(
+                        world,
+                        reference,
+                        &fields,
+                        &audience,
+                        UnavailableReason::Error,
+                    );
+                    continue;
+                };
                 let labels = &mut LabelDictionary::new();
-                let trail = trail.enter(owner)?;
                 nested = self
                     .execution()
                     .composed(peer, &installed, true, labels, &trail)?;
@@ -1252,7 +1271,7 @@ impl Live {
                     selected: Some(fields),
                     handle: site.handle,
                     interface: site.interface,
-                    role: site.role,
+                    access: site.access,
                     audience: site.audience.clone(),
                     path,
                 },
@@ -1281,7 +1300,8 @@ impl Live {
         Some(Ok(expiry))
     }
 
-    /// Projects one external instance from this space into a SpaceEngine world.
+    /// Projects one external instance from this space, the last of `trail`, into
+    /// a SpaceEngine world.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::directory) fn project_external_handle(
         &self,
@@ -1292,18 +1312,19 @@ impl Live {
         edge: (Id, InterfaceId, &mut commonfabric_core_kernel::TimedLabel),
         address: commonfabric_core_store::instances::ExternalInstance,
         labels: &mut LabelDictionary,
+        trail: &Trail,
     ) -> Option<HostResult<ProviderExpiry>> {
         let (handle, interface, known) = edge;
-        let role = peer.access(self)?;
-        if !role.can_read() {
+        let readers = super::super::views::members_label(self);
+        let Some(access) = peer.access_for(self, &readers, session.clearance()) else {
+            peer.direct_read(self)?;
             if peer.verified.live(now()).is_ok() {
                 world
                     .project_sender(handle, &did(&peer.session.principal.0), labels)
                     .ok()?;
             }
             return None;
-        }
-        let readers = super::super::views::members_label(self);
+        };
         if readers.confidentiality.iter().any(Vec::is_empty) {
             return None;
         }
@@ -1329,8 +1350,7 @@ impl Live {
             &mut LabelDictionary::new(),
             None,
         )?;
-        let trail = Trail::new(*address.instance.as_bytes());
-        let Some(mut nested) = self.compose_projection(peer, &target, true, current, &trail) else {
+        let Some(mut nested) = self.compose_projection(peer, &target, true, current, trail) else {
             return Some(Err("Provider composition failed".into()));
         };
         let frame = nested.frame(target.hash)?;
@@ -1340,7 +1360,7 @@ impl Live {
             interface,
             audience: audience.clone(),
             path: Label::default(),
-            role,
+            access,
         };
         let mut expiry = nested.provider_expiry;
         if target.plan.interface.delegate.is_some() {
@@ -1353,7 +1373,7 @@ impl Live {
                 world,
                 session,
                 labels,
-                &trail,
+                trail,
             )? {
                 Ok(inherited) => expiry.include(inherited),
                 Err(error) => return Some(Err(error)),
@@ -1386,6 +1406,7 @@ impl Live {
         Some(Ok(expiry))
     }
 
+    /// Projects the last instance of `trail` into the world of its reader.
     #[allow(clippy::too_many_arguments)]
     fn project_provider(
         &self,
@@ -1402,19 +1423,23 @@ impl Live {
             Some((live, address)) => (live, address.instance, Some(address)),
             None => (self, handle, None),
         };
-        let role = peer.access(live)?;
-        if !role.can_read() {
+        let readers = external.map(|_| super::super::views::members_label(live));
+        let access = match &readers {
+            Some(readers) => peer.access_for(live, readers, host.session.clearance()),
+            None => peer.space_access(live),
+        };
+        let Some(access) = access else {
+            peer.direct_read(live)?;
             if external.is_some() && peer.verified.live(now()).is_ok() {
                 host.world
                     .project_sender(handle, &did(&peer.session.principal.0), labels)
                     .ok()?;
             }
             return None;
-        }
+        };
         // SPACE-10 is implicit only inside the source. Guard availability
         // before checking the instance, including absent optional exports.
-        let mut audience = if external.is_some() {
-            let readers = super::super::views::members_label(live);
+        let mut audience = if let Some(readers) = readers {
             if readers.confidentiality.iter().any(Vec::is_empty) {
                 return None;
             }
@@ -1439,11 +1464,6 @@ impl Live {
         if target.plan.interface.delegate.is_none() && !reader.accepts_slot(interface, &pd.plan) {
             return Some(Err(Unfit::new(reader, &pd.plan).into()));
         }
-        let trail = if external.is_some() {
-            trail.leave(*id.as_bytes())?
-        } else {
-            trail.enter(*id.as_bytes())?
-        };
         let mut cacheable = true;
         let mut exports = PreparedExports::default();
         if external.is_some()
@@ -1478,20 +1498,18 @@ impl Live {
             // Isolate this composition's reads from the provider's own events.
             let previous = live.application.observed.take();
             let cuts = live.application.cuts.take();
-            let height = live.application.height.take();
-            let (projection, attempt) = {
+            let ((projection, attempt), levels) = trail.levels_of(|| {
                 let loan =
                     SourceLoan::new(&self.application, self.core.space_id(), &live.application);
-                let projection = live.compose_projection(peer, &target, true, current, &trail);
+                let projection = live.compose_projection(peer, &target, true, current, trail);
                 exports.remote = loan.touched();
                 (projection, loan.attempt())
-            };
+            });
+            exports.levels = levels;
             let cuts = live.application.cuts.replace(cuts);
             cacheable &= !self.application.absorb_cuts(self.core.space_id(), cuts);
-            // Another path can read what this one had no count left for.
-            cacheable &= !trail.full();
-            exports.height = live.application.height.replace(height);
-            self.application.rise(exports.height);
+            // Another read can reach what this one left out.
+            cacheable &= !trail.full() && trail.holds(exports.levels);
             exports.sources = live.application.observed.replace(previous);
             if self.blocked_by(address.space, &attempt) {
                 return None;
@@ -1504,7 +1522,7 @@ impl Live {
         } else {
             let labels = &mut LabelDictionary::new();
             live.execution()
-                .composed(peer, &target, true, labels, &trail)?
+                .composed(peer, &target, true, labels, trail)?
         };
         let frame = nested.frame(target.hash)?;
         let members = if external.is_some() && reader.reads_space_members() {
@@ -1534,7 +1552,7 @@ impl Live {
             interface,
             audience: audience.clone(),
             path: Label::default(),
-            role,
+            access,
         };
         if spread && external.is_none() {
             let result = live.project_inherited(
@@ -1546,7 +1564,7 @@ impl Live {
                 &mut host.world,
                 &host.session,
                 labels,
-                &trail,
+                trail,
             )?;
             match result {
                 Ok(expiry) => nested.provider_expiry.include(expiry),
@@ -1555,7 +1573,6 @@ impl Live {
         } else if spread {
             let previous = live.application.observed.take();
             let cuts = live.application.cuts.take();
-            let height = live.application.height.take();
             let (result, attempt) = {
                 let loan =
                     SourceLoan::new(&self.application, self.core.space_id(), &live.application);
@@ -1568,15 +1585,13 @@ impl Live {
                     &mut host.world,
                     &host.session,
                     labels,
-                    &trail,
+                    trail,
                 );
                 exports.remote.append(&mut loan.touched());
                 (inherited, loan.attempt())
             };
             let cuts = live.application.cuts.replace(cuts);
             self.application.absorb_cuts(self.core.space_id(), cuts);
-            exports.height = exports.height.max(live.application.height.replace(height));
-            self.application.rise(exports.height);
             exports.dependencies_only = true;
             exports
                 .sources
@@ -1712,16 +1727,34 @@ impl Live {
 /// it, a few instances that all refer to each other have many paths.
 const MAX_INDIRECT: usize = 16_384;
 
-/// The levels from the root of a page to the instance being read or drawn. An
-/// application is on the level below its page and belongs to the same instance.
+/// The levels from a page or an event down to the instance being read or drawn.
+/// An application of a sub-pattern repeats its instance.
+///
+/// Every level needs a part of the stack of the thread that evaluates
+/// ([`EVALUATION_STACK_BYTES`](crate::launch::EVALUATION_STACK_BYTES)). XSPACE-59
+/// ends a trail at [`MAX_DERIVATION_HOPS`] levels below its page. A level counts
+/// the same whether an instance is drawn or read, here or in another space.
 #[derive(Clone)]
 pub(crate) struct Trail {
+    /// The levels since the last start, for the instances that close a cycle.
     levels: Vec<[u8; 32]>,
+    /// The levels of the windows and spaces around these.
+    above: usize,
     /// Whether it came here from another space.
     crossed: bool,
-    indirect: std::rc::Rc<std::cell::Cell<usize>>,
     /// What the instances of this space have read of its root.
     pub(super) root: root::Readings,
+    used: std::rc::Rc<Used>,
+}
+
+/// What all paths of one read share.
+#[derive(Default)]
+struct Used {
+    /// The instances reached through another instance.
+    indirect: std::cell::Cell<usize>,
+    /// The most levels that were open, and one more where an instance was left
+    /// out because none was free.
+    levels: std::cell::Cell<usize>,
 }
 
 impl Trail {
@@ -1730,31 +1763,88 @@ impl Trail {
     pub fn outside() -> Self {
         Self {
             levels: vec![],
+            above: 0,
             crossed: false,
-            indirect: Default::default(),
             root: Default::default(),
+            used: Default::default(),
+        }
+    }
+
+    /// Starts outside every instance, below this trail.
+    pub fn apart(&self) -> Self {
+        Self {
+            levels: vec![],
+            above: self.total(),
+            crossed: false,
+            root: self.root.clone(),
+            used: self.used.clone(),
         }
     }
 
     pub fn new(root: [u8; 32]) -> Self {
         Self {
             levels: vec![root],
-            crossed: false,
-            indirect: Default::default(),
-            root: Default::default(),
+            ..Self::outside()
         }
     }
 
-    /// Starts at `instance`, as on its own page, and counts with this trail.
+    /// Starts at `instance` for a reader on another server, which has `above`
+    /// levels open.
+    pub fn under(above: usize, instance: [u8; 32]) -> Self {
+        Self {
+            above,
+            ..Self::new(instance)
+        }
+    }
+
+    /// Starts at `instance`, the last of this trail, as on its own page.
     pub fn restart(&self, instance: [u8; 32]) -> Self {
         Self {
             levels: vec![instance],
+            above: self.above + self.depth(),
             crossed: false,
-            indirect: self.indirect.clone(),
             root: self.root.clone(),
+            used: self.used.clone(),
         }
     }
 
+    /// The levels that are open.
+    fn total(&self) -> usize {
+        self.above + self.levels.len()
+    }
+
+    /// The levels that are open above the last one.
+    pub fn outer(&self) -> usize {
+        self.total().saturating_sub(1)
+    }
+
+    /// How many more levels fit.
+    pub fn room(&self) -> usize {
+        (1 + MAX_DERIVATION_HOPS).saturating_sub(self.total())
+    }
+
+    /// Whether `below` more levels fit.
+    pub fn holds(&self, below: usize) -> bool {
+        below <= self.room()
+    }
+
+    /// Records that `below` more levels were open.
+    pub fn reach(&self, below: usize) {
+        let levels = &self.used.levels;
+        levels.set(levels.get().max(self.total() + below));
+    }
+
+    /// Runs `read`, and returns with its result how many levels it opened.
+    pub fn levels_of<T>(&self, read: impl FnOnce() -> T) -> (T, usize) {
+        let before = self.used.levels.replace(self.total());
+        let result = read();
+        let below = self.used.levels.get() - self.total();
+        self.used.levels.set(before);
+        self.reach(below);
+        (result, below)
+    }
+
+    /// The levels below the last start.
     pub fn depth(&self) -> usize {
         self.levels.len().saturating_sub(1)
     }
@@ -1769,31 +1859,38 @@ impl Trail {
         self.below(instance)
     }
 
-    /// Goes to an instance of another space, where the levels start again.
-    /// [`Worker::follows`] ends a cycle of spaces.
-    fn leave(&self, instance: [u8; 32]) -> Option<Self> {
+    /// Goes to an instance of another space, where the same identifier names
+    /// another instance. [`Worker::follows`] ends a cycle of spaces.
+    pub fn leave(&self, instance: [u8; 32]) -> Option<Self> {
         self.count()?;
-        Some(Self {
+        self.fits().then(|| Self {
+            levels: vec![instance],
             crossed: true,
             root: Default::default(),
-            ..self.restart(instance)
+            ..self.apart()
         })
     }
 
     fn count(&self) -> Option<()> {
         if self.crossed || self.depth() > 0 {
-            let count = self.indirect.get();
+            let count = self.used.indirect.get();
             if count >= MAX_INDIRECT {
                 return None;
             }
-            self.indirect.set(count + 1);
+            self.used.indirect.set(count + 1);
         }
         Some(())
     }
 
+    /// Whether there is room for one more level.
+    fn fits(&self) -> bool {
+        self.reach(1);
+        self.holds(1)
+    }
+
     /// Whether the count can have left an instance out.
     fn full(&self) -> bool {
-        self.indirect.get() >= MAX_INDIRECT
+        self.used.indirect.get() >= MAX_INDIRECT
     }
 
     /// Goes to an application of the same instance.
@@ -1802,7 +1899,7 @@ impl Trail {
     }
 
     fn below(&self, instance: [u8; 32]) -> Option<Self> {
-        if self.depth() + 1 >= 12 {
+        if !self.fits() {
             return None;
         }
         let mut next = self.clone();
@@ -1843,7 +1940,7 @@ impl Execution<'_> {
 }
 
 #[test]
-fn a_trail_ends_at_a_cycle_at_twelve_levels_and_at_its_count() {
+fn a_trail_ends_at_a_cycle_at_its_levels_and_at_its_count() {
     let trail = Trail::new([0; 32]);
     assert!(trail.enter([0; 32]).is_none());
     let next = trail.enter([1; 32]).unwrap();
@@ -1851,14 +1948,17 @@ fn a_trail_ends_at_a_cycle_at_twelve_levels_and_at_its_count() {
     assert!(next.application().unwrap().enter([1; 32]).is_none());
 
     let mut deep = trail.clone();
-    for level in 1..12 {
+    for level in 1..=MAX_DERIVATION_HOPS as u8 {
+        assert!(deep.holds(1));
         deep = deep.enter([level; 32]).unwrap();
     }
-    assert!(deep.enter([12; 32]).is_none());
+    assert!(!deep.holds(1));
+    assert!(deep.enter([99; 32]).is_none());
     assert!(deep.application().is_none());
+    assert!(deep.leave([99; 32]).is_none());
 
     // Instances that the page itself refers to are not counted.
-    trail.indirect.set(MAX_INDIRECT - 1);
+    trail.used.indirect.set(MAX_INDIRECT - 1);
     assert!(next.enter([2; 32]).is_some());
     assert!(next.enter([2; 32]).is_none());
     assert!(next.restart([2; 32]).enter([3; 32]).is_some());
@@ -1875,12 +1975,110 @@ fn a_trail_starts_outside_and_counts_on_in_another_space() {
     let away = page.enter([1; 32]).unwrap().leave([2; 32]).unwrap();
     assert_eq!(away.depth(), 0);
     assert!(away.enter([2; 32]).is_none());
-    away.indirect.set(MAX_INDIRECT - 1);
+    away.used.indirect.set(MAX_INDIRECT - 1);
     assert!(!away.full());
     assert!(away.enter([1; 32]).is_some());
     assert!(away.full());
     assert!(away.enter([1; 32]).is_none());
     assert!(away.leave([3; 32]).is_none());
+
+    // A part of the page starts outside again, with the same count.
+    let part = away.apart().enter([0; 32]).unwrap();
+    assert!(part.enter([1; 32]).unwrap().enter([2; 32]).is_none());
+}
+
+#[test]
+fn a_trail_counts_a_window_and_a_space_as_any_other_level() {
+    let read = Trail::new([0; 32]).enter([1; 32]).unwrap();
+    assert_eq!(read.total(), 2);
+    assert_eq!(read.restart([1; 32]).total(), 2);
+    assert_eq!(read.application().unwrap().total(), 3);
+    assert_eq!(read.leave([0; 32]).unwrap().total(), 3);
+    assert_eq!(read.apart().enter([0; 32]).unwrap().total(), 3);
+    assert_eq!(Trail::under(2, [0; 32]).total(), 3);
+
+    let steps: [fn(&Trail, u8) -> Option<Trail>; 4] = [
+        |trail, id| trail.enter([id; 32]),
+        |trail, id| Some(trail.enter([id; 32])?.restart([id; 32])),
+        |trail, id| trail.leave([id; 32]),
+        |trail, _| trail.application(),
+    ];
+    for step in steps {
+        let mut trail = Trail::new([0; 32]);
+        for id in 1..=MAX_DERIVATION_HOPS as u8 {
+            trail = step(&trail, id).unwrap();
+        }
+        assert!(step(&trail, 99).is_none());
+    }
+}
+
+#[test]
+fn a_read_reports_the_levels_that_it_opened() {
+    let page = Trail::new([0; 32]);
+    let open = |trail: &Trail, id| trail.leave([id; 32]).unwrap();
+    let ((), below) = page.levels_of(|| {
+        let ((), below) = open(&page, 1).levels_of(|| {});
+        assert_eq!(below, 0);
+        open(&open(&page, 2), 3);
+    });
+    assert_eq!(below, 2);
+    assert!(page.holds(below));
+
+    // One more level says that an instance was left out.
+    let last = Trail::under(MAX_DERIVATION_HOPS, [0; 32]);
+    assert_eq!(last.levels_of(|| last.enter([1; 32]).is_none()), (true, 1));
+    assert!(!last.holds(1));
+}
+
+/// Why a reader gets no value of a member. `Error` also tells it from a member that
+/// its reader may not have.
+fn absent(
+    label: commonfabric_core_kernel::TimedLabel,
+    reason: UnavailableReason,
+) -> commonfabric_core_exec::Datum {
+    let status = match reason {
+        UnavailableReason::Syncing | UnavailableReason::Error => Value::Reason(reason),
+        _ => Value::Bool(true),
+    };
+    commonfabric_core_exec::Datum::new(status, label)
+}
+
+/// Makes one member unavailable to its reader.
+pub(crate) fn unavailable_member(
+    world: &mut World,
+    slot: (
+        Id,
+        InterfaceId,
+        Option<commonfabric_core_ir::plan::ExportFieldId>,
+    ),
+    label: commonfabric_core_kernel::TimedLabel,
+    reason: UnavailableReason,
+) {
+    world.member_values.remove(&slot);
+    world.plain_members.remove(&slot);
+    world.member_unavailable.insert(slot, absent(label, reason));
+}
+
+/// Makes the fields and queries unavailable that a reference takes from an
+/// instance that declares them. The other members of the reference stay.
+pub(crate) fn unavailable_members(
+    world: &mut World,
+    (id, interface): (Id, InterfaceId),
+    selected: &MemberSelection,
+    label: &commonfabric_core_kernel::TimedLabel,
+    reason: UnavailableReason,
+) {
+    for &field in &selected.fields {
+        unavailable_member(world, (id, interface, Some(field)), label.clone(), reason);
+    }
+    if selected.queries.is_empty() {
+        return;
+    }
+    let sources = world.member_queries.entry((id, interface)).or_default();
+    for &query in &selected.queries {
+        let member = commonfabric_core_exec::eval::member::Member::Method(query);
+        sources.insert(member, Err(absent(label.clone(), reason)));
+    }
 }
 
 /// Adds the label of the inputs that led to an instance to the label that its
@@ -1902,11 +2100,6 @@ pub(crate) fn unavailable_instance(
     audience: commonfabric_core_kernel::TimedLabel,
     reason: UnavailableReason,
 ) {
-    let missing = match reason {
-        UnavailableReason::Syncing | UnavailableReason::Error => Value::Reason(reason),
-        _ => Value::Bool(true),
-    };
-    let missing = commonfabric_core_exec::Datum::new(missing, audience);
     world.member_queries.remove(&(id, interface));
     world.member_arrays.retain(|_, source| !matches!(source, commonfabric_core_exec::runtime::ArraySource::Member(handle, contract, ..) if (*handle, *contract) == (id,interface)));
     for export in std::iter::once(None).chain(
@@ -1916,11 +2109,26 @@ pub(crate) fn unavailable_instance(
             .copied()
             .map(Some),
     ) {
-        let slot = (id, interface, export);
-        world.member_values.remove(&slot);
-        world.plain_members.remove(&slot);
-        world.member_unavailable.insert(slot, missing.clone());
+        unavailable_member(world, (id, interface, export), audience.clone(), reason);
     }
+}
+
+/// Says that a trail ends before an instance (XSPACE-59). The instance has the
+/// reason `Error`, as any other computation that cannot finish. `Refused` would
+/// say that its reader may not have it.
+#[derive(Debug)]
+pub(in crate::directory) struct Ended;
+
+impl std::fmt::Display for Ended {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("A reference closes a cycle or goes too deep")
+    }
+}
+
+impl std::error::Error for Ended {}
+
+fn ended<T>() -> Option<HostResult<T>> {
+    Some(Err(Ended.into()))
 }
 
 impl Live {
@@ -1934,6 +2142,7 @@ impl Live {
     ) -> Result<T, UnavailableReason> {
         match projected {
             Some(Ok(value)) => return Ok(value),
+            Some(Err(error)) if error.is::<Ended>() => return Err(UnavailableReason::Error),
             Some(Err(error)) => {
                 if let Some(unfit) = error.downcast_ref() {
                     crate::exec_core::diagnostics::unfit(unfit);
@@ -2001,6 +2210,7 @@ impl Live {
                             audience,
                             reason,
                         );
+                        self.withhold_busy(&mut host.world, id, external);
                     }
                 }
             }
@@ -2009,7 +2219,7 @@ impl Live {
     }
 
     /// Why an instance that a view could not project has no values.
-    fn absence(
+    pub(super) fn absence(
         &self,
         external: Option<commonfabric_core_store::instances::ExternalInstance>,
     ) -> UnavailableReason {
@@ -2020,6 +2230,29 @@ impl Live {
         let busy = self.application.busy_sources.borrow();
         let remote = self.application.remote.borrow();
         remote.absence(&directory, &target, &busy)
+    }
+
+    /// Withholds an instance that could not be loaded from a request to a service
+    /// if that can be because a space is in use. For an instance of this space it
+    /// is one that the instance reads.
+    fn withhold_busy(
+        &self,
+        world: &mut World,
+        id: Id,
+        external: Option<commonfabric_core_store::instances::ExternalInstance>,
+    ) {
+        let worker = &self.application;
+        if !worker.remote.borrow().request {
+            return;
+        }
+        let busy = worker.busy_sources.borrow();
+        let space = match external {
+            Some(address) => busy.get(&address.space),
+            None => busy.first(),
+        };
+        if let Some(&space) = space {
+            world.withheld.instance(id, space);
+        }
     }
 
     /// Reads what `current` takes from the root of the space and from the
@@ -2160,6 +2393,7 @@ impl Live {
                         Err(reason) => {
                             let world = &mut host.world;
                             unavailable_instance(world, &d.plan, id, interface, audience, reason);
+                            self.withhold_busy(&mut host.world, id, external);
                         }
                     }
                     current.home_inputs.extend(
@@ -2191,7 +2425,7 @@ impl Live {
                     id,
                     (
                         current.session.principal.as_str().into(),
-                        current.policy.viewer_role?,
+                        current.policy.viewer_role,
                         existence.clone(),
                     ),
                 );
@@ -2238,6 +2472,7 @@ impl Live {
                     let reason = UnavailableReason::Error;
                     let known = existence.clone();
                     unavailable_instance(&mut host.world, &d.plan, id, interface, known, reason);
+                    self.withhold_busy(&mut host.world, id, None);
                     program
                         .external_arguments(id, interface, &mut current.labels, &mut host.world)
                         .ok()?;
@@ -2340,15 +2575,17 @@ impl Live {
                                 execution.composed(peer, &installed, true, labels, &trail)
                             });
                             let Some(mut projection) = projection else {
+                                let reference = (id, interface);
                                 let reason = UnavailableReason::Error;
-                                let world = &mut host.world;
-                                let known = audience.clone();
-                                unavailable_instance(world, &d.plan, id, interface, known, reason);
-                                let labels = &mut current.labels;
-                                program
-                                    .external_arguments(id, interface, labels, world)
-                                    .ok()?;
-                                continue 'edges;
+                                unavailable_members(
+                                    &mut host.world,
+                                    reference,
+                                    &fields,
+                                    &audience,
+                                    reason,
+                                );
+                                self.withhold_busy(&mut host.world, id, None);
+                                continue;
                             };
                             extra = projection.frame(installed.hash)?;
                             current.labels = projection.labels;
@@ -2399,7 +2636,7 @@ impl Live {
                                 interface,
                                 audience: existence.clone(),
                                 path,
-                                role: peer.access(self)?,
+                                access: peer.space_access(self)?,
                             },
                             &declaration,
                             || selected.query_plan(None),
@@ -2445,7 +2682,7 @@ impl Live {
                         );
                     }
                     if current.historical.is_some() && installed.plan.reads_membership() {
-                        host.world.instance_roles.get_mut(&id)?.1 = current.policy.viewer_role?;
+                        host.world.instance_roles.get_mut(&id)?.1 = current.policy.viewer_role;
                     }
                     continue;
                 }
@@ -2463,7 +2700,7 @@ impl Live {
                         interface,
                         audience: existence.clone(),
                         path: Label::default(),
-                        role: peer.access(self)?,
+                        access: peer.space_access(self)?,
                     };
                     frame
                         .project_reference(
@@ -2481,7 +2718,7 @@ impl Live {
                     // project_reference installs the role it checked for access.
                     // Only the audit projection needs the earlier display role.
                     if current.historical.is_some() && installed.plan.reads_membership() {
-                        host.world.instance_roles.get_mut(&id)?.1 = current.policy.viewer_role?;
+                        host.world.instance_roles.get_mut(&id)?.1 = current.policy.viewer_role;
                     }
                     continue;
                 }
@@ -2497,7 +2734,10 @@ impl Live {
                                     interface,
                                     audience: existence.clone(),
                                     path: Label::default(),
-                                    role: current.policy.viewer_role?,
+                                    access: SpaceAccess::new(
+                                        current.policy.viewer_role,
+                                        peer.reader(self).is_some(),
+                                    )?,
                                 },
                                 &provider,
                                 &frame,
@@ -3556,15 +3796,24 @@ pub(super) fn model_registry(
         fn accepts(&self, bytes: &[u8]) -> bool {
             bytes.starts_with(br#"{"prompt":"Note"#)
         }
-        fn send(&mut self, _: Delivery<'_>) -> Reply {
+        fn send(&mut self, request: Delivery<'_>) -> Reply {
             self.0 += 1;
-            let text = if self.0 == 1 { "done" } else { "second" };
+            let text = match self.0 {
+                _ if request.bytes.starts_with(br#"{"prompt":"Note again""#) => "renamed",
+                1 => "done",
+                _ => "second",
+            };
             Reply::Immediate(Ok(
                 serde_json::to_vec(&serde_json::json!({"text":text})).unwrap()
             ))
         }
         fn decodes(&self, bytes: &[u8]) -> bool {
-            matches!(bytes, br#"{"text":"done"}"# | br#"{"text":"second"}"#)
+            [
+                &br#"{"text":"done"}"#[..],
+                br#"{"text":"second"}"#,
+                br#"{"text":"renamed"}"#,
+            ]
+            .contains(&bytes)
         }
     }
     registry.register(
@@ -3721,6 +3970,14 @@ enum Check {
     Diamond,
     Triangle,
     Between,
+    /// A page with a request and the title of a note in another space, which can be
+    /// private to the reader. The request `reads` the title or has a text of its
+    /// own. The service is `admitted` if it may have a private title.
+    Prompt {
+        private: bool,
+        admitted: bool,
+        reads: bool,
+    },
     /// Presses `verb` while another request uses the person's home.
     Home {
         verb: &'static str,
@@ -3773,6 +4030,52 @@ fn a_busy_source_does_not_hold_back_what_a_press_left_in_the_tab() {
 async fn a_rule_does_not_separate_what_a_press_left_in_the_tab_from_its_outcome() -> HostResult<()>
 {
     foreign_windows(RENAMED, Check::Press { rule: true }).await
+}
+
+/// The prompt is the title of an instance in another space. A new title asks
+/// again, also if that space is in use when the request is to be sent. A person
+/// who may not read the title gets no page and causes no request.
+#[tokio::test]
+async fn a_request_can_read_an_instance_of_another_space() -> HostResult<()> {
+    let leaf = r#"
+import {pattern, handler, type PatternState, type Default} from "@commonfabric/pattern-language";
+type State={name:Default<string,"Note">};
+const rename=handler<void,State>((_,s)=>{s.name="Note again";});
+export const Note=pattern((s:PatternState<State>)=>({rename:rename(s),title:s.name}));
+"#;
+    // The page also shows the title if its request does not read it. Such a
+    // request does not wait for the other space.
+    for reads in [true, false] {
+        let check = Check::Prompt {
+            private: false,
+            admitted: true,
+            reads,
+        };
+        foreign_windows(leaf, check).await?;
+    }
+    Ok(())
+}
+
+/// The title keeps its label on the way into the page of another space. A
+/// service that may not have it gets no request, and the page reads why.
+#[tokio::test]
+async fn a_private_title_of_another_space_goes_only_to_a_service_that_may_have_it() -> HostResult<()>
+{
+    let leaf = r#"
+import {pattern, type PatternState, type Default, type PerSpace, type Confidential, type CurrentPrincipal} from "@commonfabric/pattern-language";
+type Private<T>=Confidential<T,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;
+type State={name:PerSpace<Private<Default<string,"Note">>>};
+export const Note=pattern((s:PatternState<State>)=>({title:s.name}));
+"#;
+    for admitted in [false, true] {
+        let check = Check::Prompt {
+            private: true,
+            admitted,
+            reads: true,
+        };
+        foreign_windows(leaf, check).await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -4534,7 +4837,185 @@ export const Rooms = pattern((s:PatternState<State>)=>{
         server.await??;
         return Ok(());
     }
-    if matches!(check, Check::Between | Check::Press { .. }) {
+    if matches!(
+        check,
+        Check::Between | Check::Prompt { .. } | Check::Press { .. }
+    ) {
+        if let Check::Prompt {
+            private,
+            admitted,
+            reads,
+        } = check
+        {
+            use commonfabric_core_store::{members::Subject, schema::Role};
+            let mut code = r#"
+import {pattern, generateText, type PatternState, type InstanceRef} from "@commonfabric/pattern-language";
+export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>{
+    const answer=generateText({prompt:s.card.title});
+    return {title:answer.result??answer.error??"Waiting"};
+});
+"#
+            .to_string();
+            if !reads {
+                code = code
+                    .replace("prompt:s.card.title", "prompt:\"Note alone\"")
+                    .replace("title:answer", "title:s.card.title===\"\"?\"\":answer");
+            }
+            let (page, lock) = install_bound(&mut client, 20, &code, &note).await?;
+            let Some(Entity::Row(instance)) = page.entity() else {
+                panic!()
+            };
+            let hash = client.describe_labeled(&page).await?.plan_hash;
+            let reader = commonfabric_core_kernel::Atom::User(key(1).did().to_string());
+            let ceiling = match private && admitted {
+                true => vec![vec![reader]],
+                false => vec![],
+            };
+            shared.turn(space(&page)?).await?.slot.update(|mut live| {
+                let mut store = live.core.into_store()?;
+                store.set_member(Subject::Everyone, Some(Role::Reader))?;
+                LabelStore::open(&store)?.write(&mut store, |tx| tx.record_grant(send_grant()))?;
+                live.core =
+                    commonfabric_core_exec::space_instance::SpaceInstance::open(store, false)?;
+                if reads {
+                    configure_demand(&mut live, hash, *instance, ceiling)?;
+                }
+                Ok(live)
+            })?;
+            let requests = |live: &mut Live| -> HostResult<usize> {
+                let assets = live.application.assets(live.core.store(), hash)?;
+                let plan = assets.entries[&hash].installed.verified();
+                let rule = plan.rules.keys().next().unwrap();
+                let relation = RelationKey {
+                    lineage: plan.header.lineage,
+                    relation: RelationId(rule.0),
+                };
+                let rows = live.core.store().read(|s| s.scan_relation(relation))?;
+                Ok(rows.len())
+            };
+
+            // This person may read the space of the page and not the note. They
+            // get no page, and nothing is sent.
+            let view = lock.views.active["entry#Page.title"];
+            let subscribe = ClientMessage::Subscribe(SubscribeMessage {
+                sub_id: 1,
+                request_id: 42,
+                space: space(&page)?.to_vec(),
+                instance: instance.to_vec(),
+                view,
+                parameters: vec![],
+                window: ViewWindow {
+                    cursor: vec![],
+                    count: 10,
+                },
+                held_plan_hashes: vec![],
+                positions: None,
+                include_changes: false,
+                session_values: vec![],
+            });
+            let mut other = socket::authenticate_url(format!("{endpoint}/ws"), 2).await;
+            let first = exchange(&mut other, subscribe.encode()?).await;
+            let ServerMessage::Refusal(refusal) = first else {
+                panic!("{first:?}")
+            };
+            assert_eq!(refusal.reason, crate::protocol::Refusal::NotFound);
+            shared.turn(space(&page)?).await?.slot.update(|live| {
+                let mut live = live.activate_missing(&shared.policy)?;
+                assert_eq!(requests(&mut live)?, 0);
+                shared.finish_sources(&mut live)?;
+                Ok(live)
+            })?;
+            drop(other);
+
+            // Now only the label that the pattern declares can keep the title from
+            // the service.
+            shared.turn(space(&note)?).await?.slot.update(|mut live| {
+                let mut store = live.core.into_store()?;
+                store.set_member(Subject::Everyone, Some(Role::Reader))?;
+                live.core =
+                    commonfabric_core_exec::space_instance::SpaceInstance::open(store, false)?;
+                Ok(live)
+            })?;
+            async fn answered(reader: &mut socket::Socket, text: &str) {
+                let wait = std::time::Duration::from_secs(30);
+                let update = async {
+                    loop {
+                        let ServerMessage::Frame(frame) = socket::receive(reader).await else {
+                            panic!("Expected a new title")
+                        };
+                        if frame.deltas.iter().any(|d| has_text(&d.delta, true, text)) {
+                            break;
+                        }
+                    }
+                };
+                tokio::time::timeout(wait, update).await.expect(text);
+            }
+            let reader = socket::authenticate_url(format!("{endpoint}/ws"), 1).await;
+            let (mut reader, first) = socket::subscription(
+                reader,
+                space(&page)?.to_vec(),
+                instance.to_vec(),
+                false,
+                view,
+            )
+            .await;
+            // The answer can arrive before the page has its first rows.
+            let expected = if admitted { "done" } else { "Denied" };
+            if reads && !has_text(&first.rows, false, expected) {
+                answered(&mut reader, expected).await;
+            }
+            if private {
+                let mut turn = shared.turn(space(&page)?).await.unwrap();
+                let live = turn.slot.live.as_mut().unwrap();
+                assert_eq!(requests(live)?, usize::from(admitted));
+                drop(turn);
+                stop.cancel();
+                server.await??;
+                return Ok(());
+            }
+
+            let mut consumer = shared.turn(space(&page)?).await.unwrap();
+            let rename = parse_lenient(&format!("{note}/rename"), None)?;
+            let reply = client
+                .call(&rename, json!({}), [60; 32], &mut |_| Ok(false))
+                .await?;
+            assert_eq!(reply["status"], "committed", "{reply}");
+            // The page reads the new title and asks again, or asks for the first
+            // time. Then the title that the page has kept is lost, and another
+            // user takes its space.
+            let leaf = space(&note)?;
+            let source = shared.turn(leaf).await.unwrap();
+            let mut held = None;
+            consumer.slot.update(|mut live| {
+                live.application.sources.get_mut().insert(leaf, source);
+                if !reads {
+                    configure_demand(&mut live, hash, *instance, vec![])?;
+                }
+                let mut live = live.refresh_home([leaf].into(), &shared.policy)?;
+                held = live.application.sources.get_mut().remove(&leaf);
+                shared.finish_sources(&mut live)?;
+                live.application.foreign.get_mut().clear();
+                Ok(live)
+            })?;
+            assert!(held.is_some());
+            consumer.slot.update(|live| {
+                let mut live = live.activate_missing(&shared.policy)?;
+                assert_eq!(live.held_demand().is_some(), reads);
+                assert_eq!(requests(&mut live)?, 1);
+                shared.finish_sources(&mut live)?;
+                Ok(live)
+            })?;
+            drop(held);
+            shared.deliver(consumer);
+            let (answer, count) = if reads { ("renamed", 2) } else { ("done", 1) };
+            answered(&mut reader, answer).await;
+            let mut turn = shared.turn(space(&page)?).await.unwrap();
+            assert_eq!(requests(turn.slot.live.as_mut().unwrap())?, count);
+            drop(turn);
+            stop.cancel();
+            server.await??;
+            return Ok(());
+        }
         if let Check::Press { rule } = check {
             use commonfabric_core_exec::{Datum, client as browser};
             use commonfabric_core_kernel::LabelDictionary;
@@ -5237,27 +5718,25 @@ export default Page;
         client.set_busy_retry(Some(BusyRetry::default()));
         let reply = client.replay([63; 32]).await?;
         assert_eq!(reply["status"], "committed", "{reply}");
-        // XSPACE-59. At the hop limit the shelf's own edge is cut, with the
+        // XSPACE-59. An edge back into a space of the path is cut, with the
         // shelf's exports prepared or not. This view stays open when it is.
         let guarded = exchange(&mut socket, subscribe("available", false, 3)).await;
         assert_eq!(titles(guarded), ["Empty", "Empty"]);
         let mut consumer = shared.turn(space(&book)?).await.unwrap();
         consumer.slot.update(|mut live| {
-            let limit = super::super::wave::MAX_DERIVATION_HOPS;
-            for (hops, warm, cut) in [
-                (limit - 2, true, vec![]),
-                (limit - 1, true, vec![leaf]),
-                (limit - 1, false, vec![leaf]),
-                (limit - 2, true, vec![]),
+            for (path, warm, cut) in [
+                (vec![[1; 32]], true, vec![]),
+                (vec![leaf], true, vec![leaf]),
+                (vec![leaf], false, vec![leaf]),
+                (vec![[1; 32]], true, vec![]),
             ] {
                 if !warm {
                     live.application.foreign.get_mut().clear();
                 }
-                let path = (0..hops).map(|n| [n as u8; 32]).collect();
-                live.application.held.replace(path);
+                live.application.held.replace(path.clone());
                 live = live.refresh_home([shelf].into(), &shared.policy)?;
                 let cuts = live.application.cuts.take();
-                assert_eq!(Vec::from_iter(cuts), cut, "{hops} {warm}");
+                assert_eq!(Vec::from_iter(cuts), cut, "{path:?} {warm}");
                 assert!(live.application.observed.get_mut().contains_key(&shelf));
                 shared.finish_sources(&mut live)?;
             }

@@ -30,7 +30,7 @@ use super::{
 };
 use crate::{
     HostResult,
-    exec_core::Retry,
+    exec_core::{Retry, composition::SpaceAccess},
     http::socket::Request,
     interconnect::WritePermit,
     protocol::{
@@ -333,12 +333,86 @@ impl Peer {
             return None;
         }
         let person = self.verified.reader(&live.core.space_id())?;
-        live.core.role(person)?.can_read().then_some(person)
+        (live.core.role(person)?.can_read()
+            && self
+                .verified
+                .admits_read_space(&commonfabric_core_exec::roles::SpaceRoles::new(
+                    live.core.store().members(),
+                )))
+        .then_some(person)
+    }
+
+    /// The role under which the session itself is sent data of the space.
+    /// A bound below the space's readers leaves none (IDENT-17). It does not
+    /// limit [`Self::access`], since a write only moves data upward.
+    pub(super) fn direct_read(&self, live: &Live) -> Option<Role> {
+        self.access(live).filter(|_| {
+            self.verified
+                .admits_space(&commonfabric_core_exec::roles::SpaceRoles::new(
+                    live.core.store().members(),
+                ))
+        })
     }
 
     pub(super) fn read_access(&self, live: &Live) -> Option<Role> {
-        self.access(live)
+        self.direct_read(live)
             .max(self.reader(live).map(|_| Role::Reader))
+    }
+
+    /// How the session reads the space, if it may.
+    pub(super) fn space_access(&self, live: &Live) -> Option<SpaceAccess> {
+        SpaceAccess::new(self.direct_read(live), self.reader(live).is_some())
+    }
+
+    /// The same, where `role` knows the roles in `space` and the space is not
+    /// open. The caller has checked that the session is active.
+    pub(super) fn access_by(
+        &self,
+        space: &SpaceId,
+        role: impl Fn(PrincipalId) -> Option<Role>,
+    ) -> Option<SpaceAccess> {
+        let person = self.verified.reader(space).and_then(&role);
+        let reads = person.is_some_and(Role::can_read) && self.verified.admits_read_roles(&role);
+        SpaceAccess::new(self.own_role(role), reads)
+    }
+
+    /// The role of [`Self::direct_read`] in a space that is not open.
+    pub(super) fn own_role(&self, role: impl Fn(PrincipalId) -> Option<Role>) -> Option<Role> {
+        let own = role(self.session.principal)?.min(self.verified.cap());
+        self.verified.admits_roles(role).then_some(own)
+    }
+
+    /// How a page with this clearance reads another space, whose readers have the
+    /// label `audience`.
+    pub(super) fn access_for(
+        &self,
+        live: &Live,
+        audience: &commonfabric_core_kernel::Label,
+        page: &commonfabric_core_kernel::Clearance,
+    ) -> Option<SpaceAccess> {
+        if self.shares(audience, page) {
+            self.space_access(live)
+        } else {
+            SpaceAccess::new(self.direct_read(live), false)
+        }
+    }
+
+    /// Whether a page with this clearance shows what the readers of another space
+    /// share, whose label is `audience`. A session that reads the space for a person
+    /// (IDENT-24) needs a page that may show the person's values, and a grant whose
+    /// bound holds them. For any other page it reads the space as its own profile.
+    /// The label can also have an expiry, and the page decides about that.
+    pub(super) fn shares(
+        &self,
+        audience: &commonfabric_core_kernel::Label,
+        page: &commonfabric_core_kernel::Clearance,
+    ) -> bool {
+        use commonfabric_core_kernel::{Atom, FactoredLabel};
+        let own = Atom::User(crate::auth::did(&self.session.principal.0));
+        let clauses = &audience.confidentiality;
+        clauses.iter().all(|readers| readers.contains(&own))
+            || (!self.verified.has_read_grant() || self.verified.admits_read_label(audience))
+                && FactoredLabel::try_from(audience.clone()).is_ok_and(|label| page.allows(&label))
     }
 
     pub(super) fn authenticated(&self) -> bool {
@@ -4196,6 +4270,11 @@ impl Shared {
                 | ClientMessage::Unsubscribe(_),
                 _,
             ) if branch.is_none() => peer.read_access(live),
+            Request::Describe(_)
+            | Request::Resolve(..)
+            | Request::View(ClientMessage::Subscribe(_) | ClientMessage::Window(_), _) => {
+                peer.direct_read(live)
+            }
             _ => peer.access(live),
         };
         let invitation = matches!(&request,Request::View(ClientMessage::Subscribe(m),o) if m.instance == live.instance && m.view==5 && o.once)
@@ -4652,7 +4731,7 @@ impl Shared {
                 }),
             Request::Describe(m) if m.instance == live.instance => {
                 let mut description = views::describe(m.request_id, access, peer, live);
-                description.existence = peer.verified.entry(Default::default());
+                description.existence = peer.verified.entry(views::space_label(live, peer));
                 if let Some(merge) = description.exports.iter_mut().find(|e| e.name == "merge") {
                     merge.result = Some(super::admin::merge_result());
                 }
@@ -5021,10 +5100,11 @@ impl Shared {
                             return Err(error);
                         }
                     };
+                    // Reads the disposition before the session's bound can hide it.
+                    let committed = matches!(&result,crate::protocol::Outcome::Receipt(r) if matches!(r.disposition,crate::protocol::Disposition::Committed{..}));
                     if let crate::protocol::Outcome::Receipt(r) = &mut result {
                         live.space_observation(peer, m.handler, r)?;
                     }
-                    let committed = matches!(&result,crate::protocol::Outcome::Receipt(r) if matches!(r.disposition,crate::protocol::Disposition::Committed{..}));
                     if committed && branch.is_none() {
                         if let Err(error) = self.refresh_following(live) {
                             slot.fence(&*error);
@@ -5146,6 +5226,8 @@ impl Shared {
                             return Err(error);
                         }
                     };
+                // Reads the disposition before the session's bound can hide it.
+                let committed = matches!(&result,crate::protocol::Outcome::Receipt(r) if matches!(r.disposition,crate::protocol::Disposition::Committed{..}));
                 match &mut result {
                     crate::protocol::Outcome::Receipt(r) => {
                         live.space_observation(peer, m.handler, r)?;
@@ -5156,7 +5238,6 @@ impl Shared {
                     }
                     _ => {}
                 }
-                let committed = matches!(&result,crate::protocol::Outcome::Receipt(r) if matches!(r.disposition,crate::protocol::Disposition::Committed{..}));
                 if committed && verb == SpaceVerbId::RevokeDelegation {
                     let publish = || {
                         for record in live.core.store().revocations(actor)? {
@@ -5343,14 +5424,20 @@ impl Shared {
                         return Ok(());
                     }
                 }
+                // A session whose bound hides the space is never sent its
+                // root, yet may write there (IDENT-17). The root is then
+                // tested as any other instance it was not sent. Admission
+                // still refuses each reference it was not sent.
+                let hidden = || peer.access(live).is_some() && peer.direct_read(live).is_none();
                 if branch.is_none()
                     && m.plan.is_some()
                     && !peer.ids.lock().unwrap().permits(m)
-                    && (live
-                        .reader
-                        .borrow_mut()
-                        .read(|s| s.root_instance())?
-                        .is_some_and(|r| r.id.as_bytes() == m.instance.as_slice())
+                    && (!hidden()
+                        && live
+                            .reader
+                            .borrow_mut()
+                            .read(|s| s.root_instance())?
+                            .is_some_and(|r| r.id.as_bytes() == m.instance.as_slice())
                         || m.instance
                             .as_slice()
                             .try_into()
