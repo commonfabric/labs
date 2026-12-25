@@ -45,8 +45,9 @@ one of the four rules below requires it.
   value over the rows that remain. A comparison of two strings with `<`
   follows LANG-75 and not the order of UTF-16 code units. `JSON.parse` keeps
   only the fields its declared type names, and `JSON.stringify` writes
-  fields in the order of their names (LANG-141). `Object.keys` gives the
-  fields of the record's type that have a value, in that same order.
+  fields in the order of their names (LANG-141). `Object.keys`,
+  `Object.values` and `Object.entries` list the fields of the record's type
+  that have a value, in that same order.
   Literal construction and `??` distinguish absence from `null` (LANG-96).
   Where a compound key is admitted, compare its
   [contents](05-data-model.md#value-equality-and-keys) independently
@@ -535,15 +536,20 @@ ends.
   helper functions. The loops are `for ... of` over an array or a
   collection, `for (init; test; update)` with each part optional, `while`,
   and `do ... while`. `break` and `continue` act on the innermost loop, and
-  `break` in a `switch` leaves the `switch`. A helper function, and a
-  function that a pattern function calls, has the same statements. What runs
-  after a `break`, a `continue`, a `return`, or the test of a loop depends on
-  the values that decided it (LANG-80). This covers the rest of the pass, the
-  passes after it, and the statements after the loop. The last statement of a
-  function with a result is a `return`, or a `switch` whose every case returns
-  a value. Before the last statement of a helper function, `return` with a
-  value can stand in an `if` and in a loop, but not in a `switch`. A handler
-  returns a value only in its last statement.
+  `break` in a `switch` leaves the `switch`. The parts `init` and `update`
+  of a `for` can hold several steps with a comma between them. An
+  assignment, `i++` included, is a statement and not a value, so
+  `a.at(i++)` is refused. A `switch` compares its value with `===` with
+  each case in the order they are written, and `default` runs where none is
+  equal. Cases without statements share those of the next case, and every
+  other case but the last ends with `break`, `continue`, `return`, or
+  `throw`. A helper function, and a function that a pattern function calls,
+  has the same statements. A function that declares a result needs a
+  `return` only where its end can be reached, as in TypeScript. What runs
+  after a `break`, a `continue`, a `return`, the test of a loop, or a
+  `switch` depends on the values that decided it (LANG-80). This covers the
+  rest of the pass, the passes after it, and the statements after the loop.
+  A handler returns a value only in its last statement.
 - **LANG-36.** A handler that holds a row writes a field by assignment
   through the row: `mine.mark = mark`, or `state.count += 1` for a pattern's
   own count. Assigning to a binding that was destructured from a row would
@@ -705,11 +711,11 @@ ends.
 - **LANG-128.** The first row of a group in an order is written inside the
   `map` over the collection of groups, as
   `messages.filter((m) => m.conversation === conversation).toSorted(newest)[0]`,
-  and is absent for a group with no row. The engine reads it from an index
-  and sorts nothing. Where the groups are the distinct values of that
-  field (LANG-127), a `toSorted` of the result by the same comparator
-  followed by a `slice` is a window whose work is its count
-  ([VIEW-89](07-queries-views-and-rules.md#aggregates)): the newest
+  and is absent for a group with no row (LANG-153 has the case of a group of
+  `NaN`). The engine reads it from an index and sorts nothing. Where the groups
+  are the distinct values of that field (LANG-127), a `toSorted` of the result
+  by the same comparator followed by a `slice` is a window whose work is its
+  count ([VIEW-89](07-queries-views-and-rules.md#aggregates)): the newest
   message of each of the 50 most recent conversations reads about 50
   messages, whatever the collection holds.
 
@@ -927,10 +933,12 @@ ends.
 - **LANG-84.** A member of a collection of instances is placed in JSX as a
   value, as `{member}` inside an element. That mounts the member's own view
   there, or the reader's minimum where the member's plan exports no view
-  (CLIENT-41). It holds inside an item of the reader's own sub-pattern,
-  beside the reader's own elements, as in a chat message that frames a
-  body of a kind the chat does not name. The spelling is a placeholder that
-  [the language survey](#the-language-survey) settles.
+  (CLIENT-41). A member that cannot be drawn leaves the rest of the page as
+  it is, and a short text stands in its place. The form holds inside an item
+  of the reader's own sub-pattern, beside the reader's own elements, as in a
+  chat message that frames a body of a kind the chat does not name. The
+  spelling is a placeholder that [the language survey](#the-language-survey)
+  settles.
 - **LANG-85.** An interface can export a field typed `Writable<T>` and a
   verb. A reader writes such a field with `set`, and sends such a verb an
   event, through any member. The reader's plan declares the write and the
@@ -980,7 +988,11 @@ ends.
   apart a value that is pending, refused, or in error (LANG-92). An offer
   that is empty reads as `undefined` where `T` includes it. That is not
   the same as an offer that cannot be read, so a view offers to make a
-  profile only where the person's home says there is none.
+  profile only where the person's home says there is none. The rest of the
+  view does not need the wish and is shown. An event whose handler uses
+  the wish is refused with a message that names it (VIEW-84), except that
+  an optional wish whose offer the caller may not read is `undefined` there
+  (DATA-93).
 - **LANG-115.** The name in a wish is a name that root patterns export.
   It has no meaning to the compiler, the core, or a host (SERVER-6), and
   this specification fixes none. Which names the root pattern of a home
@@ -1346,17 +1358,23 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   holds a send back by making the event `undefined`, and asks for another by
   changing the key. A later change of `event` under the same key sends
   nothing. In the space scope the event runs as the creator of the instance,
-  whoever's change made it due, and it reads what the creator may read. What a
-  person who may not write makes due waits, at the latest until the next
-  change of one who may. An author who wants the event to run as a person puts
-  the call into the user scope, where it runs as that user
+  whoever's change made it due, also where that person may only send events to
+  the space, and it reads what the creator may read. An author who wants the
+  event to run as a person puts the call into the user scope, where it runs as
+  that user
   ([VIEW-90](07-queries-views-and-rules.md#rules)). The call's value reads as
   an effect's does (LANG-65): pending, then the verb's result, or an error
   that holds a refusal's reason, and a refused event is not sent again. The
   error carries the label of what the refusal depends on (LABEL-32), as the
-  result carries that of what the verb returned. A row of a list that cannot
-  be evaluated does not hold back the events of the other rows where each
-  callback reads only its own row
+  result carries that of what the verb returned. If the verb returned nothing,
+  a call that names a type for its result has neither a result nor an error,
+  and `pending` is false. A call that names no type reads `true` once its event
+  ran. That `true` carries only the label of what decided that the handler ran
+  to its end. If the result type of the verb includes a boolean, such a call
+  reads the boolean that the verb returned, no result if the verb returned
+  nothing, and `true` for any other value, with the label of what the verb
+  returned. A row of a list that cannot be evaluated does not hold back
+  the events of the other rows where each callback reads only its own row
   ([VIEW-110](07-queries-views-and-rules.md#rules)). An event that reads a
   session-scope or a presence field is a compile error (CLIENT-56). So is
   `once` in a handler, which sends a verb an event by calling it (LANG-41).
@@ -1609,6 +1627,8 @@ declarations. Compiling a pattern requires no TypeScript type check.
   `T extends X` holds when the argument is assignable to `X`. Callback
   parameters receive their expected types from the other arguments before
   the compiler infers the callback's result. No plan holds a generic function.
+  Each call runs the body with its own type arguments, also beside a call with
+  different ones.
 - **LANG-106.** A type is narrowed, from a test to the end of the branch the
   test guards, by these forms and no others: a comparison with `undefined` or
   `null` by `===` or `!==`; a comparison by `===` or `!==` of a literal with a
@@ -1720,8 +1740,11 @@ declarations. Compiling a pattern requires no TypeScript type check.
   Capturing a variable that is assigned after the closure is created is a
   compile error.
 - **LANG-72.** A choice among behaviors at run time is written as a tagged
-  union and a `switch` on its tag. The compiler checks the `switch` is
-  exhaustive.
+  union and a `switch` on its tag. The compiler checks that the `switch` is
+  exhaustive: its cases name every variant, or it has a `default`. The same
+  holds for a `switch` on any other type with a known list of values, such
+  as a literal union or a `boolean`. A `switch` on a string or a number
+  needs no `default`.
 - **LANG-73.** The effects of a function are inferred through the helpers it
   calls: which fields it reads and writes, what it creates, which effects it
   enqueues, and whether it reads the context. An author declares none of
@@ -1791,6 +1814,70 @@ declarations. Compiling a pattern requires no TypeScript type check.
   - A regular expression reads a text of at most 4,096 UTF-16 code units. A
     longer one ends the event with a `Range` fault. `matchAll` puts a copy of
     the text into each match as `m.input`, and is charged for it.
+- **LANG-153.** `list[i]` has the type `T | undefined`, as `list.at(i)` has. A
+  position without an element gives `undefined`, which includes a negative or
+  fractional one.
+  - An editor gives `list[i]` the type `T` unless its project sets
+    `noUncheckedIndexedAccess`, so the compiler refuses code here that the
+    editor accepts. The author writes
+    `const row = rows[i]; if (row !== undefined) …`, `rows[i]?.name` or
+    `rows[i] ?? other`. A test of `rows[i]` says nothing about the next
+    `rows[i]`, so the tested value needs a name.
+  - `list[i]!` is a compile error, because nothing checks `!` when the pattern
+    runs.
+  - `const [first, ...others] = list` reads elements in the same way, and
+    `const [first = "none"] = list` gives a value for an absent one. The first
+    segment of a text, as in `text.split(",", 1)[0]`, is always there. So is
+    the first row of a group (LANG-128) if the groups are the distinct values
+    of the field in the same rows, and nothing has changed before. A group of
+    `NaN` is the exception, because `NaN` equals nothing. Where the compiler
+    turns the expression into a group query (LANG-128), that group has the first
+    of its rows. Anywhere else, the read stops as `throw` does.
+- **LANG-154.** Code can change an array that it made: with `push`, `pop`,
+  `shift`, `unshift`, `splice`, `sort`, `reverse`, `fill` and
+  `list[i] = value`. A helper can change the array that its caller made and
+  passed. An array that comes from the state or from an event is not changed,
+  and trying to is a compile error. The author copies it first, as in
+  `const copy = list.slice()`.
+  - A change shows through every name of the array, and through every record and
+    array that holds it, as in JavaScript. An assignment to the state stores the
+    elements that the array has then, and later changes do not reach the state.
+  - `list[i] = value` replaces an element, or appends one if `i` is the length.
+    Any other position ends the event as `throw` does, where JavaScript would
+    leave a hole or add a property.
+  - `list[i] += value` and `list[i]++` are compile errors, because the element
+    can be absent. `list[i] = (list[i] ?? 0) + value` says what to add to.
+  - `push`, `pop` and `list[i] = value` cost the same at every length. `shift`
+    costs little more, so a loop can use an array as a queue. The cost of the
+    other methods grows with the length of the array. The first change after
+    the array went into a record, another array or a `Map` copies the elements,
+    so a loop that puts it back after each `push` pays for its length each time.
+  - `for (const x of list)`, and the same over `list.entries()`, `list.keys()`
+    or `list.values()`, sees every change that the body makes. A method such as
+    `forEach` or `map` goes through as many elements as there were at the call,
+    and it is a compile error if its callback takes elements out of that array.
+  - A default in `const [a = first(), b] = list` cannot change `list`. That is a
+    compile error.
+  - The body of a pattern changes no array. A function at module scope makes the
+    array, changes it and returns it.
+  - An array inside the result of `JSON.parse` is copied before it is changed.
+  - `push`, `Math.min` and `Math.max` take a list as `...list`. No other call
+    does.
+- **LANG-155.** A local record is not changed. The author makes a new one, as in
+  `{ ...record, count: 2 }`. A later field replaces an earlier one with the same
+  name. A field that a spread record leaves out keeps its earlier value, and so
+  does one that is `undefined` there, because a record does not tell the two
+  apart. JavaScript would set the field to `undefined`.
+  - `const { title = "none", ...others } = record` takes the default if the
+    field is absent. A `null` stays `null`.
+  - `Object.keys`, `Object.values` and `Object.entries` list the fields that the
+    type of the record names and that have a value, in the order in which
+    `JSON.stringify` writes them (LANG-141).
+  - `Object.assign(target, patch)` changes the state or a stored row, and stands
+    as a statement of its own. It evaluates the whole patch before it writes, so
+    `Object.assign(row, { a: row.b, b: row.a })` exchanges two fields. LANG-19
+    says what an absent entry does. With a record literal as its target it gives
+    a new record.
 - **LANG-141.** `JSON.parse(text)` takes its type from the declaration that
   receives the result, as in `const page: Page = JSON.parse(text)`, or from
   `as`. The type is built from booleans, numbers, strings, `null`, literals of
@@ -2010,10 +2097,10 @@ with the fixtures that the compiler refuses.
 | `Math` | `abs`, `ceil`, `floor`, `round`, `trunc`, `sign`, `min`, `max`, `sqrt`, `pow`, `hypot`, and `log`, `log2`, `log10`, `exp` through the operation library's own implementations | `random`, and any function whose result the operation library does not fix bit for bit | |
 | `bigint` | Arithmetic within 64 bits, comparison, `BigInt(x)`, `String(n)`, `BigInt.asIntN(64, n)` | Mixed arithmetic with `number`, shifts beyond 63 bits | |
 | `boolean` | `!`, `&&`, `\|\|`, `??`, `Boolean(x)` on a typed value | | |
-| Local arrays | Literals, `length`, index, `at`, `push`, `pop`, `shift`, `unshift`, `splice`, `sort`, `reverse`, `fill`, `slice`, `concat`, `includes`, `indexOf`, `lastIndexOf`, `find`, `findLast`, `findIndex`, `findLastIndex`, `some`, `every`, `filter`, `map`, `flatMap`, `flat` to a constant depth, `reduce`, `reduceRight`, `forEach`, `join`, `toSorted`, `toReversed`, `toSpliced`, `with`, `entries`, `keys`, `values`, spread, destructuring, `Array.from` on an iterable of known type, `for ... of` | Holes, a `length` assignment, `copyWithin`, and methods on an array whose element type is not resolved | `pop`, `shift`, `unshift`, `splice`, `sort`, `reverse`, `fill`, array index, array index assignment, array destructuring, spread arguments |
+| Local arrays | Literals, `length`, index, `at`, `push`, `pop`, `shift`, `unshift`, `splice`, `sort`, `reverse`, `fill`, `slice`, `concat`, `includes`, `indexOf`, `lastIndexOf`, `find`, `findLast`, `findIndex`, `findLastIndex`, `some`, `every`, `filter`, `map`, `flatMap`, `flat` to a constant depth, `reduce`, `reduceRight`, `forEach`, `join`, `toSorted`, `toReversed`, `toSpliced`, `with`, `entries`, `keys`, `values`, spread, destructuring, `Array.from` on an iterable of known type, `for ... of` | Holes, a `length` assignment, `copyWithin`, and methods on an array whose element type is not resolved | |
 | Collections | Every read method of local arrays, with the same results; `push`, `remove`, and the insert and move methods; assignment to a field of an element | `sort`, `reverse`, `splice`, `fill`, `pop`, `shift`, index assignment, and any other method that would rewrite order or membership in bulk | `insertBefore`, `insertAfter`, `moveBefore` |
-| Records | Literals, property read by a constant name, spread, destructuring, `Object.assign` with a typed patch, `Object.keys`, `Object.values`, and `Object.entries` on a record of known fields | A property name computed from a value, `delete`, getters, setters, and prototypes | `Object.assign`, `Object.entries`, `Object.values`, record spread, rest of a record |
-| `Map` and `Set` | Local values created and used inside one function with scalar keys, including literal unions and row references. Both support `has`, `delete`, `size` and iteration in insertion order. A `Map` supports `get` and `set`, and a `Set` supports `add` | A `Map` key or `Set` element that requires object identity, such as an array, record, `Map` or `Set`. A `Map` or `Set` as a field type, or one that leaves the function that created it | `Map.delete`, `Map.size`, a Map made from entries |
+| Records | Literals, property read by a constant name, spread, destructuring, `Object.assign` with a typed patch, `Object.keys`, `Object.values`, and `Object.entries` on a record of known fields | A property name computed from a value, `delete`, getters, setters, and prototypes | |
+| `Map` and `Set` | Local values created and used inside one function with scalar keys, including literal unions and row references. Both support `has`, `delete`, `size` and iteration in insertion order. A `Map` supports `get` and `set`, and a `Set` supports `add` | A `Map` key or `Set` element that requires object identity, such as an array, record, `Map` or `Set`. A `Map` or `Set` as a field type, or one that leaves the function that created it | |
 | `JSON` | `JSON.parse` into a declared type at a boundary, with a refusal on a value that does not match; `JSON.stringify` of a typed value that holds no principal and no reference (LANG-141) | `JSON.parse` whose result type is not declared, a reviver, a replacer, and `JSON.stringify` of a value that holds a principal or a reference | |
 | `Uint8Array` | `length`, `Uint8Array.fromBase64`, `Uint8Array.fromHex`, `toBase64`, `toHex`, `sha256`, and `new TextEncoder().encode(text)` and `new TextDecoder().decode(bytes)` for UTF-8 (LANG-143) | Index, iteration, `slice`, the other array methods, `===`, a place in `JSON.stringify`, `new Uint8Array`, `ArrayBuffer`, and a character set other than UTF-8 | |
 | HTML | `htmlToMarkdown` (LANG-144), in a handler | A parsed document, and options that select elements or a dialect | |

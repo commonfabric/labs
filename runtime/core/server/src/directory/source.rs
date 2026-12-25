@@ -260,33 +260,13 @@ impl Reply<'_> {
     }
 
     fn refusal(&mut self, reason: SaveRefusal) -> Option<Vec<u8>> {
-        match reason {
-            SaveRefusal::Condition { present_revision } => self.options.revision = present_revision,
-            SaveRefusal::Upgrade(error) => return self.diagnostic("upgrade", format!("{error:?}")),
-            SaveRefusal::MigrationRequired => {
-                return self.diagnostic(
-                    "migration-required",
-                    "The schema change requires a migration",
-                );
-            }
-            SaveRefusal::TooLarge => {
-                return self.classified(
-                    reason.class(),
-                    "commit-pages",
-                    "The save is larger than one commit can hold",
-                );
-            }
-            SaveRefusal::Compile => {
-                return self.diagnostic("compile", "The source could not be compiled");
-            }
-            SaveRefusal::Claim { .. } => {
-                return self.diagnostic(
-                    "claim",
-                    "The expected plan hash differs from the compiled plan",
-                );
-            }
+        if let SaveRefusal::Condition { present_revision } = reason {
+            self.options.revision = present_revision;
         }
-        self.failure(reason.class(), SaveResult::Refused)
+        match diagnosis(reason) {
+            Some((rule, message)) => self.classified(reason.class(), rule, message),
+            None => self.failure(reason.class(), SaveResult::Refused),
+        }
     }
 
     fn accepted(
@@ -545,20 +525,23 @@ impl Save {
         crate::source::stored_request(&source).ok()
     }
 
-    /// Compiles the source. Requests and children that the lock only numbers
-    /// first get their names from the source that the lock was made from.
+    /// Compiles the source. Requests, children and other calls that the lock
+    /// only numbers first get their names from the source that the lock was made
+    /// from. The `fetch` calls of a handler have no names and keep their
+    /// numbers.
     async fn compile(self, pool: &CompilePool, peer: &Peer) -> Compilation {
         let Self {
             mut request,
             stored,
         } = self;
         let run = |request: CompileRequest| wait(submit(pool, peer, &request));
-        let Some((mut stored, mut lock)) = stored.zip(request.lock.clone()) else {
+        let before = stored.as_ref().and_then(|stored| stored.lock.clone());
+        let locks = before.zip(request.lock.clone());
+        let Some((mut stored, (before, mut lock))) = stored.zip(locks) else {
             return run(request).await;
         };
-        let same = stored.lock.as_ref() == Some(&lock)
-            && stored.entry == request.entry
-            && stored.modules == request.modules;
+        let same =
+            before == lock && stored.entry == request.entry && stored.modules == request.modules;
         if request.lock_mode == LockMode::Check && same {
             request.lock_mode = LockMode::Stored;
             return run(request).await;
@@ -571,7 +554,7 @@ impl Save {
                     executable: Some(plan),
                     ..
                 },
-            )) => lock.take_site_names(&plan.updated_lock, &request.edits),
+            )) => lock.take_site_names(&before, &plan.updated_lock, &request.edits),
             // An old source can fail with this compiler or exceed a new limit.
             // The author then decides which site continues which number.
             Ok(_)
@@ -916,13 +899,19 @@ impl Live {
         let mut installed = std::mem::take(&mut prepared.installed);
         let plans = prepared.plans()?;
         let lineage = plans.last().ok_or("No compiled root")?.plan.header.lineage;
-        let image = o
-            .branch
-            .map(|id| {
+        let image = match o.branch {
+            None => None,
+            Some(id) => {
                 let view = self.branch(peer, id).ok_or("Missing branch")?;
-                super::branch::Image::load(self, view).map_err(|_| "Missing branch projection")
-            })
-            .transpose()?;
+                match super::branch::Image::load(self, view) {
+                    Ok(image) => Some(image),
+                    Err(AdminError::Refused(class)) => {
+                        return Ok((reply.failure(class, SaveResult::Refused), false));
+                    }
+                    Err(_) => return Err("Missing branch projection".into()),
+                }
+            }
+        };
         if !o.check
             && let Some(f) = self.core.store().list_follows()?.iter().find(|f| {
                 f.status == core::following::Status::Active && f.target.lineage == lineage.0
@@ -1109,10 +1098,12 @@ impl Live {
             .accepted(saved, files.lock, links, notices)
             .ok_or("Invalid save receipt")?;
         if o.branch.is_none() {
-            // Retiring the engine closes the sockets awaiting this receipt.
-            // A new lineage has no mounts, and a source-only save keeps the
-            // same executable and instances under LIFE-56.
-            if self.engine.is_some() && current.is_some_and(|(_, hash, _)| hash != prepared.hash) {
+            // A changed plan can read the stored rows differently, so the
+            // image reloads. Retiring an engine also closes the sockets
+            // awaiting this receipt. A new lineage has no mounts, and a
+            // source-only save keeps the same executable and instances under
+            // LIFE-56. The caller advances the image past those saves.
+            if current.is_some_and(|(_, hash, _)| hash != prepared.hash) {
                 self.retire_engine()?;
             }
             self.position = self
@@ -1385,6 +1376,8 @@ pub(super) fn replay(
 
 impl Live {
     /// Resolves the bundled plan against IDs reserved by earlier releases.
+    /// Fails with a `SystemRefusal` where the pattern does not compile over the
+    /// installed lock.
     pub(super) fn compile_system(
         &self,
         pattern: &super::system::Pattern,
@@ -1394,15 +1387,19 @@ impl Live {
         request.lock = self
             .core
             .lineage_lock(lineage)?
-            .map(|bytes| -> HostResult<_> {
-                PlanLock::parse(std::str::from_utf8(&bytes)?)
-                    .map_err(|_| "Invalid system lock".into())
+            .map(|bytes| {
+                PlanLock::parse(&String::from_utf8_lossy(&bytes))
+                    .map_err(|e| SystemRefusal::compile(format!("Invalid system lock: {e:?}")))
             })
             .transpose()?;
         let compiled = if let Some(lock) = &request.lock {
             request.lock_mode = LockMode::Update;
             request.edits = pattern.edits_for(lock);
-            match checked_response(commonfabric_core_compiler::compile_in_process(&request)) {
+            let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                commonfabric_core_compiler::compile_in_process(&request)
+            }))
+            .map_err(|_| SystemRefusal::compile("The compiler failed"))?;
+            match checked_response(response) {
                 CompileResponse::Analyzed {
                     executable: Some(compiled),
                     ..
@@ -1418,14 +1415,14 @@ impl Live {
                         })
                         .collect::<Vec<_>>()
                         .join("; ");
-                    return Err(
-                        format!("Cannot extend the deployment's system lock: {detail}").into(),
-                    );
+                    let detail = format!("Cannot extend the deployment's system lock: {detail}");
+                    return Err(SystemRefusal::compile(detail).into());
                 }
                 CompileResponse::Analyzed {
                     executable: None, ..
                 } => {
-                    return Err("Cannot extend the deployment's system lock: no executable".into());
+                    let detail = "Cannot extend the deployment's system lock: no executable";
+                    return Err(SystemRefusal::compile(detail).into());
                 }
             }
         } else {
@@ -1435,7 +1432,8 @@ impl Live {
     }
 
     /// Installs a bundled compile through the same owner, lock and revision
-    /// checks as a signed save.
+    /// checks as a signed save. Fails with a `SystemRefusal` where these refuse
+    /// it, and with another error where the storage fails.
     pub(super) fn save_system(
         &mut self,
         session: core::Session,
@@ -1449,14 +1447,14 @@ impl Live {
             .as_ref()
             .map(PlanLock::upgrade_snapshot)
             .transpose()
-            .map_err(|_| "Invalid system lock")?;
-        let mut prepared = Prepared::new(&request, compiled)?;
+            .map_err(|_| SystemRefusal::compile("Invalid system lock"))?;
+        let mut prepared = Prepared::new(&request, compiled).map_err(SystemRefusal::compile)?;
         let mut imports = std::mem::take(&mut prepared.installed);
-        let plans = prepared.plans()?;
+        let plans = prepared.plans().map_err(SystemRefusal::compile)?;
         let lock = prepared
             .lock
             .upgrade_snapshot()
-            .map_err(|_| "Invalid bundled lock")?;
+            .map_err(|_| SystemRefusal::compile("Invalid bundled lock"))?;
         let files = SourceFiles {
             entry: request.entry,
             modules: request
@@ -1464,11 +1462,11 @@ impl Live {
                 .into_iter()
                 .map(commonfabric_core_ir::bundle::file_bytes)
                 .collect::<std::result::Result<_, _>>()
-                .map_err(|_| "Invalid bundle bytes")?,
+                .map_err(|_| SystemRefusal::compile("Invalid bundle bytes"))?,
             lock: prepared
                 .lock
                 .to_json()
-                .map_err(|_| "Invalid bundled lock")?
+                .map_err(|_| SystemRefusal::compile("Invalid bundled lock"))?
                 .into_bytes(),
         };
         let mut event = [0; 32];
@@ -1503,7 +1501,161 @@ impl Live {
         });
         match result {
             Ok(core::SaveResult::Saved(_)) => Ok(()),
+            Err(AdminError::Save(reason)) => Err(SystemRefusal::save(reason).into()),
+            Err(AdminError::Refused(class)) => Err(SystemRefusal::class(class).into()),
+            Err(AdminError::Store(binding::Error::WalBudgetExceeded)) => {
+                Err(SystemRefusal::save(SaveRefusal::TooLarge).into())
+            }
+            // Only a save on a branch returns the errors of its history.
             other => Err(format!("System save failed: {other:?}").into()),
         }
     }
 }
+
+/// The rule that refused a save, with a message for its author. A condition on
+/// the revision has neither.
+fn diagnosis(reason: SaveRefusal) -> Option<(&'static str, String)> {
+    let (rule, message) = match reason {
+        SaveRefusal::Condition { .. } => return None,
+        SaveRefusal::Upgrade(error) => return Some(("upgrade", format!("{error:?}"))),
+        SaveRefusal::MigrationRequired => (
+            "migration-required",
+            "The schema change requires a migration",
+        ),
+        SaveRefusal::TooLarge => (
+            "commit-pages",
+            "The save is larger than one commit can hold",
+        ),
+        SaveRefusal::Compile => ("compile", "The source could not be compiled"),
+        SaveRefusal::Claim { .. } => (
+            "claim",
+            "The expected plan hash differs from the compiled plan",
+        ),
+    };
+    Some((rule, message.into()))
+}
+
+/// `/health` returns the same rules for the server's own patterns.
+#[test]
+fn a_refused_save_reports_its_class_and_rule() {
+    use commonfabric_core_verify::upgrade::UpgradeRejection;
+    let rejected = |rule: &'static str, message: &'static str| Some((rule, message));
+    for (reason, class, revision, expected) in [
+        (
+            SaveRefusal::Condition {
+                present_revision: Some(4),
+            },
+            "guard",
+            Some(4),
+            None,
+        ),
+        (
+            SaveRefusal::Upgrade(UpgradeRejection::InvalidLock),
+            "invalid",
+            None,
+            rejected("upgrade", "InvalidLock"),
+        ),
+        (
+            SaveRefusal::MigrationRequired,
+            "invalid",
+            None,
+            rejected(
+                "migration-required",
+                "The schema change requires a migration",
+            ),
+        ),
+        (
+            SaveRefusal::TooLarge,
+            "budget",
+            None,
+            rejected(
+                "commit-pages",
+                "The save is larger than one commit can hold",
+            ),
+        ),
+        (
+            SaveRefusal::Compile,
+            "invalid",
+            None,
+            rejected("compile", "The source could not be compiled"),
+        ),
+        (
+            SaveRefusal::Claim {
+                actual: PlanHash([1; 32]),
+            },
+            "invalid",
+            None,
+            rejected(
+                "claim",
+                "The expected plan hash differs from the compiled plan",
+            ),
+        ),
+    ] {
+        let mut reply = Reply {
+            entry: "main.tsx",
+            id: 1,
+            options: Options::default(),
+            generation: 1,
+        };
+        let bytes = reply.refusal(reason).unwrap();
+        let (message, options) = SourceMessage::decode_with(&bytes).unwrap();
+        let SourceMessage::SavePatternResult { result, .. } = message else {
+            panic!("{message:?}")
+        };
+        assert_eq!(options.revision, revision);
+        assert_eq!(options.report.unwrap().refusal.as_deref(), Some(class));
+        match (result, expected) {
+            (SaveResult::Refused, None) => {}
+            (SaveResult::Rejected { diagnostics }, Some(expected)) => {
+                let [only] = &diagnostics[..] else {
+                    panic!("{diagnostics:?}")
+                };
+                assert_eq!((only.rule.as_str(), only.message.as_str()), expected);
+            }
+            (result, _) => panic!("{result:?}"),
+        }
+    }
+}
+
+/// Why a bundled pattern does not replace its installed version. That version
+/// and its rows are unchanged.
+#[derive(Debug)]
+pub(super) struct SystemRefusal {
+    /// The rule that a signed save of the pattern would report, or the class of
+    /// a refusal without one. It names no part of the pattern.
+    pub rule: &'static str,
+
+    detail: String,
+}
+
+impl SystemRefusal {
+    fn compile(detail: impl std::fmt::Display) -> Self {
+        Self {
+            rule: "compile",
+            detail: detail.to_string(),
+        }
+    }
+
+    fn save(reason: SaveRefusal) -> Self {
+        let class = reason.class();
+        diagnosis(reason).map_or_else(
+            || Self::class(class),
+            |(rule, detail)| Self { rule, detail },
+        )
+    }
+
+    fn class(class: ReasonClass) -> Self {
+        Self {
+            rule: class.name(),
+            detail: "The save was refused".into(),
+        }
+    }
+}
+
+impl std::fmt::Display for SystemRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "[{}] {}", self.rule, self.detail)
+    }
+}
+
+impl std::error::Error for SystemRefusal {}

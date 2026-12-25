@@ -610,6 +610,289 @@ export const Work=pattern((s:PatternState<State>)=>{
     assert!(p.views.values().all(|v| v.query != query));
 }
 
+/// A page gives each issued event a query of its own, which scans the list as
+/// the query of the page does.
+#[test]
+fn a_request_on_a_page_can_read_a_whole_list() {
+    for read in [
+        "s.orders.at(0)",
+        "(s.open ? s.orders : []).at(0)",
+        r#"s.orders.filter((o) => o.text !== "").at(0)"#,
+        "last(s.orders)",
+    ] {
+        let source = r#"import { agent, pattern, UI, type Default, type PatternState } from "@commonfabric/pattern-language";
+interface Order { text: string }
+interface State { orders: Default<Order[], []>; open: Default<boolean, true>; who: Default<string, "Ada"> }
+const last = (orders: readonly Order[]) => orders.at(-1);
+export const Work = pattern((s: PatternState<State>) => {
+    const order = READ;
+    const run = agent<{ answer: string }>(
+        order === undefined ? undefined : { prompt: [s.who, order.text], ceiling: [] });
+    return { run, [UI]: <main>{s.who}</main> };
+});"#
+        .replace("READ", read);
+        let plan = decode_executable(&accepted(&source).plan_bytes).unwrap();
+        let query = &plan.queries[&plan.rules.values().next().unwrap().query];
+        let Operator::Scan { relation } = query.nodes[0].operator else {
+            panic!("{read}: {:?}", query.nodes)
+        };
+        let input = ViewInput::Relation { relation };
+        assert!(query.inputs.contains(&input), "{read}");
+    }
+}
+
+/// The request's own query passes a refused wish to the check in the pattern.
+#[test]
+fn a_request_on_a_page_can_read_a_wished_input_after_a_check() {
+    let source = r#"import { agent, isReady, pattern, UI, type PatternState, type Wish } from "@commonfabric/pattern-language";
+interface Order { text: string }
+interface State { orders: Wish<Order[], "space", "orders">; name: Wish<string, "space", "name"> }
+export const Work = pattern((s: PatternState<State>) => {
+    const text = READ;
+    const run = agent<{ answer: string }>(
+        text === undefined ? undefined : { prompt: ["Help.", text], ceiling: [] });
+    return { [UI]: <main>{run.pending}</main> };
+});"#;
+    for read in [
+        "isReady(s.orders) ? s.orders.at(0)?.text : undefined",
+        "isReady(s.name) ? s.name : undefined",
+    ] {
+        let plan = accepted(&source.replace("READ", read)).plan_bytes;
+        let plan = decode_executable(&plan).unwrap();
+        let rule = plan.rules.values().next().unwrap();
+        let query = &plan.queries[&rule.query];
+        // The guards are of the one wished input that the request reads.
+        let guarded = query.guards.iter().map(|guard| {
+            let mut parameters = query.parameters.iter();
+            let read = parameters.find(|p| p.id == guard.parameter).unwrap();
+            read.source.clone()
+        });
+        let mut guarded: Vec<_> = guarded.collect();
+        guarded.dedup();
+        assert_eq!(guarded.len(), 1, "{read}: {guarded:?}");
+    }
+    // The check can also stand in the request itself.
+    let direct = source
+        .replace(
+            "text === undefined ? undefined",
+            "!isReady(s.name) ? undefined",
+        )
+        .replace("text], c", "s.name], c")
+        .replace("READ", r#""x""#);
+    accepted(&direct);
+    let unchecked = source.replace("READ", "s.orders.at(0)?.text");
+    let refused = format!("{:?}", compile(&unchecked));
+    assert!(
+        refused.contains("handle refusal before reading"),
+        "{refused}"
+    );
+}
+
+/// A wished list is an argument of the query and a stored one is a source,
+/// whichever name comes first.
+#[test]
+fn a_wished_list_can_stand_before_a_stored_one() {
+    for name in ["a", "z"] {
+        let source = r#"import { isReady, pattern, UI, type Default, type PatternState, type Wish } from "@commonfabric/pattern-language";
+interface Order { text: string }
+interface State { orders: Default<Order[], []>; NAME: Wish<Order[], "space", "orders"> }
+export const Work = pattern((s: PatternState<State>) => {
+    const count = (isReady(s.NAME) ? s.NAME.length : 0) + s.orders.length;
+    return { count, [UI]: <main>{count}</main> };
+});"#;
+        accepted(&source.replace("NAME", name));
+    }
+}
+
+/// The rule of a request cannot run the query of a function with a parameter.
+/// A request gets a query of its own if the pattern has no other for it.
+#[test]
+fn a_request_that_only_functions_read_gets_one_query() {
+    let waits = "waits: sent.pending";
+    let area = "area: (q: { text: string }) => `${q.text}${sent.pending}`";
+    let other = "other: (q: { text: string }) => sent.pending ? q.text : \"\"";
+    let unrelated = "unrelated: (q: { text: string }) => `${q.text}${s.order}`";
+    for exports in [
+        vec![area],
+        vec![area, waits],
+        vec![area, other, unrelated],
+        vec![area, other, unrelated, waits],
+    ] {
+        let source = SILENT.replace("EXPORTS", &exports.join(", "));
+        let plan = executable(&source);
+        let usable: Vec<_> = plan.rules.keys().map(|&id| usable(&plan, id)).collect();
+        let rules = plan.rules.values();
+        let run: Vec<_> = rules.map(|rule| vec![rule.query]).collect();
+        assert_eq!(usable, run, "{exports:?}");
+    }
+}
+
+const SILENT: &str = r#"import { handler, once, pattern, type Default, type PatternState, type PerUser } from "@commonfabric/pattern-language";
+interface State { order: Default<string, "">; orders: Default<{ text: string }[], []>; mine: PerUser<Default<string, "">>; got: Default<string, "">; noted: PerUser<Default<string, "">> }
+const take = handler<{ text: string }, State>(({ text }, s) => { s.got = text; });
+const note = handler<{ text: string }, State>(({ text }, s) => { s.noted = text; });
+export const Work = pattern((s: PatternState<State>) => {
+    const send = take(s);
+    const tell = note(s);
+    const sent = once(send, s.order === "" ? undefined : { text: s.order });
+    return { send, tell, EXPORTS };
+});"#;
+
+fn executable(source: &str) -> ExecutablePlan {
+    let compiled = accepted(source);
+    decode_plan(&compiled.with_debug()).unwrap().executable
+}
+
+/// The queries that the rule `id` can run.
+fn usable(plan: &ExecutablePlan, id: RuleId) -> Vec<QueryId> {
+    let queries = plan.queries.iter();
+    let usable = queries.filter(|(_, q)| q.issues(plan, id) && !q.takes_arguments());
+    usable.map(|(&query, _)| query).collect()
+}
+
+/// The query of a later request also computes the request that it depends on,
+/// with inputs that the earlier one cannot have.
+#[test]
+fn a_new_query_leaves_the_rule_of_an_earlier_request_alone() {
+    let depends = r#"
+    const told = once<PerUser<boolean>>(tell, sent.pending ? undefined : { text: s.mine });
+    return { send, tell, "#;
+    let source = SILENT.replace("\n    return { send, tell, ", depends);
+    let area = "area: (q: { text: string }) => `${q.text}${told.pending}`";
+    for exports in [&format!("waits: sent.pending, {area}"), area] {
+        let plan = executable(&source.replace("EXPORTS", exports));
+        let rule = |scope| {
+            let mut rules = plan.rules.iter();
+            let found = rules.find(|(_, rule)| {
+                matches!(rule.principal, RulePrincipal::Writer { scope: s, .. } if s == scope)
+            });
+            let (&id, rule) = found.unwrap();
+            (id, rule.query)
+        };
+        let ((sent, first), (told, second)) = (rule(Scope::PerSpace), rule(Scope::PerUser));
+        assert!(usable(&plan, sent).contains(&first), "{exports}");
+        assert!(usable(&plan, told).contains(&second), "{exports}");
+        assert!(!plan.queries[&first].issues(&plan, told), "{exports}");
+    }
+}
+
+#[test]
+fn a_request_for_each_row_that_only_a_function_reads_has_a_query() {
+    let each = r#"
+    const each = s.orders.map((order) => once(send, { text: order.text }, order.text));
+    return { send, tell, "#;
+    let source = SILENT.replace("\n    return { send, tell, ", each).replace(
+        "EXPORTS",
+        "area: (q: { text: string }) => `${q.text}${each.some((one) => one.pending)}`, \
+         waits: sent.pending",
+    );
+    let plan = executable(&source);
+    for (&id, rule) in &plan.rules {
+        assert!(usable(&plan, id).contains(&rule.query));
+    }
+}
+
+/// Its name in the lock has the constant and the handler, and no position.
+#[test]
+fn a_request_that_only_a_function_reads_keeps_its_identifier() {
+    let area = |read: &str| format!("area: (q: {{ text: string }}) => `${{q.text}}${{{read}}}`");
+    let one = SILENT.replace("EXPORTS", &area("sent.pending"));
+    let before =
+        "    const told = once<PerUser<boolean>>(tell, { text: s.mine });\n    const sent = ";
+    let two = SILENT
+        .replace("    const sent = ", before)
+        .replace("EXPORTS", &area("sent.pending || told.pending"));
+    assert_ne!(one, two);
+
+    let lock = accepted(&one).updated_lock.clone();
+    let number = |lock: &PlanLock| {
+        let mut names = lock.relations.active.iter();
+        let found = names.find(|(name, _)| name.ends_with("/const:sent/once:take"));
+        *found.expect("the request has a name").1
+    };
+    let first = number(&lock);
+    let compiled = compile_in_process(&CompileRequest {
+        lock: Some(lock),
+        lock_mode: LockMode::Update,
+        ..request(&two)
+    });
+    let CompileResponse::Analyzed {
+        executable: Some(compiled),
+        ..
+    } = compiled
+    else {
+        panic!("{compiled:?}")
+    };
+    assert_eq!(number(&compiled.updated_lock), first);
+    let plan = decode_plan(&compiled.with_debug()).unwrap().executable;
+    assert_eq!(plan.rules.len(), 2);
+    for (&id, rule) in &plan.rules {
+        assert!(usable(&plan, id).contains(&rule.query));
+        let shared = matches!(
+            rule.principal,
+            RulePrincipal::Writer {
+                scope: Scope::PerSpace,
+                ..
+            }
+        );
+        assert_eq!(shared, id == RuleId(first));
+    }
+}
+
+/// A request that a function itself makes can use the parameter, so no rule
+/// can run it.
+#[test]
+fn a_request_that_is_never_sent_has_a_notice() {
+    let inside = r#"area: (q: { text: string }) => `${once(send, { text: q.text }).pending}`"#;
+    let waits = "waits: sent.pending";
+    let source = SILENT.replace("EXPORTS", &format!("{inside}, {waits}"));
+    let found = |source: &str| {
+        let CompileResponse::Analyzed { diagnostics, .. } = compile(source) else {
+            panic!("{source}")
+        };
+        let mut found = diagnostics.iter();
+        found.any(|d| d.severity == Severity::Notice && d.message.contains("never sent"))
+    };
+    assert!(found(&source));
+    assert!(!found(&SILENT.replace("EXPORTS", waits)));
+}
+
+/// The request's own query has the inputs of the queries that its event runs.
+#[test]
+fn a_request_on_a_page_can_read_an_answer_and_instances() {
+    for (read, text) in [
+        ("generateText({ prompt: s.who })", "read.result"),
+        (
+            r#"fetchText({ url: "https://example.com" })"#,
+            "read.result",
+        ),
+        (
+            r#"s.shops.find((shop) => shop.name === "North")"#,
+            "read?.name",
+        ),
+    ] {
+        for request in [
+            "once(send, TEXT ? { text: TEXT } : undefined)",
+            "agent<{ answer: string }>(TEXT ? { prompt: TEXT, ceiling: [] } : undefined)",
+        ] {
+            let source = r#"import { agent, fetchText, generateText, handler, once, pattern, UI, type Default, type Members, type PatternState } from "@commonfabric/pattern-language";
+interface Shop { name?: string }
+interface State { who: Default<string, "Ada">; got: Default<string, "">; shops: Members<Shop> }
+const take = handler<{ text: string }, State>(({ text }, s) => { s.got = text; });
+export const Work = pattern((s: PatternState<State>) => {
+    const send = take(s);
+    const read = READ;
+    const run = REQUEST;
+    return { send, waits: run.pending, [UI]: <main>{s.who}</main> };
+});"#
+                .replace("REQUEST", request)
+                .replace("READ", read)
+                .replace("TEXT", text);
+            accepted(&source);
+        }
+    }
+}
+
 #[test]
 fn generation_cannot_depend_on_session_state() {
     for request in [

@@ -105,8 +105,9 @@ impl Live {
             let calls = match plans.entry((plan, bound)) {
                 Entry::Occupied(calls) => calls.into_mut(),
                 Entry::Vacant(slot) => {
-                    let installed = installed_plan(reader, id, plan)?;
-                    slot.insert(installed.and_then(|i| space_calls(&i.plan, bound)))
+                    let (store, checked) = (self.core.store(), &self.application.plans);
+                    let installed = installed_plan(reader, store, checked, id, plan)?;
+                    slot.insert(installed.ready().and_then(|i| space_calls(&i.plan, bound)))
                 }
             };
             slot.insert(calls.clone().map(|unknown| CallReads {

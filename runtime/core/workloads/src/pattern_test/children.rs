@@ -91,6 +91,7 @@ impl Instance<'_> {
             .iter()
             .position(|plan| plan.verified().hash() == hash)
             .ok_or("missing child plan")?;
+        let classes = LabelStore::open(store).map_err(debug)?;
         let (pending, state) = Child::linked(
             &parent,
             &self.declaration(provider)?,
@@ -99,7 +100,7 @@ impl Instance<'_> {
             world,
             &store.space_identity().map_err(debug)?,
             labels,
-            &LabelStore::open(store).map_err(debug)?,
+            |label| classes.find_class(labels.resolve(label).ok()?),
         )
         .map_err(debug)?;
         Ok((pending, Created { provider, state }))
@@ -127,14 +128,11 @@ impl Instance<'_> {
                     && let Value::Reference(Reference::Handle(id)) = *value.value
                     && let Some(child) = self.children.committed.get(&id)
                 {
-                    let mark = labels
-                        .join_ids(&row.existence, &value.label)
-                        .map_err(debug)?;
-                    edges.push((interface, child, mark));
+                    edges.push((interface, child));
                 }
             }
         }
-        for (interface, child, label) in edges {
+        for (interface, child) in edges {
             let provider = self.declaration(child.provider)?;
             let frame = child
                 .state
@@ -148,7 +146,6 @@ impl Instance<'_> {
                 interface,
                 role,
                 audience: labels.public(),
-                label,
             };
             frame
                 .project_reference(

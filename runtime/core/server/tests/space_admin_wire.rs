@@ -258,7 +258,7 @@ async fn read_bytes(
     exchange(s, bytes).await
 }
 
-fn preview_parameters(id: [u8; 16], secret: Option<[u8; 32]>) -> Vec<u8> {
+fn preview_parameters(id: impl Into<Vec<u8>>, secret: Option<[u8; 32]>) -> Vec<u8> {
     let mut parameters = one(id);
     parameters.drain(4..8);
     if let Some(secret) = secret {
@@ -1349,16 +1349,86 @@ async fn install_instance(
     ) -> std::collections::BTreeMap<u32, Value>,
     rooted: bool,
 ) -> (FrameMessage, commonfabric_core_compiler::PlanLock, Space) {
+    install_instance_of(server, 1, number, entry, modules, bindings, rooted).await
+}
+
+/// Creates the space `number` for the person `owner` and installs an instance
+/// in it. The space with the owner's own number is that person's home. In the
+/// other spaces of the first person, the second one can write.
+async fn install_instance_of(
+    server: &Server,
+    owner: u8,
+    number: u8,
+    entry: &str,
+    modules: &[(&str, &str)],
+    bindings: impl FnOnce(
+        &commonfabric_core_compiler::PlanLock,
+    ) -> std::collections::BTreeMap<u32, Value>,
+    rooted: bool,
+) -> (FrameMessage, commonfabric_core_compiler::PlanLock, Space) {
+    let (mut owner, lock, target) = save_first(server, owner, number, entry, modules, rooted).await;
+    let args = arguments(
+        &[
+            (1, Value::Bytes(hex::decode(&lock.lineage).unwrap())),
+            (2, Value::Record(bindings(&lock))),
+            (3, Value::Bool(rooted)),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let frame = invoke(
+        &mut owner,
+        event(target, 2, SpaceVerbId::Instantiate, args, None),
+    )
+    .await;
+    (frame, lock, target)
+}
+
+/// Makes the first person's home as `cf home setup` does, which also names the
+/// texts of the home's first rows.
+async fn set_up_home(
+    server: &Server,
+    modules: &[(&str, &str)],
+    bindings: impl FnOnce(
+        &commonfabric_core_compiler::PlanLock,
+    ) -> std::collections::BTreeMap<u32, Value>,
+) -> (FrameMessage, commonfabric_core_compiler::PlanLock, Space) {
+    let (mut owner, lock, home) = save_first(server, 1, 1, "main.tsx", modules, true).await;
+    let args = arguments(
+        &[
+            (1, Value::Bytes(hex::decode(&lock.lineage).unwrap())),
+            (2, Value::Record(bindings(&lock))),
+            (3, Value::Bool(true)),
+            (4, Value::Bytes(b"[]".to_vec())),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let setup = event(home, 2, SpaceVerbId::Instantiate, args, None);
+    (invoke(&mut owner, setup).await, lock, home)
+}
+
+/// Creates a space as `install_instance_of` does and saves the first revision
+/// of a pattern in it. Returns the owner's session, the lock and the space.
+async fn save_first(
+    server: &Server,
+    owner: u8,
+    number: u8,
+    entry: &str,
+    modules: &[(&str, &str)],
+    rooted: bool,
+) -> (Socket, commonfabric_core_compiler::PlanLock, Space) {
     use commonfabric_core_compiler::PlanLock;
     use commonfabric_core_ir::plan::LineageId;
 
-    let mut owner = server.connect(1).await;
+    let shared = owner == 1 && number != 1;
     let lineage = LineageId([42; 32]);
-    let mut space = genesis(number, 1, 7);
+    let mut space = genesis(number, owner, 7);
+    let mut owner = server.connect(owner).await;
     space.genesis.root = rooted.then_some(lineage);
     space.genesis.sign(&key(number)).unwrap();
     let target = (id(number), create(&mut owner, &space).await);
-    if number != 1 {
+    if shared {
         commit(
             &mut owner,
             target,
@@ -1387,21 +1457,7 @@ async fn install_instance(
         panic!("{response:?}")
     };
     let lock = PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
-    let args = arguments(
-        &[
-            (1, Value::Bytes(lineage.0.to_vec())),
-            (2, Value::Record(bindings(&lock))),
-            (3, Value::Bool(rooted)),
-        ]
-        .into(),
-    )
-    .unwrap();
-    let frame = invoke(
-        &mut owner,
-        event(target, 2, SpaceVerbId::Instantiate, args, None),
-    )
-    .await;
-    (frame, lock, target)
+    (owner, lock, target)
 }
 
 async fn fresh_ui(entry: &str, modules: &[(&str, &str)]) {
@@ -1659,7 +1715,7 @@ fn search_map_with_external_reads_requires_full_evaluation() {
         .fields
         .insert(FieldUse {
             relation: site.relation,
-            field: site.fields[0],
+            field: site.columns()[0],
         });
     assert!(Site::windowed(&executable, query).is_none());
 }
@@ -1750,6 +1806,19 @@ async fn unit_event(socket: &mut Socket, target: Space, name: &str, nonce: u8) -
 async fn invoke_unit(socket: &mut Socket, target: Space, name: &str, nonce: u8) {
     let verb = unit_event(socket, target, name, nonce).await;
     assert_eq!(result(&invoke(socket, verb).await), &Value::Unit);
+}
+
+/// The message holds only the name in the pattern. It is the same for every
+/// cause, so it tells nothing about what the source of the wish offers.
+fn assert_wish_refused(reply: &FrameMessage, name: &str) {
+    use commonfabric_core_store::schema::outcome::Detail;
+    let message = format!("The wish \"{name}\" is not available.");
+    let expected = Detail::Handler(message.encode_utf16().collect());
+    assert!(
+        matches!(&reply.outcomes[0].kind, Outcome::Refused { reason }
+            if reason.detail() == Some(&expected)),
+        "{reply:?}"
+    );
 }
 
 async fn assert_hidden(socket: &mut Socket, app: Space, view: u32) {
@@ -2194,6 +2263,192 @@ export const Page = pattern((s: PatternState<State>) => ({
     server.stop().await;
 }
 
+/// A wish has to ask for the exact record that the home offers. Otherwise the
+/// rest of the page is there, and the page can tell that something is offered.
+#[tokio::test]
+async fn a_wish_that_does_not_fit_leaves_the_rest_of_the_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let home = r#"
+import {pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+type State = {name: Default<string,"Ada">; age: Default<number,3>};
+export const Home = pattern((s: PatternState<State>) => ({
+    profile: {name: s.name, age: s.age}
+}));
+"#;
+    let modules = [("main.tsx", home)];
+    install_instance(
+        &server,
+        1,
+        "main.tsx",
+        &modules,
+        |_| Default::default(),
+        true,
+    )
+    .await;
+    let source = r#"
+import {handler, isUnavailable, pattern, UI, type Default, type PatternState, type PerSpace,
+    type Wish} from '@commonfabric/pattern-language';
+type State = {count: PerSpace<Default<number,0>>; profile?: Wish<{name: string},"home","profile">};
+const add = handler<void,State>((_, s) => { s.count = s.count + 1; });
+const greet = handler<void,State>((_, s) => {
+    if (s.profile !== undefined) s.count = s.count + s.profile.name.length;
+});
+export const Page = pattern((s: PatternState<State>) => ({
+    add: add(s), greet: greet(s), count: s.count,
+    offer: isUnavailable(s.profile) ? "Not readable" : s.profile === undefined ? "Make one" : s.profile.name,
+    [UI]: <main><p>Rehearsal {s.count}</p><b>{s.profile?.name}</b></main>
+}));
+"#;
+    let (frame, lock) = instantiate_root(&server, "main.tsx", &[("main.tsx", source)]).await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let app = (id(10), instance.as_slice().try_into().unwrap());
+    let view = |name: &str| lock.views.active[&format!("entry#Page.{name}")];
+    // The second person has no home.
+    for (person, offer) in [(1, "Not readable"), (2, "Make one")] {
+        let url = format!("ws://{}/ws", server.addr);
+        let browser = socket::authenticate_url(url, person).await;
+        socket::subscription(
+            browser,
+            id(10).to_vec(),
+            instance.clone(),
+            false,
+            view("[UI]"),
+        )
+        .await;
+        let mut socket = server.connect(person).await;
+        let shown = rows(&mut socket, app, view("offer"), None).await;
+        assert_value(&shown, Value::text(&offer.into()));
+    }
+    let mut owner = server.connect(1).await;
+    invoke_unit(&mut owner, app, "add", 5).await;
+    let greet = unit_event(&mut owner, app, "greet", 6).await;
+    let refused = invoke(&mut owner, greet).await;
+    assert_wish_refused(&refused, "profile");
+    let count = rows(&mut owner, app, view("count"), None).await;
+    assert_value(&count, Value::Number(1.0_f64.to_bits()));
+    server.stop().await;
+}
+
+/// A session that is limited to the space may not read the person's home. A
+/// handler that can go on without the profile still runs, as it does for a
+/// person who has none.
+#[tokio::test]
+async fn a_session_limited_to_the_space_calls_a_handler_with_an_optional_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let home = r#"
+import {pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+export const Home = pattern((s: PatternState<{name: Default<string,"Ada">}>) => ({
+    profile: {name: s.name}
+}));
+"#;
+    let modules = [("main.tsx", home)];
+    install_instance(
+        &server,
+        1,
+        "main.tsx",
+        &modules,
+        |_| Default::default(),
+        true,
+    )
+    .await;
+    let source = r#"
+import {handler, isUnavailable, pattern, UI, type Default, type PatternState, type PerSpace,
+    type Wish} from '@commonfabric/pattern-language';
+type Profile = {name: string};
+type State = {
+    seen: PerSpace<Default<string,"nobody">>;
+    profile?: Wish<Profile,"home","profile">;
+    needed: Wish<Profile,"home","profile">;
+};
+const sign = handler<void,State>((_, s) => { s.seen = s.seen + "," + (s.profile?.name ?? "guest"); });
+const need = handler<void,State>((_, s) => { s.seen = s.needed.name; });
+export const Page = pattern((s: PatternState<State>) => ({
+    sign: sign(s), need: need(s), seen: s.seen,
+    offer: isUnavailable(s.profile) ? "Not readable" : s.profile === undefined ? "Make one" : s.profile.name,
+    [UI]: <p>{s.seen}</p>
+}));
+"#;
+    let (frame, lock) = instantiate_root(&server, "main.tsx", &[("main.tsx", source)]).await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let app = (id(10), instance.as_slice().try_into().unwrap());
+    let mut owner = server.connect(1).await;
+    invoke_unit(&mut owner, app, "sign", 1).await;
+    let mut seen = "nobody,Ada".to_string();
+
+    let scope = Scope {
+        spaces: commonfabric_core_identity::Covered::Only(vec![key(10).did().clone()]),
+        ..Scope::ALL
+    };
+    let start = now() / 1000 * 1000;
+    let link = Delegation::issue(
+        &key(1),
+        key(4).did().clone(),
+        Some(key(99).did().clone()),
+        Kind::ActsFor,
+        scope.clone(),
+        start,
+        Some(start + 55000),
+    )
+    .unwrap();
+    let limits = [
+        (1, vec![], Some(scope.encode().unwrap())),
+        (4, vec![link.encode().unwrap()], None),
+    ];
+    let mut nonce = 2;
+    for (signer, chain, scope) in limits {
+        // A program and a browser reach different engines.
+        for kind in [ClientKind::Row, socket::browser()] {
+            let browser = matches!(kind, ClientKind::Engine(_));
+            let case = format!("signer {signer}, browser {browser}");
+            let (chain, scope) = (chain.clone(), scope.clone());
+            let (mut limited, control, _) = open_enrolled(
+                server.addr,
+                signer,
+                kind,
+                chain,
+                scope,
+                vec![],
+                vec!["base".into()],
+                None,
+            )
+            .await;
+            assert!(matches!(control, Control::Welcome { .. }), "{case}");
+            // The server opens no page for a browser with such a session.
+            if !browser {
+                let offer = lock.views.active["entry#Page.offer"];
+                let shown = rows(&mut limited, app, offer, None).await;
+                assert_value(&shown, Value::text(&"Not readable".into()));
+            }
+            // A session can call a root only after it asked for it itself. It asks
+            // before the first call, whose changes come on the same connection.
+            let mut calls = vec![];
+            for name in ["sign", "need"] {
+                calls.push((name, unit_event(&mut limited, app, name, nonce).await));
+                nonce += 1;
+            }
+            for (name, call) in calls {
+                let reply = invoke(&mut limited, call).await;
+                if name == "need" {
+                    assert_wish_refused(&reply, "profile");
+                } else {
+                    assert_eq!(result(&reply), &Value::Unit, "{case}");
+                    seen += ",guest";
+                }
+            }
+            let view = lock.views.active["entry#Page.seen"];
+            let shown = rows(&mut owner, app, view, None).await;
+            assert_value(&shown, Value::text(&seen.as_str().into()));
+        }
+    }
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn outside_link_in_a_role_view_requires_public_read_access() {
     let source = r#"
@@ -2319,6 +2574,7 @@ export const Page = pattern((s: PatternState<{}>) => ({[UI]:<div><Panel/></div>}
         held_plan_hashes: vec![],
         positions: Some(first.positions),
         include_changes: false,
+        session_values: vec![],
     });
     reader
         .send(Message::Binary(resume.encode().unwrap().into()))
@@ -2742,11 +2998,7 @@ export const Page = pattern((s: PatternState<State>) => ({
         invoke_unit(&mut sender, app, "reset", 12).await;
         let call = unit_event(&mut sender, app, "note", 13).await;
         let reply = invoke(&mut sender, call).await;
-        assert!(
-            matches!(&reply.outcomes[0].kind, Outcome::Refused { reason }
-                if reason.class() == ReasonClass::Policy),
-            "{reply:?}"
-        );
+        assert_wish_refused(&reply, "missing");
     }
     server.stop().await;
 }
@@ -3045,6 +3297,7 @@ fn contains_value(rows: &[u8], value: Value) -> bool {
     rows.windows(encoded.len() - 8).any(|v| v == &encoded[8..])
 }
 
+#[track_caller]
 fn assert_value(rows: &[u8], value: Value) {
     assert!(contains_value(rows, value), "{rows:?}");
 }
@@ -6065,10 +6318,25 @@ export const Counter=pattern((s:PatternState<State>)=>({increment:increment(s),v
     );
 }
 
+#[path = "support/cross_space_verbs.rs"]
+mod cross_space_verbs;
+
 #[path = "support/instance_bindings.rs"]
 mod instance_bindings;
+#[path = "support/part_lookups.rs"]
+mod part_lookups;
+#[path = "support/plan_loads.rs"]
+mod plan_loads;
+#[path = "support/refused_plans.rs"]
+mod refused_plans;
 #[path = "support/removed_instances.rs"]
 mod removed_instances;
+#[path = "support/root_upgrades.rs"]
+mod root_upgrades;
+#[path = "support/undone_rows.rs"]
+mod undone_rows;
+#[path = "support/wished_instances.rs"]
+mod wished_instances;
 
 #[tokio::test]
 async fn retained_verb_dispatches_after_the_provider_adds_an_optional_argument() {
@@ -6316,6 +6584,19 @@ export const Heading = pattern((s:PatternState<{item:Item}>)=>({[UI]:<h1>{s.item
     let s = Server::start(root, &cli);
     let space = s.address(space);
     let source = s.address(source);
+
+    // The page of the branch uses a plan that only the branch has.
+    let list_lock = PlanLock::parse(next["lock"].as_str().unwrap()).unwrap();
+    let mut socket = socket::authenticate_url(format!("{}/ws", s.origin), 1).await;
+    let view = list_lock.views.active["entry#List.[UI]"];
+    let on = Some(save_branch.parse().unwrap());
+    let page = read(&mut socket, row(&app["instance"]), view, vec![], on).await;
+    let ServerMessage::First(page) = page else {
+        panic!("{page:?}")
+    };
+    assert_eq!(page.dictionaries.plans[..4], 2u32.to_le_bytes());
+    drop(socket);
+
     let reader = reader
         .replace("count:number", "count:number;total:number")
         .replace("size:s.list.count", "size:s.list.total");

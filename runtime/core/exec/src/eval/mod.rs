@@ -30,6 +30,7 @@ pub use query::postings;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use query::{LookupCache, Slices};
 pub(crate) mod types;
+pub use types::with_presence;
 
 pub use query::{OutputRow, QueryOutput};
 
@@ -340,7 +341,7 @@ impl<'a> Evaluator<'a> {
     }
 
     /// Reads the query of a view, where each expression fails by itself.
-    pub(crate) fn as_view(&self) -> Self {
+    pub fn as_view(&self) -> Self {
         Self {
             isolated: true,
             ..*self
@@ -898,12 +899,7 @@ impl<'a> Evaluator<'a> {
             .unwrap_or_else(|| Datum::new(Value::Undefined, labels.public()));
         value.label = cfc::declare(labels, &value.label, declared)?;
         value.label = cfc::observe(labels, &value.label, &binding)?;
-        if let TypeDef::Optional { .. } = self.plan.types[def.ty.0 as usize]
-            && !matches!(*value.value, Value::Some(_) | Value::Undefined)
-        {
-            value = Datum::new(Value::Some(value.clone()), value.label);
-        }
-        Ok(value)
+        Ok(with_presence(self.plan(), def.ty, value))
     }
 
     /// Reads an input that holds a list, for a view that shows its elements.

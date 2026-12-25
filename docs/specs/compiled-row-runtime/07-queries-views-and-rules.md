@@ -326,6 +326,9 @@ declares one only where the author asks.
   therefore has the budget of VIEW-30, a stated multiple of the window. A
   walk that spends it stops, and the engine builds a grouped derived
   relation with each group's first row and an index in the window's order.
+  The build reads the head of each group. It reads a whole group only where
+  the group's first row compares equal to another group's and the window
+  reaches one of the two.
   A demand retains at most four windows' worth of groups, up to 1,024 groups
   and one MiB of key and class buffers. The engine maintains the index as
   group winners change. If a build or update exceeds either limit, the
@@ -749,12 +752,13 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   principal, or that of an _issue_ (LANG-136), which only the rule of an issue
   has (PLAN-105). An event of a space-scope `once` call belongs to no person.
   It runs as the creator of the instance (LIFE-84), whoever made the commit
-  that caused it. A commit in the space by somebody who may not write to it
-  causes no event of an issue. The next evaluation of the instance with another
-  cause sends what such a commit made due: a commit of a person who may write,
-  an answer, or a change in another space that is read here. The server
-  evaluates and runs an event of the creator in a session of its own, which has
-  the rights of the creator acting with no delegation, belongs to no
+  that caused it. That includes a person who may only send events to the space.
+  What such a person causes is limited by the rate of their events (SHARE-17),
+  by the bound of their own rows (SHARE-25) and by the budget of the rule
+  (VIEW-69), which all people share. The rows that an event of the creator
+  writes have the creator as their author and do not count as the person's. The
+  server evaluates and runs an event of the creator in a session of its own,
+  which has the rights of the creator acting with no delegation, belongs to no
   connection, and serves only this. That holds as well for an instance that a
   delegate made, whose creator is the person it acted for, and after the
   delegation has ended. The event's record then holds no signer and no
@@ -776,9 +780,12 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   call that somebody else's event made due and that has not started. Where
   several people's chains wait for one answer, that person is the first of them
   who may write. The answer to a request that only a view reads begins a chain
-  of its own, for the principal of the request. A chain that was begun by
-  someone who may not write to the space sends no event of an `agent` call in
-  it. The record that fixes the principal (LABEL-99) is the record of the
+  of its own, for the principal of the request. A harness takes a run, and
+  records its result, in a session of the person whom the run works for and with
+  verbs that need the role `writer`. A chain that was begun by someone who may
+  not write to the space therefore sends no event of an `agent` call in it. The
+  next evaluation that a person who may write causes sends it for that person.
+  The record that fixes the principal (LABEL-99) is the record of the
   instance's creation, or the causing event's own record, beside which the
   firing is written (VIEW-65), so no party chooses it afterwards. The check of
   VIEW-67 is made for that principal when the firing runs. A person whose
@@ -1117,12 +1124,17 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
 - **T-VIEW-27. The principal of an issue.** A pattern issues an event once for
   each row of a list in the space scope. Its creator and another writer each
   add a row, with no subscription open: each event has the creator as its
-  acting principal and no signer. A row that a sender adds sends no event until
-  a writer adds the next one, and then both rows send theirs. A row that only
-  its writer may read sends nothing, and one that only the creator may read
-  sends an event whose result no other member reads. The creator's role is
-  revoked: the next row gives a refusal that is recorded, and its call reads as
-  `creator-lost-access` for every reader, one who joined later included. The
+  acting principal and no signer. So does the event of a row that a sender adds,
+  also where the budget holds it and the sender has left the space before it is
+  sent. An `agent` call for that row, and a call in the user scope, starts
+  nothing for the sender. The `agent` call starts when a writer adds the next
+  row, and works for the writer.
+  A row that only its writer may read sends nothing, and one that only the
+  creator may read sends an event whose result no other member reads. The
+  creator's role is revoked: a row that a sender adds sends nothing, and the
+  next row of a writer gives a refusal for both that is recorded. Their calls
+  read as `creator-lost-access` for every reader, one who joined later
+  included. The
   role is granted again: the row after that sends its event. Two people each
   make an instance, and each instance's events have its own creator. A member
   who may not read an instance changes a row in another space that the instance
@@ -1137,9 +1149,10 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   principal, and each person's partition holds one value. A person whose role
   is revoked after their write and before the firing causes a refusal that is
   recorded and no write. A row added through a session with an `acts-for` link
-  gives a user-scope event that records the delegate and is refused a verb the
-  delegation does not cover. A firing carries no evidence of a gesture, and a
-  verb that requires it refuses the event. A user-scope issue sends nothing for
+  gives a user-scope event that records the delegate. The event is admitted
+  also if the delegation covers only the verb that added the row (IDENT-14). A
+  firing carries no evidence of a gesture, and a verb that requires it refuses
+  the event. A user-scope issue sends nothing for
   a person who has neither written nor read. It sends one event for a person on
   their first read, as that person, and none on their second read or on another
   person's read or write. Each person's marker is in that person's partition.
@@ -1179,10 +1192,15 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   spends its budget and the derived relation is built, for rows of three
   classes of which the viewer reads two, and for two groups whose first
   rows compare equal in the order, where the group whose value occurs
-  first in the relation holds the later of the two rows. After a commit
-  that gives a group a new first row, the next read holds it. The window
-  by a key is exported with no `map`, and a row client reads it by a
-  window as rows of the collection's type (PLAN-102).
+  first in the relation holds the later of the two rows. The step from one
+  group to the next is one seek that sorts nothing, also where each group
+  holds one row, and no read passes all entries of the large group. After a
+  commit that gives a group a new first row, the next read holds it. A first
+  row that moves to another group is the first row there, and after its
+  deletion each group shows its next one. During 400 random commits, with four
+  ranks and with forty, each read gives the rows that a recomputation gives.
+  The window by a key is exported with no `map`, and a row
+  client reads it by a window as rows of the collection's type (PLAN-102).
 - **T-VIEW-28. Unified incremental views and provisional deltas.** A space
   holds 10,000 rows of a plan that binds a `Home` wish, renders an inside
   link and an outside link, holds a `BlobRef`, reads `myRole`, and declares
