@@ -59,6 +59,8 @@ impl Open {
     }
 }
 
+static SKIP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 impl Shared {
     /// Opens the space `id` for a request of `peer`, or returns `false` if it is
     /// parked and would refuse the request. Its slot then looks to the caller
@@ -70,7 +72,8 @@ impl Shared {
         peer: &Peer,
         request: Option<&Request>,
     ) -> HostResult<bool> {
-        if let Some(root) = slot.parked(self, id)?
+        if !SKIP.load(std::sync::atomic::Ordering::Relaxed)
+            && let Some(root) = slot.parked(self, id)?
             // Files that cannot be read decide nothing. Opening the space
             // finds out what is wrong with them.
             && self.refuses(id, peer, Open::of(request, root)).unwrap_or(false)
@@ -589,6 +592,134 @@ mod tests {
         std::fs::rename(&journal, journal.with_extension("aside"))?;
         let failed = answer(directory, &mut outsider, id, describe(id, instance)).await;
         assert!(failed.is_err());
+        Ok(())
+    }
+
+    fn spread(mut times: Vec<f64>) -> String {
+        times.sort_by(f64::total_cmp);
+        let at = |q: usize| times[(times.len() - 1) * q / 100];
+        format!(
+            "min {:.3} p25 {:.3} median {:.3} p75 {:.3} ms",
+            at(0),
+            at(25),
+            at(50),
+            at(75)
+        )
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn measure_first_page() -> HostResult<()> {
+        use std::{
+            sync::atomic::Ordering::Relaxed,
+            time::{Duration, Instant},
+        };
+        const SOURCE: &str = r#"
+import {pattern, handler, type PatternState, type Default} from "@commonfabric/pattern-language";
+type State = {items:Default<{name:string}[],[]>};
+const add = handler<{value:string},State>(({value},s)=>{
+    for (const name of value.split(" ")) s.items.push({name});
+});
+export default pattern((s: PatternState<State>)=>({add:add(s), names:s.items.map(item=>item.name)}));
+"#;
+        let rows: usize = std::env::var("ROWS")?.parse()?;
+        let members: u32 = std::env::var("MEMBERS")?.parse()?;
+        let space = Fixture::new()?;
+        let (directory, id) = (&space.directory, space.id);
+        let shared = &directory.shared;
+        let (instance, handler, view, plan) = {
+            let mut turn = shared.turn(id).await?;
+            let live = turn.slot.live.as_mut().unwrap();
+            crate::directory::routing::tests::install_setter(live, &space.peer, SOURCE)?
+        };
+        let mut owner = session(AuthorityCase::Direct, 2)?;
+        owner.1.ids.lock().unwrap().sent(id, instance);
+        let mut n = 0;
+        let mut count = 0;
+        while count < rows {
+            n += 1;
+            let words = vec!["name"; (rows - count).min(500)].join(" ");
+            let mut message = EventMessage {
+                space: id.to_vec(),
+                instance: instance.to_vec(),
+                handler,
+                plan: Some(plan),
+                ..crate::directory::routing::tests::setter_message(1, &words)
+            };
+            message.client_event_id = [vec![0; 28], (n as u32).to_be_bytes().to_vec()].concat();
+            let request = Request::View(ClientMessage::Event(message), Default::default());
+            let reply = answer(directory, &mut owner, id, request).await?;
+            let (frame, _) = crate::protocol::FrameMessage::decode_batch(&reply)?;
+            if matches!(frame.outcomes[0].kind, Outcome::Busy { .. }) {
+                n -= 1;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
+            }
+            assert!(
+                matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
+                "{frame:?}"
+            );
+            count += (rows - count).min(500);
+        }
+        assert_eq!(directory.park_idle(Duration::ZERO)?, 1);
+        let mut store = Store::open(space.file("data")?.join("space.sqlite"))?;
+        for m in 0..members {
+            let mut key = [6; 32];
+            key[..4].copy_from_slice(&m.to_be_bytes());
+            let key = commonfabric_core_store::events::PrincipalId(key);
+            store.set_member(Subject::Principal(key), Some(Role::Reader))?;
+        }
+        store.set_member(
+            Subject::Principal(commonfabric_core_store::events::PrincipalId(
+                SigningKey::from_seed(&[5; 32]).did().digest(),
+            )),
+            Some(Role::Reader),
+        )?;
+        store.park()?;
+        let mut member = session(AuthorityCase::Direct, 5)?;
+        member.1.ids.lock().unwrap().sent(id, instance);
+        let mut outsider = session(AuthorityCase::Direct, 7)?;
+        let page = || {
+            let Request::View(ClientMessage::Subscribe(mut m), options) =
+                subscribe(id, &instance, view, vec![])
+            else {
+                unreachable!()
+            };
+            m.window.count = 50;
+            Request::View(ClientMessage::Subscribe(m), options)
+        };
+        let (mut before, mut after, mut alone, mut refused) = (vec![], vec![], vec![], vec![]);
+        for i in 0..124 {
+            let skip = i % 2 == 0;
+            SKIP.store(skip, Relaxed);
+            directory.park_idle(Duration::ZERO)?;
+            assert!(!is_open(directory, id).await?);
+            let start = Instant::now();
+            let reply = answer(directory, &mut member, id, page()).await?;
+            let time = start.elapsed().as_secs_f64() * 1e3;
+            assert!(matches!(
+                crate::protocol::ServerMessage::decode(&reply)?,
+                ServerMessage::First(_)
+            ));
+            directory.park_idle(Duration::ZERO)?;
+            SKIP.store(false, Relaxed);
+            let start = Instant::now();
+            assert!(!shared.refuses(id, &member.1, Open::Nothing)?);
+            let check = start.elapsed().as_secs_f64() * 1e3;
+            let start = Instant::now();
+            answer(directory, &mut outsider, id, page()).await?;
+            let refusal = start.elapsed().as_secs_f64() * 1e3;
+            if i >= 4 {
+                if skip { &mut before } else { &mut after }.push(time);
+                alone.push(check);
+                refused.push(refusal);
+            }
+        }
+        println!("rows {count} members {members}");
+        println!("  first page without the check: {}", spread(before));
+        println!("  first page with the check:    {}", spread(after));
+        println!("  the check alone:              {}", spread(alone));
+        println!("  a refused request:            {}", spread(refused));
         Ok(())
     }
 }

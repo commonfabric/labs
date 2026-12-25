@@ -11224,7 +11224,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
         install_setter(live, writer, source)
     }
 
-    fn install_setter(
+    pub(in crate::directory) fn install_setter(
         live: &mut Live,
         writer: &Peer,
         source: &str,
@@ -14220,7 +14220,7 @@ export default pattern((s: PatternState<State>) => {{
         Ok(())
     }
 
-    fn setter_message(n: u8, value: &str) -> crate::protocol::EventMessage {
+    pub(in crate::directory) fn setter_message(n: u8, value: &str) -> crate::protocol::EventMessage {
         use commonfabric_core_protocol::argument::{Argument, encode_arguments};
         crate::protocol::EventMessage {
             space: vec![3; 32],

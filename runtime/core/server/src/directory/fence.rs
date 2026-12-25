@@ -149,7 +149,7 @@ pub(super) mod tests {
         pub(in crate::directory) directory: Directory,
         pub(in crate::directory) id: SpaceId,
         pub(in crate::directory) instance: SpaceId,
-        peer: Arc<Peer>,
+        pub(in crate::directory) peer: Arc<Peer>,
         output: DeliveryQueue,
         _lease: Lease,
         root: tempfile::TempDir,
