@@ -1138,17 +1138,12 @@ impl Live {
     }
 
     /// The plan with the names of its lock, or `None` if the space no longer has
-    /// its source or this build refuses the plan.
+    /// the lock or this build refuses the plan.
     pub(in crate::directory) fn program(
         &self,
         hash: PlanHash,
     ) -> HostResult<Option<super::super::compose::Program>> {
-        let Some(files) = self
-            .reader
-            .borrow_mut()
-            .read(|s| s.source_bundle(hash))?
-            .and_then(|bundle| bundle.files)
-        else {
+        let Some(lock) = self.core.plan_lock(hash)? else {
             return Ok(None);
         };
         let assets = match self.application.assets(self.core.store(), hash) {
@@ -1161,9 +1156,7 @@ impl Live {
             assets => assets?,
         };
         Ok(super::super::compose::Program::installed(
-            assets,
-            hash,
-            &files.lock,
+            assets, hash, &lock,
         ))
     }
 

@@ -704,7 +704,7 @@ mod tests {
     #[test]
     fn frame_targets_stay_with_their_subscription_in_wire_order() {
         use super::super::{Reader, blob, frame_policies, id_from_bytes};
-        use commonfabric_core_ir::plan::{PlanHash, RelationId};
+        use commonfabric_core_ir::plan::PlanHash;
 
         let hash = PlanHash([5; 32]);
         let build = |subscriptions: &[u32]| {
