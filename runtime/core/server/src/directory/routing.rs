@@ -6682,6 +6682,23 @@ pub(super) mod tests {
         ))
     }
 
+    /// Returns the turn of the space once it is closed. The evaluation of its
+    /// changed instances can hold the turn before that.
+    async fn parked_turn(directory: &super::super::Directory, id: SpaceId) -> HostResult<Turn> {
+        let parked = async {
+            loop {
+                directory.park_idle(std::time::Duration::ZERO)?;
+                let turn = directory.shared.turn(id).await?;
+                if turn.slot.live.is_none() {
+                    return Ok(turn);
+                }
+                drop(turn);
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(60), parked).await?
+    }
+
     /// The wave reserving `id` gives its reservation up.
     async fn reservation_ends(shared: &super::super::create::Shared, id: SpaceId) {
         let token = shared.waves.lock().unwrap().reserved.get(&id).cloned();
@@ -16484,15 +16501,21 @@ export const Source=pattern((s:PatternState<State>)=>({add:add(s),count:s.count}
         assert_eq!(pins()?, 1);
 
         // A change that can have installed another plan takes up the rule.
+        // An open space keeps the refusal of the plan.
         refused.lock().unwrap().remove(&PlanHash(space.hash));
-        directory.park_idle(std::time::Duration::ZERO)?;
-        let mut turn = shared.turn(space.id).await?;
+        let mut turn = parked_turn(&directory, space.id).await?;
         turn.slot.wake(shared, space.id)?;
         let live = turn.slot.live.as_mut().unwrap();
         live.publication_changed(true)?;
         drop(turn);
-        reservation_ends(shared, space.id).await;
-        assert!(queue.pending_rules(None)?.is_empty());
+        let taken_up = async {
+            while !queue.pending_rules(None)?.is_empty() {
+                reservation_ends(shared, space.id).await;
+                tokio::task::yield_now().await;
+            }
+            HostResult::Ok(())
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(60), taken_up).await??;
         let completed = cuts
             .into_iter()
             .map(|cut| shared.completed_rule_count(cut, space.id));
@@ -16554,20 +16577,7 @@ export const Work=pattern((s:PatternState<State>)=>{
             } else {
                 refused.lock().unwrap().insert(hash);
             }
-            // The space parks once its instances have been evaluated.
-            let parked = async {
-                loop {
-                    directory.park_idle(std::time::Duration::ZERO)?;
-                    let turn = shared.turn(space.id).await.unwrap();
-                    if turn.slot.live.is_none() {
-                        return HostResult::Ok(turn);
-                    }
-                    drop(turn);
-                    tokio::task::yield_now().await;
-                }
-            };
-            let minute = std::time::Duration::from_secs(60);
-            let mut turn = tokio::time::timeout(minute, parked).await??;
+            let mut turn = parked_turn(&directory, space.id).await?;
             turn.slot.wake(shared, space.id)?;
             for _ in 0..2 {
                 let mut waits = false;
