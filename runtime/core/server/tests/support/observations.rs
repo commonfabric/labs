@@ -11,7 +11,7 @@ fn private() -> Label {
     }
 }
 
-fn agent_credentials() -> (Delegation, Scope) {
+pub(super) fn agent_credentials() -> (Delegation, Scope) {
     let start = now() - 1000;
     let link = Delegation::issue(
         &key(1),
@@ -1184,10 +1184,15 @@ export const Threads=pattern((s:PatternState<State>)=>({
 
 /// Lets the second person read `space` for the first.
 pub(super) fn read_grant(space: u8, restricted: bool) -> Vec<u8> {
+    read_grant_to(2, space, restricted)
+}
+
+/// Lets `reader` read `space` for the first person.
+pub(super) fn read_grant_to(reader: u8, space: u8, restricted: bool) -> Vec<u8> {
     use commonfabric_core_identity::{Covered, ReadDelegation, ReadsFor};
     ReadDelegation::issue(
         &key(1),
-        key(2).did().clone(),
+        key(reader).did().clone(),
         Some(key(99).did().clone()),
         ReadsFor,
         Scope {
