@@ -130,6 +130,15 @@ pub fn member(value: &Datum) -> Option<Id> {
     }
 }
 
+/// Whether a value refers to an instance or to a pattern.
+fn refers(value: &Datum) -> bool {
+    let value = match &*value.value {
+        Value::Some(inner) => inner,
+        _ => value,
+    };
+    matches!(*value.value, Value::Reference(_))
+}
+
 /// Read the selected export under the same display ceiling as a text hole.
 pub(crate) fn slot_text(
     eval: &Evaluator,
@@ -787,7 +796,12 @@ impl Windows {
                 Some(TemplateNode::MemberView { member, .. }) => {
                     Some(definition.holes[member].field)
                 }
-                Some(TemplateNode::Application { .. }) => None,
+                Some(TemplateNode::Application { sub_plan, .. }) => {
+                    match host.interface.ref_sites.get(sub_plan) {
+                        Some(Binding::Column { field }) => Some(*field),
+                        _ => None,
+                    }
+                }
                 _ => return Err(Refusal::InvalidInput),
             };
             let owner = self.addresses.iter().find(|(p, addr)| {
@@ -806,7 +820,7 @@ impl Windows {
                                 row.id == place.row
                                     && field.is_none_or(|field| {
                                         row.fields().is_ok_and(|fields| {
-                                            fields.get(&field.0).and_then(member).is_some()
+                                            fields.get(&field.0).is_some_and(refers)
                                         })
                                     })
                             })
