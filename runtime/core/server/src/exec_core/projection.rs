@@ -1462,17 +1462,19 @@ impl ExecSpaceCore {
             read.labels,
             &current.relations,
         )?;
-        rows.extend(current.prediction_rows(
-            Release {
-                plan: &verified,
-                policy: &policy,
-                session: &peer.session,
-            },
-            root,
-            &host.viewer(actor, policy.instance, columns::Source::Store(read.store())),
-            read.labels,
-            next_views,
-        )?);
+        rows.extend(with_release_reader(reader.clone(), || {
+            current.prediction_rows(
+                Release {
+                    plan: &verified,
+                    policy: &policy,
+                    session: &peer.session,
+                },
+                root,
+                &host.viewer(actor, policy.instance, columns::Source::Store(read.store())),
+                read.labels,
+                next_views,
+            )
+        })?);
         let mut remaining = baseline
             .rows
             .iter()
