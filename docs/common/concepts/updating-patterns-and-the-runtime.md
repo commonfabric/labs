@@ -70,6 +70,15 @@ endorsements do not carry over. The server does that by itself after it installs
 a release, where the publisher offers the source and the follow keeps it.
 [What is built](#what-is-built) names one exception.
 
+A page can look different after a recompile, without a save. Something that a
+compiler fault kept from working can start to work. For example, an older
+compiler stored the fields of a theme without their names, so the theme had no
+effect. After the recompile, the page has the theme's colors and fonts. The
+state inspector shows "server" for a version that the server compiled, and the
+succession in the `lineages` view
+([LIFE-68](../../specs/compiled-row-runtime/13-lifecycle-and-migration.md))
+marks it.
+
 A label that becomes looser by accident is a security bug, like any other.
 [Finding regressions](#finding-regressions) describes how to find those.
 Refusing every relaxation is not the way to do it.
@@ -141,9 +150,9 @@ releases. The equivalents here are:
    kind how the plans differ. Generated patterns can be compared the same way,
    which is not built.
 2. **State what should change.** A compiler change names the effects it is
-   expected to have, such as `confidentiality relaxed` or `writers`, in its line
-   of the compiler's version list. Continuous integration fails where an
-   unchanged pattern shows such an effect and the line does not name it.
+   expected to have, such as `confidentiality relaxed` or `writers`, in its file
+   in `runtime/core/compiler/plan-changes/`. Continuous integration fails where
+   an unchanged pattern shows such an effect and the file does not name it.
 3. **Do a blind run.** This is our canary release. The new build compiles the
    patterns installed in a deployment without installing the results. Nobody
    sees the patterns. It reports only from a fixed list: the kind of
@@ -212,7 +221,7 @@ a browser gets the new build when it reloads.
 | Keeping write access and endorsements when a pattern is compiled again | Partly built. The rule is that both carry over without a new statement (LABEL-126). Write access does, because a pattern names its handlers by numbers that its lock keeps. An endorsement of the old plan does not cover the new one by itself yet |
 | Saving over a plan that an older compiler made | Works where the compiler relaxed a label or a check. Only what the new source loosens is refused (LIFE-96). A save is still refused where stored rows would have to be rewritten, which includes a label that the compiler tightened. After a label was relaxed, a handler that reads a field and writes the result back to it, such as `s.done = !s.done`, is refused on rows where it had done so before. A compiler change that relaxes a label has to wait until that works |
 | Relaxing a label in a runtime update without a save, or in a release that a follow brings | Not built. The upgrade check refuses every loosened label there, whether the source or the compiler caused it |
-| Comparing plans between two compilers | Works for the patterns in this repository. A pull request that changes the compiler shows the differences by kind in its job summary, and a warning for each kind of relaxed label. A difference fails the pull request only where the compiler gets no new version, or where it is a looser label, another writer, a retired number, a refusal or a plan that only one compiler makes, and the line of the new version does not name it. A comparison that cannot run fails it too. Generated patterns are not compared |
+| Comparing plans between two compilers | Works for the patterns in this repository. A pull request that changes the compiler shows the differences by kind in its job summary, and a warning for each kind of relaxed label. A difference fails the pull request only where the compiler gets no new version, or where it is a looser label, another writer, a retired number, a refusal or a plan that only one compiler makes, and the file of the change does not name it. A comparison that cannot run fails it too. Generated patterns are not compared |
 | Checking that a server can update its own patterns | Works for Home, Proposals and Profile. `deno task check-system-patterns` fails a pull request where the update from the base commit's version is refused. It names the pattern and the reason |
 | The blind run, notices to publishers, and the setting that forbids relaxations | Not built |
 
@@ -227,14 +236,15 @@ they exist:
 - Review a compiler change for labels that became looser or tighter without
   anyone intending it. `deno task compare-row-plans` lists them for the
   patterns in this repository.
-- Add a line at the end of the list in `runtime/core/compiler/src/version.rs` in
-  every change after which the compiler can give another plan for the same source
-  or refuse it, or the verifier can refuse an installed plan. Never remove,
-  change or move a line. `deno task compare-row-plans` fails where a pattern in
-  this repository shows such a change and no line was added, and where an earlier
-  line is not in its place. It prints the effects that the line has to name. The
-  server compiles a refused plan again only with a later version of the compiler
-  (LIFE-99).
+- Add a file to `runtime/core/compiler/plan-changes/` in every change after which
+  the compiler can give another plan for the same source or refuse it, or the
+  verifier can refuse an installed plan. The `README.md` there says what to
+  write. Never remove, rename or change a file that is on `main`.
+  `deno task compare-row-plans` fails where a pattern in this repository shows
+  such a change and no file was added, and where an earlier file or the closed
+  list in `src/version.rs` was changed. It prints the effects that the file has
+  to name. The server compiles a refused plan again only with a later version of
+  the compiler (LIFE-99).
 - If a new check of the plan verifier covers more than a pattern's pages, leave
   stored plans out of it (`predecessor` in `runtime/core/verify/src/plan/`)
   where an upgrade does not rely on it. An upgrade also checks the plan that it
