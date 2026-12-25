@@ -18,7 +18,7 @@ use commonfabric_core_abi::{
     Core,
     describe::{Callable, Describe, Described, ExportKind, Type},
     resolve::{Kind, Resolved, ResolvedMessage},
-    session::{ClientKind, Control, FIRST_VIEW},
+    session::{ClientKind, Control, FIRST_DRAWING, FIRST_VIEW},
 };
 use commonfabric_core_address::Authority;
 use commonfabric_core_exec::roles::{Role, SpaceRoles, Subject};
@@ -29,8 +29,8 @@ use commonfabric_core_server::{
     http::serve_directory,
     lifecycle::{Features, Sessions},
     protocol::{
-        ClientMessage, Positions, ReadOptions, ServerMessage, SubscribeMessage, UnsubscribeMessage,
-        ViewWindow, WindowMessage,
+        ClientMessage, FirstMessage, Positions, ReadOptions, ServerMessage, SubscribeMessage,
+        UnsubscribeMessage, ViewWindow, WindowMessage,
     },
     resolve::{Resolver, SessionIds, space_instance},
 };
@@ -493,6 +493,41 @@ async fn opening_an_engine_mounts_the_authorized_ui_in_session_order() {
     };
     assert_eq!((first.seq, first.request_id, first.sub_id), (3, 3, 65536));
     assert_ne!(first.dictionaries.plans, [0; 4]);
+    // The page can draw the screen before its core has started (CLIENT-59).
+    let drawn = first.changes.clone().expect("changes of the first screen");
+    let paint = |changes| {
+        // The host numbers the deliveries of a core from 1.
+        let message = ServerMessage::First(FirstMessage {
+            seq: 1,
+            changes,
+            ..first.clone()
+        });
+        let mut core = Core::default();
+        let reply = core.deliver(&message.encode().unwrap());
+        assert!(reply.starts_with(b"CRAB\x01\x00"), "{reply:?}");
+        let tick = [b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat();
+        let paint = core.tick(&tick);
+        assert!(paint.starts_with(b"CRAB\x01\x00"), "{paint:?}");
+        paint[6..].to_vec()
+    };
+    let whole = paint(None);
+    assert!(whole.starts_with(&drawn));
+    // The core renders the same screen, so its first paint adds nothing.
+    let adds = paint(Some(drawn.clone()));
+    assert!(adds.starts_with(&[0; 8]), "{adds:?}");
+    // It replaces a screen that another version of the server drew.
+    let mut other = drawn;
+    *other.last_mut().unwrap() ^= 1;
+    let replaced = paint(Some(other));
+    let count = std::iter::zip(&whole, &replaced)
+        .position(|(whole, replaced)| whole != replaced)
+        .expect("another number of changes");
+    assert_eq!(replaced[count], whole[count] + 1);
+    let unmount = [1, 0, 0, 0, 0, 0];
+    assert_eq!(
+        replaced[count + 4..],
+        [&unmount, &whole[count + 4..]].concat()
+    );
     let next = Described::decode(&exchange(&mut browser, server.describe()).await).unwrap();
     assert_eq!((next.seq, next.request_id), (4, 11));
     server.stop().await;
@@ -526,6 +561,41 @@ async fn opening_an_explicit_presentation_mounts_its_declared_view() {
         panic!("Expected a mounted presentation")
     };
     assert_eq!((first.seq, first.request_id, first.sub_id), (3, 3, 65536));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn an_opening_view_carries_changes_only_for_a_browser_that_draws_them() {
+    let server = Server::start(plan(), 1, None).await;
+    let address = format!("cf://{}/{}/~root", server.addr, did(&installed::id(1)));
+    for draws in [false, true] {
+        let features: &[&str] = if draws {
+            &[FIRST_VIEW, FIRST_DRAWING]
+        } else {
+            &[FIRST_VIEW]
+        };
+        let (mut browser, reply) = first_view::open_with(
+            server.addr,
+            server.instance,
+            engine_kind(),
+            1,
+            &[address.as_bytes()],
+            features,
+        )
+        .await;
+        let Control::Welcome { offers, .. } = reply else {
+            panic!("Expected a session")
+        };
+        assert_eq!(offers.iter().any(|name| name == FIRST_DRAWING), draws);
+        ResolvedMessage::decode(&receive(&mut browser).await).unwrap();
+        Described::decode(&receive(&mut browser).await).unwrap();
+        let ServerMessage::First(first) =
+            ServerMessage::decode(&receive(&mut browser).await).unwrap()
+        else {
+            panic!("Expected a mounted view")
+        };
+        assert_eq!(first.changes.is_some(), draws);
+    }
     server.stop().await;
 }
 

@@ -1,4 +1,7 @@
-import { savedDevice } from "../../lib-shell/test/device.fixture.ts";
+import {
+  deviceKeys,
+  savedDevice,
+} from "../../lib-shell/test/device.fixture.ts";
 import { expect } from "@std/expect";
 import { FakeTime } from "@std/testing/time";
 
@@ -14,6 +17,7 @@ import {
   RowUnavailable,
 } from "@commonfabric/lib-shell/row";
 import { interaction, type SignedDescription } from "@commonfabric/client";
+import { binaryRecords } from "@commonfabric/client/host";
 import {
   type Bytes,
   coseToBeSigned,
@@ -267,7 +271,7 @@ async function endedPage(
     BigInt(Date.now() + 30 * 86_400_000),
     () => Promise.resolve(),
   );
-  const device = await savedDevice(storage);
+  const stored = await binaryRecords(storage).readAll(deviceKeys);
   const url = "https://shell.invalid/" + new SigningKey().did;
   const page = browser(url);
   const description = {
@@ -324,7 +328,7 @@ async function endedPage(
           page.body.children.find((c) => c.className === "row-interruption") ||
         null,
     },
-    indexedDB: recordStore(new Map([["cf.row.device.v1", device]])),
+    indexedDB: recordStore(new Map(deviceKeys.map((k, i) => [k, stored[i]]))),
     localStorage: storage,
     fetch: () => {
       discoveries++;
@@ -1071,6 +1075,31 @@ describe("registrationStatus()", () => {
     const status = registrationStatus(recording.promise);
     recording.reject(new Error("Enrollment refused"));
     expect(await status).toEqual({
+      ready: false,
+      notice: "Device registration failed. Reload to try again.",
+    });
+  });
+
+  it("does not ask for a reload when the connection ended, and skips Home", async () => {
+    const connection = (readyState: number) => ({
+      socket: { readyState } as WebSocket,
+    });
+    // The page can have its next connection before the registration fails.
+    for (const next of [WebSocket.CLOSED, WebSocket.OPEN]) {
+      const recording = Promise.withResolvers<boolean>();
+      let current = connection(WebSocket.OPEN);
+      const status = registrationStatus(recording.promise, () => current);
+      Object.assign(current.socket, { readyState: WebSocket.CLOSED });
+      current = connection(next);
+      recording.reject(new Error("Connection closed"));
+      expect(await status).toEqual({ ready: false });
+    }
+  });
+
+  it("asks for a reload when the registration fails on an open connection", async () => {
+    const socket = { readyState: WebSocket.OPEN } as WebSocket;
+    const recording = Promise.reject(new Error("Enrollment refused"));
+    expect(await registrationStatus(recording, () => ({ socket }))).toEqual({
       ready: false,
       notice: "Device registration failed. Reload to try again.",
     });
