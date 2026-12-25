@@ -321,6 +321,19 @@ function cargoChecks(built: Built): Check[] {
       ".",
     ),
     inCore(
+      "check-system-patterns",
+      "gate",
+      [Deno.execPath(), "task", "check-system-patterns"],
+      [
+        ...systemPatternInputs(built),
+        "tasks/check-row-patterns.ts",
+        "tasks/check-system-patterns.ts",
+        "tasks/compare-row-plans.ts",
+        "tasks/test-topology/cargo.ts", // Names the patterns' sources.
+      ],
+      ".",
+    ),
+    inCore(
       "native-compiler-agreement",
       "gate",
       denoRun("base/pattern-language/test/harness/agreement.ts"),
@@ -386,6 +399,29 @@ function compilerInputs(built: Built): string[] {
     `${CORE}/rust-toolchain.toml`,
     "base/pattern-language/src/",
   ];
+}
+
+/**
+ * What decides whether a server saves its own patterns again at its start: the
+ * patterns, the compiler, and the code that saves them. Where these are the
+ * same, the plans are the installed ones, and the start saves nothing.
+ */
+function systemPatternInputs(built: Built): string[] {
+  return [
+    ...compilerInputs(built),
+    `${CORE}/server/src/directory/source.rs`,
+    `${CORE}/server/src/directory/system.rs`,
+    `${CORE}/server/src/directory/system/`,
+    `${CORE}/server/tests/system_update.rs`,
+    "patterns/system/home/",
+    "patterns/system/profile/",
+    "patterns/system/proposals/",
+  ];
+}
+
+/** {@link systemPatternInputs} of the repository at `root`. */
+export async function systemPatternSources(root: string): Promise<string[]> {
+  return systemPatternInputs(builtFrom(await cargoCrates(root, CORE)));
 }
 
 /** {@link compilerInputs} of the repository at `root`. */
