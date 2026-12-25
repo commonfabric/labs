@@ -90,6 +90,11 @@ pub enum Change {
     Refused {
         event: Option<Vec<u8>>,
     },
+    /// An event was saved, but its answer lacks what it changed in the tab, and
+    /// this browser cannot tell.
+    Unreturned {
+        event: Vec<u8>,
+    },
     /// The batch paints the new baseline of a view that the page already showed.
     Baseline,
     /// The element of a gesture is gone, or stands for another row or view.

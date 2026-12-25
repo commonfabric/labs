@@ -1,6 +1,7 @@
 //! Handlers that read a list of the tab and write stored values (CLIENT-53).
 
 use super::*;
+use commonfabric_core_identity::delegation::Scope;
 
 /// `HANDLERS` declares `act`. The first engine serves a page by itself, and the
 /// directory serves a page that shows an answer.
@@ -302,23 +303,105 @@ async fn an_answer_without_the_lists_still_has_the_plain_values() {
     }
 }
 
-/// SIDE-526: the server has only the outcome of a press whose answer was lost,
-/// and not the values that its run left in the tab. The page cannot run this
-/// handler, so it keeps what it had until the next press.
+/// A press that the page cannot run itself, since it reads a stored field.
+const SAVE: &str = "s.lines.push({ text: `${s.count}` }); \
+                    s.count = s.count + 1; s.note = `${s.count} saved`;";
+
+/// The connection ends between the commit and its answer. The page asks for the
+/// outcome and gets the values too (CLIENT-144), also if this answer gets lost.
 #[tokio::test]
-async fn a_tab_misses_the_values_of_a_lost_answer() {
-    for line in ["", "s.lines.push({ text: `${s.count}` });"] {
-        let act = format!("{line} s.count = s.count + 1; s.note = `${{s.count}} saved`;");
-        let [_, page] = pages(LIST, &act);
+async fn a_tab_gets_the_values_of_a_lost_answer() {
+    for page in pages(LIST, SAVE) {
+        let page = page.replace(
+            "<i>",
+            "<u>{s.lines.map((line) => <s>{line.text}</s>)}</u><i>",
+        );
         let mut app = Harness::install(compile(&page), &[1, 1]).await;
         let press = app.submit(0, click("Act"));
         app.lose_reply(&press).await;
-        committed(&app.settle(press).await);
-        assert_eq!(texts(app.view(0), "p"), ["1", ""], "{line}");
-        assert_eq!(app.view(0).one("i").text, "none", "{line}");
+        app.reconnect(0).await;
+        assert!(app.ask(&press).await);
+        assert!(!app.view(0).unreturned);
+        assert_eq!(texts(app.view(0), "p"), ["1", ""]);
+        assert_eq!(app.view(0).one("i").text, "1 saved");
+        assert_eq!(texts(app.view(0), "s"), ["0"]);
+        // The second answer changes nothing, and the values are not used twice.
+        assert!(app.ask(&press).await);
+        assert_eq!(texts(app.view(0), "s"), ["0"]);
         committed(&app.fire(0, click("Act")).await);
-        assert_eq!(app.view(0).one("i").text, "2 saved", "{line}");
+        assert_eq!(app.view(0).one("i").text, "2 saved");
+        assert_eq!(texts(app.view(0), "s"), ["0", "1"]);
+        assert_eq!(app.view(1).one("i").text, "none");
         app.shutdown().await;
+    }
+}
+
+/// Another device of the same person asks for the event, and gets the outcome
+/// only.
+#[tokio::test]
+async fn the_values_of_a_lost_answer_stay_with_their_session() {
+    for page in pages(LIST, SAVE) {
+        let mut app = Harness::install(compile(&page), &[1, 1]).await;
+        app.delegate(1, Scope::ALL);
+        app.reconnect(1).await;
+        let press = app.submit(0, click("Act"));
+        app.send_unheard(&press).await;
+        assert!(!app.ask_from(1, &press).await);
+        assert_eq!(app.view(1).one("i").text, "none");
+        assert!(app.ask(&press).await);
+        assert_eq!(app.view(0).one("i").text, "1 saved");
+        app.shutdown().await;
+    }
+}
+
+/// A restarted server has only the outcome. The page keeps what it had and
+/// learns that the press was saved.
+#[tokio::test]
+async fn a_tab_learns_that_the_values_of_a_lost_answer_are_gone() {
+    for page in pages(LIST, SAVE) {
+        let mut app = Harness::install(compile(&page), &[2, 1]).await;
+        let press = app.submit(1, click("Act"));
+        app.send_unheard(&press).await;
+        let offline = app.go_offline().await;
+        let mut app = app.restart(compile(&page), &[2]).await;
+        app.come_back(offline).await;
+        assert!(!app.ask(&press).await);
+        assert!(app.view(1).unreturned);
+        assert_eq!(texts(app.view(1), "p"), ["1", ""]);
+        assert_eq!(app.view(1).one("i").text, "none");
+        // The next press runs once and brings its own values.
+        committed(&app.fire(1, click("Act")).await);
+        assert_eq!(texts(app.view(1), "p"), ["2", ""]);
+        assert_eq!(app.view(1).one("i").text, "2 saved");
+        app.shutdown().await;
+    }
+}
+
+/// The new session of the page may read public data only. So it does not get the
+/// private text that the server still has for it.
+#[tokio::test]
+async fn a_right_that_was_lost_withholds_the_values_of_a_lost_answer() {
+    let limited = Scope {
+        reads: Some(vec![]),
+        ..Scope::ALL
+    };
+    for page in pages(LIST, SAVE) {
+        let page = page.replace(
+            "note: PerSession<Default<string, \"none\">>",
+            "note: PerSession<Mine<Default<string, \"none\">>>",
+        );
+        for (scope, gets) in [(Scope::ALL, true), (limited.clone(), false)] {
+            let mut app = Harness::install(compile(&page), &[1]).await;
+            app.delegate(0, Scope::ALL);
+            app.reconnect(0).await;
+            let press = app.submit(0, click("Act"));
+            app.delegate(0, scope);
+            app.lose_reply(&press).await;
+            app.ask(&press).await;
+            assert_eq!(app.view(0).unreturned, !gets);
+            assert_eq!(app.view(0).one("i").text == "1 saved", gets);
+            app.shutdown().await;
+        }
     }
 }
 

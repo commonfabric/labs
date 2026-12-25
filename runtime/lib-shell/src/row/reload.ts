@@ -216,6 +216,10 @@ export class RowSession {
   readonly #tried: string;
   readonly #receipts = new Map<string, PromiseWithResolvers<EventOutcome>>();
   readonly #recovered = new Set<Recovered>();
+
+  /** One promise for each view that has to subscribe on the new connection. */
+  readonly #subscribing = new Set<Promise<void>>();
+
   readonly #generations = new Map<string, bigint>();
   readonly #rows = new Map<
     string,
@@ -286,12 +290,19 @@ export class RowSession {
   /**
    * Checks uncertain events against the replacement connection. Several views
    * can move to it at once. The last check covers all of them, so each result
-   * goes to every view that has asked and is not released.
+   * goes to every view that has asked and is not released. It waits until each
+   * view has `subscribed`, since the answer can be for any of them.
    */
-  async reconnected(recovered?: Recovered) {
+  async reconnected(recovered?: Recovered, subscribed?: Promise<void>) {
     if (recovered) this.#recovered.add(recovered);
+    if (subscribed) this.#subscribing.add(subscribed);
     this.#connecting = true;
     try {
+      while (this.#subscribing.size) {
+        const views = [...this.#subscribing];
+        await Promise.all(views);
+        for (const view of views) this.#subscribing.delete(view);
+      }
       await this.#resume();
     } finally {
       this.#connecting = false;

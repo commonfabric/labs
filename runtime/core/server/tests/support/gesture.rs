@@ -107,6 +107,8 @@ pub fn carries(message: &ServerMessage, text: &str) -> bool {
 pub struct View {
     elements: Vec<Element>,
     pub refused: bool,
+    /// The page does not know what a saved event changed in it (CLIENT-144).
+    pub unreturned: bool,
     wait: Option<Wait>,
 }
 
@@ -240,6 +242,8 @@ impl Drop for Renderer {
 
 struct Viewer {
     signer: u8,
+    /// Delegations with which the signer acts for another person.
+    chain: Vec<Vec<u8>>,
     socket: Socket,
     connected: bool,
     core: Core,
@@ -279,6 +283,7 @@ impl Viewer {
     fn start(socket: Socket, first: FirstMessage, signer: u8) -> Self {
         let mut viewer = Self {
             signer,
+            chain: vec![],
             socket,
             connected: true,
             core: Core::default(),
@@ -905,11 +910,97 @@ impl Harness {
     /// Sends an event and loses the connection with the reply to it.
     #[allow(dead_code)]
     pub async fn lose_reply(&mut self, submission: &Submission) {
+        self.send_unheard(submission).await;
+        self.reconnect(submission.actor).await;
+    }
+
+    /// Sends an event, and lets the page miss the reply to it.
+    #[allow(dead_code)]
+    pub async fn send_unheard(&mut self, submission: &Submission) {
         let viewer = &mut self.viewers[submission.actor];
         let event = submission.event.clone().unwrap();
         viewer.send(ClientMessage::Event(event)).await;
         receive(&mut viewer.socket).await;
-        self.reconnect(submission.actor).await;
+    }
+
+    /// Asks what became of an event, as a page does that lost the reply. Says
+    /// whether the values of the event came before the answer.
+    #[allow(dead_code)]
+    pub async fn ask(&mut self, submission: &Submission) -> bool {
+        self.ask_from(submission.actor, submission).await
+    }
+
+    /// Does the same on another page.
+    #[allow(dead_code)]
+    pub async fn ask_from(&mut self, index: usize, submission: &Submission) -> bool {
+        use commonfabric_core_ir::bundle::content_hash;
+        use commonfabric_core_protocol::outcome_query::{OutcomeQuery, Settled, SettledState};
+        let viewer = &mut self.viewers[index];
+        let event = submission.event.as_ref().unwrap();
+        let id = &event.client_event_id;
+        let query = OutcomeQuery {
+            request_id: 9_000,
+            space_id: installed::id(SPACE),
+            target: content_hash(&event.outcome_target().unwrap()),
+            client_event_id: content_hash(id),
+        };
+        let query = Message::Binary(query.encode().unwrap().into());
+        viewer.socket.send(query).await.unwrap();
+        let mut came = false;
+        let receipt = loop {
+            let bytes = timeout(LIMIT, viewer.socket.next()).await;
+            let bytes = bytes.expect("Missing answer").unwrap().unwrap().into_data();
+            if let Some(settled) = Settled::decode(&bytes) {
+                let SettledState::Found(receipt) = settled.state else {
+                    panic!("Expected a stored outcome, got {settled:?}")
+                };
+                break receipt;
+            }
+            let message = ServerMessage::decode(&bytes).unwrap();
+            viewer.deliver(&message, 0);
+            let ServerMessage::Frame(frame) = message else {
+                panic!("Expected a frame, got {message:?}")
+            };
+            viewer.advance(&frame);
+            for outcome in &frame.outcomes {
+                assert_eq!(&outcome.client_event_id, id);
+                came = true;
+            }
+        };
+        if !came {
+            // The host hands the plain answer to its core as a frame.
+            let outcome = EventOutcome {
+                client_event_id: id.clone(),
+                kind: Outcome::Receipt(Box::new(receipt)),
+            };
+            let frame = FrameMessage {
+                seq: 1,
+                dictionaries: Default::default(),
+                deltas: vec![],
+                outcomes: vec![outcome],
+                replies: vec![],
+            };
+            viewer.deliver(&ServerMessage::Frame(frame), 0);
+        }
+        came
+    }
+
+    /// Lets another key act for the person of a page from its next session on.
+    #[allow(dead_code)]
+    pub fn delegate(&mut self, index: usize, scope: commonfabric_core_identity::delegation::Scope) {
+        use commonfabric_core_identity::delegation::{Delegation, Kind};
+        const PERSON: u8 = 1;
+        const AGENT: u8 = 4;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let start = now.as_secs() * 1000;
+        let agent = key(AGENT).did().clone();
+        let end = Some(start + 600_000);
+        let kind = Kind::Represents;
+        let link = Delegation::issue(&key(PERSON), agent, None, kind, scope, start, end).unwrap();
+        let viewer = &mut self.viewers[index];
+        assert!([PERSON, AGENT].contains(&viewer.signer));
+        viewer.signer = AGENT;
+        viewer.chain = vec![link.encode().unwrap()];
     }
 
     /// Changes the rows that the stored answer to an event lists.
@@ -965,7 +1056,7 @@ impl Harness {
         viewer.connected = true;
         let positions = values.is_none().then_some(viewer.positions);
         let session_values = values.unwrap_or_default();
-        let mut socket = authenticate(self.addr, SPACE, viewer.signer).await;
+        let mut socket = open_page(self.addr, viewer.signer, &viewer.chain).await;
         socket.instance = viewer.socket.instance;
         viewer.socket = socket;
         viewer.request += 1;

@@ -79,6 +79,10 @@ const sessions = {
   scope: "The access that this session was given does not cover this action.",
 };
 
+/** Says why the page does not show what an action did to it. */
+const UNRETURNED = "Your action was saved. The connection ended before this " +
+  "page learned what the action changed here. You do not need to repeat it.";
+
 /** Only public handler text carries displayable detail. */
 export function refusalMessage(reason: Reason): string {
   switch (reason.class) {
@@ -370,9 +374,9 @@ export async function mountPattern(
           return true;
         },
       },
-      recoverEvents(recovered) {
+      recoverEvents(recovered, subscribed) {
         settleRecovered = recovered;
-        recovery = session.reconnected(forwardRecovered);
+        recovery = session.reconnected(forwardRecovered, subscribed);
         const { socket } = current;
         return recovery.catch((error) => {
           // The next connection checks the actions again.
@@ -381,6 +385,7 @@ export async function mountPattern(
       },
       hasPendingReplay: (wake) => session.hasPendingReplay(wake),
       onInvocation: notice.made.bind(notice),
+      onUnreturned: () => notice.show(UNRETURNED),
       onOutcome(outcome) {
         if (closed) return;
         view.acknowledge(outcome.clientEventId, outcome.kind);

@@ -102,6 +102,8 @@ export type Change =
     readonly event: unknown;
     readonly reason: Reason;
   }
+  /** An event was saved, but the page does not know what it changed in the tab. */
+  | { readonly kind: "Unreturned"; readonly event: string }
   /** The batch paints the new baseline of a view that the page already showed. */
   | { readonly kind: "Baseline" };
 

@@ -5677,12 +5677,39 @@ impl Shared {
                         retries.pop_first();
                     }
                 }
-                Settled {
+                let committed = match &state {
+                    crate::protocol::SettledState::Found(receipt)
+                        if matches!(
+                            receipt.disposition,
+                            crate::protocol::Disposition::Committed { .. }
+                        ) =>
+                    {
+                        Some(receipt.clone())
+                    }
+                    _ => None,
+                };
+                let settled = Settled {
                     seq: 1,
                     request_id: m.request_id,
                     state,
                 }
-                .encode()
+                .encode();
+                let asked = crate::exec_core::answers::Asked {
+                    signer: peer.verified.signer().digest(),
+                    space: id,
+                    event: key,
+                };
+                // The frame settles the event together with its values, and the
+                // page then passes over the plain answer (CLIENT-54).
+                let kept = committed.and_then(|r| Some((r, self.answers.find(&asked)?)));
+                if let Some((receipt, kept)) = kept {
+                    slot.update(|live| live.answer_again(peer, kept, receipt))?;
+                    if let Some(bytes) = settled {
+                        peer.send(bytes);
+                    }
+                    return Ok(());
+                }
+                settled
             }
             _ => None,
         };

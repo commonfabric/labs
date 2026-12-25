@@ -1156,6 +1156,7 @@ impl BrowserCore {
                 // Its answer decides whether the event counts (CLIENT-46).
                 entry.handler = None;
                 entry.confirmed_mixed = None;
+                entry.known = false;
                 entry.edits.clear();
                 entry.allocations.clear();
             }
@@ -1183,6 +1184,10 @@ impl BrowserCore {
                 } else {
                     for overlay in &mut self.session_local {
                         overlay.doubt(&entry);
+                    }
+                    if !entry.known && !entry.session_writes.is_empty() {
+                        let event = entry.id.clone();
+                        self.staged.push(Change::Unreturned { event });
                     }
                 }
                 for (&old, &new) in &rekeys {

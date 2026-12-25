@@ -210,6 +210,10 @@ fn change(write: &mut Writer, change: &Change) -> Result<()> {
             }
             Ok(())
         }
+        Change::Unreturned { event } => {
+            write.byte(16)?;
+            super::blob_out(write, event)
+        }
         Change::Threw { text } => {
             write.byte(11)?;
             write.text(&text.to_utf16())

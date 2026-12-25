@@ -37,6 +37,7 @@ import {
   type EventOutcome,
   FrameWriter,
 } from "../src/protocol/mod.ts";
+import type { Change } from "../src/render/change.ts";
 import { testDom } from "./dom.ts";
 import { Setter, VisibleRows } from "../src/trusted/burst.ts";
 import {
@@ -87,7 +88,11 @@ function fixture() {
 
 function recoveryHost(
   throwOnError = false,
-  options?: Pick<RowClientHostOptions, "recoverEvents" | "onOutcome">,
+  options?: Pick<
+    RowClientHostOptions,
+    "recoverEvents" | "onOutcome" | "onUnreturned"
+  >,
+  changes: () => Change[] = () => [],
 ) {
   const { document, root } = testDom();
   const sent: Bytes[] = [];
@@ -95,6 +100,12 @@ function recoveryHost(
   const times: (bigint | undefined)[] = [];
   let now = 123;
   const retries = new Set<() => void>();
+  let frame: (() => void) | undefined;
+  const paint = () => {
+    const run = frame;
+    frame = undefined;
+    run?.();
+  };
   const advance = (ms: number) => {
     now += ms;
     for (const run of Array.from(retries)) {
@@ -165,13 +176,16 @@ function recoveryHost(
     codec: {
       encodeGesture: () => bytes(),
       decodeSubmit: () => ({ subId: 1, event, changes: [] }),
-      decodeChanges: () => ({ changes: [] }),
+      decodeChanges: () => ({ changes: changes() }),
       encodeDelivery: (b) => b,
       decodeDelivery: () => [],
     },
     clock: { now: () => now },
     scheduler: {
-      requestFrame: () => () => {},
+      requestFrame: (run) => {
+        frame = run;
+        return () => frame = undefined;
+      },
       delay: (run) => {
         retries.add(run);
         return () => retries.delete(run);
@@ -205,6 +219,7 @@ function recoveryHost(
     sent,
     times,
     advance,
+    paint,
   };
 }
 
@@ -308,6 +323,93 @@ describe("D52 session-bound interactions", () => {
     generation: 1n,
     clientEventId: bytes(32, 4).toHex(),
   } as const;
+
+  for (const lost of [false, true]) {
+    const name = lost
+      ? "says that a saved action left values which the page did not get"
+      : "says nothing where the first answer to an action has no values";
+    it(name, async () => {
+      let told = 0;
+      let changes: Change[] = [];
+      let painted = 0;
+      const {
+        host,
+        listener,
+        queried,
+        event,
+        errors,
+        subscribe,
+        click,
+        paint,
+      } = recoveryHost(false, { onUnreturned: () => told++ }, () => {
+        painted += changes.length;
+        return changes;
+      });
+      const outcome = {
+        kind: "committed",
+        clientEventId: event.clientEventId,
+        generation: 1n,
+        positions: { space: 1n },
+        minted: [],
+        result: { kind: "value", value: { kind: "unit" } },
+      } as const;
+      try {
+        subscribe();
+        host.submit(click);
+        if (lost) {
+          listener.connected(false);
+          listener.connected(true);
+          const query = decodeOutcomeQuery(await queried.promise);
+          changes = [{ kind: "Unreturned", event: event.clientEventId }];
+          listener.receive(encodeSettled({
+            kind: "settled",
+            seq: 1n,
+            requestId: query.requestId,
+            state: { kind: "found", outcome },
+          }));
+        } else {
+          changes = [{ kind: "Unreturned", event: event.clientEventId }];
+          listener.receive(encodeMessage({
+            kind: "frame",
+            seq: 1n,
+            deltas: [],
+            outcomes: [outcome],
+            plans: bytes(0),
+            identifiers: bytes(0),
+            labels: bytes(0),
+          }));
+        }
+        expect(host.accessForTestingOnly.pendingEventSpace(event.clientEventId))
+          .toBeUndefined();
+        paint();
+        expect(painted).toBe(1);
+        expect(told).toBe(lost ? 1 : 0);
+        expect(errors).toEqual([]);
+      } finally {
+        await host.close();
+      }
+    });
+  }
+
+  it("lets a journal ask only after the page subscribed or lost its connection", async () => {
+    const asked: number[] = [];
+    const ready: Promise<void>[] = [];
+    const { host, listener, sent, subscribe } = recoveryHost(false, {
+      recoverEvents(_settle, subscribed) {
+        const call = subscribed.then(() => void asked.push(sent.length));
+        ready.push(call);
+        return call;
+      },
+    });
+    subscribe();
+    listener.connected(false);
+    listener.connected(true);
+    await ready[0];
+    expect(sent.map((b) => b[5])).toEqual([0, 0]);
+    expect(asked).toEqual([2]);
+    await host.close();
+    await Promise.all(ready);
+  });
 
   it("sends the next action after an outcome that only the journal received", async () => {
     const outcomes: EventOutcome[] = [];

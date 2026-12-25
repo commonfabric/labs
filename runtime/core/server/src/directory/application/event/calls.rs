@@ -1742,6 +1742,10 @@ impl Live {
             if !self.application.receipts.always_shown(&store, message)? {
                 edits.returned = None;
             }
+            if let Some(result) = &edits.returned {
+                let instance = message.instance.as_slice().try_into()?;
+                (self.application).keep_answer(peer, message, instance, result);
+            }
             if let Some(engine) = &mut self.engine {
                 engine.commit_controls(
                     peer,

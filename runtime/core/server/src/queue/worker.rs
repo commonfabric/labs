@@ -312,6 +312,11 @@ impl Paused {
         &mut self.subscribed.directory_frames
     }
 
+    /// Sends `outcome` to a session with its next frame, or nothing for `None`.
+    pub(crate) fn repeat(&mut self, outcome: Option<(SessionId, EventOutcome)>) {
+        self.subscribed.again = outcome.into_iter().collect();
+    }
+
     pub(crate) fn begin_directory_event(&mut self) {
         self.subscribed.directory_origin = None;
     }
@@ -1017,6 +1022,9 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
 struct Subscriptions {
     directory_frames: BTreeMap<SessionId, Option<FrameMessage>>,
     directory_origin: Option<DeliveryOrigin>,
+    /// Outcomes that sessions asked for again. Each goes with the frame that
+    /// returns what its event left in the tab.
+    again: Vec<(SessionId, EventOutcome)>,
     editors: editors::Relay,
     sessions: HashMap<SessionId, (ActingSession, HashSet<u32>)>,
 }
@@ -1122,6 +1130,14 @@ impl Subscriptions {
         if !events.is_empty() {
             self.note_directory_batch(origin);
         }
+        self.again.retain(|(id, outcome)| {
+            let frame = frames.get_mut(id);
+            let waits = frame.is_none();
+            if let Some(frame) = frame {
+                frame.outcomes.push(outcome.clone());
+            }
+            waits
+        });
         let active = queue.state.lock().expect("queue lock").sessions.clone();
         for id in disconnect {
             if let Some(session) = active.get(&id) {

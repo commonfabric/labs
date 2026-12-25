@@ -324,6 +324,7 @@ impl Trees {
                     | Change::ListReason { list, .. }
                     | Change::Rekey { list, .. } => id(explicit(&mut list.instance))?,
                     Change::Refused { .. }
+                    | Change::Unreturned { .. }
                     | Change::Baseline
                     | Change::Outdated
                     | Change::Threw { .. } => {}

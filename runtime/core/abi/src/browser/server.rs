@@ -323,6 +323,15 @@ fn first(
     write.finish_message()
 }
 
+/// The bytes that a frame needs for what one event left in its tab.
+pub fn session_result_bytes(
+    result: &commonfabric_core_exec::client::SessionResult,
+) -> Option<usize> {
+    let mut edits = Writer::payload();
+    super::views::write_session(&mut edits, result, &Label::clone).ok()?;
+    Some(edits.finish().len())
+}
+
 /// Encodes one sequenced release frame in the row-client protocol.
 pub fn encode_frame(
     delivery: &commonfabric_core_exec::client::release::CheckedFrame,

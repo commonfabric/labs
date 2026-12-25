@@ -1593,11 +1593,16 @@ impl Live {
                             if let Some(changes) = ui.and_then(|ui| ui.returned.take())
                                 && self.application.receipts.always_shown(&store, message)?
                             {
-                                returned = Some(commonfabric_core_exec::client::SessionResult {
+                                let result = commonfabric_core_exec::client::SessionResult {
                                     event: message.client_event_id.clone(),
                                     plan: installed.hash,
                                     changes,
-                                });
+                                };
+                                if branch.is_none() {
+                                    (self.application)
+                                        .keep_answer(peer, message, instance, &result);
+                                }
+                                returned = Some(result);
                             }
                             if let Some(engine) = &mut self.engine
                                 && (session_changed

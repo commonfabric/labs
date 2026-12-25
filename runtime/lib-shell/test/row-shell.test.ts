@@ -1178,6 +1178,35 @@ describe("Compiled-row shell", () => {
     }
   });
 
+  it("asks for outcomes only after every view that moves has subscribed", async () => {
+    const { original, peer, events } = run(disk());
+    let asked = 0;
+    peer.queryOutcome = ({ clientEventId }) => {
+      asked++;
+      return Promise.resolve({
+        kind: "found",
+        outcome: { kind: "undisclosed", generation: 1n, clientEventId },
+      });
+    };
+    const views = [0, 1].map(() => Promise.withResolvers<void>());
+    try {
+      await original.boot();
+      original.submit(events[0], "Edit");
+      const moved = Promise.all(
+        views.map((view) => original.reconnected(() => {}, view.promise)),
+      );
+      views[0].resolve();
+      await new Promise((resolve) => setTimeout(resolve));
+      expect(asked).toBe(0);
+      views[1].resolve();
+      await moved;
+      expect(asked).toBeGreaterThan(0);
+      expect(original.pending).toEqual([]);
+    } finally {
+      original.close();
+    }
+  });
+
   for (const problem of ["fresh-gesture-required", "unknowable"]) {
     it(
       "reports " + problem + " without re-signing a reviewed action",

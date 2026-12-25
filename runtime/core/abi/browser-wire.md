@@ -327,14 +327,14 @@ transport carries unchanged.
   the lists of the tab: the same identifier and plan hash, and a list of lists
   with ascending relations. Each is a u32 relation, a label blob that says who
   may know its rows, a byte that is 1 if the tab may not learn the changes, and
-  its steps in order. A step is a byte and the 32-byte identifier of a row. After
-  0, which removes the row, nothing follows. After 1 the row stays in its place.
-  After 2 it is new and the last one, and the 32-byte site and the u64 number of
-  its creation follow, as in a receipt. After 3 it goes behind the row whose
-  identifier follows. Then 1, 2 and 3 have a list of u32 field numbers. Each has
-  a byte that is 0 if the tab may not learn the value, or 1 and a value as in tag
-  4. The server sends tag 5 only to a session that names `tab-list-changes`. A
-  zero-length blob leaves rows unchanged. To confirm a
+  its steps in order. A step is a byte and the 32-byte identifier of a row.
+  After 0, which removes the row, nothing follows. After 1 the row stays in its
+  place. After 2 it is new and the last one, and the 32-byte site and the u64
+  number of its creation follow, as in a receipt. After 3 it goes behind the row
+  whose identifier follows. Then 1, 2 and 3 have a list of u32 field numbers.
+  Each has a byte that is 0 if the tab may not learn the value, or 1 and a value
+  as in tag 4. The server sends tag 5 only to a session that names
+  `tab-list-changes`. A zero-length blob leaves rows unchanged. To confirm a
   window change, the correlated delta appends an optional 32-byte cursor and a
   u32 count after the edit list, including an explicit zero edit count when the
   rows are unchanged.
@@ -432,6 +432,7 @@ numbers, and 2 session local.
 | Refused    | 8   | Optional event identifier                                              |
 | Threw      | 11  | Text with the message of a handler that refused in the browser         |
 | Outdated   | 12  | Nothing. See below                                                     |
+| Unreturned | 16  | Event identifier. See below                                            |
 | Baseline   | 13  | Nothing. The batch paints a new baseline of a view already on the page |
 
 An Outdated command answers a gesture that lacks evidence for what it would act
@@ -439,6 +440,10 @@ on. Its element is gone, or stands for another row, template or view, or two new
 baselines of its view overtook the gesture. A reviewed gesture also gets it if
 one new baseline of its view overtook it, because the evidence names an earlier
 delivery (CLIENT-65).
+
+An Unreturned command names an event that was saved without telling the page
+what it changed in the tab. The core could not find it out itself. The host
+shows a message if it had to ask for the outcome (CLIENT-144).
 
 No view has instance 0. An Unmount of it is only the first command of the core's
 first tick. It tells the host to remove everything that it painted from the

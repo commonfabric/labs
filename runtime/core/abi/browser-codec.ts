@@ -308,6 +308,8 @@ function change(read: FrameReader): Change {
       return { kind: "Refused", event: undefined, reason: changedReview };
     case 13:
       return { kind: "Baseline" };
+    case 16:
+      return { kind: "Unreturned", event: read.identifier() };
     case 14: {
       const list = listRef(read);
       const reason = optional(read, () => read.u8());

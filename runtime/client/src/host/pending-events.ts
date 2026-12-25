@@ -326,6 +326,11 @@ export class PendingEvents {
     transmission.sent = false;
   }
 
+  /** Whether the page waits for the stored outcome of an event that it sent. */
+  isHeld(id: string): boolean {
+    return this.#events.get(id)?.transmission?.held ?? false;
+  }
+
   /** Fences old gestures and leaves journaled attempts to their recovery owner. */
   uncertain(journaled = false) {
     const events: EventMessage[] = [];

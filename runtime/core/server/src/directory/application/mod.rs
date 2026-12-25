@@ -205,6 +205,40 @@ impl Worker {
         self.pages.get_mut().page.lock().expect("index page").take();
         self.changed = None;
     }
+
+    /// Returns what an earlier event left in its tab with the next frame of the
+    /// page of `peer` that shows the instance. Gives false without such a page.
+    pub(super) fn return_again(
+        &self,
+        peer: &super::Peer,
+        kept: &crate::exec_core::answers::Kept,
+    ) -> bool {
+        let mount = (self.mounts.borrow()).get(peer, 0, kept.instance, kept.result.plan);
+        let Some(mount) = mount else {
+            return false;
+        };
+        let mut mount = mount.lock().expect("live controls");
+        mount.returned.push(kept.result.clone());
+        true
+    }
+
+    /// Keeps what `message` left in its tab, for a page that asks again.
+    fn keep_answer(
+        &self,
+        peer: &super::Peer,
+        message: &crate::protocol::EventMessage,
+        instance: [u8; 32],
+        result: &client::SessionResult,
+    ) {
+        use crate::exec_core::answers::{Asked, Kept};
+        if let Some(directory) = self.directory.upgrade()
+            && let Some(asked) = Asked::by(&peer.verified, peer.session.principal, message)
+        {
+            let result = result.clone();
+            directory.answers.keep(asked, Kept { instance, result });
+        }
+    }
+
     pub(super) fn directory_mount(
         &self,
         peer: &super::Peer,

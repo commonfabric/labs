@@ -144,9 +144,14 @@ export interface RowClientHostOptions {
   /** Reports whether a signed relay can still query installation receipts. */
   readonly recoverSaves?: () => boolean;
 
-  /** Recovers events accepted by a transport that journals its own sends. */
+  /**
+   * Recovers events accepted by a transport that journals its own sends. It asks
+   * for no outcome before `subscribed` resolves, because the server gives what an
+   * event left in the tab only to a page that shows the instance (CLIENT-144).
+   */
   readonly recoverEvents?: (
     recovered: (outcome: EventOutcome, problem?: RecoveryProblem) => void,
+    subscribed: Promise<void>,
   ) => Promise<void>;
 
   /** Wakes the host when journal recovery settles without a view frame. */
@@ -154,6 +159,12 @@ export interface RowClientHostOptions {
 
   /** Names the event of a gesture, with the time when the person made it. */
   readonly onInvocation?: (clientEventId: string, madeAtMs: number) => void;
+
+  /**
+   * Says that an event was saved whose answer got lost, and that the page could
+   * not get what the event changed in the tab.
+   */
+  readonly onUnreturned?: () => void;
 
   /** Reports the caller-visible receipt after the frame has been applied. */
   readonly onOutcome?: (reply: EventOutcome) => void;
@@ -418,6 +429,12 @@ export class RowClientHost {
   /** How many gestures the person made. */
   #gestures = 0;
   #recoveryEpoch = 0;
+
+  /** Resolves when the server was asked for all views again, or cannot be. */
+  #subscribed = Promise.withResolvers<void>();
+
+  /** Committed events whose outcome the page had to ask for. */
+  readonly #askedFor = new Set<string>();
   #awaitingRecoveryAnchor = false;
   readonly #reviews = new Map<
     number,
@@ -1332,6 +1349,7 @@ export class RowClientHost {
   async #releaseSession(): Promise<void> {
     const { releaseCore, onError } = this.#options;
     try {
+      this.#subscribed.resolve();
       this.#removeTransportListener();
       this.#cancelTurn?.();
       this.#cancelFrame?.();
@@ -1485,7 +1503,7 @@ export class RowClientHost {
     this.#lastSeq = 0n;
     this.#activations.clear();
     this.#renderer.pendingDisplays.clear();
-    this.#recoveryEpoch++;
+    this.#startRecovery();
     const interruptedDrain = !connected && this.#drainingDeferredFrame;
     const recovering = this.#recoveringSubs.size > 0 || interruptedDrain;
     this.#recoveringSubs.clear();
@@ -1542,14 +1560,30 @@ export class RowClientHost {
       this.#recoverJournal();
     }
     this.#enqueue(() => {
-      for (const sub of this.#subscriptions.values()) {
-        this.#request(sub, "subscribe");
-      }
-      for (const editor of this.#editors) editor.connect();
+      this.#subscribeAgain();
       this.#recoverPending();
       this.#restoringConnection = false;
       return this.#resumeAfterBaseline(this.#recoveryEpoch);
     }, true);
+  }
+
+  /** Ends what the last recovery still waits for. */
+  #startRecovery() {
+    this.#recoveryEpoch++;
+    this.#askedFor.clear();
+    this.#subscribed.resolve();
+    this.#subscribed = Promise.withResolvers();
+  }
+
+  #subscribeAgain() {
+    try {
+      for (const sub of this.#subscriptions.values()) {
+        this.#request(sub, "subscribe");
+      }
+      for (const editor of this.#editors) editor.connect();
+    } finally {
+      this.#subscribed.resolve();
+    }
   }
 
   #recoverPending() {
@@ -1579,7 +1613,7 @@ export class RowClientHost {
     const epoch = this.#recoveryEpoch;
     void this.#options.recoverEvents?.((outcome, problem) => {
       this.#recovered(outcome, problem, true);
-    }).catch((error) => {
+    }, this.#subscribed.promise).catch((error) => {
       if (epoch === this.#recoveryEpoch) this.#fail(error);
     });
   }
@@ -2173,7 +2207,7 @@ export class RowClientHost {
     }
     this.#activations.clear();
     this.#renderer.pendingDisplays.clear();
-    this.#recoveryEpoch++;
+    this.#startRecovery();
     this.#lastSeq = gap.seq;
     this.#awaitingRecoveryAnchor = true;
     this.#restoringConnection = true;
@@ -2189,10 +2223,7 @@ export class RowClientHost {
       this.#cancelRequest(sub, true);
     }
     this.#enqueue(() => {
-      for (const sub of this.#subscriptions.values()) {
-        this.#request(sub, "subscribe");
-      }
-      for (const editor of this.#editors) editor.connect();
+      this.#subscribeAgain();
       this.#recoverPending();
       this.#restoringConnection = false;
       this.#flushEvents();
@@ -2311,6 +2342,7 @@ export class RowClientHost {
         for (const outcome of message.outcomes) {
           if (outcome.kind !== "committed") continue;
           const { clientEventId: id, positions } = outcome;
+          if (this.#pending.isHeld(id)) this.#askedFor.add(id);
           const sub = this.#subscriptions.get(
             this.#pending.subscriptionOf(id) ?? 0,
           );
@@ -2757,6 +2789,9 @@ export class RowClientHost {
       if (change.kind === "Baseline") this.#baselines++;
       if (change.kind === "Refused" && typeof change.event === "string") {
         this.#cancel(change.event);
+      }
+      if (change.kind === "Unreturned" && this.#askedFor.delete(change.event)) {
+        this.#options.onUnreturned?.();
       }
     }
     const issues = this.#renderer.apply(batch.changes, gesture);
