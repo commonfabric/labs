@@ -914,21 +914,24 @@ impl Live {
                         #[cfg(test)]
                         if let Some(act) = between {
                             act();
+                            // The full load asks for the space again.
+                            self.application.foreign.borrow_mut().clear();
                         }
                         let worker = &self.application;
                         let mut asked = worker.remote_dependencies.borrow().clone();
                         asked.extend(&*worker.busy_sources.borrow());
-                        // A space that this evaluation asked for can be in use or
-                        // closed for it and not for the full load, or the other way
-                        // round. The events then differ, and the rule runs again. A
-                        // space that only the full load asks for does not count.
-                        let waits = || {
+                        // A space that this evaluation asked for can be unreadable for
+                        // it and not for the full load, or the other way round. It is
+                        // in use, closed, or refused, or it has changed in between. The
+                        // events can then differ without an error. A space that only the
+                        // full load asks for does not count.
+                        let unreadable = || {
                             !asked.is_disjoint(&worker.busy_sources.borrow())
                                 || !asked.is_disjoint(&worker.remote.borrow().closed)
                         };
-                        let waited = waits();
+                        let before = unreadable();
                         let again = evaluate(true);
-                        if !waited && !waits() {
+                        if !before && !unreadable() {
                             let [some, all] = [&rows, &again].map(|rows| {
                                 let (projected, sent) = rows.as_ref()?;
                                 Some(comparable(plan, id, sent, &projected.labels))
