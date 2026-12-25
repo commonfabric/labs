@@ -32,6 +32,24 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # The page inside `cf`, as compiled-row-publish.yml builds it.
+      - name: 🔧 Set up Deno
+        if: contains(steps.list.outputs.COMMAND, 'embed-assets')
+        timeout-minutes: 10
+        uses: ./.github/actions/deno-setup
+        with:
+          cache: "false"
+
+      - name: 🏗️ Build the browser assets
+        if: contains(steps.list.outputs.COMMAND, 'embed-assets')
+        timeout-minutes: 40
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "14.0"
+        run: |
+          (cd runtime/core && rustup show)
+          npm ci --ignore-scripts --prefix "$GITHUB_WORKSPACE/.github/row-binaryen"
+          PATH="$GITHUB_WORKSPACE/.github/row-binaryen/node_modules/.bin:$PATH" deno task row-assets
+
       # rustup installs the toolchain that the commit names.
       - name: 🛠️ Build the programs
         working-directory: runtime/core
