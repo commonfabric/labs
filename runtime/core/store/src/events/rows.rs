@@ -11,6 +11,9 @@ use super::{
 const RETRY_LOOKUP: &str = "SELECT ingress, batch, outcome FROM events INDEXED BY events_retry
      WHERE principal = ?1 AND target = ?2 AND retry_key = ?3";
 
+const EVENT_BATCH: &str = "SELECT batch FROM events
+     WHERE ingress = ? AND principal = ? AND outcome IS NOT NULL";
+
 impl Snapshot<'_> {
     /// Both accepted and refused events satisfy ordering at this invocation site.
     pub fn predecessor_settled(
@@ -34,12 +37,10 @@ impl Snapshot<'_> {
         ingress: IngressId,
         principal: PrincipalId,
     ) -> Result<Option<BatchId>> {
-        let batches = self.db().query(
-            "SELECT batch FROM events
-             WHERE ingress = ? AND principal = ? AND outcome IS NOT NULL",
-            params![sql_integer(ingress), principal.0],
-            |row| Ok(decode_batch(row, 0)),
-        )?;
+        let event = (sql_integer(ingress), principal.0);
+        let batches = self
+            .db()
+            .query(EVENT_BATCH, event, |row| Ok(decode_batch(row, 0)))?;
         Ok(batches.into_iter().next().transpose()?.flatten())
     }
 }
