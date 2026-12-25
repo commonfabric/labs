@@ -1,4 +1,4 @@
-# Runs the TypeScript tests that start the server, for #11166. This file is on a branch of its own and is not for main.
+# Runs the TypeScript tests that start the server, for #11168. This file is on a branch of its own and is not for main.
 name: TypeScript with the server
 
 on:
@@ -22,7 +22,7 @@ jobs:
       - name: 📥 Check out the commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: 65a1e87ce4af93552d4377c99f3c541e0d4bfc96
+          ref: b3d8c0a6b5b66da0708fa6567f62dabc5a58a5b5
           fetch-depth: 0
           persist-credentials: false
       - name: 📥 Check out the checks
