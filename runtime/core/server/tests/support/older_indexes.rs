@@ -30,16 +30,16 @@ interface Shown {
 type CardInput = {lines:Line[]; hit:Default<string,"no search">};
 const own = handler<void,CardInput>((_,s)=>{
     const text = "own";
-    if (s.lines.some(line=>line.text === text)) s.hit = "own found"; else s.hit = "own missing";
+    if (s.lines.some(line=>LOOKUP)) s.hit = "own found"; else s.hit = "own missing";
 });
 const first = handler<void,CardInput>((_,s)=>{
     const text = "first note";
-    if (s.lines.some(line=>line.text === text)) s.hit = "first found"; else s.hit = "first missing";
+    if (s.lines.some(line=>LOOKUP)) s.hit = "first found"; else s.hit = "first missing";
 });
 const add = handler<void,CardInput>((_,s)=>{ s.lines.push({text:"own", note:"second note", rank:5}); });
 export const Card = pattern<CardInput,Shown>((s:PatternState<CardInput>)=>({
     own:own(s), first:first(s), add:add(s), hit:s.hit,
-    notes:s.lines.filter(line=>line.text === "own").toSorted((a,b)=>b.rank-a.rank).slice(0,3).map(line=>({note:line.note})),
+    notes:s.linesVIEW.slice(0,3).map(line=>({note:line.note})),
     [UI]: <p>{s.hit}</p>
 }));
 type State = {lines:Line[]; hit:Default<string,"-">; cards:Default<{piece:InstanceRef<Bare>}[],[]>};
@@ -64,6 +64,8 @@ export const Page = pattern((s:PatternState<State>)=>({
 
 const SORTED: &str = ".toSorted((a,b)=>b.rank-a.rank)";
 
+/// The card reads the list as the page does. If it did not, the table would have
+/// the indexes of both (PLAN-101).
 fn page(lookup: &str, filter: &str) -> String {
     PAGE.replace("LOOKUP", lookup)
         .replace("VIEW", &format!("{filter}{SORTED}"))

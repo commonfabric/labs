@@ -51,6 +51,7 @@ const PLAN_CHANGES: &[&str] = &[
     "A plan states the names of the arguments of its verbs and of the verbs it calls.",
     "A handler can `push` to a list that it takes from its state by name.",
     "A function can end with an assignment, and with a call that gives no value.",
+    "The plans of a source declare the same indexes for a list they share.",
 ];
 
 /// The compiler's version. A higher one is a later compiler.
