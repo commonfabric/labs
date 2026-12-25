@@ -16,10 +16,10 @@ type State = {
     team: Principal[];
     given: {name: Confidential<string, Either>}[];
     pushed: Default<{name: Confidential<string, Either>}[], []>;
-    sent: Default<{name: Confidential<string, Either>}[], []>;
+    sent: Confidential<Default<{name: string}[], []>, Either>;
     rolePushed: Default<{name: Confidential<string, Role>}[], []>;
-    roleSent: Default<{name: Confidential<string, Role>}[], []>;
-    copied: Default<{name: string}[], []>;
+    roleSent: Confidential<Default<{name: string}[], []>, Role>;
+    copied: Confidential<Default<{name: string}[], []>, Either>;
 };
 const push = handler<void, State>((_, s) => {
     s.pushed.push({name: "the value"});
@@ -89,7 +89,7 @@ async fn who_reads_after_the_people_of_a_role_change() {
         ("sent", "event states its readers, me or team"),
         ("rolePushed", "constant from a handler, team"),
         ("roleSent", "event states its readers, team"),
-        ("copied", "computed copy of a value for the team"),
+        ("copied", "computed copy of a value for the team, in a list for me or team"),
     ];
     let mut apps = vec![];
     for (n, (list, name)) in cases.into_iter().enumerate() {
