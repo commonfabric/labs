@@ -50,7 +50,8 @@ jobs:
               suites: ((.suites // []) | join(" + ")),
               extra: ((.extra // []) | join(" ")),
               without: ((.without // []) | join(" ")),
-              every: (.every // false)
+              every: (.every // false),
+              counter: (.counter // "")
             }
             # A job of its own runs the checks of the pull request, if it has one.
             | if ($kinds | index("own checks")) and .kind != "own checks"
@@ -82,6 +83,7 @@ jobs:
       KIND: ${{ matrix.entry.kind }}
       LEAVE_OUT: ${{ matrix.entry.without }}
       EVERY_CRATE: ${{ matrix.entry.every }}
+      COUNTER: ${{ matrix.entry.counter }}
     steps:
       # The heads at this moment, so that no job checks an earlier state. The
       # summary names them.
@@ -230,7 +232,7 @@ jobs:
         if: matrix.entry.kind == 'counter-check'
         timeout-minutes: *work-timeout
         run: |
-          "$CHECKS/stores/later_check.sh" 2>&1 | tee "$RUNNER_TEMP/counter-check.txt"
+          "$CHECKS/stores/$COUNTER" 2>&1 | tee "$RUNNER_TEMP/counter-check.txt"
           code=${PIPESTATUS[0]}
           { echo '```text'; tail -40 "$RUNNER_TEMP/counter-check.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit "$code"
