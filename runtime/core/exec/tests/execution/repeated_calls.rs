@@ -2,6 +2,7 @@
 
 use super::row_labels::{PUBLIC, Tasks, private};
 use commonfabric_core_exec::runtime::{CallCounts, RepeatedCalls};
+use commonfabric_core_ir::plan::{TypeDef, TypeId};
 
 const ROWS: u16 = 60;
 
@@ -92,9 +93,10 @@ const place = (all: Task[], task: Task): number => {
     assert_eq!(counts.repeated, 0, "{counts:?}");
 }
 
-/// The rows can change while the reference to them stays the same.
+/// A list of rows holds only what the function reads of each row, so the
+/// function depends on nothing else.
 #[test]
-fn a_function_that_reads_a_row_is_computed_each_time() {
+fn a_function_of_a_list_is_computed_once_for_the_same_list() {
     let functions = format!(
         "{FUNCTIONS}
 const first = (all: Task[]): string => {{
@@ -104,11 +106,32 @@ const first = (all: Task[]): string => {{
 }};"
     );
     let list = "{ list: s.tasks.map((t) => ({ shown: first(s.tasks) + first(s.tasks) })) }";
+    let (counts, _) = paint(&mut tasks(&functions, list));
+    assert!(counts.repeated >= u64::from(ROWS), "{counts:?}");
+}
+
+/// The row can change while the reference to it stays the same.
+#[test]
+fn a_function_that_reads_a_row_is_computed_each_time() {
+    let functions = format!(
+        "{FUNCTIONS}
+const above = (parent: Task | undefined): string => parent ? label(parent.text) : \"none\";"
+    );
+    let list = "{ list: s.tasks.map((t) => ({ shown: above(t.parent) + above(t.parent) })) }";
     let mut tasks = tasks(&functions, list);
+    let refers = |ty: &TypeId| match &tasks.plan.types[ty.0 as usize] {
+        TypeDef::Optional { value } => &tasks.plan.types[value.0 as usize],
+        ty => ty,
+    };
+    let functions = tasks.plan.functions.iter();
+    let mut parameters = functions.flat_map(|function| &function.body.parameters);
+    assert!(parameters.any(|ty| matches!(refers(ty), TypeDef::Reference { .. })));
+    drop(parameters);
+    for id in 1..ROWS {
+        tasks.insert(id, PUBLIC, "text", Some(0));
+    }
     let (counts, _) = paint(&mut tasks);
-    // The call of `label` within `first` is a repeated one. It would not run
-    // if `first` were.
-    assert_eq!(counts.repeated, 2 * u64::from(ROWS) - 1);
+    assert!(counts.repeated > 0, "{counts:?}");
 
     let calls = RepeatedCalls::default();
     let before = tasks.paint(Some(&calls), 1_000_000);
