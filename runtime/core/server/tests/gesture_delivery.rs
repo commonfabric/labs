@@ -455,6 +455,38 @@ async fn a_button_in_a_part_sends_the_name_that_the_part_looks_up() {
     app.shutdown().await;
 }
 
+#[tokio::test]
+async fn a_child_reads_the_rows_that_a_stored_list_names() {
+    let source = r#"
+import {
+  type Default, handler, pattern, type PatternState, type PerSpace, UI,
+} from "@commonfabric/pattern-language";
+interface Person { name: string }
+interface Hour { part: string; person: Person }
+interface State {
+  people: PerSpace<Default<Person[], []>>;
+  hours: PerSpace<Default<Hour[], []>>;
+}
+const add = handler<void, State>((_, s) => {
+  s.people.push({ name: "Ada" });
+  const person = s.people.find((p) => p.name === "Ada");
+  if (person !== undefined) s.hours.push({ part: "a", person });
+});
+const Day = pattern((s: PatternState<{ hours: Hour[] }>) => ({
+  [UI]: <p>{s.hours.map((h) => <b>{h.part}:{h.person.name}</b>)}</p>,
+}));
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main><button onClick={add(s)}>Add</button><Day hours={s.hours} /></main>,
+}));"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    let result = app.fire(0, click("Add")).await;
+    assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+    for viewer in 0..2 {
+        assert_eq!(texts(app.view(viewer), "p"), ["a:Ada"]);
+    }
+    app.shutdown().await;
+}
+
 /// Only `rename` writes the title. A child's handler reads it, and a child's view
 /// changes it through the verb that the page passes.
 #[tokio::test]
@@ -510,38 +542,6 @@ const Eat = pattern((s: PatternState<{ text: string; rename: Verb<{ text: string
         }
         app.shutdown().await;
     }
-}
-
-#[tokio::test]
-async fn a_child_reads_the_rows_that_a_stored_list_names() {
-    let source = r#"
-import {
-  type Default, handler, pattern, type PatternState, type PerSpace, UI,
-} from "@commonfabric/pattern-language";
-interface Person { name: string }
-interface Hour { part: string; person: Person }
-interface State {
-  people: PerSpace<Default<Person[], []>>;
-  hours: PerSpace<Default<Hour[], []>>;
-}
-const add = handler<void, State>((_, s) => {
-  s.people.push({ name: "Ada" });
-  const person = s.people.find((p) => p.name === "Ada");
-  if (person !== undefined) s.hours.push({ part: "a", person });
-});
-const Day = pattern((s: PatternState<{ hours: Hour[] }>) => ({
-  [UI]: <p>{s.hours.map((h) => <b>{h.part}:{h.person.name}</b>)}</p>,
-}));
-export default pattern((s: PatternState<State>) => ({
-  [UI]: <main><button onClick={add(s)}>Add</button><Day hours={s.hours} /></main>,
-}));"#;
-    let mut app = Harness::install(compile(source), &[1, 2]).await;
-    let result = app.fire(0, click("Add")).await;
-    assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
-    for viewer in 0..2 {
-        assert_eq!(texts(app.view(viewer), "p"), ["a:Ada"]);
-    }
-    app.shutdown().await;
 }
 
 #[tokio::test]
