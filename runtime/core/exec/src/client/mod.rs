@@ -457,6 +457,8 @@ pub struct BrowserCore {
     /// The bound that refused the last delivery or paint, where the viewer
     /// may learn it.
     limit: Option<(&'static str, u64)>,
+    /// Whether the last delivery held a plan that this core does not admit.
+    unreadable: bool,
 }
 
 impl BrowserCore {
@@ -469,14 +471,22 @@ impl BrowserCore {
         self.limit.take()
     }
 
+    /// Whether the last call failed because this core does not admit a plan that
+    /// the server sent. A newer core may know what the plan contains.
+    pub fn take_unreadable_plan(&mut self) -> bool {
+        std::mem::take(&mut self.unreadable)
+    }
+
     fn install_plans(
         &mut self,
         plans: &mut PlanMap<PlanHash, Rc<InstalledPlan>>,
         incoming: Vec<PlanBytes>,
     ) -> Result<(), Refusal> {
         let result = install_plans(plans, incoming);
-        if result == Err(Refusal::Limit) {
-            self.limit = Some(("plans", MAX_PLANS as u64));
+        match result {
+            Err(Refusal::Limit) => self.limit = Some(("plans", MAX_PLANS as u64)),
+            Err(_) => self.unreadable = true,
+            Ok(()) => {}
         }
         result
     }
@@ -1708,6 +1718,7 @@ impl BrowserCore {
                             || decides && !session_local && prediction::lacks_row(&run) =>
                     {
                         observed.allocations = observed.extend_reads(run.observations);
+                        prediction::restore_found(&mut observed, &evaluator, &mut self.labels);
                         edits = run.changes;
                     }
                     // The handler refused the gesture, so nothing is sent.
@@ -1742,6 +1753,14 @@ impl BrowserCore {
                 }
             }
         }
+        // A paint shows a pending event only through the holes that its binding
+        // predicts and through its presence fields.
+        let predicts = matches!(&binding.prediction, Prediction::Predict { holes } if !holes.is_empty())
+            || edits.iter().any(|edit| {
+                matches!(&edit.change, RowChange::Set(key, field, _)
+                    if verified.relations[&key.relation].fields[field].storage
+                        == StorageClass::Presence)
+            });
         let event = if session_local {
             if !edits.iter().all(|entry| entry.is_session(&verified)) {
                 return Err(Refusal::Refused);
@@ -1911,12 +1930,8 @@ impl BrowserCore {
                 session_values: payload,
             })
         };
-        // Without a handler to replay, the new pending event contributes no
-        // edits to the scene. Session-local edits have their own overlay.
-        let unchanged = !session_local
-            && handler.is_none()
-            && self.painted == Some((self.last_sequence, time))
-            && self.staged.is_empty();
+        // Session-local edits have their own overlay, which every paint shows.
+        let unchanged = !session_local && !predicts && self.shows_current(time);
         let submit = |render: BrowserBatch| {
             publish(Submission {
                 render: render.roots,
@@ -1943,6 +1958,17 @@ impl BrowserCore {
         let reply = result?;
         self.last_event = next_event;
         Ok(reply)
+    }
+
+    /// Whether a paint at `time` would show what the page shows. Time alone
+    /// changes a view only at its next deadline.
+    fn shows_current(&self, time: i64) -> bool {
+        self.staged.is_empty()
+            && self.painted.is_some_and(|(sequence, painted)| {
+                sequence == self.last_sequence
+                    && painted <= time
+                    && self.deadline_after(painted).is_none_or(|end| time < end)
+            })
     }
 
     /// Whether the page painted a new baseline of the view after a gesture that a
@@ -1999,7 +2025,10 @@ impl BrowserCore {
     /// A plan that no subscription shows any more still counts. The wake then
     /// paints nothing.
     pub fn next_deadline(&self, now_ms: f64) -> Option<i64> {
-        let now = seconds(now_ms).ok()?;
+        self.deadline_after(seconds(now_ms).ok()?)
+    }
+
+    fn deadline_after(&self, now: i64) -> Option<i64> {
         let mut periods = PlanSet::new();
         for plan in self.plans.values() {
             for view in plan.verified().executable().views.values() {
@@ -2732,7 +2761,8 @@ impl BrowserCore {
                         }
                         result.include_fields(fields.values().flatten());
                     }
-                    views::Edit::Remove(_) | views::Edit::Place { .. } => {}
+                    views::Edit::Reason(_) | views::Edit::Remove(_) | views::Edit::Place { .. } => {
+                    }
                 }
             }
         }
@@ -3405,29 +3435,50 @@ mod tests {
     fn confirmed_submission_reuses_only_a_current_paint() {
         use crate::browser_fixture as fixture;
 
-        let mut plan = fixture::fixture();
-        fixture::scan_template(&mut plan, fixture::REL, fixture::ROW).prediction =
-            Prediction::ConfirmedOnly;
-        let mut core = BrowserCore::default();
-        core.first(fixture::baseline(&plan)).unwrap();
-        core.tick(0.).unwrap();
-        let instance = (*core.subscriptions.nodes(1).keys().next().unwrap()).clone();
-        let click = || Gesture {
-            instance: instance.clone(),
-            binding: 0,
-            event_type: "click".into(),
-            handles: Default::default(),
-            payload: Default::default(),
+        // The second one runs its handler here, but no hole shows the result.
+        let hidden = Prediction::Predict {
+            holes: Default::default(),
         };
-        let painted = core.counters.clone();
-        assert!(painted.query_evaluations > 0);
-        let submission = core.submit(click(), 1.).unwrap();
-        assert!(submission.render.changes.is_empty());
-        assert_eq!(submission.event.unwrap().id, core.pending[0].id);
-        assert_eq!(core.counters, painted);
+        for prediction in [Prediction::ConfirmedOnly, hidden] {
+            let mut plan = fixture::fixture();
+            fixture::scan_template(&mut plan, fixture::REL, fixture::ROW).prediction = prediction;
+            let view = plan.views.get_mut(&fixture::VIEW).unwrap();
+            view.inputs.insert(ViewInput::TimeBucket { seconds: 60 });
+            let mut core = BrowserCore::default();
+            core.first(fixture::baseline(&plan)).unwrap();
+            core.tick(10_000.).unwrap();
+            let instance = (*core.subscriptions.nodes(1).keys().next().unwrap()).clone();
+            let click = || Gesture {
+                instance: instance.clone(),
+                binding: 0,
+                event_type: "click".into(),
+                handles: Default::default(),
+                payload: Default::default(),
+            };
+            let painted = core.counters.query_evaluations;
+            assert!(painted > 0);
+            // The view reads the minute, so it stays current until second 60.
+            for (index, now) in [10_001., 11_000., 59_999.].into_iter().enumerate() {
+                let submission = core.submit(click(), now).unwrap();
+                assert!(submission.render.changes.is_empty());
+                assert_eq!(submission.event.unwrap().id, core.pending[index].id);
+                assert_eq!(core.counters.query_evaluations, painted);
+            }
 
-        core.submit(click(), 1000.).unwrap();
-        assert!(core.counters.query_evaluations > painted.query_evaluations);
+            core.submit(click(), 60_000.).unwrap();
+            assert!(core.counters.query_evaluations > painted);
+        }
+    }
+
+    #[test]
+    fn a_submission_paints_again_when_the_clock_goes_back() {
+        use crate::browser_fixture as fixture;
+
+        let mut core = BrowserCore::default();
+        core.first(fixture::baseline(&fixture::fixture())).unwrap();
+        core.tick(10_000.).unwrap();
+        assert!(core.shows_current(10) && core.shows_current(11));
+        assert!(!core.shows_current(9));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
