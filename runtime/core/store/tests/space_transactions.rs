@@ -32,7 +32,7 @@ use commonfabric_core_store::{
     sequencer::{BatchLimits, BatchOptions, EventOverlay, Sequencer},
     space::{
         AdminChange, Genesis, Provenance, ReviewNonce, SpaceEvent, SpaceResult, SpaceTransaction,
-        Surface, VerifiedReview,
+        Surface, VerifiedReview, leases::Step,
     },
 };
 use rusqlite::Connection;
@@ -660,6 +660,113 @@ fn lifecycle_writes_and_full_receipts_roll_back_together_and_survive_reopen() {
     assert!(store.write(|w| w.fork_branch(42, 0)).is_err());
     store.park().unwrap();
     assert_eq!(files(dir.path()), ["space.sqlite", "space.sqlite-synced"]);
+}
+
+/// The history records neither the opening of a lease nor the state of the
+/// outbox, so the copy has only the request that the pattern made.
+#[test]
+fn a_copy_replays_each_step_of_a_lease_from_the_history() {
+    const REQUEST: [u8; 32] = [9; 32];
+    let dir = tempfile::tempdir().unwrap();
+    let [path, copied] = ["space.sqlite", "copy.sqlite"].map(|name| dir.path().join(name));
+    let [mut store, mut copy] = [&path, &copied].map(|path| {
+        let mut store = Store::open(path).unwrap();
+        owner(&mut store);
+        let admission = EventAdmission::open(store, AdmissionConfig::default(), 0, |_| Ok(()));
+        let store = Outbox::open(admission.unwrap()).unwrap().into_store();
+        Connection::open(path)
+            .unwrap()
+            .execute(
+                "INSERT INTO outbox(idempotency_key,batch,sink,payload,digest,label,principal,
+                    expires_at_ms,state,binding)
+                 VALUES(?,1,zeroblob(32),'private words',zeroblob(32),0,?,9000,1,x'00')",
+                rusqlite::params![REQUEST, OWNER.0],
+            )
+            .unwrap();
+        store
+    });
+    assert!(store.write(|w| w.open_lease(REQUEST)).unwrap());
+    let [first, second] = [PrincipalId([11; 32]), PrincipalId([12; 32])];
+    let steps = [
+        Step::Claim {
+            by: first,
+            for_ms: 1,
+        },
+        Step::Claim {
+            by: second,
+            for_ms: 100,
+        },
+        Step::Renew {
+            by: second,
+            for_ms: 200,
+        },
+        Step::Report {
+            by: second,
+            message: "half".into(),
+            label: 0,
+        },
+        Step::Settle {
+            by: second,
+            result: b"done".to_vec(),
+            label: 0,
+        },
+        Step::Remove,
+    ];
+    let last = steps.len() as u64;
+    for (batch, step) in (1..).zip(steps) {
+        if batch == last {
+            // The pattern that asked has applied the answer. The copy does
+            // not learn this from the history.
+            Connection::open(&path)
+                .unwrap()
+                .execute_batch(
+                    "UPDATE outbox SET state=3;
+                     INSERT INTO outbox_responses SELECT idempotency_key,1,'done',0 FROM outbox;",
+                )
+                .unwrap();
+        }
+        let admission = fresh(&mut store, OWNER, 28, batch as u8);
+        // A step has the time of its event.
+        let call = SpaceEvent {
+            now_ms: 100 + 10 * batch as i64,
+            ..event(&admission)
+        };
+        Sequencer::open(&mut store, BatchLimits::default())
+            .unwrap()
+            .submit_space(
+                &call,
+                EventOverlay::new(EventOutcome::Accepted(vec![])),
+                BatchOptions::default(),
+                |tx| {
+                    assert!(tx.step_lease(REQUEST, step)?, "step {batch}");
+                    Ok(Value::Bool(true).into())
+                },
+            )
+            .unwrap();
+        store
+            .read(|snapshot| {
+                Sequencer::open(&mut copy, BatchLimits::default())?.replay_batch(
+                    snapshot,
+                    0,
+                    batch,
+                    &mut |_, _, _| panic!("unexpected pattern event"),
+                    BatchOptions::default(),
+                )
+            })
+            .unwrap();
+        let leases = store.read(|s| s.leases(OWNER)).unwrap();
+        assert_eq!(leases.len(), usize::from(batch < last));
+        assert_eq!(copy.read(|s| s.leases(OWNER)).unwrap(), leases);
+        let lease = store.read(|s| s.lease(OWNER, REQUEST)).unwrap();
+        assert_eq!(copy.read(|s| s.lease(OWNER, REQUEST)).unwrap(), lease);
+    }
+    for path in [path, copied] {
+        let payload: Vec<u8> = Connection::open(path)
+            .unwrap()
+            .query_row("SELECT payload FROM outbox", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(payload, b"");
+    }
 }
 
 #[test]
