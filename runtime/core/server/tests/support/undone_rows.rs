@@ -69,7 +69,13 @@ async fn exported(desk: &mut Desk, target: Space, name: &str) -> Option<u32> {
 }
 
 /// Whether the person at `desk.owner` gets a text from an export.
-async fn gets(desk: &mut Desk, target: Space, name: &str, branch: Option<u64>, text: &str) -> bool {
+pub(super) async fn gets(
+    desk: &mut Desk,
+    target: Space,
+    name: &str,
+    branch: Option<u64>,
+    text: &str,
+) -> bool {
     let Some(view) = exported(desk, target, name).await else {
         return false;
     };
@@ -78,7 +84,13 @@ async fn gets(desk: &mut Desk, target: Space, name: &str, branch: Option<u64>, t
 }
 
 /// Reads an exported number of an instance.
-async fn shows(desk: &mut Desk, target: Space, name: &str, branch: Option<u64>, number: u32) {
+pub(super) async fn shows(
+    desk: &mut Desk,
+    target: Space,
+    name: &str,
+    branch: Option<u64>,
+    number: u32,
+) {
     let view = exported(desk, target, name).await.unwrap();
     let read = rows(&mut desk.owner, target, view, branch).await;
     assert_value(&read, Value::Number(f64::from(number).to_bits()));
@@ -90,7 +102,7 @@ async fn press(desk: &mut Desk, target: Space, verb: &str) -> u8 {
     n
 }
 
-async fn press_on_branch(desk: &mut Desk, target: Space, verb: &str, branch: u64) {
+pub(super) async fn press_on_branch(desk: &mut Desk, target: Space, verb: &str, branch: u64) {
     let n = desk.next();
     let event = unit_event(&mut desk.owner, target, verb, n).await;
     let event = ClientMessage::Event(event).encode_scoped(Some(branch));
@@ -241,7 +253,7 @@ async fn a_text_for_somebody_else_leaves_the_rest_of_a_branch() {
 }
 
 /// Sends an event to a branch and returns the answer.
-async fn answered(desk: &mut Desk, event: &EventMessage, branch: u64) -> FrameMessage {
+pub(super) async fn answered(desk: &mut Desk, event: &EventMessage, branch: u64) -> FrameMessage {
     let event = ClientMessage::Event(event.clone()).encode_scoped(Some(branch));
     let reply = exchange(&mut desk.owner, event.unwrap()).await;
     FrameMessage::decode_batch(&reply).unwrap().0
@@ -255,9 +267,9 @@ fn refused(reply: &FrameMessage) -> ReasonClass {
     reason.class()
 }
 
-const OTHER: u8 = 2;
+pub(super) const OTHER: u8 = 2;
 
-async fn counted(desk: &mut Desk, app: &App, branch: Option<u64>, count: u32) {
+pub(super) async fn counted(desk: &mut Desk, app: &App, branch: Option<u64>, count: u32) {
     let read = rows(&mut desk.owner, app.address, app.count, branch).await;
     assert_value(&read, Value::Number(f64::from(count).to_bits()));
 }
@@ -275,7 +287,7 @@ async fn goes_on(mut desk: Desk, app: &App, count: u32) -> Desk {
     desk
 }
 
-async fn granted(desk: &mut Desk, to: u8, role: Role) {
+pub(super) async fn granted(desk: &mut Desk, to: u8, role: Role) {
     let n = desk.next();
     commit(
         &mut desk.owner,
@@ -286,10 +298,10 @@ async fn granted(desk: &mut Desk, to: u8, role: Role) {
     .await;
 }
 
-type Version = ([u8; 32], commonfabric_core_compiler::PlanLock);
+pub(super) type Version = ([u8; 32], commonfabric_core_compiler::PlanLock);
 
 /// Saves the second version of a pattern on a branch.
-async fn save_on(desk: &mut Desk, app: &App, source: String, branch: u64) -> Version {
+pub(super) async fn save_on(desk: &mut Desk, app: &App, source: String, branch: u64) -> Version {
     let save = SourceMessage::SavePattern {
         request_id: 4,
         space: desk.space.0.to_vec(),
@@ -316,7 +328,12 @@ async fn save_on(desk: &mut Desk, app: &App, source: String, branch: u64) -> Ver
 }
 
 /// An event for a verb of a version that only a branch has.
-async fn verb_of(desk: &mut Desk, app: &App, (plan, lock): &Version, verb: &str) -> EventMessage {
+pub(super) async fn verb_of(
+    desk: &mut Desk,
+    app: &App,
+    (plan, lock): &Version,
+    verb: &str,
+) -> EventMessage {
     let n = desk.next();
     let mut event = unit_event(&mut desk.owner, app.address, "add", n).await;
     event.handler = lock.exports.active[&format!("verb:entry#Page.{verb}")];

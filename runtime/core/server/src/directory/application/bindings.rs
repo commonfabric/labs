@@ -56,6 +56,15 @@ impl Ui {
         })
     }
 
+    /// The state of a configured instance whose inputs read these columns.
+    pub(super) fn with_inputs(inputs: Vec<[u32; 3]>) -> Self {
+        Self {
+            inputs: Some(inputs),
+            edits: Default::default(),
+            returned: Default::default(),
+        }
+    }
+
     pub(super) fn supplied(&self, store: &Store, actor: PrincipalId) -> Option<u32> {
         let label = FactoredLabel::try_from(event::authored(actor)).ok()?;
         LabelStore::open(store).ok()?.find_class(&label)
@@ -529,8 +538,9 @@ pub(super) fn collection<'a>(
                                     return render.state.source(snapshot, key, id);
                                 }
                                 if let Some((branch, contextual)) = branch {
-                                    // Contextual edits live in the directory branch log. The
-                                    // projection has already applied its current policy checks.
+                                    // Contextual edits live in the directory branch log.
+                                    // `Projection::stored` applies the labels, as it does
+                                    // to a row of the main line.
                                     if key.lineage == installed.plan.header.lineage
                                         && installed.plan.relations.contains_key(&key.relation)
                                         && context::contextual(&installed.plan, key.relation)

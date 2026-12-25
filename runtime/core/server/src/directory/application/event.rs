@@ -1357,8 +1357,8 @@ impl Live {
                         let writes_rows =
                             !overlay.upserts.is_empty() || !overlay.deletes.is_empty();
                         let mut queued = queued;
-                        if ui.is_some() {
-                            let edits = super::context::extract(&installed.plan, &mut overlay);
+                        let edits = super::context::extract(&installed.plan, &mut overlay);
+                        if ui.is_some() || !edits.is_empty() {
                             queued.arguments.push(LoggedArgument {
                                 value: crate::persistence::encode(&edits)?,
                                 label: 0,
@@ -3922,7 +3922,7 @@ impl Execution<'_> {
                 crate::describe::clearance_at(actor, &classes, event.admitted_at_seconds());
             let keys = changed
                 .iter()
-                .filter(|k| installed.ui.is_none() || !super::context::contextual(plan, k.relation))
+                .filter(|k| !super::context::contextual(plan, k.relation))
                 .map(|k| (relation_key(k.relation), *k.id.as_bytes()));
             let rows = self
                 .core
