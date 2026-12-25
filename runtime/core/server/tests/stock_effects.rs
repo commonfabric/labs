@@ -460,17 +460,18 @@ fn verify_compiled(path: &Path, relation: RelationKey, sink: &Sink) {
             Ok((second.events[0].ingress, rows.into_iter().next().unwrap()))
         })
         .unwrap();
-    let key = sink.request_id();
+    let id = sink.request_id();
     let dispatcher = OutboxDispatcher::open(store, Default::default()).unwrap();
     let outbox = dispatcher.outbox();
-    let request = outbox.request(key).unwrap().unwrap();
+    let request = outbox.request(id).unwrap().unwrap();
     assert_eq!(request.state, State::Completed);
     assert_eq!(request.payload_bytes, br#"{"prompt":"one"}"#);
-    assert_eq!(request.principal, principal());
+    // The person who has the page open asked, and not its creator.
+    assert_eq!(request.principal, PrincipalId(key(2).did().to_bytes()));
     assert_eq!(request.binding.owning_row, Some(row.id));
-    assert_eq!(row.fields[&5], Stored::Bytes(key.to_vec()));
+    assert_eq!(row.fields[&5], Stored::Bytes(id.to_vec()));
     assert_eq!(row.fields[&8], Stored::Int(1));
-    let response = outbox.response(key).unwrap().unwrap();
+    let response = outbox.response(id).unwrap().unwrap();
     assert_eq!(response.ingress, received);
     let OutboxResponse::Ok(bytes) = response.response else {
         panic!()
