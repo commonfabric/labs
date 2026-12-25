@@ -296,6 +296,31 @@ fn t_xspace_18_unknown_fields_survive_or_fail() {
     assert!(known.encode().is_err());
 }
 
+/// The open levels take one byte. A source that knows the field refuses any
+/// other length, and does not count from a part of it.
+#[test]
+fn t_xspace_59_a_watch_states_its_open_levels_in_one_byte() {
+    let watch = |levels: Vec<u8>| {
+        envelope(
+            97,
+            &[
+                (1, 7u64.to_le_bytes().to_vec()),
+                (2, vec![4; 32]),
+                (3, [&[1, 0, 0, 0, 1, 0, 0, 0][..], b"t"].concat()),
+                (FIRST_ADVISORY_TAG, levels),
+            ],
+        )
+    };
+    let read = Framed::<Request>::decode(&watch(vec![16])).unwrap();
+    let Request::Watch(open) = read.message else {
+        panic!("{read:?}")
+    };
+    assert_eq!(open.open_levels, Some(16));
+    for levels in [vec![], vec![16, 0]] {
+        assert!(Framed::<Request>::decode(&watch(levels)).is_err());
+    }
+}
+
 #[test]
 fn t_xspace_59_an_open_bounds_its_path_and_refuses_a_cycle() {
     let path = |n: u8| (10..10 + n).map(|n| [n; 32]).collect::<Vec<_>>();
