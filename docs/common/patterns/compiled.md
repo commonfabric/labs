@@ -103,13 +103,14 @@ call has to read every row, `cf check` and `cf save` list a notice with the rule
 its rows hold a reference, a record or an array, or when the same handler also
 reads the list in another way.
 
-Declare an empty stored collection as `Default<Row[], []>`. An entry pattern
-can start a shared collection with public literals such as
+Declare an empty stored collection as `Default<Row[], []>`. An entry pattern can
+start a shared collection with public literals such as
 `Default<Row[], [{ flavor: "plum" }]>`. Use plain scalar fields without
 policies, scope overrides or field defaults. Passing rows at creation replaces
 the starting rows. Passing `[]` starts empty. In a handler, append an inline
 object literal with `rows.push({ flavor: "pear" })` or remove a row with
-`rows.remove(row)`. Read any field you still need into a `const` before you
+`rows.remove(row)`. A handler can add to one list in several places, such as the
+two branches of an `if`. Read any field you still need into a `const` before you
 remove its row. A loop collects the rows to remove in an array and removes them
 afterwards, unless each step removes only the row it visits. Never reassign the
 collection field.
@@ -175,6 +176,14 @@ A `for` loop can update two variables:
 
 An assignment is a statement and not a value. Write `i++` on a line of its own
 instead of inside `items.at(i++)`.
+
+A loop can go through a text by position, as above. `text.length`, `text[i]` and
+`text.charCodeAt(i)` cost the same in a long text as in a short one, and
+`text.indexOf("\n", start)` costs the distance to the next line. `result += part`
+copies `result` each time. For a long result, `push` the parts to an array and
+call `join("")` after the loop. An array holds at most 4,096 elements, and one
+more ends the event. So push large parts and not single characters. Where a text
+can have more lines than that, put several lines into one part.
 
 Labels are not supported. To leave two loops at once, move the inner loops to a
 function and leave them with `return`. In place of `for ... in`, write
@@ -898,9 +907,14 @@ export default pattern((state: PatternState<State>) => ({
 out the group `zone`, so its type is `string | undefined`. Write the number of
 a group as a constant.
 
-A regular expression reads a text of at most 4,096 UTF-16 code units, and a
-longer one ends the event. Split it first, for example by lines with
-`text.split("\n")`.
+A regular expression can search a long text. Its cost grows with the length of
+the text, also for an expression such as `/(a|ab)*c/`, for which other engines
+need a time that grows much faster. A handler can search about 100,000
+characters once, or a shorter text more often. In a longer text the event ends
+with the limit `fuel` and stores nothing: [Read a long text in several
+events](#read-a-long-text-in-several-events). `matchAll`, `match` with the flag
+`g` and `split` give at most 4,096 matches or parts, and a text with more ends
+the event.
 
 `??` keeps `null`. For the array of all matched texts write
 `text.match(/a/g) || []`. After `?.` use `??`, as in
@@ -1292,9 +1306,10 @@ limitation.
 
 In a long list, also pass a plain value such as the viewer's name to the part of
 each row. If the part declares the wish itself, the server composes the part of
-every row and sends all of them again after each change to the list. For a value
-that is an instance, such as the viewer's profile, the server does this in both
-cases.
+every row. The first view is then larger, and the server composes every row
+again after each change to the list, although it sends a browser only the parts
+that changed. For a value that is an instance, such as the viewer's profile, the
+server does this in both cases.
 
 Scope decides which state is selected. A confidentiality label limits who can
 read a value and follows it into derived results. Put the scope wrapper
@@ -1703,6 +1718,168 @@ Write the callback so that this does not stop the other rows:
   work that the others leave. An order that needs more sends nothing, and the server's log names the call. Pass
   a long stored text unchanged instead of building a new one around it.
 
+## Read a long text in several events
+
+One event has a fixed amount of work, its fuel, and stores nothing if it needs
+more. To read a text that is longer than one event can search, store the text
+and how far it is read. `once` then sends an event for each part:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  once,
+  pattern,
+  type PatternState,
+  UI,
+} from "@commonfabric/pattern-language";
+
+interface State {
+  text: Default<string, "">;
+  imports: Default<number, 0>;
+  from: Default<number, 0>;
+  links: Default<{ url: string }[], []>;
+}
+
+/**
+ * The least and the most UTF-16 code units of a part. The longest text that a
+ * field can hold has 27 parts of the least size.
+ */
+const LEAST = 40_000;
+const MOST = 50_000;
+
+const load = handler<{ text: string }, State>(({ text }, s) => {
+  s.text = text;
+  s.imports += 1;
+  s.from = 0;
+});
+
+const readPart = handler<{ from: number }, State>(({ from }, s) => {
+  // Everyone who may write can call a verb, so it checks what it is sent.
+  if (from !== s.from) return;
+  let part = s.text.slice(from, from + MOST);
+  if (from + part.length < s.text.length) {
+    // A part must not cut a link, so end it after the last space or line end.
+    const words = part.slice(LEAST).match(/^[\s\S]*\s/);
+    if (words === null) throw new Error("A word is too long for one part");
+    part = part.slice(0, LEAST + words[0].length);
+  }
+  for (const link of part.matchAll(/https?:\/\/\S+/g)) {
+    s.links.push({ url: link[0] });
+  }
+  s.from = from + part.length;
+});
+
+export default pattern((s: PatternState<State>) => {
+  const next = readPart(s);
+  const size = s.text.length;
+  const reading = once(
+    next,
+    s.from < size ? { from: s.from } : undefined,
+    { imports: s.imports, from: s.from },
+  );
+  return {
+    load: load(s),
+    next,
+    [UI]: (
+      <section>
+        <p>
+          {reading.error !== undefined
+            ? `The import stopped: ${reading.error}`
+            : s.from < size
+            ? `Read ${s.from} of ${size} characters`
+            : "Everything is read"}
+        </p>
+        <ul>{s.links.map((link) => <li>{link.url}</li>)}</ul>
+      </section>
+    ),
+  };
+});
+```
+
+- **The key names the import and the part.** The third argument of `once` is the
+  key, and one event is sent for each key. With the position alone, a second
+  text would never be read, because an event for position 0 was sent before.
+- **At most 32 events may follow one another** after one change. The next one is
+  refused, `reading.error` is `budget`, and what the others stored stays. It is
+  not tried again, so the page would say "Read 640000 of 900000 characters" for
+  ever if it did not show the error. Choose the least size of a part so that
+  the longest text needs fewer than 32. A text has at most 1,048,576 UTF-16 code
+  units, the unit that `length` counts: an emoji counts as two or more.
+- **A part ends after a space or a line end.** Otherwise it could cut a link,
+  and half of the link would be stored. Where the last 10,000 characters of a
+  part have neither, the handler throws, and `reading.error` is `handler`.
+- **Each event is stored on its own.** Readers see the parts arrive, and a
+  failure in a later part does not take back an earlier one. A second text that
+  arrives during the reading replaces the first, and the links that were found
+  stay.
+
+An answer from outside starts the count again. So a pattern can read any number
+of pages, each of which names the next one:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  fetchJson,
+  handler,
+  once,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+interface Page {
+  subjects: string[];
+  next?: number;
+}
+
+interface State {
+  imports: Default<number, 0>;
+  page: Default<number, 0>;
+  mails: Default<{ subject: string }[], []>;
+}
+
+const start = handler<void, State>((_, s) => {
+  s.imports += 1;
+  s.page = 1;
+});
+
+const save = handler<{ at: number; page: Page }, State>(({ at, page }, s) => {
+  if (at !== s.page) return;
+  for (const subject of page.subjects) s.mails.push({ subject });
+  s.page = page.next ?? 0;
+});
+
+export default pattern((s: PatternState<State>) => {
+  const next = save(s);
+  const answer = fetchJson<Page>({
+    url: s.page > 0 ? `/mails?import=${s.imports}&page=${s.page}` : undefined,
+  });
+  const saving = once(
+    next,
+    answer.result !== undefined
+      ? { at: s.page, page: answer.result }
+      : undefined,
+    { imports: s.imports, page: s.page },
+  );
+  return {
+    start: start(s),
+    next,
+    page: s.page,
+    count: s.mails.length,
+    problem: answer.error ?? saving.error ?? "",
+  };
+});
+```
+
+Each `once` sends at most 64 events in a second. If more pages arrive, the rest
+goes on by itself in the next seconds. After a page that failed, `answer.error`
+stays until the request is sent again: when it changes, when the time in
+`freshness_interval_ms` has passed if you set it, or after the server has removed
+the stored answer. If a page names itself or an earlier one as the next, the
+import ends there, because `once` sends one event for each key.
+
 ## Name requests, searches and pattern references
 
 A pattern can have several requests, such as `once`, `agent` or `fetchJson`. An
@@ -1872,6 +2049,20 @@ The browser shows the result of some events before the server answers. For each
 event binding where it cannot, `cf check` and `cf save` return a `CLIENT-50`
 notice, and the page shows the result only when the answer arrives. The notice
 is for information. It remains when the control shows a pending action.
+
+A pressed control that still waits for the server's answer after 150 ms, and
+whose result the page does not show yet, pulses slowly between 90 and 70 percent
+of its opacity, and the browser marks it `aria-busy`. With the reduced motion
+preference it fades to 70 percent and stays there. A checkbox, a select, a chip,
+a file picker, a submitting field and a row with `onClick` get this sign too. A
+control that a trusted surface confirms gets it after the confirmation. Typing
+does not, and neither does a set of tabs or a map. The control can still be
+used, and the sign ends when the server has accepted or refused every press of
+the control, or when the view is gone. While the connection is lost, the sign of
+a press stays. Only a press on a reviewed control that still waited in the page
+is refused then, with a message, and its sign ends. A control that sets
+`aria-busy` in the view keeps its own value and gets no sign. Neither does a
+control with a pending text, as the rest of this section describes.
 
 A browser may have enough information to show a proposed value even when a
 handler reads rows outside the window. Give a button or a submitting
@@ -2187,3 +2378,8 @@ to preserve an ID or `--retire SECTION:NAME` to reserve it permanently.
 Repeat the same flags with `cf save` after reviewing the changes. Only a
 successful save updates the lock. See [Spaces and source](../../development/cf.md#spaces-and-source)
 for revision guards and examples.
+
+An entry with `interface:` in its name is what the pattern declares of another
+one, such as the type in `InstanceRef<Board>`. The rest of the name changes with
+that type. Pass `--rename` for these entries, because an existing connection has
+their ID. After `--retire`, the save is refused while an instance is connected.

@@ -702,8 +702,12 @@ impl Snapshot {
         if let SnapshotRows::Resident { reader, .. } = &self.rows
             && let Some(directory) = &reader.selection.directory
             && !directory
-                .reference_labels()
-                .all(|shape| portable_shape(shape).is_ok_and(|l| allows(&l)))
+                .reference_labels(reader.principal)
+                .iter()
+                .all(|shape| {
+                    let label = shape.as_ref().and_then(|s| portable_shape(s).ok());
+                    label.is_some_and(|l| allows(&l))
+                })
         {
             return false;
         }
@@ -1007,7 +1011,7 @@ impl wish::Root for Snapshot {
             && let Some(directory) = &reader.selection.directory
         {
             directory
-                .apply_references(&self.plan(), &mut world, labels)
+                .apply_references(&self.plan(), reader.principal, &mut world, labels)
                 .map_err(|_| Refusal::Refused)?;
         }
         Ok(world)
@@ -1037,7 +1041,8 @@ impl Roots {
         })
     }
 
-    fn reader(&self, actor: ActingSession) -> Option<PrincipalId> {
+    /// The person whom the session reads for, if the person may read the space.
+    pub(super) fn reader(&self, actor: ActingSession) -> Option<PrincipalId> {
         let person = self.sessions.get(&actor.id)?.reader(&self.space)?;
         let auth = self.sessions.get(&actor.id)?;
         (role(person, &self.roles)?.can_read() && auth.admits_read_space(&self.roles))
