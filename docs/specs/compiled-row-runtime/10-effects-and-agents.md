@@ -278,7 +278,11 @@ declares one.
   equal, because the key follows from the computed value. If a row changed
   between them, the request that is sent is for the current value, which is
   the one the consumer reads next. A request whose key already has a response
-  row is not sent.
+  row is not sent. The rows include the members of other instances. If another
+  space that the request reads is in use or sealed for a move at that moment,
+  the request waits for the next interval, and its value reads as pending until
+  then. A request that reads an instance on another server is not supported yet.
+  It is not sent, and its value stays pending.
 - **EFFECT-29.** The rule has a budget per call site and label class: fuel,
   requests per interval, and what the sink charges. A request over budget is
   not issued in that interval. A viewer reads an error that says so, and the
@@ -308,6 +312,14 @@ declares one.
   service the deployment does not have any more waits for that service until it
   expires. One without a reserved attempt is then canceled in the same way. A
   consumer reads a stored answer also when a new request could not be sent.
+  A page and the rule that sends its requests each compute the request. A
+  page can have more fuel than the rule, whose budget also pays one unit for
+  each byte of the request. If the rule cannot make the request, nothing is
+  stored and the page reads an error. The other requests of the page are
+  sent. Each new evaluation of the page asks again. A request over the rate,
+  or one whose rule could not read a source, stays pending and is tried again
+  in the next interval. A rule that reads a request that cannot be made
+  reads it as pending.
 - **EFFECT-75.** The result of `fetch` for a GET is a record with the `status`,
   `ok`, which is true for a status from 200 to 299, the body as `text`, and
   `headers`. A response of any status is a result. The results of `fetchText`
@@ -407,7 +419,14 @@ leaves from a handler's commit.
   then carries no more than the ceiling admits (IDENT-26), so a run under a
   ceiling cannot read what would make its result unreadable where the ceiling
   says it must be readable. With no ceiling stated, the result and the
-  progress carry the label of what the run read. An input reaches the run as a
+  progress carry the label of what the run read. Where not everyone may read
+  the request's space, the prompt and the inputs carry the label of what that
+  space governs (D38). A stated ceiling then admits what the space governs
+  too, the harness reads the request in a session bounded by the requester,
+  and what the run writes back needs no label for what the space already
+  governs. A profile whose ceiling does not admit that label ends the
+  request before the first model request, and the error says which settings
+  prevent it. An input reaches the run as a
   handle ([AGENT-37](26-agent-harness.md)), and the run reads through it as
   the requester does. A tool the request names that the harness does not offer
   fails the run before its first model request. No part of the prompt is a
@@ -418,10 +437,12 @@ leaves from a handler's commit.
   request gives its run no authority to change anything
   ([AGENT-30](26-agent-harness.md)). The
   result the run supplies is checked against the result's type and becomes the
-  response row, and a run that fails or is canceled gives an error. While no
+  response row, and a run that fails or is canceled gives an error. A harness
+  that ends a request without a run records the reason as plain text, which is
+  no JSON and so no result, and the call reads it as its `error`. While no
   harness holds the requester's chain, the request waits and the call reads as
   pending. A deployment without an agent queue stores no request, and the call
-  reads as the error `unavailable`. What a person is shown about a request that waits, and where they
+  reads as the error `unsupported`. What a person is shown about a request that waits, and where they
   add a harness, is their home pattern's to decide: it has the notices in the
   home to show it from (EFFECT-64), and the engine holds nothing more for it
   ([SHARE-2](23-sharing-and-invitations.md)).
@@ -439,9 +460,9 @@ leaves from a handler's commit.
   passes it into another run's prompt passes context.
 - **EFFECT-64.** Each request to the harness's sink is announced in its
   requester's home space. In the commit that writes a request's row, the
-  connector writes an event for the `HarnessRequests` instance of the
-  requester's home space ([XSPACE-10](12-across-spaces-and-servers.md)), with
-  the requester as its acting principal. The event adds a _notice_: the
+  connector writes an event for the root instance of the requester's home
+  space ([XSPACE-10](12-across-spaces-and-servers.md)), with the requester as
+  its acting principal. The event adds a _notice_: the
   request's identifier and a reference to the request's row (DATA-16). A
   notice holds no part of the prompt, no input, and no result. A person's home
   space is found from their principal alone (DATA-90), so a harness that
@@ -455,8 +476,23 @@ leaves from a handler's commit.
   identifier, the addresses of its space and its queue, and its status, so
   that the person can find a request that has ended. A third event removes the
   run when the request's row is removed. A notice or a run is a row of the
-  requester's home and is read by nobody else. Where the requester has no home
-  space, no notice is written and the request waits.
+  requester's home and is read by nobody else: its values, and the fact that
+  the event ran, carry the requester's private label, whatever the home's
+  pattern declares. A home can run another version of the server's pattern, or
+  a pattern of its owner's. The server sends the event to the verb
+  `announceAgent` of the installed plan and finds the arguments `queue`,
+  `requestId`, `space` and `status` by name in the lock that the plan was saved
+  with. Where the requester has no home space, or its pattern has no such verb
+  that takes these texts and needs no other argument and no reviewed press, no
+  notice is written. The request waits in its queue, and a verb that the home
+  gets later does not learn of it. An event that the home does not take stays
+  with the request. That happens for example while this build refuses the
+  home's plan, or where the pattern writes the notices to a field that does not
+  declare the requester as its only reader. Such a field admits neither the
+  notice nor the fact that a request was made in another space (PLAN-87). The
+  server sends the event again, with the request's latest status, when the
+  space of the request next delivers effects or is opened. A change of the
+  home alone does not send it.
 
 ### Streaming
 
@@ -699,9 +735,9 @@ and the server treats its events as it treats any session's.
   The requests that wait for an answer come first in the view, the oldest
   first, and then the others, the latest first. A page of the space instance
   ends early where the values of its rows would exceed 4 MiB together, and says
-  that there are more. A page begins after the row that its reader names. If
-  that row has ended or was removed since, the page can leave out rows, and the
-  reader starts again with the first page.
+  that there are more. If a request ends while a reader goes through the pages,
+  its row moves, and the pages after it can leave out rows. A reader that needs
+  all of them starts again with the first page.
 
   What a harness writes has the label that the request declared for its answer.
   A session whose read limits exceed that label writes nothing. A run without a
@@ -723,6 +759,13 @@ and the server treats its events as it treats any session's.
 
   An outcome that tells the state of a request is `Undisclosed` (CALL-16) for a
   session that may not read the state, whether the step committed or not.
+
+  A session whose bound on reads does not admit the space
+  ([IDENT-17](22-identity-and-delegation.md#acting-for-a-principal)) does not
+  have the view. It can still send the verbs, because a harness writes a public
+  answer through a session with a public bound. Each outcome is `Undisclosed`
+  for it, and it gets `not-found` in place of `policy` and `budget`. Another
+  session of the harness, which reads for the person, looks up the outcome.
 
 ### Results that are large
 
@@ -811,7 +854,8 @@ to them.
   for bytes that no row ever held. Removing the last row that holds a
   file therefore removes the file's bytes. A row brought back by an undo
   or a recovery after its bytes were removed holds a reference whose
-  fetch is refused (EFFECT-59).
+  fetch is refused (EFFECT-59). The retention time is not shorter than the
+  history window (STORE-64), so an undo also brings back a file.
 
 ## Failure modes this design rules out
 
@@ -951,7 +995,7 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   ready: the run is Ben's, Ana's text is quoted material to it, and it
   changes nothing. Editing the text starts no second run, and changing the key
   starts one. In a deployment without an agent queue the call reads as the
-  error `unavailable`. With a queue and no harness that holds the requester's
+  error `unsupported`. With a queue and no harness that holds the requester's
   chain, it reads as pending, and a harness that is given the chain later
   claims the request. The plan holds no request to the harness's sink in a
   derived value. A run given a list through `inputs` reads its rows as the

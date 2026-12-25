@@ -136,6 +136,21 @@ jobs:
           deno run --allow-read --allow-write tasks/add-topics-benchmarks.ts \
             "$RUNNER_TEMP/topics.jsonl" bench-results/results.json
 
+      # Opens pattern pages in the web shell and presses their controls. The times
+      # join the report. The counts of rows, bytes and writes are the same on any
+      # machine, so the run fails when they grow past the accepted ones.
+      - name: 🏋️ Time opening and pressing pattern pages
+        timeout-minutes: 30
+        run: |
+          status=0
+          deno task bench-pages --iterations 7 --check \
+            --output "$RUNNER_TEMP/pages.json" || status=$?
+          if test -s "$RUNNER_TEMP/pages.json"; then
+            deno run --allow-read --allow-write tasks/add-page-benchmarks.ts \
+              "$RUNNER_TEMP/pages.json" bench-results/results.json
+          fi
+          exit "$status"
+
       - name: 📤 Upload benchmark results
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

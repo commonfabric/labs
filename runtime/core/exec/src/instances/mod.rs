@@ -26,6 +26,24 @@ pub fn contains_instance_handle(plan: &ExecutablePlan, ty: TypeId) -> bool {
     plan.holds_instance(ty, None)
 }
 
+/// Replaces each instance handle in `datum` by what `name` returns for it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn rename_handles(datum: &mut Datum, name: &impl Fn(Id) -> Id) {
+    let rename = |item: &mut Datum| rename_handles(item, name);
+    match std::rc::Rc::make_mut(&mut datum.value) {
+        Value::Reference(Reference::Handle(id)) => *id = name(*id),
+        Value::Reference(Reference::Pattern { bindings, .. }) => {
+            bindings.values_mut().for_each(rename)
+        }
+        Value::Record(fields) => fields.values_mut().for_each(rename),
+        Value::Object(fields) => fields.iter_mut().map(|(_, item)| item).for_each(rename),
+        Value::Array(items) | Value::Set(items) => items.iter_mut().for_each(rename),
+        Value::Map(items) => items.iter_mut().flat_map(|(k, v)| [k, v]).for_each(rename),
+        Value::Some(item) | Value::Union { payload: item, .. } => rename(item),
+        _ => {}
+    }
+}
+
 /// Visits instance handles with the interface from their declared slot.
 pub fn visit_handles(
     plan: &ExecutablePlan,

@@ -632,7 +632,7 @@ fn an_agent_call_fails_at_once() {
             r#"{"text":"A long text"}"#,
         ],
     );
-    summary.shows("unavailable");
+    summary.shows("unsupported");
     host.page(1, &format!("{instance}/text"))
         .shows("A long text");
     host.logs("to the service \"harness\": no server can run an agent for a pattern yet");

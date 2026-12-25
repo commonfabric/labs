@@ -558,6 +558,31 @@ fn a_restored_index_entry_has_the_label_of_the_column_that_the_table_orders_by()
     assert!(entry_is_private(&store, &restored));
 }
 
+/// A merge that changes a policy gives each row its labels again. The version of
+/// a created instance orders the index by another column than the table does.
+#[test]
+fn a_merged_policy_keeps_the_label_of_the_column_that_the_table_orders_by() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = created(&dir.path().join("space"), &[indexed(2)]);
+    store.install_plan(&indexed(1)).unwrap();
+    let class = private(&mut store);
+    let mut written = owned(0)[0].clone();
+    written.field_labels.insert(1, class);
+    written.visibility.insert(Index::Declared(1), class);
+    submit_owned(&mut store, 1, vec![written.clone()]);
+
+    let mut branch = Branch::fork(&mut store, OWNER, 9, 0).unwrap();
+    let readers = declaration(&["member"], None);
+    branch.tighten(&mut store, OWNER, P, readers).unwrap();
+    let report = merge_branch(&mut store, &branch, input(2), |_, _| unreachable!()).unwrap();
+    assert!(report.policy_batch.is_some());
+    let merged = get(&store, written.id[0]).unwrap();
+    let labels = LabelStore::open(&store).unwrap();
+    let entry = labels.class_shape(merged.visibility[&Index::Declared(1)]);
+    let writer = vec![Atom::User("writer".into())];
+    assert!(entry.unwrap().confidentiality().contains(&writer));
+}
+
 /// The first own row of a person can be on a branch. The main line then has no
 /// partition for this person.
 #[test]

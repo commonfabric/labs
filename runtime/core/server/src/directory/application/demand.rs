@@ -2,13 +2,15 @@
 //! instance asks, or an owner of the space. The request row owns coalescing
 //! across restarts.
 
-use super::{BrowserPolicy, Execution, InstancePlan, Live, Peer, ProviderExpiry, Subscription};
+use super::{
+    BrowserPolicy, Execution, InstancePlan, Live, Peer, Projection, ProviderExpiry, Subscription,
+};
 use crate::{
     HostResult,
-    connectors::{Registry, Service, note_refusal},
+    connectors::{Registry, Service, UnsentRequests, note_refusal},
     directory::CreationPolicy,
     lifecycle::now,
-    protocol::ReasonClass,
+    protocol::{ReasonClass, Unsupported},
     queue::journal,
 };
 use commonfabric_core_exec::{
@@ -18,7 +20,7 @@ use commonfabric_core_exec::{
     eval::{Evaluator, constant_datum},
     outbox::{
         DerivedRequestKey, DerivedRequests, OutboxCheck, PayerConfig, SinkSpec,
-        derived::{Binding, Demand, Site, request_digest},
+        derived::{Binding, Demand, DerivedFailure, Site, request_digest},
         native,
     },
     requests::{Asked, Classes, Host},
@@ -42,6 +44,8 @@ use std::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Missing {
     pub rule: RuleId,
+    /// The row that the response would have.
+    pub response: [u8; 32],
     /// The caller arguments of the rule's query.
     pub rows: Vec<RowKey>,
     /// Covers the control flow that reached the request.
@@ -90,8 +94,8 @@ pub(in crate::directory) struct Activation {
     installer: PrincipalId,
     binding: Binding,
     time: i64,
-    /// Whether one of the requests can pass in a later interval.
-    waits: Cell<bool>,
+    /// The responses whose requests can pass in a later interval.
+    waits: RefCell<BTreeSet<[u8; 32]>>,
 }
 
 /// Binds the compiler's linked effect, receiver and relation together.
@@ -236,7 +240,7 @@ impl Subscription {
                 installer,
                 binding,
                 time,
-                waits: Cell::new(false),
+                waits: Default::default(),
             });
         }
         (!calls.is_empty()).then_some(calls)
@@ -284,6 +288,27 @@ fn session_binding(plan: &ExecutablePlan, policy: &BrowserPolicy, query: QueryId
 }
 
 impl Activation {
+    /// The rows that the request reads, and whether another space was in use when
+    /// they were loaded. For a session they include the members of other
+    /// instances. A member in a space that is in use is withheld.
+    fn rows(&self, execution: &Execution, reader: &Reader) -> (Option<Projection>, bool) {
+        let (instance, installed) = (self.site.instance, &self.installed);
+        let (Some(peer), Some(live)) = (reader.peer, execution.live) else {
+            let rows = execution.project_for(reader.actor, reader.peer, instance, installed, false);
+            return (rows, false);
+        };
+        let named = crate::exec_core::cursor::rule(&installed.plan, self.id);
+        let windows = Default::default();
+        let worker = &live.application;
+        // The page does not wait for what the request waits for.
+        let before = (worker.busy_sources.take(), worker.blocked.take());
+        worker.remote.borrow_mut().request = true;
+        let rows = live.projection_of(peer, instance, installed, false, named, &windows, None);
+        worker.remote.borrow_mut().request = false;
+        worker.blocked.replace(before.1);
+        (rows, !worker.busy_sources.replace(before.0).is_empty())
+    }
+
     /// Computes each request again and checks it before transferring it to the
     /// dispatch handler. A request that no longer passes is left out.
     pub(super) fn arguments(
@@ -294,15 +319,14 @@ impl Activation {
         fuel: &mut u64,
     ) -> Result<Vec<Datum>, ReasonClass> {
         let verified = &self.installed.plan.verified();
-        let mut viewer = execution
-            .project_for(
-                reader.actor,
-                reader.peer,
-                self.site.instance,
-                &self.installed,
-                false,
-            )
-            .ok_or(ReasonClass::Policy)?;
+        // A request waits like one over the rate if it reads a space that is in
+        // use, or if its rows cannot be loaded meanwhile.
+        let (viewer, busy) = self.rows(execution, reader);
+        let missing = match busy {
+            true => ReasonClass::Budget,
+            false => ReasonClass::Policy,
+        };
+        let mut viewer = viewer.ok_or(missing)?;
         let (session, _) = viewer.policy.session(&viewer.session, 0, &viewer.labels)?;
         let bindings = Default::default();
         let authority = Default::default();
@@ -316,12 +340,18 @@ impl Activation {
         );
         let rule = &self.installed.plan.rules[&self.id];
         if session_binding(&self.installed.plan, &viewer.policy, rule.query) {
-            return Err(ReasonClass::Policy);
+            return Err(ReasonClass::Unsupported(Unsupported::TabValue));
         }
         let whole = *fuel;
         let mut compute = |params: &[Datum], labels: &mut LabelDictionary| {
             let mut work = Default::default();
-            let result = match eval.query(rule.query, params, labels, *fuel, &mut work) {
+            viewer.world.withheld.take_read();
+            let result = eval.query(rule.query, params, labels, *fuel, &mut work);
+            let result = match result {
+                // The query can go on without a value that was not loaded.
+                _ if viewer.world.withheld.take_read().is_some() => {
+                    return Err(missing);
+                }
                 Ok(result) => result,
                 // A request that alone needs more than all fuel never passes.
                 Err(Refusal::Limit) if *fuel == whole => return Err(ReasonClass::Invalid),
@@ -361,7 +391,7 @@ impl Activation {
                 Some((SpaceRoles::new(core.store().members()), creator))
             }),
         );
-        self.waits.set(false);
+        self.waits.borrow_mut().clear();
         let mut arguments = vec![];
         let mut refused = ReasonClass::Policy;
         for asked in &self.asked {
@@ -396,6 +426,10 @@ impl Activation {
                 }
                 let mut request = native::Request::encode(payload, &mut viewer.labels)
                     .ok_or(ReasonClass::Invalid)?;
+                // The commit charges one unit for the row and one for each byte.
+                if request.bytes.len() as u64 >= whole {
+                    return Err(ReasonClass::Invalid);
+                }
                 request.label = record.label.clone();
                 let key = requests
                     .key(self.id, &request, &viewer.labels)
@@ -407,16 +441,18 @@ impl Activation {
             };
             match accept() {
                 Ok(argument) => arguments.push(argument),
-                // Only a request over the rate, or over the fuel that the ones
-                // before it left, can pass later.
-                Err(ReasonClass::Budget) => self.waits.set(true),
+                // Only a request over the rate, over the fuel that the ones
+                // before it left, or that reads a space in use can pass later.
+                Err(ReasonClass::Budget) => {
+                    self.waits.borrow_mut().insert(asked.response);
+                }
                 Err(reason) => refused = reason,
             }
         }
-        match (arguments.is_empty(), self.waits.get()) {
+        match (arguments.is_empty(), self.waits.borrow().is_empty()) {
             (false, _) => Ok(arguments),
-            (true, true) => Err(ReasonClass::Budget),
-            (true, false) => Err(refused),
+            (true, false) => Err(ReasonClass::Budget),
+            (true, true) => Err(refused),
         }
     }
 
@@ -438,7 +474,7 @@ impl Activation {
         if fields.len() == 2 && self.installed.plan.reply(self.id).is_some() {
             let interval = self.site.freshness_interval_ms.map_or(0, NonZeroU64::get);
             if !matches!(field(1)?,Value::Int(v) if *v>=0 && *v as u64==interval) {
-                return Err(ReasonClass::Policy);
+                return Err(ReasonClass::Invalid);
             }
             let data = fields.get(&0).ok_or(ReasonClass::Invalid)?;
             if payload.label != labels.public() {
@@ -453,13 +489,15 @@ impl Activation {
         };
         let digest = request_digest(self.binding.sink_id, &[], &bytes);
         let interval = self.site.freshness_interval_ms.map_or(0, NonZeroU64::get);
+        if payload.label != labels.public() || fields.values().any(|v| !labels.is_public(&v.label))
+        {
+            return Err(ReasonClass::Policy);
+        }
         if fields.len() != 3
-            || payload.label != labels.public()
-            || fields.values().any(|v| !labels.is_public(&v.label))
             || !matches!(field(1)?, Value::Bytes(v) if v.0 == digest)
             || !matches!(field(2)?, Value::Int(v) if *v >= 0 && *v as u64 == interval)
         {
-            return Err(ReasonClass::Policy);
+            return Err(ReasonClass::Invalid);
         }
         Ok(bytes)
     }
@@ -637,7 +675,10 @@ impl Live {
         );
         let mut store = self.core.into_store()?;
         let mut changed = false;
-        let complete = !call.waits.get() && !matches!(prepared, Err(ReasonClass::Budget));
+        // A later interval has a new rate, and what could not be read can be
+        // there by then. No other refusal ends by itself.
+        let all_wait = matches!(prepared, Err(ReasonClass::Budget));
+        let mut waits = call.waits.take();
         if let Ok((overlay, requests, effects)) = prepared
             && overlay.commit_decision.applied()
             && overlay.upserts.is_empty()
@@ -647,6 +688,7 @@ impl Live {
         {
             let mut derived = DerivedRequests::new(call.site.clone(), call.binding.clone());
             let mut unanswered = BTreeSet::new();
+            let mut keys = vec![];
             for request in requests {
                 let key = DerivedRequestKey {
                     instance: target.instance,
@@ -666,6 +708,7 @@ impl Live {
                     continue;
                 }
                 unanswered.insert(row);
+                keys.push((key, row));
                 derived.demand(
                     Demand {
                         consumer: reader.consumer,
@@ -688,6 +731,9 @@ impl Live {
                     let report = derived.fire(&mut outbox, &check, queued)?;
                     self.application.pending |= !report.outbox.is_empty();
                     changed = !report.changed.is_empty();
+                    waits.extend(keys.iter().filter_map(|(key, row)| {
+                        (derived.refusal(key) == Some(&DerivedFailure::Budget)).then_some(*row)
+                    }));
                     store = Self::install_batch(
                         &mut self.engine,
                         &mut self.application,
@@ -702,10 +748,36 @@ impl Live {
         self.application.replenish(&mut store)?;
         self.core = SpaceInstance::open(store, settings.sender_role)?;
         settings.configure(&mut self.core);
-        if changed {
+        // The page computes a request itself, and it cannot see that its rule
+        // did not make the same one. If something was sent, the page is evaluated
+        // again and asks for what is left.
+        let mut failed = BTreeSet::new();
+        let settled = !all_wait && !changed && reader.reads();
+        let unsent = self.application.effects.unsent();
+        for asked in &call.asked {
+            let (relation, response) = (call.site.relation, asked.response);
+            let mut reader = self.reader.borrow_mut();
+            if reader.read(|s| s.get(relation, &response))?.is_some() {
+                unsent.remove(&target.instance, &response);
+            } else if settled
+                && !waits.contains(&response)
+                && unsent.insert(target.instance, response)
+            {
+                failed.insert(response);
+            }
+        }
+        if !failed.is_empty() {
+            let name = &call.installed.plan.effects[&EffectId(call.id.0)].sink;
+            let name = String::from_utf8_lossy(name.index_key());
+            note_refusal(&name, "its rule could not make the request of a page");
+        }
+        if changed || !failed.is_empty() {
             self.publish_response(target.instance)?;
         }
-        Ok((self, changed, complete))
+        if !failed.is_empty() {
+            self = self.refresh_unsent(&failed)?;
+        }
+        Ok((self, changed, !all_wait && waits.is_empty()))
     }
 
     /// When the first request over the rate can be sent.
@@ -753,8 +825,12 @@ pub(crate) struct Requests {
     missing: RefCell<BTreeMap<Id, Missing>>,
     /// The stored responses without an answer that the projection reads.
     waiting: RefCell<BTreeSet<[u8; 32]>>,
-    /// Whether a request over the rate reads as pending and not as an error.
+    /// Whether a request that can still be sent reads as pending and not as an
+    /// error.
     waits: Cell<bool>,
+    /// The instance whose rules send the requests.
+    instance: [u8; 32],
+    unsent: UnsentRequests,
 }
 
 impl Requests {
@@ -818,13 +894,15 @@ impl Requests {
             missing: Default::default(),
             waiting: Default::default(),
             waits: Cell::new(false),
+            instance: policy.instance,
+            unsent: effects.unsent().clone(),
         }
     }
 
-    /// Makes a request over the rate read as pending from now on. A rule waits
-    /// for it (VIEW-69), and an event made from a passing error would be
-    /// permanent.
-    pub(super) fn wait_over_rate(&self) {
+    /// Makes a request over the rate, or one that its rule could not make, read as
+    /// pending from now on. A rule waits for it (VIEW-69), and an event made
+    /// from a passing error would be permanent.
+    pub(super) fn wait_for_requests(&self) {
         self.waits.set(true);
     }
 
@@ -919,8 +997,14 @@ impl Host for Requests {
         } else {
             Err("Budget")
         };
+        let response = *asked.response.as_bytes();
+        let sent = if self.waits.get() || !self.unsent.contains(&self.instance, &response) {
+            Ok(())
+        } else {
+            Err("Unsent")
+        };
         if let Some(missing) = self.missing.borrow().get(&asked.response) {
-            return missing.held_until.map_or(Ok(()), |_| over_rate);
+            return missing.held_until.map_or(sent, |_| over_rate);
         }
         let label = labels
             .resolve(&asked.label)
@@ -936,6 +1020,7 @@ impl Host for Requests {
             asked.response,
             Missing {
                 rule: asked.rule,
+                response,
                 rows: asked.rows,
                 label,
                 held_until: admitted
@@ -943,7 +1028,7 @@ impl Host for Requests {
                     .map(|_| interval_end(budget, self.time as u64)),
             },
         );
-        admitted.or(over_rate)
+        admitted.map_or(over_rate, |()| sent)
     }
 
     // A failed response gets no other answer.

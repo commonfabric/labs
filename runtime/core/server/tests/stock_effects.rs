@@ -744,8 +744,7 @@ async fn signed_directory_recovers_one_logical_delivery_and_releases_the_receive
         assert_eq!(sink.attempts.len(), 2);
         assert_eq!(sink.attempts[0], sink.attempts[1]);
         assert_eq!(sink.keys.len(), 1);
-        Sink::reply(retry).await;
-        let (owner, first) = subscription(
+        let (mut owner, first) = subscription(
             signed_socket(addr, 1).await,
             space.to_vec(),
             entity.to_vec(),
@@ -753,9 +752,13 @@ async fn signed_directory_recovers_one_logical_delivery_and_releases_the_receive
             fixture::VIEW.0,
         )
         .await;
+        Sink::reply(retry).await;
+        // The delta arrives after the server has stored the reply.
+        let delta = settled(&mut owner).await;
         drop((owner, child));
         let row = verify(&data, &sink, 0, false);
-        assert!(first.rows.windows(32).any(|v| v == row));
+        assert!(!first.rows.windows(32).any(|v| v == row));
+        assert!(delta.windows(32).any(|v| v == row));
         untouched();
     })
     .await
@@ -952,12 +955,13 @@ async fn directory_demand(restart: bool) {
             let retry = sink.accept_body(&question).await;
             assert_eq!(sink.attempts.len(), 2);
             assert_eq!(sink.keys.len(), 1);
-            Sink::answer(retry).await;
             let mut viewer = signed_socket(addr, 2).await;
             assert_eq!(
                 subscribe_in(&mut viewer, space, one, &instance).await,
-                2
+                1
             );
+            Sink::answer(retry).await;
+            assert_position(&mut viewer, 2).await;
             (child, addr, viewer)
         } else {
             Sink::answer(held).await;
@@ -1130,7 +1134,7 @@ async fn branch_effect(served: bool) {
     };
     if !served {
         assert_eq!(fields[&2], Stored::text(&"refused".into()));
-        assert_eq!(fields[&3], Stored::Enum(ReasonClass::Policy as u32));
+        assert_eq!(fields[&3], Stored::Enum(ReasonClass::Policy.code().into()));
         drop((owner, child));
         verify_refused(&data);
         assert!(sink.listener.accept().now_or_never().is_none());
@@ -1213,8 +1217,7 @@ async fn a_response_larger_than_a_write_holds_back_no_other() {
             settled(&mut owner).await;
             settled(&mut other).await;
         }
-        // The space still answers. Only the owner may write, and change 1.1 of
-        // docs/plans/runtime-layers says so to the reader.
+        // The space still answers. Only the owner may write.
         let bytes = event(&other, 11);
         let bytes = exchange(&mut other, bytes).await;
         let ServerMessage::Frame(frame) = ServerMessage::decode(&bytes).unwrap() else {
@@ -1222,7 +1225,7 @@ async fn a_response_larger_than_a_write_holds_back_no_other() {
         };
         assert!(matches!(
             &frame.outcomes[0].kind,
-            Outcome::Refused { reason } if reason.class() == ReasonClass::NotFound
+            Outcome::Refused { reason } if reason.class() == ReasonClass::Role(Role::Writer)
         ));
         drop((owner, other, child));
 

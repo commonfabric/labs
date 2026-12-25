@@ -1,11 +1,11 @@
 //! Rows of a table that a later plan laid out than the one the instance runs.
 //! All instances of a lineage share its tables, and a save gives them the
-//! fields of the installed plan. An instance that stays on an earlier plan
-//! reads and writes these rows with its own fields.
+//! fields and the indexes of the installed plan. An instance that stays on an
+//! earlier plan reads and writes these rows with its own fields.
 
 use crate::{
     plans::verified::{Declared, SpacePlans},
-    protocol::ReasonClass,
+    protocol::{ReasonClass, Unsupported},
 };
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{client::ConfirmedRow, upgrade::missing_defaults};
@@ -22,14 +22,14 @@ use std::{
 };
 
 /// The installed plan, if its table for `relation` does not have the fields
-/// that `def` declares.
+/// and the indexes that `def` declares.
 pub(super) fn installed_plan(
     plans: &SpacePlans,
     snapshot: &Snapshot<'_>,
     relation: RelationKey,
     def: &RelationDef,
 ) -> Result<Option<(PlanHash, Declared)>> {
-    if snapshot.other_fields(relation, def).is_none() {
+    if snapshot.follows(relation, def) {
         return Ok(None);
     }
     let Some(hash) = snapshot.active_plan(relation.lineage)? else {
@@ -48,7 +48,8 @@ pub(super) fn installed_plan(
 pub(super) struct Layout {
     pub indexes: Vec<Index>,
     relation: RelationKey,
-    /// The installed plan, if its fields are not the writer's.
+    /// The installed plan, if it lays the table out in another way than the
+    /// writer's.
     later: Option<Later>,
 }
 
@@ -110,7 +111,7 @@ impl Later {
 impl Layout {
     /// The layout of the table of `relation` for an event of an instance that
     /// runs `writer`. A branch keeps its rows apart from the tables, so it has
-    /// no `plans`.
+    /// no `plans`, and its rows have the indexes that the writer knows.
     pub fn load(
         reader: &mut Reader,
         plans: Option<&SpacePlans>,
@@ -124,8 +125,15 @@ impl Layout {
                     Some(plans) => installed_plan(plans, s, relation, &writer.0.relations[&id])?,
                     None => None,
                 };
+                let mut indexes = s.indexes(relation)?;
+                if plans.is_none() {
+                    let own = &writer.0.relations[&id].indexes;
+                    indexes.retain(|index| {
+                        !matches!(index, Index::Declared(id) if !own.contains_key(&SearchIndexId(*id)))
+                    });
+                }
                 Ok(Self {
-                    indexes: s.indexes(relation)?,
+                    indexes,
                     relation,
                     later: installed
                         .map(|installed| Later::load(id, installed, writer))
@@ -195,7 +203,7 @@ impl Layout {
                     ),
                 );
             }
-            return Err(ReasonClass::Unavailable);
+            return Err(ReasonClass::Unsupported(Unsupported::Tables));
         }
         Ok(table)
     }
@@ -341,7 +349,8 @@ mod tests {
         crate::auth::LOGGED.with_borrow_mut(Vec::clear);
         for _ in 0..2 {
             let refused = layout.fit(def, &mut row, class, |_| None, &reported);
-            assert_eq!(refused.unwrap_err(), ReasonClass::Unavailable);
+            let expected = ReasonClass::Unsupported(Unsupported::Tables);
+            assert_eq!(refused.unwrap_err(), expected);
         }
         // The log names the field once, however often a client tries.
         let lines = crate::auth::LOGGED.with_borrow_mut(std::mem::take);

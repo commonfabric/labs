@@ -159,7 +159,16 @@ engine's protocol, and a _server outcome_ is the outcome of
   and the chain of delegations from the person it acts for
   ([CONN-8](17-connection-and-compatibility.md#opening-a-session),
   [IDENT-13](22-identity-and-delegation.md)). It states the session's
-  ceiling as the engine session's bound on reads (IDENT-17). It refuses a
+  ceiling as the engine session's bound on reads (IDENT-17). It joins the
+  label of what the space governs (READ-4) to everything it reads there:
+  rows, descriptions, outcomes and the handles they mint. A call to an
+  instance's verb goes on a second session with a public bound where
+  everything the conversation holds is governed by that instance's space
+  alone, so that the write needs no label there. A call that passes a row
+  or an instance, a verb of the space itself, and every other write goes on
+  the session bounded by the ceiling. With a
+  public ceiling the provider does not open where not everyone may read the
+  space, and says what the ceiling has to name. It refuses a
   server whose description names another deployment than the configuration
   does. Under an enforcing mode it requires, by name, the feature under
   which the server bounds what the session writes (AGENT-29), and it opens
