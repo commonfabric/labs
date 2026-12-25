@@ -687,6 +687,43 @@ export default pattern((s: PatternState<State>) => ({
     }
 }
 
+/// A handler of the page writes a private field, and the page passes the field to
+/// a part. The page opens for a reader who may not have the field (VIEW-83).
+#[tokio::test]
+async fn a_part_with_a_private_field_that_the_page_writes_leaves_the_page() {
+    let source = r#"
+import {
+  type Confidential, type Default, handler, pattern, type PatternState, type PerSession, UI,
+} from "@commonfabric/pattern-language";
+type Owner = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER" }];
+interface State { title: Default<string, "">; note: Confidential<Default<string, "">, Owner> }
+const add = handler<void, State>((_, s) => { s.note = "ninety"; });
+const Memo = pattern((s: PatternState<{ text: string; OWN }>) => ({
+  [UI]: <h4>Memo: {s.text}</h4>,
+}));
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main><button onClick={add(s)}>Add</button><h2>Pear</h2><Memo text={s.note} /></main>,
+}));"#
+        .replace("OWNER", &socket::key(1).did().to_string());
+    // The browser draws a part, and the server one that has a field of its own.
+    for own in ["", "presses: PerSession<Default<number, 0>>;"] {
+        let mut app = Harness::install(compile(&source.replace("OWN", own)), &[1, 2]).await;
+        app.fire(0, click("Add")).await;
+        for (viewer, shown) in [(0, "ninety"), (1, "Not shown to you")] {
+            app.reload(viewer).await;
+            let view = app.view(viewer);
+            assert_eq!(view.one("h2").text, "Pear", "{own} {viewer}");
+            assert_eq!(
+                view.one("h4").text,
+                format!("Memo: {shown}"),
+                "{own} {viewer}"
+            );
+        }
+        assert!(!app.receives(2, "ninety").await, "{own}");
+        app.shutdown().await;
+    }
+}
+
 /// Two people write a row each, and a row's text requires its viewer as author. The
 /// other person's text is withheld alone (LABEL-92), as a list item and in a child.
 /// So is a stored field that nobody vouches for.
