@@ -27,7 +27,7 @@ use commonfabric_core_exec::{
     eval::{Evaluator, EventOrigin},
     outbox::{OutboxCheck, OutboxRequest, OutboxResponse, ResponseEvent},
     runtime::{Change, Destination, Run, WritePolicy, apply_rows, setter_field},
-    space_instance::{AdminError, PrincipalId, Role, SpaceInstance},
+    space_instance::{AdminError, PrincipalId, Role, SpaceInstance, following},
 };
 use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_store::outbox::Outbox;
@@ -1172,7 +1172,7 @@ impl Live {
                     label: argument_class,
                 }];
                 // A browser invocation retains its session captures for replay.
-                // The last argument in either form holds overlay candidate keys.
+                // The last argument in each form holds overlay candidate keys.
                 if let Some(ui) = ui {
                     let Some(label) = ui.supplied(self.core.store(), actor) else {
                         release(&mut self.application)?;
@@ -1365,7 +1365,7 @@ impl Live {
                         rejected(ReasonClass::Policy),
                         false,
                     ),
-                    (Ok((mut overlay, _, effects)), Some((view, _))) => {
+                    (Ok((mut overlay, _, effects)), Some((view, image))) => {
                         let id = view.branch_id;
                         // A file names its uploader in its label, so most files need a
                         // class of their own. The branch and the main line share the
@@ -1383,18 +1383,25 @@ impl Live {
                         let writes_rows =
                             !overlay.upserts.is_empty() || !overlay.deletes.is_empty();
                         let mut queued = queued;
-                        let edits = super::context::extract(&installed.plan, &mut overlay);
+                        let edits = super::context::extract(
+                            self.core.store(),
+                            &installed.plan,
+                            &image.edits,
+                            &mut overlay,
+                        )?;
                         if ui.is_some() || !edits.is_empty() {
                             queued.arguments.push(LoggedArgument {
                                 value: crate::persistence::encode(&edits)?,
                                 label: 0,
                             });
                         }
-                        let candidates = overlay
-                            .upserts
-                            .iter()
-                            .map(|(key, row)| (row.owner, key.relation.0, row.id))
-                            .collect::<Vec<_>>();
+                        let written = overlay.upserts.iter();
+                        let written = written.map(|(key, row)| (row.owner, key.relation.0, row.id));
+                        // Nobody owns a row that is removed. Its key tells that the store
+                        // has the last write.
+                        let removed = overlay.deletes.iter();
+                        let removed = removed.map(|(key, id)| ([0; 32], key.relation.0, *id));
+                        let candidates = written.chain(removed).collect::<Vec<_>>();
                         queued.arguments.push(LoggedArgument {
                             value: crate::persistence::encode(&candidates)?,
                             label: 0,
@@ -2621,7 +2628,7 @@ impl Execution<'_> {
         let Projection {
             seeks,
             configured,
-            origins,
+            mut origins,
             policy,
             session,
             mut world,
@@ -3546,8 +3553,26 @@ impl Execution<'_> {
             if !receiver.fits {
                 return declined(Disposition::PlanChanged);
             }
+            origins = recipient.origins;
+            let number = |site, hash, bindings: &BTreeMap<InputId, Datum>, labels: &_| {
+                let brought = super::pattern::Origin {
+                    lineage: installed.plan.header.lineage,
+                    hash,
+                    bindings: bindings.clone(),
+                    site,
+                    supplier: Id::from_bytes(instance),
+                    digest: None,
+                };
+                origins.add(&forwarded.plan.sub_plans, brought, labels)
+            };
             let (handler, argument) = frame
-                .receive(&origin.declaration(), &destination, &routed, &mut labels)
+                .receive(
+                    &origin.declaration(),
+                    &destination,
+                    &routed,
+                    &mut labels,
+                    number,
+                )
                 .map_err(|_| ReasonClass::Policy)?;
             if forwarded
                 .plan
@@ -3935,13 +3960,15 @@ impl Execution<'_> {
                 crate::describe::clearance_at(actor, &classes, event.admitted_at_seconds());
             let keys = changed
                 .iter()
-                .filter(|k| !super::context::contextual(plan, k.relation))
-                .map(|k| (relation_key(k.relation), *k.id.as_bytes()));
+                .map(|k| (relation_key(k.relation), *k.id.as_bytes()))
+                .filter(|&(relation, id)| contextual.get(relation, id).is_none());
             let rows = self
                 .core
                 .branch_rows(actor, view.branch_id, &clearance, keys)
                 .map_err(|_| ReasonClass::NotFound)?;
-            contextual.extend(rows.into_iter().map(|(key, row)| ((key, row.id), row)));
+            for (key, row) in rows {
+                contextual.insert(key, row);
+            }
             Some(contextual)
         } else {
             None
@@ -3954,6 +3981,7 @@ impl Execution<'_> {
                     && plan.interface.field_scopes.get(&FieldUse {relation:key.relation, field:*field}) == Some(&Scope::PerSession)));
         let singletons: std::collections::BTreeSet<_> =
             policy.inputs.values().map(|f| f.relation).collect();
+        let wished = super::wish_columns(plan, installed.lock.as_deref());
         let mut tables = BTreeMap::new();
         for k in changed {
             if borrowed.contains(&k.relation) {
@@ -3985,7 +4013,7 @@ impl Execution<'_> {
             let previous = if let Some(row) = prefix.and_then(|rows| rows.get(&(relation, id))) {
                 Some(row.clone())
             } else if let Some(rows) = &mut branch_rows {
-                rows.remove(&(relation, id))
+                rows.remove(relation, id)
             } else {
                 self.reader
                     .borrow_mut()
@@ -4036,10 +4064,31 @@ impl Execution<'_> {
                 .row_order
                 .get(&k)
                 .map(|(i, _)| i.to_be_bytes().to_vec());
+            // The store takes a row without a required value only if it has a
+            // label for it. The value then comes from a wish or from a field of
+            // another instance, or it came from there when the row was written.
+            let elsewhere: std::collections::BTreeSet<u32> = def
+                .fields
+                .keys()
+                .filter(|_| singletons.contains(&k.relation))
+                .filter(|field| {
+                    let column = FieldUse {
+                        relation: k.relation,
+                        field: **field,
+                    };
+                    external_fields.contains(&column)
+                        || wished.contains(&column)
+                        || !stored.fields.contains_key(&field.0)
+                            && stored.field_labels.contains_key(&field.0)
+                })
+                .map(|field| field.0)
+                .collect();
             // An instance on an earlier plan leaves the fields as they are
             // that only a later plan has.
             let unknown = |id: &u32| !def.fields.contains_key(&FieldId(*id));
-            stored.fields.retain(|id, _| unknown(id));
+            let fields = std::mem::take(&mut stored.fields).into_iter();
+            let mut before: BTreeMap<_, _>;
+            (stored.fields, before) = fields.partition(|(id, _)| unknown(id));
             stored.field_labels.retain(|id, _| unknown(id));
             stored.labels.existence = class(&row.existence)?;
             for (&field, v) in &row.fields {
@@ -4126,33 +4175,36 @@ impl Execution<'_> {
                     stored.fields.insert(field.0, original);
                     continue;
                 }
-                if matches!(
-                    *v.value,
-                    Value::Reference(commonfabric_core_exec::Reference::Pattern { .. })
-                ) {
-                    if origin.0 == instance {
-                        let Value::Reference(commonfabric_core_exec::Reference::Pattern {
-                            use_id,
-                            ..
-                        }) = &*v.value
-                        else {
-                            return Err(ReasonClass::Invalid);
-                        };
-                        let source = origins.get(use_id).ok_or(ReasonClass::Policy)?;
-                        if !world.configured.values().any(|item| item.value == v.value) {
-                            return Err(ReasonClass::Policy);
-                        }
-                        stored.fields.insert(
-                            field.0,
-                            commonfabric_core_store::schema::Value::Ref(source.digest),
-                        );
+                if let Value::Reference(commonfabric_core_exec::Reference::Pattern {
+                    use_id,
+                    bindings,
+                }) = &*v.value
+                {
+                    let written = run.changes.iter().any(|entry| {
+                        matches!(&entry.change, Change::Set(row, f, _) if *row == k && *f == field)
+                    });
+                    // An event that writes another field of the row keeps the
+                    // reference, whether or not its pattern can be used.
+                    if !written && let Some(reference) = before.remove(&field.0) {
+                        stored.fields.insert(field.0, reference);
                         continue;
+                    }
+                    let reference = origins.get(*use_id).ok_or(ReasonClass::Policy)?;
+                    if let Some(digest) = reference.digest
+                        && reference.bindings == *bindings
+                    {
+                        let digest = commonfabric_core_store::schema::Value::Ref(digest);
+                        stored.fields.insert(field.0, digest);
+                        continue;
+                    }
+                    if origin.0 == instance || reference.lineage != origin.1.plan.header.lineage {
+                        return Err(ReasonClass::Policy);
                     }
                     let config = super::pattern::Configuration::new(
                         self.live.ok_or(ReasonClass::Policy)?,
                         peer.ok_or(ReasonClass::Policy)?,
                         origin.1,
-                        origin.0,
+                        (origin.0, reference.site),
                         v,
                         &labels,
                         &classes,
@@ -4170,6 +4222,7 @@ impl Execution<'_> {
             if session_only {
                 continue;
             }
+            super::label_absent(def, &mut stored, |field| elsewhere.contains(&field.0));
             let layout = match tables.entry(relation) {
                 std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::btree_map::Entry::Vacant(e) => {
@@ -4489,6 +4542,7 @@ impl Live {
             id,
             actor,
             hash,
+            || self.core.plan_lock(hash),
         )
     }
 
@@ -4503,6 +4557,7 @@ impl Live {
             &self.application.plans,
             id,
             hash,
+            || self.core.plan_lock(hash),
         )
     }
 
@@ -4523,9 +4578,10 @@ fn delayed(
     id: commonfabric_core_ir::identity::Id,
     actor: PrincipalId,
     hash: PlanHash,
+    lock: impl FnOnce() -> binding::Result<Option<Vec<u8>>>,
 ) -> HostResult<Delayed> {
     match reads_instance(reader, id, actor)? {
-        true => installed_plan(reader, store, plans, id, hash),
+        true => installed_plan(reader, store, plans, id, hash, lock),
         false => Ok(Delayed::Gone),
     }
 }
@@ -4545,19 +4601,21 @@ fn reads_instance(
         && crate::describe::clearance(actor, &classes).allows(shape))
 }
 
-/// The plan of an instance, where it still is the one that `hash` names.
+/// The plan of an instance, where it still is the one that `hash` names. `lock`
+/// finds the lock of that plan.
 fn installed_plan(
     reader: &mut binding::Reader,
     store: &Store,
     plans: &SpacePlans,
     id: commonfabric_core_ir::identity::Id,
     hash: PlanHash,
+    lock: impl FnOnce() -> binding::Result<Option<Vec<u8>>>,
 ) -> HostResult<Delayed> {
     let Some(row) = reader.read(|s| s.instance(id))?.filter(|r| r.plan == hash) else {
         return Ok(Delayed::Gone);
     };
     let bytes = reader
-        .read(|s| s.plan_bytes(hash))?
+        .read(|s| following::executable_bytes(s, hash))?
         .ok_or("Missing application plan")?;
     let Some(plan) = plans.plan(store, hash, &bytes)? else {
         plans.refusal(hash).ok_or("Invalid application plan")?;
@@ -4566,16 +4624,12 @@ fn installed_plan(
     if plan.header.lineage != row.lineage {
         return Err("Invalid application plan".into());
     }
-    let lock = reader
-        .read(|s| s.source_bundle(hash))?
-        .and_then(|b| b.files)
-        .map(|f| f.lock);
     Ok(Delayed::Ready(Box::new(InstancePlan {
         existence: Default::default(),
         plan,
         ui: None,
         hash,
-        lock,
+        lock: lock()?,
         branch: None,
     })))
 }
@@ -5569,6 +5623,7 @@ impl super::Worker {
             id,
             actor,
             hash,
+            || following::plan_lock(store, hash),
         )
         .map_err(|_| binding::Error::Format("Cannot read replay installation"))?
         {

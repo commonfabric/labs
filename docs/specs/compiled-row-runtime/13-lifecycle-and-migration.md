@@ -127,6 +127,12 @@ source with the plan.
   Where the compile gives the plan the space already runs, as it does
   when only a comment changed (PLAN-57), the event replaces the bundle and
   the source record and changes no plan, no instance, and no row.
+  A new source can lack a pattern of which handlers created instances, for
+  example because an author removed it. No version can replace theirs, so these
+  instances keep their plan and their rows and go on running. The names of a
+  plan are those in the lock of the last save or release that contained it. If
+  a later source has a pattern of that name again, it gets new identifiers
+  (LIFE-2) and the old instances stay on their plan.
 - **LIFE-57.** A bundle whose lock names no lineage starts one, and the
   lock the save returns names it. A copy of a pattern is its bundle with
   the lineage removed from the lock, saved again. The copy shares no
@@ -509,7 +515,10 @@ anything in this section.
   claim.
 - **LIFE-21.** A _branch_ is a copy-on-write overlay over a position, with
   its own log. A read on a branch sees the base at that position and the
-  overlay. Its effects are recorded and do not send.
+  overlay. The overlay has a row as the last event of the branch that wrote it
+  left it. That stays so if a version saved on the branch changes the
+  declarations of the row's relation, or if the main line writes the row later.
+  Its effects are recorded and do not send.
   If a branch cannot take what an event wrote, the branch records the event as
   refused, and the space goes on. A merge runs it again, as it does every event
   of the branch (LIFE-23).
@@ -1075,6 +1084,9 @@ an outcome, a retry key, and a place in the batch log
   After each save that adds or removes a field or an index, an instance that
   still runs the earlier plan shows its rows, follows their changes in an open
   view, and its handlers find, change and add some (LIFE-15).
+  After a save and after a release that lack the pattern of a handler's
+  instance, the pages that refer to that instance show it, its handlers and
+  rules run, and both still hold after a restart (LIFE-56).
 - **T-LIFE-11. Tools.** A tool's session reads only what its principal may
   read. A write by a tool has an ingress identifier and an outcome. The
   inspector's output for a space equals what the server reads for an

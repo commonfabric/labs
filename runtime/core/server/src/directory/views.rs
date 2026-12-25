@@ -755,7 +755,8 @@ impl Live {
         if plan.header.lineage != row.lineage {
             return None;
         }
-        if branch.is_none() || linked {
+        // The image of a branch has no lock for a version that came with a release.
+        if branch.is_none() || linked || lock.is_none() {
             lock = self.core.instance_lock(row.lineage, hash).ok().flatten();
         }
         Some(InstancePlan {
@@ -1654,6 +1655,11 @@ impl Demand {
                 }
             }
             _ => return None,
+        }
+        // The row before the page is gone, so nobody knows where the page
+        // begins. An empty page would say that the list ends here.
+        if seeking {
+            return None;
         }
         for row in &mut output.rows {
             if let Some(label) = existence.remove(row.id.as_bytes()) {

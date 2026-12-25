@@ -35,7 +35,7 @@ pub use branch::{
     Branch, BranchEvent, BranchPolicyOverrides, BranchReader, MergeReport, RecordedBranchEffect,
     merge_branch,
 };
-pub use policy::FloorFailure;
+pub use policy::{FloorFailure, is_checkable};
 pub use recovery::{RecoveryRefusalReport, RecoveryReport, recover, recover_event};
 pub use rewind::{HOST, RewindReport, rewind_to_timestamp_ms};
 pub use undo::{SkipReason, UndoReport, undo, undo_event};

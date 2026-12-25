@@ -543,9 +543,9 @@ pub(super) fn collection<'a>(
                                     // to a row of the main line.
                                     if key.lineage == installed.plan.header.lineage
                                         && installed.plan.relations.contains_key(&key.relation)
-                                        && context::contextual(&installed.plan, key.relation)
+                                        && let Some(row) = contextual.get(key, *id)
                                     {
-                                        return Ok(contextual.get(&(key, *id)).cloned());
+                                        return Ok(row.cloned());
                                     }
                                     let clearance =
                                         crate::describe::clearance_at(principal, classes, time);
@@ -1429,7 +1429,7 @@ impl Subscription {
                     *failure = Some((error, error.visible(world, &display, labels)))
                 })
                 .ok()?;
-            windows.origins = projection.origins;
+            windows.add_origins(policy.instance, projection.origins);
             windows.position = positions.space;
             if browser && project {
                 // All mounted readers share one snapshot for this delivery. Only
