@@ -252,7 +252,12 @@ and this section is built on its proposal.
      one session. The worker captures no command, so it presents no
      evidence with a part, and a request holds no direct command
      (AGENT-50). A part whose label names another person or an outside
-     source is quoted material, and every other part is context. The schema
+     source is quoted material, and every other part is context. The labels
+     that a request states for its parts count only in the server's own
+     request pattern, where the connector wrote them (EFFECT-62). In a queue
+     of another pattern, every part of such a request, its schema and the
+     names of its inputs are quoted material with the label that the engine
+     gives the field. The schema
      of the result is the pattern's text. It is a part of the prompt with
      the request's response label, and none of its words are in a message
      with the instructions' authority (AGENT-15).
