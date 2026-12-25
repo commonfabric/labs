@@ -1024,9 +1024,8 @@ impl Live {
             generation: self.generation,
             principal: queued.principal,
             session_key: did(&peer.session.session_signing_key),
-            limited: peer.session.acts_for
-                || !peer.verified.unrestricted()
-                || peer.verified.has_read_grant(),
+            // The call also reads what the session alone may read.
+            limited: peer.has_limits() || peer.verified.has_read_grant(),
             provenance: peer.provenance(),
             delegate: peer.creator_delegate(),
             caller: target.instance,
@@ -1446,6 +1445,12 @@ impl Live {
             issues |= self.stage_issues(&queued, person, *target, plan, &mut overlay)?;
         }
         issues |= self.stage_created_issues(&queued, person, &effects, &mut overlay)?;
+        if !requests.is_empty()
+            && let Some(waiter) = maker.as_deref().and_then(Waiter::limited)
+        {
+            let event = BTreeSet::from([queued.random_seed]);
+            restore::record_causes(self.core.store(), &event, waiter)?;
+        }
         let report;
         (self, report, _) = self.commit_alone(
             Some(&installed.plan),

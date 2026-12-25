@@ -1,6 +1,6 @@
 //! SERVER-48 recovery information survives replacing the database with an
 //! older backup. SQLite remains the authority during ordinary execution.
-use super::create::replace;
+use super::{create::replace, routing::Waiter};
 use crate::HostResult;
 use commonfabric_core_exec::outbox::RequestId;
 use commonfabric_core_store::{
@@ -1260,6 +1260,27 @@ pub(super) fn release_creator_issues(database: &Path, holder: Holder) -> HostRes
     Ok(())
 }
 
+/// Whose act `target` waits for.
+pub(super) fn pinned_writer(
+    database: &Path,
+    target: EventTarget,
+) -> HostResult<Option<super::routing::RuleWriter>> {
+    use rusqlite::OptionalExtension;
+    let query = "SELECT writer FROM issue_writers WHERE target=?";
+    let pin: Option<Vec<u8>> = reader(database)?
+        .query_row(query, [target.encode()], |r| r.get(0))
+        .optional()?;
+    let Some(pin) = pin else {
+        return Ok(None);
+    };
+    let pin: IssueWriter = rmp_serde::from_slice(&pin)?;
+    Ok(Some(super::routing::RuleWriter {
+        actor: pin.actor,
+        session: pin.session,
+        proof: pin.proof,
+    }))
+}
+
 /// Gives up the pin of an event that runs as the creator where a server stored
 /// it that ran such an event as the person who caused it. Only the scan of that
 /// person's act could send the event, and that scan can have ended. Returns the
@@ -1351,47 +1372,55 @@ pub(super) fn unpin_issue(database: &Path, cause: i64, target: EventTarget) -> H
     Ok(())
 }
 
-/// Records that a chain that `person` began waits for the answers to `requests`.
+/// Records that a chain that `waiter` began waits for the answers to `requests`.
 /// A request is named by its stored response, or by the random seed of the event
 /// that made it. The record is written before the commit that makes a request, so
 /// the answer always finds it. If that commit fails, the record has no request.
 pub(super) fn record_causes(
     store: &binding::Store,
     requests: &BTreeSet<[u8; 32]>,
-    person: PrincipalId,
+    waiter: Waiter,
 ) -> HostResult<()> {
     let mut new = Vec::new();
     for request in requests {
-        if !store.request_causes(request)?.contains(&person) {
+        if !waiters(store, request)?.contains(&waiter) {
             new.push(request);
         }
     }
-    write_causes(store, &new, Some(person), false)
+    write_causes(store, &new, Some(waiter), false)
 }
 
 /// As `record_causes`, for `requests` that have no stored response and so have
 /// not been made. What earlier attempts recorded under the same names is removed,
 /// because their commits failed. A person whose chain still wants the answer
-/// evaluates it again and is then recorded. `person` is None where only a view
-/// reads the request.
+/// evaluates it again and is then recorded. `waiter` is None where only a view of
+/// a session without limits reads the request.
 pub(super) fn replace_causes(
     store: &binding::Store,
     requests: &BTreeSet<[u8; 32]>,
-    person: Option<PrincipalId>,
+    waiter: Option<Waiter>,
 ) -> HostResult<()> {
     let mut stale = Vec::new();
     for request in requests {
-        if store.request_causes(request)? != person.as_slice() {
+        if waiters(store, request)? != waiter.as_slice() {
             stale.push(request);
         }
     }
-    write_causes(store, &stale, person, true)
+    write_causes(store, &stale, waiter, true)
+}
+
+/// Who waits for the answer to `request`, in the order in which they came to it.
+pub(super) fn waiters(store: &binding::Store, request: &[u8; 32]) -> HostResult<Vec<Waiter>> {
+    let causes = store.request_causes(request)?.into_iter();
+    causes
+        .map(|(person, session)| Waiter::decode(person, session))
+        .collect()
 }
 
 fn write_causes(
     store: &binding::Store,
     requests: &[&[u8; 32]],
-    person: Option<PrincipalId>,
+    waiter: Option<Waiter>,
     replace: bool,
 ) -> HostResult<()> {
     if requests.is_empty() {
@@ -1403,10 +1432,16 @@ fn write_causes(
         if replace {
             tx.execute("DELETE FROM request_causes WHERE request=?", [request])?;
         }
-        if let Some(person) = person {
+        if let Some(waiter) = &waiter {
+            let person = waiter.person.0;
+            // An earlier release reads this table, and knows only the person.
             tx.execute(
                 "INSERT OR IGNORE INTO request_causes VALUES(?,?)",
-                params![request, person.0],
+                params![request, person],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO request_sessions VALUES(?,?,?)",
+                params![request, person, waiter.encode_session()],
             )?;
         }
     }
@@ -2096,14 +2131,33 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let mut store = binding::Store::open(temp.path().join("space.sqlite"))?;
         store.install_origins()?;
-        let [first, second, third] = [3, 1, 2].map(|n| PrincipalId([n; 32]));
+        let [first, second, third] = [(3, None), (1, Some([4; 32])), (1, None)].map(|waiter| {
+            let (person, session) = waiter;
+            let person = PrincipalId([person; 32]);
+            Waiter { person, session }
+        });
         let request = [7; 32];
         let requests = BTreeSet::from([request]);
         replace_causes(&store, &requests, Some(first))?;
         replace_causes(&store, &requests, Some(second))?;
         record_causes(&store, &requests, third)?;
         record_causes(&store, &requests, second)?;
-        assert_eq!(store.request_causes(&request)?, [second, third]);
+        assert_eq!(waiters(&store, &request)?, [second, third]);
+        // A server of an earlier release reads the same table as a list of people.
+        let db = space_writer(store.path())?;
+        let people = db
+            .prepare("SELECT person FROM request_causes WHERE request=?")?
+            .query_map([request], |r| r.get(0))?
+            .collect::<Result<Vec<[u8; 32]>, _>>()?;
+        assert_eq!(people, [second.person.0]);
+        // If it records the same person anew, the sessions of before are gone. A
+        // record of the person alone names no session that can be open.
+        db.execute("DELETE FROM request_causes WHERE request=?", [request])?;
+        let row = params![request, third.person.0];
+        db.execute("INSERT INTO request_causes VALUES(?,?)", row)?;
+        let ended = super::super::routing::RuleWriter::ended(third.person).waiter(None);
+        assert_eq!(waiters(&store, &request)?, [ended]);
+        assert_ne!(ended.session, None);
         replace_causes(&store, &requests, None)?;
         assert!(store.request_causes(&request)?.is_empty());
         Ok(())
