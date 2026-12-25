@@ -111,6 +111,50 @@ impl From<Infallible> for KernelFault {
     }
 }
 
+/// The class that each pair of a dictionary's first classes joins to. It finds a
+/// pair by position, where a map would hash or compare both identifiers.
+#[derive(Default)]
+struct PairTable(Vec<u32>);
+
+impl PairTable {
+    /// The classes whose pairs have a place, which take 33 KB together. A space
+    /// seldom has more, and a map holds the other pairs.
+    const CLASSES: u32 = 128;
+
+    /// No class. The table ends long before an index gets this large.
+    const EMPTY: u32 = u32::MAX;
+
+    /// The position of an unordered pair. The pairs of the first classes come
+    /// first, so a small dictionary has a small table.
+    fn place(a: u32, b: u32) -> Option<usize> {
+        let (low, high) = (a.min(b) as usize, a.max(b));
+        (high < Self::CLASSES).then(|| high as usize * (high as usize + 1) / 2 + low)
+    }
+
+    fn get(&self, place: usize) -> Option<u32> {
+        self.0
+            .get(place)
+            .copied()
+            .filter(|&index| index != Self::EMPTY)
+    }
+
+    fn insert(&mut self, place: usize, index: u32) {
+        if self.0.len() <= place {
+            self.0.resize(place + 1, Self::EMPTY);
+        }
+        self.0[place] = index;
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.0.iter().filter(|&&index| index != Self::EMPTY).count()
+    }
+}
+
 /// In-memory dictionary for one space. Labels retain their meaning as the
 /// policy and grant snapshots advance.
 pub struct LabelDictionary {
@@ -120,9 +164,9 @@ pub struct LabelDictionary {
     exchange_units: ExchangeUnits,
     policies: Vec<crate::ModulePolicy>,
     position: MemoPosition,
-    // Small dictionaries account for most joins inside a row expression.
-    // Cache actual kernel results, including joins that drop integrity.
-    small_joins: [Option<u32>; 64],
+    // Actual kernel results, including joins that drop integrity. Joins are most
+    // of the label work inside a row expression.
+    first_joins: PairTable,
     joins: DictionaryMap<(LabelId, LabelId), LabelId>,
     writes: DictionaryMap<(LabelId, LabelId), bool>,
     // The sink alternates viewer and display checks over the same fields.
@@ -157,7 +201,7 @@ impl LabelDictionary {
             exchange_units: ExchangeUnits::new(),
             policies: Vec::new(),
             position: MemoPosition::default(),
-            small_joins: [None; 64],
+            first_joins: PairTable::default(),
             joins: DictionaryMap::new(),
             writes: DictionaryMap::new(),
             recent: [None, None],
@@ -186,7 +230,7 @@ impl LabelDictionary {
         }
         if proposed != current {
             self.position = proposed;
-            self.small_joins.fill(None);
+            self.first_joins.clear();
             self.joins.clear();
             self.writes.clear();
             self.recent = [None, None];
@@ -359,6 +403,9 @@ impl LabelDictionary {
             return self.join_ids(value, observation);
         }
         let observation = self.resolve(observation)?;
+        if observation.is_public() {
+            return Ok(value.clone());
+        }
         let joined = original.join(observation);
         let mut integrity = original.integrity().to_vec();
         if observed && observation.has_module_policy() {
@@ -383,23 +430,22 @@ impl LabelDictionary {
             return self.intern(self.resolve(left)?.join(self.resolve(right)?));
         }
         let (a, b) = (left.class_id, right.class_id);
-        if a.index < 8
-            && b.index < 8
-            && a.dictionary_id == self.dictionary_id
-            && b.dictionary_id == self.dictionary_id
-        {
-            let slot = (a.index.min(b.index) * 8 + a.index.max(b.index)) as usize;
-            if let Some(index) = self.small_joins[slot] {
+        let own = self.dictionary_id;
+        let place = (a.dictionary_id == own && b.dictionary_id == own)
+            .then(|| PairTable::place(a.index, b.index))
+            .flatten();
+        if let Some(place) = place {
+            if let Some(index) = self.first_joins.get(place) {
                 return Ok(TimedLabel {
                     class_id: LabelId {
-                        dictionary_id: self.dictionary_id,
+                        dictionary_id: own,
                         index,
                     },
                     resolved: None,
                 });
             }
             let joined = self.intern(self.resolve(left)?.join(self.resolve(right)?))?;
-            self.small_joins[slot] = Some(joined.class_id.index);
+            self.first_joins.insert(place, joined.class_id.index);
             return Ok(joined);
         }
         let key = (a.min(b), a.max(b));
@@ -794,6 +840,38 @@ mod tests {
     }
 
     #[test]
+    fn remembered_joins_equal_the_computed_ones_on_both_sides_of_the_table() {
+        let mut dictionary = LabelDictionary::new();
+        let mut labels = vec![dictionary.public()];
+        for n in 0..PairTable::CLASSES + 8 {
+            let reader = Atom::User(format!("did:key:{n}"));
+            labels.push(dictionary.intern(readers(&[reader])).unwrap());
+        }
+        let edge = PairTable::CLASSES as usize;
+        let tried = [0, 1, 2, edge - 1, edge, edge + 5];
+        // The second pass reads what the first one stored.
+        for _ in 0..2 {
+            for (a, b) in tried.iter().flat_map(|&a| tried.map(|b| (a, b))) {
+                let (left, right) = (&labels[a], &labels[b]);
+                let expected = dictionary
+                    .resolve(left)
+                    .unwrap()
+                    .join(dictionary.resolve(right).unwrap());
+                let joined = dictionary.join_ids(left, right).unwrap();
+                assert_eq!(dictionary.resolve(&joined), Ok(&expected));
+            }
+        }
+        let pairs: std::collections::BTreeSet<_> = (0..PairTable::CLASSES)
+            .flat_map(|high| (0..=high).map(move |low| PairTable::place(low, high).unwrap()))
+            .collect();
+        assert_eq!(
+            pairs.len() as u32,
+            PairTable::CLASSES * (PairTable::CLASSES + 1) / 2
+        );
+        assert_eq!(pairs.last(), Some(&(pairs.len() - 1)));
+    }
+
+    #[test]
     fn label_assignment_order_changes_no_decision() {
         let reader = Atom::User("did:key:alice".into());
         let label = readers(std::slice::from_ref(&reader));
@@ -851,13 +929,13 @@ mod tests {
             assert_eq!(dictionary.writes.len(), 2);
             assert_eq!(dictionary.join_ids(&public, &label), Ok(label.clone()));
             assert_eq!(dictionary.join_ids(&label, &public), Ok(label.clone()));
-            assert_eq!(dictionary.small_joins.iter().flatten().count(), 1);
+            assert_eq!(dictionary.first_joins.len(), 1);
 
             assert_eq!(dictionary.advance_positions(position), Ok(()));
             assert!(dictionary.access.is_empty());
             assert!(dictionary.writes.is_empty());
             assert!(dictionary.joins.is_empty());
-            assert!(dictionary.small_joins.iter().all(Option::is_none));
+            assert_eq!(dictionary.first_joins.len(), 0);
             assert_eq!(
                 dictionary.can_access_id(&live, &label),
                 Err(KernelFault::ClearancePositionMismatch {

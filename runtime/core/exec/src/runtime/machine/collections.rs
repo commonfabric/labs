@@ -361,7 +361,7 @@ impl Machine<'_, '_, '_> {
                     ArraySort {
                         compare, captures, ..
                     } => {
-                        let captures = self.branch_arguments(frame, captures)?;
+                        let captures = self.branch_arguments(frame, captures, None)?;
                         let items = self.sort(items, *compare, &captures, calls)?;
                         self.replace_array(slot, items)?;
                         return Ok(Some(slot.clone()));
