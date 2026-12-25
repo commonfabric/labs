@@ -1,6 +1,9 @@
 //! Decoded projections preserve edit order, missing fields and all nested labels.
 
-use crate::{Edit, Id, Label, Result, read::Packet};
+use crate::{
+    Edit, Id, Label, Result,
+    read::{FAILED_LIST, Packet},
+};
 use commonfabric_core_protocol::{
     describe::{Export, ExportKind, Type},
     outcome::Value,
@@ -138,6 +141,8 @@ impl TypedDelivery {
             for edit in edits {
                 group.push(match edit {
                     Edit::Existence(label) => TypedEdit::Existence(label),
+                    // Without rows the list would look empty.
+                    Edit::Reason(_) => return Err(FAILED_LIST.into()),
                     Edit::Place { id, at } => TypedEdit::Place {
                         id: *id.as_bytes(),
                         at,
