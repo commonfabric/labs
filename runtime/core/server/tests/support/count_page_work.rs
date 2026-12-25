@@ -271,7 +271,10 @@ const NOTE: Parts = &[
         "HANDLERS",
         "const type = handler<void,State>((_,s)=>{for(let n=0;n<10;n+=1) s.body.applyChanges([{from:0,to:0,insert:\"x\"}]);}); const typeMore = handler<void,State>((_,s)=>{for(let n=0;n<100;n+=1) s.body.applyChanges([{from:0,to:0,insert:\"x\"}]);}); const at = handler<void,State>((_,s)=>{s.place=s.body.range(0,1);}); const old = handler<void,State>((_,s)=>{s.place=s.body.range(0,1,s.body.version-5);});",
     ),
-    ("VERBS", "type:type(s), typeMore:typeMore(s), at:at(s), old:old(s),"),
+    (
+        "VERBS",
+        "type:type(s), typeMore:typeMore(s), at:at(s), old:old(s),",
+    ),
     ("CONTENT", "<cf-code-editor $value={s.body}/>"),
 ];
 

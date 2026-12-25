@@ -6618,10 +6618,10 @@ export const Counter=pattern((s:PatternState<State>)=>({increment:increment(s),v
     assert!(syncs > 0 && syncs < u64::from(N), "{work}");
 }
 
-#[path = "support/count_page_work.rs"]
-mod count_page_work;
 #[path = "support/configured_references.rs"]
 mod configured_references;
+#[path = "support/count_page_work.rs"]
+mod count_page_work;
 #[path = "support/cross_space_verbs.rs"]
 mod cross_space_verbs;
 

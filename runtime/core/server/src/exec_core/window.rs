@@ -862,7 +862,11 @@ impl super::Worlds {
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
         let eval = Evaluator::new(&verified, &world, &caller, &identity, &bindings, &authority);
-        let image = match view_image(plan, &request, &eval, &display, &mut labels, project, None) {
+        let views =
+            commonfabric_core_store::measure::time(&commonfabric_core_store::measure::US_VIEWS);
+        let image = view_image(plan, &request, &eval, &display, &mut labels, project, None);
+        drop(views);
+        let image = match image {
             Ok(image) => image,
             Err(error) => return Some(Err((error, error.visible(&world, &display, &mut labels)))),
         };

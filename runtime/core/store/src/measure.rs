@@ -23,8 +23,24 @@ macro_rules! counts {
 // history was read, and the edits in them; the rows on which a trigger query
 // ran; the markers looked at for a deleted row; the rows collected for a
 // reader; the editors refreshed.
-counts!(SQL VIEWS SCANNED PARKS TEXTS EDITS TRIGGER MARKERS COLLECTED EDITORS);
+counts!(SQL VIEWS SCANNED PARKS TEXTS EDITS TRIGGER MARKERS COLLECTED EDITORS
+    // Microseconds: pages after a commit, and in them the load of rows, the views
+    // with their checks, the views alone, and the release to the reader.
+    US_PAGE PAGES US_LOAD US_PROJECT US_VIEWS US_RELEASE);
 
 pub fn add(count: &AtomicU64, n: u64) {
     count.fetch_add(n, Relaxed);
+}
+
+/// Adds the time until it is dropped.
+pub struct Timer(&'static AtomicU64, std::time::Instant);
+
+pub fn time(count: &'static AtomicU64) -> Timer {
+    Timer(count, std::time::Instant::now())
+}
+
+impl Drop for Timer {
+    fn drop(&mut self) {
+        add(self.0, self.1.elapsed().as_micros() as u64);
+    }
 }

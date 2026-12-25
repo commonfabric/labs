@@ -58,3 +58,35 @@ jobs:
           cargo test --locked --no-fail-fast -p commonfabric-core-server
           --test space_admin_wire -- --nocapture --test-threads=2
           count_page_work::count_edits
+
+  # How a press on Home and in FabriChat divides into the write, the load of
+  # rows, the evaluation of views and the release to the reader.
+  share:
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - timeout-minutes: 10
+        uses: ./.github/actions/deno-setup
+        with:
+          cache: "false"
+      - timeout-minutes: 10
+        uses: ./.github/actions/deno-install
+      - working-directory: runtime/core
+        run: rustup show
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: runtime/core
+          shared-key: compiled-row-release
+          cache-bin: "false"
+          save-if: "false"
+      - name: Press Home and FabriChat
+        run: |
+          CF_WORK_LOG="$RUNNER_TEMP/work.jsonl" deno task bench-row-demos \
+            --suite core --only server --skip-rust-workloads --no-record \
+            --iterations 30
+      - name: Print the shares
+        if: ${{ !cancelled() }}
+        run: python3 -I .github/share.py "$RUNNER_TEMP/work.jsonl"

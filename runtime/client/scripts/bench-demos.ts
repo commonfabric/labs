@@ -237,9 +237,18 @@ async function demos(config: ReturnType<typeof options>, release: string) {
         for (const demo of demos) {
           console.error("Sampling", demo.key);
           const last = finalLayer && i === config.iterations;
+          const log = Deno.env.get("CF_WORK_LOG");
+          const mark = (at: string) =>
+            log && Deno.writeTextFileSync(
+              log,
+              JSON.stringify({ at, demo: demo.key, i }) + "\n",
+              { append: true },
+            );
+          mark("start");
           const sampled = await demo.serve(layer, last, async (url) => {
             Object.assign(samples, await visit(demo, url, i));
           });
+          mark("end");
           if (sampled) {
             fixtures[demo.key] = fixtureResources(
               demo.prepared,

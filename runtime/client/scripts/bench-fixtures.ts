@@ -214,7 +214,23 @@ export async function prepare(
       ? Math.ceil(scenario.votes / 14) + 1
       : 2;
     const rows = name === "home"
-      ? home
+      ? kind === "scale"
+        ? [
+          ...home,
+          ...Array.from({ length: scenario.size }, (_, i) => ({
+            relation: "spaces",
+            id: "space" + i,
+            private: true,
+            singleton: false,
+            fields: {
+              name: "Space " + i,
+              did: "space" + i,
+              role: "owner",
+              membershipId: "",
+            },
+          })),
+        ]
+        : home
       : name === "chat"
       ? kind === "core"
         ? chat
@@ -302,6 +318,10 @@ export async function prepare(
   if (suite !== "stress" && suite !== "topics") {
     for (const name of ["home", "chat", "poll", "note"] as const) {
       demos.push(await create(name, { kind: "core" }));
+    }
+    for (const size of [10, 100, 1000]) {
+      demos.push(await create("home", { kind: "scale", size }));
+      demos.push(await create("chat", { kind: "scale", size }));
     }
   }
   // All suites exercise the real board. A combined run samples it once.

@@ -40,11 +40,17 @@ pub(super) fn record(kind: &str, elapsed: Duration, work: Work, writer: Work) {
     let Some(path) = path() else {
         return;
     };
+    let counts = commonfabric_core_store::measure::take()
+        .into_iter()
+        .map(|(name, n)| format!("\"{name}\":{n}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let counts = format!("{{{counts}}}");
     let line = format!(
         concat!(
             "{{\"request\":\"{}\",\"micros\":{},\"rows_read\":{},\"rows_decoded\":{},\"hydration_rows\":{},\"pages_read\":{},",
             "\"writer\":{{\"rows_decoded\":{},\"hydration_rows\":{},\"rows_read\":{},\"pages_read\":{},\"bytes_read\":{},",
-            "\"bytes_written\":{},\"syncs\":{},\"transactions\":{}}}}}\n"
+            "\"bytes_written\":{},\"syncs\":{},\"transactions\":{}}},\"counts\":{}}}\n"
         ),
         kind,
         elapsed.as_micros(),
@@ -60,6 +66,7 @@ pub(super) fn record(kind: &str, elapsed: Duration, work: Work, writer: Work) {
         writer.bytes_written,
         writer.syncs,
         writer.transactions,
+        counts,
     );
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = file.write_all(line.as_bytes());

@@ -145,7 +145,12 @@ pub fn owned_markers<E>(
         markers.extend(
             scan(relation)?
                 .into_iter()
-                .inspect(|_| commonfabric_core_store::measure::add(&commonfabric_core_store::measure::MARKERS, 1))
+                .inspect(|_| {
+                    commonfabric_core_store::measure::add(
+                        &commonfabric_core_store::measure::MARKERS,
+                        1,
+                    )
+                })
                 .filter(|marker| deleted.contains(&marker.owner))
                 .map(|marker| (relation, marker.id)),
         );

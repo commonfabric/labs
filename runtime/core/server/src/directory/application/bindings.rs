@@ -1933,6 +1933,8 @@ impl MountedSearch {
         selected: Option<&BTreeSet<ViewId>>,
     ) -> Option<Result<views::Image, ReadFailure>> {
         let mut render = |evaluator: &Evaluator| {
+            let _views =
+                commonfabric_core_store::measure::time(&commonfabric_core_store::measure::US_VIEWS);
             view_image(
                 eval.plan(),
                 request,

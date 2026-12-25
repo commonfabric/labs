@@ -87,7 +87,11 @@ fn census() {
             if super::super::columns::private(plan) {
                 facts.push("PRIVATE".into());
             }
-            if plan.relations.values().any(|r| r.scope != commonfabric_core_ir::plan::Scope::PerSpace) {
+            if plan
+                .relations
+                .values()
+                .any(|r| r.scope != commonfabric_core_ir::plan::Scope::PerSpace)
+            {
                 facts.push("SCOPED-STATE".into());
             }
             facts.join(" ")

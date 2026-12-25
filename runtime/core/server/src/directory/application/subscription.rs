@@ -452,6 +452,9 @@ impl Subscription {
         mut fanout: Option<&mut Fanout>,
         background: Option<&std::sync::Arc<Peer>>,
     ) -> Option<Released> {
+        commonfabric_core_store::measure::add(&commonfabric_core_store::measure::PAGES, 1);
+        let _page =
+            commonfabric_core_store::measure::time(&commonfabric_core_store::measure::US_PAGE);
         let _display = live.application.display(peer);
         let _read = super::compose::ViewRead::new(&live.application);
         self.limit = None;
@@ -540,6 +543,9 @@ impl Subscription {
                         crate::directory::measurement::Observation::Refresh(live.core.space_id()),
                     );
                 }
+                let load = commonfabric_core_store::measure::time(
+                    &commonfabric_core_store::measure::US_LOAD,
+                );
                 let mut projection = live.projection_of(
                     peer,
                     self.instance,
@@ -549,6 +555,7 @@ impl Subscription {
                     &windows,
                     Some(super::Capture::Window),
                 )?;
+                drop(load);
                 if scan.is_some() {
                     projection.search = scan.take();
                 }
@@ -559,6 +566,9 @@ impl Subscription {
                 if delta && !dependencies.is_disjoint(&live.application.busy_sources.borrow()) {
                     return None;
                 }
+                let _project = commonfabric_core_store::measure::time(
+                    &commonfabric_core_store::measure::US_PROJECT,
+                );
                 self.project(
                     live,
                     peer,
@@ -761,6 +771,9 @@ impl Subscription {
                 session: &session,
                 policy: &rendered.policy,
             };
+            let _release = commonfabric_core_store::measure::time(
+                &commonfabric_core_store::measure::US_RELEASE,
+            );
             let bytes = browser.release(
                 Some(live),
                 peer,

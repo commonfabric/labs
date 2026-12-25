@@ -443,7 +443,10 @@ pub mod durable {
         let source = resolve(field)?;
         let mut state = load(snapshot, field, edits)?;
         commonfabric_core_store::measure::add(&commonfabric_core_store::measure::TEXTS, 1);
-        commonfabric_core_store::measure::add(&commonfabric_core_store::measure::EDITS, state.edits.len() as u64);
+        commonfabric_core_store::measure::add(
+            &commonfabric_core_store::measure::EDITS,
+            state.edits.len() as u64,
+        );
         for a in text::anchors(snapshot, field)? {
             let holder = resolve(a.holder)?;
             if !world.rows.contains_key(&holder.0) || !holds(&holder) {
