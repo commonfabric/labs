@@ -344,6 +344,7 @@ impl PatternCommand {
                             return Err("Missing source installation receipt".into());
                         };
                         let outcome = Outcome {
+                            not_kept: vec![],
                             observation: None,
                             event: None,
                             request: None,

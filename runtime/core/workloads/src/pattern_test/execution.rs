@@ -2117,6 +2117,7 @@ impl Runner<'_> {
             });
         }
         let receipt = Receipt {
+            not_kept: vec![],
             observation: None,
             event: None,
             request: None,

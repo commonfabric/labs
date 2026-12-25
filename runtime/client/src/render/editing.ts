@@ -36,6 +36,12 @@ function isChange(eventType: string): boolean {
   return eventType === "change" || eventType === "cf-change";
 }
 
+/** Whether a person is in a control. */
+function hasFocus(element: DomElement): boolean {
+  const root = element.getRootNode?.() ?? element.ownerDocument;
+  return root?.activeElement === element;
+}
+
 /** One gesture, from its dispatch to its answer. */
 interface Gesture {
   /** Position among the gestures and native edits of this renderer. */
@@ -43,6 +49,12 @@ interface Gesture {
 
   /** The control that this gesture edited. */
   readonly control?: Control;
+
+  /**
+   * The text that the control showed after this gesture, if a person types in
+   * it. This is the reported text, or what the core made of it.
+   */
+  text?: unknown;
 
   /** Identifier of the event that the server answers. */
   id?: string;
@@ -80,6 +92,12 @@ interface Control {
   /** The text that a person entered and that no `change` has reported yet. */
   typed?: unknown;
 
+  /**
+   * Whether the control shows text that the server may not have kept, and the
+   * person has not left it. The page can then have the only copy of the text.
+   */
+  lost: boolean;
+
   /** Unanswered gestures whose answers can bring an older text. */
   readonly open: Set<Gesture>;
 }
@@ -115,7 +133,8 @@ function reportComposed(
  * that the control has not reported yet is known only to the page, so every
  * value waits for the report. An answer describes the field after its own
  * gesture, and the person may have typed more since then. Such a value waits
- * until no answer is outstanding.
+ * until no answer is outstanding. If the server did not keep the text, the
+ * person can still copy it, until they leave the control or change the text.
  */
 export class PendingEdits {
   readonly #controls = new Map<DomNode, Control>();
@@ -213,12 +232,14 @@ export class PendingEdits {
     // A reviewed submit of a field discloses the value that the text replaces,
     // so the person has to see each value.
     if (!edits && !(reported && submitsText(element, eventType))) return;
-    const control: Control = this.#controls.get(element) ?? {
+    const known = this.#controls.get(element);
+    const control: Control = known ?? {
       edits: false,
       edited: 0,
       buffered: false,
       reported: false,
       kept: false,
+      lost: false,
       open: new Set(),
     };
     control.edits ||= edits;
@@ -226,6 +247,7 @@ export class PendingEdits {
     control.kept ||= reported;
     this.#controls.set(element, control);
     cleanups.push(() => this.#controls.delete(element));
+    if (!known) this.#onLeave(element, cleanups, () => control.lost = false);
     // These report each letter at once.
     if (eventType === "cf-input") return;
     if (eventType === "input") {
@@ -245,19 +267,25 @@ export class PendingEdits {
         ? undefined
         : this.#text(element);
     };
+    this.#onLeave(element, cleanups, () => control.buffered = false);
+    element.addEventListener("input", edited, true);
+    cleanups.push(() => element.removeEventListener("input", edited, true));
+  }
+
+  /** Runs `ends` when the person leaves a control, and writes what waited. */
+  #onLeave(
+    element: DomElement,
+    cleanups: (() => void)[],
+    ends: () => void,
+  ): void {
     const left = () => {
       // The control keeps the focus while the person uses another window.
-      const root = element.getRootNode?.() ?? element.ownerDocument;
-      if (root?.activeElement === element) return;
-      control.buffered = false;
+      if (hasFocus(element)) return;
+      ends();
       this.#release();
     };
-    element.addEventListener("input", edited, true);
     element.addEventListener("focusout", left);
-    cleanups.push(() => {
-      element.removeEventListener("input", edited, true);
-      element.removeEventListener("focusout", left);
-    });
+    cleanups.push(() => element.removeEventListener("focusout", left));
   }
 
   /**
@@ -293,11 +321,13 @@ export class PendingEdits {
     // A submit is the only report of a component without a handler for edits.
     const control = edit || (submit && !source?.edits) ? source : undefined;
     const order = ++this.#order;
-    const gesture = { order, control };
+    const text = control && isTyped(element) ? this.#text(element) : undefined;
+    const gesture: Gesture = { order, control, text };
     this.#gestures.set(event, gesture);
     if (control) {
       if (this.#entered.has(element)) this.#entered.set(element, gesture);
       control.edited = order;
+      control.lost = false;
       if (isChange(event.eventType)) control.typed = undefined;
     }
     if (source && (edit || submit)) {
@@ -322,6 +352,21 @@ export class PendingEdits {
   committed(id: string, delivered: () => boolean): void {
     for (const gesture of this.#entered.values()) {
       if (gesture?.id === id) gesture.delivered = delivered;
+    }
+  }
+
+  /**
+   * Records that the server did not keep a value that an event wrote. If the
+   * event is the latest report of a control, the person is still in it, and it
+   * shows what the core made of the text, the text stays.
+   */
+  notKept(id: string): void {
+    for (const [node, control] of this.#controls) {
+      const element = node as DomElement;
+      for (const { id: event, order, text } of control.open) {
+        if (event !== id || order < control.edited || !text) continue;
+        control.lost = hasFocus(element) && this.#text(element) === text;
+      }
     }
   }
 
@@ -362,6 +407,8 @@ export class PendingEdits {
    * not wait when the person has not typed since that gesture. If only a
    * reviewed press reports the text, a new value from the server does not wait
    * for the report, because the press discloses the value that it replaces.
+   * Other people's values, and older ones, also wait while the person is in a
+   * control whose text the server may not have kept.
    *
    * @param waiting Whether an earlier value for the control waits already.
    */
@@ -372,6 +419,7 @@ export class PendingEdits {
     const gesture = event && this.#gestures.get(event);
     if (gesture && gesture.order >= control.edited) return false;
     return control.open.size > 0 ||
+      (control.lost && hasFocus(node as DomElement)) ||
       (control.buffered && (waiting || gesture !== undefined));
   }
 
@@ -381,12 +429,12 @@ export class PendingEdits {
     const control = this.#controls.get(node);
     if (!control) return;
     control.buffered = false;
+    control.lost = false;
     control.given = this.#text(node as DomElement);
     const gesture = event && this.#gestures.get(event);
     // What the core makes of the person's own edit is still their change.
-    if (gesture?.control !== control && control.typed !== control.given) {
-      control.typed = undefined;
-    }
+    if (gesture?.control === control) gesture.text = control.given;
+    else if (control.typed !== control.given) control.typed = undefined;
     // The answer to this gesture can bring a text older than the next edit.
     if (gesture?.id !== undefined) control.open.add(gesture);
   }

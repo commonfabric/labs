@@ -229,6 +229,7 @@ fn source() {
         send(SavePatternResult {
             outcome: (index == 0).then(|| {
                 Box::new(call::Outcome {
+                    not_kept: vec![],
                     observation: None,
                     event: None,
                     request: Some(2),

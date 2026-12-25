@@ -218,6 +218,7 @@ pub trait SpaceCore {
             log::EventOutcome::Invocation { receipt, .. } => Outcome::Receipt(receipt),
             log::EventOutcome::Accepted(allocations) => Outcome::Committed { allocations },
             log::EventOutcome::Refused(reason) => Outcome::Receipt(Box::new(call::Outcome {
+                not_kept: vec![],
                 observation: None,
                 event: Some(event.client_event_id.clone()),
                 request: None,

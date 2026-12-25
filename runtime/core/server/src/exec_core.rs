@@ -95,7 +95,8 @@ use crate::{
     plans::verified::{Declared, SpacePlans, declared},
     protocol::{
         Disposition, EventMessage, FirstMessage, Outcome, Reason, ReasonClass, Refusal,
-        ServerMessage, Shown, SubscribeMessage, WindowMessage, call,
+        ServerMessage, Shown, SubscribeMessage, WindowMessage,
+        call::{self, NotKept},
     },
     queue::{
         AdmittedRequest, BatchDelivery, CoreRead, EventInput, EventPreparer, FrameDelivery,
@@ -915,6 +916,7 @@ fn policy_time(seq: &Sequencer) -> HostResult<i64> {
 
 fn receipt(request: &AdmittedRequest, generation: u64, disposition: Disposition) -> call::Outcome {
     call::Outcome {
+        not_kept: vec![],
         observation: None,
         event: Some(request.message.client_event_id.clone()),
         request: None,
@@ -3708,6 +3710,7 @@ pub trait Bindings {
             EventOutcome::Refused(reason) => reason.disposition(),
         };
         Ok(Outcome::Receipt(Box::new(call::Outcome {
+            not_kept: vec![],
             observation: None,
             event: None,
             request: None,
@@ -5244,7 +5247,7 @@ fn check_delivery(
     ))?;
     let instance = Id::from_bytes(instance);
     let Some(installed) = snapshot.instance(instance)? else {
-        receipt.disposition = Disposition::Undisclosed;
+        receipt.withhold();
         return Ok(now..=through.get());
     };
     let allows = |label: &FactoredLabel| {
@@ -5299,7 +5302,7 @@ fn check_delivery(
                 .is_some_and(allows)
         })
     {
-        receipt.disposition = Disposition::Undisclosed;
+        receipt.withhold();
         return Ok(now..=through.get());
     }
     let mut label = observation.map(|o| o.label).unwrap_or_default();
@@ -5364,6 +5367,25 @@ fn check_delivery(
         }
         Ok(false)
     };
+    // CALL-31. A caller who may not read the row does not learn that the event
+    // lost a value there. One row per field is enough to name it.
+    let mut kept = BTreeSet::new();
+    let mut not_kept = vec![];
+    for lost in std::mem::take(&mut receipt.not_kept) {
+        if let NotKept::Field {
+            plan,
+            relation,
+            field,
+            row,
+        } = &lost
+            && !kept.contains(&(*plan, *relation, *field))
+            && visible(row)?
+        {
+            kept.insert((*plan, *relation, *field));
+            not_kept.push(lost);
+        }
+    }
+    receipt.not_kept = not_kept;
     match &mut receipt.disposition {
         Disposition::Committed { minted, result, .. } => {
             let mut keep = Vec::new();

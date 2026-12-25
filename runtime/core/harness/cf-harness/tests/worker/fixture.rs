@@ -812,6 +812,7 @@ impl Worker {
             request: None,
             generation: 1,
             disposition,
+            not_kept: vec![],
             observation: None,
         }));
         send(

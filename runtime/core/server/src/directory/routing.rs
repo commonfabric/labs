@@ -4588,23 +4588,9 @@ impl Shared {
                 request_id,
                 plan_hash,
                 ..
-            }) if peer.engine
-                && !access.is_owner()
-                && access.can_read()
-                && peer.verified.unrestricted()
-                && !peer.session.acts_for =>
-            {
-                if !access.is_owner()
-                    && !live
-                        .engine
-                        .as_ref()
-                        .is_some_and(|engine| engine.delivered(peer, *plan_hash))
-                    && !super::plan_files::current_delivery(
-                        live,
-                        peer,
-                        commonfabric_core_ir::plan::PlanHash(*plan_hash),
-                    )
-                {
+            }) if !access.is_owner() && access.can_read() => {
+                let hash = commonfabric_core_ir::plan::PlanHash(*plan_hash);
+                if !super::plan_files::may_fetch_source(live, peer, hash) {
                     peer.refuse(&request);
                     return Ok(());
                 }
@@ -13211,6 +13197,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
         };
         let deadline = crate::lifecycle::now() / 1000 + 60;
         let receipt = call::Outcome {
+            not_kept: vec![],
             observation: matches!(change, BranchChange::Timed).then(|| {
                 Box::new(call::ObservationLabel {
                     id: 0,

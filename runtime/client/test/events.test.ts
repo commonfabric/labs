@@ -423,6 +423,118 @@ describe("events", () => {
         expect(inner.value).toBe("later");
       });
 
+      describe("when the server did not keep the text", () => {
+        /** Reports `text` and gets the answer that it is not kept. */
+        function lost(text: string, focused = true) {
+          const f = textField(tag, "cf-input");
+          const edits = f.renderer.pendingEdits;
+          const document = { activeElement: focused ? f.host : null };
+          Object.assign(f.host, { getRootNode: () => document });
+          const type = (value: string, id = value) => {
+            f.inner.value = value;
+            f.host.dispatch(new CustomEvent("cf-input", { detail: { value } }));
+            const gesture = f.events.at(-1)!;
+            edits.start(gesture);
+            edits.sent(gesture, id);
+          };
+          const show = (value: string) =>
+            expect(f.renderer.apply([setHole(1, 0, value)])).toEqual([]);
+          const answer = (value: string, shown: string) => {
+            edits.notKept(value);
+            show(shown);
+            edits.settle((id) => id !== value);
+          };
+          type(text);
+          return { ...f, document, type, show, answer };
+        }
+
+        it("keeps it until the person leaves the field", () => {
+          const f = lost("mine");
+          f.answer("mine", "default");
+          expect(f.inner.value).toBe("mine");
+          f.show("theirs");
+          expect(f.inner.value).toBe("mine");
+          // The person uses another window, for example to paste the text.
+          f.host.dispatch(new Event("focusout"));
+          expect(f.inner.value).toBe("mine");
+          f.document.activeElement = null;
+          f.host.dispatch(new Event("focusout"));
+          expect(f.inner.value).toBe("theirs");
+          f.show("later");
+          expect(f.inner.value).toBe("later");
+        });
+
+        it("keeps it until the server keeps a later text", () => {
+          const f = lost("mine");
+          f.answer("mine", "default");
+          f.type("mine too");
+          f.show("mine too");
+          f.renderer.pendingEdits.settle(() => false);
+          f.show("later");
+          expect(f.inner.value).toBe("later");
+        });
+
+        it("keeps what the handler made of it", () => {
+          const f = lost("mine");
+          expect(f.renderer.apply([setHole(1, 0, "MINE")], f.events[0]))
+            .toEqual([]);
+          f.answer("mine", "default");
+          expect(f.inner.value).toBe("MINE");
+        });
+
+        it("shows what a later gesture of the person makes of the field", () => {
+          const f = lost("mine");
+          f.answer("mine", "default");
+          f.submit("mine");
+          expect(f.renderer.apply([setHole(1, 0, "")], f.events.at(-1)))
+            .toEqual([]);
+          expect(f.inner.value).toBe("");
+          f.show("later");
+          expect(f.inner.value).toBe("later");
+        });
+
+        it("keeps it when the person submits the text", () => {
+          const f = lost("mine");
+          f.answer("mine", "default");
+          f.submit("mine");
+          f.renderer.pendingEdits.settle(() => false);
+          expect(f.inner.value).toBe("mine");
+        });
+
+        it("shows later values if only an earlier edit of the same text was lost", () => {
+          const f = lost("mine");
+          f.type("mine too");
+          f.type("mine", "again");
+          f.answer("mine", "mine");
+          f.renderer.pendingEdits.settle(() => false);
+          f.show("later");
+          expect(f.inner.value).toBe("later");
+        });
+
+        it("shows later values if the field lost the focus without an event", () => {
+          const f = lost("mine");
+          f.answer("mine", "default");
+          f.document.activeElement = null;
+          f.show("later");
+          expect(f.inner.value).toBe("later");
+        });
+
+        it("shows the stored value if the person has left the field", () => {
+          const f = lost("mine", false);
+          f.answer("mine", "default");
+          expect(f.inner.value).toBe("default");
+        });
+
+        it("shows later values if a handler cleared the field", () => {
+          const f = lost("mine");
+          expect(f.renderer.apply([setHole(1, 0, "")], f.events[0]))
+            .toEqual([]);
+          expect(f.inner.value).toBe("");
+          f.answer("mine", "default");
+          expect(f.inner.value).toBe("default");
+        });
+      });
+
       it("keeps text that only a submit reports until the person leaves", () => {
         const f = textField(tag, undefined, ["value"]);
         const edits = f.renderer.pendingEdits;
