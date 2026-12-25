@@ -2136,8 +2136,9 @@ export const Profile = pattern((s: PatternState<State>) => ({
             };
             assert_eq!(answer(&before), answer(&after), "{scope} {value}");
             assert!(!contains_value(&after, Value::text(&"unpublished".into())));
+            // The control reads the field, which comes beside the rows of the view.
             assert_value(
-                &rows(&mut full, app, view, None).await,
+                &read_bytes(&mut full, app, view, vec![], None).await,
                 Value::text(&"unpublished".into()),
             );
             server.stop().await;
