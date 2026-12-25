@@ -5,17 +5,17 @@
 async fn probe_editor_page() {
     let provider = r#"
 import {pattern,type PatternState} from "@commonfabric/pattern-language";
-export const Page = pattern((s:PatternState<{title:string}>)=>({title:s.title}));
+export const Page = pattern((s:PatternState<{title:string}>)=>({title:s.title, name:s.title}));
 "#;
     let reader = r#"
 import {handler,isUnavailable,pattern,type Default,type InstanceRef,type PatternState,type Text,UI} from "@commonfabric/pattern-language";
-type Card = InstanceRef<{title:string}>;
+type Card = InstanceRef<{title:string;name:string}>;
 type State = {card?:Card;log:Default<string,"empty">;body:Default<Text,"">};
 const connect = handler<{card:Card},Pick<State,"card">>(({card},s)=>{s.card=card;});
-const asks = handler<void,State>((_,s)=>{s.log=s.card===undefined ? "no" : isUnavailable(s.card.title) ? "lacks" : "has";});
+const asks = handler<void,State>((_,s)=>{s.log=s.card===undefined ? "no" : isUnavailable(s.card.name) ? "lacks" : "has";});
 export const Page = pattern((s:PatternState<State>)=>({
     connect:connect(s),ASKS
-    [UI]:<div>EDITOR<p>{s.card===undefined?"none":isUnavailable(s.card.title)?"gone":s.card.title}</p></div>
+    [UI]:<div>EDITOR<p>{s.card===undefined?"none":isUnavailable(s.card.name)?"gone":s.card.name}</p></div>
 }));
 "#;
     let shown = |message: &ServerMessage| {
@@ -28,9 +28,9 @@ export const Page = pattern((s:PatternState<State>)=>({
         let kind = message.split(['(', ' ', '{']).next().unwrap().to_owned();
         format!("{kind}{:?}", words.collect::<Vec<_>>())
     };
-    // The card itself, or a wrapper that passes on the fields of its input.
+    // Whether the type of the wrapper's input lists the field that the page reads.
     let mut cases = vec![];
-    for kind in ["card", "wrapper", "private wrapper"] {
+    for kind in ["listed", "not listed", "not listed, private"] {
         for asks in [false, true] {
             for before in [true, false] {
                 cases.push((kind, asks, before));
@@ -42,8 +42,9 @@ export const Page = pattern((s:PatternState<State>)=>({
             let (dir, server, mut owner, [near, ..]) = three_spaces().await;
             let cards = pattern(&mut owner, near, provider, 1).await;
             let mut card = instance(&mut owner, near, &cards, 2, &[("title", text("first"))]).await;
-            if kind != "card" {
-                let source = probe_wrapping("{title:string}", kind == "private wrapper");
+            {
+                let listed = if kind == "listed" { "{title:string;name:string}" } else { "{title:string}" };
+                let source = probe_wrapping(listed, kind.ends_with("private"));
                 let wrapper = pattern(&mut owner, near, &source, 5).await;
                 let named = [("card", Value::Ref(card.1))];
                 card = instance(&mut owner, near, &wrapper, 6, &named).await;
