@@ -68,6 +68,7 @@ impl Windows {
         labels: &mut LabelDictionary,
         roster: &mounts::Roster,
     ) -> Option<()> {
+        self.places.names_parts = peer.verified.failed_parts;
         let mut host = DirectoryWindows {
             live,
             peer,

@@ -117,6 +117,10 @@ named features.
   and labels. Indices increase strictly. A first delivery establishes a new
   baseline and carries no references. A receipt replay without its delta
   discards the policy table.
+  With `failed-parts`, the policy of a browser delivery also names the places
+  of sub-patterns that the server could not draw
+  ([CLIENT-41](09-client-and-rendering.md#sub-patterns-in-lists)). For a
+  session without it, those places stay empty.
   The optional `lock-edits` feature allows a client to confirm declaration
   renames and retirements on a source save or preview in lock update mode.
   The client checks the offers in `welcome` before sending those decisions,

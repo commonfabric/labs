@@ -382,8 +382,22 @@ impl Tab {
         app: Space,
         lock: &PlanLock,
     ) -> (Self, Vec<u8>) {
+        let features = &["base", "failed-parts"];
+        Self::open_as(server, features, page, app, lock).await
+    }
+
+    /// Opens a page in a browser that understands these features.
+    pub(super) async fn open_as(
+        server: &Server,
+        understands: &[&str],
+        page: &str,
+        app: Space,
+        lock: &PlanLock,
+    ) -> (Self, Vec<u8>) {
         let url = format!("ws://{}/ws", server.addr);
-        let socket = socket::authenticate_url(url, 1).await;
+        let understands = understands.iter().map(|&name| name.into()).collect();
+        let kind = socket::browser();
+        let (socket, _) = socket::open_with_features(url, 1, kind, None, understands).await;
         Self::show(socket, page, app, lock).await
     }
 

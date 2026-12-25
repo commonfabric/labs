@@ -675,7 +675,9 @@ export function authenticateSocket(
           signingKey,
           signature: proof,
           ...interactionFeatures(
-            options.core ? [...understands, "mount-reuse"] : understands,
+            options.core
+              ? [...understands, "mount-reuse", "failed-parts"]
+              : understands,
             options.requires,
           ),
           scope: options.scope,

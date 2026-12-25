@@ -144,6 +144,9 @@ const MAX_WINDOWS: usize = 65_536;
 pub(crate) struct Places {
     mounts: Vec<views::Mount>,
     undrawn: Vec<views::Undrawn>,
+    /// Whether `undrawn` names sub-patterns. A browser without `failed-parts`
+    /// ends the page if it receives one, so its place stays empty there.
+    pub names_parts: bool,
     /// Windows made, and places that could not be drawn.
     made: usize,
     /// The sub-patterns that the log already names.
@@ -361,11 +364,15 @@ fn walk(
                 let (plan, view) = (Some(host.hash()), Some(request.view));
                 report(plan, view, "part", "mount", &failure);
             }
-            // An output that the page reads as a value shows nothing, as any
-            // value that is not available (LANG-92).
-            let value = matches!(node, TemplateNode::Application { sub_plan, .. }
-                if host.interface.ref_outputs.contains_key(sub_plan));
-            if !value && undrawn < MAX_WINDOWS {
+            let named = match node {
+                // An output that the page reads as a value shows nothing, as
+                // any value that is not available (LANG-92).
+                TemplateNode::Application { sub_plan, .. } => {
+                    places.names_parts && !host.interface.ref_outputs.contains_key(sub_plan)
+                }
+                _ => true,
+            };
+            if named && undrawn < MAX_WINDOWS {
                 places.undrawn.push(views::Undrawn {
                     parent,
                     template,

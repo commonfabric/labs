@@ -1,8 +1,9 @@
 //! Pages with parts that cannot be drawn (CLIENT-41).
 
 use super::{
-    instance_bindings::{instance, pattern},
+    instance_bindings::{address, instance, pattern, save_with},
     part_lookups::{Tab, call, times},
+    part_requirements::{ADDED, adder, lineage, page, text},
     *,
 };
 use commonfabric_core_ir::plan::Number;
@@ -100,5 +101,39 @@ export const Page = pattern((s:PatternState<State>)=>({
     assert_eq!(times(&failed, UNAVAILABLE), 1, "{failed:?}");
     call(&mut owner, app, "resize", 91, size(4.0)).await;
     tab.follow("page", vec!["length 4"]).await;
+    server.stop().await;
+}
+
+/// A browser of an earlier release ends the page if the server names a part that
+/// cannot be drawn, and a tab can stay open over an update of the server. Such a
+/// tab gets the page with an empty place, and follows the part when it returns.
+#[tokio::test]
+async fn an_older_browser_gets_an_empty_place_for_a_part_that_cannot_be_drawn() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let lock = save_with(&mut owner, space, &page("", ADDED), 1, lineage(1)).await;
+    let app = instance(&mut owner, space, &lock, 2, &[]).await;
+    // The part needs more than its limit until somebody writes the text.
+    let content = r#"{`length ${"x".repeat(s.text==="empty" ? 20000000 : 4).length}`}"#;
+    let part = adder("{text:string;secret:string}", content);
+    let saved = save_with(&mut owner, space, &part, 3, lineage(3)).await;
+    let bound = [("page", address(&server, app))];
+    let part = instance(&mut owner, space, &saved, 4, &bound).await;
+    call(&mut owner, part, "add", 5, text("name", "part")).await;
+
+    let mut tabs = vec![];
+    for (features, named) in [(vec!["base"], 0), (vec!["base", "failed-parts"], 1)] {
+        let (tab, first) = Tab::open_as(&server, &features, "page", app, &lock).await;
+        assert_eq!(times(&first, "page empty"), 1, "{features:?}");
+        assert_eq!(times(&first, "length "), 0, "{features:?}");
+        assert_eq!(times(&first, UNAVAILABLE), named, "{features:?}");
+        tabs.push((features, tab));
+    }
+    call(&mut owner, app, "write", 6, text("text", "written")).await;
+    for (features, mut tab) in tabs {
+        let page = format!("{features:?}");
+        tab.follow(&page, vec!["page written", "length 4"]).await;
+    }
     server.stop().await;
 }

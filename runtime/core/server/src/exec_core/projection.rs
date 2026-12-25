@@ -995,7 +995,10 @@ impl Read<'_> {
                     demand,
                     worlds,
                     applied: &mut applied,
-                    places: Default::default(),
+                    places: mounts::Places {
+                        names_parts: true,
+                        ..Default::default()
+                    },
                 };
                 mounts::collect(
                     &mut children,
