@@ -122,6 +122,74 @@ async fn names_the_limit(notes: &str, text: &str, named: bool) {
     server.stop().await;
 }
 
+/// The page shows the first rows of a private list by an index. `WISH` can add
+/// a wish, with which the server never puts off the lists of a view.
+const FIRST_NOTES: &str = r#"
+import {handler,pattern,UI,type Default,type PatternState,type Confidential,type Wish} from "@commonfabric/pattern-language";
+type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
+type Note = {size:number};
+type State = {notes:Confidential<Default<Note[],[]>,Owner>;WISH};
+const keep = handler<{size:Confidential<number,Owner>},Pick<State,"notes">>(({size},s)=>{s.notes.push({size});});
+export const Page = pattern((s:PatternState<State>)=>({
+    keep:keep(s),
+    [UI]: <main>SHOWN{s.notes.toSorted((a,b)=>b.size-a.size).slice(0,2).map((note)=><p>{`size ${"x".repeat(note.size).length}`}</p>)}</main>
+}));
+"#;
+
+/// A server that has not loaded a list since its start can read the first rows
+/// from the index and leave the list out. The page then holds no private row,
+/// and only the label of its query tells that the limit depends on one.
+#[tokio::test]
+async fn a_limit_is_not_named_when_a_row_from_an_index_is_private() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let space = space_for_root(&mut owner).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, space, 10, grant).await;
+    let mut pages = vec![];
+    for (wish, shown) in [
+        ("", ""),
+        (
+            r#"name?:Wish<string,"space","name">"#,
+            "<b>{s.name ?? \"none\"}</b>",
+        ),
+    ] {
+        let n = 20 + 3 * pages.len() as u8;
+        let source = FIRST_NOTES
+            .replace("OWNER", &did(&id(1)))
+            .replace("WISH", wish)
+            .replace("SHOWN", shown);
+        let lock = pattern(&mut owner, space, &source, n).await;
+        let app = instance(&mut owner, space, &lock, n + 1, &[]).await;
+        call(&mut owner, app, "keep", n + 2, size(2e7)).await;
+        pages.push((app, lock));
+    }
+    drop(owner);
+    let mut answers = vec![];
+    for started in ["running", "restarted"] {
+        for (page, (app, lock)) in pages.iter().enumerate() {
+            for viewer in [2, 1] {
+                if started == "restarted" {
+                    server.stop().await;
+                    server = Server::start(dir.path(), 99).await;
+                }
+                let reply = answer(&server, viewer, *app, lock).await;
+                let named = matches!(&reply, ServerMessage::Refusal(refusal)
+                    if matches!(refusal.reason, Refusal::Limit { .. }));
+                answers.push((started, page, viewer, named));
+            }
+        }
+    }
+    server.stop().await;
+    let expected: Vec<_> = ["running", "restarted"]
+        .into_iter()
+        .flat_map(|started| [0, 1].map(|page| (started, page)))
+        .flat_map(|(started, page)| [2, 1].map(|viewer| (started, page, viewer, viewer == 1)))
+        .collect();
+    assert_eq!(answers, expected);
+}
+
 /// One browser session with views of `pages`.
 struct Tab<'a> {
     socket: Socket,
