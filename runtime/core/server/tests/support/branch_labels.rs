@@ -11,11 +11,11 @@ use commonfabric_core_protocol::{
 };
 
 const NOTES: &str = r#"
-import {handler, listWithSkip, pattern, UI, type AllowListingSkip, type Confidential, type Default,
-    type PatternState} from "@commonfabric/pattern-language";
+import {handler, listWithSkip, pattern, UI, type AllowListingSkip, type AnyOf, type Confidential,
+    type Default, type PatternState} from "@commonfabric/pattern-language";
 type Person<Name extends string> = {type: "https://commonfabric.org/cfc/atom/User"; subject: Name};
-type Two = readonly [Person<"FIRST">, Person<"SECOND">];
-type Three = readonly [Person<"FIRST">, Person<"SECOND">, Person<"THIRD">];
+type Two = readonly [AnyOf<readonly [Person<"FIRST">, Person<"SECOND">]>];
+type Three = readonly [AnyOf<readonly [Person<"FIRST">, Person<"SECOND">, Person<"THIRD">]>];
 type State = {notes: AllowListingSkip<Confidential<Default<{text: string}[], []>, Two>>};
 type Added = {text: Confidential<string, Three>};
 const add = handler<Added, State>(({text}, s) => { s.notes.push({text}); });
