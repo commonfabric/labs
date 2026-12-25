@@ -880,10 +880,8 @@ async fn t_store_34_a_large_event_waits_for_the_log_without_the_turn() -> HostRe
     assert!(importer.is_silent());
 
     // An event behind an earlier one that its sender repeats does not wait here.
-    let admission = Admission {
-        aside: Some(Default::default()),
-        ..Default::default()
-    };
+    let mut admission = Admission::default();
+    admission.aside = Some(Default::default());
     late.peer.await_repeat(&admission, host.home, &[4; 32]);
     host.send(&late, host.sign(&"b".repeat(40_000), 5))
         .await??;

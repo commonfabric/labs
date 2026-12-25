@@ -1383,7 +1383,7 @@ enum Resume {
 enum Next {
     Batch(Vec<Waiting>),
     /// The event waits outside the turn until the log is copied.
-    Aside(Waiting),
+    Aside(Box<Waiting>),
     /// The first event has waited often enough. The turn copies the rest.
     EmptyLog,
 }
@@ -1945,7 +1945,7 @@ impl Shared {
                 let mut item = lane.queue.pop_front().unwrap();
                 lane.bytes -= item.bytes;
                 item.log_waits += 1;
-                next = Next::Aside(item);
+                next = Next::Aside(Box::new(item));
                 break;
             }
             remaining = remaining.saturating_sub(item.bytes);
@@ -1972,12 +1972,11 @@ impl Shared {
                     let (done, copied) = tokio::sync::oneshot::channel();
                     if let Some(live) = &turn.slot.live {
                         // Without a copy, the wait ends because `done` drops.
-                        let _ = live
-                            .core
-                            .store()
-                            .copy_log(move |copied| drop(done.send(copied)));
+                        let _ = live.core.store().copy_log(move |copied| {
+                            let _ = done.send(copied);
+                        });
                     }
-                    return Some((item, Aside::Log(copied)));
+                    return Some((*item, Aside::Log(copied)));
                 }
                 Next::EmptyLog => {
                     use commonfabric_core_store::binding::Error;
