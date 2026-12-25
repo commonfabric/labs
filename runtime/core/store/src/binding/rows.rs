@@ -238,24 +238,55 @@ impl Snapshot<'_> {
             .is_empty())
     }
 
-    /// Reads a bounded backfill batch in stable identifier order (SEARCH-46).
-    pub fn text_backfill(&self, relation: RelationKey, after: &[u8]) -> Result<Vec<Row>> {
+    /// Reads a bounded batch of the rows whose entry numbers (SEARCH-46) follow
+    /// `after`, in the order of the numbers, with the last number that it looked
+    /// at. Returns `None` if no number follows. An index appends entries in this
+    /// order, while the identifiers of its rows are in no order of their own.
+    pub fn text_backfill(
+        &self,
+        relation: RelationKey,
+        after: i64,
+    ) -> Result<Option<(i64, Vec<Row>)>> {
         let schema = self.catalog.schema(relation)?;
         let table = schema.table(relation);
+        let numbers = self.db.query(
+            "SELECT n, relation, id FROM search_rows WHERE n > ? ORDER BY n LIMIT 1024",
+            [after],
+            |raw| {
+                Ok((
+                    raw.get::<_, i64>(0)?,
+                    raw.get::<_, u32>(1)?,
+                    raw.get::<_, [u8; 32]>(2)?,
+                ))
+            },
+        )?;
+        let Some(&(mut through, ..)) = numbers.last() else {
+            return Ok(None);
+        };
         let sql = format!(
-            "SELECT {} FROM {table} WHERE id > ? ORDER BY id LIMIT 1024",
+            "SELECT {} FROM {table} WHERE id = ?",
             schema.value_columns().join(", ")
         );
         let mut rows = Vec::new();
         let mut bytes = 0;
-        self.db.scan(&sql, [after], |raw| {
-            let row = read_row(raw, schema)?.decode(self.db, self.catalog, &table, schema)?;
-            bytes += row.fields.values().map(Value::decoded_bytes).sum::<usize>();
-            rows.push(row);
+        for (number, numbered, id) in numbers {
+            // Relations of several lineages can share a number.
+            if numbered != relation.relation.0 {
+                continue;
+            }
+            self.db.scan(&sql, [id], |raw| {
+                let row = read_row(raw, schema)?.decode(self.db, self.catalog, &table, schema)?;
+                bytes += row.fields.values().map(Value::decoded_bytes).sum::<usize>();
+                rows.push(row);
+                Ok(true)
+            })?;
             // Finish the crossing row so even one oversized document advances the cursor.
-            Ok(bytes < 8 * 1024 * 1024)
-        })?;
-        Ok(rows)
+            if bytes >= 8 * 1024 * 1024 {
+                through = number;
+                break;
+            }
+        }
+        Ok(Some((through, rows)))
     }
 
     /// Seeks a live prefix of a fixed-width index without reading row payloads.
@@ -2134,7 +2165,15 @@ mod tests {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
         )?;
         db.batch(&schema.create_table(&table))?;
+        db.batch("CREATE TABLE search_rows (n INTEGER PRIMARY KEY, relation INTEGER, id BLOB)")?;
         for id in 1..=12u8 {
+            // The numbers run against the identifiers. Another relation has some.
+            for (number, relation) in [(100 - i64::from(id), 1), (i64::from(id), 2)] {
+                db.execute(
+                    "INSERT INTO search_rows VALUES (?,?,?)",
+                    params![number, relation, [id; 32]],
+                )?;
+            }
             db.execute(
                 &format!(
                     "INSERT INTO {table} VALUES (?,0,zeroblob(32),NULL,0,0,0,0,0,NULL,0,NULL,?)"
@@ -2154,12 +2193,15 @@ mod tests {
             combined: None,
         };
         db.take_work();
-        let page = snapshot.text_backfill(relation, &[])?;
-        assert_eq!(page.len(), 8);
-        assert_eq!(db.take_work().rows_read, 8);
-        let rest = snapshot.text_backfill(relation, &page.last().unwrap().id)?;
-        assert_eq!(rest.len(), 4);
-        assert_eq!(rest[0].id, [9; 32]);
+        let (through, page) = snapshot.text_backfill(relation, 0)?.expect("a batch");
+        assert_eq!((through, page.len()), (95, 8));
+        assert_eq!(page[0].id, [12; 32]);
+        // The 24 numbers, and no row that follows the bound.
+        assert_eq!(db.take_work().rows_read, 24 + 8);
+        let (through, rest) = snapshot.text_backfill(relation, through)?.expect("a batch");
+        assert_eq!((through, rest.len()), (99, 4));
+        assert_eq!(rest[0].id, [4; 32]);
+        assert!(snapshot.text_backfill(relation, through)?.is_none());
         Ok(())
     }
 

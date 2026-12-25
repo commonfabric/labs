@@ -238,13 +238,16 @@ fn fill(
     site: &Site,
     definition: &[u8],
 ) -> binding::Result<()> {
-    let mut cursor = Vec::new();
+    let directory = site.index.id >= DIRECTORY_BASE;
+    let mut numbered = Vec::new();
+    while let Some(last) = store.write(|w| w.number_text_rows(relation, &numbered, directory))? {
+        numbered = last;
+    }
     let mut reader = store.reader()?;
     let mut batches = Batches::default();
-    loop {
-        let rows = reader.read(|s| s.text_backfill(relation, &cursor))?;
-        let Some(last) = rows.last() else { break };
-        cursor = last.id.to_vec();
+    let mut through = 0;
+    while let Some((last, rows)) = reader.read(|s| s.text_backfill(relation, through))? {
+        through = last;
         batches.write(store, &rows, |w, row| change(w, site, None, Some(row)))?;
     }
     store.write(|w| w.publish_text_site(site.index, definition))
