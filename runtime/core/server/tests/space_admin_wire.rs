@@ -6292,6 +6292,8 @@ mod instance_bindings;
 mod named_readers;
 #[path = "support/older_fields.rs"]
 mod older_fields;
+#[path = "support/left_role.rs"]
+mod left_role;
 #[path = "support/part_lookups.rs"]
 mod part_lookups;
 #[path = "support/part_requirements.rs"]
