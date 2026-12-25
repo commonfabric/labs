@@ -1263,14 +1263,15 @@ collaboration were compared against the real-time targets:
   can be wrong by minutes. Each `subscribe`, and an `open` that asks for a
   first view (CONN-8), therefore also states the time of that same clock when
   it is sent. The server notes how far its own clock is ahead of it, and reads
-  the time of the press by that. An error of the clock is in both times and has
-  no effect. The clock is the wall clock, which goes on while the device
+  the time of the press by that. An error of the clock is in both times and
+  has no effect. The clock is the wall clock, which goes on while the device
   sleeps. If it is set back while a page is open, the limit is shorter by as
-  much. A press that is refused for that makes the page subscribe again, and the
-  next one is accepted. If it is set forward, or if the `subscribe` was slow,
-  the limit is longer by as much. A page that was loaded before `subscribe` had this field states no time. Its press counts as
-  made when the delivery was sent, which was the rule before. That can go when
-  no such page can connect any longer.
+  much. A press that is refused for that makes the page subscribe again, and
+  the next one is accepted. If it is set forward, or if the `subscribe` was
+  slow, the limit is longer by as much. A page that was loaded before
+  `subscribe` had this field states no time. Its press counts as made when the
+  delivery was sent, which was the rule before. That can go when no such page
+  can connect any longer.
 
   The limit guards a person against their own late press. The device states the
   time itself, so the limit is no check of the device.
@@ -2189,8 +2190,8 @@ run in a native application in place of a browser.
   same way, also from a device whose clock is five minutes behind the
   server's. One that arrives after 59 seconds commits. The page keeps the text
   that the person typed. A page that does not state its time can act for
-  `render_validity_ms` after a delivery. A person who lost the right to act since the delivery
-  is refused for that. A gesture commits on a device whose clock is five
+  `render_validity_ms` after a delivery. A person who lost the right to act
+  since the delivery is refused for that. A gesture commits on a device whose clock is five
   minutes behind the server's and on one whose clock is ahead by less than the
   bound of CALL-6. On one that is further ahead it is `rejected` as `expired`,
   as any event is.
