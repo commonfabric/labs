@@ -2,15 +2,16 @@
 
 use super::{
     instance_bindings::{instance, pattern},
-    part_lookups::{Tab, times},
+    part_lookups::{Tab, call, times},
     *,
 };
 
 /// Each part reads an input that the page does not give it.
 const PAGE: &str = r#"
-import {pattern,UI,type JSX,type PatternState,type PatternRef,type Default,type InstanceRef} from "@commonfabric/pattern-language";
+import {pattern,handler,UI,type JSX,type PatternState,type PatternRef,type Default,type InstanceRef} from "@commonfabric/pattern-language";
 type Kind = PatternRef<{},{[UI]:JSX.Element}>;
-type State = {title:Default<string,"Rye">;kinds:Default<{kind:Kind}[],[]>};
+type State = {title:Default<string,"Rye">;rows:Default<{text:string}[],[{text:"first"},{text:"second"}]>;kinds:Default<{kind:Kind}[],[]>};
+const rename = handler<{title:string},Pick<State,"title">>(({title},s)=>{s.title=title;});
 const Stored = pattern((s:PatternState<{title:string;note?:string}>)=>({[UI]:<p>{s.title}<i>{s.note ?? "no note"}</i></p>}));
 const Literal = pattern((s:PatternState<{title:string;note?:string}>)=>({[UI]:<p>{s.title}<i>{s.note ?? "no note"}</i></p>}));
 const Given = pattern((s:PatternState<{title:string;note?:string}>)=>({[UI]:<p>{s.title}<i>{s.note ?? "no note"}</i></p>}));
@@ -19,9 +20,11 @@ const Listed = pattern((s:PatternState<{title:string;note?:string}>)=>({[UI]:<p>
 const Alone = pattern((s:PatternState<{note?:string}>)=>({[UI]:<p>{s.note ?? "alone"}</p>}));
 const Linked = pattern((s:PatternState<{item?:InstanceRef<{title:string}>}>)=>({[UI]:<p>{s.item?.title ?? "no item"}</p>}));
 const Words = pattern((s:PatternState<{words?:string[]}>)=>({[UI]:<p>{s.words===undefined ? "no words" : "words"}</p>}));
+const Lines = pattern((s:PatternState<{lines?:string[]}>)=>({[UI]:<section>{s.lines===undefined ? <p>no lines</p> : <ul>{s.lines.map(line=><li>{line}</li>)}</ul>}</section>}));
 const Outer = pattern((s:PatternState<{note?:string}>)=>({[UI]:<section><Inner title="inner" note={s.note}/></section>}));
 export const Page = pattern((s:PatternState<State>)=>({
-    [UI]:<main><h1>page</h1><Stored title={s.title}/><Literal title="literal"/><Given title="given" note="a note"/><Alone/><Words/><Outer/>{["first","second"].map(name=><Listed title={name}/>)}ADDED</main>
+    rename:rename(s),
+    [UI]:<main><h1>page</h1><Stored title={s.title}/><Literal title="literal"/><Given title="given" note="a note"/><Alone/><Words/><Lines/><Outer/>{s.rows.map(row=><Listed title={row.text}/>)}ADDED</main>
 }));
 export default Page;
 "#;
@@ -37,15 +40,20 @@ async fn a_part_reads_undefined_for_an_input_that_its_page_leaves_out() {
         let source = PAGE.replace("ADDED", added);
         let lock = pattern(&mut owner, space, &source, n).await;
         let app = instance(&mut owner, space, &lock, n + 1, &[]).await;
-        let (_, render) = Tab::open(&server, "Page", app, &lock).await;
+        let (mut tab, render) = Tab::open(&server, "Page", app, &lock).await;
         let texts = [
-            "page", "literal", "a note", "alone", "no words", "inner", "first", "second",
+            "page", "Rye", "literal", "a note", "alone", "no words", "no lines", "inner", "first",
+            "second",
         ];
-        assert_eq!(texts.map(|text| times(&render, text)), [1; 8], "{added}");
+        assert_eq!(texts.map(|text| times(&render, text)), [1; 10], "{added}");
         let linked = usize::from(!added.is_empty());
         assert_eq!(times(&render, "no item"), linked, "{added}");
         // The first two cards, the inner one and the two of the list.
         assert_eq!(times(&render, "no note"), 5, "{added}");
+        // The part is painted again without the input.
+        let title = vec![("title", Argument::Text("Caraway".into()))];
+        call(&mut owner, app, "rename", n + 2, title).await;
+        tab.follow("the changed title", vec!["Caraway"]).await;
     }
 }
 

@@ -29,11 +29,9 @@ pub(crate) fn content<'a>(
     (field.optional && !tagged).then_some(content)
 }
 
-/// The inputs of a part that are `undefined` where the page leaves them out. A
-/// wish, a member of an instance and a field that the part keeps for its viewer
-/// have a value from elsewhere. An input that is left out holds no value that
-/// could need evidence, so this comes after the check of required integrity.
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/176
+/// The inputs of a part that are `undefined` where the page leaves them out. The
+/// page does not decide what a wish, a member of an instance, an input with a
+/// default or a field that the part keeps for its viewer holds.
 pub fn optional_inputs(plan: &ExecutablePlan) -> impl Iterator<Item = InputId> + '_ {
     let optional = |ty: TypeId| matches!(plan.types[ty.0 as usize], TypeDef::Optional { .. });
     let inputs = plan.inputs.iter().filter(move |(id, input)| {
