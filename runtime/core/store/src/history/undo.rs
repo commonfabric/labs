@@ -186,13 +186,14 @@ fn prepare(store: &Store, target: u64, input: Input) -> Result<(EventOverlay, Po
             let before = before.unwrap();
             let after = after.unwrap();
             let mut selected = BTreeSet::new();
+            let written = written.unwrap();
             let mut candidates = changed(before, after);
-            candidates.extend(written.unwrap());
+            candidates.extend(&written);
             // LIFE-18. A prior header lacks the labels of later columns, and
             // the live row those of retired ones. That absence does not mean
             // the original event wrote them.
-            candidates.retain(|&id| {
-                !later.contains(id) && (later.is_stored(id) || before.fields.contains_key(&id))
+            candidates.retain(|id| {
+                !later.contains(*id) && (later.is_stored(*id) || written.contains(id))
             });
             for field in candidates {
                 let conflict = edit
@@ -208,7 +209,9 @@ fn prepare(store: &Store, target: u64, input: Input) -> Result<(EventOverlay, Po
                     conflict,
                     valid
                         && !same(field, before, after)
-                        && current.is_some_and(|row| same(field, row, after)),
+                        && current.is_some_and(|row| same(field, row, after))
+                        // A retired column has lost a value that was new.
+                        && (later.is_stored(field) || before.fields.contains_key(&field)),
                 ) {
                     selected.insert(field);
                 }
