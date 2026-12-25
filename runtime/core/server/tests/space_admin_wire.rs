@@ -6327,12 +6327,16 @@ mod instance_bindings;
 mod part_lookups;
 #[path = "support/plan_loads.rs"]
 mod plan_loads;
+#[path = "support/prediction_rows.rs"]
+mod prediction_rows;
 #[path = "support/refused_plans.rs"]
 mod refused_plans;
 #[path = "support/removed_instances.rs"]
 mod removed_instances;
 #[path = "support/root_upgrades.rs"]
 mod root_upgrades;
+#[path = "support/undone_rows.rs"]
+mod undone_rows;
 #[path = "support/wished_instances.rs"]
 mod wished_instances;
 
