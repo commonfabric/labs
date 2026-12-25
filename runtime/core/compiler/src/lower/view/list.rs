@@ -97,6 +97,20 @@ impl Frame {
     }
 }
 
+/// The object and the field that `e` reads, as in `s.mine.items` or
+/// `s.mine?.items`.
+fn member_of<'e, 'a>(e: &'e Expression<'a>) -> Option<(&'e Expression<'a>, &'e str)> {
+    let member = match e.get_inner_expression() {
+        Expression::StaticMemberExpression(member) => member,
+        Expression::ChainExpression(chain) => match &chain.expression {
+            ChainElement::StaticMemberExpression(member) => member,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some((&member.object, &member.property.name))
+}
+
 impl<'a> Lower<'a, '_> {
     pub(in crate::lower) fn presence_query(
         &mut self,
@@ -1880,30 +1894,56 @@ impl<'a> Lower<'a, '_> {
         Ok(())
     }
 
-    /// The instance and the field, if `e` is a list of an instance or gives
-    /// another value where that is absent. A required instance has an input for
-    /// each of its lists.
-    fn list_of_optional(&self, file: &str, e: &'a Expression<'a>) -> Option<(String, String)> {
+    /// What to write instead of listing `e` in this place, if `e` is a list of an
+    /// instance, or gives an empty list where that is absent. `None` for an
+    /// instance that a call gives, such as a part, because a page cannot pass
+    /// that to a pattern.
+    fn list_of_instance(&self, file: &str, e: &'a Expression<'a>) -> Option<String> {
+        let empty = |e: &Expression| matches!(e.get_inner_expression(), Expression::ArrayExpression(a) if a.elements.is_empty());
         let list = match e.get_inner_expression() {
-            Expression::LogicalExpression(either) => either.left.get_inner_expression(),
+            Expression::LogicalExpression(either)
+                if either.operator.as_str() != "&&" && empty(&either.right) =>
+            {
+                either.left.get_inner_expression()
+            }
+            Expression::ConditionalExpression(c) if empty(&c.alternate) => {
+                c.consequent.get_inner_expression()
+            }
+            Expression::ConditionalExpression(c) if empty(&c.consequent) => {
+                c.alternate.get_inner_expression()
+            }
             e => e,
         };
-        let member = match list {
-            Expression::StaticMemberExpression(member) => &**member,
-            Expression::ChainExpression(chain) => match &chain.expression {
-                ChainElement::StaticMemberExpression(member) => &**member,
-                _ => return None,
-            },
-            _ => return None,
+        let (object, list) = member_of(list)?;
+        let instance = object.get_inner_expression().span();
+        let checked = self.graph.checked(file, instance).ok()?.present();
+        let Ty::Instance(_) = &checked else {
+            return None;
         };
-        let instance = member.object.get_inner_expression().span();
-        let checked = self.graph.checked(file, instance).ok()?;
-        if !matches!(checked.present(), Ty::Instance(_)) {
+        let named = std::iter::successors(Some(object), |e| Some(member_of(e)?.0)).last()?;
+        if !matches!(named.get_inner_expression(), Expression::Identifier(_))
+            || matches!(
+                self.list_initializer(file, object),
+                Expression::CallExpression(_)
+            )
+        {
             return None;
         }
-        let text = self.graph.sources[file].program.source_text;
-        let instance = text[instance.start as usize..instance.end as usize].to_owned();
-        Some((instance, member.property.name.to_string()))
+        let instance = self.graph.sources[file]
+            .program
+            .source_text
+            .get(instance.start as usize..instance.end as usize)?;
+        let guard = match checked.fields()?.get(list)?.ty {
+            Ty::Optional(_) | Ty::Nullable(_) => format!("topic.{list} && "),
+            _ => String::new(),
+        };
+        Some(format!(
+            "A page cannot list `{list}` of the instance `{instance}` in this place. Put the list \
+             into a pattern that takes the instance as its argument, as in \
+             `<Items topic={{{instance}}} />` with `const Items = pattern(({{ topic }}: \
+             PatternState<{{ topic: Topic }}>) => ({{ [UI]: <ul>{{{guard}topic.{list}.map(…)}}</ul> \
+             }}))`. If the instance can be absent, write `{instance} && ` before `<Items`"
+        ))
     }
 
     // Keep the query site through aliases. A constant can be declared far
@@ -2074,14 +2114,7 @@ impl<'a> Lower<'a, '_> {
             return self.union(pipe, &file, sources, e.span());
         }
         let Expression::CallExpression(c) = e.get_inner_expression() else {
-            if let Some((instance, list)) = self.list_of_optional(&file, e) {
-                let message = format!(
-                    "`{instance}` is an instance that can be absent, and a page cannot list its \
-                     `{list}` in this place. Put the list into a pattern that takes the instance \
-                     as its argument, as in `{instance} && <Items topic={{{instance}}} />` with \
-                     `const Items = pattern(({{ topic }}: PatternState<{{ topic: Topic }}>) => \
-                     ({{ [UI]: <ul>{{topic.{list}.map((x) => <li>{{x.title}}</li>)}}</ul> }}))`",
-                );
+            if let Some(message) = self.list_of_instance(&file, e) {
                 return Err(self.plan_error(&file, e.span(), message));
             }
             return Err(self.plan_error(&file, site, "expected a list pipeline"));

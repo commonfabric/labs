@@ -13151,31 +13151,103 @@ fn collection_flow_helper_writes_reach_caller_aliases() {
 
 /// Every way that the messages name has to compile.
 #[test]
-fn the_message_about_a_list_of_an_optional_instance_names_what_compiles() {
-    let source = |shown: &str| {
+fn the_message_about_a_list_of_an_instance_names_what_compiles() {
+    let source = |items: &str, shown: &str| {
         request(&format!(
-            r#"import {{type InstanceRef, pattern, type PatternState, UI}} from '@commonfabric/pattern-language';
-type Topic = InstanceRef<{{ count: number; items: {{ title: string }}[] }}>;
-type State = {{ mine?: Topic }};
-const Items = pattern(({{ topic }}: PatternState<{{ topic: Topic }}>) => ({{ [UI]: <ul>{{topic.items.map((x) => <li>{{x.title}}</li>)}}</ul> }}));
-export default pattern((s: PatternState<State>) => ({{ [UI]: <div>{{{shown}}}</div> }}));"#
+            r#"import {{type Default, type InstanceRef, pattern, type PatternState, UI}} from '@commonfabric/pattern-language';
+type Topic = InstanceRef<{{ count: number; items: {{ title: string }}[]; tags: string[]; pair?: {{ title: string }}[] }}>;
+type State = {{ mine?: Topic; must: Topic; reqs: Default<{{ topic: Topic }}[], []>; own: Default<{{ title: string }}[], []> }};
+{items}
+export default pattern((s: PatternState<State>) => {{ const near = s.mine; return {{ [UI]: <div>{{{shown}}}</div> }}; }});"#
         ))
     };
-    for shown in [
-        "s.mine !== undefined && <ul>{s.mine.items.map((x) => <li>{x.title}</li>)}</ul>",
-        "s.mine && s.mine.items.map((x) => <li>{x.title}</li>)",
-        "(s.mine?.items ?? []).map((x) => <li>{x.title}</li>)",
+    // The instance, its list, and what shows an item.
+    let title = "(x) => <li>{x.title}</li>";
+    for (shown, instance, list, item) in [
+        (
+            "s.mine !== undefined && <ul>{s.mine.items.map((x) => <li>{x.title}</li>)}</ul>",
+            "s.mine",
+            "items",
+            title,
+        ),
+        (
+            "s.mine && s.mine.items.map((x) => <li>{x.title}</li>)",
+            "s.mine",
+            "items",
+            title,
+        ),
+        (
+            "(s.mine?.items ?? []).map((x) => <li>{x.title}</li>)",
+            "s.mine",
+            "items",
+            title,
+        ),
+        (
+            "(s.mine ? s.mine.items : []).map((x) => <li>{x.title}</li>)",
+            "s.mine",
+            "items",
+            title,
+        ),
+        (
+            "(near?.items ?? []).map((x) => <li>{x.title}</li>)",
+            "near",
+            "items",
+            title,
+        ),
+        (
+            "(s.must.items ?? []).map((x) => <li>{x.title}</li>)",
+            "s.must",
+            "items",
+            title,
+        ),
+        (
+            "(s.must.pair ?? []).map((x) => <li>{x.title}</li>)",
+            "s.must",
+            "pair",
+            title,
+        ),
+        (
+            "(s.mine?.tags ?? []).map((x) => <li>{x}</li>)",
+            "s.mine",
+            "tags",
+            "(x) => <li>{x}</li>",
+        ),
+        (
+            "s.reqs.map((row) => <div>{row.topic.items.map((x) => <li>{x.title}</li>)}</div>)",
+            "row.topic",
+            "items",
+            title,
+        ),
     ] {
-        let message = refused(&source(shown), "PLAN-61").message;
-        for part in [
-            "`s.mine` is an instance that can be absent",
-            "`s.mine && <Items topic={s.mine} />`",
-            "topic.items.map(",
-        ] {
-            assert!(message.contains(part), "{shown}: {message}");
-        }
+        let message = refused(&source("", shown), "PLAN-61").message;
+        let named = format!("list `{list}` of the instance `{instance}` in this place");
+        assert!(message.contains(&named), "{shown}: {message}");
+        // What the message says to write compiles.
+        let mut advice = message.split('`').skip(5).step_by(2);
+        let (Some(part), Some(items), Some(guard)) = (advice.next(), advice.next(), advice.next())
+        else {
+            panic!("{shown}: {message}")
+        };
+        let written = if instance.starts_with("row.") {
+            format!("s.reqs.map((row) => <div>{part}</div>)")
+        } else {
+            format!("{guard}{part}")
+        };
+        let written = source(&items.replace('…', item), &written);
+        let compiled = parity(&written);
+        assert!(
+            !matches!(compiled, CompileResponse::Rejected(_)),
+            "{message}: {compiled:?}"
+        );
     }
-    accepted(&source("s.mine && <Items topic={s.mine} />"));
+    // Here the message would lose what the author wrote.
+    for shown in [
+        "(s.mine?.items ?? s.own).map((x) => <li>{x.title}</li>)",
+        "(s.must.items && s.own).map((x) => <li>{x.title}</li>)",
+    ] {
+        let message = refused(&source("", shown), "PLAN-61").message;
+        assert!(!message.contains("<Items"), "{shown}: {message}");
+    }
 }
 
 #[test]
