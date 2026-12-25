@@ -1538,9 +1538,9 @@ mod tests {
         assert_eq!(bytes[bytes.len() - 8..], [10, 3, 0, 0, 0, 7, 8, 9]);
     }
 
-    #[test]
-    fn a_subscription_names_a_view_or_the_page() {
-        let mut message = SubscribeMessage {
+    /// A subscription that leaves the view to the server.
+    fn page_request() -> SubscribeMessage {
+        SubscribeMessage {
             sub_id: 1,
             request_id: 2,
             space: vec![1; 32],
@@ -1555,7 +1555,12 @@ mod tests {
             positions: None,
             include_changes: false,
             session_values: vec![],
-        };
+        }
+    }
+
+    #[test]
+    fn a_subscription_names_a_view_or_the_page() {
+        let mut message = page_request();
         for choice in [Choice::Public, Choice::Private] {
             let options = ReadOptions {
                 page: Some(choice),
@@ -1571,6 +1576,55 @@ mod tests {
             let bytes = message.encode_read(&options).unwrap();
             assert!(ClientMessage::decode_scoped(&bytes).is_err());
             message.view = 0;
+        }
+    }
+
+    #[test]
+    fn a_subscription_with_a_malformed_or_repeated_field_is_invalid() {
+        let plain = ClientMessage::Subscribe(page_request()).encode().unwrap();
+        let cases: [(&[(u8, &[u8])], &str); 19] = [
+            (&[(2, &[0; 7])], "Invalid generation"),
+            (&[(2, &[0; 8]), (2, &[0; 8])], "Duplicate generation"),
+            (&[(2, &[0; 8])], "Missing generation positions"),
+            (&[(3, &[2])], "Invalid once flag"),
+            (&[(3, &[1]), (3, &[1])], "Invalid once flag"),
+            (&[(4, &[0; 3])], "Invalid projection"),
+            (&[(4, &[0; 4]), (4, &[0; 4])], "Invalid projection"),
+            (&[(4, &[1, 0, 0, 0])], "Invalid projection size"),
+            (
+                &[(4, &[2, 0, 0, 0, 7, 0, 0, 0, 7, 0, 0, 0])],
+                "Duplicate frame field",
+            ),
+            (&[(6, &[0; 7])], "Invalid branch"),
+            (&[(6, &[0; 8]), (6, &[0; 8])], "Duplicate branch"),
+            (&[(9, &[0])], "Invalid row delivery flag"),
+            (&[(9, &[1]), (9, &[1])], "Invalid row delivery flag"),
+            (&[(10, &[])], "Invalid session values"),
+            (&[(10, &[1]), (10, &[1])], "Invalid session values"),
+            (&[(11, &[])], "Invalid export name"),
+            (&[(11, b"\x02[UI]")], "Invalid export name"),
+            (&[(11, b"\x00name")], "Invalid export name"),
+            (
+                &[(11, b"\x00[UI]"), (11, b"\x01[UI]")],
+                "Invalid export name",
+            ),
+        ];
+        for (fields, reason) in cases {
+            // The message ends with the number of its fields.
+            let mut bytes = plain[..plain.len() - 4].to_vec();
+            bytes.extend((fields.len() as u32).to_le_bytes());
+            for (tag, value) in fields {
+                bytes.push(*tag);
+                bytes.extend((value.len() as u32).to_le_bytes());
+                bytes.extend(*value);
+            }
+            let length = (bytes.len() - BODY_START) as u32;
+            bytes[6..10].copy_from_slice(&length.to_le_bytes());
+            assert_eq!(
+                ClientMessage::decode_scoped(&bytes),
+                Err(DecodeError::Invalid(CodecError(reason))),
+                "{fields:?}"
+            );
         }
     }
 
