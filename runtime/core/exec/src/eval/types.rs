@@ -33,7 +33,7 @@ pub(crate) fn content<'a>(
 /// wish, a member of an instance and a field that the part keeps for its viewer
 /// have a value from elsewhere. An input that is left out holds no value that
 /// could need evidence, so this comes after the check of required integrity.
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/65
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/176
 pub fn optional_inputs(plan: &ExecutablePlan) -> impl Iterator<Item = InputId> + '_ {
     let optional = |ty: TypeId| matches!(plan.types[ty.0 as usize], TypeDef::Optional { .. });
     let inputs = plan.inputs.iter().filter(move |(id, input)| {
