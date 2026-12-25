@@ -1,7 +1,7 @@
 //! Pages with parts that cannot be drawn (CLIENT-41).
 
 use super::{
-    instance_bindings::{address, instance, pattern, save_with},
+    instance_bindings::{address, instance, pattern, root_instance, save_with},
     part_lookups::{Tab, call, times},
     part_requirements::{ADDED, adder, lineage, page, text},
     *,
@@ -117,16 +117,19 @@ async fn an_older_browser_gets_an_empty_place_for_a_part_that_cannot_be_drawn() 
     let content = r#"{`length ${"x".repeat(s.text==="empty" ? 20000000 : 4).length}`}"#;
     let part = adder("{text:string;secret:string}", content);
     let saved = save_with(&mut owner, space, &part, 2, lineage(2)).await;
-    // The queue draws the first instance of a pattern, and the directory draws
-    // the others.
-    for (n, route) in [(10, "queue"), (20, "directory")] {
-        let app = instance(&mut owner, space, &lock, n, &[]).await;
+    // The queue of the space draws the page of its root, and the directory draws
+    // those of the other instances.
+    for (n, name) in [(10, "root"), (20, "another instance")] {
+        let app = match name {
+            "root" => root_instance(&mut owner, space, &lock, n).await,
+            _ => instance(&mut owner, space, &lock, n, &[]).await,
+        };
         let bound = [("page", address(&server, app))];
         let part = instance(&mut owner, space, &saved, n + 1, &bound).await;
         call(&mut owner, part, "add", n + 2, text("name", "part")).await;
         let mut tabs = vec![];
         for (features, named) in [(vec!["base"], 0), (vec!["base", "failed-parts"], 1)] {
-            let title = format!("{route} {features:?}");
+            let title = format!("{name} {features:?}");
             let (tab, first) = Tab::open_as(&server, &features, &title, app, &lock).await;
             assert_eq!(times(&first, "page empty"), 1, "{title}");
             assert_eq!(times(&first, "length "), 0, "{title}");
