@@ -78,6 +78,9 @@ struct Provenance {
 }
 ```
 
+If the event was formed under an earlier plan, `upgraded_plan` moves each entry
+together with its argument.
+
 - `typed`: the limits, written by the sender, and the mark `cf:direct-event` of
   plan 4. A session that acts for somebody never sends `typed`. Its harness
   states the limits of the whole conversation for every value, also for one that
@@ -228,8 +231,14 @@ plan 5 lands first, `exec_core.rs` drops out.
    compares it. _Server:_ in `prepare`, after `captures` replace the arguments,
    apply `release` to each disclosed argument, and to `trigger` if each of its
    clauses is a clause of a disclosed value. All other reads keep their labels,
-   and the ordinary write check follows. The browser predicts with the same
-   function. In `cf test`, `.presses()` releases and `.sends()` does not.
+   and the ordinary write check follows. Until change 5 of plan 2, `commit` in
+   both copies of the machine also joins the label of each value that a write
+   replaces (`previous_field_label`). For a disclosed field that still has the
+   displayed value, use the released label there. Without that, a handler that
+   posts a draft and clears it would be refused if the draft was filled from
+   another private field. After change 5b of plan 2, only a draft of type `Text`
+   needs this. The browser predicts with the same function. In
+   `cf test`, `.presses()` releases and `.sends()` does not.
    _Converted:_ the composers under `patterns/`,
    `patterns/examples/cfc-staged-publish` and
    `docs/common/patterns/compiled.md`.
@@ -313,10 +322,14 @@ plan 5 lands first, `exec_core.rs` drops out.
 | A "Like" button exists only if a private value is true, and does not show the value | `trigger` keeps its limits, and so does what the press writes |
 | A hidden value chooses which text or which of two controls is shown | A press can reveal it if a disclosed value has the same limits: one bit for a choice of control, more if the text holds invisible characters. Open in the specification |
 | The same evidence is sent twice | The claim is consumed with the first commit. A retry of the same event returns its outcome |
-| The draft or the audience changes before the press | The digest differs. "The page changed while you pressed. Look again and press once more." |
+| The draft or the audience changes before the press | The digest differs. "The page changed while you pressed. Look again and press once more." Text that the person typed last is no such change: the press waits for the server's answer to it (CLIENT-65) |
 | A rule or a guest sends the event | No press. The arguments keep their labels, and the released field does not take them. The same holds for an agent, unless its event has a statement (plan 8, change 9) |
 | The plan changes between display and press | `PlanChanged`. The audience comes from the plan that drew the control |
 | The control exists only while there is a draft | The condition has the limits of the draft, which is disclosed, so the press releases it too |
+| The draft was filled from another private field, and the handler posts it and clears it | Both writes are stored, because the release also covers the label of the replaced draft (change 4). The other private field keeps its value and its limits |
+| The handler also writes a second private value that the control did not show | The press does not release the second value. The event is refused, and nothing is stored. From change 5 of plan 2 on, a field that declares no readers stores the second value with its own limits |
+| The handler also writes a note that was released to a few people into a field that more people read | The event is refused, and nothing is stored. From change 5 of plan 2 on, a field that declares no readers stores the note, and only those few and the person who pressed can read it there |
+| The control shows a value that another instance exports | The press releases it as it releases a field, with the label that its own instance gave it. A clause that the person may not lift stays |
 | Existing patterns relied on lost labels | Run `bin/cf test patterns/` before and after 5, and compare the labels of written rows |
 
 ## Specification
@@ -326,9 +339,7 @@ plan 5 lands first, `exec_core.rs` drops out.
   no author. LANG-122: a released argument has to be displayed. Remove the
   public-only rules around CLIENT-62, and `release_by_gesture` from modules 08
   and 16.
-- CFC: specs#157 and specs#158 need their rulings. Additions to #158: "A field
-  that declares no confidentiality has the members of its space as audience. The
-  copy gets that alternative. It does not become public." "A member of space X
-  may lift a clause with the alternative `Space(X)`." "The release covers that
-  the control was shown, if each clause of that condition is a clause of a
-  disclosed value."
+- CFC: specs#157 and specs#158 need their rulings. specs#158 states the rule of
+  `release` and `may_lift`, the audience of a field without readers, when a
+  press releases that the control was shown, and that the evidence names the
+  audience.

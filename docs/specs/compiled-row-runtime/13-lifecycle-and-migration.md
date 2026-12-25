@@ -217,13 +217,44 @@ source with the plan.
     and only while the follow would admit that release. The succession
     then records the follow and the release whose bundle was compiled.
     Such an upgrade loosens nothing, and LABEL-126 does not apply to it.
-  - **New source.** LIFE-12 judges what new source loosens for each
-    relation, with its fields, against the plan the space runs. Where that
-    refuses it, LIFE-12 judges the whole relation against the stored
-    bundle compiled by the same compiler, provided that the server could
-    install that result under this requirement and LIFE-91. A change that
-    only the compiler made is then no reason to refuse the new source.
+  - **New source.** LIFE-96 says how a save of new source is judged where
+    the server could install a runtime update of the plan it replaces.
 
+- **LIFE-96.** Where a save brings new source, LIFE-12 refuses what the
+  source loosens and not what only the compiler loosened. This covers
+  labels, writers, required gestures, and integrity floors. The new plan is
+  compared with the plan the space runs. Where a label differs between the
+  two, the server also compiles the stored bundle again with its stored
+  lock. A relation that is looser in the new plan, or has a looser field, is
+  then compared with that result, and is accepted where neither it nor a
+  field that both plans have is looser than there. One relation and its fields are always judged
+  against one plan, because a compiler may move a restriction from a field
+  to its relation, or replace a limit on readers by a limit on writers.
+
+  The second comparison applies only where the server could install that
+  result as a runtime update (LIFE-90, LIFE-91). The installed plan must be
+  known to come from the stored bundle, and the compiler's version must be
+  higher than the one that the plan's source record names (PLAN-96). An
+  older compiler, as after a rollback, would undo what the newer one
+  tightened. The result must also pass the other checks of LIFE-12. In
+  every other case the plan the space runs is the only basis. The refusal of
+  a looser label says so where the stored bundle no longer compiles, where a
+  newer compiler made the installed plan, and where that plan is not known
+  to come from the stored bundle. The server takes the bundle from its own
+  record and never from the client.
+
+  This holds for the saves that owners send. A server installs the patterns
+  it ships, and the releases of a follow, against the plan the space runs
+  alone.
+
+  Which rows need work follows from the plan the space runs alone, so a
+  label that the compiler tightened still needs its rows rewritten. A
+  looser declaration applies to stored rows too, and no row is rewritten
+  for it. A label that a row stores with its value stays. A handler that
+  computes the field's next value from such a value is refused, because the
+  result has a label that the field no longer allows. A check, a rehearsal
+  on a branch, and a merge decide as the save does, and the report of a
+  check or a rehearsal marks each change of a label that the compiler made.
 - **LIFE-97.** A release brings its plan and its bundle separately, so its
   statement does not show that one came from the other. Where a space keeps
   the bundle of a release it installed (FOLLOW-26), the server compiles
@@ -272,7 +303,7 @@ source with the plan.
   private, and §9.6.1 gives its rules and what it still discloses.
 
   LIFE-90, LIFE-91, and LIFE-93 are ruled, and LIFE-92 is proposed. None of
-  the four is built. LIFE-97 is, and nothing uses its result yet. LIFE-90
+  the four is built. LIFE-96 and LIFE-97 are. LIFE-90
   also needs a change in how an upgrade tightens a label. It joins the new
   clauses into the labels that each row stores, and a later correction
   cannot tell them there from labels of other data. The upgrade has to keep
@@ -280,6 +311,56 @@ source with the plan.
   compiler tightened.
   [Updating patterns and updating the runtime](../../common/concepts/updating-patterns-and-the-runtime.md)
   states the reasons.
+- **LIFE-98.** A space opens when it holds a plan that the core cannot run,
+  because the plan verifier refuses it or its bytes no longer decode. Such a
+  plan never runs. The instances of its lineage are unavailable, and so are
+  those of every plan that links it, directly or through another import. All
+  other instances, saves and administration work as before. The rows and
+  installations of an unavailable instance stay as they are. Bytes that do
+  not match the hash of their plan are damage to the store, and the space
+  does not open.
+
+  A rule's event, a rule that another space's change fires, and an effect's
+  reply wait as long as the lineage keeps that plan, and run when a build of
+  the core runs it. Of several changes of one other space, only the last one
+  fires the rule. A rule that runs as the person who made the change (VIEW-90)
+  no longer does if that space has changed again without a person's event, for
+  example by a release that it follows. History keeps the batch of a request
+  only until the request expires (STORE-64), so a reply that waits longer can
+  be lost. An upgrade of the lineage treats waiting work as it treats that of
+  any instance: a reply to the replaced plan is refused, and its result is not
+  delivered. A rule on new members does not run for those who join while its
+  plan cannot run.
+
+  An owner can save a new version of an unavailable instance, or of one that
+  is bound to it. The comparison (LIFE-10) needs the replaced plan and its
+  imports to decode and to pass the checks for a stored plan. When they do
+  not, the save is refused as `unavailable`. A new check of the plan verifier
+  that a stored plan can fail therefore leaves stored plans out where the
+  comparison does not rely on it. When the plan at the other end of a binding
+  does not decode or pass, the binding counts as broken (LIFE-12). A follow
+  installs no release over a plan that does not decode or pass, and keeps no
+  refusal of that release.
+
+  An undo or an event on a branch is refused as `unavailable` when it would
+  write a row whose declarations are those of a plan that does not decode
+  (LIFE-100). While such a row exists, a recovery of the space is refused as
+  well. An undo is also refused
+  when the rows are in a text index (SEARCH-16) whose texts come from
+  functions of a plan that the core refuses. A branch is unavailable as a
+  whole when a version that was saved on it does not decode.
+
+  The server's log names the plan by its hash and gives the refusal, once
+  for each time the space is opened. A session that opens, describes or
+  invokes an unavailable instance that it may see gets the reason
+  `unavailable` (CALL-14). A session that may not see it gets `not-found`, as
+  for an instance that does not exist. To another instance that reads its
+  exports, it is as if it were removed: a view shows its fallback, and an
+  event that needs such an export is refused. A page that draws it keeps the
+  rest (CLIENT-41). A call to it from another space (XSPACE-67) ends as
+  `unavailable` for a person who may see the instance, and as `not-found` for
+  anyone else. A call that still waits when the plan that made it is refused
+  ends as `unavailable`.
 - **LIFE-62.** A space records, for each plan that an upgrade installed,
   the plan it replaced and whether the two have one bundle. The
   _succession_ of a lineage in a space is that chain, from the first plan
@@ -341,13 +422,16 @@ that space's queue.
   names the plan hash its events ran under, so a replay of the log runs each
   event under the plan it had.
 - **LIFE-14.** A client's pending event that arrives after the cutover is
-  matched to its handler by identifier. It runs under the new plan if the
+  matched to its handler by identifier, and its arguments are matched by name
+  ([CALL-8](20-invocation-and-outcomes.md)). It runs under the new plan if the
   handler is still exported or bound and its argument contract still accepts
   the event. Otherwise the refusal tells the client to load the new plan.
 - **LIFE-15.** All instances of a pattern in a space run one version of its
   plan. An upgrade is one event and moves them together. No instance names
   a plan of its own, and none is upgraded or held back alone, so a space
   holds one layout of the pattern's relations and one set of its handlers.
+  This is not built for an instance that another instance creates. It keeps
+  the plan that it was created with when its lineage is saved.
 - **LIFE-16.** An upgrade of a space that holds real data is first run on a
   branch or on a writable copy, following
   [the rehearsal procedure](../../development/space-clone-rehearsal.md).
@@ -382,8 +466,25 @@ anything in this section.
   has changed since is left, and the undo's outcome says so.
 - **LIFE-19.** A value restored by an undo or a recovery is a fresh write,
   under the join of its old label and the location's current declared
-  label. Integrity that was bound to the earlier value or to its provenance
-  is not restored.
+  label. A clause of the declared label that names the current person adds
+  nobody: the value keeps the people whom its old label names, and does not
+  get the one who undoes. Integrity that was bound to the earlier value or to
+  its provenance is not restored.
+- **LIFE-100.** An undo, a recovery, a merge and a branch apply to a row the
+  declarations of the plan that its instance runs, and those of a removed
+  instance's last plan. A row without an instance has those of the lineage's
+  installed plan. So the versions of one pattern that a space keeps for
+  different instances do not affect each other or another pattern. An instance
+  that keeps its plan when its lineage is saved runs that plan on a branch too.
+  Where the instance's own plan does not decode, the installed plan's
+  declarations apply. A column that only another version has keeps the
+  declarations of that version. An undo or a recovery that would write a value
+  into a column which the installed plan has retired is refused. A retired
+  column that has a label and no value to restore is left out. An undo
+  reports such a column as skipped if the event gave it a value. A restored row
+  has an entry in each index of its table's present layout and in no other
+  one. The entry has the labels of the columns by which the table orders that
+  index, whatever the version that wrote the row declares.
 - **LIFE-20.** An undo reverts no effect that left and returns no consumed
   claim.
 - **LIFE-21.** A _branch_ is a copy-on-write overlay over a position, with
@@ -930,7 +1031,9 @@ an outcome, a retry key, and a place in the batch log
   main line, and a grant revoked on the main line is revoked on the branch.
   A merge replays and reports a refused event. A recovery leaves revocations
   in place, leaves out expired rows, and is refused whole when a row fails
-  a raised floor.
+  a raised floor. An undo and a branch work for the instances that a page
+  creates, also when an update of the page gave the later ones another version,
+  and for values whose declared label names the current person.
 - **T-LIFE-9. Parity.** For each workload pattern, a pattern test covers
   each behavior kept from the original, by a send and by an activation of
   the rendered control, with no browser. The cases include a person who has
@@ -1022,6 +1125,35 @@ an outcome, a retry key, and a place in the batch log
   release with the same plan and another bundle names none until that
   bundle is compiled. A release whose bundle the space does not keep is not
   compared.
+- **T-LIFE-29. A plan the core cannot run.** A server whose verifier
+  refuses one plan of a space opens the space. An instance of another lineage
+  answers reads and events, and one of the refused plan, or of a plan that
+  links it, answers `unavailable` to a session that may see it and
+  `not-found` to one that may not. The same holds where the refused plan is
+  the root's. The owner saves a new version of a page that shows the refused
+  instance, and then of the refused lineage, whose instances run with the rows
+  they had. An effect's reply and a rule that another space fires wait while
+  the plan is refused, and run once it is accepted. After a restart with a
+  verifier that accepts the plan, every instance runs with the rows it had.
+  Where the bytes of a plan do not decode, an undo and a branch of the other
+  instances work. An undo that needs the plan's functions for a text index is
+  refused. So is an undo that writes rows of a lineage without an installed
+  plan, while the space keeps a plan of it that does not decode. A call from
+  another space ends as LIFE-98 says, whether it waited or was made later.
+- **T-LIFE-30. A save after the compiler changed.** A space runs a plan
+  that another build of the compiler made from the stored bundle. Where
+  that build gave a stricter label, a save that leaves the label's source
+  alone is admitted, and its check, its rehearsal, and its merge agree. A
+  field of a row written before the save is then readable under the looser
+  declaration, and a field whose stored value carries a label of its own is
+  not. A save whose source loosens a label is refused, whether or not the
+  compiler also changed it. Where that build gave a looser label, a save
+  that would tighten it is refused until its rows can be rewritten. Where a
+  newer compiler gave a stricter label, a save by an older one keeps it. A
+  stored lock that numbers its requests (PLAN-12) changes none of this. A
+  release that an owner has taken over is judged in the same way once a
+  server got its plan from its bundle, and against the installed plan alone
+  before.
 - **T-LIFE-12. No reader of the Cell runtime.** A search of the engine's
   sources finds no reader of the Cell runtime's store and no client of a
   Cell runtime deployment (LIFE-26, LIFE-27).
