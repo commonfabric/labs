@@ -1053,7 +1053,6 @@ fn cause(c: ChangeCause) -> Value {
 }
 
 pub(super) struct Demand {
-    pub(super) resumed: bool,
     pub request: u32,
     pub(super) view: u32,
     pub window: ViewWindow,
@@ -1097,7 +1096,6 @@ impl Demand {
                 .ok()??;
             return Some(Self {
                 request: m.request_id,
-                resumed: m.positions.is_some(),
                 parameters: m.parameters.clone(),
                 presented,
                 row: None,
@@ -1162,7 +1160,6 @@ impl Demand {
         }
         Some(Self {
             request: m.request_id,
-            resumed: m.positions.is_some(),
             parameters: m.parameters.clone(),
             presented,
             row,
