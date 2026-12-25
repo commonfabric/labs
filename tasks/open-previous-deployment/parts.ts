@@ -611,6 +611,7 @@ export class Files extends Part {
 export class Home extends Part {
   readonly #person: Person;
   readonly #follows: boolean;
+  #root!: string;
   #inbox!: string;
 
   /** Without `follows`, the inbox stays on the previous server's release. */
@@ -640,6 +641,31 @@ export class Home extends Part {
     await run.cf("bot", "call", verb, args, "--delegation", link, ...event);
   }
 
+  /**
+   * Records the status of an agent run in a list that only the owner reads. A
+   * run that is in the list already keeps its row, which the handler finds.
+   */
+  async #announce(run: Run, requestId: string, status: string, agent = false) {
+    const args = { requestId, space: "bakery", queue: "orders", status };
+    const verb = `${this.#root}/announceAgent`;
+    if (!agent) {
+      await run.call(this.#person, verb, args);
+      return;
+    }
+    const link = ["--delegation", `${run.folder.of("bot")}/${this.#link}`];
+    const event = ["--event-id", run.event()];
+    await run.cf("bot", "call", verb, JSON.stringify(args), ...link, ...event);
+  }
+
+  /** The status of every agent run by its identifier. */
+  async #runs(run: Run) {
+    const rows = await run.rows(this.#person, this.#root, "agentRuns");
+    const runs = rows.flat() as { requestId: string; status: string }[];
+    return Object.fromEntries(
+      runs.map((row) => [row.requestId, row.status]).sort(),
+    );
+  }
+
   async #decide(run: Run, verb: "approve" | "reject", proposalId: string) {
     const settlement = run.event();
     const owner = await run.owner(this.#person);
@@ -658,6 +684,7 @@ export class Home extends Part {
   async write(run: Run) {
     const home = await run.cf(this.#person, "home", "setup");
     const address = String(home.address);
+    this.#root = `${address}/~root`;
     this.#inbox = String(home.proposals);
     const expires = String(Date.now() + 3_600_000);
     await output(
@@ -673,6 +700,9 @@ export class Home extends Part {
       await this.#propose(run, name);
     }
     await this.#decide(run, "approve", "early");
+    for (const name of ["bread", "cake", "roll"]) {
+      await this.#announce(run, name, "pending");
+    }
     if (!this.#follows) {
       const lineage = await run.lineage(this.#person, this.#inbox);
       await run.cf(this.#person, "unfollow", address, lineage);
@@ -705,6 +735,33 @@ export class Home extends Part {
       await this.#propose(run, "later");
       return (await this.#statuses(run)).later;
     }, "pending");
+    const runs = { bread: "pending", cake: "pending", roll: "pending" };
+    await check(
+      `${name}: a private list is there`,
+      () => this.#runs(run),
+      runs,
+    );
+    // The owner and their agent each change a row from before, add one, and
+    // change the one that the other of them added.
+    const steps: [string, string, boolean][] = [
+      ["bread", "claimed", false],
+      ["cake", "claimed", true],
+      ["tart", "pending", false],
+      ["bun", "pending", true],
+      ["tart", "claimed", true],
+      ["bun", "claimed", false],
+      ["roll", "completed", false],
+    ];
+    const wanted: Record<string, string> = { ...runs };
+    for (const [row, status, agent] of steps) {
+      wanted[row] = status;
+      const who = agent ? "the agent" : "the owner";
+      const expected = Object.fromEntries(Object.entries(wanted).sort());
+      await check(`${name}: ${who} sets ${row} to ${status}`, async () => {
+        await this.#announce(run, row, status, agent);
+        return this.#runs(run);
+      }, expected);
+    }
   }
 }
 

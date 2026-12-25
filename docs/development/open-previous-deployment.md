@@ -99,7 +99,8 @@ report names it. The exit code is then 2, except for Topics and the lunch poll.
 - An uploaded file.
 - Two Homes with proposals of an agent, one of them on the release that the
   previous server published. One proposal is approved and one is rejected on the
-  new server.
+  new server. The owner and the agent also change rows of a list that only the
+  owner reads: rows from the previous server, and rows that they add.
 - Topics and the lunch poll, as the previous commit has them.
 - A space that nobody opens before the check does.
 
