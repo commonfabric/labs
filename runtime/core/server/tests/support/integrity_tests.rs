@@ -8,32 +8,34 @@ use super::{
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_protocol::argument::Argument;
 
-/// The viewer writes `mine` and the notes, and the handlers' code writes `fixed`
-/// and the tag of a stamped note.
+/// Only a field that is declared as written by the current user keeps its author.
+/// Both fields of a line are, and of a note only the text.
 const PAGE: &str = r#"
 import {pattern,handler,hasIntegrity,UI,type PatternState,type Default,type Confidential,type AuthoredByCurrentUser,type WriteAuthorizedBy,type CurrentPrincipal} from "@commonfabric/pattern-language";
 type Author = readonly [{kind:"authored-by";subject:CurrentPrincipal}];
 type Private = Confidential<Default<string,"secret">,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;
-interface Note {text:string;tag:string}
+interface Note {text:AuthoredByCurrentUser<WriteAuthorizedBy<string,typeof add>>;tag:string}
+interface Line {text:AuthoredByCurrentUser<WriteAuthorizedBy<string,typeof add>>;tag:AuthoredByCurrentUser<WriteAuthorizedBy<string,typeof add>>}
 type State = {
     mine:AuthoredByCurrentUser<WriteAuthorizedBy<Default<string,"">,typeof write>>;
     fixed:Default<string,"">;
     secret:Private;
     notes:Default<Note[],[]>;
+    lines:Default<Line[],[]>;
     verdict:Default<string,"no verdict">;
 };
 const write = handler<{text:string},Pick<State,"mine"|"fixed">>(({text},s)=>{s.mine=text;s.fixed="fixed";});
-const add = handler<{text:string;tag:string},Pick<State,"notes">>(({text,tag},s)=>{s.notes.push({text,tag});});
-const stamp = handler<{text:string},Pick<State,"notes">>(({text},s)=>{s.notes.push({text,tag:"stamp"});});
+const add = handler<{text:string;tag:string},Pick<State,"notes"|"lines">>(({text,tag},s)=>{s.notes.push({text,tag});s.lines.push({text,tag});});
 const judge = handler<void,Pick<State,"mine"|"verdict">>((_,s)=>{s.verdict=hasIntegrity<Author>(s.mine)?"signed verdict":"open verdict";});
 const leak = handler<void,Pick<State,"secret"|"verdict">>((_,s)=>{s.verdict=hasIntegrity<Author>(s.secret)?"signed secret":"open secret";});
 export const Page = pattern((s:PatternState<State>)=>({
-    write:write(s),add:add(s),stamp:stamp(s),judge:judge(s),leak:leak(s),
+    write:write(s),add:add(s),judge:judge(s),leak:leak(s),
     [UI]:<main>
         <p>{hasIntegrity<Author>(s.mine) ? "mine signed" : "mine open"}</p>
         <p>{hasIntegrity<Author>(s.fixed) ? "fixed signed" : "fixed open"}</p>
-        {s.notes.map(note=><p>{`${note.text} ${hasIntegrity<Author>(note) ? "whole" : "part"}`}</p>)}
-        {s.notes.map(note=><i>{`${note.text} ${hasIntegrity<Author>(note.text) ? "written" : "copied"}`}</i>)}
+        {s.notes.map(note=><p>{hasIntegrity<Author>(note) ? "note signed" : "note open"}</p>)}
+        {s.notes.map(note=><p>{hasIntegrity<Author>(note.text) ? "text signed" : "text open"}</p>)}
+        {s.lines.map(line=><p>{hasIntegrity<Author>(line) ? "line signed" : "line open"}</p>)}
         <b>{s.verdict}</b>
     </main>
 }));
@@ -56,16 +58,14 @@ async fn a_page_tells_what_its_viewer_wrote_from_other_values() {
     call(&mut owner, app, "write", 3, texts(&[("text", "hello")])).await;
     let note = texts(&[("text", "first"), ("tag", "one")]);
     call(&mut owner, app, "add", 4, note).await;
-    call(&mut owner, app, "stamp", 5, texts(&[("text", "second")])).await;
     call(&mut owner, app, "judge", 6, vec![]).await;
     let (_, shown) = Tab::open(&server, "Page", app, &lock).await;
     for text in [
         "mine signed",
         "fixed open",
-        "first whole",
-        "first written",
-        "second part",
-        "second written",
+        "note open",
+        "text signed",
+        "line signed",
         "signed verdict",
     ] {
         assert!(paints(&shown, text), "{text}");
