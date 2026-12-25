@@ -341,6 +341,13 @@ at most ten seconds for the harness to open it, and closes it. One that arrives
 while the run of `--session` is being resumed ends the command at once, and the
 run is not canceled.
 
+Where the store fails while the run is in flight, for example because the disk
+is full, the command says why, names the session, and ends with the status 1.
+The run stays in flight, and `run --session SESSION` resumes it once the store
+can be written. Where the run has ended and its session cannot be closed or the
+store cannot be synced, the command prints how the run ended, says what went
+wrong, and ends with the status 1.
+
 | Status | Means                                                                                                             |
 | ------ | ----------------------------------------------------------------------------------------------------------------- |
 | 0      | The run completed                                                                                                 |
@@ -376,6 +383,25 @@ signer. Check `reduced_assurance` for a weaker posture and `missing_parent` for
 a child exported alone. Export its parent to verify delegated authority.
 `unreferenced_outputs` counts the files under `outputs/` that no event and no
 handle names, which a process that ended while it stored one can leave.
+
+Under `observe` a check that fails stops nothing. `gaps` counts these failures
+in the session and its children, by check, by what the check was about, and by
+tool where that was a call. This run changed three things that
+`enforce-explicit` would have refused, since nobody had commanded them:
+
+```json
+"gaps": [{ "check": "gate", "subject": "call", "tool": "send_mail", "count": 3 }]
+```
+
+A run under an enforcing mode has no gaps. A run under `disabled` has none
+either, because no check ran. The list also counts the gaps of child runs, and a
+child can observe where its parent does not. To add up the gaps of many exports:
+
+```sh
+for directory in "$exports"/*; do cf-harness audit "$directory"; done |
+  jq -s 'map(.gaps[]) | group_by([.check, .subject, .tool])
+         | map(.[0] + { count: map(.count) | add })'
+```
 
 A session export cannot establish deployment-wide or corpus claims, the contents
 of a separate cell store, or the bytes a gateway actually received. The

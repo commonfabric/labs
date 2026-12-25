@@ -204,6 +204,8 @@ fn change(write: &mut Writer, change: &Change) -> Result<()> {
             write.byte(11)?;
             write.text(&text.to_utf16())
         }
+        Change::Outdated => write.byte(12),
+        Change::Baseline => write.byte(13),
     }
 }
 

@@ -139,7 +139,7 @@ evaluation of other instances inside a page's delivery.
    `exec/src/client/views.rs` also handles the hole that a `MemberView` names,
    and writes server, space and instance, from `external_instance` or the page's
    own space, if `may_open(existence, row, labels, people)` allows it, a new
-   function beside `can_release` in `kernel/src/links.rs`. The people are the
+   function beside `may_follow` in `kernel/src/links.rs`. The people are the
    readers of the target, if its pattern shows who is present. `subscribe` may
    name the interface instead of a view number, and `first` states the view that
    was chosen. Only sessions with the feature `parts` (CONN-7) get this.

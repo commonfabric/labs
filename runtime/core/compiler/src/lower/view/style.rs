@@ -8,7 +8,9 @@ use commonfabric_core_oplib::{
     profile::{self, BootstrapLibraryOp as Op},
     value::ScalarValue,
 };
-use commonfabric_core_verify::{drawing_attribute, refused_declaration};
+use commonfabric_core_verify::{
+    computed_drawing_attribute, drawing_attribute, refused_declaration,
+};
 
 /// Stands in a text for a part that is known only when it renders.
 const UNKNOWN: char = '\0';
@@ -469,28 +471,66 @@ fn property(f: &Frame, text: &mut String, key: &str) -> Result<()> {
 }
 
 impl<'a> Lower<'a, '_> {
-    /// Says why a drawing does not have the attribute with this literal, or
-    /// with a value that is none. The verifier's refusal has no position.
+    /// Says why a drawing does not have the attribute with this literal. The
+    /// verifier's refusal has no position.
     pub(super) fn refused_drawing(
         &self,
         f: &Frame,
         span: Span,
         (tag, key): (&str, &str),
-        value: Option<&Literal>,
+        value: &Literal,
     ) -> Error {
-        let any = Literal::Bool { value: true };
-        let known = drawing_attribute(&key.into(), value.unwrap_or(&any)).is_some();
-        let message = if !known {
-            format!("A drawing has no attribute `{key}`. Put it on an element around the drawing.")
-        } else if value.is_some() {
+        let message = if drawing_attribute(&key.into(), value).is_some() {
             format!("`{key}` on `{tag}` does not accept this value")
         } else {
-            format!(
-                "`{key}` on `{tag}` takes only a literal, because a drawing cannot change. Choose \
-                 between two drawings instead."
-            )
+            format!("A drawing has no attribute `{key}`. Put it on an element around the drawing.")
         };
         self.graph.error(&f.file, span, "PLAN-7", message)
+    }
+
+    /// Reports a child that a drawing cannot hold.
+    pub(super) fn only_shapes(&self, f: &Frame, span: Span) -> Error {
+        self.graph.error(
+            &f.file,
+            span,
+            "PLAN-7",
+            "A drawing holds only the shapes `g`, `path`, `circle`, `ellipse`, `rect`, `line`, \
+             `polyline` and `polygon`. Put anything else beside the `svg`.",
+        )
+    }
+
+    /// Checks the name of a computed attribute of a drawing, and each literal
+    /// that `e` chooses from. The browser checks every other value.
+    pub(super) fn check_drawn(
+        &self,
+        f: &Frame,
+        target: (&str, &str),
+        e: &Expression<'_>,
+    ) -> Result<()> {
+        let key = target.1.into();
+        match e.get_inner_expression() {
+            Expression::ConditionalExpression(c) => {
+                self.check_drawn(f, target, &c.consequent)?;
+                self.check_drawn(f, target, &c.alternate)
+            }
+            Expression::LogicalExpression(l) => {
+                // The left side of `&&` is a condition.
+                if !l.operator.is_and() {
+                    self.check_drawn(f, target, &l.left)?;
+                }
+                self.check_drawn(f, target, &l.right)
+            }
+            _ => match drawn(e) {
+                Some((_, value)) if drawing_attribute(&key, &value) != Some(true) => {
+                    Err(self.refused_drawing(f, e.span(), target, &value))
+                }
+                None if !computed_drawing_attribute(&key) => {
+                    let any = Literal::Bool { value: true };
+                    Err(self.refused_drawing(f, e.span(), target, &any))
+                }
+                _ => Ok(()),
+            },
+        }
     }
 
     /// Reports the first literal declaration in `text` that no style can hold.

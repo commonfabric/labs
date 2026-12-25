@@ -22,9 +22,9 @@ mod places;
 pub use pattern_test::{TestPlan, compile_test_bundle, compile_test_file};
 mod resolve;
 #[cfg(not(feature = "oxc-0-158"))]
-use {compat_oxc_ast as ast_lib, compat_oxc_span as spans};
+use {compat_oxc_ast as ast_lib, compat_oxc_span as spans, compat_oxc_syntax as syntax_lib};
 #[cfg(feature = "oxc-0-158")]
-use {oxc_ast as ast_lib, oxc_span as spans};
+use {oxc_ast as ast_lib, oxc_span as spans, oxc_syntax as syntax_lib};
 pub mod isolated;
 mod limits;
 pub mod lock;

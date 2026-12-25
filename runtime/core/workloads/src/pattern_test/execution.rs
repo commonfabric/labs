@@ -6,7 +6,7 @@ use commonfabric_core_exec::{
     cfc::{self, Session, resolve_readers},
     client::views,
     demand::Consumer,
-    eval::{EventOrigin, OutputRow, QueryBindings},
+    eval::{self, EventOrigin, OutputRow, QueryBindings},
     firing::Outcome,
     runtime::{
         Change, Destination, WritePolicy, apply_rows,
@@ -468,6 +468,13 @@ fn restore_text(
                             FieldId(field.field),
                         ))
                     },
+                    |(row, field)| {
+                        let column = FieldUse {
+                            relation: row.relation,
+                            field: *field,
+                        };
+                        !plan.interface.field_scopes.contains_key(&column)
+                    },
                     |_, class, dictionary| {
                         let invalid = || binding::Error::Format("Unresolved text label");
                         let label = classes.label(class).ok_or_else(invalid)?;
@@ -509,7 +516,7 @@ impl Runner<'_> {
         self.project_presence(actor, index, &mut snap)?;
         if self.role(actor).is_some_and(space::Role::can_read) {
             let plan = self.instances[index].plan.verified();
-            let mut edges = std::collections::BTreeMap::new();
+            let mut edges = std::collections::BTreeSet::new();
             for (key, row) in &snap.world.rows {
                 for (&field, v) in &row.fields {
                     let ty = plan.relations[&key.relation].fields[&field].ty.ty;
@@ -517,21 +524,19 @@ impl Runner<'_> {
                         &plan,
                         ty,
                         v,
-                        &row.existence,
-                        &mut self.labels,
-                        &mut |id, interface, label| {
+                        &mut |id, interface| {
                             if let Some(provider) =
                                 self.instances.iter().position(|i| i.id == *id.as_bytes())
                             {
-                                edges.insert((provider, interface), label);
+                                edges.insert((provider, interface));
                             }
                         },
                     )
                     .map_err(debug)?;
                 }
             }
-            for ((provider, interface), label) in edges {
-                self.project_instance(actor, index, &mut snap, provider, interface, label)?;
+            for (provider, interface) in edges {
+                self.project_instance(actor, index, &mut snap, provider, interface)?;
             }
             let instance = &self.instances[index];
             let reader = instance.declaration(instance.source.plans.len() - 1)?;
@@ -555,16 +560,25 @@ impl Runner<'_> {
                 let Some((key, field)) = snap.world.inputs.get(&input) else {
                     continue;
                 };
-                if let Some(value) = snap
-                    .world
-                    .rows
-                    .get(key)
-                    .and_then(|row| row.fields.get(field))
+                if let Some(row) = snap.world.rows.get(key)
+                    && let Some(value) = row.fields.get(field)
                     && let Value::Reference(commonfabric_core_exec::Reference::Handle(id)) =
                         *value.value
                 {
+                    let mark = snap
+                        .world
+                        .stored_label(key, *field, &mut self.labels)
+                        .map_err(debug)?
+                        .ok_or("unlabeled input")?;
                     reader
-                        .input_arguments(name, id, interface, &mut snap.world)
+                        .input_arguments(
+                            name,
+                            id,
+                            interface,
+                            &mark,
+                            &mut self.labels,
+                            &mut snap.world,
+                        )
                         .map_err(debug)?;
                 }
             }
@@ -579,7 +593,6 @@ impl Runner<'_> {
         host: &mut Snapshot,
         provider: usize,
         interface: InterfaceId,
-        label: commonfabric_core_kernel::TimedLabel,
     ) -> Result<()> {
         let mut snap = self.local_snapshot(actor, provider)?;
         self.project_presence(actor, provider, &mut snap)?;
@@ -601,7 +614,7 @@ impl Runner<'_> {
             interface,
             role,
             audience: self.labels.public(),
-            label,
+            path: Default::default(),
         };
         frame
             .project_reference(
@@ -1435,8 +1448,7 @@ impl Runner<'_> {
             .clone())
     }
 
-    /// Runs a session's event, then the rules that its commit sets off. The act
-    /// of somebody who may not write sets none off. A later one finds what is due.
+    /// Runs a session's event, then the rules that its commit sets off.
     pub(super) fn send(
         &mut self,
         actor: usize,
@@ -1449,8 +1461,7 @@ impl Runner<'_> {
         if !matches!(
             disposition,
             Disposition::Refused { .. } | Disposition::Fault
-        ) && self.role(actor).is_some_and(space::Role::can_write)
-        {
+        ) {
             self.fire(actor, index, None)?;
         }
         Ok(disposition)
@@ -1463,7 +1474,7 @@ impl Runner<'_> {
         actor: usize,
         index: usize,
         handler: HandlerId,
-        arg: Datum,
+        mut arg: Datum,
         cause: Cause<'_>,
     ) -> Result<Disposition> {
         let (review, firing) = match cause {
@@ -1491,6 +1502,8 @@ impl Runner<'_> {
         }
         let mut snap = self.snapshot(actor, index)?;
         let plan = self.instances[index].plan.verified();
+        let row = plan.handlers[&handler].argument_row_type;
+        eval::event_fields(&plan, row, &mut arg, &mut self.labels).map_err(debug)?;
         // The creator signs nothing that a rule sends for them (VIEW-90).
         if firing.is_some_and(|firing| !firing.personal(&plan)) {
             snap.session.clear_session_key();
@@ -1500,15 +1513,13 @@ impl Runner<'_> {
             &plan,
             plan.handlers[&handler].argument_row_type,
             &arg,
-            &self.labels.public(),
-            &mut self.labels,
-            &mut |id, interface, label| edges.push((id, interface, label)),
+            &mut |id, interface| edges.push((id, interface)),
         )
         .is_err()
         {
             return Ok(refused(ReasonClass::Invalid));
         }
-        for (id, interface, label) in edges {
+        for (id, interface) in edges {
             let Some(provider) = self.instances.iter().position(|i| i.id == *id.as_bytes()) else {
                 return Ok(refused(ReasonClass::NotFound));
             };
@@ -1521,7 +1532,7 @@ impl Runner<'_> {
                 return Ok(refused(ReasonClass::NotFound));
             }
             if self
-                .project_instance(actor, index, &mut snap, provider, interface, label)
+                .project_instance(actor, index, &mut snap, provider, interface)
                 .is_err()
             {
                 return Ok(refused(ReasonClass::NotFound));

@@ -1,11 +1,11 @@
 //! Resolves projections, restricted delivery and ordered append operations.
 
 use super::*;
-use crate::exec_core::diagnostics;
+use crate::{directory::application::passed_on, exec_core::diagnostics};
 use commonfabric_core_exec::availability::Reason;
 use commonfabric_core_exec::eval::member::FailedRead;
 use commonfabric_core_exec::runtime::{ListingOmission, Staged, WithheldSource};
-use commonfabric_core_kernel::TimedLabel;
+use commonfabric_core_kernel::{Label, TimedLabel};
 use commonfabric_core_verify::MemberResult;
 
 /// An export resolved at the same policy position as its reader.
@@ -72,15 +72,21 @@ pub struct MemberSelection {
     pub queries: BTreeSet<ExportQueryId>,
 }
 
-/// The occurrence label guards availability even when an export is absent.
+/// What a reader projects of one instance. Several values can name the same
+/// instance, so nothing here depends on the label of one of them. Each read
+/// adds the label of the handle that it used.
 pub struct ReferenceSite {
     pub handle: Id,
     /// Fields from one declaring plan, or the whole local interface.
     pub selected: Option<MemberSelection>,
     pub interface: InterfaceId,
     pub role: commonfabric_core_exec::roles::Role,
+    /// The readers of the instance's space, or the label of its existence in the
+    /// reader's own space. It guards availability even when an export is absent.
     pub audience: TimedLabel,
-    pub label: TimedLabel,
+    /// The label of the inputs through which the instance passes on the selected
+    /// fields. The reader's role in the space does not depend on them.
+    pub path: Label,
 }
 
 impl ReferenceSite {
@@ -160,11 +166,15 @@ impl Declaration<'_> {
     }
 
     /// Supply the query parameters of a direct instance input from its checked projections.
+    /// `mark` is the label of the input. An argument is read without the handle,
+    /// so it has that label already.
     pub fn input_arguments(
         &self,
         input: &str,
         id: Id,
         interface: InterfaceId,
+        mark: &TimedLabel,
+        labels: &mut LabelDictionary,
         world: &mut World,
     ) -> HostResult<BTreeMap<InputId, Datum>> {
         let mut arguments = BTreeMap::new();
@@ -188,7 +198,10 @@ impl Declaration<'_> {
                 withheld.insert(input, source);
                 continue;
             }
-            let value = projected_member(world, id, interface, export);
+            let mut value = projected_member(world, id, interface, export);
+            if let Some(value) = &mut value {
+                value.label = labels.observe(&value.label, mark)?;
+            }
             // A list that failed is the source of its rows too, so that a view
             // of them fails for the same reason.
             if self.plan.array_type(required).is_some()
@@ -198,7 +211,12 @@ impl Declaration<'_> {
             {
                 world.member_arrays.insert(
                     input,
-                    commonfabric_core_exec::runtime::ArraySource::Member(id, interface, export),
+                    commonfabric_core_exec::runtime::ArraySource::Member(
+                        id,
+                        interface,
+                        export,
+                        mark.clone(),
+                    ),
                 );
             }
             match value {
@@ -280,7 +298,7 @@ impl Frame {
         source_plan: impl FnOnce() -> std::rc::Rc<dyn commonfabric_core_exec::eval::member::SourcePlan>,
         identity: &SpaceIdentity,
         labels: &mut LabelDictionary,
-        source_labels: Option<(&mut LabelDictionary, TimedLabel)>,
+        mut source_labels: Option<&mut LabelDictionary>,
         world: &mut World,
         session: &Session,
     ) -> HostResult<()> {
@@ -305,10 +323,8 @@ impl Frame {
             }
             queries.push(Member::Window(id));
         }
-        let audience = source_labels
-            .as_ref()
-            .map_or_else(|| site.audience.clone(), |(_, audience)| audience.clone());
-        let mut source_labels = source_labels;
+        let direct = site.path == Label::default();
+        let audience = passed_on(labels, &site.audience, site.path.clone())?;
         let mut counters = EvalCounters::default();
         Self::project_exports(
             reader,
@@ -320,10 +336,10 @@ impl Frame {
             world,
             session,
             |name, _, shape, labels| {
-                if let Some((source, audience)) = source_labels.as_mut() {
+                if let Some(source) = source_labels.as_mut() {
                     let export =
                         self.export_member(provider, identity, source, name, shape, &mut counters)?;
-                    transfer_export(export, source, labels, audience)
+                    transfer_export(export, source, labels, &audience)
                 } else {
                     Ok(self
                         .export_member(provider, identity, labels, name, shape, &mut counters)?
@@ -343,8 +359,9 @@ impl Frame {
                 plan,
                 self.world.clone(),
                 self.session.clone(),
-                source_labels.map(|(source, _)| std::mem::take(source)),
+                source_labels.map(std::mem::take),
                 audience,
+                direct,
             ));
             let sources = world.member_queries.entry(key).or_default();
             for id in queries {
@@ -380,9 +397,11 @@ impl Frame {
             handle,
             interface,
             role,
-            audience,
-            label,
+            audience: known,
+            path,
         } = site;
+        let direct = path == Label::default();
+        let audience = passed_on(labels, &known, path)?;
         if selected.is_none() && !reader.accepts_slot(interface, provider) {
             return Err("Mismatched instance".into());
         }
@@ -415,7 +434,7 @@ impl Frame {
                               labels: &mut LabelDictionary|
              -> HostResult<MemberOutcome<Datum>> {
                 Ok(lookup(name, ty, shape, labels)?.map(|export| {
-                    plain = export.plain;
+                    plain = export.plain && direct;
                     export.value
                 }))
             };
@@ -429,7 +448,11 @@ impl Frame {
                     }
                 )
             }) {
-                projected.push((slot, false, Ok(Datum::new(Value::Undefined, label.clone()))));
+                projected.push((
+                    slot,
+                    false,
+                    Ok(Datum::new(Value::Undefined, audience.clone())),
+                ));
                 continue;
             }
             let output = provider
@@ -475,14 +498,14 @@ impl Frame {
                         }
                     })
                 } else if is_optional {
-                    Ok(Datum::new(Value::Undefined, label.clone()))
+                    Ok(Datum::new(Value::Undefined, audience.clone()))
                 } else if column.is_none() {
                     return Err("Missing export field".into());
                 } else {
                     return Err("Mismatched export".into());
                 }
             } else if is_optional {
-                Ok(Datum::new(Value::Undefined, label.clone()))
+                Ok(Datum::new(Value::Undefined, audience.clone()))
             } else {
                 return Err("Missing required export".into());
             };
@@ -494,13 +517,13 @@ impl Frame {
                         labels,
                     )? =>
                 {
-                    Err(Unreadable::Refused(label.clone()))
+                    Err(Unreadable::Refused(audience.clone()))
                 }
                 Err(Unreadable::Refused(reason)) => {
-                    Err(Unreadable::Refused(labels.join_ids(&label, &reason)?))
+                    Err(Unreadable::Refused(labels.join_ids(&audience, &reason)?))
                 }
                 Err(Unreadable::Syncing(reason)) => {
-                    Err(Unreadable::Syncing(labels.join_ids(&label, &reason)?))
+                    Err(Unreadable::Syncing(labels.join_ids(&audience, &reason)?))
                 }
                 value => value,
             };
@@ -510,13 +533,13 @@ impl Frame {
         // fields have been checked.
         world
             .instance_roles
-            .insert(handle, (principal.into(), role, audience));
+            .insert(handle, (principal.into(), role, known));
         if selected.is_none() {
             Self::project_view(
                 world,
                 handle,
                 interface,
-                &label,
+                &audience,
                 Some(crate::http::web_view(provider).is_some()),
             );
         }
@@ -532,8 +555,9 @@ impl Frame {
                 world.plain_members.remove(&slot);
             }
             match value {
-                Ok(value) => {
-                    let status = unavailable(Some(&value), &label, labels)?;
+                Ok(mut value) => {
+                    let status = unavailable(Some(&value), &audience, labels)?;
+                    value.label = labels.observe(&value.label, &audience)?;
                     world.member_unavailable.insert(slot, status);
                     world.member_values.insert(slot, value);
                 }
@@ -855,6 +879,7 @@ impl Frame {
         if *source.value != Value::Reference(Reference::Handle(projected.occurrence)) {
             return Err("Wrong provider".into());
         }
+        // Each read adds the label of the handle, as in `ReferenceSite`.
         let (interface, field) = contract(reader, key.relation, via, provider, projected.view)?;
         let readable = commonfabric_core_exec::cfc::readable(
             &projected.datum,
@@ -862,9 +887,8 @@ impl Frame {
             labels,
         )?;
         let slot = (projected.occurrence, interface, Some(field));
-        let availability = labels.join_ids(&row.existence, &source.label)?;
-        let value = Some(&projected.datum).filter(|_| readable);
-        let status = unavailable(value, &availability, labels)?;
+        let value = readable.then_some(&projected.datum);
+        let status = unavailable(value, &labels.public(), labels)?;
         self.world.member_unavailable.insert(slot, status);
         if readable {
             self.world
