@@ -235,7 +235,15 @@ impl Host {
     /// Serves at `authority` in place of the listen address, and reads other
     /// servers through `remote`.
     pub async fn start_with(authority: Option<&str>, remote: Option<Arc<dyn RemoteView>>) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        Self::start_in(tempfile::tempdir().unwrap(), authority, remote).await
+    }
+
+    /// Serves the spaces that `dir` holds.
+    pub async fn start_in(
+        dir: tempfile::TempDir,
+        authority: Option<&str>,
+        remote: Option<Arc<dyn RemoteView>>,
+    ) -> Self {
         let public = dir.path().join("public");
         std::fs::create_dir_all(&public).unwrap();
         let gate = Arc::new(Gate::default());
@@ -297,9 +305,11 @@ impl Host {
         }
     }
 
-    pub async fn stop(self) {
+    /// Stops the server, and returns the directory that holds its spaces.
+    pub async fn stop(self) -> tempfile::TempDir {
         self.stop.send(()).unwrap();
         timeout(LIMIT, self.task).await.unwrap().unwrap().unwrap();
+        self.dir
     }
 
     pub async fn client(&self, n: u8) -> Client {

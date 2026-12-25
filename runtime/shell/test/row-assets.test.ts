@@ -425,7 +425,7 @@ async function withPatterns(
                   expect(JSON.parse(new TextDecoder().decode(result.stdout)))
                     .toMatchObject({
                       status: "rejected",
-                      class: "policy",
+                      class: "role",
                     });
                 },
               };

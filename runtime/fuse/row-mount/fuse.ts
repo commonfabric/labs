@@ -62,6 +62,7 @@ export function rowHandlers(
     EROFS,
     ENODATA: platform.ENODATA,
     EAGAIN: Deno.build.os === "darwin" ? 35 : 11,
+    ENOTSUP: Deno.build.os === "darwin" ? 45 : 95,
   };
   const paths = new Map([[1n, "/"]]);
   const inodes = new Map([["/", 1n]]);

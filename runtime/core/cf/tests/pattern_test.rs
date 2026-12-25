@@ -1561,7 +1561,7 @@ export const membership = test("room roles", t => {
   return [
     owner.sees(room.role, "owner"),
     writer.sees(room.role, "writer"),
-    writer.sends(room.rename, { title: "Wrong" }).refused("policy"),
+    writer.sends(room.rename, { title: "Wrong" }).refused("role"),
     owner.sees(room.title, "Old"),
     owner.sends(room.rename, { title: "New" }),
     writer.sees(room.title, "New"),
@@ -1862,7 +1862,7 @@ export const Card = pattern((s: PatternState<{ text: string }>) => ({
     fs::write(dir.path().join("card.tsx"), card).unwrap();
     let report = run(dir.path(), &["main.test.ts"], 1);
     assert!(report.contains("PASS fine"), "{report}");
-    let refused = "`once(send)` could not run because it was refused";
+    let refused = "`once(send)` could not run because it could not compute a value that it needs";
     assert!(report.contains(refused), "{report}");
 }
 

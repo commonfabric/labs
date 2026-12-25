@@ -62,7 +62,7 @@ export const permissions =
     const note = Note({});
     return [
       ben.sends(note.editContent, { detail: { value: "Tea and cake" } }),
-      cam.sends(note.editContent, { detail: { value: "" } }).refused("policy"),
+      cam.sends(note.editContent, { detail: { value: "" } }).refused("role"),
       ben.sends(note.selectText, {
         from: 0,
         to: 3,
@@ -72,7 +72,7 @@ export const permissions =
       ben.sends(note.addComment, { body: "Drink" }),
       ada.lacks(button("Delete", note)),
       ada.sends(note.deleteComment, { id: 1 }).refused("handler"),
-      cam.sends(note.setResolved, { id: 1, resolved: true }).refused("policy"),
+      cam.sends(note.setResolved, { id: 1, resolved: true }).refused("role"),
       ada.sends(note.replyToComment, { id: 1, body: " " }).refused("handler"),
       ada.presses(button("Reply", note)),
       ada.fills(field("Reply", note), " Green "),

@@ -70,7 +70,7 @@ export const duplicates =
       ben.presses(button("Remove 1: tea")),
       ada.sends(list.updateItem, { value: "stale" }).refused("handler"),
       cam.sends(list.addItem, { detail: { message: "cake" } }).refused(
-        "policy",
+        "role",
       ),
       cam.sees(list.items, [{ text: "green tea" }, { text: "coffee" }]),
     ];
