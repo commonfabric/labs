@@ -400,6 +400,8 @@ const act =",
             committed(&app.fire(0, click("Act")).await);
             assert_eq!(texts(app.view(0), "p"), [count, "none, none"]);
             assert_eq!(shown(&app), "none", "{count}");
+            // The new connection was never sent the note that the tab names.
+            app.reconnect(0).await;
         }
         app.shutdown().await;
     }
@@ -408,7 +410,7 @@ const act =",
 /// A modified page puts the note of another person into its line. Neither the
 /// session nor its person was ever sent that note. The handler finds no note, as
 /// if it was removed, so it can store no reference to it, and the answer does not
-/// say whether there is such a note.
+/// say whether there is such a note, or was one.
 #[tokio::test]
 async fn a_stated_line_names_no_note_of_another_person() {
     let act = "const note = s.lines.at(0)?.note; \
@@ -473,27 +475,45 @@ const act =",
             assert_eq!(texts(app.view(0), "p"), ["0", shown]);
         }
 
-        // The first of these answers changes what the page shows.
+        // The page names in turn a note of somebody else and one that never
+        // existed, so that every press names another note than the one before. The
+        // first of these answers changes what the page shows. The other person
+        // removes the note before the fifth press.
         let mut answers = vec![];
-        for removed in [false, false, false, true] {
-            if removed {
+        let never = [7; 32];
+        for (step, named) in [theirs, never, theirs, never, theirs, never]
+            .iter()
+            .enumerate()
+        {
+            if step == 4 {
                 committed(&app.fire(1, click("Forget")).await);
             }
             let mut press = app.submit(0, click("Act"));
             let values = &mut press.event.as_mut().unwrap().session_values;
             let end = values.len() - 32;
-            values[end..].copy_from_slice(&theirs);
+            values[end..].copy_from_slice(named);
             let settled = app.settle(press).await;
             committed(&settled);
             assert_eq!(texts(app.view(1), "p"), ["0", "no note"]);
             assert_eq!(texts(app.view(0), "em"), ["none"]);
             let answer = settled.answer.unwrap();
-            let deltas = answer.deltas.into_iter().map(|delta| delta.delta);
+            // An answer may repeat the identifier that the press named.
+            let deltas = answer.deltas.into_iter().map(|delta| {
+                let mut delta = delta.delta;
+                while let Some(at) = delta.windows(32).position(|bytes| bytes == named) {
+                    delta[at..at + 32].fill(0);
+                }
+                delta
+            });
             let deltas: Vec<Vec<u8>> = deltas.collect();
-            answers.push((settled.outcome, answer.dictionaries, deltas));
+            // The table has a count, the number of the page, two revisions and the
+            // time in seconds, which can pass between two presses.
+            let mut dictionaries = answer.dictionaries;
+            dictionaries.identifiers[24..32].fill(0);
+            answers.push((settled.outcome, dictionaries, deltas));
         }
-        // Every press raises the revisions of the rows that it writes. The one
-        // after the removal changes no other byte.
+        // Every press raises the revisions of the rows that it writes. No other
+        // byte differs between these answers.
         let steps = answers[1..].windows(2).map(|pair| {
             let [before, after] = pair else {
                 unreachable!()
@@ -507,7 +527,7 @@ const act =",
                 .collect::<Vec<_>>()
         });
         let steps = steps.collect::<Vec<_>>();
-        assert_eq!(steps[0], steps[1]);
+        assert!(steps.windows(2).all(|pair| pair[0] == pair[1]), "{steps:?}");
 
         let own = format!("{}/PerUser", compiled.root);
         let rows = app.stored_rows(&compiled, &own).await;
