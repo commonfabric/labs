@@ -64,6 +64,8 @@ function interruptedLeave() {
     silent: false,
     /** Whether the page goes away before the answer to a leave arrives. */
     losesAnswer: false,
+    /** Runs before the space answers a leave. */
+    onLeave: undefined as (() => Promise<unknown>) | undefined,
     /** Runs while the verb that a control names for its result is at work. */
     onTold: undefined as (() => Promise<unknown>) | undefined,
     spaces: [
@@ -126,7 +128,7 @@ function interruptedLeave() {
     }),
     event: (handler: number, _args: unknown, id: string) => ({ handler, id }),
     async invoke({ handler, id }: { handler: number; id: string }) {
-      if (handler === told) await state.onTold?.();
+      await (handler === told ? state.onTold : state.onLeave)?.();
       return await once(id, () => {
         if (handler === told) {
           state.log.push(state.entry ? "told as a member" : "told too late");
@@ -525,6 +527,54 @@ describe("resumeInterrupted()", () => {
       expect(state).toMatchObject({ spaces: listed, runs: [], acts: [] });
     });
   }
+
+  it("does not leave later when the person dismisses a leave that waits for its refusal", async () => {
+    using page = interruptedLeave();
+    const { state } = page;
+    await page.begin();
+    state.refuses = true;
+    expect(await page.open()).toEqual([notice]);
+
+    // The space repeats its refusal, and would admit a new request.
+    state.refuses = false;
+    state.onLeave = async () => {
+      state.onLeave = undefined;
+      expect(await page.press("Dismiss")).toBe(0);
+    };
+    await expect(page.press("Finish leaving")).rejects.toThrow();
+    expect(state).toMatchObject({ spaces: listed, runs: [], acts: [] });
+
+    expect(await page.open()).toEqual([]);
+    expect(state.log).toEqual([]);
+    expect(state).toMatchObject({ entry: membership, spaces: listed });
+  });
+
+  it("does not end a new Leave that begins while an old dismissal goes on", async () => {
+    using page = interruptedLeave();
+    const { state, home } = page;
+    await page.begin();
+    state.reachable = false;
+    await page.open();
+    state.stopsAt = "remove";
+    await expect(page.press("Dismiss")).rejects.toThrow();
+    state.stopsAt = "";
+
+    const next = "0a".repeat(32);
+    const { pendingSpaceActs } = home;
+    let reads = 0;
+    home.pendingSpaceActs = async () => {
+      const acts = await pendingSpaceActs();
+      // The first read looks for notices, and the second one is of this leave.
+      if (++reads === 2) {
+        await endDismissal(home, { did, membership });
+        state.acts.push({ runId: next, proposal });
+      }
+      return acts;
+    };
+    await page.open();
+    expect(state.acts).toMatchObject([{ runId: next }]);
+    expect(await home.receipts(next)).toEqual(new Set());
+  });
 
   it("does not take a new Leave for one that was dismissed before", async () => {
     using page = interruptedLeave();

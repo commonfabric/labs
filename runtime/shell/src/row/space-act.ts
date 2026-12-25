@@ -34,7 +34,6 @@ import { writeValue } from "../../../client/src/protocol/outcome.ts";
 import { action, element } from "./controls.ts";
 import type { PersonalDirectory } from "./directory.ts";
 import {
-  beginLeave,
   endLeave,
   joinRowSpace,
   leaveRowSpace,
@@ -965,14 +964,17 @@ const isDismissed = (acts: Awaited<ReturnType<typeof sameLeaves>>) =>
  *
  * The space may never answer, so the person counts as a member until it does.
  * `asked` settles when Home's list agrees with the answer, or without one.
+ *
+ * @param found The actions that this ends, if the caller has read them.
  */
 async function dismissLeave(
   connect: Connect,
   home: PersonalDirectory,
   given: Given,
+  found?: Awaited<ReturnType<typeof sameLeaves>>,
 ) {
   const { did, membership: membershipId } = given;
-  const acts = await sameLeaves(home, given);
+  const acts = found ?? await sameLeaves(home, given);
   for (const { run } of acts) {
     await run.once(dismissal, () => Promise.resolve());
   }
@@ -1015,7 +1017,8 @@ async function finishLeave(
   const { did, membership } = change;
   const acts = await sameLeaves(home, change);
   if (!pressed && isDismissed(acts)) {
-    return { rest: (await dismissLeave(connect, home, change)).asked };
+    const { asked } = await dismissLeave(connect, home, change, acts);
+    return { rest: asked };
   }
   const space = await askSpace(connect, home, did);
   const { instance, target } = space;
@@ -1050,9 +1053,8 @@ async function finishLeave(
       if (!again || outcome.kind !== "refused") {
         throw new Error("Leave unconfirmed (" + outcome.kind + ")");
       }
-      const next = await beginLeave(home, leaving) ??
-        { id: crypto.getRandomValues(new Uint8Array(32)).toHex() };
-      event = stepId(next, "leave");
+      // Home gets no new run, which would outlast a dismissal meanwhile.
+      event = crypto.getRandomValues(new Uint8Array(32)).toHex();
       again = false;
     }
   }
