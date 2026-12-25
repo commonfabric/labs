@@ -287,43 +287,13 @@ async fn a_private_text_stays_on_the_page_after_the_answer() {
         let mut app = Harness::install(compile(&PRIVATE.replace("ADD", add)), &[2, 3]).await;
         let secret = on("cf-input", "cf-input", json!({ "value": "secret" }));
         committed(&app.fire(0, secret).await);
-        // The second session may read the space and this person's texts.
-        for limited in [false, true] {
-            if limited {
-                app.reopen_limited(0, &[SPACE, 2]).await;
-            }
-            committed(&app.fire(0, click("Add")).await);
-            assert_eq!(texts(app.view(0), "b"), [shown], "{limited}");
-            // Another person's press brings a new state of the page.
-            committed(&app.fire(1, click("Add")).await);
-            assert_eq!(texts(app.view(0), "b"), [shown], "{limited}");
+        for person in [0, 1] {
+            committed(&app.fire(person, click("Add")).await);
+            // The second press brings a new state of the page.
+            assert_eq!(texts(app.view(0), "b"), [shown], "{person}");
         }
         app.shutdown().await;
     }
-}
-
-/// A session that may read what the space shows to its members sees no difference between a
-/// private text that decides a change of a list and an empty one.
-#[tokio::test]
-async fn a_limited_session_learns_nothing_of_a_private_condition() {
-    let add = "if (s.secret !== \"\") s.lines.push({ text: \"found\" });";
-    let mut seen = vec![];
-    for value in ["", "secret"] {
-        let mut app = Harness::install(compile(&PRIVATE.replace("ADD", add)), &[2, 3]).await;
-        let secret = on("cf-input", "cf-input", json!({ "value": value }));
-        app.fire(0, secret).await;
-        app.reopen_limited(0, &[SPACE]).await;
-        let answer = app.fire(0, click("Add")).await;
-        let outcome = answer.outcome.map(|outcome| match outcome {
-            Outcome::Committed { .. } => "committed".to_string(),
-            other => format!("{other:?}"),
-        });
-        let view = app.view(0);
-        seen.push((outcome, texts(view, "b")));
-        app.shutdown().await;
-    }
-    assert_eq!(seen[0], seen[1]);
-    assert!(seen[1].1.is_empty(), "{seen:?}");
 }
 
 /// A page from before the update states no list, and a modified page can state

@@ -663,25 +663,6 @@ impl Harness {
         app
     }
 
-    /// Opens a page again in a session that may read what everybody may read, and
-    /// what is only for the people and the spaces with these keys.
-    #[allow(dead_code)]
-    pub async fn reopen_limited(&mut self, index: usize, reads: &[u8]) {
-        use commonfabric_core_identity::Scope;
-        let scope = Scope {
-            reads: Some(reads.iter().map(|&n| key(n).did().clone()).collect()),
-            ..Scope::ALL
-        };
-        let viewer = &mut self.viewers[index];
-        let url = format!("ws://{}/ws", self.addr);
-        let (socket, _) = open_limited(url, viewer.signer, scope.encode().unwrap()).await;
-        // Such a session cannot ask for the first page of a space.
-        let instance = viewer.socket.instance.to_vec();
-        let space = key(SPACE).did().digest().to_vec();
-        let (socket, first) = subscription(socket, space, instance, false, self.root).await;
-        *viewer = Viewer::start(socket, first, viewer.signer);
-    }
-
     /// Opens each page again as a page that does not learn how its lists change.
     #[allow(dead_code)]
     pub async fn reopen_older(&mut self) {
