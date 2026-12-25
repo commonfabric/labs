@@ -156,15 +156,16 @@ smallest form of the new drawing is measured with 50 and with 1,000 rows. If a
 press takes longer than 16 ms at 1,000 rows, this design changes or the bound of
 step 1 is lower.
 
-**Which new row is which.** Today a predicted row is matched with the server's
-row by the statement that created both and by their order there (CLIENT-46). In
-a loop this can be the wrong row. For example, a handler copies all open items.
-The page knows of B, and the server also has A, so the page takes its B for the
-server's A. A press on B before the answer is refused and reaches no other row,
-which has tests. But the element of B then becomes that of A, with the focus and
-the text that somebody typed there. So the values that the page predicted are
-compared with those of the confirmed row before the element is kept. This part
-comes first, on its own.
+**Which new row is which.** A predicted row is matched with the server's row by
+the statement that created both and by their order there (CLIENT-46). In a loop
+this can be the wrong row. For example, a handler copies all open items. The
+page knows of B, and the server also has A, so the page would take its B for the
+server's A. Until this step a page shows no such row before the answer, so
+nothing is mixed up. A press on B before the answer is refused and reaches no
+other row, which has tests. Once the page shows B, its element would become that
+of A, with the focus and the text that somebody typed there. So the values that
+the page predicted are compared with those of the confirmed row before the
+element is kept. This is part of this step and must not follow later.
 
 **A view that the server evaluates** and that has no incremental form, such as a
 search, keeps its confirmed rows until the answer (CLIENT-49).
