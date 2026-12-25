@@ -1333,6 +1333,35 @@ fn validate_target(
     Ok(target.hash)
 }
 
+/// Labels each reference to an instance that only some people may know of with the
+/// label of the instance's existence. The sender's argument does not say it, and a
+/// handler could store the reference where others can read it.
+pub(super) fn observe_instances(
+    value: &mut commonfabric_core_exec::Datum,
+    protected: &BTreeMap<Id, commonfabric_core_kernel::TimedLabel>,
+    labels: &mut commonfabric_core_kernel::LabelDictionary,
+) -> Option<()> {
+    use commonfabric_core_exec::{Reference, Value as V};
+    if let V::Reference(Reference::Handle(id)) = &*value.value {
+        if let Some(existence) = protected.get(id) {
+            value.label = labels.observe(&value.label, existence).ok()?;
+        }
+        return Some(());
+    }
+    let mut child =
+        |item: &mut commonfabric_core_exec::Datum| observe_instances(item, protected, labels);
+    match std::rc::Rc::make_mut(&mut value.value) {
+        V::Record(items) => items.values_mut().try_for_each(child),
+        V::Array(items) | V::Set(items) => items.iter_mut().try_for_each(child),
+        V::Map(entries) => entries.iter_mut().try_for_each(|(k, v)| {
+            child(k)?;
+            child(v)
+        }),
+        V::Some(item) | V::Union { payload: item, .. } => child(item),
+        _ => Some(()),
+    }
+}
+
 /// Replaces qualified wire addresses with their storage handles. Only
 /// declared instance slots can introduce a handle into a verb.
 pub(super) fn instance_arguments(
