@@ -17266,7 +17266,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     /// The rows that each verb of `verbs` loads in a list of 20 and of 200 other
     /// rows. The verbs `fill` and `add` push the others and the last row. Each of
     /// `verbs` then writes the text beside it. The list has a field `field`.
-    async fn rows_of_lookups<const N: usize>(
+    async fn rows_of_verbs<const N: usize>(
         code: &str,
         field: &str,
         verbs: [(&str, &str); N],
@@ -17321,7 +17321,7 @@ export const Issues=pattern((s:PatternState<State>)=>({fill:fill(s),add:add(s),b
             ("byTitle", "title open"),
             ("byStart", "start open"),
         ];
-        let [small, large] = rows_of_lookups(code, "closed", verbs).await?;
+        let [small, large] = rows_of_verbs(code, "closed", verbs).await?;
         if !crate::exec_core::cursor::check_loads() {
             assert_eq!(small[..3], large[..3]);
             assert!(small[..3].iter().all(|&rows| rows < 20), "{small:?}");
@@ -17363,7 +17363,40 @@ export const Visits=pattern((s:PatternState<State>)=>({fill:fill(s),add:add(s),r
             ("move", "moved"),
             ("again", "work late 3 c home"),
         ];
-        let [small, large] = rows_of_lookups(code, "tags", verbs).await?;
+        let [small, large] = rows_of_verbs(code, "tags", verbs).await?;
+        if !crate::exec_core::cursor::check_loads() {
+            assert_eq!(small, large);
+            assert!(small.iter().all(|&rows| rows < 20), "{small:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_event_that_creates_an_instance_loads_only_what_it_reads() -> HostResult<()> {
+        let code = r#"
+import {pattern,handler,UI,type InstanceRef,type PatternState,type Default,type PerSpace} from "@commonfabric/pattern-language";
+const like=handler<void,{likes:Default<number,0>}>((_,s)=>{s.likes=s.likes+1;});
+const Card=pattern((s:PatternState<{label:string; likes:Default<number,0>}>)=>({like:like(s),label:s.label,likes:s.likes,[UI]:<b>{s.likes}</b>}));
+type CardRef=InstanceRef<{label:string; likes:number}>;
+interface State {
+    names:Default<{name:string}[],[]>; cards:Default<{title:string; card:CardRef}[],[]>;
+    label:PerSpace<Default<string,"a label">>; seen:PerSpace<Default<string,"">>;
+}
+const fill=handler<void,State>((_,s)=>{s.names.push({name:"copy"});});
+const add=handler<void,State>((_,s)=>{s.names.push({name:"one"});});
+const create=handler<void,State>((_,s)=>{const card:CardRef=Card({label:s.label}); s.cards.push({title:"A card",card}); s.seen="created";});
+const named=handler<void,State>((_,s)=>{
+    const found=s.names.find((n)=>n.name==="one");
+    if (found) {const card:CardRef=Card({label:found.name}); s.cards.push({title:found.name,card}); s.seen=`created ${found.name}`;}
+});
+const count=handler<void,State>((_,s)=>{s.seen=`${s.cards.map((c)=>c.title).join(" ")}`;});
+export const Cards=pattern((s:PatternState<State>)=>({fill:fill(s),add:add(s),create:create(s),named:named(s),count:count(s)}));"#;
+        let verbs = [
+            ("create", "created"),
+            ("named", "created one"),
+            ("count", "A card one"),
+        ];
+        let [small, large] = rows_of_verbs(code, "name", verbs).await?;
         if !crate::exec_core::cursor::check_loads() {
             assert_eq!(small, large);
             assert!(small.iter().all(|&rows| rows < 20), "{small:?}");

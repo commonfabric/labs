@@ -172,15 +172,16 @@ fn a_sent_event_can_read_other_relations() {
 }
 
 #[test]
-fn creating_an_instance_can_read_other_relations() {
+fn creating_an_instance_reads_no_other_relation() {
     let mut plan = fixture();
+    let before = verb(&plan).unwrap().relations;
     plan.handlers
         .get_mut(&HANDLER)
         .unwrap()
         .effects
         .creates_instances
         .insert(SubPlanUseId(0));
-    assert!(verb(&plan).is_none());
+    assert_eq!(verb(&plan).unwrap().relations, before);
 }
 
 #[test]
