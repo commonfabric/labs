@@ -1,0 +1,50 @@
+# Probes for #11166 what an open page shows when the space of a value closes. This file is on a branch of its own and is not for main.
+name: Open page keeps its values 5
+
+on:
+  push:
+    branches: [claude/measure-browser-start]
+    paths: [.github/workflows/open-page-keeps-5.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: keeps 5 ${{ matrix.version.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        version:
+          - { name: tests, ref: 3ede7d18fb25f4421e4cc3067ccf57262b2cee7c }
+          - { name: lints, ref: 3ede7d18fb25f4421e4cc3067ccf57262b2cee7c }
+          - { name: before, ref: c8eed0bc03827bd9154af28d8fd35ca1783dd1bc }
+    steps:
+      - name: 📥 Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.version.ref }}
+          persist-credentials: false
+      - name: ♻️ Restore the runtime's Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: runtime/core
+          shared-key: lanes
+          cache-bin: "false"
+          save-if: "false"
+      - name: 🦕 Set up Deno
+        uses: ./.github/actions/deno-setup
+      - name: 🧪 Probe
+        working-directory: runtime/core
+        run: |
+          case "${{ matrix.version.name }}" in
+            tests)
+              cargo test --locked -p commonfabric-core-exec --lib -- client
+              cargo test --no-fail-fast --locked -p commonfabric-core-server --lib --test places --test peer_protocol --test space_admin_wire ;;
+            lints)
+              rustup component add clippy
+              cargo clippy --locked -p commonfabric-core-exec -p commonfabric-core-server --all-targets -- -D warnings ;;
+            before) cargo test --locked -p commonfabric-core-server --lib -- an_open_page_keeps ;;
+          esac
