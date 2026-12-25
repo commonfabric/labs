@@ -227,6 +227,38 @@ fn mutation(
     assert_rejection(verify_plan(&changed).unwrap_err(), expected);
 }
 
+/// The runtime fills in the declared default of a field that a new row's
+/// record leaves out. Nothing else can use such a record.
+#[test]
+fn a_new_row_can_leave_out_a_field_with_a_default() {
+    let mut plan = fixture();
+    let creation = |record| {
+        instruction(
+            Some(ROW_REF),
+            Operation::RowCreate {
+                relation: RELATION,
+                site: SITE,
+                record,
+            },
+        )
+    };
+    plan.functions[0].effects.creates.insert(RELATION);
+    plan.handlers.get_mut(&HANDLE).unwrap().effects = plan.functions[0].effects.clone();
+    plan.functions[0].body.instructions = vec![
+        instruction(Some(ROW), Operation::RecordNew { fields: vec![] }),
+        creation(ValueId(3)),
+    ];
+    mutation(&plan, OperandType, |plan| {
+        let relation = plan.relations.get_mut(&RELATION).unwrap();
+        relation.fields.get_mut(&FIELD).unwrap().default = None;
+    });
+    mutation(&plan, OperandType, |plan| {
+        let instructions = &mut plan.functions[0].body.instructions;
+        instructions[1] = instruction(Some(ROW), Operation::Copy { value: ValueId(3) });
+        instructions.push(creation(ValueId(4)));
+    });
+}
+
 #[test]
 fn t_share_13_rejects_ambiguous_or_missing_role_targets() {
     let mut plan = fixture();

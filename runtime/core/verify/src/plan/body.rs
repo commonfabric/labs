@@ -30,6 +30,10 @@ enum Tag {
     Case(u32),
     Index(u32),
     IsSome(ValueId),
+
+    /// A new row's record without some fields that have a default. Only the
+    /// creation of a row can use it, because that fills in the defaults.
+    Partial,
 }
 
 impl Value {
@@ -340,6 +344,7 @@ impl<'p> Body<'_, 'p> {
                         _ => Tag::Unknown,
                     }
                 }
+                Operation::RecordNew { ref fields } if check.partial(ty, fields) => Tag::Partial,
                 Operation::OptionalSome { .. } => Tag::Case(1),
                 Operation::OptionalNone => Tag::Case(0),
                 Operation::UnionNew { tag, .. } => Tag::Case(tag),
@@ -656,7 +661,9 @@ impl<'p> InstructionCheck<'_, '_, 'p> {
     }
 
     fn value(&self, id: ValueId) -> Check<&Value> {
-        self.slot(id).ok_or(UndefinedValue(id))
+        let value = self.slot(id).ok_or(UndefinedValue(id))?;
+        require(value.tag != Tag::Partial, OperandType)?;
+        Ok(value)
     }
 
     fn ty(&self, id: ValueId) -> Check<&'p TypeDef> {
