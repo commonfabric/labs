@@ -95,7 +95,7 @@ fn painted(plan: &ExecutablePlan, first: &First) -> Core {
     let checked = release.first(first, &[], &[], true).unwrap();
     let mut core = Core::default();
     core.deliver(&encode_first(&checked).unwrap());
-    core.tick(&call(&[&1f64.to_le_bytes()]));
+    core.tick(&call(&[&1f64.to_le_bytes(), &[0; 4]]));
     core
 }
 

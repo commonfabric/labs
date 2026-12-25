@@ -946,6 +946,45 @@ describe("Renderer", () => {
       }
     });
 
+    it("tells apart the places of a page by their template and row", () => {
+      const { renderer } = fixture();
+      const screen = template({
+        kind: "Fragment",
+        children: [
+          listNode,
+          listNode,
+          { kind: "Region", selector: 0, arms: new Map([[0, 2]]) },
+          { kind: "MemberView", member: 3, interface: 0, view: 0 },
+        ],
+      });
+      renderer.registerTemplate(key(1), screen);
+      renderer.registerTemplate(key(2), template(element("i")));
+      const places = (changes: Change[], refs: InstanceRef[]) => {
+        expect(renderer.apply(changes)).toEqual([]);
+        const found = refs.map((ref) => renderer.place(ref));
+        renderer.apply([{ kind: "Unmount", instance: 1 }]);
+        return found;
+      };
+      const rows = (first: string, second: string): Change[] => [
+        mount(1, 1),
+        ...insert({ instance: 1, list: 0 }, 2, first),
+        ...insert({ instance: 1, list: 1 }, 3, second),
+        { kind: "SetRegion", instance: 1, region: 0, arm: 0 },
+      ];
+      const region = { instance: 1, region: 0 };
+      const refs = [1, 2, 3, region];
+      const before = places(rows("a", "a"), refs);
+      expect(new Set(before).size).toBe(4);
+      const after = places(rows("a", "b"), refs);
+      expect(after.map((place, i) => place === before[i])).toEqual([
+        true,
+        true,
+        false,
+        true,
+      ]);
+      expect(renderer.place(2)).toBeUndefined();
+    });
+
     it("binds each editor to the painted template that contains it", () => {
       const bound: [InstanceRef, number, number, boolean][] = [];
       const { renderer } = fixture({

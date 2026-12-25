@@ -62,6 +62,7 @@ import {
   DeviceHandshakeInterrupted,
   DeviceIdentity,
   DirectoryBusy,
+  drawingFor,
   exchangeGenesis,
   guestChannel,
   hostChannel,
@@ -372,6 +373,9 @@ describe("Compiled-row shell", () => {
     expect(refusalMessage({ class: "handler", detail: "Choose a room" })).toBe(
       "Choose a room",
     );
+    expect(refusalMessage({ class: "evidence" })).toBe(
+      "The page changed before this action arrived. Check the page and try again.",
+    );
     expect(refusalMessage({ class: "policy" })).toBe(
       "This action is not allowed by the space’s policy.",
     );
@@ -441,6 +445,14 @@ describe("Compiled-row shell", () => {
       ],
     };
     expect(interfaceView(page, api)?.view).toBe(5);
+    // The page draws the server's changes before its worker is ready.
+    const drawn = interfaceView(page, api)!;
+    expect(drawn.includeChanges).toBe(true);
+    expect(drawingFor(drawn, ["first-view", "first-drawing"])).toEqual(drawn);
+    const plain = { ...drawn, includeChanges: false };
+    expect(drawingFor(drawn, ["first-view"])).toEqual(plain);
+    expect(drawingFor(drawn)).toEqual(plain);
+    expect(drawingFor(plain, ["first-drawing"])).toEqual(plain);
     const wrapped: Described = {
       ...api,
       delegated: true,
@@ -846,38 +858,53 @@ describe("Compiled-row shell", () => {
     expect(went).toEqual([]);
   });
 
-  it("asks the device for one delegation, with the proof and its challenge", async () => {
+  it("asks the device for one delegation and hides why it fails", async () => {
+    const statement = { payload: Uint8Array.of(7) };
     const asked: unknown[] = [];
-    const statement = new Uint8Array([9]);
-    const device = {
-      delegate(proof: unknown) {
-        asked.push(proof);
-        return Promise.resolve(statement);
-      },
-    } as unknown as DeviceIdentity;
-    const origin = "https://host.invalid";
-    const port = hostChannel(origin, {
+    let fails = false;
+    const bindings = {
       navigate() {},
-      device,
-      prompt: () => Promise.reject(new Error("no prompt")),
-      record: () => Promise.resolve(),
+      device: {
+        delegate(...input: unknown[]) {
+          asked.push(input);
+          return fails
+            ? Promise.reject(new Error("sensitive diagnostics"))
+            : Promise.resolve(statement);
+        },
+      } as unknown as DeviceIdentity,
+      prompt: () => Promise.reject(new Error("Unexpected prompt")),
+      record: () => Promise.reject(new Error("Unexpected record")),
       lifetimeMs: 1000n,
-    });
-    const proof = {
-      space: "did:key:z6MkSpace",
-      key: new Uint8Array([1]),
-      signature: new Uint8Array([2]),
     };
-    const message = { kind: "delegate", ...proof };
-    expect(await port.receive(message)).toEqual({
+    const request = {
+      kind: "delegate",
+      space: "did:key:z6MkSpace",
+      key: Uint8Array.of(1),
+      signature: Uint8Array.of(2),
+    };
+    const { kind: _, ...input } = request;
+    const port = hostChannel("https://host.invalid", bindings);
+    expect(await port.receive(request)).toEqual({
       kind: "delegation",
       statement,
     });
-    const { challenge } = port;
-    expect(asked).toEqual([{ origin, challenge, ...proof, lifetimeMs: 1000n }]);
-    // The challenge is used, so the same proof does not count again.
-    expect(await port.receive(message)).toEqual({ kind: "refused" });
+    expect(asked).toEqual([[
+      {
+        ...input,
+        origin: "https://host.invalid",
+        challenge: port.challenge,
+        lifetimeMs: 1000n,
+      },
+      bindings.prompt,
+      bindings.record,
+    ]]);
+    expect(await port.receive(request)).toEqual({ kind: "refused" });
     expect(asked).toHaveLength(1);
+
+    fails = true;
+    const other = hostChannel("https://host.invalid", bindings);
+    expect(await other.receive(request)).toEqual({ kind: "refused" });
+    expect(asked).toHaveLength(2);
   });
 
   it("locates a guest holder on the page's origin only where one is named", () => {

@@ -381,7 +381,12 @@ export interface RendererOptions {
   ) => ((event: RenderEvent) => void) | undefined;
   readonly guests?: GuestSession;
   readonly onGuest?: SubmitGuest;
-  readonly onEvent?: (event: RenderEvent) => void;
+
+  /**
+   * Receives an event. An event that the page made without a person has
+   * `current`, which says whether the element that made it is still shown.
+   */
+  readonly onEvent?: (event: RenderEvent, current?: () => boolean) => void;
   readonly onUnavailable?: (
     change: Extract<Change, { kind: "SlotError" }>,
   ) => void;
@@ -538,6 +543,18 @@ export class Renderer {
     return issues;
   }
 
+  /** Removes all views and their templates, so that others can take their place. */
+  clear(): void {
+    this.#assertOpen();
+    if (this.#applying) {
+      throw new Error("Cannot clear the renderer during a batch");
+    }
+    // The controls of these signs are removed with the views.
+    this.#pendingSigns.clear();
+    for (const root of this.#roots) this.#unmount(root);
+    this.#templates.clear();
+  }
+
   /** Releases mounted content, event registrations, and template blueprints. */
   dispose(): void {
     if (this.#disposed) return;
@@ -644,6 +661,28 @@ export class Renderer {
   #instance(ref: InstanceRef): Mounted | undefined {
     if (typeof ref === "number") return this.#instances.get(ref);
     return this.#instance(ref.instance)?.regions[ref.region]?.child;
+  }
+
+  /**
+   * Names the template of an instance and the rows that this template and the
+   * ones around it show. Returns nothing if the page does not show the instance
+   * or if it is in an embedded view, whose instance the page does not know.
+   */
+  place(ref: InstanceRef): string | undefined {
+    const parts: string[] = [];
+    let mounted = this.#instance(ref);
+    if (!mounted) return;
+    for (; mounted; mounted = mounted.owner) {
+      const { templateKey: key, owner, slot, list, item } = mounted;
+      if (slot?.kind === "slot") return;
+      const part = slot
+        ? owner!.regions.indexOf(slot)
+        : list
+        ? owner!.lists.indexOf(list)
+        : "";
+      parts.push(`${key.planHash} ${key.templateId} ${part} ${item?.key}`);
+    }
+    return parts.join("\n");
   }
 
   #list(ref: ListRef): List | undefined {
@@ -817,14 +856,16 @@ export class Renderer {
           (value) =>
             // An event cannot be sent while a delivery is being applied.
             queueMicrotask(() => {
-              if (this.#disposed || !this.#root.contains(element)) return;
+              const current = () =>
+                !this.#disposed && this.#root.contains(element);
+              if (!current()) return;
               this.#options.onEvent?.({
                 instance,
                 bindingIndex: change,
                 eventType,
                 handles: inputs(handles, value),
                 payload: inputs(payload, value),
-              });
+              }, current);
             }),
         ),
       );
