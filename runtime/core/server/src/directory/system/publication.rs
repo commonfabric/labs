@@ -81,14 +81,16 @@ fn publish_patterns(
         signature: vec![],
     };
     genesis.sign(key)?;
+    let dir = &directory.shared;
+    // One turn for everything, because the sweep for idle spaces can take the
+    // space as soon as its turn ends.
+    let mut turn = dir.available(id).map_err(|_| "Publication space busy")?;
     if !matches!(
-        directory.create(session.principal, &genesis)?,
+        dir.create_in_turn(session.principal, &genesis, &mut turn, Vec::new())?,
         CreateResult::Created { .. }
     ) {
         return Err("Cannot open the deployment publication space".into());
     }
-    let dir = &directory.shared;
-    let mut turn = dir.available(id).map_err(|_| "Publication space busy")?;
     turn.slot.wake(dir, id)?;
     let live = turn.slot.live.as_mut().ok_or("Missing publication space")?;
     let mut refused = BTreeMap::new();
@@ -186,6 +188,7 @@ fn publish_patterns(
         dir.policy.supplied.load(&live.core, session.principal)?;
     }
     checkpoint(&dir.space_root(id), id, live.core.store())?;
+    turn.finish_permit()?;
     drop(turn);
     directory.park_idle(std::time::Duration::ZERO)?;
     Ok(refused)
