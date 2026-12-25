@@ -2003,6 +2003,11 @@ for each text instead: `{texts.map((text) => <Quote text={text} />)}`. Each one
 then decides about its own text. A text that the view computes, such as
 `text.trim()`, has no author, so nothing is shown for it.
 
+For a list of stored rows, require the claim on a field of the `interface`, as
+in `interface Item { text: RequiresIntegrity<string, Reviewed> }`. If a text in
+one row does not have the claim, a view that shows these texts is refused as a
+whole, also with `listWithSkip`.
+
 The compiler [checks handler flows](../../specs/compiled-row-runtime/03-compiler-and-plan.md#static-flow-checking)
 by default. If the compiler can establish that a write fails on every path
 to it, it reports a `D18` error. A refusal on some paths can produce a

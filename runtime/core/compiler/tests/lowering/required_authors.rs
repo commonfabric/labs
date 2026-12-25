@@ -18,7 +18,8 @@ type Subject = readonly [{{ kind: "represents-principal"; subject: CurrentPrinci
 type Review = readonly [{{ type: "https://commonfabric.org/cfc/atom/PolicyCertified"; policy: "review" }}];
 type Own<T> = AuthoredByCurrentUser<WriteAuthorizedBy<T, typeof write>>;
 const Part = pattern((s: PatternState<{{ given: {input} }}>) => ({{ [UI]: <p>{{s.given.length}}</p> }}));
-type State = {{ text: Own<Default<string, "">>; texts: Own<Default<string[], []>>; open: Default<boolean, false> }};
+interface Item {{ text: RequiresIntegrity<string, Author>; open: boolean }}
+type State = {{ items: Default<Item[], []>; text: Own<Default<string, "">>; texts: Own<Default<string[], []>>; open: Default<boolean, false> }};
 const write = handler<{{ text: string }}, Pick<State, "text" | "texts">>(({{ text }}, s) => {{ s.text = text; s.texts = [text]; }});
 export default pattern((s: PatternState<State>) => {{ {statements} return {{ write: write(s), [UI]: <main>{given}</main> }}; }});"#
     ))
@@ -59,7 +60,7 @@ fn a_view_cannot_pass_a_list_that_it_makes_where_an_author_is_required() {
                 error.message.contains("`given` requires integrity"),
                 "{error:?}"
             );
-            assert_eq!(error.line, 10, "{error:?}");
+            assert_eq!(error.line, 11, "{error:?}");
         }
     }
 }
@@ -136,4 +137,28 @@ fn a_view_can_pass_a_stored_list_and_a_single_value() {
 fn a_view_can_pass_a_list_that_it_makes_where_a_certificate_is_required() {
     let input = "RequiresIntegrity<string[], Review>";
     linked(&page(input, "<Part given={[s.text]} />"));
+}
+
+/// Each row has its own labels, so a list of rows is no value with one author.
+/// An input cannot require integrity of whole rows, and a view cannot pass rows
+/// that it chose. Neither refusal is the one for a list of values.
+#[test]
+fn a_list_of_rows_is_not_refused_as_a_value_without_an_author() {
+    let chosen = [
+        "s.items.filter((item) => item.open)",
+        "s.items.slice(0, 1)",
+        "[{ text: s.text, open: true }]",
+    ];
+    let inputs = [
+        ("RequiresIntegrity<Item, Author>[]", "PLAN-50"),
+        ("RequiresIntegrity<Item[], Author>", "PLAN-50"),
+        ("Item[]", "PLAN-61"),
+    ];
+    for (input, rule) in inputs {
+        for given in chosen {
+            let error = refused(&page(input, &format!("<Part given={{{given}}} />")), rule);
+            assert!(!error.message.contains("requires integrity"), "{error:?}");
+        }
+    }
+    linked(&page("Item[]", "<Part given={s.items} />"));
 }

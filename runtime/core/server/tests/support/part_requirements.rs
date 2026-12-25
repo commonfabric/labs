@@ -245,3 +245,59 @@ async fn a_part_for_each_text_needs_the_integrity_of_its_own_text() {
         assert_eq!(shown, [true, true, false], "{claim}");
     }
 }
+
+/// Each of two people writes a row, and a text requires its viewer as author. The
+/// other person's row withholds the whole view, also where the list permits
+/// `skip` and the page asks for it.
+#[tokio::test]
+async fn a_row_of_another_author_withholds_the_whole_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let writer = SpaceVerb::Grant(person(2), Role::Writer);
+    commit(&mut owner, space, 9, writer).await;
+    let url = format!("ws://{}/ws", server.addr);
+    let mut other = socket::authenticate_url(url.clone(), 2).await;
+    let rows = [
+        "s.items",
+        "s.items.filter(item=>item.open)",
+        "listWithSkip(s.items)",
+        "listWithSkip(s.items).filter(item=>item.open)",
+    ];
+    for (n, rows) in rows.into_iter().enumerate() {
+        let n = 10 * (n as u8 + 1);
+        let source = format!(
+            r#"{SHARED}
+import {{type AllowListingSkip,listWithSkip}} from "@commonfabric/pattern-language";
+interface Item {{text:RequiresIntegrity<AuthoredByCurrentUser<WriteAuthorizedBy<string,typeof write>>,Author>;open:boolean}}
+type State = {{items:AllowListingSkip<Default<Item[],[]>>}};
+const write = handler<{{text:string}},State>(({{text}},s)=>{{s.items.push({{text,open:true}});}});
+export const Page = pattern((s:PatternState<State>)=>({{
+    write:write(s),
+    [UI]:<main><b>page</b>{{{rows}.map(item=><p>{{item.text}}</p>)}}</main>
+}}));
+export default Page;"#
+        );
+        let lock = save_with(&mut owner, space, &source, n, lineage(n)).await;
+        let app = instance(&mut owner, space, &lock, n + 1, &[]).await;
+        call(&mut owner, app, "write", n + 2, text("text", "from one")).await;
+        let (_, shown) = Tab::open(&server, "Page", app, &lock).await;
+        let texts = ["page", "from one"];
+        assert_eq!(
+            texts.map(|text| paints(&shown, text)),
+            [true, true],
+            "{rows}"
+        );
+
+        call(&mut other, app, "write", n + 3, text("text", "from two")).await;
+        for viewer in [1, 2] {
+            let mut socket = socket::authenticate_url(url.clone(), viewer).await;
+            let view = lock.views.active["entry#Page.[UI]"];
+            let reply = open_view(&mut socket, subscription(app.0, app.1, view)).await;
+            assert!(
+                matches!(&reply, ServerMessage::Refusal(refusal) if refusal.reason == Refusal::Refused),
+                "{rows} {viewer}: {reply:?}"
+            );
+        }
+    }
+}
