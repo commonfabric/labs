@@ -1486,7 +1486,7 @@ impl Execution<'_> {
                 {
                     return None;
                 }
-                let reference = reader
+                let mut reference = reader
                     .read(|snapshot| {
                         let plan = |hash| {
                             let bytes = snapshot.plan_bytes(hash)?;
@@ -1498,7 +1498,15 @@ impl Execution<'_> {
                         })
                     })
                     .ok()??;
-                if !reference.readable(admits, policy.time) {
+                let label = reference
+                    .label(&did(&actor.0))
+                    .filter(|_| !reference.expired(policy.time));
+                if root_read {
+                    // Only a wish that reads this field goes without it.
+                    if label.is_none_or(|label| home_only && !clearance.allows(&label)) {
+                        reference.withhold()?;
+                    }
+                } else if !label.is_some_and(|label| admits(&label)) {
                     return None;
                 }
                 dependencies.insert(edge.instance);
@@ -1945,7 +1953,7 @@ impl Execution<'_> {
             )
         } else {
             let mut world = client::materialize(&policy, plan, rows, labels, &classes).ok()?;
-            inputs::apply_references(plan, &references, &mut world, labels)?;
+            inputs::apply_references(plan, &references, &did(&actor.0), &mut world, labels)?;
             world.issue_instance = Some(Id::from_bytes(instance));
             for (relation, id) in grouped_labels {
                 let value = labels
@@ -2113,12 +2121,18 @@ impl Execution<'_> {
                         && auth.covers(&core.space_id())
                         && auth.cap().can_read()
                 });
+                let may_read = |shape: &FactoredLabel| {
+                    let via_person = as_person.as_ref();
+                    direct && clearance.allows(shape)
+                        || via_person.is_some_and(|person| person.allows(shape))
+                };
                 let mut admitted = true;
                 for value in classes.values() {
-                    let shape = labels.resolve(value).ok()?;
-                    let via_person = as_person.as_ref();
-                    admitted &= direct && clearance.allows(shape)
-                        || via_person.is_some_and(|person| person.allows(shape));
+                    admitted &= may_read(labels.resolve(value).ok()?);
+                }
+                for reference in references.values() {
+                    let label = reference.label(&did(&actor.0));
+                    admitted &= label.is_some_and(|label| may_read(&label));
                 }
                 // An event does not run with a value that the session may not read.
                 if !admitted && !skip {

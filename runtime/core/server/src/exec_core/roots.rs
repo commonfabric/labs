@@ -991,7 +991,7 @@ impl wish::Root for Snapshot {
             && let Some(directory) = &reader.selection.directory
         {
             directory
-                .apply_references(&self.plan(), &mut world, labels)
+                .apply_references(&self.plan(), reader.principal, &mut world, labels)
                 .map_err(|_| Refusal::Refused)?;
         }
         Ok(world)
@@ -1021,7 +1021,8 @@ impl Roots {
         })
     }
 
-    fn reader(&self, actor: ActingSession) -> Option<PrincipalId> {
+    /// The person whom the session reads for, if the person may read the space.
+    pub(super) fn reader(&self, actor: ActingSession) -> Option<PrincipalId> {
         let person = self.sessions.get(&actor.id)?.reader(&self.space)?;
         let auth = self.sessions.get(&actor.id)?;
         (role(person, &self.roles)?.can_read() && auth.admits_read_space(&self.roles))
@@ -1620,7 +1621,8 @@ pub(crate) fn check_local_labels(
     )
 }
 
-fn check_local_shapes<'a>(
+/// The same for labels that need no class.
+pub(crate) fn check_local_shapes<'a>(
     auth: &Verified,
     direct: Option<PrincipalId>,
     reader: Option<PrincipalId>,

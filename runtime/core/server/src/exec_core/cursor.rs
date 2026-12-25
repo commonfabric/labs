@@ -634,7 +634,9 @@ pub(crate) fn rule(plan: &ExecutablePlan, rule: RuleId) -> Option<Named> {
 
 /// The relations that the exported `views` and their queries read, with the
 /// markers of the calls that the queries reach. Nothing renders these views,
-/// so no template can reach another call.
+/// so no template can reach another call. The request names whole relations. With
+/// windows, `project_with` would have to withhold their rows one by one, as it does
+/// for the rows of a relation.
 pub(crate) fn exports(plan: &ExecutablePlan, views: &[ViewId]) -> Option<Named> {
     let mut relations = BTreeSet::new();
     for view in views {
