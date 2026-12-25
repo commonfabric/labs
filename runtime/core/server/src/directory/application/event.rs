@@ -2733,6 +2733,48 @@ impl Execution<'_> {
                 .ok_or(ReasonClass::Policy)
         };
         let mut external = BTreeMap::new();
+        let mut values = client::TabValues::default();
+        // The instances in the tab's values of which the handler can read a field.
+        let mut kept = std::collections::BTreeSet::new();
+        if installed.ui.is_some()
+            && let Input::Verb(_, m, ..) = input
+        {
+            let supplied = labels
+                .intern(logged_label(1)?)
+                .map_err(|_| ReasonClass::Policy)?;
+            values = commonfabric_core_abi::Core::tab_values(
+                &m.session_values,
+                &supplied,
+                &Default::default(),
+            )
+            .filter(|values| {
+                crate::resolve::valid_tab_values(plan, definition, &policy, &world, values)
+            })
+            .ok_or(ReasonClass::Invalid)?;
+            let fields = values
+                .fields
+                .iter_mut()
+                .map(|((row, field), value)| (row.relation, *field, value));
+            let listed = values.lists.iter_mut().flat_map(|(&relation, rows)| {
+                rows.iter_mut()
+                    .flat_map(move |row| row.fields.iter_mut().map(move |(&f, v)| (relation, f, v)))
+            });
+            for (relation, field, value) in fields.chain(listed) {
+                let ty = plan.relations[&relation].fields[&field].ty.ty;
+                super::inputs::instance_arguments(plan, ty, value, &mut kept, &mut external)
+                    .ok_or(ReasonClass::Invalid)?;
+            }
+            kept.retain(|&(_, interface)| {
+                installed.branch.is_none()
+                    && self.live.is_some()
+                    && commonfabric_core_exec::instances::reads_instance(
+                        plan,
+                        definition.function,
+                        interface,
+                    )
+            });
+            client::tab_lists::state_lists(&mut world, &values.lists, &caller, &supplied);
+        }
         let mut supplied = None;
         if let Input::Verb(peer, m, ..) = input {
             let class = logged_label(0)?;
@@ -2805,7 +2847,8 @@ impl Execution<'_> {
                 }
                 wishes = wished;
             }
-            if !edges.is_empty() || !wishes.is_empty() {
+            kept.retain(|edge| !edges.contains(edge) && !wishes.contains(edge));
+            if !edges.is_empty() || !wishes.is_empty() || !kept.is_empty() {
                 let live = self
                     .live
                     .filter(|_| installed.branch.is_none())
@@ -2818,7 +2861,14 @@ impl Execution<'_> {
                     world,
                     positions.space,
                 );
-                for &(id, interface) in edges.union(&wishes) {
+                for &(id, interface) in edges.union(&wishes).chain(&kept) {
+                    // The handler can still pass on an instance of the tab that it
+                    // cannot read, or call it. Only a read of its fields is
+                    // refused then.
+                    let before = kept.contains(&(id, interface)).then(|| {
+                        let missing = self.application.remote.borrow().missing.clone();
+                        (host.world.clone(), missing)
+                    });
                     // A page names an instance of another space by the handle
                     // that this space stored for it.
                     let target = self.foreign_instance(&external, id);
@@ -2827,7 +2877,7 @@ impl Execution<'_> {
                         && directory.elsewhere(target.space)
                     {
                         let edge = (id, interface);
-                        live.project_argument(
+                        let projected = live.project_argument(
                             &directory,
                             peer,
                             &mut host,
@@ -2835,7 +2885,11 @@ impl Execution<'_> {
                             edge,
                             target,
                             &mut labels,
-                        )?;
+                        );
+                        match (projected, before) {
+                            (Err(ReasonClass::Policy), Some((world, _))) => host.world = world,
+                            (projected, _) => projected?,
+                        }
                         continue;
                     }
                     let mut audience = labels.public();
@@ -2854,12 +2908,17 @@ impl Execution<'_> {
                         // A handler could store it where others can read it.
                         .filter(|_| {
                             target.is_some()
-                                || !edges.contains(&(id, interface))
+                                || before.is_none() && !edges.contains(&(id, interface))
                                 || labels.is_public(&audience)
                         })
                         .ok_or(ReasonClass::NotFound)
                         .and_then(|projected| projected.map_err(|_| ReasonClass::Invalid));
                     if let Err(class) = projected {
+                        if let Some((world, missing)) = before {
+                            host.world = world;
+                            self.application.remote.borrow_mut().missing = missing;
+                            continue;
+                        }
                         self.application.remote.borrow_mut().missing.clear();
                         return Err(class);
                     }
@@ -2878,24 +2937,6 @@ impl Execution<'_> {
         let authority = BTreeMap::new();
         let fetched = std::cell::RefCell::new(commonfabric_core_exec::World::default());
         let recompute = full && super::cursor::check_loads();
-        let mut values = client::TabValues::default();
-        if installed.ui.is_some()
-            && let Input::Verb(_, m, ..) = input
-        {
-            let supplied = labels
-                .intern(logged_label(1)?)
-                .map_err(|_| ReasonClass::Policy)?;
-            values = commonfabric_core_abi::Core::tab_values(
-                &m.session_values,
-                &supplied,
-                &Default::default(),
-            )
-            .filter(|values| {
-                crate::resolve::valid_tab_values(plan, definition, &policy, &world, values)
-            })
-            .ok_or(ReasonClass::Invalid)?;
-            client::tab_lists::state_lists(&mut world, &values.lists, &caller, &supplied);
-        }
         let seek = |range: &commonfabric_core_exec::runtime::KeyRange,
                     limit: usize,
                     dictionary: &mut commonfabric_core_kernel::LabelDictionary| {

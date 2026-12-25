@@ -86,7 +86,7 @@ pub fn markers(
 }
 
 /// `functions` with every function that they call, also through a query.
-pub(super) fn reachable(
+pub(crate) fn reachable(
     plan: &ExecutablePlan,
     functions: impl IntoIterator<Item = FunctionId>,
 ) -> Option<BTreeSet<FunctionId>> {

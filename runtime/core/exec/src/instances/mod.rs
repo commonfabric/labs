@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use commonfabric_core_ir::{
     identity::{Cause, Derivation, Id, SpaceIdentity, mint},
     plan::{
-        ElementIdentity, ExecutablePlan, ExportName, FieldId, InterfaceId, ParameterId, RefKind,
-        TypeDef, TypeId,
+        ElementIdentity, ExecutablePlan, ExportName, FieldId, FunctionId, InterfaceId, Operation,
+        ParameterId, RefKind, TypeDef, TypeId,
     },
 };
 use commonfabric_core_store::schema::key::Kind;
@@ -24,6 +24,25 @@ pub use query::*;
 /// Reports whether a schema type can carry an instance handle.
 pub fn contains_instance_handle(plan: &ExecutablePlan, ty: TypeId) -> bool {
     plan.holds_instance(ty, None)
+}
+
+/// Whether a function, or one that it calls, can read a field of an instance
+/// through a reference with this interface.
+pub fn reads_instance(plan: &ExecutablePlan, function: FunctionId, interface: InterfaceId) -> bool {
+    crate::issues::reads::reachable(plan, [function]).is_none_or(|functions| {
+        functions.iter().any(|id| {
+            plan.functions[id.0 as usize].body.contains_op(|op| {
+                let Operation::Library { op, .. } = op else {
+                    return false;
+                };
+                op.member_parts().is_some_and(|(_, receiver, _)| {
+                    matches!(plan.types.get(receiver.0 as usize), Some(TypeDef::Reference {
+                        kind: RefKind::Instance { interface: read },
+                    }) if *read == interface)
+                })
+            })
+        })
+    })
 }
 
 /// Visits instance handles with the interface from their declared slot.

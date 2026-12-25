@@ -8,7 +8,7 @@ use commonfabric_core_ir::{
 use std::{cell::RefCell, rc::Rc};
 
 #[cfg(not(target_arch = "wasm32"))]
-mod reads;
+pub(crate) mod reads;
 #[cfg(not(target_arch = "wasm32"))]
 mod rows;
 #[cfg(not(target_arch = "wasm32"))]

@@ -2916,6 +2916,43 @@ async fn a_button_calls_an_instance_and_changes_what_its_page_holds() {
     assert_eq!(shelves.callers(), [person(1), person(1)]);
 }
 
+/// The handler reads a field of the instance that its tab keeps.
+#[tokio::test]
+async fn a_button_reads_the_instance_that_its_page_holds() {
+    use commonfabric_core_exec::Reference;
+    use commonfabric_core_ir::identity::Id;
+    let mut source = SHELVES.to_owned();
+    for (from, to) in [
+        ("note: Verb<void> }", "note: Verb<void>; label: string }"),
+        (
+            "  note: note(s),\n",
+            "  note: note(s),\n  label: s.notes.length === 0 ? \"Empty\" : \"Used\",\n",
+        ),
+        (r#"Pick<Board, "open">"#, r#"Pick<Board, "open" | "marks">"#),
+        (
+            "const shelf = s.open;\n  if (shelf !== undefined) shelf.note();",
+            "const shelf = s.open;\n  if (shelf !== undefined) s.marks.push({ mark: shelf.label });",
+        ),
+    ] {
+        assert_eq!(source.matches(from).count(), 1, "{from}");
+        source = source.replace(from, to);
+    }
+    let shelves = Shelves::new(&source).await;
+    let (addr, stop, task) = installed::serve(shelves.dir.path()).await;
+    let mut page = shelves.page(addr, 1).await;
+    let mut open = shelves.press(&page, "entry#tellOpen", 1);
+    let shelf = Value::Reference(Reference::Handle(Id::from_bytes(shelves.shelf)));
+    shelves.with_session(&mut open, 1, "open", shelf);
+    let opened = settle(&mut page, &open).await;
+    drop(page);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert!(matches!(opened, Outcome::Committed { .. }), "{opened:?}");
+    let marks = stored(shelves.dir.path(), &shelves.lock, "mark");
+    let text = commonfabric_core_store::schema::Value::text(&"Empty".into());
+    assert_eq!(marks, [text]);
+}
+
 #[tokio::test]
 async fn a_button_calls_an_instance_only_as_the_person_who_presses() {
     let source = SHELVES.replace(
