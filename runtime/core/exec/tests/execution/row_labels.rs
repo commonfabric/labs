@@ -759,11 +759,11 @@ fn a_list_that_skips_withheld_rows_labels_each_shown_row_on_its_own() {
     assert_eq!(skipped, [row_id(3)]);
 }
 
-/// An arm receives only the values that it uses. What the condition reads
-/// still reaches the result, and what the function reads still reaches the
-/// label of the work.
+/// An arm receives only the values that it uses. The result still has the
+/// labels of the condition and of every argument of the call, also of one that
+/// the chosen arm does not read.
 #[test]
-fn an_arm_depends_on_the_condition_and_not_on_the_values_it_does_not_read() {
+fn an_arm_that_takes_fewer_values_loses_no_label() {
     let functions = r#"
 function pick(flag: boolean, plain: string, other: string): string {
     return flag ? plain : other;
@@ -798,16 +798,15 @@ function outer(flag: boolean, other: string): string { return pick(flag, "plain"
     );
     let public = tasks.labels.public();
     let own = tasks.labels.intern(private()).unwrap();
-    for (flag, flag_label, other_label, value_label, work_label) in [
-        (true, &public, &public, &public, &public),
-        (false, &public, &public, &public, &public),
-        // The arms use nothing private, but the choice shows the condition.
-        (true, &own, &public, &own, &own),
-        (false, &own, &public, &own, &own),
-        // The private text is passed on and can be left unread.
-        (true, &public, &own, &public, &own),
-        (false, &public, &own, &own, &own),
-    ] {
+    let cases = [
+        (&public, &public, &public),
+        (&own, &public, &own),
+        (&public, &own, &own),
+    ];
+    for (flag, (flag_label, other_label, expected)) in [true, false]
+        .into_iter()
+        .flat_map(|flag| cases.map(|case| (flag, case)))
+    {
         let args = vec![
             Datum::new(Value::Bool(flag), flag_label.clone()),
             Datum::new(Value::Text("b".into()), other_label.clone()),
@@ -818,7 +817,7 @@ function outer(flag: boolean, other: string): string { return pick(flag, "plain"
         let value = run.result.unwrap();
         let text = if flag { "plain" } else { "b" };
         assert_eq!(*value.value, Value::Text(text.into()));
-        assert_eq!(value.label, *value_label, "{flag} {text}");
-        assert_eq!(run.fuel_label, *work_label, "{flag} {text}");
+        assert_eq!(value.label, *expected, "{flag} {text}");
+        assert_eq!(run.fuel_label, *expected, "{flag} {text}");
     }
 }
