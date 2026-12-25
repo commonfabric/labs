@@ -257,9 +257,9 @@ fn measure_readers() {
     on_worker_stack(|| async {
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_a, peer, _out) = connect(&host);
-        for readers in [1usize, 10, 100, 1000] {
+        for readers in [1usize, 10, 100, 300] {
             for all in [false, true] {
-                if all && readers > 100 {
+                if all && readers > 300 {
                     continue;
                 }
                 // The first instance changes. The second is read by the others.
@@ -276,15 +276,19 @@ fn measure_readers() {
                     }
                     let to = if what == "nobody reads" { 2 } else { 0 };
                     drop(relays.turn(&relays.instances[0]).await?);
+                    use crate::directory::application::tally;
+                    tally::take(1.0);
                     let start = std::time::Instant::now();
                     for _ in 0..count {
                         relays.send(to, "next", None).await?;
                     }
                     let time = start.elapsed().as_secs_f64() * 1e3 / f64::from(count);
+                    let tally = tally::take(f64::from(count));
                     let counts = relays.counts().await?;
                     let read = if all { &counts[2..] } else { &counts[2..3] };
                     let current = read.iter().filter(|c| **c == counts[0] + 1).count();
-                    line += &format!(" | {what} {time:.2} ms ({current} current)");
+                    line +=
+                        &format!("\nMEASURED   {what} {time:.2} ms ({current} current): {tally}");
                 }
                 eprintln!("{line}");
             }

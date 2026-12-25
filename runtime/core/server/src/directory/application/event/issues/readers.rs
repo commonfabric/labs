@@ -159,6 +159,7 @@ impl Live {
         fired: &Fired,
         pending: &mut VecDeque<PendingInternal>,
     ) -> HostResult<Self> {
+        let _t = crate::directory::application::tally::Site(7, std::time::Instant::now());
         let depth = next.max(fired.depth + 1);
         if depth > HOP_LIMIT + 1 {
             return Ok(self);

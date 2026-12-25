@@ -225,6 +225,7 @@ impl Live {
         peer: Option<&Peer>,
         settings: &CreationPolicy,
     ) -> HostResult<(Self, bool)> {
+        let _t = crate::directory::application::tally::Site(9, std::time::Instant::now());
         self.drain_issue_scan(None, peer, settings)
     }
 
@@ -846,6 +847,7 @@ impl Live {
         (mut local, mut remote): (Option<&mut LocalScan>, Option<Remote<'_>>),
         settings: &CreationPolicy,
     ) -> HostResult<(Self, Fired, Option<u64>)> {
+        let _t = crate::directory::application::tally::Site(8, std::time::Instant::now());
         let source = local.as_ref().map(|scan| scan.batch);
         let first = local.as_ref().map_or(1, |scan| scan.depth);
         let mut retry = None;

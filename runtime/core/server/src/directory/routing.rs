@@ -5498,6 +5498,7 @@ impl Live {
     }
 
     pub(super) fn publish_response(&mut self, instance: SpaceId) -> HostResult<()> {
+        let _t = crate::directory::application::tally::Site(6, std::time::Instant::now());
         self.release(
             None,
             true,
