@@ -1,10 +1,13 @@
 //! A page that asks for its view again while the view is open.
 
 use super::{
-    instance_bindings::{instance, open_view, pattern, save_next},
+    instance_bindings::{instance, open_view, pattern, root_instance, save_next},
     part_lookups::call,
     *,
 };
+use commonfabric_core_abi::session::Closing;
+use commonfabric_core_compiler::PlanLock;
+use commonfabric_core_protocol::argument::Argument;
 
 const PAGE: &str = r#"
 import {handler,pattern,UI,type Default,type InstanceRef,type JSX,type PatternState} from "@commonfabric/pattern-language";
@@ -45,81 +48,118 @@ async fn first(tab: &mut Socket, title: &str, request: Vec<u8>) -> FirstMessage 
     }
 }
 
-/// CLIENT-26. An event for an earlier plan makes the client subscribe again on
-/// the same identifier, with the positions that it has reached.
-#[tokio::test]
-async fn an_open_view_is_sent_again_on_the_same_identifier() {
-    let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(dir.path(), 99).await;
-    let (mut owner, space) = setup(&server).await;
-    let cards = "{s.cards.map(row=><section>{row.card}</section>)}";
-    for (n, shown) in [(1, ""), (40, cards)] {
-        let lock = pattern(&mut owner, space, &page("one", shown), n).await;
-        // The queue draws the first instance of a pattern, and the directory
-        // draws the others.
-        for (n, route) in [(n + 1, "queue"), (n + 10, "directory")] {
-            let app = instance(&mut owner, space, &lock, n, &[]).await;
-            let text = commonfabric_core_protocol::argument::Argument::Text("card".into());
-            call(&mut owner, app, "add", n + 1, vec![("text", text)]).await;
-            let url = format!("ws://{}/ws", server.addr);
-            let mut tab = socket::authenticate_url(url, 1).await;
-            let view = lock.views.active["entry#Page.[UI]"];
-            let held = first(&mut tab, "open", subscription(app.0, app.1, view)).await;
-            for (request, positions) in [(20, Some(&held)), (21, None), (22, Some(&held))] {
-                let again = subscribe_again(app, view, request, positions);
-                let title = format!("{route}, {shown:?}, request {request}");
-                let reply = first(&mut tab, &title, again).await;
-                assert_eq!(reply.request_id, request, "{title}");
-                assert_eq!(reply.rows, held.rows, "{title}");
-            }
-        }
+const CARDS: &str = "{s.cards.map(row=><section>{row.card}</section>)}";
+
+/// Opens the page of the root, and then of another instance. The queue of the
+/// space draws the first, and also the second unless the page shows instances.
+async fn two_pages(server: &Server, shown: &str) -> (Socket, Space, PlanLock, Vec<Page>) {
+    let (mut owner, space) = setup(server).await;
+    let lock = pattern(&mut owner, space, &page("one", shown), 1).await;
+    let view = lock.views.active["entry#Page.[UI]"];
+    let mut pages = vec![];
+    for name in ["root", "another instance"] {
+        let app = match name {
+            "root" => root_instance(&mut owner, space, &lock, 2).await,
+            _ => instance(&mut owner, space, &lock, 3, &[]).await,
+        };
+        let text = Argument::Text("card".into());
+        let n = 10 + pages.len() as u8;
+        call(&mut owner, app, "add", n, vec![("text", text)]).await;
+        let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+        let title = format!("{name} {shown:?}");
+        let held = first(&mut tab, &title, subscription(app.0, app.1, view)).await;
+        pages.push(Page {
+            title,
+            app,
+            view,
+            tab,
+            held,
+        });
     }
-    server.stop().await;
+    (owner, space, lock, pages)
 }
 
-/// CLIENT-25. A save ends the views of a page that shows instances. The client
-/// may subscribe again at once, so the page keeps what it shows until then.
+struct Page {
+    title: String,
+    app: Space,
+    view: u32,
+    tab: Socket,
+    held: FirstMessage,
+}
+
+impl Page {
+    /// Subscribes again as the browser does, which names the positions that it
+    /// has reached.
+    async fn again(&mut self, request: u32, positions: bool) -> FirstMessage {
+        let held = positions.then_some(&self.held);
+        let message = subscribe_again(self.app, self.view, request, held);
+        let title = format!("{}, request {request}", self.title);
+        let reply = first(&mut self.tab, &title, message).await;
+        assert_eq!(reply.request_id, request, "{title}");
+        reply
+    }
+}
+
+/// CLIENT-26. An event for an earlier plan makes the client subscribe again on
+/// the same identifier.
+#[tokio::test]
+async fn an_open_view_is_sent_again_on_the_same_identifier() {
+    for shown in ["", CARDS] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let (_, _, _, pages) = two_pages(&server, shown).await;
+        for mut page in pages {
+            for (request, positions) in [(20, true), (21, false), (22, true)] {
+                let reply = page.again(request, positions).await;
+                assert_eq!(reply.rows, page.held.rows, "{}", page.title);
+            }
+        }
+        server.stop().await;
+    }
+}
+
+/// CLIENT-25. The client may subscribe again at once after a save, so the page
+/// keeps what it shows until then. The queue closes its connections instead.
 #[tokio::test]
 async fn a_save_lets_an_open_view_subscribe_again() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
-    let (mut owner, space) = setup(&server).await;
-    let source = page("one", "{s.cards.map(row=><section>{row.card}</section>)}");
-    let lock = pattern(&mut owner, space, &source, 1).await;
-    let view = lock.views.active["entry#Page.[UI]"];
-    let mut tabs = vec![];
-    for n in [2, 3] {
-        let app = instance(&mut owner, space, &lock, n, &[]).await;
-        let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
-        let held = first(&mut tab, "open", subscription(app.0, app.1, view)).await;
-        tabs.push((n, app, tab, held));
-    }
+    let (mut owner, space, lock, pages) = two_pages(&server, CARDS).await;
     let options = options(4, Condition::ExpectedRevision(1));
-    let next = source.replace("one", "two");
+    let next = page("two", CARDS);
     let (saved, _) = save_next(&mut owner, space, &next, &lock, options).await;
     assert!(matches!(saved, SaveResult::Accepted { .. }), "{saved:?}");
-    for (n, app, mut tab, held) in tabs {
-        let title = format!("instance {n}");
-        let end = timeout(LIMIT, async {
-            loop {
-                if let Message::Binary(bytes) = tab.next().await.unwrap().unwrap() {
-                    break ServerMessage::decode(&bytes).unwrap();
-                }
-            }
-        });
-        let end = end.await.unwrap();
-        let ServerMessage::Refusal(end) = end else {
-            panic!("{title}: {end:?}")
-        };
-        assert_eq!((end.sub_id, end.request_id), (view, 9), "{title}");
-        assert!(
-            matches!(end.reason, Refusal::Busy { .. }),
-            "{title}: {end:?}"
-        );
+    let [mut root, mut other]: [Page; 2] = pages.try_into().ok().unwrap();
 
-        let again = subscribe_again(app, view, 20, Some(&held));
-        let reply = first(&mut tab, &title, again).await;
-        assert_ne!(reply.dictionaries.plans, held.dictionaries.plans, "{title}");
-    }
+    let closing = Control::decode(&next_binary(&mut root.tab).await).unwrap();
+    let restart = matches!(
+        closing,
+        Control::Closing {
+            reason: Closing::Restart,
+            ..
+        }
+    );
+    assert!(restart, "{closing:?}");
+
+    let end = ServerMessage::decode(&next_binary(&mut other.tab).await).unwrap();
+    let ServerMessage::Refusal(end) = end else {
+        panic!("{end:?}")
+    };
+    assert_eq!((end.sub_id, end.request_id), (other.view, 9));
+    let busy = Refusal::Busy { retry_after_ms: 0 };
+    assert_eq!(end.reason, busy);
+    let reply = other.again(20, true).await;
+    assert_ne!(reply.dictionaries.plans, other.held.dictionaries.plans);
     server.stop().await;
+}
+
+async fn next_binary(tab: &mut Socket) -> Vec<u8> {
+    let next = async {
+        loop {
+            if let Message::Binary(bytes) = tab.next().await.unwrap().unwrap() {
+                break bytes.to_vec();
+            }
+        }
+    };
+    timeout(LIMIT, next).await.unwrap()
 }

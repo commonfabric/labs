@@ -692,7 +692,7 @@ impl Peer {
             request_id,
             reason: Refusal::Busy { retry_after_ms: 0 },
         });
-        self.send(end.encode().expect("bounded refusal"));
+        self.send_for(space, end.encode().expect("bounded refusal"));
     }
 
     /// Answers a request to an instance whose plan the server cannot run.
@@ -11234,6 +11234,97 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
             ServerMessage::decode(&output.try_recv()?.0)?,
             ServerMessage::First(_)
         ));
+        Ok(())
+    }
+
+    /// CLIENT-25. A save moves an instance that two people look at. One of them
+    /// may not read the space any more, and does not learn that there is a newer
+    /// version.
+    #[test]
+    fn a_moved_view_ends_for_good_without_the_right_to_read_it() -> HostResult<()> {
+        use commonfabric_core_compiler::{
+            CompileRequest, CompileResponse, LockMode, compile_in_process,
+        };
+        let source = |title: &str| {
+            r#"
+import {pattern, handler, type PatternState, type Default} from "@commonfabric/pattern-language";
+type State = {title: Default<string, "Room">};
+const save = handler<{value:string},State>(({value},s)=>{s.title=value;});
+export default pattern((s: PatternState<State>)=>({save:save(s),title:"TITLE " + s.title}));
+"#
+            .replace("TITLE", title)
+        };
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, owner, mut stays) = connect(&host);
+        let (_reader_lease, reader, mut leaves) = connect_as(&host, AuthorityCase::Direct, 5);
+        let root = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(root.path(), policy)?;
+        let (id, _) = create_space(&directory, &owner)?;
+        let shared = &directory.shared;
+        let mut turn = shared.available(id).unwrap();
+        turn.slot.wake(shared, id)?;
+        let live = turn.slot.live.as_mut().unwrap();
+        let (instance, _, view, hash) = install_setter(live, &owner, &source("first"))?;
+        grant_role(live, &owner, 2, &reader, Role::Reader)?;
+        for (peer, output) in [(&owner, &mut stays), (&reader, &mut leaves)] {
+            subscribe_preview(shared, &mut turn, peer, output, instance, view, 1)?;
+        }
+
+        // Nothing is published between the two changes.
+        let live = turn.slot.live.as_mut().unwrap();
+        live.core.invoke(
+            &crate::plans::ReviewCrypto,
+            reader.session,
+            &[88; 32],
+            commonfabric_core_exec::space_instance::SpaceVerb::Leave,
+            None,
+            crate::lifecycle::now() as i64,
+        )?;
+        let hash = commonfabric_core_ir::plan::PlanHash(hash);
+        let lock = crate::exec_core::install::installed_lock(live.core.store(), hash)?.unwrap();
+        let request = CompileRequest {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), source("second"))].into(),
+            lock: Some(lock),
+            edits: Default::default(),
+            lock_mode: LockMode::Update,
+            limits: Default::default(),
+        };
+        let CompileResponse::Analyzed {
+            executable: Some(compiled),
+            ..
+        } = compile_in_process(&request)
+        else {
+            panic!("the second version compiles")
+        };
+        let lineage = commonfabric_core_ir::plan::decode_executable(&compiled.plan_bytes)?
+            .header
+            .lineage;
+        live.save_system(owner.session, lineage, request, compiled)?;
+        live.publication_changed(true)?;
+
+        let end = ServerMessage::decode(&stays.try_recv()?.0)?;
+        assert!(
+            matches!(
+                end,
+                ServerMessage::Refusal(crate::protocol::RefusalMessage {
+                    sub_id: 1,
+                    request_id: 1,
+                    reason: Refusal::Busy { retry_after_ms: 0 },
+                    ..
+                })
+            ),
+            "{end:?}"
+        );
+        let (frame, ended) = FrameMessage::decode_batch(&leaves.try_recv()?.0)?;
+        assert!(frame.deltas.is_empty(), "{frame:?}");
+        assert_eq!(ended.len(), 1);
+        assert_eq!((ended[0].sub_id, ended[0].reason), (1, Refusal::NotFound));
+        assert!(leaves.try_recv().is_err());
         Ok(())
     }
 
