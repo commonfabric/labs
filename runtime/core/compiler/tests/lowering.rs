@@ -250,24 +250,8 @@ const add = handler<{{ title: string }}, State>(({{ title }}, {state}) => {{ {bo
 export default pattern((s: PatternState<State>) => ({{ items: s.items.length, add: add(s) }}));"#
         ))
     };
-    // How many lists get rows. All rows of one list come from one site.
-    for (state, body, lists) in [
-        ("s", "s.items.push({ title })", 1),
-        ("s", "(s.items).push({ title })", 1),
-        ("{ items }", "items.push({ title })", 1),
-        ("{ items: list }", "list.push({ title })", 1),
-        ("s", "const { items } = s; items.push({ title })", 1),
-        (
-            "s",
-            "const { items: list } = s; list.push({ title }); s.items.push({ title })",
-            1,
-        ),
-        (
-            "{ items, more }",
-            "items.push({ title }); more.push({ title })",
-            2,
-        ),
-    ] {
+    // The site of the rows says which list gets them.
+    let sites = |state: &str, body: &str| {
         let (_, plan) = accepted(&source(state, body));
         let mut sites = std::collections::BTreeSet::new();
         for function in &plan.functions {
@@ -277,7 +261,33 @@ export default pattern((s: PatternState<State>) => ({{ items: s.items.length, ad
                 }
             });
         }
-        assert_eq!(sites.len(), lists, "{body}");
+        sites
+    };
+    let items = sites("s", "s.items.push({ title })");
+    let more = sites("s", "s.more.push({ title })");
+    assert_eq!((items.len(), more.len()), (1, 1));
+    assert_ne!(items, more);
+    for (state, body) in [
+        ("s", "(s.items).push({ title })"),
+        ("{ items }", "items.push({ title })"),
+        ("{ items: more }", "more.push({ title })"),
+        ("s", "const { items } = s; items.push({ title })"),
+        (
+            "s",
+            "const { items: more } = s; more.push({ title }); s.items.push({ title })",
+        ),
+    ] {
+        assert_eq!(sites(state, body), items, "{state} {body}");
+    }
+    for (state, body) in [
+        ("{ more }", "more.push({ title })"),
+        ("{ items, more }", "if (!items.length) more.push({ title })"),
+        (
+            "s",
+            "const { items, more } = s; if (!items.length) more.push({ title })",
+        ),
+    ] {
+        assert_eq!(sites(state, body), more, "{state} {body}");
     }
     for list in ["const items = s.items", "let { items } = s"] {
         let source = source("s", &format!("{list}; items.push({{ title }})"));

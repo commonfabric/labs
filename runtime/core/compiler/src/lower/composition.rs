@@ -493,6 +493,7 @@ pub(super) fn declarations<'a>(
             file: &body_file,
             body: span,
             state: sites::parameter(body.params, 0),
+            params: body.params,
         };
         let static_application = |position: &(String, u32)| {
             graph.facts.applications.get(position).is_some_and(|key| {
@@ -808,6 +809,7 @@ pub(super) fn declarations<'a>(
                 file: module,
                 body: callback.body.span,
                 state: sites::parameter(callback.params, 1),
+                params: callback.params,
             };
             let mut instances = Vec::new();
             let mut fetches = Vec::new();

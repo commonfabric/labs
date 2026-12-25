@@ -491,6 +491,8 @@ pub(crate) struct Taken<'a> {
 
     /// Whether the variable takes one item of `value` after another.
     pub each: bool,
+
+    pub kind: VariableDeclarationKind,
 }
 
 /// A variable that a parameter declares.
@@ -606,13 +608,13 @@ impl<'a> Source<'a> {
             }
             AstKind::VariableDeclarator(v) if v.id.get_binding_identifier().is_none() => {
                 if let Some(value) = &v.init {
-                    self.take(&v.id, value, false);
+                    self.take(v, value, false);
                 }
             }
             AstKind::ForOfStatement(f) => {
                 if let ForStatementLeft::VariableDeclaration(left) = &f.left {
                     for v in &left.declarations {
-                        self.take(&v.id, &f.right, true);
+                        self.take(v, &f.right, true);
                     }
                 }
             }
@@ -720,13 +722,14 @@ impl<'a> Source<'a> {
         }
     }
 
-    fn take(&mut self, pattern: &'a BindingPattern<'a>, value: &'a Expression<'a>, each: bool) {
-        let names = pattern.get_binding_identifiers();
+    fn take(&mut self, v: &'a VariableDeclarator<'a>, value: &'a Expression<'a>, each: bool) {
+        let names = v.id.get_binding_identifiers();
         for symbol in names.iter().filter_map(|id| id.symbol_id.get()) {
             let taken = Taken {
-                pattern,
+                pattern: &v.id,
                 value,
                 each,
+                kind: v.kind,
             };
             self.taken.insert(symbol, taken);
         }
