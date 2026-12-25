@@ -29,6 +29,30 @@ pub enum LibraryOp {
 }
 
 impl LibraryOp {
+    /// Reports whether the operation reads its texts in place, and charges for
+    /// the part that it reads.
+    pub(super) fn reads_in_place(self) -> bool {
+        matches!(
+            self,
+            Self::String(
+                "length"
+                    | "concat"
+                    | "charAt"
+                    | "index"
+                    | "at"
+                    | "charCodeAt"
+                    | "codePointAt"
+                    | "slice"
+                    | "substring"
+                    | "indexOf"
+                    | "lastIndexOf"
+                    | "includes"
+                    | "startsWith"
+                    | "endsWith"
+            )
+        )
+    }
+
     /// Delegates payload work and its fuel costs to the operation library.
     pub(super) fn run(
         self,
@@ -420,11 +444,11 @@ fn string(op: &str, args: &[Datum], fuel: &mut Fuel) -> Result<Value, RunFault> 
             .map(Value::Bool),
         "endsWith" => source.ends_with(required(1)?, n(2)?, fuel).map(Value::Bool),
         "concat" => {
-            let mut result = source.clone();
-            for argument in &args[1..] {
-                result = result.concat(text(&argument.value)?, fuel).map_err(fault)?;
-            }
-            Ok(Value::Text(result))
+            let parts = args
+                .iter()
+                .map(|argument| text(&argument.value))
+                .collect::<Result<Vec<_>, _>>()?;
+            Text::join(&parts, fuel).map(Value::Text)
         }
         "repeat" => source.repeat(index()?, fuel).map(Value::Text),
         "padStart" | "padEnd" => source

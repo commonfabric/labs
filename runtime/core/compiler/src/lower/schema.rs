@@ -1891,6 +1891,29 @@ impl Lower<'_, '_> {
     }
 }
 
+/// Finds the place of each record in `variants`, if both lists name the same
+/// records with the same tags.
+fn same_tags(items: &[Ty], variants: &[Ty]) -> Option<Vec<usize>> {
+    if items.len() != variants.len() {
+        return None;
+    }
+    items.first()?.fields()?.keys().find_map(|key| {
+        let place = |item: &Ty| {
+            let fields = item.fields()?;
+            let Ty::Literal(tag) = &fields.get(key)?.ty else {
+                return None;
+            };
+            Ty::tagged_case(items, key, tag)?;
+            let place = Ty::tagged_case(variants, key, tag)?;
+            fields
+                .keys()
+                .eq(variants[place].fields()?.keys())
+                .then_some(place)
+        };
+        items.iter().map(place).collect()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2064,27 +2087,4 @@ mod tests {
             }
         );
     }
-}
-
-/// Finds the place of each record in `variants`, if both lists name the same
-/// records with the same tags.
-fn same_tags(items: &[Ty], variants: &[Ty]) -> Option<Vec<usize>> {
-    if items.len() != variants.len() {
-        return None;
-    }
-    items.first()?.fields()?.keys().find_map(|key| {
-        let place = |item: &Ty| {
-            let fields = item.fields()?;
-            let Ty::Literal(tag) = &fields.get(key)?.ty else {
-                return None;
-            };
-            Ty::tagged_case(items, key, tag)?;
-            let place = Ty::tagged_case(variants, key, tag)?;
-            fields
-                .keys()
-                .eq(variants[place].fields()?.keys())
-                .then_some(place)
-        };
-        items.iter().map(place).collect()
-    })
 }
