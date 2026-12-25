@@ -2655,7 +2655,7 @@ fn a_reference_that_a_test_found_present_is_looked_up_by_itself() {
         import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
         interface Item {name:string}
         interface State {items:Item[]; chosen?:Item; present:boolean}
-        const check=handler<{reset:boolean},State>(({reset},s)=>{
+        const check=handler<{reset:boolean; other?:Item},State>(({reset,other},s)=>{
             const chosen=s.chosen;
             s.present=CALL;
             if(reset) s.chosen=undefined;
@@ -2669,8 +2669,20 @@ fn a_reference_that_a_test_found_present_is_looked_up_by_itself() {
             "chosen!==undefined && s.items.some(item=>item===chosen)",
             true,
         ),
+        (
+            "chosen!==undefined && s.items.find(item=>item===chosen)!==undefined",
+            true,
+        ),
+        (
+            "chosen!==undefined && s.items.findLast(item=>item===chosen)!==undefined",
+            true,
+        ),
+        ("other!==undefined && s.items.includes(other)", true),
         // The value can be absent, so no row has to be looked up.
         ("s.items.some(item=>item===chosen)", false),
+        ("s.items.some(item=>item===other)", false),
+        // A field of the state is no local value.
+        ("s.chosen!==undefined && s.items.includes(s.chosen)", false),
     ] {
         let (_, plan) = accepted(&request(&src.replace("CALL", call)));
         // A test and its value lie in blocks of their own.
