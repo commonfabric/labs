@@ -83,6 +83,18 @@ fn a_link_finishes_the_page_but_only_its_own_view_needs_that() {
 }
 
 #[test]
+fn a_link_holds_back_what_a_control_changes_in_the_same_view() {
+    let page = page_of(
+        r#"<a href={s.address}>{s.draft}</a><input value={s.draft} onChange={draft(s)} />"#,
+    );
+    let [control] = page.controls.as_slice() else {
+        panic!("{:?}", page.controls)
+    };
+    assert_eq!(control.shown, Shown::None);
+    assert_eq!(control.held_by, [Need::Destination].into());
+}
+
+#[test]
 fn a_stored_text_in_a_text_field_follows_from_the_row() {
     let page = page_of("{s.items.map((item) => <input value={item.title} />)}");
     let needs: BTreeSet<_> = page.views.values().flat_map(|view| &view.needs).collect();

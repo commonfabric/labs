@@ -95,6 +95,8 @@ pub enum Shown {
 pub struct Control {
     pub step: Step,
     pub shown: Shown,
+    /// Why the browser cannot compute the rest of what the control changes.
+    pub held_by: BTreeSet<Need>,
     /// Whether the handler changes only this tab.
     pub tab: bool,
 }
@@ -432,28 +434,29 @@ impl Facts<'_> {
             return Control {
                 step,
                 shown: Shown::Unread,
+                held_by: BTreeSet::new(),
                 tab: false,
             };
         };
         let handler = &self.plan.handlers[id];
         let written = self.written(handler);
-        let mut affected = views
-            .iter()
-            .filter(|(id, _)| self.reads(**id, &written))
-            .map(|(_, view)| view.follows_from_rows())
-            .collect::<Vec<_>>();
-        affected.sort_unstable();
-        affected.dedup();
-        let shown = match affected.as_slice() {
-            [] => Shown::Unread,
-            [true] => Shown::All,
-            [false] => Shown::None,
-            _ => Shown::Part,
+        let affected = views.iter().filter(|(id, _)| self.reads(**id, &written));
+        let (rows, held): (Vec<&View>, Vec<_>) = affected
+            .map(|(_, view)| view)
+            .partition(|view| view.follows_from_rows());
+        let shown = match (rows.is_empty(), held.is_empty()) {
+            (true, true) => Shown::Unread,
+            (false, true) => Shown::All,
+            (true, false) => Shown::None,
+            (false, false) => Shown::Part,
         };
+        let mut held_by: BTreeSet<_> = held.iter().flat_map(|view| &view.needs).copied().collect();
+        held_by.remove(&Need::TextField);
         let mut relations = written.relations().peekable();
         Control {
             step: self.step(*id, handler, event),
             shown,
+            held_by,
             tab: relations.peek().is_some()
                 && relations.all(|id| self.plan.relations[&id].scope == Scope::PerSession),
         }
