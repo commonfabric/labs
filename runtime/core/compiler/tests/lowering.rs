@@ -4776,9 +4776,10 @@ export default pattern((s:PatternState<State>)=>({[UI]:<ul>
     {s.saved.map(item=><li>{label(item)}</li>)}
     {isReady(s.offered) && s.offered.map(item=><li>{label(item)}</li>)}
 </ul>}));"#;
-    let optional = source
-        .replace("offered:Wish", "offered?:Wish")
-        .replace("isReady(s.offered) &&", "s.offered!==undefined &&");
+    let optional = source.replace("offered:Wish", "offered?:Wish").replace(
+        "isReady(s.offered) &&",
+        "isReady(s.offered) && s.offered!==undefined &&",
+    );
     for source in [source, &optional] {
         let (_, plan) = accepted(&request(source));
         let mut wishes = plan.inputs.values().filter(|input| input.wish.is_some());
