@@ -520,6 +520,7 @@ const PYTHON_CHECKS: readonly Check[] = [
       "test_results.py",
       "floors/test_check_test_catalog.py",
       "wasm/test_layout.py",
+      "wasm/test_panics.py",
     ],
     [`${CORE}/*.py`, `${CORE}/floors/`, `${CORE}/wasm/*.py`],
   ),
