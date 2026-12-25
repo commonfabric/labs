@@ -637,6 +637,16 @@ const cases: Record<string, (press: Press, page: Page) => Promise<void>> = {
     // The click took the focus from the field, but nobody typed that text.
     await pay.press("Enter");
     await press.expect(changed);
+    // A press empties the field, and the person enters the next amount at once.
+    await press.wait(SETTLED);
+    await page.locator("form > input").fill("50 euros");
+    await press.apply([setHole(9, 0, "50 euros")]);
+    await press.apply([setHole(9, 0, "")]);
+    await press.wait(100);
+    await page.locator("form > input").fill("60 euros");
+    await press.apply([setHole(9, 0, "60 euros")]);
+    await pay.press("Enter");
+    await press.expect({ pressed: ["60 euros Ben"] });
     // The page keeps a text that is being composed, and changes the other
     // field that shows the amount.
     await press.wait(SETTLED);

@@ -1372,12 +1372,11 @@ export class Renderer {
     );
     // A field can keep the newer text of the person when the value changes.
     // Any other place shows the change.
-    const [edited] = this.#entries(mounted, [hole], pressed);
     const shownAt = writers.every(({ editingValue }) => editingValue)
       ? replacedAt
       : Math.max(replacedAt, changedAt);
-    const text = edited && String(this.#text(edited)).trim();
-    return text && this.#presses!.typedAt(text) > shownAt
+    const text = String(this.#displayed(mounted, hole, pressed) ?? "").trim();
+    return this.#presses!.typedAt(text) > shownAt
       ? -Infinity
       : Math.max(replacedAt, changedAt);
   }
@@ -1390,10 +1389,13 @@ export class Renderer {
 
   /** Writes a value, and notes when it replaces another text in a control. */
   #write(writer: HoleWriter, value: unknown): boolean {
+    const text = String(value ?? "").trim();
     // A component draws the value only later, so its text is of no use here.
+    // The person knows their own last text, also in another field.
     if (
       this.#presses && writer.editingValue &&
-      String(this.#text(writer) ?? "").trim() !== String(value ?? "").trim()
+      String(this.#text(writer) ?? "").trim() !== text &&
+      this.#presses.typedAt(text) === -Infinity
     ) writer.replacedAt = performance.now();
     return writer.write(value);
   }

@@ -176,7 +176,8 @@ export class PendingSigns {
     const style = view?.getComputedStyle?.(element as unknown as Element);
     const opacity = Number(style?.opacity ?? 1);
     const low = opacity * 0.7;
-    ownOpacities.set(element, opacity);
+    // Without an animation, the control shows its current opacity.
+    if (element.animate) ownOpacities.set(element, opacity);
     return view?.matchMedia("(prefers-reduced-motion: reduce)").matches
       ? element.animate?.({ opacity: low }, { duration: 200, fill: "forwards" })
       : element.animate?.({ opacity: [opacity * 0.9, low] }, {
