@@ -1863,12 +1863,14 @@ async fn a_bound_below_the_spaces_readers_hides_where_a_verb_sends_its_event() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let source = r#"
-import {pattern,handler,type PatternState,type Default,type InstanceRef,type Verb}
+import {pattern,handler,type PatternState,type Default,type InstanceRef,type Verb,UI}
     from "@commonfabric/pattern-language";
 interface Counter {n:number;put:Verb<{by:number}>}
 type CountState={n:Default<number,0>};
 const put=handler<{by:number},CountState>(({by},s)=>{s.n=s.n+by;});
-export const Count=pattern<CountState,Counter>((s:PatternState<CountState>)=>({n:s.n,put:put(s)}));
+export const Count=pattern<CountState,Counter>((s:PatternState<CountState>)=>({
+    n:s.n,put:put(s),[UI]:<p>{s.n}</p>
+}));
 type State={count?:InstanceRef<Counter>};
 const start=handler<void,State>((_,s)=>{
     const count: InstanceRef<Counter> = Count({n:0});
@@ -1878,7 +1880,9 @@ const add=handler<void,State>((_,{count})=>{
     if (count===undefined) throw new Error("Not started.");
     count.put({by:1});
 });
-export const Board=pattern((s:PatternState<State>)=>({start:start(s),add:add(s)}));
+export const Board=pattern((s:PatternState<State>)=>({
+    n:s.count?.n??0,start:start(s),add:add(s)
+}));
 "#;
     let (frame, _, target) = install_instance(
         &server,
