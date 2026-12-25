@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, rc::Rc};
 
 use commonfabric_core_ir::{identity::Id, plan::*};
-use commonfabric_core_kernel::{Clearance, TimedLabel};
+use commonfabric_core_kernel::{Clearance, Recipient, TimedLabel};
 use commonfabric_core_oplib::Fuel;
 
 use super::{Datum, RowKey, RunFault};
@@ -20,7 +20,9 @@ pub struct Row {
 pub struct EmbeddingBinding {
     pub model: [u8; 32],
     pub dimension: usize,
-    pub ceiling: TimedLabel,
+    pub recipient: Recipient,
+
+    /// What an answer of the service carries as evidence.
     pub response: TimedLabel,
 }
 
@@ -58,6 +60,9 @@ pub struct World {
     pub context: BTreeMap<ContextValue, Datum>,
     pub reasons: BTreeMap<ParameterId, Datum>,
     pub destinations: BTreeMap<Destination, WritePolicy>,
+
+    /// Who learns what the service of an effect receives.
+    pub services: BTreeMap<EffectId, Recipient>,
     pub integrity: BTreeMap<PolicyId, Clearance>,
 }
 

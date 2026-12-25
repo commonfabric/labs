@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, io::Read as _};
 
 use commonfabric_core_ir::{identity::SpaceIdentity, plan::*};
 use commonfabric_core_kernel::{
-    Atom, Clearance, IntegrityAtom, Label, LabelDictionary, MemoPosition, TimedLabel,
+    Atom, Clearance, IntegrityAtom, Label, LabelDictionary, MemoPosition, Recipient, TimedLabel,
     make_principal,
 };
 use commonfabric_core_reference::plan_exec::*;

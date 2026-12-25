@@ -10,9 +10,10 @@ use commonfabric_core_exec::outbox::{
     },
     recover,
 };
+use commonfabric_core_identity::MlDsa65Did;
 use commonfabric_core_ir::{identity::SiteId, plan::*};
 use commonfabric_core_kernel::{
-    Atom, Confidentiality, IntegrityAtom, IntegrityPattern, Label, can_access,
+    Atom, Confidentiality, IntegrityAtom, IntegrityPattern, Label, Recipient, can_access,
     ref_writes::{ReferenceWrite, Requirement, Writer},
 };
 use commonfabric_core_store::{
@@ -134,6 +135,11 @@ fn secret() -> Atom {
     Atom::Service("private".into())
 }
 
+/// Only the person of the dialog may read a value with this label.
+fn own() -> Atom {
+    Atom::User(MlDsa65Did::from_digest(USER.0).to_string())
+}
+
 fn view(ctx: ReadContext<'_>, _: Option<Id>, _: &str) -> Result<(String, u32)> {
     assert_eq!(ctx.principal, USER);
     let row = ctx.store.reader()?.read(|s| s.get(DATA, &TARGET))?.unwrap();
@@ -214,19 +220,25 @@ impl Fixture {
                     })?,
                     2
                 );
+                assert_eq!(
+                    tx.intern_class(Label {
+                        confidentiality: vec![vec![own()]],
+                        ..Default::default()
+                    })?,
+                    3
+                );
                 for dest in [destination(20), destination(30)] {
                     sinks.insert(
                         dest.sink,
                         SinkSpec {
                             sink_id: dest.sink,
-                            ceiling: vec![],
                             integrity: model().integrity,
-                            response_confidentiality: vec![],
                             repeatable: false,
                             idempotent: false,
                             max_retries: 0,
+                            max_requests: 64,
                             max_response_bytes: 8192,
-                            recipient: Default::default(),
+                            recipient: Recipient::Service,
                         },
                     );
                 }
@@ -774,13 +786,12 @@ fn earlier_read_controls_a_sibling_external_effect() {
 #[test]
 fn prompt_confidentiality_and_model_integrity_survive_outbox_delivery() {
     let mut f = Fixture::new();
-    f.sinks.get_mut(&destination(20).sink).unwrap().ceiling = vec![vec![secret()]];
-    f.run(Action::AddMessage("private".into(), 1)).unwrap();
+    f.run(Action::AddMessage("private".into(), 3)).unwrap();
     f.fire();
     f.reply(json!({"text":"answer"}));
     let labels = LabelStore::open(f.queue().store()).unwrap();
     let row = f.rows().pop().unwrap();
     let class = labels.class_shape(row.label).unwrap();
     assert_eq!(class.integrity(), model().integrity);
-    assert_eq!(class.confidentiality(), vec![vec![secret()]]);
+    assert_eq!(class.confidentiality(), vec![vec![own()]]);
 }

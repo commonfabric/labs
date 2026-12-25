@@ -968,9 +968,15 @@ A request goes to a _service_ that the operator of the server
 requests use the name `http`, and model calls use the name `model`. Choose
 another one with `sink`, as in `fetch({ sink: "maps", url: "/tiles/7" })`. The
 same name works in every space of the server. If the server has no service with
-this name, or if a value in the request has declared readers, nothing is sent
-and `error` is set. A service whose answers or requests everybody can read, such
-as a public web API, takes requests only from a space that everybody may read.
+this name, nothing is sent and `error` is set.
+
+A request of a page is sent for the person who opened the page, and one of a
+handler for the person of the event. It may contain what this person may read,
+such as their private note, and only the people who may read the whole request
+read its answer. This holds for a service that keeps its requests to itself,
+such as most models. A service whose answers or requests everybody can read,
+such as a public web API, takes only values without declared readers, and only
+from a space that everybody may read.
 
 Each server offers its own models, and it chooses one for a call that names
 none. State `model` only if the pattern needs that model.
@@ -981,11 +987,11 @@ none. State `model` only if the pattern needs that model.
 | --- | --- |
 | `MissingService` | The server has no service with this name. If the operator adds it, the request is sent |
 | `Destination` | The service cannot do what the call asks for. It does not offer the model, the method or the response header, the model does not accept the `schema` of a `generateObject`, or a filter for content stopped the answer. The server's log names the reason. Also a second attempt at a request that `Unsupported` would now refuse |
-| `Denied` | A value in the request has declared readers |
+| `Denied` | The person may not read a value in the request, or everybody can read what this service receives and a value has declared readers |
 | `Unsupported` | Everybody can read what this service receives, and not everybody may read the space. Or the request uses a `PerSession` value |
-| `Canceled` | The server asks for the person who made the instance, or for an owner of the space. This person may not write in the space any more |
-| `Budget` | The call site has used its requests of this second. The request is sent later |
-| `Unsent` | The server could not store the request. Either it is too large, or the person for whom it is sent cannot read what it needs. The page asks again when its values change |
+| `Canceled` | Before the request of a handler was sent, its person lost the right to write in the space |
+| `Budget` | The person has used the requests that this call or this service allows them in a second. A page sends the request later. An event with such a request is refused |
+| `Unsent` | The server could not store the request, for example because it is too large. The page asks again when its values change |
 | `Expired` | The server did not send the request in time |
 | `Timeout` | The service did not answer in time |
 | `Closed`, `Connector` | The service could not be reached, or it failed |
@@ -1223,9 +1229,10 @@ export default pattern((s: PatternState<State>) => {
   if the server did not send the request in time, for example because many others
   waited in front of it, or if an update of the pattern replaced the request
   before its answer was stored.
-- Each call site sends at most 64 requests per second for rows with the same
-  readers, or `maxRequests` if you set it. The rest follow in the next
-  seconds. Nothing limits the number of requests per day, so importing 5,000
+- Each call site sends at most 64 requests per second for one person, or
+  `maxRequests` if you set it. The rest follow in the next seconds. The server
+  can also have a limit for all requests of a person to a service. Visitors who
+  are not in the member list of the space share one limit. Nothing limits the number of requests per day, so importing 5,000
   reviews sends 5,000 requests.
 - Keep such a list to about 100 rows for now. The server goes through the whole
   list again for each answer that it stores. Storing 100 answers took 3 seconds

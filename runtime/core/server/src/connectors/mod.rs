@@ -20,6 +20,7 @@ use std::{
 use commonfabric_core_exec::outbox::{
     Failure, OutboxCheck, OutboxResponse, RequestId, SinkId, SinkSpec, State, can_resume, recover,
 };
+use commonfabric_core_ir::identity::SiteId;
 use commonfabric_core_kernel::IntegrityAtom;
 use commonfabric_core_store::{
     binding::Store,
@@ -145,6 +146,54 @@ pub struct Registry {
     connectors: BTreeMap<SinkId, Mutex<Box<dyn Connector + Send>>>,
     names: BTreeMap<String, (SinkId, Duration)>,
     unsent: Unsent,
+    rates: Rates,
+}
+
+/// How many requests each person sent in the current interval, on the whole
+/// server. Each entry has the time at which its interval ends. A restart forgets
+/// them.
+#[derive(Clone, Default)]
+pub(crate) struct Rates(Arc<Mutex<BTreeMap<(Counted, PrincipalId), (u64, u32)>>>);
+
+/// What has a limit of its own for each person.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum Counted {
+    Service(SinkId),
+    /// A call in the pattern of an instance.
+    Call([u8; 32], SiteId),
+}
+
+impl Rates {
+    /// At this number of entries, those of earlier intervals go.
+    const LIMIT: usize = 4096;
+
+    pub(crate) fn sent(&self, what: Counted, payer: PrincipalId, now: u64) -> u32 {
+        let entries = self.entries();
+        let entry = entries.get(&(what, payer));
+        entry.map_or(0, |&(end, count)| if end > now { count } else { 0 })
+    }
+
+    pub(crate) fn add(
+        &self,
+        what: Counted,
+        payer: PrincipalId,
+        (now, end): (u64, u64),
+        requests: u32,
+    ) {
+        let mut entries = self.entries();
+        if entries.len() >= Self::LIMIT {
+            entries.retain(|_, (end, _)| *end > now);
+        }
+        let entry = entries.entry((what, payer)).or_default();
+        if entry.0 <= now {
+            *entry = (end, 0);
+        }
+        entry.1 = entry.1.saturating_add(requests);
+    }
+
+    fn entries(&self) -> std::sync::MutexGuard<'_, BTreeMap<(Counted, PrincipalId), (u64, u32)>> {
+        self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
 }
 
 /// The requests of pages that their rule did not make, by the row of the
@@ -272,6 +321,10 @@ impl Registry {
         &self.unsent
     }
 
+    pub(crate) fn rates(&self) -> &Rates {
+        &self.rates
+    }
+
     /// Exposes the core's policy inputs without exposing credentials.
     pub fn specs(&self) -> &BTreeMap<SinkId, SinkSpec> {
         &self.specs
@@ -283,14 +336,13 @@ impl Registry {
 pub(crate) fn test_service(id: u8, repeatable: bool) -> SinkSpec {
     SinkSpec {
         sink_id: [id; 32],
-        ceiling: vec![],
         integrity: vec![],
-        response_confidentiality: vec![],
         repeatable,
         idempotent: true,
         max_retries: 0,
+        max_requests: 64,
         max_response_bytes: 4096,
-        recipient: commonfabric_core_exec::outbox::Recipient::Deployment,
+        recipient: commonfabric_core_exec::outbox::Recipient::Service,
     }
 }
 

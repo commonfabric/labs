@@ -120,24 +120,27 @@ A request whose service has no entry is not sent, and the page reads an error.
 | `response_headers` | For `http`: the headers of a response that a pattern may read |
 | `idempotency_header` | The header with the key of a request. The default is `idempotency-key` |
 | `idempotent` | For `http` and `post`: whether the service performs a request only once when it arrives twice with the same key |
-| `limits` | `attempt_ms` (60,000), `request_ms` (3,600,000), `max_response_bytes` (262,144) and `max_retries` (0) |
+| `limits` | `attempt_ms` (60,000), `request_ms` (3,600,000), `max_response_bytes` (262,144), `max_retries` (0) and `max_requests` (64) |
 
 To choose the `recipient`, ask two questions. Can anybody else see what
 arrives? Can a later request read back what an earlier one sent? If either
 answer is yes, write `everyone`. Such a service takes requests only from a
-space that everybody may read. A `deployment` service takes them from every
-space. A value whose label names its readers is sent to neither. A model at a
-provider that keeps no text for others, a map and a weather service are
-examples of `deployment`.
+space that everybody may read, and a value whose label names its readers is not
+sent to it. A `deployment` service takes requests from every space, and it
+receives what the person who asks may read, private notes too. Only the readers
+of a request read its answer. A model at a provider that keeps no text for
+others, a map and a weather service are examples of `deployment`.
 
 A pattern sends to a `post` service with the path `/`, as in
 `fetch({ sink: "board", method: "POST", url: "/", body })`. Only the entry holds
 the address. The service gets the `body` and the headers of the call.
 
 Everybody who can open a page can cause its requests, and a service can cost
-money. The viewers of one call share its limit, which is 64 requests a second
-unless its option `maxRequests` states another number. This limits the number of
-requests and not their price.
+money. A request counts for the person whose page or event caused it. Each
+person has two limits for a second: `max_requests` for all their requests to the
+service, and 64 for each call of a pattern, or the number in the option
+`maxRequests` of the call. Visitors who are not in the member list of a space
+share one limit there. This limits the number of requests and not their price.
 
 A stored answer belongs to the name, the kind and the `response_headers` of its
 service. With a new address the server keeps the answers and repeats no paid

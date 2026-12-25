@@ -13,6 +13,8 @@ mod installed;
 #[path = "support/socket.rs"]
 mod socket;
 
+#[path = "gesture_delivery/asking.rs"]
+mod asking;
 #[path = "support/bundle.rs"]
 mod bundle;
 #[path = "support/gesture.rs"]

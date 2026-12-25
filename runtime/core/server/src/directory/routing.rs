@@ -14874,7 +14874,6 @@ export const Form=pattern((s:PatternState<State>)=>({
     /// exists.
     fn agent_queue(
         recipient: commonfabric_core_exec::outbox::Recipient,
-        ceiling: Vec<Vec<commonfabric_core_kernel::Atom>>,
     ) -> HostResult<crate::connectors::Registry> {
         use crate::connectors::{AGENTS, Harness, Registry, answered_by, test_service};
         use commonfabric_core_exec::outbox::SinkSpec;
@@ -14884,7 +14883,6 @@ export const Form=pattern((s:PatternState<State>)=>({
             std::time::Duration::from_secs(60),
             SinkSpec {
                 recipient,
-                ceiling,
                 integrity: vec![answered_by(AGENTS)],
                 ..test_service(7, false)
             },
@@ -14940,7 +14938,7 @@ export const Tasks=pattern((s:PatternState<State>)=>({
             lineage,
             relation: RelationId(plan.rules.keys().next().unwrap().0),
         };
-        let registry = agent_queue(Recipient::Everyone, vec![])?;
+        let registry = agent_queue(Recipient::Everyone)?;
         let dir = tempfile::tempdir()?;
         let directory = super::super::Directory::with_effects(
             dir.path(),
@@ -15033,7 +15031,6 @@ export const Tasks=pattern((s:PatternState<State>)=>({
     async fn an_agent_starts_after_an_act_of_a_limited_session() -> HostResult<()> {
         use commonfabric_core_exec::outbox::Recipient;
         use commonfabric_core_ir::plan;
-        use commonfabric_core_kernel::Atom;
         use commonfabric_core_store::schema::Value;
         let code = r#"
 import {pattern,handler,agent,type PatternState,type Default} from "@commonfabric/pattern-language";
@@ -15047,9 +15044,7 @@ export const Tasks=pattern((s:PatternState<State>)=>({
         let plan = plan::decode_executable(&compiled.1.plan_bytes)?;
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_lease, person, _output) = connect(&host);
-        // What the first session writes has its own reader as a declared reader.
-        let user = Atom::User(crate::auth::did(&person.session.principal.0));
-        let services = agent_queue(Recipient::Deployment, vec![vec![user]])?;
+        let services = agent_queue(Recipient::Service)?;
         let dir = tempfile::tempdir()?;
         let policy = super::super::CreationPolicy {
             default: Some(1),
@@ -16829,7 +16824,7 @@ export const Watcher=pattern((s:PatternState<State>)=>{
             dir.path(),
             policy,
             gate.clone(),
-            agent_queue(Recipient::Deployment, vec![])?,
+            agent_queue(Recipient::Service)?,
         )?;
         let shared = &directory.shared;
         let watcher = RuleSpace::install_compiled(&directory, &first, 3, watcher, |_| {}).await?;
@@ -17554,6 +17549,104 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             .next()
             .map_or(vec![], |((_, writer, _), _)| vec![actor(writer); rows]);
         assert_eq!(sent(true)?, runs);
+        Ok(())
+    }
+
+    /// The request of a rule's event counts for the person whose event started
+    /// the rule. At that person's limit the event waits. The creator, with whose
+    /// access it runs, has a limit of their own.
+    #[tokio::test]
+    async fn an_event_of_a_rule_waits_at_the_limit_of_the_person_who_began() -> HostResult<()> {
+        use crate::connectors::{Connector, Counted, Delivery, Registry, Reply, test_service};
+        use commonfabric_core_store::{members::Subject, schema::Value};
+        struct Service(Arc<Mutex<Vec<String>>>);
+        impl Connector for Service {
+            fn sink_id(&self) -> [u8; 32] {
+                [8; 32]
+            }
+            fn accepts(&self, _: &[u8]) -> bool {
+                true
+            }
+            fn decodes(&self, _: &[u8]) -> bool {
+                true
+            }
+            fn send(&mut self, delivery: Delivery<'_>) -> Reply {
+                let text = String::from_utf8_lossy(delivery.bytes);
+                let who = ["Ada", "Ben"].into_iter().find(|who| text.contains(who));
+                self.0.lock().unwrap().push(who.unwrap().into());
+                Reply::Immediate(Ok(vec![]))
+            }
+        }
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, ada, _out_a) = connect(&host);
+        let (_b, ben, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let shared = &directory.shared;
+        let code = r#"
+import {pattern,handler,once,fetch,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {people:Default<{who:string}[],[]>}
+const ada=handler<void,State>((_,s)=>{s.people.push({who:"Ada"});});
+const ben=handler<void,State>((_,s)=>{s.people.push({who:"Ben"});});
+const save=handler<{who:string},State>(({who})=>{fetch({method:"POST",url:"/save",body:who,sink:"save"});});
+export const People=pattern((s:PatternState<State>)=>{
+ const send=save(s);
+ return {ada:ada(s),ben:ben(s),send,
+ saved:s.people.map(person=>({pending:once(send,{who:person.who}).pending}))};
+});"#;
+        let space = RuleSpace::install(&directory, &ada, code, |_| {}).await?;
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        let asked = Arc::new(Mutex::new(vec![]));
+        let mut registry = Registry::default();
+        let lifetime = std::time::Duration::from_secs(60);
+        let service = Service(asked.clone());
+        registry.register("save", lifetime, test_service(8, false), service)?;
+        let registry = Arc::new(registry);
+        turn.slot.live.as_mut().unwrap().application.effects = registry.clone();
+        space.edit(shared, &mut turn, |store| {
+            let ben = Subject::Principal(ben.session.principal);
+            Ok(store.set_member(ben, Some(Role::Writer))?)
+        })?;
+
+        let (&rule, _) = space.plan.rules.first_key_value().unwrap();
+        let calls = |turn: &Turn| -> HostResult<Vec<_>> {
+            let store = turn.slot.live.as_ref().unwrap().core.store();
+            Ok(store.read(|s| s.scan_relation(space.key(rule.0)))?)
+        };
+        // Ben has sent as much as the service admits for the next three seconds.
+        let now = crate::lifecycle::now();
+        let (service, limit) = (
+            Counted::Service([8; 32]),
+            test_service(8, false).max_requests,
+        );
+        let payer = ben.session.principal;
+        registry
+            .rates()
+            .add(service, payer, (now, now + 3000), limit);
+        space.submit(shared, &mut turn, 1, &ben, "ben")?;
+        assert_eq!(calls(&turn)?.len(), 0);
+        space.submit(shared, &mut turn, 2, &ada, "ada")?;
+        assert_eq!(calls(&turn)?.len(), 1);
+
+        // The next try is due in a task of its own.
+        shared.deliver(turn);
+        shared.tasks.close();
+        tokio::time::timeout(lifetime, shared.tasks.wait()).await?;
+        assert!(crate::lifecycle::now() >= now + 3000);
+        assert_eq!(*asked.lock().unwrap(), ["Ada", "Ben"]);
+        let turn = shared.turn(space.id).await.unwrap();
+        let calls = calls(&turn)?;
+        assert_eq!(calls.len(), 2);
+        let creator = Value::Bytes(ada.session.principal.0.to_vec());
+        assert!(calls.iter().all(|call| call.fields[&7] == creator));
+        // Neither call has a result or an error.
+        let done = Value::Record([(1, Value::Bool(false))].into());
+        assert!(calls.iter().all(|call| call.fields[&11] == done));
         Ok(())
     }
 

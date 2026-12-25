@@ -13,6 +13,8 @@ use commonfabric_core_exec::{Reference, Value};
 use crate::directory::remote::{ExportImage, ImageKey, RemoteLookup, SourceCut};
 use crate::exec_core::{Handles, PublishedSpaceHead, columns::flag_key, wished_handles};
 use commonfabric_core_kernel::Label;
+#[cfg(test)]
+use commonfabric_core_kernel::Recipient;
 use std::sync::Weak;
 
 type Space = [u8; 32];
@@ -2510,6 +2512,10 @@ pub(super) struct Effects {
     pub edits: Vec<(commonfabric_core_store::sequencer::text::Field, Staged, u32)>,
     pub patterns: Vec<(LineageId, pattern::Configuration)>,
     pub destination: Option<([u8; 32], InstancePlan)>,
+
+    /// How many requests the event makes for a person, by the limit that they
+    /// count against.
+    pub asked: BTreeMap<(crate::connectors::Counted, PrincipalId), u32>,
     /// A call into another space, which is the event's only change.
     pub call: Option<super::event::calls::Outgoing>,
     /// The call whose outcome this event's batch records.
@@ -3313,8 +3319,8 @@ export const Note=pattern((s:PatternState<State>)=>{
 }
 
 #[cfg(test)]
-async fn private_generation(scope: &str, viewer: u8, admitted: bool) -> HostResult<()> {
-    foreign_windows(&private_note(scope), Check::Private { viewer, admitted }).await
+async fn private_generation(scope: &str, viewer: u8, recipient: Recipient) -> HostResult<()> {
+    foreign_windows(&private_note(scope), Check::Private { viewer, recipient }).await
 }
 
 #[tokio::test]
@@ -3325,15 +3331,16 @@ async fn changing_a_window_activates_a_newly_eligible_request() -> HostResult<()
 #[tokio::test]
 async fn private_generation_uses_the_request_class() -> HostResult<()> {
     for scope in ["PerSpace", "PerUser"] {
-        private_generation(scope, 1, true).await?;
+        private_generation(scope, 1, Recipient::Service).await?;
     }
     Ok(())
 }
 
 #[tokio::test]
-async fn private_generation_requires_both_sink_and_installer_clearance() -> HostResult<()> {
-    private_generation("PerSpace", 1, false).await?;
-    private_generation("PerUser", 2, true).await
+async fn the_service_and_the_viewer_decide_about_private_generation() -> HostResult<()> {
+    private_generation("PerSpace", 1, Recipient::Everyone).await?;
+    // Only this reader can see the note. The person who made the page cannot.
+    private_generation("PerUser", 2, Recipient::Service).await
 }
 
 #[tokio::test]
@@ -3356,9 +3363,7 @@ export const Note=pattern((s:PatternState<State>)=>{
 
 /// A model service that takes the prompts of these tests and nothing else.
 #[cfg(test)]
-pub(super) fn model_registry(
-    ceiling: commonfabric_core_kernel::Confidentiality,
-) -> HostResult<crate::connectors::Registry> {
+pub(super) fn model_registry(recipient: Recipient) -> HostResult<crate::connectors::Registry> {
     use crate::connectors::{Connector, Delivery, Registry, Reply, test_service};
     use commonfabric_core_exec::outbox::SinkSpec;
 
@@ -3383,7 +3388,7 @@ pub(super) fn model_registry(
     }
     let mut registry = Registry::default();
     let spec = SinkSpec {
-        ceiling,
+        recipient,
         ..test_service(7, true)
     };
     registry.register("model", std::time::Duration::from_secs(60), spec, Model(0))?;
@@ -3483,7 +3488,7 @@ enum Check {
     WindowDemand,
     Private {
         viewer: u8,
-        admitted: bool,
+        recipient: Recipient,
     },
     Sender,
     Wave,
@@ -3870,11 +3875,11 @@ export const Home=pattern((s:PatternState<{title:Default<string,"Ada">}>)=>({tit
         return Ok(());
     }
     let private = match check {
-        Check::Private { viewer, admitted } => Some((viewer, admitted)),
-        Check::Intersecting | Check::WindowDemand => Some((1, true)),
+        Check::Private { viewer, recipient } => Some((viewer, recipient)),
+        Check::Intersecting | Check::WindowDemand => Some((1, Recipient::Service)),
         _ => None,
     };
-    if let Some((viewer, admitted)) = private {
+    if let Some((viewer, recipient)) = private {
         use commonfabric_core_kernel::Atom;
         use commonfabric_core_store::{events::PrincipalId, members::Subject, schema::Role};
         let desc = client.describe_labeled(&note).await?;
@@ -3883,11 +3888,6 @@ export const Home=pattern((s:PatternState<{title:Default<string,"Ada">}>)=>({tit
         };
         let space = space(&note)?;
         let who = Atom::User(key(viewer).did().to_string());
-        let ceiling = if admitted {
-            vec![vec![who.clone()]]
-        } else {
-            vec![]
-        };
         let pair = |n| vec![who.clone(), Atom::User(key(n).did().to_string())];
         let joined = commonfabric_core_kernel::FactoredLabel::try_from(Label {
             confidentiality: vec![pair(2), pair(3)],
@@ -3896,7 +3896,7 @@ export const Home=pattern((s:PatternState<{title:Default<string,"Ada">}>)=>({tit
         let mut turn = shared.turn(space).await.unwrap();
         turn.slot.update(|mut live| {
             if !matches!(check, Check::WindowDemand) {
-                live.application.effects = Arc::new(model_registry(ceiling.clone())?);
+                live.application.effects = Arc::new(model_registry(recipient)?);
             }
             let mut store = live.core.into_store()?;
             if viewer != 1 || intersecting {
@@ -3948,7 +3948,7 @@ export const Home=pattern((s:PatternState<{title:Default<string,"Ada">}>)=>({tit
         }
         .encode_read(&ReadOptions::default())
         .unwrap();
-        let issued = viewer == 1 && admitted;
+        let issued = recipient == Recipient::Service;
         let initial = titles(exchange(&mut socket, request.clone()).await);
         if matches!(check, Check::WindowDemand) {
             // Introduce a missing response between reads without waiting for
@@ -3956,7 +3956,7 @@ export const Home=pattern((s:PatternState<{title:Default<string,"Ada">}>)=>({tit
             assert_eq!(initial, ["MissingService"]);
             let mut turn = shared.turn(space).await.unwrap();
             let live = turn.slot.live.as_mut().unwrap();
-            live.application.effects = Arc::new(model_registry(ceiling)?);
+            live.application.effects = Arc::new(model_registry(recipient)?);
             drop(turn);
             let window = ClientMessage::Window(WindowMessage {
                 sub_id: 1,
@@ -4430,7 +4430,7 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
     if matches!(check, Check::Freshness { .. }) {
         let mut turn = shared.turn(space(&note)?).await.unwrap();
         let live = turn.slot.live.as_mut().unwrap();
-        live.application.effects = Arc::new(model_registry(vec![])?);
+        live.application.effects = Arc::new(model_registry(Recipient::Service)?);
     }
     let diamond = matches!(check, Check::Diamond | Check::Wave);
     let triangle = matches!(check, Check::Triangle);

@@ -7,7 +7,7 @@ use commonfabric_core_ir::{
     plan::*,
 };
 use commonfabric_core_kernel::{
-    FactoredLabel, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, TimedLabel,
+    Access, FactoredLabel, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, TimedLabel,
     decisions::authorize_write, integrity_satisfies_floor, ref_writes::Writer,
 };
 use commonfabric_core_store::schema::projection::{Creation, Place};
@@ -1041,6 +1041,16 @@ impl Machine<'_, '_, '_> {
         label: &TimedLabel,
         site: &InstructionSite,
     ) -> Step<()> {
+        if let Destination::Effect(effect) = destination {
+            let environment = self.environment;
+            let recipient = environment.world.services.get(effect);
+            let recipient = *recipient.ok_or_else(Failure::policy_unavailable)?;
+            let asking = environment.session.clearance();
+            return match self.labels.may_send(asking, label, recipient)? {
+                Access::Allowed => Ok(()),
+                Access::Refused(_) => Err(Failure::write_refused(site)),
+            };
+        }
         let policy = self
             .environment
             .world

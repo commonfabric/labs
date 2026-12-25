@@ -16,11 +16,14 @@ use commonfabric_core_exec::outbox::{
     State,
 };
 use commonfabric_core_ir::identity::SiteId;
-use commonfabric_core_kernel::{Atom, IntegrityAtom, Label};
-use commonfabric_core_server::connectors::{
-    Connector, OutboxDispatcher, Progress,
-    http::{HttpConfig, HttpConnector, HttpRequest, HttpResponse},
-    model::ModelConnector,
+use commonfabric_core_kernel::{Atom, IntegrityAtom, Label, Recipient};
+use commonfabric_core_server::{
+    auth::did,
+    connectors::{
+        Connector, OutboxDispatcher, Progress,
+        http::{HttpConfig, HttpConnector, HttpRequest, HttpResponse},
+        model::ModelConnector,
+    },
 };
 use commonfabric_core_store::{
     binding::Store,
@@ -45,7 +48,7 @@ const AUTH: &str = "Bearer host-only-token";
 
 fn label() -> Label {
     Label {
-        confidentiality: vec![vec![Atom::Service("restricted".into())]],
+        confidentiality: vec![vec![Atom::User(did(&OWNER.0))]],
         integrity: vec![IntegrityAtom::PolicyCertified {
             policy_id: "provider".into(),
             enforcer: None,
@@ -58,14 +61,13 @@ fn sinks() -> BTreeMap<SinkId, SinkSpec> {
         SINK,
         SinkSpec {
             sink_id: SINK,
-            ceiling: label().confidentiality,
             integrity: label().integrity,
-            response_confidentiality: vec![],
             repeatable: true,
             idempotent: true,
             max_retries: 0,
+            max_requests: 64,
             max_response_bytes: 4096,
-            recipient: Default::default(),
+            recipient: Recipient::Service,
         },
     )])
 }
@@ -81,7 +83,12 @@ struct Effect {
 }
 
 impl Effect {
+    /// Commits a request that only its person may read.
     fn commit(payload: Vec<u8>) -> Self {
+        Self::labeled(payload, 1)
+    }
+
+    fn labeled(payload: Vec<u8>, request_label: u32) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(dir.path().join("space")).unwrap();
         store
@@ -108,11 +115,11 @@ impl Effect {
         let mut d = open(dir.path());
         let request = OutboxRequest {
             sink_id: SINK,
+            person: OWNER,
             site: SiteId([5; 32]),
             ordinal: 0,
             payload_bytes: payload,
-            request_label: 1,
-            branch_label: 0,
+            request_label,
             expires_at_ms: END,
             response_target: target,
         };
@@ -161,6 +168,14 @@ impl Effect {
             d: open(self.dir.path()),
             ..self
         }
+    }
+
+    /// From now on everyone can read what the service receives. The space has
+    /// this role for everyone.
+    fn publish(&mut self, everyone: Option<Role>) {
+        self.d.sinks_mut().get_mut(&SINK).unwrap().recipient = Recipient::Everyone;
+        let store = self.d.store_mut();
+        store.set_member(Subject::Everyone, everyone).unwrap();
     }
 
     fn dispatch(&mut self, connector: &mut dyn Connector) {
@@ -641,7 +656,7 @@ async fn a_request_that_the_service_refuses_is_not_reported_as_an_outage() {
 fn refused(connector: &mut dyn Connector, payload: Vec<u8>, reason: Failure) {
     let mut effect = Effect::commit(payload);
     if reason == Failure::Denied {
-        effect.d.sinks_mut().get_mut(&SINK).unwrap().ceiling.clear();
+        effect.publish(Some(Role::Reader));
     }
     effect.dispatch(connector);
     assert_eq!(
@@ -663,10 +678,8 @@ async fn a_service_of_everyone_gets_nothing_from_a_space_that_became_private() {
     let peer = Peer::bind().await;
     let mut http = peer.http();
     for reader in [Some(Role::Reader), None] {
-        let mut effect = Effect::commit(fetch());
-        effect.d.sinks_mut().get_mut(&SINK).unwrap().recipient = Recipient::Everyone;
-        let store = effect.d.store_mut();
-        store.set_member(Subject::Everyone, reader).unwrap();
+        let mut effect = Effect::labeled(fetch(), 0);
+        effect.publish(reader);
         effect.dispatch(&mut http);
         let request = effect.d.outbox().request(effect.id).unwrap().unwrap();
         assert_eq!(request.attempt > 0, reader.is_some());
@@ -678,7 +691,7 @@ async fn a_service_of_everyone_gets_nothing_from_a_space_that_became_private() {
 }
 
 #[tokio::test]
-async fn destination_changes_and_a_tightened_ceiling_stop_both_connectors_before_reservation() {
+async fn destination_changes_and_a_private_value_stop_both_connectors_before_reservation() {
     let peer = Peer::bind().await;
     let mut http = peer.http();
     let mut model = peer.model();

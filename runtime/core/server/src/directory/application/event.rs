@@ -8,7 +8,7 @@ use crate::session::DeliveryOrigin;
 use crate::{
     HostResult,
     auth::did,
-    connectors::{AGENTS, OutboxDispatcher, Registry, Service, note_refusal},
+    connectors::{AGENTS, Counted, OutboxDispatcher, Registry, Service, note_refusal},
     describe::verb_role,
     directory::{
         CreationPolicy, SpaceId,
@@ -25,7 +25,7 @@ use commonfabric_core_exec::{
     Datum, Value,
     client::{self, BrowserSession},
     eval::{Evaluator, EventOrigin},
-    outbox::{OutboxCheck, OutboxRequest, OutboxResponse, ResponseEvent},
+    outbox::{OutboxCheck, OutboxRequest, OutboxResponse, Recipient, ResponseEvent},
     roles::SpaceRoles,
     runtime::{Change, Destination, Run, WritePolicy, apply_rows, setter_field},
     space_instance::{AdminError, PrincipalId, Role, SpaceInstance},
@@ -2541,7 +2541,11 @@ impl Execution<'_> {
             }
             None => {
                 let labels = &mut commonfabric_core_kernel::LabelDictionary::new();
-                self.project_with(actor, peer, instance, installed, false, labels, named)
+                let reader = match input {
+                    Input::Demand(reader, _) => reader.peer,
+                    _ => peer,
+                };
+                self.project_with(actor, reader, instance, installed, false, labels, named)
             }
         }
         .ok_or(ReasonClass::NotFound)?;
@@ -2637,20 +2641,8 @@ impl Execution<'_> {
             // `Self::service` gives the reason for a missing service, if the
             // handler makes the request at all.
             let service = registry.service(&effect.sink);
-            let confidentiality = service.map_or_else(Vec::new, |s| s.spec.ceiling.clone());
-            let ceiling = labels
-                .intern(commonfabric_core_kernel::Label {
-                    confidentiality,
-                    ..Default::default()
-                })
-                .map_err(|_| ReasonClass::Policy)?;
-            world.destinations.insert(
-                Destination::Effect(id),
-                WritePolicy {
-                    ceiling,
-                    integrity: None,
-                },
-            );
+            let recipient = service.map_or(Recipient::Service, |s| s.spec.recipient);
+            world.services.insert(id, recipient);
         }
         let (mut caller, display) = policy.session(&session, 0, &labels)?;
         if let Some(creator) = self.core.and_then(|core| {
@@ -3599,8 +3591,11 @@ impl Execution<'_> {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| ReasonClass::Policy)?;
         // The core merge callback admits only current writers. Senders
-        // can enter through the ordinary space writer alone.
-        if let Some(core) = self.core {
+        // can enter through the ordinary space writer alone. A page's request
+        // writes nothing here, so whoever may read the page can make it.
+        if let Some(core) = self.core
+            && !matches!(input, Input::Demand(..))
+        {
             core.check_sender_commit(actor, Some(required), writes, |owner, label| {
                 client::BrowserPolicy {
                     access: Default::default(),
@@ -3617,7 +3612,27 @@ impl Execution<'_> {
                 .is_ok_and(|(_, display)| display.allows(label))
             })?;
         }
+        // What each request discloses, with its nested values and what decided that
+        // it is made.
+        let mut disclosed = BTreeMap::new();
+        for (index, entry) in run.changes.iter().enumerate() {
+            if let Change::Enqueue(_, payload) = &entry.change {
+                let label =
+                    commonfabric_core_exec::outbox::native::disclosure(payload, &mut labels)
+                        .and_then(|label| labels.join_ids(&label, &entry.label).ok())
+                        .ok_or(ReasonClass::Policy)?;
+                disclosed.insert(index, label);
+            }
+        }
         let staged_labels = std::cell::RefCell::new(Vec::new());
+        let stage = |shape: &commonfabric_core_kernel::FactoredLabel| {
+            let mut staged = staged_labels.borrow_mut();
+            let index = staged.iter().position(|v| v == shape).unwrap_or_else(|| {
+                staged.push(shape.clone());
+                staged.len() - 1
+            });
+            classes.next_class(index).map_err(|_| ReasonClass::Policy)
+        };
         let class_for = |label: &commonfabric_core_kernel::TimedLabel,
                          ceiling: Option<PolicyId>| {
             use commonfabric_core_kernel::IntegrityAtom;
@@ -3650,19 +3665,15 @@ impl Execution<'_> {
             if installed.branch.is_some() || !admitted {
                 return Err(ReasonClass::Policy);
             }
-            let mut staged = staged_labels.borrow_mut();
-            let index = staged.iter().position(|v| v == shape).unwrap_or_else(|| {
-                staged.push(shape.clone());
-                staged.len() - 1
-            });
-            classes.next_class(index).map_err(|_| ReasonClass::Policy)
+            stage(shape)
         };
         let class = |label: &commonfabric_core_kernel::TimedLabel| class_for(label, None);
         let mut ordinals = BTreeMap::<EffectId, u64>::new();
+        let mut asked = BTreeMap::<Counted, u32>::new();
         let mut requests = Vec::new();
         let mut changed = std::collections::BTreeSet::new();
         let mut first_rows = false;
-        for entry in &run.changes {
+        for (index, entry) in run.changes.iter().enumerate() {
             match &entry.change {
                 Change::Create(key, _)
                 | Change::Remove(key)
@@ -3712,9 +3723,31 @@ impl Execution<'_> {
                     let effect = &plan.effects[id];
                     let service = self.service(registry, &effect.sink)?;
                     let sink = service.spec;
+                    // `Requests::reserve` counts the requests of a page.
+                    if !matches!(input, Input::Demand(..))
+                        && let Some(core) = self.core
+                    {
+                        let roles = SpaceRoles::new(core.store().members());
+                        let payer = roles.payer(core.space_id(), self.began.unwrap_or(actor));
+                        let what = Counted::Service(sink.sink_id);
+                        let asked = asked.entry(what).or_insert(0);
+                        *asked += 1;
+                        let now = event.admitted_at_ms as u64;
+                        let sent = registry.rates().sent(what, payer, now);
+                        if sent.saturating_add(*asked) > sink.max_requests {
+                            // No interval has room for an event that alone asks
+                            // for more than the limit.
+                            if *asked <= sink.max_requests {
+                                self.over_rate.set(Some(now + 1000));
+                            }
+                            return Err(ReasonClass::Budget);
+                        }
+                        effects.asked.insert((what, payer), *asked);
+                    }
                     let ordinal = ordinals.entry(*id).or_default();
                     requests.push(OutboxRequest {
                         sink_id: sink.sink_id,
+                        person: actor,
                         site: handler_site(instance, *id),
                         ordinal: *ordinal,
                         payload_bytes: if registry.is_harness(&sink.sink_id) {
@@ -3762,10 +3795,10 @@ impl Execution<'_> {
                                             Input::Verb(..) | Input::Issue(..) | Input::Call(_)
                                         ) =>
                                 {
-                                    commonfabric_core_exec::outbox::native::Request::public(
-                                        payload, &labels, false,
+                                    commonfabric_core_exec::outbox::native::Request::of_handler(
+                                        payload,
                                     )
-                                    .ok_or(ReasonClass::Policy)?
+                                    .ok_or(ReasonClass::Invalid)?
                                 }
                                 Value::Record(_) => {
                                     let Input::Demand(_, activation) = input else {
@@ -3806,16 +3839,19 @@ impl Execution<'_> {
                                     .ok_or(ReasonClass::Policy)
                             };
                             if !commonfabric_core_kernel::can_write(
-                                &portable(&payload.label)?,
+                                &portable(&disclosed[&index])?,
                                 &portable(bound)?,
                             ) {
                                 return Err(ReasonClass::Policy);
                             }
                             class(bound)?
                         } else {
-                            class(&payload.label)?
+                            // The label of a request says who may read it, and
+                            // the pattern stores nothing with it.
+                            let shape = labels.resolve(&disclosed[&index]);
+                            let shape = shape.map_err(|_| ReasonClass::Policy)?;
+                            classes.find_class(shape).map_or_else(|| stage(shape), Ok)?
                         },
-                        branch_label: class(&entry.label)?,
                         // Connectors compare this with the clock.
                         expires_at_ms: event
                             .admitted_at_ms
@@ -4213,19 +4249,6 @@ impl Execution<'_> {
         }
         if installed.branch.is_some() {
             for request in requests.drain(..) {
-                let denied = |_| ReasonClass::Policy;
-                let left = classes
-                    .label(request.request_label)
-                    .ok_or(ReasonClass::Policy)?
-                    .clone();
-                let right = classes
-                    .label(request.branch_label)
-                    .ok_or(ReasonClass::Policy)?
-                    .clone();
-                let joined = classes.join(&left, &right).map_err(denied)?;
-                let label = classes
-                    .class_id(joined.class_id())
-                    .ok_or(ReasonClass::Policy)?;
                 overlay
                     .outbox
                     .push(commonfabric_core_store::sequencer::OutboxEntry {
@@ -4237,8 +4260,8 @@ impl Execution<'_> {
                         ),
                         sink: request.sink_id.to_vec(),
                         payload: request.payload_bytes,
-                        label,
-                        principal: actor.0,
+                        label: request.request_label,
+                        principal: request.person.0,
                         expires_at_ms: request.expires_at_ms,
                     });
             }
@@ -5385,6 +5408,14 @@ fn commit_batch(
     }
     match &report {
         Ok(batch) => {
+            if !batch.outbox.is_empty() {
+                let now = time as u64;
+                for (&(what, payer), &requests) in &effects.asked {
+                    registry
+                        .rates()
+                        .add(what, payer, (now, now + 1000), requests);
+                }
+            }
             let changed = |relation| batch.changed.iter().any(|row| row.0 == relation);
             sequencing
                 .positions
@@ -5553,6 +5584,8 @@ impl super::Worker {
         let execution = Execution {
             render_slice: Default::default(),
             used: Default::default(),
+            began: None,
+            over_rate: Default::default(),
             render_positions: None,
             member_asset: None,
             windows: None,

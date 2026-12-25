@@ -93,9 +93,9 @@ and 6 replace those checks and `LinkAudience`. `sender_may_read_row` keeps using
 the stored label alone, because the `sender` role cannot read the space. Until
 change 4, the callers of `members_label` replace `Space(here)` by the list of
 people, also inside a clause with alternatives: `User(Ana) or Space(here)`
-becomes Ana or one of the list. Whichever of this change and plan 6, change 2a
-lands second removes the condition of plan 6, change 1, that an `everyone`
-service takes requests only from a space that everybody may read.
+becomes Ana or one of the list. This change also removes the condition of
+EFFECT-2 that an `everyone` service takes requests only from a space that
+everybody may read (`SinkSpec::serves`).
 
 _Exported policies:_ `resolve` takes the space of the instance as an argument
 that cannot be missing. `Space(here)` and the `PolicyRef.space` of an exported

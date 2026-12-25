@@ -9,14 +9,14 @@ use commonfabric_core_exec::{
     effects::embed::{EmbeddingBinding, EmbeddingIndex, EmbeddingState, EmbeddingText},
     outbox::{
         OutboxCheck, RequestId, SinkId, SinkSpec,
-        derived::{Binding, DerivedRequestKey, PayerConfig, Site},
+        derived::{Binding, DerivedRequestKey, Site},
     },
 };
 use commonfabric_core_ir::{
     identity::Id,
     plan::{ExecutablePlan, Text, decode_executable},
 };
-use commonfabric_core_kernel::{Atom, Label, make_principal};
+use commonfabric_core_kernel::{Atom, Clearance, Label, make_principal};
 use commonfabric_core_server::connectors::OutboxDispatcher;
 use commonfabric_core_store::{
     binding::Store,
@@ -41,6 +41,15 @@ const OWNER: PrincipalId = PrincipalId([4; 32]);
 
 pub fn secret() -> Atom {
     Atom::Service("private".into())
+}
+
+/// The access of somebody who may read the secret text. The owner may not.
+fn clearance(now: u64) -> Clearance {
+    Clearance::new(
+        &make_principal(now / 1000, &[secret()]),
+        &[],
+        Default::default(),
+    )
 }
 
 pub fn id(n: u32) -> Id {
@@ -122,20 +131,18 @@ impl Space {
             .unwrap();
         let sink = SinkSpec {
             sink_id: FIRST.sink_id,
-            ceiling: vec![],
             integrity: vec![],
-            response_confidentiality: vec![],
             repeatable: true,
             idempotent: true,
             max_retries: 0,
+            max_requests: 64,
             max_response_bytes: FIRST.dimension * 4,
-            recipient: Default::default(),
+            recipient: commonfabric_core_kernel::Recipient::Service,
         };
         let policy = Binding {
             sink_id: FIRST.sink_id,
             parameters: FIRST.parameters(),
             allow_demand: true,
-            payer: PayerConfig::SpaceBudget([9; 32]),
             expires_at_ms: 100_000,
             debounce_ms: 0,
             max_requests: ROWS,
@@ -201,7 +208,7 @@ impl Space {
 
     pub fn read(&self, outbox: &Outbox, n: u32, now: u64) -> EmbeddingState {
         self.index
-            .read(id(n), outbox, &make_principal(now / 1000, &[secret()]), now)
+            .read(id(n), outbox, &clearance(now), now)
             .unwrap()
             .unwrap()
     }
@@ -213,12 +220,11 @@ impl Space {
         now: u64,
     ) -> Vec<commonfabric_core_store::vectors::Entry> {
         let classes = LabelStore::open(outbox.store()).unwrap();
-        let facts = [secret()];
-        let principal = make_principal(now / 1000, &facts);
+        let clearance = clearance(now);
         rows.into_iter()
             .map(|n| {
                 self.index
-                    .entry(0, id(n), outbox, &classes, &principal, now)
+                    .entry(0, id(n), outbox, &classes, &clearance, now)
                     .unwrap()
                     .unwrap()
             })

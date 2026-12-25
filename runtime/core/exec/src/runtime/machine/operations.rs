@@ -2,7 +2,7 @@
 
 use crate::try_map;
 use commonfabric_core_ir::plan::*;
-use commonfabric_core_kernel::PrincipalClaim;
+use commonfabric_core_kernel::{Access, PrincipalClaim};
 use commonfabric_core_oplib::{profile::BootstrapLibraryOp, search, vector};
 
 use super::{Datum, Failure, FailureKind, Frame, Machine, RunFault, Slot, Step, Value};
@@ -1340,7 +1340,11 @@ impl Machine<'_, '_, '_> {
                     .filter(|binding| binding.dimension > 0)
                     .ok_or_else(Failure::policy_unavailable)?;
                 input.label = self.operation_label()?;
-                let response = if self.labels.can_write_ids(&input.label, &binding.ceiling)? {
+                let asking = self.environment.session.clearance();
+                let sent = self
+                    .labels
+                    .may_send(asking, &input.label, binding.recipient)?;
+                let response = if sent == Access::Allowed {
                     let mut response = self.read(|| Read::Embedding {
                         sink: sink.clone(),
                         model: binding.model,
@@ -1354,7 +1358,7 @@ impl Machine<'_, '_, '_> {
                     // SEARCH-32 exposes a labeled error without contacting the sink.
                     self.branch_on()?;
                     Datum::new(
-                        Value::Text(Text::from("Embedding request exceeds sink ceiling")),
+                        Value::Text(Text::from("The service may not receive this text")),
                         input.label,
                     )
                 };

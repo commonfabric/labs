@@ -1,6 +1,6 @@
 //! Durable effect attempts, create-only egress, and response inputs (EFFECT-11).
 
-use commonfabric_core_kernel::Label;
+use commonfabric_core_kernel::{FactoredLabel, Label};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -259,6 +259,18 @@ impl From<Binding> for StoredBinding {
             owning_row: binding.owning_row,
         }
     }
+}
+
+/// An answer has the readers of its request, also those that a release rule of
+/// its label lets in, and the evidence of its service.
+fn answer_label(labels: &LabelStore, request: &Request) -> Option<FactoredLabel> {
+    let asked = labels.label(request.request_label)?;
+    let asked = labels.dictionary().resolve(asked).ok()?;
+    let plain = Label {
+        confidentiality: asked.confidentiality().to_vec(),
+        integrity: request.binding.response_label.integrity.clone(),
+    };
+    FactoredLabel::new(plain, asked.exchange_units().to_vec()).ok()
 }
 
 /// Completes a sequencer entry inside its own batch. Refused overlays have
@@ -801,15 +813,13 @@ impl Outbox {
             (_, State::Sent) => State::Completed,
             _ => return Err(Error::Format("Invalid outbox transition")),
         };
-        let stamp = request.binding.response_label.clone();
-        let shape = commonfabric_core_kernel::FactoredLabel::try_from(stamp.clone())
-            .map_err(|_| Error::Format("Invalid sink label"))?;
         let mut labels = LabelStore::load_for_writer(self.store())
             .map_err(|_| Error::Format("Cannot resolve sink label"))?;
+        let shape = answer_label(&labels, request).ok_or(Error::Format("Invalid sink label"))?;
         let label = match labels.find_class(&shape) {
             Some(id) => id,
             None => labels
-                .write(self.store_mut(), |tx| tx.intern_class(stamp))
+                .write(self.store_mut(), |tx| tx.intern_class_shape(&shape))
                 .map_err(|error| match error {
                     crate::labels::Error::Binding(error) => error,
                     _ => Error::Format("Cannot store sink label"),

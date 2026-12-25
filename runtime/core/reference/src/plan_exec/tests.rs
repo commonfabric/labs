@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use commonfabric_core_ir::identity::{Cause, SpaceIdentity, mint};
 use commonfabric_core_kernel::{
     Atom, Clearance, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, MemoPosition,
-    TimedLabel, make_principal,
+    Recipient, TimedLabel, make_principal,
 };
 use commonfabric_core_oplib::{Fuel, collections::Family, profile::BootstrapLibraryOp as Profile};
 
@@ -334,10 +334,10 @@ impl Fixture {
         let world = World {
             existence: BTreeMap::from([(RELATION, public.clone())]),
             field_labels: BTreeMap::from([((RELATION, FIELD), public.clone())]),
+            services: BTreeMap::from([(EffectId(0), Recipient::Service)]),
             destinations: [
                 (Destination::Field(RELATION, FIELD), public.clone()),
                 (Destination::Membership(RELATION), public.clone()),
-                (Destination::Effect(EffectId(0)), secret.clone()),
                 (Destination::Handler(HandlerId(0)), secret.clone()),
             ]
             .into_iter()
@@ -896,10 +896,8 @@ fn nested_local_mutation_is_visible_to_aliases_and_staged_values_are_snapshots()
     let mut fixture = Fixture::new();
     fixture
         .world
-        .destinations
-        .get_mut(&Destination::Effect(EffectId(0)))
-        .unwrap()
-        .ceiling = fixture.public.clone();
+        .services
+        .insert(EffectId(0), Recipient::Everyone);
     let mut plan = plan();
     let mut body = Body::new(&[INT, INT, INT]);
     let array = body.add(
@@ -2501,7 +2499,7 @@ fn embeddings_check_the_bound_model_dimension_and_request_label() {
             EmbeddingBinding {
                 model,
                 dimension,
-                ceiling: fixture.public.clone(),
+                recipient: Recipient::Everyone,
                 response: fixture.secret.clone(),
             },
         );
@@ -2525,7 +2523,7 @@ fn embeddings_check_the_bound_model_dimension_and_request_label() {
     };
     assert_eq!(
         *fields[&0].value,
-        Value::Text(text("Embedding request exceeds sink ceiling"))
+        Value::Text(text("The service may not receive this text"))
     );
     assert_eq!(*fields[&1].value, Value::Bool(false));
     assert!(!fields.contains_key(&2));

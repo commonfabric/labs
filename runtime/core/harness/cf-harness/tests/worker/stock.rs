@@ -404,10 +404,6 @@ export const Work=pattern((s:PatternState<State>)=>{
     };
     let spec = SinkSpec {
         integrity: vec![stamp.clone()],
-        ceiling: readers
-            .iter()
-            .map(|&n| vec![Atom::User(key(n).did().to_string())])
-            .collect(),
         ..spec()
     };
     let mut registry = Registry::default();

@@ -95,6 +95,9 @@ struct Limits {
     request_ms: u64,
     max_response_bytes: usize,
     max_retries: u32,
+
+    /// For each person, in a second.
+    max_requests: u32,
 }
 
 impl Default for Limits {
@@ -104,6 +107,7 @@ impl Default for Limits {
             request_ms: 60 * 60 * 1000,
             max_response_bytes: 256 * 1024,
             max_retries: 0,
+            max_requests: 64,
         }
     }
 }
@@ -246,7 +250,7 @@ impl Service {
     fn recipient(&self) -> HostResult<Recipient> {
         match (self.recipient, self.kind) {
             (Some(Audience::Everyone), _) => Ok(Recipient::Everyone),
-            (Some(Audience::Deployment), _) | (None, Kind::Model) => Ok(Recipient::Deployment),
+            (Some(Audience::Deployment), _) | (None, Kind::Model) => Ok(Recipient::Service),
             (None, _) => Err(
                 "The field \"recipient\" is missing. Write \"deployment\" if only \
                  the service learns what it receives, and \"everyone\" if others can see it or \
@@ -308,15 +312,17 @@ impl Service {
                 "Only a service that is \"idempotent\" can have a limit \"max_retries\"".into(),
             );
         }
+        if limits.max_requests == 0 {
+            return Err("The limit \"max_requests\" must not be 0".into());
+        }
         let sink_id = service_id(name, self.kind.name(), &lower);
         let spec = SinkSpec {
             sink_id,
-            ceiling: vec![],
             integrity: vec![answered_by(name)],
-            response_confidentiality: vec![],
             repeatable,
             idempotent,
             max_retries: limits.max_retries,
+            max_requests: limits.max_requests,
             max_response_bytes: limits.max_response_bytes,
             recipient,
         };
@@ -454,10 +460,10 @@ mod tests {
         assert_eq!(
             kinds,
             [
-                (true, true, Recipient::Deployment),
+                (true, true, Recipient::Service),
                 (true, true, Recipient::Everyone),
-                (true, false, Recipient::Deployment),
-                (false, true, Recipient::Deployment),
+                (true, false, Recipient::Service),
+                (false, true, Recipient::Service),
             ]
         );
         assert_eq!(service("model").lifetime, Duration::from_secs(3600));
@@ -570,6 +576,8 @@ mod tests {
         }
         refused(http("methods", json!(["TRACE"])), "must be an origin");
         refused(http("limits", json!({ "attempt_ms": 0 })), "must not be 0");
+        let none = json!({ "max_requests": 0 });
+        refused(http("limits", none), "\"max_requests\" must not be 0");
         refused(
             http("limits", json!({ "request_ms": 0 })),
             "no valid time limit",

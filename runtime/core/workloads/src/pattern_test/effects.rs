@@ -5,9 +5,9 @@ use commonfabric_core_exec::{
     demand::Consumer,
     eval::EventOrigin,
     outbox::{
-        DerivedRequestKey, DerivedRequests, Failure, OutboxCheck, OutboxResponse, PayerConfig,
+        DerivedRequestKey, DerivedRequests, Failure, OutboxCheck, OutboxResponse, Recipient,
         SinkSpec,
-        derived::{Binding, Demand, DerivedFailure, Site},
+        derived::{Asking, Binding, Demand, DerivedFailure, Site},
         native::{self, Request, Slot, input},
     },
     requests::{Asked, Classes, Host},
@@ -75,8 +75,6 @@ pub(super) fn open(
                 .entry(sink_id)
                 .or_insert(SinkSpec {
                     sink_id,
-                    ceiling: vec![],
-                    response_confidentiality: vec![],
                     integrity: vec![IntegrityAtom::PolicyCertified {
                         policy_id: name,
                         enforcer: None,
@@ -85,7 +83,8 @@ pub(super) fn open(
                     idempotent: true,
                     max_retries: 0,
                     max_response_bytes: 262144,
-                    recipient: Default::default(),
+                    max_requests: u32::MAX,
+                    recipient: Recipient::Service,
                 })
                 .repeatable |= effect.repeatable;
         }
@@ -160,7 +159,7 @@ impl Host for Requests {
         &self,
         rule: RuleId,
         request: &Request,
-        labels: &LabelDictionary,
+        labels: &mut LabelDictionary,
     ) -> std::result::Result<DerivedRequestKey, &'static str> {
         let (site, sink) = &self.sites[&rule];
         let label = labels.resolve(&request.label).map_err(|_| "Denied")?;
@@ -370,11 +369,16 @@ impl Runner<'_> {
         snap: &Snapshot,
         projected: &Requests,
     ) -> Result<Refused> {
-        let viewer = self.actors[self.session_principals[actor]]
-            .session
-            .principal;
+        let principal = |actor: usize| {
+            self.actors[self.session_principals[actor]]
+                .session
+                .principal
+        };
+        let asking = Asking {
+            person: principal(actor),
+            payer: principal(cause.unwrap_or(actor)),
+        };
         let plan = self.instances[index].plan.verified();
-        let installer = self.effects.installer;
         let now = self.time as u64;
         let asked = projected.asked.take();
         let mut asked = Vec::from_iter(asked.iter().filter(|(_, request)| request.unsettled));
@@ -420,7 +424,6 @@ impl Runner<'_> {
                         sink_id: *sink_id,
                         parameters: vec![],
                         allow_demand: true,
-                        payer: PayerConfig::Installer(installer),
                         expires_at_ms: i64::MAX,
                         debounce_ms: 0,
                         max_requests: plan.rules[&id].budget.effects,
@@ -438,7 +441,7 @@ impl Runner<'_> {
                     requests.release(demand(key));
                 } else {
                     let (class, payload) = (key.label_class, request.payload.clone());
-                    requests.demand(demand(key), viewer, class, payload, now);
+                    requests.demand(demand(key), asking, class, payload, now);
                 }
             }
             if released {
@@ -459,7 +462,7 @@ impl Runner<'_> {
             let site = &projected.sites[&id].0;
             let requests = self.effects.requests.get_mut(&(index, id));
             let requests = requests.ok_or("missing request site")?;
-            requests.demand(demand(key), viewer, class, request.payload.clone(), now);
+            requests.demand(demand(key), asking, class, request.payload.clone(), now);
             self.effects
                 .fire(&mut self.store, self.time, plan.hash().0, (index, id), site)?;
             let requests = self.effects.requests.get_mut(&(index, id));

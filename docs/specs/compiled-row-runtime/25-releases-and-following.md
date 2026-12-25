@@ -432,8 +432,8 @@ rows is computed, recorded, and shown, and none of it is held back.
   label, an incompatible type, and a broken consumer are refused
   (LIFE-12). An input reads nothing until it is bound, and an upgrade under a
   follow does not bind it (FOLLOW-28). A sink the release declares is found by
-  its name ([EFFECT-1](10-effects-and-agents.md)), and its ceiling and its
-  recipient are checked at every request
+  its name ([EFFECT-1](10-effects-and-agents.md)), and what a person may send
+  to it is checked at every request
   ([EFFECT-2](10-effects-and-agents.md)). A rule the release adds is
   checked at each firing
   ([VIEW-67](07-queries-views-and-rules.md)), with the follow in the
@@ -464,7 +464,7 @@ statement.
   | --- | --- | --- | --- |
   | An instance, its rows, its state, its address, and a name bound to it | The instance's identifier | Yes | LIFE-11 |
   | A binding of an input, and an override | The instance and the input's identifier | Yes | The contract, at the upgrade ([XSPACE-37](12-across-spaces-and-servers.md#contracts-at-binding)) |
-  | A service that the pattern uses | The name in the plan (EFFECT-1) | Yes. The fields that flow into it may be more (FOLLOW-32) | The sink's ceiling and recipient, at each request (EFFECT-2) |
+  | A service that the pattern uses | The name in the plan (EFFECT-1) | Yes. The fields that flow into it may be more (FOLLOW-32) | What the person who asks may send to it, at each request (EFFECT-2) |
   | A consumer bound to an export, in this space or another, and a lease on it | The export's identifier | Yes | The contract. An upgrade that breaks it is refused (LIFE-12), and a follow never upgrades the consumer |
   | A verb reference, and a delegation's scope that names a verb | The lineage and the verb's identifier or exported name | Yes | [IDENT-14](22-identity-and-delegation.md#acting-for-a-principal), at each use. A new verb is covered only by a scope of every verb |
   | A pattern reference stored anywhere | The plan's hash and its home | It makes an instance of the version the space holds | [DATA-78](05-data-model.md) |

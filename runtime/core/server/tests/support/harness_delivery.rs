@@ -304,17 +304,13 @@ async fn listen(dir: &Path, readers: &[u8]) -> Listening {
     };
     let spec = SinkSpec {
         sink_id: SINK,
-        ceiling: vec![],
         integrity: vec![stamp.clone()],
-        response_confidentiality: readers
-            .iter()
-            .map(|&n| vec![Atom::User(key(n).did().to_string())])
-            .collect(),
         repeatable: false,
         idempotent: true,
         max_retries: 0,
+        max_requests: 64,
         max_response_bytes: 4096,
-        recipient: Default::default(),
+        recipient: commonfabric_core_kernel::Recipient::Service,
     };
     let mut registry = Registry::default();
     let queue = Harness {
@@ -598,7 +594,10 @@ async fn delivery(readers: &[u8], stricter: &[u8]) {
                 .class_shape(row.field_labels[&columns[name]])
                 .unwrap()
                 .confidentiality(),
-            spec.response_confidentiality,
+            readers
+                .iter()
+                .map(|&n| vec![Atom::User(key(n).did().to_string())])
+                .collect::<Vec<_>>(),
             "{name}"
         );
     }

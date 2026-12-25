@@ -23,39 +23,38 @@ check 2 of the guide. The entries and the calls without private text are built
 Paths are in `runtime/core/`. An entry of `services` in `server.json`
 (`server/src/launch/services.rs`) is found by the name of the effect alone.
 
-**Only data without declared readers is sent.** Every service has an empty
-`ceiling`. At commit (`submit_using`) and at dispatch (`verify`,
-`exec/src/outbox/mod.rs`) the label of the request has to fit it. For a page,
-`Requests::key` (`server/src/directory/application/demand.rs`) asks for the
-viewer _and_ the sponsor. Before that, `Request::public`
-(`exec/src/outbox/native.rs`) refuses a web request that is not public,
-`source_label` a label with a release rule, and
-`exec/src/runtime/machine/operations.rs` compares the ceiling.
+**The person who asks decides what is sent.** `LabelDictionary::may_send`
+(`kernel/src/denied.rs`) says whether they may send a value to the recipient of
+the service. A page asks it before it shows a request as pending
+(`Requests::key` in `server/src/directory/application/demand.rs`), a commit asks
+it for each request (`submit_using`), and so does each attempt (`verify`, both
+in `exec/src/outbox/mod.rs`).
 
 **An `everyone` service takes requests only from a space that everybody may
 read** (`SinkSpec::serves`, asked in the same three places), because ordinary
-data has no clause for its space yet. Whichever of 2a and plan 2, change 2 lands
-second removes this condition. A `deployment` service needs none: a value from
-another space or with declared readers has a label and is refused, and the answer
-stays in the space.
+data has no clause for its space yet. Plan 2, change 2 removes this condition.
 
-**A request of a page counts for the creator** of the instance
-(`SpaceRoles::asks_for_pages`), or for an owner after the creator has lost the
-role `writer`. All viewers of a call share `maxRequests`.
+**Requests count for each person**, in memory: `max_requests` for a service and
+`maxRequests` for a call. A visitor without an entry in the member list counts
+as one person with all other visitors of the space.
+
+**A press still needs the role `writer`** to send a request (`authorized`),
+wherever its answer is written.
 
 **No request of `agent()` is stored.** The call fails at once with
 `unavailable` (`Execution::service` in `event.rs`), because nothing could take
-the request. Only tests call `register_harness`. Nothing in `server/src` fills
-`World::embeddings` for `embed`.
+the request. Only tests call `register_harness`.
+
+**No server can ask for an embedding.** Nothing in `server/src` fills
+`World::embeddings`, and nothing there answers `Read::Embedding`.
 
 ## Target
 
 A pattern never chooses an address: `fetch` takes a path. So only a person who
 follows a link and the browser of an agent reach an address that the operator
-did not list, and there it counts as everyone. `limits` gets `max_requests`,
-which is 64 a second for each person (2a). The kind `embed` (2a) is repeatable
-and idempotent, like `model` and, for GET, `http`, so a page may cause its
-requests and they survive a restart.
+did not list, and there it counts as everyone. The kind `embed` (2c) is
+repeatable and idempotent, like `model` and, for GET, `http`, so a page may
+cause its requests and they survive a restart.
 
 `recipient` is required for `http` and `post`. `deployment` means that only the
 service receives the data and that an answer depends on nothing that another
@@ -63,19 +62,8 @@ request sent. `everyone` means that others can see what arrives or read it back
 later, as with every API that stores under the one account of the deployment. It
 receives only what everyone may read or what a release covers.
 
-The kernel gets one function, for the server and the harness. For a service, the
-person who asks must be allowed to read the value.
-
-```rust
-pub enum Recipient { Service, Everyone }
-impl LabelDictionary {
-    // `Checked` and `Access` are in kernel/src/denied.rs. Plan 2 adds `Unknown`.
-    pub fn may_send(&mut self, asking: &Clearance, value: &TimedLabel, to: Recipient)
-        -> Checked;
-}
-```
-
-With `Unknown`, nothing is sent until that space has answered.
+The harness asks the kernel with `may_send` too. Plan 2 adds `Unknown` to its
+answers. With `Unknown`, nothing is sent until that space has answered.
 
 **The agent queue is the outbox** of the service `harness` of kind `agent`,
 which exists without an entry. The space instance shows it:
@@ -93,38 +81,21 @@ delegation, may use this. They pay for the run of their harness.
 
 ## Changes
 
-**2a. The label decides, and requests count for each person.** `may_send`
-replaces `ceiling`, `fits`, the comparison in the machine, `Request::public`,
-`response_confidentiality` and the refusal in `source_label`. A request keeps
-its release rules, and the answer gets them. An `embed` kind fills
-`World::embeddings`. `payer` and the request's principal are the person whose
-page or press asked, also through a rule that their event started. For an event
-that nobody sent, such as one of a clock or an import, they are the creator of
-the instance, and for a run that carries out a standing instruction the person
-who gave it, as statement 8 of the guide says. The sponsor and `PayerConfig` go.
-So the role test in `authorized` (`exec/src/outbox/mod.rs`) stays for presses
-only: exactly those who may read a page's request read its answer. `sent` and
-`reserve` in `demand.rs` and `usage` in `exec/src/outbox/derived.rs` count by
-`payer`, not by label class, and `submit_using` counts presses the same way. A
-request above the limit is refused with `budget` and the detail `Limit`. A new
-key costs nothing, so visitors without an entry of their own in the member list
-count as one person for each space. The limit is for fairness and the operator's
-cost.
-
-_Tests,_ `stock_effects.rs`: a page of a viewer who is not the creator
-summarizes their private note, and only they read the answer; one person reaches
-the limit with several private labels, and another is served; ten visitors with
-new keys share a limit; pages of a reader work after the creator has left. _A
-person notices:_ a private note can be translated, and the search by meaning in
-Topics works. +700 −650.
-
 **2b. The role follows from where the answer is written.** The role test in
 `authorized` goes for presses too. A press needs what `needed_role` (plan 5,
 change 1) says for the fields that the receiving handler can write. _Tests,_
 `stock_effects.rs`: a reader's press stores an answer in their `PerUser` field,
 and with a shared field nothing is sent. _A person notices:_ somebody who may
-only read can use "Explain this". +100 −50. Depends on 2a and on plan 5, change
-1.
+only read can use "Explain this". +100 −50. Depends on plan 5, change 1.
+
+**2c. A search by meaning works on a server.** A service of the kind `embed`
+states its model and the length of its vectors. The server fills
+`World::embeddings` with it, sends the texts that a page or a rule needs, and
+stores each vector as an answer (SEARCH-30 to 33). The field `sinks` of
+`server.json` goes with this change, if `commonfabric/infra` has `services` for
+every host by then. _Tests:_ `workloads/search/`, and in `cf/tests/services.rs`
+a page that finds a row by its meaning; a private row is found by its reader
+alone. _A person notices:_ the search by meaning in Topics works.
 
 **5. The harness states services, not labels.** In `harness/`, the label
 `GatewayEntry::service` goes: a gateway is a `Service`. `destinations` in
@@ -132,7 +103,7 @@ only read can use "Explain this". +100 −50. Depends on 2a and on plan 5, chang
 tool endpoint states its `recipient` and no `spaces`. `model_destination` in
 `loop/src/run.rs` and the test in `loop/src/calls.rs` call `may_send`. _Tests:_
 `loop/tests/`, `cf-harness/tests/audit.rs`: private notes reach the model and no
-web address, with the reason. +200 −500. Depends on 2a.
+web address, with the reason. +200 −500.
 
 **6. The caller limits the result, or does not.** Remove `ceiling` and
 `prompt_confidentiality` of a profile (`records/src/profile.rs`) and the
@@ -199,7 +170,7 @@ and tool endpoints too.
 
 - Unknown fields stop startup. So the server still accepts `sinks`, which it
   ignores with one line in the log, until `commonfabric/infra` has `services` in
-  the settings of every host. The field `sinks` goes with change 2a.
+  the settings of every host. The field `sinks` goes with change 2c.
 - For 5 to 7, whoever runs a harness changes `configuration.json` and
   `profiles.json`. Startup names the fields. A stored request with a grant can
   still be read. No deployed `HarnessRequests` instance should have requests;
@@ -208,27 +179,24 @@ and tool endpoints too.
 ## Cost
 
 - Only a space with `has_pending` gets a dispatcher. Measure opening 1,000.
-- Anybody who may read an instance can cause paid requests. Until 2a, all
-  viewers of a call share `maxRequests`. The limit bounds their number, not
-  their price (labs#10970). `cf.md` says so.
+- Anybody who may read an instance can cause paid requests. The limits bound
+  their number, not their price (labs#10970). `cf.md` says so.
 
 ## Risks
 
 | Risk | How a reviewer notices |
 | --- | --- |
 | An API that publishes, or that stores and returns, is declared `deployment`, and one person's private text reaches another | The field has no default. `cf.md` asks two questions: "Can anybody else see what arrives?" and "Can a later request read back what an earlier one sent?" |
-| The first of 2a and plan 2, change 2 removes the condition on public spaces, and an `everyone` service receives private data | `a_service_that_everyone_can_read_takes_requests_only_from_public_spaces` in `cf/tests/services.rs` stays and fails |
+| Plan 2, change 2 removes the condition on public spaces before ordinary data carries its space, and an `everyone` service receives private data | `a_service_that_everyone_can_read_takes_requests_only_from_public_spaces` in `cf/tests/services.rs` stays and fails |
 
 ## Specification
 
-- Module 10: the table of a sink loses "Ceiling" and "Response label".
-  EFFECT-2, 9, 11, 21 and 23: `may_send`. EFFECT-12: the person who asked, not
-  the owner, decides about an uncertain request. EFFECT-29 and 53: the count for
-  each person. EFFECT-55, 62 and 64: the queue is part of the space instance,
-  without a notice, and a session that acts for the person may cancel and
-  remove.
-- SPACE-16 and 17, LABEL-8, SEARCH-32, FOLLOW-34 and 36, AGENT-26, 39 to 41 and
-  56, TOOL-13, 37, 38 and 43, and RUN-15.
+- Module 10: EFFECT-12: the person who asked, not the owner, decides about an
+  uncertain request. EFFECT-55, 62 and 64: the queue is part of the space
+  instance, without a notice, and a session that acts for the person may cancel
+  and remove.
+- SPACE-16 and 17, SEARCH-30 to 33, AGENT-26, 39 to 41 and 56, TOOL-13, 37, 38
+  and 43, and RUN-15.
 
 **Question for CFC.** Does the rule of specs#166 for models hold for every
 service that a deployment provides? Proposed for §18.3.7: "A service of the
