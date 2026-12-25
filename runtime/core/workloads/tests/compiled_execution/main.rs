@@ -3829,6 +3829,50 @@ fn structured_claims_bind_the_issuer_and_reject_an_unlisted_writer() {
     );
 }
 
+/// A certificate says that the named writer wrote the value. Nobody wrote the
+/// declared default of a new row.
+#[test]
+fn a_default_in_a_new_row_gives_no_evidence() {
+    let mut app = Survey::source(
+        r#"import {pattern,handler,type PatternState,type Default,
+            type AddIntegrity,type WriteAuthorizedBy} from "@commonfabric/pattern-language";
+        type Item = {title:string;seal:WriteAuthorizedBy<AddIntegrity<Default<string,"open">,"desk">,typeof settle>};
+        type State = {items:Default<Item[],[]>};
+        const settle=handler<void,State>((_,s)=>{for(const item of s.items)item.seal="closed";});
+        const add=handler<void,State>((_,s)=>{s.items.push({title:"plain"})});
+        const forge=handler<void,State>((_,s)=>{s.items.push({title:"forged",seal:"open"})});
+        export const App=pattern((s:PatternState<State>)=>({
+            items:s.items,settle:settle(s),add:add(s),forge:forge(s)}));"#,
+    );
+    let relation = app.relation("items");
+    let field = app.field(relation, "seal");
+    let seal = |app: &Survey| {
+        let mut rows = app
+            .world
+            .rows
+            .iter()
+            .filter(|(k, _)| k.relation == relation);
+        let (_, row) = rows.next().unwrap();
+        assert!(rows.next().is_none());
+        let value = &row.fields[&field];
+        let label = app.labels.resolve(&value.label).unwrap();
+        ((*value.value).clone(), label.integrity().to_vec())
+    };
+    assert!(
+        app.invoke("forge", app.record(vec![]), app.labels.public())
+            .is_err()
+    );
+    app.send("add", vec![]);
+    assert_eq!(seal(&app), (Value::Text("open".into()), vec![]));
+    app.send("settle", vec![]);
+    let (value, claims) = seal(&app);
+    assert_eq!(value, Value::Text("closed".into()));
+    assert!(claims.contains(&IntegrityAtom::PolicyCertified {
+        policy_id: "desk".into(),
+        enforcer: None,
+    }));
+}
+
 #[test]
 fn handler_draws_advance_within_an_event_and_replay_on_retry() {
     let mut app = Survey::source(

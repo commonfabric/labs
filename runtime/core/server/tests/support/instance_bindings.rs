@@ -4840,11 +4840,18 @@ export const Page = pattern((s:PatternState<State>)=>({
         assert!(!matches!(reply, ServerMessage::First(_)), "{reply:?}");
         refusals.push(format!("{reply:?}"));
 
+        // The server draws the reason as the page does (CLIENT-59).
         let url = format!("ws://{}/ws", server.addr);
+        let view = lock.views.active["entry#Page.[UI]"];
+        let tab = socket::authenticate_url(url.clone(), 1).await;
+        let (space, instance) = (page.0.to_vec(), page.1.to_vec());
+        let (_tab, mut first) = socket::subscription(tab, space, instance, true, view).await;
+        first.seq = 1;
+        first_drawing::check(&ServerMessage::First(first).encode().unwrap());
+
         let base = vec!["base".into()];
         let (mut older, _) =
             socket::open_with_features(url, 1, socket::browser(), None, base).await;
-        let view = lock.views.active["entry#Page.[UI]"];
         let reply = open_view(&mut older, subscription(page.0, page.1, view)).await;
         assert_eq!(
             matches!(reply, ServerMessage::First(_)),
