@@ -48,6 +48,7 @@ use function::{Binding, Frame, Value};
 
 // Input flows travel from callers to children. Hashes become available
 // in the other direction, after the child passes verification.
+#[derive(Clone)]
 struct PendingUse {
     site: SiteId,
     target: String,
@@ -666,7 +667,8 @@ pub(crate) fn build(
         for contract in implemented.remove(&root).unwrap_or_default() {
             l.provide(&root, &contract)?;
         }
-        // A title projection can share an application with the child view.
+        // A title can share an application with the child view, and several
+        // uses of a library share one.
         l.drop_used_applications();
         if let Some(((file, start), _)) = l.applications.first_key_value() {
             return Err(l.graph.error(

@@ -99,6 +99,26 @@ fn a_function_in_a_handler_can_create_an_instance() {
 }
 
 #[test]
+fn the_uses_of_one_pattern_in_a_handler_share_an_entry() {
+    let site = "entry#run/instance:entry#Shop";
+    let one = "const one: Ref = Shop({ name: text }); s.shops.push({ shop: one });";
+    let other =
+        "const two: Ref = Shop({ name: 'b', reviews: [{ text }] }); s.shops.push({ shop: two });";
+    let alone = linked(&shops("", one)).0.updated_lock;
+    for body in [
+        format!("if (text === 'a') {{ {one} }} else {{ {other} }}"),
+        format!("if (text === 'a') {{ {other} return; }} {one}"),
+        format!("{one} s.make = Shop.bind({{}});"),
+        format!("const open = () => {{ {other} }}; if (text === 'a') open(); else {{ {one} }}"),
+    ] {
+        let (compiled, plan) = linked(&shops("", &body));
+        let sites = &compiled.updated_lock.derived_sites.active;
+        assert_eq!(sites[site], alone.derived_sites.active[site], "{body}");
+        assert_eq!(plan.sub_plans.len(), 1, "{body}");
+    }
+}
+
+#[test]
 fn a_function_in_a_handler_can_bind_a_pattern() {
     let bind = "const keep = () => { s.make = Shop.bind({}); };";
     let twice = format!("{bind} if (text === 'a') keep(); else keep();");
@@ -111,15 +131,57 @@ fn a_function_in_a_handler_can_bind_a_pattern() {
     assert_eq!(plan.sub_plans.len(), 1);
 }
 
+/// The entry in the lock holds only the pattern, so it stays the same when the
+/// handler creates the pattern in another place too.
+#[test]
+fn several_places_in_a_handler_can_create_one_pattern() {
+    let first = "const shop: Ref = Shop({ name: text }); s.shops.push({ shop });";
+    let second = "const other: Ref = Shop({ name: 'b' }); s.shops.push({ shop: other });";
+    let (one, _) = linked(&shops("", first));
+    for (body, places) in [
+        (format!("{first} {second}"), 2),
+        (format!("{second} {first}"), 2),
+        (
+            format!("if (text === 'a') {{ {first} }} else {{ {second} }}"),
+            2,
+        ),
+        (
+            format!("const x = () => {{ {first} }}; const y = () => {{ {second} }}; x(); y();"),
+            2,
+        ),
+        (format!("s.make = Shop.bind({{}}); {first}"), 1),
+    ] {
+        let mut request = shops("", &body);
+        request.lock = Some(one.updated_lock.clone());
+        request.lock_mode = LockMode::Update;
+        let (compiled, plan) = linked(&request);
+        let mut created = 0;
+        for function in &plan.functions {
+            function.body.operations(&mut |op| {
+                created += usize::from(matches!(op, Operation::InstanceCreate { .. }));
+            });
+        }
+        assert_eq!((created, plan.sub_plans.len()), (places, 1), "{body}");
+        assert_eq!(
+            compiled.updated_lock.derived_sites, one.updated_lock.derived_sites,
+            "{body}"
+        );
+    }
+}
+
 /// Another person can see that an instance exists, so its creation must not
 /// depend on private data.
 #[test]
 fn a_function_in_a_handler_cannot_create_an_instance_for_private_data() {
     let create = "const shop: Ref = Shop({ name: text });";
+    let other = create.replace("const shop", "const other");
     for body in [
         format!("if (s.secret === 'a') {{ {create} }}"),
         format!("const open = () => {{ {create} }}; if (s.secret === 'a') open();"),
         format!("const open = () => {{ if (s.secret === 'a') return; {create} }}; open();"),
+        // The first place depends on nothing private.
+        format!("{create} if (s.secret === 'a') {{ {create} }}"),
+        format!("{create} if (s.secret === 'a') return; {other}"),
     ] {
         let found = refused(&shops("", &body), "D18");
         assert_eq!(found.line, 10, "{body}: {found:?}");

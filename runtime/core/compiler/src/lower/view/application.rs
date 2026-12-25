@@ -225,8 +225,22 @@ impl<'a> Lower<'a, '_> {
         let start = c.span.start;
         let provider = self
             .applications
-            .remove(&(f.file.clone(), start))
+            .get(&(f.file.clone(), start))
+            .cloned()
             .ok_or_else(|| f.fail("expected a named provider"))?;
+        let sub_plan = SubPlanUseId(self.lock.derived_sites.active[&provider.site]);
+        if matches!(
+            self.pending.get(&sub_plan),
+            Some(PendingUse {
+                mode: SubPlanMode::PerRow { .. },
+                ..
+            })
+        ) {
+            return Err(f.fail(
+                "An instance that computes values can be passed to one part only, from a place \
+                 that runs once. Create another instance for another part.",
+            ));
+        }
         let key = &self.graph.facts.applications[&(f.file.clone(), start)];
         let Some(Expression::CallExpression(decl)) = self.graph.initializer(key) else {
             return Err(f.fail("expected a provider declaration"));
@@ -303,7 +317,6 @@ impl<'a> Lower<'a, '_> {
             },
             trace,
         );
-        let sub_plan = SubPlanUseId(self.lock.derived_sites.active[&provider.site]);
         let site = self
             .lock
             .site_id(&provider.site)
