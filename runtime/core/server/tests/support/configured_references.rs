@@ -635,13 +635,15 @@ type Label = PatternRef<{who:InstanceRef<Named>},{title:string}>;
 /// Has a card for each row, and gives it to a label of another source.
 const TABLE_PAGE: &str = r#"
 const Card = pattern((s:PatternState<{name:string}>)=>({name:s.name,[UI]:<p>{s.name}</p>}));
-type State = {rows:Default<{who:InstanceRef<Named>}[],[]>;label?:Label};
+type State = {rows:Default<{who:InstanceRef<Named>;label:Label}[],[]>;labels:Default<{label:Label}[],[]>};
 const fill = handler<{names:string[]},State>(({names},s)=>{
-    for (const name of names) { const who:InstanceRef<Named> = Card({name}); s.rows.push({who}); }
+    const first = s.labels[0];
+    if (first===undefined) throw new Error("Missing label.");
+    for (const name of names) { const who:InstanceRef<Named> = Card({name}); s.rows.push({who,label:first.label}); }
 });
-const use = handler<{label:Label},State>(({label},s)=>{s.label=label;});
+const use = handler<{label:Label},State>(({label},s)=>{s.labels.push({label});});
 export const Page = pattern((s:PatternState<State>)=>({
-    fill:fill(s), use:use(s), [UI]:<ul>{s.rows.map(r=>s.label===undefined ? null : <s.label who={r.who}/>)}</ul>
+    fill:fill(s), use:use(s), [UI]:<ul>{s.rows.map(r=><r.label who={r.who}/>)}</ul>
 }));
 "#;
 
