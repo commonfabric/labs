@@ -9,6 +9,7 @@ import {
   type DeviceConnection,
   DeviceHandshakeInterrupted,
   didFromDigest,
+  type EarlyStart,
   ensurePersonalRoot,
   invokeSettled,
   lookupSettled,
@@ -41,11 +42,11 @@ import { action, element } from "./controls.ts";
 import { embeddingBuild } from "./embed-bridge.ts";
 import { joinRowSpace } from "./leave.ts";
 import {
+  isPersonal,
   openExternalUrl,
   pageParameters,
   readLocation,
   rowLocation,
-  showRowPath,
 } from "./location.ts";
 import { committed, previewInvitation, reviewRows } from "./members.ts";
 import { membershipTarget } from "./membership.ts";
@@ -148,11 +149,15 @@ export async function storeStatement(
 }
 
 /** Pins a same-origin deployment before sending a device proof. */
-async function deployment(initial?: SignedDescription): Promise<Deployment> {
+async function deployment(
+  initial?: SignedDescription,
+  sockets?: EarlyStart["sockets"],
+): Promise<Deployment> {
   const server = await browserDeployment(
     new URL(location.origin),
     deploymentPin(),
     initial,
+    sockets,
   );
   spaceDigest(server.identity);
   return server;
@@ -349,18 +354,11 @@ async function browserRuntime(
     }
   }
   const principal = device.principal;
-  if (route === "personal") {
-    history.replaceState(
-      history.state,
-      "",
-      rowLocation(new URL(location.href), {
-        address: `cf://${location.host}/${principal}/~root`,
-        embed: false,
-      }),
-    );
-  }
   const current = route === "personal"
-    ? readLocation(new URL(location.href))
+    ? {
+      address: `cf://${location.host}/${principal}/~root`,
+      embed: false,
+    }
     : route;
   // A framed page has no URL that a person can see or copy.
   const urlParameters = current && !current.embed && self === top
@@ -612,6 +610,7 @@ async function browserRuntime(
     "meta[name=embedding-origin]",
   )?.content;
   const runtime: Runtime = {
+    location: current,
     device,
     deployment: server,
     host: current?.embed && origin
@@ -916,7 +915,7 @@ function report(error: unknown) {
  * Opens invitations lazily so the fragment is gone before any network
  * request. The page's entry consumes a device link before it calls this. An
  * earlier build that loads this one passes no link, since it consumed the
- * fragment itself.
+ * fragment itself. `sockets` can hold a connection that the page prepared.
  */
 export async function startRowShell(
   initialUrl = location.href,
@@ -925,6 +924,7 @@ export async function startRowShell(
   initialDescription?:
     | SignedDescription
     | Promise<SignedDescription | undefined>,
+  sockets?: EarlyStart["sockets"],
 ) {
   // The HTML bootstrap captures the URL before importing this module.
   if (looksLikeDeviceLink(new URL(initialUrl).hash)) initialUrl = location.href;
@@ -1013,20 +1013,16 @@ export async function startRowShell(
         }));
       },
     }, async () => {
-      const server = await deployment(await initialDescription);
-      const personal = ["/", "/index.html"].includes(
-        location.pathname,
-      );
-      const state = personal
-        ? "personal"
-        : readLocation(new URL(location.href));
-      if (state !== "personal") showRowPath(state);
+      const server = await deployment(await initialDescription, sockets);
+      const url = new URL(location.href);
+      const state = isPersonal(url) ? "personal" : readLocation(url);
       if (state !== "personal" && state.embed) await embeddingBuild(server);
       const app = await browserRuntime(server, login, state, assets);
       return app.runtime;
     }, initialUrl);
   } catch (error) {
     login.discardPending();
+    assets?.startedWorker?.()?.close();
     report(error);
   }
 }

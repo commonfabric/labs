@@ -24,6 +24,7 @@ import {
   invitationKey,
   joseToBeSigned,
   jws,
+  readSpaceArguments,
   spaceVerbs,
 } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
@@ -53,13 +54,14 @@ import {
   pageParameters,
   readLocation,
   rowLocation,
-  showRowPath,
+  showLocation,
   showUnconfirmed,
   startSession,
 } from "../src/row/mod.ts";
 import {
   describeRunnable,
   empty,
+  loadingNotice,
   registrationStatus,
 } from "../src/row/panels.ts";
 import { previewExport } from "../src/row/pattern-history.ts";
@@ -142,6 +144,7 @@ function browser(
       return [];
     }
   };
+  let state: unknown = null;
   const restore = installGlobals({
     self: view,
     top: view,
@@ -158,8 +161,12 @@ function browser(
       defaultView: view,
     },
     history: {
-      replaceState(state: unknown, _title: string, url = location.href) {
-        writes.push(state, url);
+      get state() {
+        return state;
+      },
+      replaceState(next: unknown, _title: string, url = location.href) {
+        state = next;
+        writes.push(next, url);
         location.href = url;
         entries[0] = location.href;
       },
@@ -632,6 +639,163 @@ describe("empty()", () => {
       "Set root " + "07".repeat(32),
     ]);
   });
+
+  it("sets the installed pattern as root and opens the space again", async () => {
+    using page = browser();
+    let opened = 0;
+    Object.assign(page.location, { reload: () => opened++ });
+    const lineage = { kind: "bytes", value: new Uint8Array(32).fill(7) };
+    const calls: { verb: number; fields: Map<number, unknown> }[] = [];
+    const outcomes = ["refused", "committed"];
+    const driver = {
+      describe: () => Promise.resolve({ exports: [{ name: "lineages" }] }),
+      read: (view: number) =>
+        Promise.resolve({
+          edits: [{
+            kind: "update",
+            fields: new Map([[view === 2 ? 2 : 1, { value: lineage }]]),
+          }],
+        }),
+      call: (verb: number, args: Bytes) => {
+        calls.push({ verb, fields: readSpaceArguments(args) });
+        return Promise.resolve({ kind: outcomes.shift() });
+      },
+    };
+    const panel = new Control();
+    await empty(
+      panel as unknown as HTMLElement,
+      driver as unknown as Parameters<typeof empty>[1],
+      "space",
+    );
+    const [button, status] = panel.children.slice(-2);
+    await button.onclick!({ isTrusted: true });
+    expect(status.textContent).toBe("Space action refused");
+    expect(opened).toBe(0);
+    await button.onclick!({ isTrusted: true });
+    expect(status.textContent).toBe("");
+    expect(opened).toBe(1);
+    expect(calls.map(({ verb }) => verb)).toEqual([
+      spaceVerbs.instantiate,
+      spaceVerbs.instantiate,
+    ]);
+    // The new instance becomes the root of the space.
+    expect(calls[1].fields.get(1)).toEqual(lineage);
+    expect(calls[1].fields.get(3)).toEqual({ kind: "bool", value: true });
+  });
+});
+
+describe("loadingNotice()", () => {
+  /** An empty page whose status lines the test can read. */
+  function emptyPage() {
+    const lines = new Set<{ textContent: string; role?: string }>();
+    let changed = () => {};
+    const restore = installGlobals({
+      document: {
+        createElement: () => {
+          const line = {
+            textContent: "",
+            role: "",
+            setAttribute(name: "role", value: string) {
+              line[name] = value;
+            },
+            remove: () => lines.delete(line),
+          };
+          return line;
+        },
+      },
+      MutationObserver: class {
+        constructor(callback: () => void) {
+          changed = callback;
+        }
+        observe() {}
+        disconnect() {
+          changed = () => {};
+        }
+      },
+    });
+    const app = {
+      textContent: "",
+      after: (line: { textContent: string }) => lines.add(line),
+      querySelector: () => null,
+    };
+    return {
+      app: app as unknown as HTMLElement,
+      addTheme: () => changed(),
+      draw() {
+        app.textContent = "Three plants";
+        changed();
+      },
+      status: () =>
+        [...lines].map(({ role, textContent }) => role + ": " + textContent),
+      [Symbol.dispose]: restore,
+    };
+  }
+
+  it("says that a page is loading until its first content", () => {
+    using time = new FakeTime();
+    using page = emptyPage();
+    using _notice = loadingNotice(page.app);
+    time.tick(499);
+    expect(page.status()).toEqual(["status: "]);
+    time.tick(1);
+    expect(page.status()).toEqual(["status: Loading…"]);
+    page.draw();
+    expect(page.status()).toEqual([]);
+  });
+
+  it("says nothing on a page that shows its content at once", () => {
+    using time = new FakeTime();
+    using page = emptyPage();
+    using _notice = loadingNotice(page.app);
+    page.draw();
+    time.tick(1000);
+    expect(page.status()).toEqual([]);
+  });
+
+  it("stays while the mounted pattern has drawn nothing", () => {
+    using time = new FakeTime();
+    using page = emptyPage();
+    {
+      using notice = loadingNotice(page.app);
+      page.addTheme();
+      notice.keepUntil(new Promise(() => {}));
+    }
+    time.tick(500);
+    expect(page.status()).toEqual(["status: Loading…"]);
+    page.draw();
+    expect(page.status()).toEqual([]);
+  });
+
+  it("goes away when a pattern settles without content or closes", async () => {
+    using _time = new FakeTime();
+    using page = emptyPage();
+    for (const settled of [Promise.resolve(), Promise.reject(new Error())]) {
+      {
+        using notice = loadingNotice(page.app);
+        notice.keepUntil(settled);
+      }
+      expect(page.status()).toHaveLength(1);
+      await settled.catch(() => {});
+      await Promise.resolve();
+      expect(page.status()).toEqual([]);
+    }
+  });
+
+  it("goes away when opening the page ends without content", () => {
+    using time = new FakeTime();
+    using page = emptyPage();
+    {
+      using _shown = loadingNotice(page.app);
+      time.tick(500);
+      expect(page.status()).toHaveLength(1);
+    }
+    expect(page.status()).toEqual([]);
+    {
+      using _early = loadingNotice(page.app);
+    }
+    time.tick(1000);
+    expect(page.status()).toEqual([]);
+  });
 });
 
 describe("registrationStatus()", () => {
@@ -691,6 +855,62 @@ describe("startSession()", () => {
       expect(stops).toBe(1);
     });
   }
+
+  it("writes the tab's ID and the short address once the page is drawn", async () => {
+    const { device } = await linked();
+    const address = `cf://server.invalid/${space}/~space`;
+    using page = browser(
+      "https://server.invalid/" + encodeURIComponent(address),
+    );
+    let written: number | undefined;
+    await startSession({
+      device,
+      deployment: { base: page.location, identity: space },
+      listen: () => () => {},
+      peer: {
+        connect: () => Promise.resolve(),
+        subscribeFresh() {
+          written = page.writes.length;
+          return Promise.resolve();
+        },
+        discard() {},
+        replace() {},
+        send: () => false,
+      },
+      display() {},
+    }, { address, embed: false });
+    expect(written).toBe(0);
+    expect(page.writes).toEqual([
+      { cfTab: expect.any(String) },
+      `https://server.invalid/${space}/~space`,
+    ]);
+    globalThis.dispatchEvent(new Event("pagehide"));
+  });
+
+  it("keeps an address that the page moved to when the page ends", async () => {
+    const { device } = await linked();
+    const address = `cf://server.invalid/${space}/~space`;
+    using page = browser(
+      "https://server.invalid/" + encodeURIComponent(address),
+    );
+    await startSession({
+      device,
+      deployment: { base: page.location, identity: space },
+      listen: () => () => {},
+      peer: {
+        connect: () => Promise.resolve(),
+        subscribeFresh: () => Promise.resolve(),
+        discard() {},
+        replace() {},
+        send: () => false,
+      },
+      display() {},
+    }, { address, embed: false });
+    const next = `https://server.invalid/${space}/~root`;
+    page.location.href = next;
+    globalThis.dispatchEvent(new Event("pagehide"));
+    expect(page.location.href).toBe(next);
+  });
 });
 
 describe("openingAddress()", () => {
@@ -1506,10 +1726,10 @@ describe("Row shell browser", () => {
             more,
         );
         const state = readLocation(new URL(page.location.href));
-        showRowPath(state);
+        showLocation("tab", state);
         expect(page.location.href).toBe(short);
         expect(page.writes).toHaveLength(2);
-        showRowPath(state);
+        showLocation("tab", state);
         expect(page.writes).toHaveLength(2);
       }
     }
@@ -1518,9 +1738,15 @@ describe("Row shell browser", () => {
   it("leaves a link to another deployment in the address bar", () => {
     const href = "https://shell.invalid/" + encodeURIComponent(address);
     using page = browser(href);
-    showRowPath(readLocation(new URL(href)));
+    showLocation("tab", readLocation(new URL(href)));
     expect(page.location.href).toBe(href);
-    expect(page.writes).toEqual([]);
+  });
+
+  it("names the viewer's own space in the address bar", () => {
+    using page = browser("https://server.invalid/?from=mail#top");
+    const root = `cf://server.invalid/${space}/~root`;
+    showLocation("tab", { address: root, embed: false });
+    expect(page.location.href).toBe(`https://server.invalid/${space}/~root`);
   });
 
   it("keeps the pattern's parameters after the `#`, where no server receives them (SHARE-29)", () => {
