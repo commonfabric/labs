@@ -1,19 +1,17 @@
 //! Finds the readers that the owner of a list declares, for a plan that reads the
 //! list and that is not the owner's own version (LIFE-100).
 
-use super::inputs::{self, References, policy_parameters, resolve_roles};
+use super::inputs::{References, policy_parameters, resolve_roles};
 use crate::{
     exec_core,
     plans::verified::{Declared, SpacePlans},
 };
 use commonfabric_core_exec::World;
-use commonfabric_core_ir::plan::{
-    AtomParameter, ExecutablePlan, FieldId, PlanHash, PolicyDef, RelationId,
-};
+use commonfabric_core_ir::plan::{ExecutablePlan, FieldId, PlanHash, PolicyDef, RelationId};
 use commonfabric_core_kernel::{Label, LabelDictionary};
 use commonfabric_core_store::{
     binding::{Result, Snapshot},
-    instances::{Instance, Source},
+    instances::Instance,
     labels::LabelStore,
 };
 use std::{
@@ -40,11 +38,6 @@ pub(crate) type Key = (PlanHash, usize, PlanHash, RelationId);
 pub(crate) struct OwnerReaders {
     rows: Option<Label>,
     fields: BTreeMap<FieldId, Label>,
-
-    /// The instances that supply a role of these rules, and when the first of the
-    /// roles ends.
-    pub providers: BTreeSet<[u8; 32]>,
-    pub expiry: Option<i64>,
 }
 
 /// Collects the rules for the parts that one plan reads from the versions of the
@@ -133,17 +126,17 @@ fn declared(plan: &ExecutablePlan, relation: RelationId, part: Part) -> Option<V
 }
 
 impl OwnerReaders {
-    /// Resolves the rules of the owner for a reader at a time. `reads` is the plan
-    /// that reads the relation. A rule that cannot be resolved then withholds its
-    /// part from everyone.
+    /// Resolves the rules of the owner for one reader. `reads` is the plan that
+    /// reads the relation. A rule that cannot be resolved withholds its part from
+    /// everyone.
     pub fn resolve(
         snapshot: &Snapshot<'_>,
         plans: &SpacePlans,
         owner: &Instance,
         relation: RelationId,
         (hash, reads): (PlanHash, &ExecutablePlan),
-        (reader, time): (&str, u64),
-        labels: &mut LabelStore,
+        reader: &str,
+        labels: &LabelStore,
     ) -> Result<Self> {
         if owner.plan == hash {
             return Ok(Self::default());
@@ -176,30 +169,9 @@ impl OwnerReaders {
             return Ok(Self::default());
         }
         let bindings = snapshot.bindings(owner.id)?;
-        let mut readers = Self::default();
-        let mut references = References::new();
-        for parameter in policy_parameters(rules.values().flatten().flatten()) {
-            if let AtomParameter::Input { input } = parameter
-                && let Some(binding) = bindings.get(input)
-                && let Source::Reference(link) = &binding.source
-            {
-                readers.providers.insert(link.instance);
-                if let Some(role) = inputs::reference(snapshot, labels, binding, version, |_| true)?
-                {
-                    // A role that has ended tells nothing about the others.
-                    let end = role.expiry.filter(|&end| end >= time as i64);
-                    readers.expiry = readers.expiry.into_iter().chain(end).min();
-                    references.insert(*input, role);
-                }
-            }
-        }
-        let labels = &*labels;
         let resolve = |rules: &[PolicyDef]| {
-            if !inputs::current(&rules.iter().collect::<Vec<_>>(), &references, time) {
-                return None;
-            }
             let parameters = policy_parameters(rules.iter());
-            let roles = resolve_roles(parameters, &bindings, &references, Some(labels))?;
+            let roles = resolve_roles(parameters, &bindings, &References::new(), Some(labels))?;
             let mut label = Label::default();
             for rule in rules {
                 let readers = exec_core::audience(rule, reader, &roles).ok()?;
@@ -207,6 +179,7 @@ impl OwnerReaders {
             }
             Some(label)
         };
+        let mut readers = Self::default();
         for (&part, rules) in &*rules {
             // Nobody satisfies a clause without alternatives.
             let label = rules.as_deref().and_then(resolve).unwrap_or(Label {

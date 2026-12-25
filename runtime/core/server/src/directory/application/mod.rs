@@ -1067,7 +1067,6 @@ impl Execution<'_> {
         // The readers that the owner of a relation declares and the plan that this
         // projection evaluates does not.
         let owner_readers = |snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
-                             store: &mut LabelStore,
                              owner: &commonfabric_core_store::instances::Instance,
                              relation| {
             let readers = owner_readers::OwnerReaders::resolve(
@@ -1076,8 +1075,8 @@ impl Execution<'_> {
                 owner,
                 relation,
                 (installed.hash, plan),
-                (&did(&actor.0), time),
-                store,
+                &did(&actor.0),
+                &store,
             )?;
             commonfabric_core_store::binding::Result::Ok(
                 Some(readers).filter(|readers| !readers.is_empty()),
@@ -1106,8 +1105,7 @@ impl Execution<'_> {
                     if let Some(owner) = snapshot.instance(Id::from_bytes(instance))? {
                         for (&relation, def) in &plan.relations {
                             if def.scope != Scope::PerSession
-                                && let Some(readers) =
-                                    owner_readers(snapshot, &mut store, &owner, relation)?
+                                && let Some(readers) = owner_readers(snapshot, &owner, relation)?
                             {
                                 restricted.insert(relation, readers);
                             }
@@ -1280,8 +1278,7 @@ impl Execution<'_> {
                             dependencies.insert(id);
                             borrowed.insert(relation);
                             if let Some(owner) = snapshot.instance(Id::from_bytes(id))?
-                                && let Some(readers) =
-                                    owner_readers(snapshot, &mut store, &owner, relation)?
+                                && let Some(readers) = owner_readers(snapshot, &owner, relation)?
                             {
                                 restricted.insert(relation, readers);
                             }
@@ -1406,9 +1403,6 @@ impl Execution<'_> {
                 },
             )
         };
-        for readers in restricted.values() {
-            dependencies.extend(&readers.providers);
-        }
         let mut viewer_role = self.core.and_then(|c| c.role(actor));
         // A reference shows the role its session may use in the other space.
         if let (Some(Capture::Provider), Some(peer)) = (&self.capture, peer) {
@@ -1770,9 +1764,6 @@ impl Execution<'_> {
         } else {
             ProviderExpiry::plan(plan, policy.time)
         };
-        for readers in restricted.values() {
-            provider_expiry.include(ProviderExpiry::row(readers.expiry, policy.time));
-        }
         for row in &rows {
             provider_expiry.include(ProviderExpiry::row(row.row.expiry, policy.time));
             // Class validation already visits the loaded rows. Record only

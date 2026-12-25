@@ -1574,10 +1574,7 @@ async fn send_text(socket: &mut Socket, target: Space, verb: &str, value: &str, 
         panic!("{export:?}")
     };
     let mut call = unit_event(socket, target, verb, nonce).await;
-    let value = match &fields[0].ty {
-        Type::Scalar(name) if name == "principal" => Argument::Principal(value.into()),
-        _ => Argument::Text(value.into()),
-    };
+    let value = Argument::Text(value.into());
     call.arguments = encode_arguments(&[(fields[0].id, value)].into()).unwrap();
     assert_eq!(result(&invoke(socket, call).await), &Value::Unit);
 }
@@ -1868,93 +1865,6 @@ async fn an_open_page_loses_a_linked_field_with_the_role_that_reads_it() {
     test.server.stop().await;
 }
 
-/// The rule of a list can name a role that is linked to a field of another
-/// instance. An instance of an earlier version that has the list resolves the role
-/// for its page too, and an open page loses the list with the role.
-#[tokio::test]
-async fn an_older_instance_shows_a_list_to_the_member_of_a_linked_role() {
-    let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(dir.path(), 99).await;
-    let (mut owner, target) = setup(&server).await;
-    for reader in [2, 3] {
-        let grant = SpaceVerb::Grant(person(reader), Role::Reader);
-        commit(&mut owner, target, 8 + reader, grant).await;
-    }
-    let members = r#"
-import {pattern,handler,type PatternState,type Default,type Principal,UI} from "@commonfabric/pattern-language";
-type State = {items:Default<{title:Principal}[],[]>};
-const write = handler<{title:Principal},State>(({title},s)=>{
-    if(s.items.length===0) s.items.push({title});
-    for(const item of s.items) item.title=title;
-});
-export const Page = pattern((s:PatternState<State>)=>({write:write(s), items:s.items, [UI]:<p>{s.items.length}</p>}));
-"#;
-    let members = pattern(&mut owner, target, members, 1).await;
-    let app = instance(&mut owner, target, &members, 2, &[]).await;
-    send_text(&mut owner, app, "write", &did(&id(2)), 3).await;
-    let items = (app, members.views.active["entry#Page.items"]);
-    let relation = members.relations.active["entry#Page.items"];
-    let member = FieldSource {
-        instance: app.1,
-        relation,
-        row: only_row(&server, &mut owner, target, items).await,
-        field: members.fields[&relation].active["title"],
-    };
-
-    let source = r#"
-import {pattern,handler,type Confidential,type Default,type InstanceRef,type PatternState,type Principal,type UserRole,UI} from "@commonfabric/pattern-language";
-type Words<T> = T;
-interface Bare {}
-interface Line {text:Words<string>}
-export const Lent = pattern((s:PatternState<{title:Principal;lines:Line[]}>)=>({[UI]:<p>{s.lines.map(line=>line.text).join()}</p>}));
-type State = {title:Principal;lines:Line[];lent:Default<{piece:InstanceRef<Bare>}[],[]>};
-const lend = handler<void,State>((_,s)=>{
-    s.lines.push({text:"lent line"});
-    const piece:InstanceRef<Bare> = Lent({title:s.title, lines:s.lines});
-    s.lent.push({piece});
-});
-export const Page = pattern((s:PatternState<State>)=>({lend:lend(s), [UI]:<p>{s.lent.length}</p>}));
-"#;
-    let page = pattern(&mut owner, target, source, 4).await;
-    let linked = (
-        target.0,
-        created(&link(&mut owner, target, &page, member, 5).await),
-    );
-    let before = ids(&rows(&mut owner, target, 9, None).await);
-    invoke_unit(&mut owner, linked, "lend", 6).await;
-    let after = ids(&rows(&mut owner, target, 9, None).await);
-    let lent = after.into_iter().find(|id| !before.contains(id)).unwrap();
-    let request = subscription(target.0, lent, page.views.active["entry#Lent.[UI]"]);
-    let url = format!("ws://{}/ws", server.addr);
-    for person in [2, 3] {
-        let mut tab = socket::authenticate_url(url.clone(), person).await;
-        let first = open_view(&mut tab, request.clone()).await;
-        assert!(gives(&first, "lent line"), "{first:?}");
-    }
-
-    let rule = r#"Words<T> = Confidential<T,readonly [UserRole<"title">]>;"#;
-    let stricter = source.replace("Words<T> = T;", rule);
-    let options = options(7, Condition::ExpectedRevision(1));
-    let (saved, _) = save_next(&mut owner, target, &stricter, &page, options).await;
-    assert!(matches!(saved, SaveResult::Accepted { .. }), "{saved:?}");
-    let mut open_page = socket::authenticate_url(url.clone(), 2).await;
-    let first = open_view(&mut open_page, request.clone()).await;
-    assert!(gives(&first, "lent line"), "{first:?}");
-    let mut other = socket::authenticate_url(url.clone(), 3).await;
-    let first = open_view(&mut other, request.clone()).await;
-    assert!(!gives(&first, "lent line"), "{first:?}");
-
-    send_text(&mut owner, app, "write", &did(&id(3)), 8).await;
-    assert!(
-        loses(&mut open_page, "lent line").await,
-        "the connection ended"
-    );
-    let mut other = socket::authenticate_url(url, 3).await;
-    let first = open_view(&mut other, request).await;
-    assert!(gives(&first, "lent line"), "{first:?}");
-    server.stop().await;
-}
-
 /// Creates an instance of `page` whose input `title` is linked to a field of a
 /// row that the owner has read.
 pub(super) async fn link(
@@ -1964,8 +1874,11 @@ pub(super) async fn link(
     source: FieldSource,
     n: u8,
 ) -> FrameMessage {
-    let state = page.relations.active["entry#Page/PerSpace"];
-    let local = page.fields[&state].active["title"];
+    let local = *page
+        .fields
+        .values()
+        .find_map(|fields| fields.active.get("title"))
+        .unwrap();
     let field = Value::Int(source.field.into());
     let link = Value::Record(
         [
