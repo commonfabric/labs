@@ -339,6 +339,66 @@ impl MountedAction {
         }
     }
 
+    /// The session values of a page that chose the row which `event` created,
+    /// before it knows the identifier of that row.
+    fn chosen(&self, dir: &Path, event: &EventMessage) -> Vec<u8> {
+        use commonfabric_core_store::{log, schema::projection::Place};
+        let shards = dir.join("spaces/data");
+        let file = commonfabric_core_server::directory::sharded_path(&shards, self.review.space_id)
+            .join("space.sqlite");
+        let query = "SELECT outcome FROM events WHERE retry_key = ?";
+        let database = rusqlite::Connection::open(file).unwrap();
+        let outcome = database.query_row(query, [&event.client_event_id], |row| row.get(0));
+        let outcome: Vec<u8> = outcome.unwrap();
+        let log::EventOutcome::Invocation { receipt, .. } =
+            log::EventOutcome::decode(&outcome).unwrap()
+        else {
+            panic!("{event:?}")
+        };
+        let commonfabric_core_store::schema::outcome::Disposition::Committed { minted, .. } =
+            receipt.disposition
+        else {
+            panic!("{receipt:?}")
+        };
+        let [line] = minted.as_slice() else {
+            panic!("{minted:?}")
+        };
+
+        // Finds the table that has a field and the number of the field.
+        let table = |scope: &str, name: &str| {
+            let relations = self.lock.relations.active.iter();
+            let mut found = relations.filter_map(|(key, relation)| {
+                let field = self.lock.fields.get(relation)?.active.get(name)?;
+                key.ends_with(scope).then_some((*relation, *field))
+            });
+            let (Some(found), None) = (found.next(), found.next()) else {
+                panic!("{name}: {:?}", self.lock.relations.active)
+            };
+            found
+        };
+        let (session, chosen) = table("/PerSession", "chosen");
+        let (lines, _) = table("", "text");
+        let partition = u32::from_le_bytes(id(1)[..4].try_into().unwrap()).max(1);
+        let relation = commonfabric_core_ir::plan::RelationId(session);
+        let instance = self.binding.owning_row;
+        let row = commonfabric_core_exec::client::session_key(instance, relation, partition);
+        let number = Place::join(line.place, line.ordinal);
+        [
+            &1u32.to_le_bytes()[..],
+            &[10],
+            &session.to_le_bytes(),
+            row.id.as_bytes(),
+            &chosen.to_le_bytes(),
+            &[20],
+            &lines.to_le_bytes(),
+            &(event.client_event_id.len() as u32).to_le_bytes(),
+            &event.client_event_id,
+            &line.site,
+            &number.to_le_bytes(),
+        ]
+        .concat()
+    }
+
     async fn assert_refused(&self, browser: &mut Socket) {
         let reply = self.request(browser, self.binding).await;
         assert!(matches!(
@@ -445,6 +505,63 @@ type State = {
     let (server, _owner, mut browser, action) =
         mount_source(dir.path(), false, endorse_plan, &source).await;
     action.assert_commit(&mut browser, &server).await;
+    server.stop().await;
+}
+
+/// CLIENT-46. The signature belongs to the event as the page sent it, which
+/// names the row of the earlier event by its cause.
+#[tokio::test]
+async fn a_reviewed_action_can_use_the_row_of_an_earlier_event() {
+    let source = SOURCE
+        .replace("import { pattern,", "import { type PerSession, pattern,")
+        .replace(
+            "type State = {",
+            r#"type Line = { text: string };
+type State = {
+  lines: Default<Line[], []>;
+  chosen?: PerSession<Line>;"#,
+        )
+        .replace(
+            "  s.saved = detail.value;",
+            r#"  s.saved = `${detail.value} ${s.chosen?.text ?? "nothing"}`;"#,
+        )
+        .replace(
+            "export default",
+            r#"const add = handler<void, State>((_, s) => { s.lines.push({ text: "mine" }); });
+export default"#,
+        )
+        .replace("save: save(s),", "save: save(s), add: add(s),");
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _owner, mut browser, mut action) =
+        mount_source(dir.path(), false, endorse_plan, &source).await;
+    let mut add = action.message(9, None);
+    add.handler = action.lock.handlers.active["entry#add"];
+    add.arguments = arguments(&Default::default()).unwrap();
+    let added = invoke(&mut browser, add.clone()).await;
+    assert!(
+        matches!(added.outcomes[0].kind, Outcome::Committed { .. }),
+        "{added:?}"
+    );
+    if let Some(delta) = added.deltas.first() {
+        action.binding.positions = delta.positions;
+    }
+
+    let proof = sign(&action.payload(&mut browser).await, 1);
+    let mut save = action.message(10, Some(proof));
+    save.dependencies = vec![add.client_event_id.clone()];
+    save.session_values = action.chosen(dir.path(), &add);
+    // The page sends the event again when an answer is lost.
+    for _ in 0..2 {
+        let frame = invoke(&mut browser, save.clone()).await;
+        let answer = frame.outcomes.first().or(frame.replies.first());
+        let committed = match &answer.expect("an answer").kind {
+            Outcome::Committed { .. } => true,
+            Outcome::Receipt(o) => matches!(o.disposition, Disposition::Committed { .. }),
+            _ => false,
+        };
+        assert!(committed, "{frame:?}");
+    }
+    action.assert_saved(&server, "committed mine").await;
     server.stop().await;
 }
 
