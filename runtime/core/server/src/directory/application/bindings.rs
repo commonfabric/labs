@@ -412,7 +412,7 @@ impl Live {
         } else {
             (self, id)
         };
-        let role = peer.access(live).filter(|r| r.can_read())?;
+        let role = peer.direct_read(live).filter(|r| r.can_read())?;
         let address = Address::new(
             peer.authority.clone(),
             Some(did(&live.core.space_id())),
@@ -479,7 +479,7 @@ pub(super) fn collection<'a>(
             return None;
         }
         let actor = peer
-            .access(live)
+            .direct_read(live)
             .filter(|r| r.can_read())
             .map(|_| peer.session.principal);
         let reader = peer.reader(live);
@@ -1050,7 +1050,7 @@ impl Destinations {
         let authority = Authority {
             peer: peer.id,
             generation: position.generation,
-            role: peer.access(live)?,
+            role: peer.direct_read(live)?,
             position: policy.position,
             time: policy.time,
         };
@@ -1419,7 +1419,7 @@ impl Subscription {
                     *failure = Some((error, error.visible(world, &display, labels)))
                 })
                 .ok()?;
-            windows.origins = projection.origins;
+            windows.add_origins(policy.instance, projection.origins);
             windows.position = positions.space;
             if browser && project {
                 // All mounted readers share one snapshot for this delivery. Only

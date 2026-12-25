@@ -2235,25 +2235,43 @@ impl BrowserBindings {
                     demand.cache.park();
                 }
                 let mut reset = removed.then_some(Reset::Retire);
-                if !demand.remote.is_empty() {
+                let read = projection::Read {
+                    roots: &self.roots,
+                    sites: &self.sites,
+                    assets: &self.assets,
+                    host: self,
+                    root,
+                    actor: peer.actor,
+                    session: &peer.session,
+                    labels,
+                    policy: &policy,
+                    identity: self.identity.as_ref().ok_or("Missing identity")?,
+                    revisions: &self.revisions,
+                    store,
+                };
+                let settles = demand.projected_only
+                    && frame
+                        .settlements
+                        .iter()
+                        .any(|s| peer.recipient.pending_subscription(&s.id) == Some(sub));
+                let silent = edits.is_empty() && !settles && !returned.contains_key(&sub);
+                // The rows beside the views come with a projection, and a
+                // delta of the page has to name them.
+                let kept = request.is_none()
+                    && !unavailable
+                    && !role_changed
+                    && demand.withdrawn.is_none()
+                    && peer.recipient.policy_position(sub) == Some(policy.position)
+                    && (silent || demand.released_relations().next().is_none())
+                    && read.unchanged(&verified, demand, peer.recipient.views(sub));
+                if kept && silent {
+                    continue;
+                }
+                if !demand.remote.is_empty() && !kept {
                     let projected = if unavailable {
                         Err(projection::UnavailableProjection.into())
                     } else {
-                        projection::Read {
-                            roots: &self.roots,
-                            sites: &self.sites,
-                            assets: &self.assets,
-                            host: self,
-                            root,
-                            actor: peer.actor,
-                            session: &peer.session,
-                            labels,
-                            policy: &policy,
-                            identity: self.identity.as_ref().ok_or("Missing identity")?,
-                            revisions: &self.revisions,
-                            store,
-                        }
-                        .project(&verified, demand, worlds)
+                        read.project(&verified, demand, worlds)
                     };
                     let (current, applied, mounts) = match projected {
                         // Withdraw the old values, keeping the demand live so a
@@ -2349,11 +2367,6 @@ impl BrowserBindings {
                     })
                     || peer.recipient.policy_position(sub) != Some(policy.position);
                 presence_dirty |= policy_changed;
-                let settling_projection = demand.projected_only
-                    && frame
-                        .settlements
-                        .iter()
-                        .any(|s| peer.recipient.pending_subscription(&s.id) == Some(sub));
                 // A browser without a result replays the handler.
                 let mut session = returned.remove(&sub).unwrap_or_default();
                 if unavailable {
@@ -2388,7 +2401,7 @@ impl BrowserBindings {
                     && edits.is_empty()
                     && session.is_empty()
                     && !projections.contains_key(&sub)
-                    && !settling_projection
+                    && !settles
                     && demand.applied == policy.members
                 {
                     continue;
@@ -2518,6 +2531,12 @@ impl BrowserBindings {
                         &**error,
                     );
                 }
+            }
+        }
+        if result.is_err() {
+            // The browser may not have what was computed.
+            for demand in peer.demand.values_mut() {
+                demand.read = None;
             }
         }
         if result.is_err()
@@ -5289,7 +5308,9 @@ fn check_delivery(
             })
     };
     let requirements = policies.get(&target).copied().unwrap_or_default();
-    if !permits(requirements.disposition)
+    // An outcome with no label is governed by the space (D38, CALL-16).
+    if !authority.is_none_or(|authority| authority.admits_space(roles))
+        || !permits(requirements.disposition)
         || snapshot.instance_label(instance)?.is_some_and(|class| {
             !labels
                 .label(class)

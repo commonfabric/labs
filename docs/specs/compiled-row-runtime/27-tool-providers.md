@@ -98,8 +98,19 @@ trait Provider {
   | Referents | The things the view names: an identity, a kind, a label, and a summary of shape for each |
   | Usage | What a model call inside the provider consumed, if there was one |
   | Resources | Anything durable the call created outside the session, with how it is found, how long it is kept, and how it is removed (AH-TOOL-9) |
+  | Sources | What the model view shows: rows of a query, a page of the web, or a file, with its revision or digest, and whether the view shows all of it |
 
-  The terminal report lists every resource a run's outcomes named.
+  The terminal report lists every resource a run's outcomes named. It also
+  lists the sources that the run's model was shown, each once for a
+  revision, with the label of the outcome and the calls that read it. A
+  source is partial there unless one of the calls showed all of it, and a
+  view that the loop cut shows a part. A failed outcome with a view, such
+  as a page that answers with an error, names its source too. A withheld
+  outcome adds none. A report lists at most 1,000 sources and counts the
+  reads it left out. A child's sources are in the child's own report. A
+  tool that cannot tell what it read, as a shell command cannot, names no
+  source. So a list that lacks a source does not show that the run did not
+  read it.
 - **TOOL-7.** A model view names a referent by its position in the list of
   referents and holds no address and no identifier. The loop puts a handle
   at each position (AGENT-35). The raw output holds the addresses.
@@ -148,7 +159,16 @@ engine's protocol, and a _server outcome_ is the outcome of
   and the chain of delegations from the person it acts for
   ([CONN-8](17-connection-and-compatibility.md#opening-a-session),
   [IDENT-13](22-identity-and-delegation.md)). It states the session's
-  ceiling as the engine session's bound on reads (IDENT-17). It refuses a
+  ceiling as the engine session's bound on reads (IDENT-17). It joins the
+  label of what the space governs (READ-4) to everything it reads there:
+  rows, descriptions, outcomes and the handles they mint. A call to an
+  instance's verb goes on a second session with a public bound where
+  everything the conversation holds is governed by that instance's space
+  alone, so that the write needs no label there. A call that passes a row
+  or an instance, a verb of the space itself, and every other write goes on
+  the session bounded by the ceiling. With a
+  public ceiling the provider does not open where not everyone may read the
+  space, and says what the ceiling has to name. It refuses a
   server whose description names another deployment than the configuration
   does. Under an enforcing mode it requires, by name, the feature under
   which the server bounds what the session writes (AGENT-29), and it opens
@@ -549,6 +569,11 @@ supplies a tool endpoint, whose tools are called "the kit's tools".
   receives no request other than the session's own (TOOL-33, TOOL-34). A
   profile that does research runs as a child, with records and limits of
   its own (AGENT-44).
+- **T-TOOL-18. Sources.** A run reads two pages of a list, one web page
+  twice, a file whose view is cut, and a file above its ceiling. Its report
+  lists the two pages, the web page once with both calls, and the first
+  file as partial, each with its label. It does not name the second file. A
+  list of 501 rows that is read in six pages has six entries.
 
 ## Interfaces to other modules
 
