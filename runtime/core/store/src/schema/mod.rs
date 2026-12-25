@@ -57,8 +57,8 @@ pub enum Index {
 pub struct Upload {
     pub id: [u8; 32],
     pub received_at: u64,
-    /// Whether the server downloaded the file from an address that a person
-    /// gave. Rows that an earlier server wrote do not have this field.
+    /// Whether a server downloaded the file from an address that a person or
+    /// their agent gave. A row leaves it out when it is false.
     #[cfg_attr(
         any(feature = "server", test),
         serde(default, skip_serializing_if = "std::ops::Not::not")

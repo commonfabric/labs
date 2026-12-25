@@ -1465,7 +1465,7 @@ export const Files=pattern((s:PatternState<State>)=>({
         let lock = &compiled.updated_lock;
         let relation = lock.relations.active["entry#Files/PerSession"];
         let partition = u32::from_le_bytes(installed::id(3)[..4].try_into().unwrap()).max(1);
-        edit.session_values.insert(
+        edit.session_values.fields.insert(
             (
                 client::session_key(socket.instance, RelationId(relation), partition),
                 FieldId(lock.fields[&relation].active["filter"]),

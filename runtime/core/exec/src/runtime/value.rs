@@ -15,7 +15,7 @@ use commonfabric_core_kernel::{
 use super::QueryCursor;
 
 /// The evidence of how a file came into its space, bound to its digest. For a
-/// picture that a person added by its address it says so, and not from where.
+/// picture that was added by its address it says so, and not from where.
 /// RULING-PENDING(LABEL-105) The channel of an upload binds the server's
 /// receipt identifier to this digest and space across same-space copies.
 pub fn file_evidence(
@@ -878,6 +878,30 @@ fn same_key_compares_ordered_collections_and_tagged_payloads_without_labels() {
         components: vec![Component::new(n).unwrap()],
     };
     assert!(!vector(0.).same_key(&vector(1.)));
+}
+
+#[test]
+fn the_evidence_of_a_picture_from_an_address_does_not_name_the_upload() {
+    use commonfabric_core_store::schema::{BlobRef, Upload};
+    let channel = |from_address| {
+        let file = BlobRef {
+            space: [1; 32],
+            hash: [2; 32],
+            media_type: "image/png".into(),
+            size: 5,
+            upload: Some(Box::new(Upload {
+                id: [3; 32],
+                received_at: 7,
+                from_address,
+            })),
+        };
+        match file_evidence(&file) {
+            Some(IntegrityAtom::ExternalIngest(ExternalIngest::Channel { channel, .. })) => channel,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(channel(false), format!("upload/{}", "03".repeat(32)));
+    assert_eq!(channel(true), "picture-address");
 }
 
 #[test]

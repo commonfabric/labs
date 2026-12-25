@@ -628,11 +628,11 @@ timing the engine reports, and an audit record.
   `ExternalIngest` atom that the server mints at the upload, bound to the
   hash, with the upload as its channel and the space as its audience, as the
   atom registry of the CFC specification defines that atom. For a picture that
-  the server downloaded from an address that a person or their agent gave (EFFECT-76), the
-  channel is `picture-address`. It says that the picture is from the web, and
-  nothing in the label says from where. Stored, the
-  reference has the label of the field that holds it, joined with what
-  flowed into the write, and the bytes are released only as that value is
+  the server downloaded from an address that a person or their agent gave
+  (EFFECT-76), the channel is `picture-address`. It says that the picture is
+  from the web, and nothing in the label says from where. Stored, the reference
+  has the label of the field that holds it, joined with what flowed into the
+  write, and the bytes are released only as that value is
   (EFFECT-59). The media type and the size carry the reference's label. The
   same bytes held by two fields are released under each field's label apart,
   and whether one exists is not observable through the other (EFFECT-57).

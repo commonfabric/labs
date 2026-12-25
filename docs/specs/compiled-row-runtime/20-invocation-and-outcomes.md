@@ -257,7 +257,7 @@ enum Shown<T> { Value(T), Withheld }
 
   | Bound | Reached when |
   | --- | --- |
-  | `event-bytes` | The arguments and evidence of one event are larger than the log holds for an event. The event is `rejected`, because it cannot be recorded whole |
+  | `event-bytes` | The arguments and evidence of one event are larger than the log holds for an event, or its session-scope values are larger than the server takes (CLIENT-53). The event is `rejected`, because it cannot be recorded whole |
   | `fuel` | A handler or a read used its fuel |
   | `commit-pages` | The commit of one event would change more pages of the store than one commit may. The commit is undone whole and the event is recorded as refused |
   | `elements` | An array value would hold more elements than a value may |
