@@ -141,7 +141,8 @@ these limits:
 - Write `var(--name)` without a fallback. The host puts a theme around every
   pattern, so each published variable has a value.
 - `background`, `position`, `z-index`, `cursor`, `transition`, `transform` and
-  `transform-origin` accept literal values only. For a themed fill use
+  `transform-origin` take no variable. A value that the pattern computes, such
+  as `rotate(${s.turns * 45}deg)`, is fine. For a themed fill use
   `background-color`.
 - A value given to `cf-theme` must be self-contained. An entry that holds a
   function that loads a resource, such as `url(...)`, a `;` or an escape is
@@ -153,7 +154,8 @@ these limits:
 `transform` takes up to eight of `translate`, `translateX`, `translateY`,
 `scale`, `scaleX`, `scaleY` and `rotate`, fixed or computed. A length is written
 as in `left`, and an angle in `deg`, `turn` or `rad`. `transform-origin` takes
-one or two keywords, lengths or percentages.
+one or two keywords, lengths or percentages. Of two, write the horizontal one
+first, as in `left 20px`. Two keywords can have either order.
 
 ```tsx
 <div style="transform:rotate(45deg);transition:transform 0.6s">handle</div>;
