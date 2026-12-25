@@ -3655,7 +3655,7 @@ impl Execution<'_> {
                     matches!(atom, IntegrityAtom::PolicyCertified { enforcer: None, .. })
                 }) {
                     true => reviewed,
-                    false => has(IntegrityAtom::is_authorship),
+                    false => has(IntegrityAtom::is_of_one_value),
                 };
             if !admitted {
                 return Err(ReasonClass::Policy);
