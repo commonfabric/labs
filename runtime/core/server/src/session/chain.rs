@@ -88,7 +88,7 @@ impl Revocations for Local {
 }
 
 impl Policy {
-    pub(super) fn local() -> Self {
+    pub(crate) fn local() -> Self {
         Self {
             represents_ms: DEFAULT_LIFETIME_MS,
             acts_for_ms: DEFAULT_LIFETIME_MS,
