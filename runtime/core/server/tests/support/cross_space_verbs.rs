@@ -1290,7 +1290,11 @@ export const View = pattern((s:PatternState<State>)=>{
 /// A [`KEEPER`] with a reference to a board whose space the server cannot open,
 /// and the paths from and to which the database of that space was moved.
 async fn beside_a_closed_board() -> (Spaces, [std::path::PathBuf; 2]) {
-    let mut spaces = Spaces::with(BOARD, KEEPER).await;
+    beside_the_closed_board_of(KEEPER).await
+}
+
+async fn beside_the_closed_board_of(keeper: &str) -> (Spaces, [std::path::PathBuf; 2]) {
+    let mut spaces = Spaces::with(BOARD, keeper).await;
     let file = spaces.file(spaces.board);
     let aside = file.with_extension("aside");
     let obstruct = |s: &Spaces| {
@@ -1362,8 +1366,23 @@ async fn an_event_stores_a_reference_to_an_instance_in_a_closed_space() {
 /// as the call of a verb does.
 #[tokio::test]
 async fn a_button_that_reads_a_closed_space_waits_for_it() {
-    let (mut spaces, [file, aside]) = beside_a_closed_board().await;
-    let mut page = spaces.page(2).await;
+    press_beside_a_closed_board(KEEPER).await;
+}
+
+/// A page with a shared text gets its rows, and sends its events, through the
+/// page engine.
+#[tokio::test]
+async fn a_button_beside_a_shared_text_waits_for_a_closed_space_that_it_reads() {
+    let keeper = KEEPER
+        .replace("type Default,UI", "type Default,type Text,UI")
+        .replace("type State = {", r#"type State = {body:Default<Text,"">;"#)
+        .replace("[UI]:<div>", "[UI]:<div><cf-code-editor $value={s.body}/>");
+    press_beside_a_closed_board(&keeper).await;
+}
+
+async fn press_beside_a_closed_board(keeper: &str) {
+    let (mut spaces, [file, aside]) = beside_the_closed_board_of(keeper).await;
+    let mut page = spaces.page(1).await;
     let look = spaces.press("look");
     let answer = sent(&mut page, &look).await;
     assert!(matches!(answer, Outcome::Busy { .. }), "{answer:?}");
