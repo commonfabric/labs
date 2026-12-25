@@ -447,8 +447,13 @@ anything in this section.
   that keeps its plan when its lineage is saved runs that plan on a branch too.
   Where the instance's own plan does not decode, the installed plan's
   declarations apply. A column that only another version has keeps the
-  declarations of that version. An undo or a recovery that would write a column
-  which the installed plan has retired is refused.
+  declarations of that version. An undo or a recovery that would write a value
+  into a column which the installed plan has retired is refused. A retired
+  column that has a label and no value to restore is left out. An undo
+  reports such a column as skipped if the event gave it a value. A restored row
+  has an entry in each index of its table's present layout and in no other
+  one. The entry has the labels of the columns by which the table orders that
+  index, whatever the version that wrote the row declares.
 - **LIFE-20.** An undo reverts no effect that left and returns no consumed
   claim.
 - **LIFE-21.** A _branch_ is a copy-on-write overlay over a position, with
