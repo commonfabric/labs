@@ -335,13 +335,14 @@ was bound with `instantiate` or `cf bind`. They do not see a reader in another
 space, or one whose reference a handler stored. There the field is unavailable
 where the reader uses it. The other fields of the instance and its own view
 stay. If the reader declares the field as optional and the instance has none of
-that name, it reads `undefined`. Tuples and the members of a tagged union are matched whole,
-so adding a field to one member stops its readers in the same way. A wish also
-matches whole records. Keep the order and the tags of a union's members when you
-change it: a reader tells the members apart by their order. No check finds a new
-tag, or a swap of members whose fields have the same types. When a field of an
-exported record cannot be computed, a reader on the same server still gets the
-other fields. A reader on another server gets no part of the record.
+that name, it reads `undefined`. Tuples and the members of a tagged union are
+matched whole, so adding a field to one member stops its readers in the same
+way. A wish also matches whole records. Keep the order and the tags of a union's
+members when you change it: a reader tells the members apart by their order. No
+check finds a new tag, or a swap of members whose fields have the same types.
+When a field of an exported record cannot be computed, a reader on the same
+server still gets the other fields. A reader on another server gets no part of
+the record.
 
 To publish records from a stored collection, select their
 fields, for example with `state.items.map(item => ({ title: item.title }))`.
@@ -2203,5 +2204,5 @@ for revision guards and examples.
 You can change what the source asks of the instances that its rows refer to, as
 the `Shown` in `InstanceRef<Shown>`. If a stored instance does not give one of
 these fields, an export that reads that field is refused, and a handler that
-reads it refuses its event. The other exports stay. An instance that is bound to an input still has to give all
-fields, or the save is refused.
+reads it refuses its event. The other exports stay. An instance that is bound to
+an input still has to give all fields, or the save is refused.
