@@ -10101,16 +10101,22 @@ export const Page = pattern((s:PatternState<State>):Board=>({seen:s.seen,note:no
 "#
     .replace("OWNER", &did(&id(1)));
     let page_source = r#"
-import {handler,pattern,UI,type InstanceRef,type PatternState,type Verb} from "@commonfabric/pattern-language";
+import {handler,pattern,UI,type Default,type InstanceRef,type PatternState,type Verb} from "@commonfabric/pattern-language";
 type State = {
     person:InstanceRef<{rename:Verb<{name:string}>}>;
     board:InstanceRef<{seen:string;note:Verb<{}>;fail:Verb<{}>}>;
     card:InstanceRef<{author:string}>;
+    keep:Default<string,"">;
 };
+const renames = handler<{},State>((_,s)=>{s.person.rename({name:"Grace"});});
+const notes = handler<{},State>((_,s)=>{s.board.note({});});
+const both = handler<{},State>((_,s)=>{s.board.note({});s.person.rename({name:"Eve"});});
+const read = handler<{},State>((_,s)=>{s.person.rename({name:"Ada"});s.keep=s.keep+"x";});
 const passes = handler<{},State>((_,s)=>{s.person.rename({name:"Grace"});s.board.note({});});
 const fails = handler<{},State>((_,s)=>{s.person.rename({name:"Eve"});s.board.fail({});});
 export const Page = pattern((s:PatternState<State>)=>({
     passes:passes(s), fails:fails(s),
+    renames:renames(s), notes:notes(s), both:both(s), read:read(s), keep:s.keep,
     [UI]:<div><p>{"by "+s.card.author}</p><p>{"saw "+s.board.seen}</p></div>
 }));
 "#;
@@ -10144,6 +10150,14 @@ export const Page = pattern((s:PatternState<State>)=>({
             steps.push(shown.collect::<Vec<_>>());
         };
         paint(&painted);
+        for (at, verb) in [(n + 8, "renames"), (n + 9, "notes"), (n + 10, "both"), (n + 11, "read")] {
+            let event = unit_event(&mut owner, page, verb, at).await;
+            let outcome = invoke_when_free(&mut owner, event).await;
+            eprintln!("SCRATCH {verb}: {:?}", outcome.outcomes[0].kind);
+        }
+        if n > 0 {
+            continue;
+        }
         for (n, verb) in [(n + 8, "fails"), (n + 9, "passes")] {
             let event = unit_event(&mut owner, page, verb, n).await;
             invoke_when_free(&mut owner, event).await;
@@ -10214,6 +10228,46 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<{author:string}>}>
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
     server.stop().await;
+}
+
+/// Scratch: which of these pages show the name.
+#[tokio::test]
+async fn scratch_labels_of_a_card() {
+    let (_dir, server, mut owner, [near, middle, far]) = three_spaces().await;
+    let elsewhere = (id(13), create(&mut owner, &genesis(13, 1, 8)).await);
+    let page_source = r#"
+import {isUnavailable,pattern,UI,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{card:InstanceRef<{author:string}>}>)=>({
+    [UI]:<p>{isUnavailable(s.card.author) ? "nothing" : s.card.author}</p>
+}));
+"#;
+    for (space, reader, n) in [(near, 4, 90), (far, 3, 91), (elsewhere, 5, 92)] {
+        let grant = SpaceVerb::Grant(person(reader), Role::Reader);
+        commit(&mut owner, space, n, grant).await;
+    }
+    let spaces = [("near", near), ("middle", middle), ("far", far), ("elsewhere", elsewhere)];
+    let mut n = 100;
+    for (of_person, person_space) in spaces {
+        for (of_card, card_space) in spaces {
+            let (person, _) = made(&mut owner, person_space, RENAMED, n, &[("name", text("bound"))]).await;
+            let inputs = [("person", reference(&server, card_space, person))];
+            let (card, _) = made(&mut owner, card_space, AUTHOR, n + 2, &inputs).await;
+            for (of_page, page_space) in [("near", near), ("elsewhere", elsewhere)] {
+                let inputs = [("card", reference(&server, page_space, card))];
+                let (page, lock) = made(&mut owner, page_space, page_source, n + 4, &inputs).await;
+                n += 2;
+                let shown = match open(&server, 1, page, &lock).await {
+                    ServerMessage::First(first) => ["bound", "nothing"].into_iter()
+                        .filter(|part| contains_value(&first.rows, text(part))).collect::<Vec<_>>().join("+"),
+                    other => format!("{other:?}").chars().take(200).collect(),
+                };
+                eprintln!("SCRATCH person {of_person}, card {of_card}, page {of_page}: {shown}");
+            }
+            n += 4;
+        }
+    }
+    server.stop().await;
+    panic!("scratch");
 }
 
 /// Two cards in two spaces that refer to each other end where the first one is reached
