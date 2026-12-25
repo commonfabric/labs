@@ -628,6 +628,35 @@ export const Board = pattern((s: PatternState<State>) => ({
     app.shutdown().await;
 }
 
+/// The child's handler gets the object with the event, since no field stores it.
+#[tokio::test]
+async fn a_child_handles_an_object_that_its_page_writes() {
+    let source = r#"
+import {
+  type Default, handler, pattern, type PatternState, type PerSession, UI,
+} from "@commonfabric/pattern-language";
+type Both = { title: string; price: string };
+interface State { title: Default<string, "Pear"> }
+interface Part { both: Both; presses: PerSession<Default<number, 0>> }
+const use = handler<{ both: Both }, Pick<Part, "presses">>(({ both }, s) => {
+  if (both.title === "Pear" && both.price === "x") s.presses += 1;
+});
+const Pair = pattern((s: PatternState<Part>) => ({
+  [UI]: <div>
+    <button onClick={() => use(s)({ both: s.both })}>Use</button>
+    <h4>{`${s.both.title} ${s.both.price} ${s.presses}`}</h4>
+  </div>,
+}));
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main><Pair both={{ title: s.title, price: "x" }} /></main>,
+}));"#;
+    let mut app = Harness::install(compile(source), &[1]).await;
+    assert_eq!(app.view(0).one("h4").text, "Pear x 0");
+    app.fire(0, click("Use")).await;
+    assert_eq!(app.view(0).one("h4").text, "Pear x 1");
+    app.shutdown().await;
+}
+
 #[tokio::test]
 async fn shared_prediction_updates_the_active_conditional_arm() {
     let source = COUNTER
