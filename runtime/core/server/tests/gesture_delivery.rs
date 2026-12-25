@@ -3723,7 +3723,7 @@ async fn a_rule_stores_an_answer_for_each_row_with_no_viewer() {
     assert_eq!(request_commits(dir.path(), &site), [4, 2, 1]);
 }
 
-/// EFFECT-84. All rows ask with the same prompt, so only the keys tell their
+/// EFFECT-86. All rows ask with the same prompt, so only the keys tell their
 /// requests apart.
 #[tokio::test]
 async fn a_changed_key_asks_again_for_its_own_row_only() {

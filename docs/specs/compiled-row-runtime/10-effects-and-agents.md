@@ -260,7 +260,7 @@ declares one.
   removes the pending row, so a later demand for the same key enqueues the
   request again. A reserved request completes, and its row stays for a
   later reader of that digest.
-- **EFFECT-84.** A model request can declare a key, `key` in `generateText` and
+- **EFFECT-86.** A model request can declare a key, `key` in `generateText` and
   `generateObject`, of the types that the key of `once` has
   ([LANG-136](02-pattern-language.md)). The digest covers the key as well as the
   payload, so a new key asks again with an unchanged prompt, and an earlier key

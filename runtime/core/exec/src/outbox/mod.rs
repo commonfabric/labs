@@ -133,7 +133,7 @@ pub struct OutboxRequest {
     pub site: SiteId,
     pub ordinal: u64,
     pub payload_bytes: Vec<u8>,
-    /// The author's key of a model request (EFFECT-84). It names the answer, and
+    /// The author's key of a model request (EFFECT-86). It names the answer, and
     /// the destination does not get it. It is empty for any other request.
     pub replay_key: Vec<u8>,
 

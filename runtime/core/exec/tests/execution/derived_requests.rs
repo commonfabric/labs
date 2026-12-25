@@ -271,7 +271,7 @@ fn an_answer_and_its_event_have_the_label_of_their_own_row() {
     }
 }
 
-/// EFFECT-84. The key names the answer, also where the prompts are equal, and
+/// EFFECT-86. The key names the answer, also where the prompts are equal, and
 /// its label is part of the request's label.
 #[test]
 fn a_request_with_another_key_has_an_answer_of_its_own() {
@@ -295,19 +295,24 @@ fn a_request_with_another_key_has_an_answer_of_its_own() {
         assert_ne!(one, two, "{key}");
         assert_eq!(one == three, shared, "{key}");
     }
-    let source = CLASSIFY.replace("{prompt: task.text}", "{prompt: \"topic\", key: task.text}");
-    let mut tasks = Tasks::new(&source);
-    let private = Label {
-        confidentiality: vec![vec![Atom::User("alice".into())]],
-        ..Default::default()
-    };
-    let private = tasks.labels.intern(private).unwrap();
-    let public = tasks.labels.public();
-    tasks.insert(1, &private, &[("text", "same")]);
-    tasks.insert(2, &public, &[("text", "same")]);
-    let (asked, _) = answered(&mut tasks);
-    let labels: Vec<_> = asked.iter().map(|asked| &asked.label).collect();
-    assert_eq!(labels, [&private, &public]);
+    for key in ["task.text", "{ more: 1, of: task.text }"] {
+        let source = CLASSIFY.replace(
+            "{prompt: task.text}",
+            &format!("{{prompt: \"topic\", key: {key}}}"),
+        );
+        let mut tasks = Tasks::new(&source);
+        let private = Label {
+            confidentiality: vec![vec![Atom::User("alice".into())]],
+            ..Default::default()
+        };
+        let private = tasks.labels.intern(private).unwrap();
+        let public = tasks.labels.public();
+        tasks.insert(1, &private, &[("text", "same")]);
+        tasks.insert(2, &public, &[("text", "same")]);
+        let (asked, _) = answered(&mut tasks);
+        let labels: Vec<_> = asked.iter().map(|asked| &asked.label).collect();
+        assert_eq!(labels, [&private, &public], "{key}");
+    }
 }
 
 /// Runs `evaluate` and returns the requests that it makes.

@@ -509,7 +509,7 @@ impl<'a> Lower<'a, '_> {
                     return Err(self.graph.error(
                         &f.file,
                         key.span(),
-                        "EFFECT-84",
+                        "EFFECT-86",
                         "Use a scalar, a reference or a record of these as the key",
                     ));
                 }

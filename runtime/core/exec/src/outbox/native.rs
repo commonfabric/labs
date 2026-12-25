@@ -61,7 +61,7 @@ pub fn direct_event_input(
 
 pub struct Request {
     pub bytes: Vec<u8>,
-    /// The author's key in its canonical form (EFFECT-84). It names the answer
+    /// The author's key in its canonical form (EFFECT-86). It names the answer
     /// together with the bytes, and the destination does not get it.
     pub key: Vec<u8>,
     pub label: TimedLabel,
