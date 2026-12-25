@@ -919,6 +919,7 @@ export const understoodFeatures = [
   "removed-rows",
   "list-reason",
   "first-view",
+  "first-drawing",
   "d52",
   compactEvidence,
 ] as const;
