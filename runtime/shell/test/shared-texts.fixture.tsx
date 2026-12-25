@@ -26,7 +26,7 @@ export default pattern((s: PatternState<State>) => ({
   [UI]: (
     <main>
       <cf-code-editor $value={s.menu} />
-      <button onClick={show(s)}>Notes</button>
+      <button type="button" onClick={show(s)}>Notes</button>
       {s.open ? <cf-code-editor $value={s.notes} /> : null}
     </main>
   ),
