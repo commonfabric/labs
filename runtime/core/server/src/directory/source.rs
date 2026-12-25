@@ -1625,7 +1625,7 @@ fn a_refused_save_reports_its_class_and_rule() {
 
 /// Why a bundled pattern does not replace its installed version. That version
 /// and its rows are unchanged.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct SystemRefusal {
     /// The rule that a signed save of the pattern would report, or the class of
     /// a refusal without one. It names no part of the pattern.
