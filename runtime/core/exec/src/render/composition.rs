@@ -475,11 +475,26 @@ impl Frame<'_> {
             return Ok(());
         }
         let mut left_out = PlanKeys::new();
-        if matches!(slot, Slot::Application(..)) {
+        if let Slot::Application(id, _) = slot {
             left_out.extend(
                 crate::eval::optional_inputs(plan)
                     .filter(|id| !inputs.contains_key(id) && !child.world.inputs.contains_key(id)),
             );
+            // The browser gets a reference without the inputs that it binds. The
+            // page's contract does not name those, so this part can have a value
+            // that is missing here.
+            let sub = &evaluator.plan().sub_plans[id];
+            if let SubPlanTarget::Reference { interface } = sub.target {
+                let contract = &evaluator.plan().interface.requires[&interface].inputs;
+                let named = contract
+                    .keys()
+                    .filter_map(|&field| self.snapshot.slot_input(verified.hash(), field))
+                    .collect::<PlanKeys<_>>();
+                if left_out.iter().any(|id| !named.contains(id)) {
+                    self.slot_error(&address, old);
+                    return Ok(());
+                }
+            }
             for &id in &left_out {
                 inputs.insert(id, Datum::new(Value::Undefined, self.labels.public()));
             }

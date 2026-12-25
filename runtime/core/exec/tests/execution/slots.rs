@@ -112,6 +112,18 @@ fn parent() -> ExecutablePlan {
 }
 
 fn child(kind: u8) -> InstalledPlan {
+    install(&child_plan(kind))
+}
+
+fn install(plan: &ExecutablePlan) -> InstalledPlan {
+    InstalledPlan::install(
+        &encode_executable(plan).unwrap(),
+        executable_hash(plan).unwrap(),
+    )
+    .unwrap()
+}
+
+fn child_plan(kind: u8) -> ExecutablePlan {
     let mut plan = fixture();
     plan.header.lineage = LineageId([kind; 32]);
     plan.types.extend([
@@ -177,11 +189,7 @@ fn child(kind: u8) -> InstalledPlan {
         .unwrap()
         .arguments
         .insert(KEY, EventArgument::Column { field: KEY });
-    InstalledPlan::install(
-        &encode_executable(&plan).unwrap(),
-        executable_hash(&plan).unwrap(),
-    )
-    .unwrap()
+    plan
 }
 
 struct Provider(QueryOutput);
@@ -536,9 +544,20 @@ fn per_row_reference_resolves_the_owners_installed_plan_and_captures() {
             interface: CONTRACT,
         },
     });
-    for kind in 1..=2 {
+    // The contract does not name an optional input of the third plan. A browser
+    // does not learn whether its reference binds one, so its place stays empty.
+    for kind in [1, 2, 4] {
         let use_id = SubPlanUseId(kind);
-        let installed = child(kind as u8);
+        let mut installed = child_plan(kind as u8);
+        if kind == 4 {
+            let ty = TypeId(installed.types.len() as u32);
+            installed.types.push(TypeDef::Optional { value: TEXT });
+            let mut input = installed.inputs[&InputId(1)].clone();
+            input.ty = ty;
+            input.default = None;
+            installed.inputs.insert(InputId(2), input);
+        }
+        let installed = install(&installed);
         let hash = installed.verified().hash();
         plan.sub_plans.insert(
             use_id,
@@ -565,7 +584,9 @@ fn per_row_reference_resolves_the_owners_installed_plan_and_captures() {
             kind.into(),
             [(KEY, Value::Reference(reference))],
         );
-        expected.insert(key.id, hash);
+        if kind != 4 {
+            expected.insert(key.id, hash);
+        }
         let provider = Provider(QueryOutput {
             existence: labels.public(),
             rows: vec![],
@@ -662,6 +683,8 @@ fn per_row_reference_resolves_the_owners_installed_plan_and_captures() {
         })
         .collect::<BTreeMap<_, _>>();
     assert_eq!(mounted, expected);
+    let failed = |command: &&Command| matches!(command, Command::SlotError { .. });
+    assert_eq!(batch.commands.iter().filter(failed).count(), 1);
 }
 
 #[test]

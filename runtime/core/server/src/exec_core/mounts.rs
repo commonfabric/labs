@@ -422,8 +422,8 @@ fn mount(
             let hash = match site.target {
                 SubPlanTarget::Plan { hash } => hash,
                 SubPlanTarget::Reference { interface } => {
-                    let commonfabric_core_ir::plan::Binding::Column { field } =
-                        host.interface.ref_sites[sub_plan]
+                    let Some(&commonfabric_core_ir::plan::Binding::Column { field }) =
+                        host.interface.ref_sites.get(sub_plan)
                     else {
                         return None;
                     };

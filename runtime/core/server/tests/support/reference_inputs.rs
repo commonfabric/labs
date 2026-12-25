@@ -48,8 +48,7 @@ async fn a_part_is_shown_without_an_optional_input() {
     let (mut owner, space) = setup(&server).await;
     let source = SENDER.replace("GIVEN", "text?:string");
     let sender = pattern(&mut owner, space, &source, 20).await;
-    // The browser composes the first page. The server composes the second one,
-    // because a part of it looks something up.
+    // A part of the second page looks something up.
     let mut pages = vec![];
     for (n, title) in [(30, ""), (40, "<Title/>")] {
         let source = PAGE.replace("<h1>page</h1>", &format!("<h1>page</h1>{title}"));
@@ -74,8 +73,8 @@ async fn a_part_is_shown_without_an_optional_input() {
     }
 }
 
-/// The page does not say that its parts can require a text, so it takes no part
-/// that does.
+/// The page's type for a part has an optional text. A program whose type has a
+/// required one cannot send its part there.
 #[tokio::test]
 async fn a_program_cannot_send_a_part_that_requires_an_optional_input() {
     let dir = tempfile::tempdir().unwrap();
@@ -96,4 +95,38 @@ async fn a_program_cannot_send_a_part_that_requires_an_optional_input() {
         let shown = ["vacant", "part"].map(|text| times(&render, text));
         assert_eq!(shown, [2, fits.into()], "{given}");
     }
+}
+
+/// Sends a part that hands its input on to a part of its own. A handler of the
+/// inner part reads the input.
+const NESTING: &str = r#"
+import {pattern,handler,UI,type JSX,type PatternState,type PatternRef,type InstanceRef,type Verb,type Default} from "@commonfabric/pattern-language";
+type Given = {text?:string;item?:InstanceRef<{title:string}>};
+type Kind = PatternRef<Given,{[UI]:JSX.Element}>;
+type Own = {text?:string;seen:Default<string,"unseen">};
+const see = handler<void,Own>((_,s)=>{s.seen=s.text ?? "nothing";});
+const Inner = pattern((s:PatternState<Own>)=>({[UI]:<p><b>inner</b>{s.text ?? "none"}<i>{s.seen}</i><button onClick={see(s)}>see</button></p>}));
+export const Part = pattern((s:PatternState<Given>)=>({[UI]:<section><b>outer</b><Inner text={s.text}/></section>}));
+type State = {page:InstanceRef<{add:Verb<{kind:Kind}>}>};
+const send = handler<void,State>((_,s)=>{s.page.add({kind:Part.bind({})});});
+export const Page = pattern((s:PatternState<State>)=>({send:send(s)}));
+export default Page;
+"#;
+
+/// The page shows the part without its input and again with it.
+#[tokio::test]
+async fn a_part_hands_on_an_input_that_its_page_leaves_out() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("creation.json"), r#"{"default":4}"#).unwrap();
+    let server = Server::start(dir.path(), 97).await;
+    let (mut owner, space) = setup(&server).await;
+    let page = pattern(&mut owner, space, PAGE, 20).await;
+    let app = instance(&mut owner, space, &page, 21, &[]).await;
+    let sender = pattern(&mut owner, space, NESTING, 30).await;
+    let bound = [("page", Value::Ref(app.1))];
+    let sender = instance(&mut owner, space, &sender, 31, &bound).await;
+    call(&mut owner, sender, "send", 32, vec![]).await;
+    let (_, render) = Tab::open(&server, "Page", app, &page).await;
+    let shown = ["page", "none", "given", "unseen"].map(|text| times(&render, text));
+    assert_eq!(shown, [1, 1, 1, 2], "{render:?}");
 }

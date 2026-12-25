@@ -1098,27 +1098,27 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   `const editor = state.editor({ text: draft })`. That applies it once in
   the same way, and gives its outputs, its verbs, and its view, as
   calling a pattern by its name does (LANG-58).
-- **LANG-119.** A site that applies a pattern reference is checked in
-  two parts. When the host is compiled, the site's interface is the
-  reference's type: the attributes are checked against `Input`, and the
-  host reads only what `Output` declares (LANG-109, PLAN-88). The site can
-  leave out an input whose type in `Input` includes `undefined`, with the
-  effect that LANG-54 states. Every other input needs an attribute, also one
-  that `Input` declares with `Default`. A reference whose type includes
+- **LANG-119.** A site that applies a pattern reference is checked in two
+  parts. When the host is compiled, the site's interface is the reference's
+  type: the attributes are checked against `Input`, and the host reads only
+  what `Output` declares (LANG-109, PLAN-88). The site can leave out an
+  input whose type in `Input` includes `undefined`, with the effect that
+  LANG-54 states. Every other input needs an attribute, also one that
+  `Input` declares with `Default`. A reference whose type includes
   `undefined` is narrowed before it is applied (LANG-106), so an optional
-  input that nothing binds applies nothing and the host says what is shown in
-  its place. An element with children is a compile error, because a view
+  input that nothing binds applies nothing and the host says what is shown
+  in its place. An element with children is a compile error, because a view
   value is not an input (LANG-52): a host hands content over as a value, a
-  reference, a verb reference (LANG-111), or another pattern reference. When the site first applies a
-  plan, the core checks that plan against the site's interface
-  (DATA-74). A plan that fails leaves that one site unavailable with the
-  reason `error` (VIEW-79) and changes nothing else in the view. Each
-  element and each call is a site of its own, so two sites that read one
-  reference keep separate state. The pattern applied runs under its own
-  plan. Its handlers count that plan in their integrity and not the
-  host's, a write through an input the host passed is decided at commit
-  against what the host's reference requires (LABEL-46, LABEL-47), and
-  applying a reference lends it nothing (DATA-75). What the site shows
+  reference, a verb reference (LANG-111), or another pattern reference. When
+  the site first applies a plan, the core checks that plan against the
+  site's interface (DATA-74). A plan that fails leaves that one site
+  unavailable with the reason `error` (VIEW-79) and changes nothing else in
+  the view. Each element and each call is a site of its own, so two sites
+  that read one reference keep separate state. The pattern applied runs
+  under its own plan. Its handlers count that plan in their integrity and
+  not the host's, a write through an input the host passed is decided at
+  commit against what the host's reference requires (LABEL-46, LABEL-47),
+  and applying a reference lends it nothing (DATA-75). What the site shows
   carries the reference's label in its existence (DATA-76).
 - **LANG-90.** The spellings `PatternRef` and `bind` are placeholders that
   [the language survey](#the-language-survey) settles. A handler applied
@@ -1134,10 +1134,11 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   where the view gives its input a value without `R`, and the rest of the
   view is shown. `undefined` is such a value where the view gives it. An
   input that the view leaves out (LANG-54) has no value, so the pattern is
-  shown and reads `undefined`, which carries no integrity. `hasIntegrity<R>(value)` is the guard for a reader that
-  wants both cases: it is true when the value carries `R`, and where it is
-  true the value's type is `Integrity<T, R>`. Its spelling is a
-  placeholder. This requirement is proposed with LABEL-92.
+  shown and reads `undefined`, which carries no integrity.
+  `hasIntegrity<R>(value)` is the guard for a reader that wants both cases:
+  it is true when the value carries `R`, and where it is true the value's
+  type is `Integrity<T, R>`. Its spelling is a placeholder. This requirement
+  is proposed with LABEL-92.
 - **LANG-92.** A value that is not available (VIEW-79) is read only through
   a guard: `isPending`, `isSyncing`, `isRefused`, `hasError`, and
   `isObsolete`, each a type guard over a value of any type, with `message`
