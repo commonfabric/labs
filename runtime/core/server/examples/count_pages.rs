@@ -9,7 +9,7 @@ mod native {
     use commonfabric_core_ir::plan::{PlanHash, ViewId};
     use commonfabric_core_server::{
         HostResult,
-        exec_core::facts::{Finished, Page, page},
+        exec_core::facts::{Finished, Page, Shown, page},
         http::PlanAssets,
     };
     use serde_json::{Value, json};
@@ -91,6 +91,7 @@ mod native {
         let (mut reasons, mut alone, mut needs) = (Counts::new(), Counts::new(), Counts::new());
         let (mut lists, mut bounds) = (Counts::new(), Counts::new());
         let (mut steps, mut shown, mut tabs) = (Counts::new(), Counts::new(), Counts::new());
+        let mut held = Counts::new();
         for dir in dirs {
             let Some(page) = read(Path::new(&dir)).map_err(|e| format!("{dir}: {e}"))? else {
                 without_page.push(dir);
@@ -126,6 +127,9 @@ mod native {
             for control in &page.controls {
                 add(&mut steps, control.step);
                 add(&mut shown, (control.step, control.shown));
+                if control.shown != Shown::Unread {
+                    add(&mut held, &control.held_by);
+                }
                 if control.tab {
                     add(&mut tabs, (control.step, control.shown));
                 }
@@ -142,6 +146,7 @@ mod native {
             "listsByBound": bounds,
             "controlsByStep": steps,
             "controlsByStepAndResult": shown,
+            "controlsByWhatHoldsTheirResultBack": held,
             "controlsOfThisTabByStepAndResult": tabs,
         }))
     }
