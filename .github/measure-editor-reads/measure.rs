@@ -33,11 +33,21 @@ fn numbered(n: usize) -> [u8; 32] {
     key
 }
 
-async fn made(owner: &mut Socket, front: &Front, n: usize) -> Space {
+/// Makes an instance of the note, or of `linking` for another instance.
+async fn made(
+    owner: &mut Socket,
+    front: &Front,
+    n: usize,
+    linking: Option<(&PlanLock, Space)>,
+) -> Space {
     let place = front.spaces[1];
-    let title = front.card.exports.active["input:entry#Page.title"];
-    let bindings = [(title, text(&format!("title {n}")))];
-    let mut request = instantiate(place, &front.card, bindings.into_iter().collect());
+    let lock = linking.map_or(&front.card, |(lock, _)| lock);
+    let input = |name: &str| lock.exports.active[&format!("input:entry#Page.{name}")];
+    let mut bindings = vec![(input("title"), text(&format!("title {n}")))];
+    if let Some((_, other)) = linking {
+        bindings.push((input("other"), Value::Ref(other.1)));
+    }
+    let mut request = instantiate(place, lock, bindings.into_iter().collect());
     request.client_event_id = numbered(n).to_vec();
     loop {
         let reply = invoke(owner, request.clone()).await;
@@ -90,13 +100,24 @@ fn middle(mut times: Vec<f64>) -> f64 {
     times[times.len() / 2]
 }
 
+/// A card that shows the title of another instance.
+const LINKING: &str = r#"
+import {isUnavailable,pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type State = {title:string;other?:InstanceRef<{title:string}>};
+export const Page = pattern((s:PatternState<State>)=>({
+    title:s.other===undefined?s.title:isUnavailable(s.other.title)?"gone":s.other.title, [UI]:<p>{s.title}</p>
+}));
+"#;
+
 /// The time to open a page, its memory for each of ten people, and the time until
 /// an open page shows a changed title.
 #[tokio::test(flavor = "current_thread")]
 async fn measure_a_page_that_reads_instances() {
-    for count in [0usize, 1, 100, 1000] {
+    let cases = [(0usize, false), (1, false), (100, false), (1000, false), (1, true), (100, true), (1000, true)];
+    for (count, linked) in cases {
         for (kind, editing, rooted) in [("editor page", true, false), ("root", false, true), ("ordinary page", false, false)] {
-            let name = format!("{kind} | {count} instances");
+            let second = if linked { " that each show another" } else { "" };
+            let name = format!("{kind} | {count} instances{second}");
             figures(name.clone(), async move {
                 let dir = tempfile::tempdir().unwrap();
                 let mut front = Front::new(dir.path(), &many(editing), NOTE, rooted, false).await;
@@ -106,8 +127,12 @@ async fn measure_a_page_that_reads_instances() {
                     let grant = SpaceVerb::Grant(person(viewer), Role::Reader);
                     commit(&mut owner, front.spaces[0], 60 + n as u8, grant).await;
                 }
+                let linking = pattern(&mut owner, front.spaces[1], LINKING, 80).await;
                 for n in 0..count {
-                    let note = if n == 0 { changing } else { made(&mut owner, &front, 10_000 + n).await };
+                    let mut note = if n == 0 { changing } else { made(&mut owner, &front, 10_000 + n, None).await };
+                    if linked {
+                        note = made(&mut owner, &front, 50_000 + n, Some((&linking, note))).await;
+                    }
                     let shown = front.at(note, &[]).to_string();
                     calls(&mut front, app, "show", serde_json::json!({ "shown": shown }), 20_000 + n).await;
                 }
