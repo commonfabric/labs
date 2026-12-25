@@ -2598,7 +2598,7 @@ impl Execution<'_> {
         let Projection {
             seeks,
             configured,
-            origins,
+            mut origins,
             policy,
             session,
             mut world,
@@ -3522,8 +3522,26 @@ impl Execution<'_> {
             if !receiver.fits {
                 return declined(Disposition::PlanChanged);
             }
+            origins = recipient.origins;
+            let number = |site, hash, bindings: &BTreeMap<InputId, Datum>, labels: &_| {
+                let brought = super::pattern::Origin {
+                    lineage: installed.plan.header.lineage,
+                    hash,
+                    bindings: bindings.clone(),
+                    site,
+                    supplier: Id::from_bytes(instance),
+                    digest: None,
+                };
+                origins.add(&forwarded.plan.sub_plans, brought, labels)
+            };
             let (handler, argument) = frame
-                .receive(&origin.declaration(), &destination, &routed, &mut labels)
+                .receive(
+                    &origin.declaration(),
+                    &destination,
+                    &routed,
+                    &mut labels,
+                    number,
+                )
                 .map_err(|_| ReasonClass::Policy)?;
             if forwarded
                 .plan
@@ -4027,7 +4045,9 @@ impl Execution<'_> {
             // An instance on an earlier plan leaves the fields as they are
             // that only a later plan has.
             let unknown = |id: &u32| !def.fields.contains_key(&FieldId(*id));
-            stored.fields.retain(|id, _| unknown(id));
+            let fields = std::mem::take(&mut stored.fields).into_iter();
+            let mut before: BTreeMap<_, _>;
+            (stored.fields, before) = fields.partition(|(id, _)| unknown(id));
             stored.field_labels.retain(|id, _| unknown(id));
             stored.labels.existence = class(&row.existence)?;
             for (&field, v) in &row.fields {
@@ -4113,33 +4133,36 @@ impl Execution<'_> {
                     stored.fields.insert(field.0, original);
                     continue;
                 }
-                if matches!(
-                    *v.value,
-                    Value::Reference(commonfabric_core_exec::Reference::Pattern { .. })
-                ) {
-                    if origin.0 == instance {
-                        let Value::Reference(commonfabric_core_exec::Reference::Pattern {
-                            use_id,
-                            ..
-                        }) = &*v.value
-                        else {
-                            return Err(ReasonClass::Invalid);
-                        };
-                        let source = origins.get(use_id).ok_or(ReasonClass::Policy)?;
-                        if !world.configured.values().any(|item| item.value == v.value) {
-                            return Err(ReasonClass::Policy);
-                        }
-                        stored.fields.insert(
-                            field.0,
-                            commonfabric_core_store::schema::Value::Ref(source.digest),
-                        );
+                if let Value::Reference(commonfabric_core_exec::Reference::Pattern {
+                    use_id,
+                    bindings,
+                }) = &*v.value
+                {
+                    let written = run.changes.iter().any(|entry| {
+                        matches!(&entry.change, Change::Set(row, f, _) if *row == k && *f == field)
+                    });
+                    // An event that writes another field of the row keeps the
+                    // reference, whether or not its pattern can be used.
+                    if !written && let Some(reference) = before.remove(&field.0) {
+                        stored.fields.insert(field.0, reference);
                         continue;
+                    }
+                    let reference = origins.get(*use_id).ok_or(ReasonClass::Policy)?;
+                    if let Some(digest) = reference.digest
+                        && reference.bindings == *bindings
+                    {
+                        let digest = commonfabric_core_store::schema::Value::Ref(digest);
+                        stored.fields.insert(field.0, digest);
+                        continue;
+                    }
+                    if origin.0 == instance || reference.lineage != origin.1.plan.header.lineage {
+                        return Err(ReasonClass::Policy);
                     }
                     let config = super::pattern::Configuration::new(
                         self.live.ok_or(ReasonClass::Policy)?,
                         peer.ok_or(ReasonClass::Policy)?,
                         origin.1,
-                        origin.0,
+                        (origin.0, reference.site),
                         v,
                         &labels,
                         &classes,
