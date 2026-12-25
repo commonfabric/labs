@@ -11,7 +11,12 @@ import {
 
 import { attachHost } from "./embed-bridge.ts";
 import { type InvitationClient, mountJoinPage } from "./join-link.ts";
-import { readLocation, type RowLocation, rowLocation } from "./location.ts";
+import {
+  readLocation,
+  type RowLocation,
+  rowLocation,
+  showLocation,
+} from "./location.ts";
 
 /** Keeps unsaved actions visible until a person explicitly chooses replacement. */
 export function showUnconfirmed(
@@ -43,6 +48,9 @@ export function showUnconfirmed(
 
 /** Shell services constructed only for ordinary, authenticated navigation. */
 export interface Runtime {
+  /** What the page shows, when its URL does not name it. */
+  location?: RowLocation;
+
   device: DeviceIdentity;
   deployment: Deployment;
   peer: Omit<RecoveryPeer, "warn">;
@@ -63,8 +71,8 @@ export async function bootRowShell(
 ) {
   if (mountJoinPage(invitations, initialUrl)) return;
   const runtime = await start();
-  const current = readLocation(new URL(location.href));
-  const session = await startSession(runtime);
+  const current = runtime.location ?? readLocation(new URL(location.href));
+  const session = await startSession(runtime, current);
   runtime.display(current);
   const { host, device } = runtime;
   const tab = history.state.cfTab;
@@ -88,11 +96,13 @@ export async function bootRowShell(
   return session;
 }
 
-/** Installs the update controller before a deployment can refuse the open. */
-export async function startSession(runtime: Runtime) {
+/**
+ * Installs the update controller before a deployment can refuse the open.
+ * Without `current`, the page's URL keeps its path.
+ */
+export async function startSession(runtime: Runtime, current?: RowLocation) {
   const { peer, deployment, device } = runtime;
   const tab = history.state?.cfTab ?? crypto.randomUUID();
-  history.replaceState({ cfTab: tab }, "");
   let connected = false;
   const session = new RowSession(deployment, device.principal, tab, {
     async connect(principal) {
@@ -105,7 +115,11 @@ export async function startSession(runtime: Runtime) {
     send: (bytes) => peer.send(bytes),
     discard: (space, reason) => peer.discard(space, reason),
     buildScope: "startup",
-    replace: (build) => peer.replace(build),
+    replace(build) {
+      // The new build restores this tab's actions.
+      showLocation(tab, current);
+      return peer.replace(build);
+    },
     warn: showUnconfirmed,
   });
   const stop = runtime.listen(session);
@@ -114,6 +128,8 @@ export async function startSession(runtime: Runtime) {
     if (closed) return;
     closed = true;
     globalThis.removeEventListener("pagehide", close);
+    // A page can be reloaded before the write at the end of the start.
+    showLocation(tab, current);
     session.close(runtime.views?.());
     stop();
   }
@@ -125,6 +141,8 @@ export async function startSession(runtime: Runtime) {
     // Once connected, the primary handles transport loss during recovery.
     if (!connected) close();
     throw error;
+  } finally {
+    showLocation(tab, current);
   }
   return session;
 }
