@@ -447,6 +447,42 @@ async function roomProposal(
   };
 }
 
+/**
+ * Whether the plan at the end of `succession` replaced `plan` without a change
+ * of the source. The server of a space can replace an installed plan by what
+ * its compiler gives for the same source (LIFE-99). View 8 lists the
+ * replacements, each as the old plan, the new one and a byte that is one if
+ * both have the same source.
+ */
+export function sameSource(succession: string, plan: string): boolean {
+  let same = false;
+  for (let at = 0; at < succession.length; at += 130) {
+    const old = succession.slice(at, at + 64);
+    same = (same || old === plan) &&
+      succession.slice(at + 128, at + 130) === "01";
+  }
+  return same;
+}
+
+/**
+ * Whether the space runs `plan`, or a later plan with the same source. Returns
+ * nothing if `lineage` is not installed.
+ */
+async function runs(
+  connection: DeviceConnection,
+  lineage: string,
+  plan: string,
+): Promise<boolean | undefined> {
+  let result: boolean | undefined;
+  for await (const field of catalog(connection, 8)) {
+    if (field(1) !== lineage) continue;
+    const succession = field(6);
+    result = field(2) === plan ||
+      typeof succession === "string" && sameSource(succession, plan);
+  }
+  return result;
+}
+
 async function install(
   connect: Connect,
   room: Room,
@@ -457,12 +493,9 @@ async function install(
   const { driver } = connection;
   const { lineage, release, planHash } = room;
   const source = localSpace(room.source);
-  let installed = false;
-  for await (const field of catalog(connection, 8)) {
-    if (field(1) !== lineage) continue;
-    if (planHash && field(2) !== planHash) throw new Error("Room plan changed");
-    installed = true;
-  }
+  const running = await runs(connection, lineage, planHash);
+  if (planHash && running === false) throw new Error("Room plan changed");
+  const installed = running !== undefined;
   if (!installed && release) {
     let follows = false;
     for await (const field of catalog(connection, 17)) {
@@ -542,7 +575,9 @@ async function install(
   }
   const root = await resolve(connect, address);
   if (
-    root.api.lineage !== lineage || (planHash && root.api.planHash !== planHash)
+    root.api.lineage !== lineage ||
+    (planHash && root.api.planHash !== planHash &&
+      !await runs(connection, lineage, planHash))
   ) {
     throw new Error("Room root changed");
   }

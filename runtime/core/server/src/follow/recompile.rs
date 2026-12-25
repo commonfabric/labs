@@ -116,6 +116,13 @@ fn wanted(
         );
         return Ok(None);
     }
+    // A new space follows a published pattern only if the publisher runs the
+    // plan of the release. Nobody can follow it to a refused plan.
+    let mut published = live.core.store().list_publications()?.into_iter();
+    if !refused && published.any(|p| !p.deprecated && p.plan == running.plan_hash) {
+        log_error(&plan, "it still runs, and the space has released it");
+        return Ok(None);
+    }
     Ok(wait(&last(live, running)?))
 }
 
@@ -280,7 +287,9 @@ fn begin(live: &mut Live, running: &Saved) -> HostResult<Option<(CompileRequest,
     let source = source.ok_or("Missing source of a running plan")?;
     let request = stored_request(&source).ok();
     if request.is_none() {
-        entry.refused = Some("The stored source is damaged or has no lock".into());
+        let reason = "The stored source is damaged or has no lock";
+        log_error(&format!("Plan {}", hex(&running.plan_hash.0)), reason);
+        entry.refused = Some(reason.into());
         live.core.record_recompile(running.lineage, &entry)?;
     }
     Ok(request.map(|request| (request, entry)))
@@ -356,7 +365,7 @@ fn finish(
             // An error of the compiler can quote the source, so only the space
             // keeps it.
             let reason = match quoted {
-                true => "its source does not compile",
+                true => "the compiler gives no plan for its source",
                 false => &declined.reason,
             };
             log_error(&plan, format!("stays as it is: {reason}"));

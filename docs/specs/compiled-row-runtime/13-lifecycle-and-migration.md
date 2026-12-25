@@ -303,17 +303,17 @@ source with the plan.
   delivered. A rule on new members does not run for those who join while its
   plan cannot run.
 
-  An owner can save a new version of an unavailable instance, or of one that
-  is bound to it. The comparison (LIFE-10) needs the replaced plan and its
-  imports to decode and to pass the checks for a stored plan. These are all
-  checks of the plan verifier except those inside a page's template, which count
-  only for a plan that runs. When they fail, the save is refused as `unavailable`. A new
+  An owner can save a new version of an unavailable instance, or of one that is
+  bound to it. The comparison (LIFE-10) needs the replaced plan and its imports
+  to decode and to pass the checks for a stored plan. These are all checks of
+  the plan verifier except those inside a page's template, which count only for
+  a plan that runs. When they fail, the save is refused as `unavailable`. A new
   check outside the templates therefore leaves stored plans out where the
   comparison does not rely on it. A check of label flows does not, because the
-  plan can have written rows whose label is too open. When the plan at the
-  other end of a binding does not decode or pass, the binding counts as broken
-  (LIFE-12). A follow installs no release over a plan that does not decode or
-  pass, and keeps no refusal of that release.
+  comparison relies on the label flows of the replaced plan. When the plan at
+  the other end of a binding does not decode or pass, the binding counts as
+  broken (LIFE-12). A follow installs no release over a plan that does not
+  decode or pass, and keeps no refusal of that release.
 
   An undo or an event on a branch is refused as `unavailable` when it would
   write a row whose declarations are those of a plan that does not decode
@@ -370,9 +370,16 @@ source with the plan.
   - The plan is a release of the Proposals pattern, to which the server applies
     rules of its own (EFFECT-54).
 
-  These cases end with the changes 6.2a, 7.3, 11.6a and 11.6b of
-  [this plan](../../plans/runtime-layers/README.md), which remove the settings
-  and the rules. One loss is left. The replacement map of a deprecated lineage
+  A person who may only read a published pattern can create a room from it
+  while the publisher's space runs the plan of a release. The server therefore
+  also keeps an outdated plan that is the last release of a lineage which the
+  space publishes. It replaces a refused one, which no room can run either. The
+  pattern can be used for a room again once its publisher releases the version
+  that the server made.
+
+  The first two cases end with the changes 6.1, 7.3 and 11.6a of [this
+  plan](../../plans/runtime-layers/README.md), which remove the settings and
+  the rules. One loss is left. The replacement map of a deprecated lineage
   names the release's plan (FOLLOW-57), so a space whose plan the server has
   replaced does not take the lineage that the map names.
 
@@ -394,8 +401,10 @@ source with the plan.
   compiler gave no answer. In all other cases, it tries when the space opens
   anew.
 
-  The server's log names the plans by their hashes. The reason of a failure can
-  quote the source, so only the space keeps it. The inspector shows it.
+  The server's log names the plans by their hashes, and gives the reason why
+  one was not replaced. The compiler's own errors can quote the source, so for
+  them the log says only that the compiler gives no plan. The space keeps the
+  full text, and the inspector shows it.
 
   The comparison with a refused plan works under the conditions that LIFE-98
   sets for an owner's save. A plan that does not decode is therefore not
@@ -1201,13 +1210,15 @@ an outcome, a retry key, and a place in the batch log
   result, the plan stays unavailable, and the next server with that compiler
   does not compile it. After three compiles that ended without an answer, the
   server waits for a day. A version that an owner saves during the compile
-  stays, and a save on the revision before the server's version is accepted.
-  A page that reads a response
-  through an input opens before and after its plan is replaced, and an owner
-  who goes back to the old plan keeps it. A server whose settings name plans by
-  their hashes replaces none, and the next server without them does. A plan of an older compiler that is
-  neither refused nor outdated is not compiled, and the space records nothing
-  for it.
+  stays, and a save on the revision before the server's version is accepted. A
+  page that reads a response through an input opens before and after its plan
+  is replaced, and an owner who goes back to the old plan keeps it. A server
+  whose settings name plans by their hashes replaces none, and the next server
+  without them does. A server also keeps a plan of the Proposals pattern, every
+  plan of a space with a connector binding, and an outdated plan that is the
+  last release of a pattern which the space publishes. A plan of an older
+  compiler that is neither refused nor outdated is not compiled, and the space
+  records nothing for it.
 - **T-LIFE-12. No reader of the Cell runtime.** A search of the engine's
   sources finds no reader of the Cell runtime's store and no client of a
   Cell runtime deployment (LIFE-26, LIFE-27).

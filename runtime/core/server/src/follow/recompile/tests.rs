@@ -3,7 +3,11 @@
 
 use super::*;
 use crate::{
-    directory::{Directory, layout},
+    connectors::{Connector, Delivery, Registry, Reply, SinkBinding},
+    directory::{
+        Directory, layout,
+        system::{PROPOSALS, PROPOSALS_SOURCE},
+    },
     source::other_compiler,
 };
 use commonfabric_core_address::Entity;
@@ -11,9 +15,14 @@ use commonfabric_core_client::{
     Condition, Read, Save, SourceBundle, at, parse_lenient,
     releases::{Apply, Audience, Mode, Publish, Source},
 };
-use commonfabric_core_ir::plan::{Constant, Literal};
+use commonfabric_core_compiler::PlanLock;
+use commonfabric_core_exec::outbox::SinkSpec;
+use commonfabric_core_ir::{
+    identity::SiteId,
+    plan::{Constant, EffectId, Literal},
+};
 use commonfabric_core_store::history::HOST;
-use commonfabric_core_verify::REFUSED;
+use commonfabric_core_verify::{PlanRejection, REFUSED};
 use compare::tests::{Host, committed};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -60,19 +69,23 @@ async fn release(
     number: u8,
 ) -> Value {
     let saved = save(host, space, text, lock, number).await;
+    publish(host, space, digest(&saved["lineage"]), number).await;
+    saved
+}
+
+/// Publishes the version that `space` runs as release `number`.
+async fn publish(host: &mut Host, space: SpaceId, lineage: Hash, number: u8) {
     let address = host.address(space);
     let options = Publish {
         audience: (number == 1).then_some(Audience::Everyone),
         base: u64::from(number) - 1,
         offer_source: true,
     };
-    let lineage = digest(&saved["lineage"]);
     let event = [30 + number; 32];
     let published = host
         .client
         .publish(&address, lineage, options, event, |_| {});
     committed(published.await.unwrap());
-    saved
 }
 
 fn digest(hash: &Value) -> Hash {
@@ -144,6 +157,103 @@ fn each_further_start_waits_longer() {
     // The space does not wait for a day. It looks when it opens again.
     assert_eq!(left(3, Duration::ZERO), None);
     assert_eq!(left(4, 24 * 60 * minute), Some(Duration::ZERO));
+}
+
+/// A registry with one binding for `plan`.
+fn bound(plan: PlanHash) -> Registry {
+    struct Unused;
+    impl Connector for Unused {
+        fn sink_id(&self) -> Hash {
+            [7; 32]
+        }
+        fn accepts(&self, _: &[u8]) -> bool {
+            false
+        }
+        fn decodes(&self, _: &[u8]) -> bool {
+            false
+        }
+        fn send(&mut self, _: Delivery<'_>) -> Reply {
+            unreachable!()
+        }
+    }
+    let spec = SinkSpec {
+        sink_id: [7; 32],
+        ceiling: vec![],
+        integrity: vec![],
+        response_confidentiality: vec![],
+        repeatable: false,
+        idempotent: true,
+        max_retries: 0,
+        max_response_bytes: 4096,
+    };
+    let binding = SinkBinding {
+        plan,
+        effect: EffectId(0),
+        name: "save".into(),
+        site: SiteId([1; 32]),
+        grant: [7; 32],
+        lifetime: Duration::from_secs(60),
+        demand_installer: None,
+    };
+    let mut registry = Registry::default();
+    registry.register(spec, Unused, vec![binding]).unwrap();
+    registry
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plan_that_something_names_by_its_hash_stays() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("public")).unwrap();
+    let mut host = Host::start(root.path()).await;
+    let draft = host.create(None, 9).await;
+    let draft = save(&mut host, draft, PAGE, None, 0).await;
+    let space = host.create(None, 10).await;
+    // An older compiler gives the same plans.
+    let supplied = &PROPOSALS.compiled.updated_lock;
+    let lock = supplied.to_json().unwrap();
+    for (text, lock) in [
+        (PAGE, draft["lock"].as_str().unwrap()),
+        (PROPOSALS_SOURCE, &lock),
+    ] {
+        let lineage = PlanLock::parse(lock).unwrap().lineage;
+        other_compiler::select(&lineage, "1", |_| {});
+        save(&mut host, space, text, Some(lock), 1).await;
+        other_compiler::clear(&lineage);
+    }
+    let id = LineageId(digest(&draft["lineage"]));
+
+    let shared = host.shared.clone();
+    let rt = shared.following.runtime();
+    let now = Some(Duration::ZERO);
+    {
+        let mut turn = shared.turn(space).await.ok().unwrap();
+        let live = turn.slot.live.as_mut().unwrap();
+        let page = live.core.running(id).unwrap();
+        assert_eq!(wanted(&shared, rt, live, &page).unwrap(), now);
+
+        let mut running = live.core.running_with_source();
+        let proposals = running.find(|r| r.plan_hash == PROPOSALS.hash()).unwrap();
+        assert_eq!(wanted(&shared, rt, live, &proposals).unwrap(), None);
+
+        // The binding names one plan, and could name any plan of the space.
+        live.application.effects = Arc::new(bound(PROPOSALS.hash()));
+        assert_eq!(wanted(&shared, rt, live, &page).unwrap(), None);
+        live.application.effects = Default::default();
+        assert_eq!(wanted(&shared, rt, live, &page).unwrap(), now);
+    }
+
+    publish(&mut host, space, id.0, 1).await;
+    let mut turn = shared.turn(space).await.ok().unwrap();
+    let live = turn.slot.live.as_mut().unwrap();
+    let page = live.core.running(id).unwrap();
+    assert_eq!(wanted(&shared, rt, live, &page).unwrap(), None);
+    // Nobody can follow the release to a plan that the server refuses.
+    let plans = &live.application.plans;
+    plans.refuse(page.plan_hash, PlanRejection::SizeLimit);
+    plans.take_unreplaced();
+    assert_eq!(wanted(&shared, rt, live, &page).unwrap(), now);
+    drop(turn);
+    host.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
