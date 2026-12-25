@@ -1321,6 +1321,11 @@ impl<'a> Checker<'a, '_> {
         else {
             return Ok(None);
         };
+        if let (T::Pattern(takes, _), T::Pattern(passes, _)) = (a, b)
+            && let Some(reason) = self.unfit_input(takes, passes)?
+        {
+            return Ok(Some(reason));
+        }
         for (name, field) in asked.fields().into_iter().flatten() {
             let Some(found) = given.fields().and_then(|fields| fields.get(name)) else {
                 if matches!(field.ty, T::Optional(_)) {
@@ -1336,6 +1341,45 @@ impl<'a> Checker<'a, '_> {
                     "The pattern's `{name}` does not have the type that this interface asks \
                      for: {} is not assignable to {}.",
                     found.ty.plan(),
+                    field.ty.plan()
+                )));
+            }
+        }
+        Ok(None)
+    }
+    /// Names an input that a pattern `takes` otherwise than its interface `passes`.
+    fn unfit_input(&mut self, takes: &Ty, passes: &Ty) -> Result<Option<String>> {
+        let (Some(takes), Some(passes)) = (takes.fields(), passes.fields()) else {
+            return Ok(None);
+        };
+        if let Some(name) = passes.keys().find(|name| !takes.contains_key(*name)) {
+            return Ok(Some(format!(
+                "The interface passes `{name}`, and the pattern has no such input. Remove it from \
+                 the interface, or do not bind it."
+            )));
+        }
+        for (name, field) in takes {
+            let needed = !field.default && !matches!(field.ty, T::Optional(_));
+            let Some(given) = passes.get(name) else {
+                if needed {
+                    return Ok(Some(format!(
+                        "The pattern needs `{name}`, and this interface does not pass it. Bind it \
+                         with `.bind`, give it a default, or add it to the interface."
+                    )));
+                }
+                continue;
+            };
+            if given.default && needed {
+                return Ok(Some(format!(
+                    "The pattern needs `{name}`, and this interface can leave it out. Give it a \
+                     default in the pattern, or require it in the interface."
+                )));
+            }
+            if !self.assignable(&given.ty, &field.ty)? {
+                return Ok(Some(format!(
+                    "The pattern's input `{name}` does not have the type that this interface \
+                     passes: {} is not assignable to {}.",
+                    given.ty.plan(),
                     field.ty.plan()
                 )));
             }

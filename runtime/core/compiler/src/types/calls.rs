@@ -864,7 +864,10 @@ impl<'a> Checker<'a, '_> {
                 for key in returned {
                     if self.facts.handler_returns.remove(&key) == Some(true) {
                         opened = true;
-                    } else if self.facts.expressions.get(&key) != Some(&T::Undefined) {
+                    } else if !matches!(
+                        self.facts.expressions.get(&key),
+                        Some(T::Undefined | T::Void)
+                    ) {
                         plain = Some(Span::new(key.1, key.2));
                     }
                 }

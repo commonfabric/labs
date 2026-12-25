@@ -623,6 +623,39 @@ fn a_handler_can_return_the_call_of_a_function_without_a_result() {
     }
 }
 
+/// Such a call stands for `undefined` beside a `return` with a value or an `open`.
+#[test]
+fn a_call_without_a_result_is_an_end_without_a_value() {
+    let helper = "function drop(s: PatternState<Pick<State, 'items'>>, item: Item): void { s.items.remove(item); }";
+    for body in [
+        "if (s.log.length > 9) return drop(s, it); return name;",
+        "if (s.log.length > 9) return name; return drop(s, it);",
+    ] {
+        let request = removal(helper, body);
+        assert_eq!(result(&request), (TypeDef::String, true), "{body}");
+        let (_, plan) = accepted(&request);
+        let mut removals = 0;
+        for function in &plan.functions {
+            function.body.operations(&mut |op| {
+                removals += usize::from(matches!(op, Operation::RowRemove { .. }));
+            });
+        }
+        assert_eq!(removals, 1, "{body}");
+    }
+    let clear = "function clear(s: PatternState<State>): void { s.title = ''; }\nconst add=";
+    for body in [
+        "if (s.title === '') return clear(s); return open(room);",
+        "if (s.title === '') return open(room); return clear(s);",
+    ] {
+        let source = LINKS
+            .replace("const add=", clear)
+            .replace("return open(room);", body);
+        let (_, plan) = accepted(&request(&source));
+        verify_plan(&plan).unwrap();
+        assert!(opened(&plan, "add").1, "{body}");
+    }
+}
+
 /// Moving work to a later event takes `once`, and the error says so.
 #[test]
 fn a_handler_that_calls_a_handler_of_its_pattern_is_told_what_to_write() {

@@ -504,6 +504,18 @@ impl<'a> Checker<'a, '_> {
                 let key = (self.file.clone(), at.start, at.end);
                 self.facts.handler_returns.get(&key) == Some(&true)
             });
+            // A `return` of a call without a result gives nothing, as an end
+            // without a `return` does.
+            if results
+                .iter()
+                .any(|(ty, _)| !matches!(ty, T::Undefined | T::Void))
+            {
+                for (ty, _) in &mut results {
+                    if *ty == T::Void {
+                        *ty = T::Undefined;
+                    }
+                }
+            }
             let mut it = results.into_iter();
             let mut t = it.next().map_or(T::Void, |(first, _)| first).wide();
             for (x, at) in it {
