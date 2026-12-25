@@ -211,6 +211,7 @@ impl Core {
         if sequence == 0 {
             return Err(Error::Arguments);
         }
+        let mut shown = None;
         match tag {
             4 => {
                 let (id, request) = subscription_request(&mut read)?;
@@ -303,6 +304,7 @@ impl Core {
                 self.browser
                     .first_with_views(first, support, classes, projected)
                     .map_err(refusal)?;
+                shown = Some(id);
                 if adopt {
                     self.browser
                         .tick_composed(time as f64 * 1000.)
@@ -475,8 +477,8 @@ impl Core {
         }
         let mut output = Writer::success();
         output.u64(sequence)?;
-        output.len(self.browser.held_plan_hashes().count())?;
-        for hash in self.browser.held_plan_hashes() {
+        output.len(self.browser.held_plan_hashes(shown).count())?;
+        for hash in self.browser.held_plan_hashes(shown) {
             output.bytes(&hash.0)?;
         }
         let cancellations = self.browser.cancellations().count();
