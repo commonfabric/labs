@@ -6323,7 +6323,7 @@ fn install_pre_select_refused_hook(
 
 #[cfg(test)]
 pub(super) mod tests {
-    mod creator;
+    pub(super) mod creator;
 
     use super::*;
     use crate::{

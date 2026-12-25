@@ -477,7 +477,8 @@ fn a_restart_does_not_send_what_a_creator_without_access_was_refused() {
 }
 
 /// TEMPORARY: loads the rows for each evaluation, as main does.
-pub(super) static DROP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(in crate::directory) static DROP: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// TEMPORARY: what a change costs a call that counts the rows of another space.
 #[test]
