@@ -608,8 +608,8 @@ instance of the sub-pattern's template per item.
   place. The rest of the page is drawn, and the place shows a short text. The
   text is the same whether the instance is missing, refused or failed, and the
   surrounding pattern cannot read it. The server also draws no instance inside
-  itself, at any depth, and at most 12 levels of instances and sub-patterns.
-  The place where such a chain ends shows the same text.
+  itself, at any depth, and no chain of instances and sub-patterns past the
+  limit of XSPACE-59. The place where such a chain ends shows the same text.
 
 ### Pending events
 
@@ -959,15 +959,33 @@ require.
   sequential round trip.
 - **CLIENT-58.** A template the client has never received is unseen content,
   and the cold-open target covers delivering it.
-- **CLIENT-59.** The `first` message also carries a change list, in the
+- **CLIENT-59.** The `first` message can also carry a change list, in the
   encoding of a frame's, that fills every hole of the first screen. The
   server evaluates the per-user stage, and the session stage with the
-  defaults of a new session, to produce it. The host can apply it before the
-  worker has started. When the core has installed the plans and the rows it
-  takes over, and its first change list for unchanged state is empty. A
-  `subscribe` says whether the client needs this change list. A client
-  whose worker is already running does not ask for it, so a move from one
-  space to another inside a running application carries rows only.
+  defaults of a new session, to produce it. The list only saves time. The
+  server leaves it out if it cannot compute or encode it, and a host that
+  cannot decode all of it applies none of it.
+
+  The host can apply the list before the worker has started. When the core
+  has installed the plans and the rows, it renders the screen from them and
+  takes over. If its render equals the list, its first change list for
+  unchanged state is empty. If it differs, its first change list replaces
+  the whole screen. Text that a person typed and did not send is then lost,
+  as is the focus.
+
+  A gesture on the applied list waits for the core's first change list. If
+  that list leaves the screen as it is, the gesture is handled as on any
+  screen, and evidence is signed only for values that the control showed
+  and a delivery holds. If the list replaces the screen, a reviewed
+  gesture is refused with the message that the page changed. Another
+  gesture is handled if the core still has its row and its control, as
+  after any update that arrives just before a press.
+
+  A `subscribe` says whether the client needs this change list. It asks
+  only for the first view of a worker that has rendered nothing yet, and
+  only where the server confirmed `first-drawing`
+  ([CONN-5](17-connection-and-compatibility.md)). A view that a running
+  worker adds, and a view that a session gets again, carry rows only.
 - **CLIENT-79.** The HTTP response that carries a first screen is issued
   for a session the server has already authenticated, and the request
   names that session. The response states the session's generation and
@@ -1250,30 +1268,49 @@ collaboration were compared against the real-time targets:
   `render_seq` for a space to the delivery's server timestamp
   `rendered_at_ms` (on SERVER-16's clock) and internal durable batch number
   $B_{\text{render}}$ without exposing that batch number on the wire
-  (STORE-44). Rebuilding the state after $B_{\text{render}}$ under STORE-31
-  reads only `Prior values` of batches $B > B_{\text{render}}$ (all committed
-  at or after `rendered_at_ms`), and STORE-64 and STORE-65 retain every batch
-  within `history_window_ms >= render_validity_ms` (`CONN-9`) and never trim
-  any batch $B > B_{\text{render}}$ of an open session's still-valid delivery,
-  even when $B_{\text{render}}$ itself committed before an idle span older
-  than `history_window_ms`. Private writes by other principals therefore
-  never shorten a confirmed render's lifetime. In valid gesture evidence,
-  `rendered_positions` is no later than the space's current durable positions
-  and `commit_time_ms - rendered_at_ms <= render_validity_ms` (with no
-  separate `history_floor` check on $B_{\text{render}}$); if `commit_time_ms -
-  rendered_at_ms > render_validity_ms` while the surface sat open, the action
-  settles as `Refused` with reason class `stale-render`
-  ([CALL-14](20-invocation-and-outcomes.md))—identically whether other
-  principals were idle or active before or after delivery (CALL-13,
-  T-CALL-1)—so the shell refreshes the subscription's confirmed state at a
-  new `render_seq` and asks for a fresh gesture. Both times are the
-  server's. The `created_at_ms` that the evidence signs is the device's. It
-  is within the bounds of [CALL-6](20-invocation-and-outcomes.md), as for
-  every event, and is compared with neither of them. It can be earlier than the
-  delivery, because a press right after typing waits for the delivery that
-  holds the typed text (CLIENT-65). The shell names only a delivery that it
-  has received, and for a direct activation only one that holds what the
-  control showed at the press.
+  (STORE-44). In valid gesture evidence, `rendered_positions` is no later than
+  the space's current durable positions, and the delivery is valid when the
+  action commits. A delivery is valid for as long as it is the latest one of
+  its subscription, because the page shows it for all of that time. A person
+  may think about a message for an hour before they send it. Once the server
+  has sent the next delivery, the earlier one stays valid for
+  `render_validity_ms` (CONN-9), in which the next one can reach the page. An
+  action on a delivery that is no longer valid settles as `Refused` with reason
+  class `stale-render` ([CALL-14](20-invocation-and-outcomes.md)). Activity
+  that does not change what the subscription shows has no effect on this
+  (CALL-13, T-CALL-1). The shell then refreshes the subscription's confirmed
+  state at a new `render_seq` and asks for a fresh gesture.
+
+  The age of a delivery does not show that anything changed, and there can be a
+  change that the server has not sent yet. What the action discloses and sends,
+  and what the person may do, are therefore checked against current state at
+  commit (CLIENT-67, CLIENT-72).
+
+  A press may be on its way for as long as any other event (CALL-6). One that
+  an open connection held back still commits if nothing that it discloses or
+  sends has changed. If the person has meanwhile done the same on another
+  device, it is done twice. The control shows that its press has no answer
+  yet. Over a new connection the press is refused, because it names a delivery
+  of another session. CFC §6.4.4 limits the life of an intent, which the
+  server makes and consumes within one transaction.
+
+  A refused action is recorded with the state that its delivery showed.
+  Rebuilding the state after $B_{\text{render}}$ under STORE-31 reads only
+  `Prior values` of batches $B > B_{\text{render}}$ (all committed at or after
+  `rendered_at_ms`). It is done only for a delivery no older than
+  `render_validity_ms`, and STORE-64 and STORE-65 retain every batch within
+  `history_window_ms >= render_validity_ms` and never trim any batch
+  $B > B_{\text{render}}$ of such a delivery in an open session, even when
+  $B_{\text{render}}$ itself committed before an idle span older than
+  `history_window_ms`. For an older delivery the record holds no such state.
+
+  These times are the server's. The `created_at_ms` that the evidence signs is
+  the device's. It is within the bounds of
+  [CALL-6](20-invocation-and-outcomes.md), as for every event, and is compared
+  with none of them. It can be earlier than the delivery, because a press right
+  after typing waits for the delivery that holds the typed text (CLIENT-65).
+  The shell names only a delivery that it has received, and for a direct
+  activation only one that holds what the control showed at the press.
 - **CLIENT-69.** The digest of the signed gesture evidence is consumed in
   the transaction that commits the handler, in the monotone plane of
   LABEL-51 (LABEL-77). A redelivery of the same `(principal, target,
@@ -1292,9 +1329,7 @@ collaboration were compared against the real-time targets:
 - **CLIENT-71.** A policy that requires a further proof of presence refuses
   the action when no verifier for that proof is configured.
 - **CLIENT-72.** Authorization, grants, and labels are evaluated at commit
-  against current state. Requiring `render_seq`'s delivery age to lie within
-  `render_validity_ms` so every batch $B > B_{\text{render}}$ needed by
-  STORE-31 is retained under STORE-64 and STORE-65 (CLIENT-68),
+  against current state. For an action on a valid delivery (CLIENT-68),
   the core reconstructs the action's labeled render slice from
   `(template_hash, action_node, instance, owning_row)` in the memory image
   (retrieving historical values at that batch from retained `batch_log`
@@ -1931,7 +1966,7 @@ presence.
 | A later edit is applied to another row, because the server allocated rows the client did not predict and the outcome lists identifiers by position | CLIENT-46 | T-CLIENT-5 | D-003 |
 | Evidence of a gesture on one item of a list authorizes the same action on another item that shows the same values | CLIENT-65, CLIENT-80 | T-CLIENT-20 | D-023 |
 | The kept components import the Cell runtime, so bundling one brings it all to the client, and a text field submits during composition or keeps stale text after a reset | CLIENT-11, CLIENT-12 | T-CLIENT-15, T-CLIENT-20 | D-024 |
-| A first screen over HTTP races a frame on the socket and moves the client back, and every move between spaces carries a filled change list the running client does not need | CLIENT-59, CLIENT-79 | T-CLIENT-20 | D-029 |
+| A first screen over HTTP races a frame on the socket and moves the client back, and a view that a running worker adds carries a filled change list the client does not need | CLIENT-59, CLIENT-79 | T-CLIENT-20 | D-029 |
 | A page in a web view holds the session's signing key and signs whatever script in it asks for | CLIENT-124 | T-CLIENT-34 | |
 | Each web view of an application runs a core and a session of its own, so rows are held once per view and a gesture in one view is not predicted in another | CLIENT-122 | T-CLIENT-34 | |
 | A widget shows a value on a locked device that only members of its space may read, because the value's label has no confidentiality | CLIENT-129 | T-CLIENT-35 | |
@@ -2119,7 +2154,12 @@ run in a native application in place of a browser.
   already empty, and sends one event for one tap. A frame that arrives
   before the HTTP response of the first screen leaves the client at the
   later state. A subscription from a running worker receives no filled
-  change list.
+  change list. A plain press, a reviewed press and a message sent from a
+  change list that the worker has not taken over yet each wait. They are
+  sent once if the worker renders the same screen, and refused if it
+  replaces the screen. A change list with an unknown command draws nothing,
+  and the worker draws the screen. A client that does not list
+  `first-drawing` receives no change list in the opening view.
 - **T-CLIENT-24. A reviewed action of a template.** The compiler marks
   the matching declared control. A shortcut bound to the same handler
   without an action gets no mark. A `discloses` value that fills no hole, and an argument that reads a view
@@ -2151,15 +2191,17 @@ run in a native application in place of a browser.
   user-partition writes at the same render age—as well as delivering at the
   end of an idle span older than `history_window_ms` versus after a recent
   private write, followed in both runs by another private write and a trim
-  before acting within `render_validity_ms`—gives equal outcome bytes
-  (apart from CALL-13 visible positions) both before `render_validity_ms`
-  (both gestures commit) and after `render_validity_ms` (both gestures
-  settle as `Refused` with class `stale-render`, after which refreshing the
-  subscription at a new `render_seq` and confirming with a fresh gesture
-  commits). A gesture commits on a device whose clock is five minutes behind
-  the server's and on one whose clock is ahead by less than the bound of
-  CALL-6. On one that is further ahead it is `rejected` as `expired`, as any
-  event is.
+  before acting—gives equal outcome bytes (apart from CALL-13 visible
+  positions) both within `render_validity_ms` of the delivery and later: all
+  of these gestures commit, because no later delivery replaced theirs. A
+  gesture that names a replaced delivery commits within `render_validity_ms`
+  of the next one if the disclosed value is what it was, and settles after it
+  as `Refused` with class `stale-render`. A fresh gesture on the latest
+  delivery then commits. A person who lost the right to act since the delivery
+  is refused for that. A gesture commits on a device whose clock is five
+  minutes behind the server's and on one whose clock is ahead by less than the
+  bound of CALL-6. On one that is further ahead it is `rejected` as `expired`,
+  as any event is.
 - **T-CLIENT-25. A principal in a view.** `cf-principal` bound to the
   viewer shows the identifier IDENT-1 gives and copies that text.
   `cf-principal-input` sends an event that carries a `Principal` for a

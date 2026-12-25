@@ -64,7 +64,7 @@ export const Page = pattern((s:PatternState<State>)=>({
 
 /// Returns the instances that a page created, in the order of their creation.
 /// `installed` are all others.
-fn cards(desk: &Desk, installed: &[&App]) -> Vec<Space> {
+pub(super) fn cards(desk: &Desk, installed: &[&App]) -> Vec<Space> {
     let database = desk.database();
     let mut query = database
         .prepare("SELECT id FROM instances ORDER BY created_batch")

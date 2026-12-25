@@ -217,12 +217,11 @@ impl Read<'_> {
     }
 
     fn check_existence(&self) -> HostResult<()> {
-        if !crate::describe::visible(
-            self.store,
-            self.actor.principal,
-            self.labels,
-            Id::from_bytes(self.policy.instance),
-        ) {
+        let instance = Id::from_bytes(self.policy.instance);
+        if !self
+            .roots
+            .sees(self.actor, self.store, self.labels, instance)
+        {
             return Err("Instance unavailable".into());
         }
         Ok(())
@@ -603,9 +602,9 @@ impl Read<'_> {
                 self.policy,
                 self.labels,
                 columns::Source::Store(self.store),
-                &|id| crate::describe::visible(self.store, self.actor.principal, self.labels, id),
+                &|id| self.roots.sees(self.actor, self.store, self.labels, id),
                 Some(demand),
-                0,
+                &Trail::new(self.policy.instance),
             )?;
         }
         if mode != ProjectionMode::Historical && !demand.deferred.is_empty() {
@@ -697,12 +696,13 @@ impl Read<'_> {
             .check_local(self.actor, self.labels, projection.classes.keys().copied())?;
         self.host.bind_local_roles(
             plan,
+            self.roots.access(self.actor),
             self.policy,
             self.session,
             projection,
             self.labels,
             columns::Source::Store(self.store),
-            |id| crate::describe::visible(self.store, self.actor.principal, self.labels, id),
+            |id| self.roots.sees(self.actor, self.store, self.labels, id),
         )?;
         projection.classes.insert(0, projection.dictionary.public());
         let mut saved = BTreeMap::new();
@@ -779,6 +779,7 @@ impl Read<'_> {
                 &|id| Ok(self.store.read(|s| s.external_instance(id))?),
                 &|wish| has_editor || demand.wishes.contains(&wish),
                 Some((&mut demand.targets_read, &mut demand.expiry)),
+                &Trail::new(self.policy.instance),
             )?;
             if !externals.is_empty() || demand.targets_read.len() > before_handles {
                 demand.cache.park();
@@ -1682,7 +1683,7 @@ impl ExecSpaceCore {
             policy: &policy,
         };
         let first = checked(with_release_reader(reader.clone(), || {
-            release.first_views(&baseline, &support, &classes, false, views)
+            release.first_views(&baseline, &support, &classes, None, views)
         }))?;
         let mut prior = Recipient::new(peer.session.clone());
         checked(prior.admit(&first))?;
