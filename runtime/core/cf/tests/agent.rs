@@ -352,7 +352,6 @@ async fn agent_commands_list_show_cancel_and_remove_requests() {
     let asking = Asking::start(dir, &plan, instance).await;
     let cli = &asking.cli;
     let mut owner = connect(dir, &cli.server, 1).await;
-    let space = &asking.space;
     let base = owner.home_address().unwrap();
 
     // Without a home there is nothing to list, but a queue can be named.
@@ -365,7 +364,6 @@ async fn agent_commands_list_show_cancel_and_remove_requests() {
     );
 
     asking.create(&mut owner, &HOME_ROOT, &lineage).await;
-    let root = |name: &str| at(space, Entity::Root, vec![name.into()]).unwrap();
     let runs = agent_runs(&owner);
     let mut runs = owner.follow_handle(&runs, Read::default()).await.unwrap();
     let asked = asking.follow(&mut owner).await;
@@ -491,8 +489,8 @@ fn agent_runs(owner: &Client) -> Address {
     at(&home, Entity::Root, vec!["agentRuns".into()]).unwrap()
 }
 
-/// EFFECT-64. A home gets the notices in the version that it runs. The rows are
-/// for its owner, also where the version declares no label for them.
+/// EFFECT-64. A home gets the notices in the version that it runs, and only its
+/// owner reads them.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_home_of_another_version_takes_the_notices_for_its_owner() {
     let temp = tempfile::tempdir().unwrap();
@@ -500,15 +498,9 @@ async fn a_home_of_another_version_takes_the_notices_for_its_owner() {
     let (plan, lineage) = install_work(dir, SOURCE);
     let queue = install_queue(dir);
     let arguments = "{ requestId: string; space: string; queue: string; status: string }";
+    // The first argument moves the numbers of the others.
     let longer = arguments.replace("{ ", "{ about?: string; ");
-    let version = home_version(&[
-        // The first argument moves the numbers of the others.
-        (arguments, &longer),
-        (
-            "runs: PerSpace<Private<Default<Run[], []>>>;",
-            "runs: PerSpace<Default<Run[], []>>;",
-        ),
-    ]);
+    let version = home_version(&[(arguments, &longer)]);
     home_of(dir, &version);
     installed::writer(dir, 1, 4);
     let asking = Asking::start(dir, &plan, queue).await;

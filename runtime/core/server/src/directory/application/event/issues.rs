@@ -1491,7 +1491,12 @@ impl Live {
         );
         let prepared = match prepared {
             Ok(value) if value.0.commit_decision.applied() => value,
-            _ => {
+            refused => {
+                let reason = refused.err().unwrap_or(ReasonClass::Policy);
+                log_error(
+                    &format!("An agent notice waits for {}", redacted_space(&n.requester)),
+                    format!("Its home refused it as {reason:?}"),
+                );
                 *delivered = false;
                 return Ok(self);
             }
@@ -1749,10 +1754,108 @@ fn a_notice_fits_the_verb_of_the_installed_home() {
     assert_eq!(event(&longer, true).unwrap(), later);
     for other in [
         with(&arguments.replace("{ ", "{ about: string; ")),
-        with(&arguments.replace("status: string", "status: \"removed\" | \"pending\"")),
+        with(&arguments.replace(
+            "status: string",
+            "status: \"pending\" | \"claimed\" | \"completed\" | \"canceled\" | \"removed\"",
+        )),
     ] {
         assert_eq!(event(&other, true), None);
     }
     let without = home(&[("    announceAgent: announceAgent(state),\n", "")]);
     assert_eq!(event(&without, true), None);
+}
+
+/// EFFECT-64, PLAN-87. The values of a notice are private to the requester, so
+/// a list that other people may read does not take it, and it waits.
+#[cfg(test)]
+#[tokio::test]
+async fn a_notice_waits_where_other_people_may_read_its_list() -> HostResult<()> {
+    use crate::directory::{Directory, routing::tests::connect, system::Pattern};
+    use commonfabric_core_identity::SigningKey;
+    let key = SigningKey::from_seed(&[1; 32]);
+    let host = crate::lifecycle::Deployment::new(key, Default::default())?;
+    let (_lease, peer, _out) = connect(&host);
+    let policy = CreationPolicy {
+        default: Some(2),
+        ..Default::default()
+    };
+    let dir = tempfile::tempdir()?;
+    let directory = Directory::open(dir.path(), policy)?;
+    let shared = &directory.shared;
+    for (seed, ty, taken) in [
+        (3, "Private<Default<{id:string}[],[]>>", true),
+        (4, "Default<{id:string}[],[]>", false),
+    ] {
+        let code = r#"
+import {pattern,handler,type Confidential,type CurrentPrincipal,type Default,type PatternState} from "@commonfabric/pattern-language";
+type Private<T> = Confidential<T,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;
+interface State {asked:LIST}
+const announceAgent = handler<{requestId:string;space:string;queue:string;status:string},State>((notice,s)=>{
+    s.asked.push({id:notice.requestId});
+});
+export const Home = pattern((s:PatternState<State>)=>({
+    announceAgent:announceAgent(s),asked:s.asked.map((row)=>({id:row.id}))
+}));
+"#
+        .replace("LIST", ty);
+        let pattern =
+            Pattern::compile(&[("main.tsx", &code)], Some([seed; 32]), Default::default());
+        let lineage = pattern.plan.header.lineage;
+        let key = SigningKey::from_seed(&[seed; 32]);
+        let id = key.did().digest();
+        let mut genesis = commonfabric_core_abi::space::Genesis {
+            space_id: id,
+            first_owner: peer.session.principal.0,
+            root: Some(lineage),
+            created_at_ms: 0,
+            space_key: vec![],
+            signature: vec![],
+        };
+        genesis.sign(&key).unwrap();
+        directory.create(peer.session.principal, &genesis)?;
+        let mut turn = shared.turn(id).await?;
+        turn.slot.wake(shared, id)?;
+        let live = turn.slot.live.as_mut().unwrap();
+        let compiled = pattern.compiled.clone().into();
+        live.save_system(peer.session, lineage, pattern.request.clone(), compiled)?;
+        let operation = Some((&[33; 32][..], live.position + 1));
+        let inputs = Default::default();
+        live.core
+            .instantiate_event(
+                peer.session,
+                lineage,
+                &inputs,
+                true,
+                now() as i64,
+                operation,
+            )
+            .unwrap();
+        drop(turn);
+        directory.park_idle(std::time::Duration::ZERO)?;
+
+        let notice = Notice {
+            requester: peer.session.principal.0,
+            source: [5; 32],
+            queue: [6; 32],
+            request: [7; 32],
+            status: "pending".into(),
+            ingress: 1,
+            batch: 1,
+        };
+        let mut turn = shared.turn(id).await?;
+        turn.slot.wake(shared, id)?;
+        let mut delivered = true;
+        turn.slot
+            .update(|live| live.announce(&notice, &mut delivered, &shared.policy))?;
+        assert_eq!(delivered, taken, "{ty}");
+        let mut fields = pattern.compiled.updated_lock.fields.iter();
+        let (&list, _) = fields.find(|(_, f)| f.active.contains_key("id")).unwrap();
+        let rows = RelationKey {
+            lineage,
+            relation: RelationId(list),
+        };
+        let store = turn.slot.live.as_ref().unwrap().core.store();
+        assert_eq!(store.read(|s| s.scan_relation(rows))?.len(), taken as usize);
+    }
+    Ok(())
 }

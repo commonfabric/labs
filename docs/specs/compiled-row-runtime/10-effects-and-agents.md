@@ -443,8 +443,10 @@ leaves from a handler's commit.
   the lock that the plan was saved with. Where the requester has no home space,
   or its pattern has no such verb that takes these texts and needs no other
   argument and no reviewed press, no notice is written and the request waits.
-  An event that the home cannot take for now, for example because this build
-  refuses its plan, stays with the request and is sent again.
+  An event that the home does not take stays with the request and is sent
+  again. That happens for example while this build refuses the home's plan, or
+  where the pattern keeps the notices in a field that other people may read, so
+  that it does not admit their label (PLAN-87).
 
 ### Streaming
 
