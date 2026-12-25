@@ -39,7 +39,6 @@ impl Configuration {
         source: &InstancePlan,
         origin: &Origin,
         class: impl Fn(&TimedLabel) -> Option<u32>,
-        labels: &LabelDictionary,
     ) -> Option<Self> {
         let described = |reference| Self {
             origin: origin.supplier,

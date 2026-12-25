@@ -4161,7 +4161,6 @@ impl Execution<'_> {
                         source,
                         &reference,
                         |label| class(label).ok(),
-                        &labels,
                     )
                     .ok_or(ReasonClass::Invalid)?;
                     stored.fields.insert(field.0, config.value()?);
