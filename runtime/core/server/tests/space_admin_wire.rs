@@ -3319,7 +3319,7 @@ async fn a_writer_who_grants_a_role_is_told_that_it_needs_an_owner() {
         let mut writer = server.connect(2).await;
         let denied = invoke(&mut writer, grant.clone().unwrap()).await;
         assert!(
-            matches!(&denied.outcomes[0].kind, Outcome::Rejected { reason }
+            matches!(&denied.replies[0].kind, Outcome::Rejected { reason }
                 if reason.class() == ReasonClass::Role(Role::Owner)),
             "{denied:?}"
         );
