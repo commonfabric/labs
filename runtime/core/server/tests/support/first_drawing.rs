@@ -2,9 +2,9 @@
 //! core, which gets the labels in the form that the viewer may see.
 
 use commonfabric_core_abi::Core;
-use commonfabric_core_exec::client::views::Edit;
+use commonfabric_core_exec::client::views::{Edit, Field};
+use commonfabric_core_ir::plan::UnavailableReason;
 use commonfabric_core_kernel::{Atom, Label};
-use commonfabric_core_store::schema::Value;
 
 /// Delivers an encoded first message with the sequence number 1 to a new core.
 /// The core renders the screen that the message draws, so its first frame adds
@@ -41,15 +41,14 @@ pub fn redacts(rows: &[u8], reader: &str) -> bool {
     })
 }
 
-/// Whether the rows have a link without the address that the reader may not see.
-pub fn withholds_an_address(rows: &[u8]) -> bool {
-    edits(rows).iter().any(|edit| match edit {
-        Edit::Update { fields, .. } => fields
-            .values()
-            .flatten()
-            .any(|field| field.value == Some(Value::Opaque(vec![]))),
-        _ => false,
-    })
+/// How many fields of the rows say that the reader may not see their value.
+pub fn withheld(rows: &[u8]) -> usize {
+    let refused = |field: &&Field| field.reason == Some(UnavailableReason::Refused);
+    let count = |edit: &Edit| match edit {
+        Edit::Update { fields, .. } => fields.values().flatten().filter(refused).count(),
+        _ => 0,
+    };
+    edits(rows).iter().map(count).sum()
 }
 
 fn edits(rows: &[u8]) -> Vec<Edit> {
