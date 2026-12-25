@@ -262,8 +262,15 @@ export interface HandlerContext {
   /** The authenticated signing key, including when it acts for the issuer. */
   readonly sessionKey: Principal;
 
+  /**
+   * The time of the event, in seconds since 1970. `new Date(time * 1000)` is
+   * its date.
+   */
   readonly time: number;
+
+  /** The day of the event in UTC, in days since 1970. */
   readonly utcDay: number;
+
   /** Draws the next admitted random value in [0, 1). */
   readonly random: () => number;
   readonly owner?: object;

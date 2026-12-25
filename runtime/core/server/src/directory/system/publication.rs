@@ -30,19 +30,42 @@ use crate::{
     lifecycle::now,
 };
 
+/// The patterns that a start publishes.
+pub fn published() -> [&'static Pattern; 3] {
+    [&HOME_ROOT, &PROPOSALS, &PROFILE_ROOT]
+}
+
 pub(crate) fn publish(directory: &Directory, key: &SigningKey) -> HostResult<()> {
-    publish_patterns(directory, key, &[&HOME_ROOT, &PROPOSALS, &PROFILE_ROOT])
+    publish_patterns(directory, key, &published()).map(drop)
+}
+
+/// Starts the deployment at `root` with `patterns` in place of the server's
+/// own. Returns why a pattern keeps its installed version, by its name.
+#[cfg(feature = "measure")]
+#[doc(hidden)]
+pub fn publish_at(
+    root: &std::path::Path,
+    key: &SigningKey,
+    patterns: &[&Pattern],
+) -> HostResult<BTreeMap<String, String>> {
+    let policy = crate::directory::CreationPolicy {
+        creators: [(key.did().to_string(), 1)].into(),
+        ..Default::default()
+    };
+    let refused = publish_patterns(&Directory::open(root, policy)?, key, patterns)?;
+    let reasons = refused.into_iter().map(|(name, r)| (name, r.to_string()));
+    Ok(reasons.collect())
 }
 
 /// Publishes each pattern whose plan differs from its last release. An update
 /// that is refused leaves the installed version in use, and the server starts.
 /// Then the directory recognizes every release of the Proposals pattern. A
-/// second call adds none to them.
+/// second call adds none to them. Returns the refusals by the pattern's name.
 fn publish_patterns(
     directory: &Directory,
     key: &SigningKey,
     patterns: &[&Pattern],
-) -> HostResult<()> {
+) -> HostResult<BTreeMap<String, SystemRefusal>> {
     let id = key.did().digest();
     let session = Session {
         principal: PrincipalId(id),
@@ -95,7 +118,7 @@ fn publish_patterns(
                 let name = pattern.name();
                 let context = format!("{name} was not updated and keeps its installed version");
                 log_error(&context, refusal);
-                refused.insert(name.into(), refusal.rule.to_string());
+                refused.insert(name.to_string(), refusal.clone());
                 // A saved version that nobody published stays unpublished.
                 published.unwrap_or(running)
             }
@@ -152,7 +175,12 @@ fn publish_patterns(
             return Err(format!("System publication failed: {:?}", receipt.disposition).into());
         }
     }
-    dir.policy.supplied.refused.get_or_init(|| refused);
+    dir.policy.supplied.refused.get_or_init(|| {
+        let rules = refused
+            .iter()
+            .map(|(name, r)| (name.clone(), r.rule.into()));
+        rules.collect()
+    });
     let proposals = PROPOSALS.plan.header.lineage;
     if patterns.iter().any(|p| p.plan.header.lineage == proposals) {
         dir.policy.supplied.load(&live.core, session.principal)?;
@@ -160,7 +188,7 @@ fn publish_patterns(
     checkpoint(&dir.space_root(id), id, live.core.store())?;
     drop(turn);
     directory.park_idle(std::time::Duration::ZERO)?;
-    Ok(())
+    Ok(refused)
 }
 
 /// Saves `pattern` unless its plan is one of `present`, and returns the plan.
