@@ -645,6 +645,49 @@ export const Page = pattern((s:PatternState<State>)=>({set:set(s), clear:clear(s
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// LABEL-92: a page shows the default of a field that nobody has written, although
+/// the field requires evidence. A value that somebody gave the new instance is not
+/// the pattern's, so it stays withheld, also with the same text. A handler that
+/// writes another field changes neither.
+#[tokio::test]
+async fn a_page_shows_a_default_and_not_the_same_text_from_somebody() {
+    const SOURCE: &str = r#"
+import {pattern,handler,type PatternState,type Default,type SCOPE,type AuthoredByCurrentUser,
+  type CurrentPrincipal,type RequiresIntegrity,type WriteAuthorizedBy,UI} from "@commonfabric/pattern-language";
+type Author = readonly [{kind:"authored-by"; subject:CurrentPrincipal}];
+type Own = RequiresIntegrity<AuthoredByCurrentUser<WriteAuthorizedBy<Default<string,"loose">,typeof set>>,Author>;
+type State = {text:SCOPE<Own>; count:SCOPE<Default<number,0>>};
+const set = handler<void,State>((_,s)=>{s.text="loose";});
+const bump = handler<void,State>((_,s)=>{s.count+=1;});
+export const Page = pattern((s:PatternState<State>)=>({set:set(s), bump:bump(s), [UI]: <div>
+    <p>{s.text}</p><p>{`count ${s.count}`}</p>
+</div>}));
+"#;
+    for (scope, given) in [("PerSpace", false), ("PerUser", false), ("PerSpace", true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let (mut owner, target) = setup(&server).await;
+        let page = pattern(&mut owner, target, &SOURCE.replace("SCOPE", scope), 1).await;
+        let values = [("text", text("loose"))];
+        let bound = if given { &values[..] } else { &[] };
+        let app = instance(&mut owner, target, &page, 2, bound).await;
+        for (n, verb, count, shown) in [
+            (3, None, "count 0", !given),
+            (4, Some("bump"), "count 1", !given),
+            (5, Some("bump"), "count 2", !given),
+            (6, Some("set"), "count 2", true),
+        ] {
+            if let Some(verb) = verb {
+                invoke_unit(&mut owner, app, verb, n).await;
+            }
+            let first = shows(open(&server, 1, app, &page).await, count);
+            let found = contains_value(&first.rows, text("loose"));
+            assert_eq!(found, shown, "{scope} {given} {verb:?}");
+        }
+        server.stop().await;
+    }
+}
+
 /// SERVER-18: the history of the page's own rows does not hold the old value of
 /// a field that belongs to another instance.
 #[tokio::test]
