@@ -2384,9 +2384,9 @@ export const Page = pattern((s:PatternState<{open:Default<string,"shared-1">}>)=
 
 /// A main page whose private text is a field of another instance.
 const LINKS_A_TEXT: &str = r#"
-import {pattern,type Default,type PatternState} from "@commonfabric/pattern-language";
-type State = {title:string;open:Default<string,"shared-1">};
-export const Page = pattern((s:PatternState<State>)=>({open:s.open, written:s.title}));
+import {pattern,type Default,type PatternState,type Text} from "@commonfabric/pattern-language";
+type State = {title:Text;open:Default<string,"shared-1">};
+export const Page = pattern((s:PatternState<State>)=>({open:s.open, written:`${s.title}`}));
 "#;
 
 /// The readers of a text that the main page takes from another instance are those that
