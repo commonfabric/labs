@@ -93,6 +93,7 @@ impl Edits {
     ) -> Self {
         let returned = ui.returned.take().map(|values| client::SessionResult {
             event: event.client_event_id.clone(),
+            called: None,
             plan,
             values,
         });
@@ -915,9 +916,10 @@ impl Live {
         };
         // The page sends the session's fields with its event.
         let tab = Core::tab_values(&event.session_values, &public, &Default::default())?;
-        if let Some((_, value)) = (tab.fields.iter())
-            .find(|((key, field), _)| key.relation == column.relation && *field == column.field)
-        {
+        // It can bring fields of a called instance too.
+        let policy = &state.policy;
+        let key = client::session_key(policy.instance, column.relation, policy.partition);
+        if let Some(value) = tab.fields.get(&(key, column.field)) {
             return Some(value.instances());
         }
         if let Some(rows) = tab.lists.get(&column.relation) {
@@ -1669,7 +1671,11 @@ impl Live {
                 if let Some(mounted) = edits.mounted.and_then(|mounted| mounted.upgrade()) {
                     let mut mount = mounted.lock().expect("live controls");
                     mount.write(edits.values, Some(sequence));
-                    mount.returned.extend(edits.returned);
+                    drop(mount);
+                    if let Some(page) = self.page_of(&peer, call.caller) {
+                        let mut page = page.lock().expect("live controls");
+                        page.returned.extend(edits.returned);
+                    }
                 }
                 let origin = peer.verified.delivery_origin(&message, true);
                 Publication::Session(call.caller, origin)
@@ -1750,8 +1756,8 @@ impl Live {
                     report.durable.batch,
                     Some(&edits.values),
                     settles,
-                    edits.returned.clone(),
-                    false,
+                    edits.returned.clone().into_iter().collect(),
+                    &BTreeSet::new(),
                 );
             }
             combine.insert(peer.id);

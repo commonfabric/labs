@@ -1151,7 +1151,7 @@ impl Live {
     /// interface look like an absent instance.
     pub(super) fn argument_image(
         &self,
-        directory: &crate::directory::Shared,
+        directory: &std::sync::Arc<crate::directory::Shared>,
         peer: &Peer,
         reader: &commonfabric_core_exec::VerifiedPlan,
         interface: InterfaceId,
@@ -1189,7 +1189,7 @@ impl Live {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn project_argument(
         &self,
-        directory: &crate::directory::Shared,
+        directory: &std::sync::Arc<crate::directory::Shared>,
         peer: &Peer,
         host: &mut Frame,
         reader: &commonfabric_core_exec::VerifiedPlan,
@@ -1233,7 +1233,7 @@ impl Live {
     #[allow(clippy::too_many_arguments)]
     fn project_remote(
         &self,
-        directory: &crate::directory::Shared,
+        directory: &std::sync::Arc<crate::directory::Shared>,
         peer: &Peer,
         host: &mut Frame,
         reader: &commonfabric_core_exec::VerifiedPlan,
@@ -1862,6 +1862,9 @@ pub(crate) struct Trail {
     /// Whether it came here from another space.
     crossed: bool,
     indirect: std::rc::Rc<std::cell::Cell<usize>>,
+    /// The page of this session shows, reads or calls the last instance, which is
+    /// not the page's own. The server then holds its session fields.
+    shown: bool,
 }
 
 impl Trail {
@@ -1872,6 +1875,7 @@ impl Trail {
             levels: vec![],
             crossed: false,
             indirect: Default::default(),
+            shown: false,
         }
     }
 
@@ -1880,15 +1884,26 @@ impl Trail {
             levels: vec![root],
             crossed: false,
             indirect: Default::default(),
+            shown: false,
         }
     }
 
-    /// Starts at `instance`, as on its own page, and counts with this trail.
+    /// Starts at an instance whose verb the page calls.
+    pub fn called(instance: [u8; 32]) -> Self {
+        Self {
+            shown: true,
+            ..Self::new(instance)
+        }
+    }
+
+    /// Starts at `instance`, which the page draws, as on its own page. It counts
+    /// with this trail.
     pub fn restart(&self, instance: [u8; 32]) -> Self {
         Self {
             levels: vec![instance],
             crossed: false,
             indirect: self.indirect.clone(),
+            shown: true,
         }
     }
 
@@ -1943,6 +1958,7 @@ impl Trail {
         }
         let mut next = self.clone();
         next.levels.push(instance);
+        next.shown = true;
         Some(next)
     }
 }
@@ -1967,9 +1983,16 @@ impl Execution<'_> {
             labels,
             None,
         )?;
+        let restored = !trail.shown
+            || self.capture.is_some()
+            || installed.branch.is_some()
+            || self
+                .add_session_fields(peer, installed, &mut current)
+                .is_some();
         let composed = self
-            .live?
-            .compose_handles(peer, installed, skip, &mut current, trail);
+            .live
+            .filter(|_| restored)
+            .and_then(|live| live.compose_handles(peer, installed, skip, &mut current, trail));
         if composed.is_none() {
             *labels = current.labels;
             return None;
@@ -2975,7 +2998,10 @@ pub(super) struct Effects {
     pub membership: Vec<super::super::federation::Fence>,
     pub removed_owners: Vec<Id>,
     pub staged_labels: Vec<commonfabric_core_kernel::FactoredLabel>,
-    pub session_columns: SessionColumns,
+    /// What the event leaves in the session of its caller.
+    pub session: SessionValues,
+    /// The instance whose verb the handler of a tab called.
+    pub called: Option<Called>,
     pub child: Option<Child>,
     pub edits: Vec<(commonfabric_core_store::sequencer::text::Field, Staged, u32)>,
     pub patterns: Vec<(LineageId, pattern::Configuration)>,
@@ -2988,6 +3014,15 @@ pub(super) struct Effects {
     /// did not load, by the owner of its rows.
     pub positions: Vec<((RelationKey, [u8; 32]), u64)>,
     flags: Vec<(LineageId, SiteId, Id, Labeled)>,
+}
+
+/// The session values that a call returns to a browser which draws the called
+/// instance itself.
+#[derive(Debug, PartialEq)]
+pub(super) struct Called {
+    pub instance: [u8; 32],
+    pub plan: PlanHash,
+    pub returned: Option<Vec<(FieldUse, client::views::Field)>>,
 }
 
 /// A checked creation staged for the parent invocation's transaction.
@@ -3016,7 +3051,8 @@ impl Effects {
         };
         self.removed_owners == other.removed_owners
             && self.staged_labels == other.staged_labels
-            && self.session_columns == other.session_columns
+            && self.session == other.session
+            && self.called == other.called
             && self.child == other.child
             && self.edits == other.edits
             && self.patterns == other.patterns
@@ -4143,6 +4179,17 @@ fn advance_source(
     let mut writer = directory
         .available(write.space.as_slice().try_into()?)
         .unwrap();
+    advance(&mut writer, &directory, peer, write)
+}
+
+/// Commits and publishes a write in a space whose turn the caller holds.
+#[cfg(test)]
+fn advance(
+    writer: &mut crate::directory::create::Turn,
+    directory: &std::sync::Arc<crate::directory::Shared>,
+    peer: &Peer,
+    write: crate::protocol::EventMessage,
+) -> HostResult<()> {
     writer.slot.update(|live| {
         let effects = live.application.effects.clone();
         let (mut live, _, publication) =
@@ -4209,6 +4256,9 @@ enum Check {
     Press {
         rule: bool,
     },
+    /// A call into a third space, whose outcome arrives while the space of the
+    /// title is in use.
+    Call,
 }
 
 // The reader reaches the leaf through a page in a third space. Its last value
@@ -4230,12 +4280,25 @@ export const Note=pattern((s:PatternState<State>)=>({rename:rename(s),title:s.na
 // with the outcome, so they do not wait with the title.
 #[test]
 fn a_busy_source_does_not_hold_back_what_a_press_left_in_the_tab() {
-    // The test runs the presses itself, which needs the stack of a server thread.
+    on_a_server_stack(RENAMED, Check::Press { rule: false });
+}
+
+// An event with a call reads every input of the page. While one is in use, the
+// server answers `busy`, and the call has left nothing yet.
+#[test]
+fn a_call_that_was_busy_leaves_its_values_when_it_is_sent_again() {
+    on_a_server_stack(RENAMED, Check::Call);
+}
+
+/// Runs a check that applies events itself, which needs the stack of a server
+/// thread.
+#[cfg(test)]
+fn on_a_server_stack(provider: &str, check: Check) {
     const STACK: usize = crate::launch::EVALUATION_STACK_BYTES;
     let mut runtime = tokio::runtime::Builder::new_current_thread();
     let runtime = runtime.enable_all().thread_stack_size(STACK).build();
     let test = || {
-        let test = foreign_windows(RENAMED, Check::Press { rule: false });
+        let test = foreign_windows(provider, check);
         runtime.unwrap().block_on(test).unwrap();
     };
     std::thread::scope(|scope| {
@@ -4244,7 +4307,8 @@ fn a_busy_source_does_not_hold_back_what_a_press_left_in_the_tab() {
     });
 }
 
-// The event of the rule reaches the page before the outcome of the press.
+// The event of the rule reaches the page before the outcome of the press. It has
+// no tab, so its handler reads no value per tab and leaves none.
 #[tokio::test]
 async fn a_rule_does_not_separate_what_a_press_left_in_the_tab_from_its_outcome() -> HostResult<()>
 {
@@ -4260,8 +4324,8 @@ async fn a_page_follows_what_a_rule_of_another_space_changes() -> HostResult<()>
 /// The prompt is the title of an instance in another space. A new title asks
 /// again, also if that space is in use when the request is to be sent. A person
 /// who may not read the title gets no page and causes no request.
-#[tokio::test]
-async fn a_request_can_read_an_instance_of_another_space() -> HostResult<()> {
+#[test]
+fn a_request_can_read_an_instance_of_another_space() {
     let leaf = r#"
 import {pattern, handler, type PatternState, type Default} from "@commonfabric/pattern-language";
 type State={name:Default<string,"Note">};
@@ -4276,16 +4340,14 @@ export const Note=pattern((s:PatternState<State>)=>({rename:rename(s),title:s.na
             admitted: true,
             reads,
         };
-        foreign_windows(leaf, check).await?;
+        on_a_server_stack(leaf, check);
     }
-    Ok(())
 }
 
 /// The title keeps its label on the way into the page of another space. A
 /// service that may not have it gets no request, and the page reads why.
-#[tokio::test]
-async fn a_private_title_of_another_space_goes_only_to_a_service_that_may_have_it() -> HostResult<()>
-{
+#[test]
+fn a_private_title_of_another_space_goes_only_to_a_service_that_may_have_it() {
     let leaf = r#"
 import {pattern, type PatternState, type Default, type PerSpace, type Confidential, type CurrentPrincipal} from "@commonfabric/pattern-language";
 type Private<T>=Confidential<T,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;
@@ -4298,9 +4360,8 @@ export const Note=pattern((s:PatternState<State>)=>({title:s.name}));
             admitted,
             reads: true,
         };
-        foreign_windows(leaf, check).await?;
+        on_a_server_stack(leaf, check);
     }
-    Ok(())
 }
 
 #[tokio::test]
@@ -4471,19 +4532,21 @@ export const Profile=pattern((s:PatternState<{title:Default<string,"NAME">}>)=>(
         Ok(())
     }
 
-    /// Installs a page that is bound to `card`.
+    /// Installs a page whose inputs are bound to other instances.
     async fn install_bound(
         client: &mut Client,
         n: u8,
         text: &str,
-        card: &Address,
+        inputs: &[(&str, &Address)],
     ) -> HostResult<(Address, PlanLock)> {
         let (create, saved) = save_source(client, false, n, text).await?;
         let lock = PlanLock::parse(saved["lock"].as_str().unwrap()).unwrap();
-        let input = lock.exports.active["input:entry#Page.card"].to_string();
-        let args = json!({
-            "lineage": saved["lineage"], "bindings": {(input): card.to_string()}, "root": false
-        });
+        let input = |name| lock.exports.active[&format!("input:entry#Page.{name}")].to_string();
+        let bindings: BTreeMap<_, _> = inputs
+            .iter()
+            .map(|(name, bound)| (input(name), bound.to_string()))
+            .collect();
+        let args = json!({"lineage": saved["lineage"], "bindings": bindings, "root": false});
         let reply = client
             .call(&create, args, [n + 2; 32], &mut |_| Ok(false))
             .await?;
@@ -4703,7 +4766,7 @@ export const Page=pattern((s:PatternState<State>)=>({shown:s.card?.title ?? "Non
         let ada = install_profile(&mut client, 20, "Ada").await?;
         let mut other = connect(2, "other").await?;
         install_profile(&mut other, 30, "Grace").await?;
-        let (page, _) = install_bound(&mut client, 40, PAGE, &note).await?;
+        let (page, _) = install_bound(&mut client, 40, PAGE, &[("card", &note)]).await?;
         for (n, base) in [(50, &note), (51, &page)] {
             admit(&mut client, base, Role::Writer, n).await?;
         }
@@ -5062,6 +5125,97 @@ export const Rooms = pattern((s:PatternState<State>)=>{
         server.await??;
         return Ok(());
     }
+    if matches!(check, Check::Call) {
+        let board = r#"
+import {pattern, handler, type PatternState, type Default} from "@commonfabric/pattern-language";
+type State={n:Default<number,0>};
+const add=handler<void,State>((_,s)=>{s.n+=1;});
+export const Note=pattern((s:PatternState<State>)=>({add:add(s),title:`${s.n}`}));
+"#;
+        let board = install(&mut client, 30, board).await?;
+        let code = r#"
+import {pattern, handler, type PatternState, type InstanceRef, type Verb, type Default, type PerSession, UI} from "@commonfabric/pattern-language";
+interface State {card?:InstanceRef<{title:string}>; board:InstanceRef<{add:Verb<void>}>; note?:PerSession<string>}
+const add=handler<void,Pick<State,"note"|"board">>((_,s)=>{s.note="Added";s.board.add();});
+export const Page=pattern((s:PatternState<State>)=>({
+[UI]: <div><p>{s.card?.title}</p><p>{s.note}</p><button onClick={add(s)}>Add</button></div>
+}));
+"#;
+        let (page, lock) =
+            install_bound(&mut client, 20, code, &[("card", &note), ("board", &board)]).await?;
+        let Some(Entity::Row(instance)) = page.entity() else {
+            panic!()
+        };
+        let id = space(&page)?;
+        let reader = socket::authenticate_url(format!("{endpoint}/ws"), 1).await;
+        let view = lock.views.active["entry#Page.[UI]"];
+        let (mut reader, first) =
+            socket::subscription(reader, id.to_vec(), instance.to_vec(), false, view).await;
+        assert!(has_text(&first.rows, false, "Before"));
+        let hash = client.describe_labeled(&page).await?.plan_hash;
+        let press = event(id, *instance, lock.handlers.active["entry#add"], hash, 70);
+
+        // The title changes, and its space stays in use.
+        let Some(Entity::Row(title)) = note.entity() else {
+            panic!()
+        };
+        let description = client.describe_labeled(&note).await?;
+        let mut verbs = description.exports.iter();
+        let rename = verbs.find(|export| export.name == "rename").unwrap();
+        let leaf = space(&note)?;
+        let rename = event(leaf, *title, rename.id, description.plan_hash, 60);
+        let peer = {
+            let page = shared.turn(id).await.unwrap();
+            let subscribers = &page.slot.live.as_ref().unwrap().subscribers;
+            let peer = subscribers.values().find_map(|s| s.peer.upgrade());
+            peer.expect("a page that the directory delivers")
+        };
+        let mut leaf = shared.turn(leaf).await.unwrap();
+        advance(&mut leaf, &shared, &peer, rename)?;
+
+        let text =
+            |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+        let holds = |frame: &crate::protocol::FrameMessage, bytes: &[u8]| {
+            let mut deltas = frame.deltas.iter();
+            deltas.any(|d| d.delta.windows(bytes.len()).any(|w| w == bytes))
+        };
+        let bytes = crate::protocol::ClientMessage::Event(press.clone()).encode()?;
+        let mut leaf = Some(leaf);
+        let (mut answers, mut title) = (0, false);
+        let settled = loop {
+            reader.send(Message::Binary(bytes.clone().into())).await?;
+            let answer = loop {
+                let ServerMessage::Frame(frame) = socket::receive(&mut reader).await else {
+                    panic!("Expected the outcome")
+                };
+                // Only a frame after the space is free shows that the title follows.
+                title |= answers > 0 && holds(&frame, &text("After"));
+                if !frame.replies.is_empty() {
+                    break frame;
+                }
+            };
+            if !matches!(answer.outcomes[0].kind, Outcome::Busy { .. }) {
+                break answer;
+            }
+            assert!(!holds(&answer, &text("Added")), "{answer:?}");
+            // The client sends the same event again once the space is free.
+            answers += 1;
+            leaf.take();
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        };
+        assert!(answers > 0, "{settled:?}");
+        assert!(title, "{settled:?}");
+        assert!(
+            matches!(settled.outcomes[0].kind, Outcome::Committed { .. }),
+            "{settled:?}"
+        );
+        for bytes in [&press.client_event_id, &text("Added")] {
+            assert!(holds(&settled, bytes), "{settled:?}");
+        }
+        stop.cancel();
+        server.await??;
+        return Ok(());
+    }
     if matches!(
         check,
         Check::Between | Check::Rule | Check::Prompt { .. } | Check::Press { .. }
@@ -5098,7 +5252,7 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
                     .replace("prompt:s.card.title", "prompt:\"Note alone\"")
                     .replace("title:answer", "title:s.card.title===\"\"?\"\":answer");
             }
-            let (page, lock) = install_bound(&mut client, 20, &code, &note).await?;
+            let (page, lock) = install_bound(&mut client, 20, &code, &[("card", &note)]).await?;
             let Some(Entity::Row(instance)) = page.entity() else {
                 panic!()
             };
@@ -5273,10 +5427,10 @@ export const Page=pattern((s:PatternState<State>)=>({
             if rule {
                 code = code
                     .replace("s.count=", "s.rows.push({name:\"Milk\"});s.count=")
-                    .replace("kept:Default", "marks:Default<{n:number}[],[]>; kept:Default")
+                    .replace("kept:Default", "marks:Default<{n:number}[],[]>; seen?:PerSession<number>; kept:Default")
                     .replace(
                         "export const",
-                        "const mark=handler<{n:number},Pick<State,\"marks\">>(({n},s)=>{s.marks.push({n});});\nexport const",
+                        "const mark=handler<{n:number},Pick<State,\"marks\"|\"seen\">>(({n},s)=>{s.marks.push({n:s.seen??n});s.seen=n;});\nexport const",
                     )
                     .replace(
                         "    [UI]:",
@@ -5286,7 +5440,7 @@ export const Page=pattern((s:PatternState<State>)=>({
                     // rule go out as soon as it has run.
                     .replace("<p>{s.card?.title}</p>", "<p>{`${s.marks.length} marks`}</p>");
             }
-            let (page, lock) = install_bound(&mut client, 20, &code, &note).await?;
+            let (page, lock) = install_bound(&mut client, 20, &code, &[("card", &note)]).await?;
             let Some(Entity::Row(instance)) = page.entity() else {
                 panic!()
             };
@@ -5478,7 +5632,7 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
 "#
                 }
             },
-            &note,
+            &[("card", &note)],
         )
         .await?;
         let (page, lock) = install_bound(
@@ -5490,7 +5644,7 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
     [UI]: <p>{s.card.title}</p>
 }));
 "#,
-            &between,
+            &[("card", &between)],
         )
         .await?;
         let Some(Entity::Row(instance)) = page.entity() else {

@@ -103,16 +103,21 @@ pub(super) fn read(input: &mut Reader) -> Result<Changes> {
     read_edits(input)
 }
 
-/// Writes the session values that one event left in its tab (CLIENT-54). They
-/// are one blob, so a reader of the other edits can skip them.
+/// Writes the session values that one event left in its tab (CLIENT-54), after
+/// the tag that says whose they are. They are one blob, so a reader of the other
+/// edits can skip them.
 pub(super) fn write_session(
     frame: &mut Writer,
     result: &SessionResult,
     expose: &dyn Fn(&Label) -> Label,
 ) -> Result<()> {
+    frame.byte(if result.called.is_some() { 5 } else { 4 })?;
     let mut body = Writer::payload();
     let out = &mut body;
     server::identifier(out, &result.event)?;
+    if let Some(instance) = &result.called {
+        out.bytes(instance)?;
+    }
     out.bytes(&result.plan.0)?;
     count(out, result.values.len())?;
     for (slot, value) in &result.values {
@@ -132,10 +137,13 @@ pub(super) fn write_session(
     blob_out(frame, &body.finish())
 }
 
-pub(super) fn read_session(frame: &mut Reader) -> Result<SessionResult> {
+/// Reads what `write_session` wrote after the tag. `called` says that the tag
+/// was the one for an instance whose verb the handler called.
+pub(super) fn read_session(frame: &mut Reader, called: bool) -> Result<SessionResult> {
     let mut body = Reader::payload(payload::blob(frame)?);
     let input = &mut body;
     let event = identifier(input)?.to_vec();
+    let called = called.then(|| input.fixed()).transpose()?;
     let plan = PlanHash(input.fixed()?);
     let values = ascending(input, 9, |input| {
         let slot = FieldUse {
@@ -162,6 +170,7 @@ pub(super) fn read_session(frame: &mut Reader) -> Result<SessionResult> {
     body.finish()?;
     Ok(SessionResult {
         event,
+        called,
         plan,
         values,
     })
@@ -298,6 +307,52 @@ fn view_edits_limit_classes_across_view_boundaries() {
     ));
 }
 
+/// A page that was open before its server was replaced reads these bytes with the
+/// core that it has, and a new core reads them from an earlier server. They are
+/// written out here so that a change of the encoder cannot change them unseen.
+#[test]
+fn the_values_of_the_events_own_instance_keep_their_bytes() {
+    use commonfabric_core_store::schema;
+    let mut body = vec![];
+    body.extend([3, 0, 0, 0, 7, 8, 9]); // The event.
+    body.extend([5; 32]); // The plan.
+    body.extend([1, 0, 0, 0]); // One value.
+    body.extend([3, 0, 0, 0, 1, 0, 0, 0]); // Its relation and field.
+    body.extend([1, 1, 1, 1]); // Wrapped, present, a boolean, true.
+    body.extend([1, 0, 0, 0]); // One label.
+    body.extend([8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]); // No clause and no claim.
+    body.extend([1, 0, 0, 0]); // One reference: the row and its relation.
+    body.extend([9; 32]);
+    body.extend([2, 0, 0, 0]);
+    let mut bytes = vec![4];
+    bytes.extend(u32::try_from(body.len()).unwrap().to_le_bytes());
+    bytes.extend(body);
+
+    let value = Field {
+        wrapped: true,
+        reason: None,
+        value: Some(schema::Value::Bool(true)),
+        labels: vec![Label::default()],
+        references: [([9; 32], RelationId(2))].into(),
+    };
+    let slot = FieldUse {
+        relation: RelationId(3),
+        field: FieldId(1),
+    };
+    let result = SessionResult {
+        event: vec![7, 8, 9],
+        called: None,
+        plan: PlanHash([5; 32]),
+        values: vec![(slot, value)],
+    };
+    let mut out = Writer::payload();
+    write_session(&mut out, &result, &Label::clone).unwrap();
+    assert_eq!(out.finish(), bytes);
+    let mut input = Reader::payload(&bytes[1..]);
+    assert_eq!(read_session(&mut input, false).unwrap(), result);
+    input.finish().unwrap();
+}
+
 #[test]
 fn a_session_result_keeps_its_values_and_labels() {
     use commonfabric_core_kernel::Atom;
@@ -319,6 +374,7 @@ fn a_session_result_keeps_its_values_and_labels() {
     };
     let result = SessionResult {
         event: vec![7; 24],
+        called: Some([6; 32]),
         plan: PlanHash([5; 32]),
         values: vec![
             (
@@ -335,23 +391,43 @@ fn a_session_result_keeps_its_values_and_labels() {
             ),
         ],
     };
+    let decode = |bytes: &[u8]| {
+        let mut input = Reader::payload(bytes);
+        let called = match input.byte()? {
+            4 => false,
+            5 => true,
+            _ => return Err(Error::Encoding),
+        };
+        let result = read_session(&mut input, called)?;
+        input.finish().map(|()| result)
+    };
     let mut out = Writer::payload();
     write_session(&mut out, &result, &Label::clone).unwrap();
     let bytes = out.finish();
-    let mut input = Reader::payload(&bytes);
-    assert_eq!(read_session(&mut input).unwrap(), result);
-    input.finish().unwrap();
-    assert!(read_session(&mut Reader::payload(&bytes[..bytes.len() - 1])).is_err());
+    assert_eq!(decode(&bytes).unwrap(), result);
+    assert!(decode(&bytes[..bytes.len() - 1]).is_err());
+
+    // The entry for the event's own instance names no instance. A browser that
+    // knows only this form can read it.
+    let own = SessionResult {
+        called: None,
+        ..result.clone()
+    };
+    let mut out = Writer::payload();
+    write_session(&mut out, &own, &Label::clone).unwrap();
+    let own_bytes = out.finish();
+    assert_eq!(decode(&own_bytes).unwrap(), own);
+    // The tag, the length of the entry, and the event with its own length.
+    let start = 1 + 4 + 4 + 24;
+    assert_eq!((bytes[0], &bytes[start..start + 32]), (5, &[6; 32][..]));
+    assert_eq!(own_bytes[start..], bytes[start + 32..]);
 
     // Each table has one order.
     let mut turned = result.clone();
     turned.values.reverse();
     let mut out = Writer::payload();
     write_session(&mut out, &turned, &Label::clone).unwrap();
-    assert!(matches!(
-        read_session(&mut Reader::payload(&out.finish())),
-        Err(Error::Encoding)
-    ));
+    assert!(matches!(decode(&out.finish()), Err(Error::Encoding)));
     let references = |ids: [u8; 2]| {
         let mut out = Writer::payload();
         out.u32(2).unwrap();
@@ -378,17 +454,29 @@ fn a_session_result_keeps_its_values_and_labels() {
     };
     let mut out = Writer::payload();
     write_session(&mut out, &failed, &Label::clone).unwrap();
-    assert!(matches!(
-        read_session(&mut Reader::payload(&out.finish())),
-        Err(Error::Encoding)
-    ));
+    assert!(matches!(decode(&out.finish()), Err(Error::Encoding)));
     // The server allows the tab to name these rows from now on.
     #[cfg(feature = "tooling")]
     {
         let mut delta = 1u32.to_le_bytes().to_vec();
-        delta.push(4);
         delta.extend(&bytes);
         let named = commonfabric_core_protocol::resolve::released_rows(&delta, true).unwrap();
         assert_eq!(named, [[9; 32]; 2]);
+        let mut plain = 1u32.to_le_bytes().to_vec();
+        plain.extend(&own_bytes);
+        let named = commonfabric_core_protocol::resolve::released_rows(&plain, true).unwrap();
+        assert_eq!(named, [[9; 32]; 2]);
+
+        // The server reads only what the browser would accept.
+        let mut swapped = result.clone();
+        swapped.values.reverse();
+        let mut out = Writer::payload();
+        write_session(&mut out, &swapped, &Label::clone).unwrap();
+        let bytes = out.finish();
+        assert!(decode(&bytes).is_err());
+        delta.truncate(4);
+        delta.extend(&bytes);
+        let named = commonfabric_core_protocol::resolve::released_rows(&delta, true);
+        assert_eq!(named, None);
     }
 }

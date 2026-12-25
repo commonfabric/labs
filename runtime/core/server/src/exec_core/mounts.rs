@@ -1121,6 +1121,17 @@ impl Source for Windows<'_, '_> {
             .include(ProviderExpiry::plan(&verified, policy.time));
         self.demand.expiry.include(guard.next_expiry(policy.time));
         let (mut world, mut labels) = guard.into_parts();
+        // No browser holds the session fields of an instance drawn here.
+        read.host
+            .show_fields(
+                read.actor.id,
+                &verified,
+                &policy,
+                None,
+                &mut world,
+                &mut labels,
+            )
+            .ok()?;
         let (session, display) = policy.session(read.session, 0, &labels).ok()?;
         let homes = read.roots.attach(read.actor, &verified, &mut world);
         homes.track(

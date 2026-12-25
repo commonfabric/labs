@@ -391,6 +391,12 @@ over authenticated peer connections as follows:
      after the view names another one. So such a copy counts as stored data if
      a handler of the view, or an instance around it, can change which instance
      that is.
+     Another instance in the tab can call an exported verb (CLIENT-54). The
+     argument of such a verb, and what decided that it ran, count as stored
+     data in every field of the session that the verb writes. A verb that
+     another instance calls cannot make a call itself. So this does not
+     concern a write that only happens together with a call, such as clearing
+     a draft after it was sent.
 
      The label that a stored value or an export declares does not reach the
      event of a page that shows it. That is so for every event of a page, and

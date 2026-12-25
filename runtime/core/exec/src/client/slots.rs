@@ -132,6 +132,22 @@ impl Trees {
             .map(|context| &context.world)
     }
 
+    /// Returns the painted world of an instance that one of the subscriptions
+    /// which `within` admits draws.
+    pub(super) fn drawn(
+        &self,
+        plan: PlanHash,
+        instance: &[u8],
+        within: impl Fn(u32) -> bool,
+    ) -> Option<&World> {
+        self.trees
+            .iter()
+            .filter(|(id, _)| within(**id))
+            .flat_map(|(_, tree)| &tree.active)
+            .find(|context| context.hash == plan && context.instance == instance)
+            .map(|context| &context.world)
+    }
+
     pub fn remove(&mut self, id: u32) {
         self.trees.remove(&id);
     }

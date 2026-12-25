@@ -769,8 +769,20 @@ pub(super) fn apply_controls(
     world: &mut World,
     labels: &mut LabelDictionary,
 ) -> Option<Defaults> {
+    apply_fields(&controls.lock().ok()?.controls, plan, policy, world, labels)
+}
+
+/// Puts the session fields of one instance into its world. Returns the values
+/// that they replace.
+pub(super) fn apply_fields(
+    fields: &Controls,
+    plan: &ExecutablePlan,
+    policy: &BrowserPolicy,
+    world: &mut World,
+    labels: &mut LabelDictionary,
+) -> Option<Defaults> {
     let mut saved = BTreeMap::new();
-    for (field, packed) in &controls.lock().ok()?.controls {
+    for (field, packed) in fields {
         let key = client::session_key(policy.instance, field.relation, policy.partition);
         let ty = &plan.relations[&field.relation].fields[&field.field].ty;
         let value = packed.restore(plan, ty, labels).ok()?;
@@ -819,32 +831,107 @@ impl Live {
         {
             return Some(Arc::new(Mutex::new(values.into())));
         }
-        if !self
+        let mut embedded = false;
+        let shown = self
             .subscribers
             .get(&peer.id)?
             .demands
             .values()
-            .any(|demand| {
-                demand.branch.unwrap_or(0) == branch
-                    && demand.application.as_ref().is_some_and(|app| {
-                        app.browser.as_ref().is_some_and(|browser| {
-                            app.instance() == instance
-                                && app.hash == hash
-                                && app.window.slot == view
-                                || browser.providers.contains_key(&instance)
-                                    && self.inspect_plan(peer, instance, |h, p| {
-                                        h == hash && crate::http::web_view(p) == Some(view)
-                                    }) == Some(true)
-                        })
+            .filter(|demand| demand.branch.unwrap_or(0) == branch)
+            .filter_map(|demand| demand.application.as_ref())
+            .any(|app| {
+                app.browser.as_ref().is_some_and(|browser| {
+                    embedded |= browser.providers.contains_key(&instance);
+                    app.instance() == instance && app.hash == hash && app.window.slot == view
+                })
+            });
+        if shown {
+            let mounts = self.application.mounts.borrow();
+            return mounts.get(peer, branch, instance, hash);
+        }
+        let member = embedded
+            && self.inspect_plan(peer, instance, |h, p| {
+                h == hash && crate::http::web_view(p) == Some(view)
+            }) == Some(true);
+        member.then(|| {
+            let fields = self.execution().session_fields(peer, instance, hash);
+            Arc::new(Mutex::new(fields.unwrap_or_default().into()))
+        })
+    }
+
+    /// The page of this session that shows the instance or draws it inside.
+    pub(super) fn page_of(&self, peer: &Peer, instance: [u8; 32]) -> Option<State> {
+        self.subscribers
+            .get(&peer.id)?
+            .demands
+            .values()
+            .filter(|demand| demand.branch.is_none())
+            .filter_map(|demand| demand.application.as_ref())
+            .filter_map(|app| {
+                let browser = app.browser.as_ref()?;
+                (app.instance() == instance || browser.providers.contains_key(&instance))
+                    .then(|| browser.controls.clone())
+            })
+            .next()
+    }
+
+    /// Whether the session has a page of this instance, whose browser then
+    /// holds the session fields and sends those that a handler reads.
+    pub(super) fn has_page(&self, peer: &Peer, instance: [u8; 32], hash: PlanHash) -> bool {
+        self.engine
+            .as_ref()
+            .is_some_and(|engine| engine.has_page(peer, instance, hash))
+            || self.subscribers.get(&peer.id).is_some_and(|subscriber| {
+                subscriber
+                    .demands
+                    .values()
+                    .filter_map(|demand| demand.application.as_ref())
+                    .any(|app| {
+                        app.browser.is_some() && app.instance() == instance && app.hash == hash
                     })
             })
-        {
-            return None;
-        }
-        self.application
-            .mounts
-            .borrow()
-            .get(peer, branch, instance, hash)
+    }
+}
+
+impl Execution<'_> {
+    /// The session fields that the server holds for an instance which this
+    /// session shows inside a page or calls.
+    pub(super) fn session_fields(
+        &self,
+        peer: &Peer,
+        instance: [u8; 32],
+        hash: PlanHash,
+    ) -> Option<Controls> {
+        let values = peer.columns.lock().expect("session values");
+        let mount = (self.core?.space_id(), instance, hash);
+        values.fields.get(&mount).cloned()
+    }
+
+    /// Adds those fields to the rows of an instance. An instance with a page of
+    /// its own has them in the browser.
+    pub(super) fn add_session_fields(
+        &self,
+        peer: &Peer,
+        installed: &InstancePlan,
+        current: &mut Projection,
+    ) -> Option<()> {
+        let instance = current.policy.instance;
+        let Some(mut fields) = self.session_fields(peer, instance, installed.hash) else {
+            return Some(());
+        };
+        // A projection can leave out the singleton that holds a field.
+        fields.retain(|field, _| {
+            let key = client::session_key(instance, field.relation, current.policy.partition);
+            current.world.rows.contains_key(&key)
+        });
+        apply_fields(
+            &fields,
+            &installed.plan,
+            &current.policy,
+            &mut current.world,
+            &mut current.labels,
+        )?;
+        Some(())
     }
 }
 

@@ -457,7 +457,6 @@ fn frame(
             super::views::write(&mut edits, projected, expose)?;
         }
         for result in &delta.session {
-            edits.byte(4)?;
             super::views::write_session(&mut edits, result, expose)?;
         }
         for edit in &delta.edits {
@@ -771,6 +770,7 @@ mod tests {
         use commonfabric_core_ir::plan::PlanHash;
         let result = SessionResult {
             event: vec![7; 24],
+            called: Some([6; 32]),
             plan: PlanHash([5; 32]),
             values: vec![],
         };
@@ -792,7 +792,6 @@ mod tests {
         let bytes = frame(&message, &[], &Default::default(), &Clone::clone).unwrap();
         let mut edits = Writer::payload();
         edits.u32(1).unwrap();
-        edits.byte(4).unwrap();
         super::super::views::write_session(&mut edits, &result, &Clone::clone).unwrap();
         let edits = edits.finish();
         assert!(bytes.windows(edits.len()).any(|part| part == edits));

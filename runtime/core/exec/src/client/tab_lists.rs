@@ -196,8 +196,9 @@ pub fn may_name(evaluator: &Evaluator, lists: &TabLists, labels: &mut LabelDicti
 }
 
 /// Whether the run of a handler on the server knew every field and list of the
-/// tab that it read.
-pub fn knew_reads(plan: &ExecutablePlan, run: &Run, values: &TabValues) -> bool {
+/// tab that it read. If the server drew the instance inside a page, it holds
+/// the fields itself, and `drawn` says so.
+pub fn knew_reads(plan: &ExecutablePlan, run: &Run, values: &TabValues, drawn: bool) -> bool {
     let of_tab = |id: &RelationId| plan.relations[id].scope == Scope::PerSession;
     let stated: PlanTable<_, _> = (values.lists.iter())
         .flat_map(|(&relation, rows)| rows.iter().map(move |row| ((relation, row.id), row)))
@@ -211,7 +212,7 @@ pub fn knew_reads(plan: &ExecutablePlan, run: &Run, values: &TabValues) -> bool 
     };
     let listed = |id: &RelationId| plan.relations[id].presence() || values.lists.contains_key(id);
     let ranges = reads.ranges.iter().map(|range| &range.relation);
-    (reads.fields.keys()).all(|read| !of_tab(&read.0.relation) || known(read))
+    (reads.fields.keys()).all(|read| drawn || !of_tab(&read.0.relation) || known(read))
         && (reads.scans.iter().chain(ranges)).all(|id| !of_tab(id) || listed(id))
 }
 

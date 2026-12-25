@@ -215,6 +215,19 @@ impl Core {
         if fragment == 0x46 {
             return presence::receive(self, read).or_else(|_| Ok(Writer::success()));
         }
+        if fragment == 0x48 {
+            let offered = match read.byte()? {
+                byte @ (0 | 1) => byte == 1,
+                _ => return Err(Error::Encoding),
+            };
+            // No optional field follows.
+            if read.u32()? != 0 {
+                return Err(Error::Encoding);
+            }
+            read.finish()?;
+            self.browser.send_called_values(offered);
+            return Ok(Writer::success());
+        }
         if fragment == 0x47 {
             read.finish()?;
             let mut edits = Vec::new();
@@ -370,8 +383,8 @@ impl Core {
                                     projected.push((subscription, views::read(read)?));
                                     continue;
                                 }
-                                4 => {
-                                    session.push(views::read_session(read)?);
+                                tag @ (4 | 5) => {
+                                    session.push(views::read_session(read, tag == 5)?);
                                     continue;
                                 }
                                 0 => RowEdit::Put(Box::new(row(read)?)),
@@ -1027,10 +1040,7 @@ fn event_message(event: &Event) -> Result<Vec<u8>> {
         output_record(&mut args, &event.arguments, &event.causes)?;
     }
     blob_out(&mut output, &args.finish())?;
-    blob_out(
-        &mut output,
-        &tab_values(&event.session_values, &event.causes)?,
-    )?;
+    blob_out(&mut output, &event_values(event)?)?;
     count(&mut output, event.dependencies.len())?;
     for dependency in &event.dependencies {
         blob_out(&mut output, dependency)?;
@@ -1047,23 +1057,66 @@ fn event_message(event: &Event) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Encodes the tab's values for an event. It names all of those in
+/// `spare_values`, and has as many of their values as fit. The handler's own
+/// values come first.
+fn event_values(event: &Event) -> Result<Vec<u8>> {
+    let mut kept = event.session_values.clone();
+    let mut room = MAX_SESSION_VALUES;
+    room = room.saturating_sub(tab_values(&kept, &event.causes)?.len());
+    for named in [true, false] {
+        for (slot, value) in &event.spare_values {
+            if event.session_values.fields.contains_key(slot) {
+                continue;
+            }
+            let mut value = value.clone();
+            if named {
+                value.value = Value::Reason(UnavailableReason::Refused).into();
+            }
+            fit(
+                &mut kept.fields,
+                &mut room,
+                slot.clone(),
+                value,
+                &event.causes,
+                named,
+            )?;
+        }
+    }
+    tab_values(&kept, &event.causes)
+}
+
+/// Adds a session field to those that a message carries. Unless it has to be
+/// there `always`, one that is larger than what is left of `room` stays out.
+fn fit(
+    kept: &mut SessionFields,
+    room: &mut usize,
+    slot: (commonfabric_core_exec::RowKey, FieldId),
+    value: Datum,
+    causes: &Causes,
+    always: bool,
+) -> Result<()> {
+    let one = SessionFields::from([(slot.clone(), value.clone())]);
+    // Counts the length of the list once for each value.
+    let bytes = session_values(&one, causes)?.len();
+    if always || bytes <= *room {
+        *room = room.saturating_sub(bytes);
+        kept.insert(slot, value);
+    }
+    Ok(())
+}
+
 /// Encodes the values that a new session gets. One that the message cannot hold
 /// stays in this tab alone.
 fn resumed_values(values: SessionFields) -> Result<Vec<u8>> {
-    let encode = |values: &SessionFields| session_values(values, &Default::default());
+    let causes = Causes::new();
     let mut room = MAX_SESSION_VALUES;
     let mut kept = SessionFields::new();
     for (slot, value) in values {
-        let one = SessionFields::from([(slot.clone(), value.clone())]);
-        if let Ok(bytes) = encode(&one)
-            && bytes.len() <= room
-        {
-            // Counts the length of the list once for each value.
-            room -= bytes.len();
-            kept.insert(slot, value);
-        }
+        // One that has no form in a message stays out too.
+        fit(&mut kept, &mut room, slot, value, &causes, false).ok();
     }
-    encode(&kept)
+    session_values(&kept, &causes)
 }
 
 /// Encodes the values of a tab that an event carries. The lists follow the
@@ -1455,17 +1508,23 @@ impl Inputs<'_> {
         read: &mut Reader,
         label: &commonfabric_core_kernel::TimedLabel,
     ) -> Result<TabValues> {
-        let datum = |read: &mut Reader| {
+        // Only a field outside a list can lack its value.
+        let datum = |read: &mut Reader, lacking: bool| {
             let field = FieldId(read.u32()?);
-            let tag = read.byte()?;
-            let value = self.input_value(read, 0, tag, label)?;
+            let value = match read.byte()? {
+                18 if lacking => match read.byte()? {
+                    2 => Value::Reason(UnavailableReason::Refused),
+                    _ => return Err(Error::Encoding),
+                },
+                tag => self.input_value(read, 0, tag, label)?,
+            };
             Ok((field, Datum::new(value, label.clone())))
         };
         let mut fields = SessionFields::new();
         for _ in 0..read.count(MAX_ITEMS, 42)? {
             let tag = read.byte()?;
             let row = self.row(read, tag)?;
-            let (field, value) = datum(read)?;
+            let (field, value) = datum(read, true)?;
             if fields.insert((row, field), value).is_some() {
                 return Err(Error::Encoding);
             }
@@ -1477,7 +1536,7 @@ impl Inputs<'_> {
                 let rows = entries(read, 36, |read| {
                     Ok(TabRow {
                         id: id_from_bytes(&read.fixed()?),
-                        fields: table(read, 5, datum)?,
+                        fields: table(read, 5, |read| datum(read, false))?,
                     })
                 })?;
                 Ok((relation, rows))
@@ -1764,6 +1823,83 @@ mod tests {
     }
 
     #[test]
+    fn only_a_session_field_can_lack_its_value() {
+        let label = commonfabric_core_kernel::LabelDictionary::new().public();
+        let mut arguments = 1u32.to_le_bytes().to_vec();
+        arguments.extend(7u32.to_le_bytes());
+        arguments.extend([18, 2]);
+        assert!(event_arguments(&arguments, &label).is_none());
+
+        let mut fields = 1u32.to_le_bytes().to_vec();
+        fields.push(10);
+        fields.extend(3u32.to_le_bytes());
+        fields.extend([9; 32]);
+        fields.extend(1u32.to_le_bytes());
+        fields.extend([18, 2]);
+        let read = |bytes: &[u8]| Core::session_inputs(bytes, &label, &Default::default());
+        let values = read(&fields).unwrap();
+        let refused = Value::Reason(UnavailableReason::Refused);
+        assert_eq!(*values.values().next().unwrap().value, refused);
+        // The browser names no other reason.
+        *fields.last_mut().unwrap() = 3;
+        assert!(read(&fields).is_none());
+    }
+
+    #[test]
+    fn an_event_names_spare_values_that_do_not_fit() {
+        use commonfabric_core_exec::RowKey;
+        let label = commonfabric_core_kernel::LabelDictionary::new().public();
+        let text = Value::Text("d".repeat(1024).as_str().into());
+        let spare_values = (0..100).map(|n| {
+            let row = RowKey {
+                relation: RelationId(1),
+                id: id_from_bytes(&[n; 32]),
+            };
+            let value = Datum::new(text.clone(), label.clone());
+            ((row, FieldId(2)), value)
+        });
+        // The handler's own value stays, also if it is among the others.
+        let slot = (
+            RowKey {
+                relation: RelationId(1),
+                id: id_from_bytes(&[99; 32]),
+            },
+            FieldId(2),
+        );
+        let own = (slot, Datum::new(Value::Bool(true), label.clone()));
+        let event = Event {
+            subscription: 1,
+            id: vec![1],
+            space: vec![1],
+            instance: vec![2],
+            plan: PlanHash([3; 32]),
+            handler: HandlerId(4),
+            target: None,
+            causes: Default::default(),
+            session_values: TabValues {
+                fields: SessionFields::from([own.clone()]),
+                ..Default::default()
+            },
+            spare_values: spare_values.collect(),
+            created_at: 0.0,
+            owning_row: None,
+            arguments: PlanTable::new(),
+            dependencies: vec![],
+        };
+        let bytes = event_values(&event).unwrap();
+        assert!(bytes.len() <= MAX_SESSION_VALUES);
+        let sent = Core::session_inputs(&bytes, &label, &Default::default()).unwrap();
+        let whole = sent.values().filter(|value| *value.value == text).count();
+        assert!((25..50).contains(&whole), "{whole}");
+        let refused = Value::Reason(UnavailableReason::Refused);
+        assert_eq!(*sent[&own.0].value, Value::Bool(true));
+        for (n, slot) in event.spare_values.keys().enumerate().take(99) {
+            let expected = if n < whole { &text } else { &refused };
+            assert_eq!(*sent[slot].value, *expected, "{n}");
+        }
+    }
+
+    #[test]
     fn the_next_frame_replaces_a_first_drawing_only_if_the_core_renders_another() {
         let nothing = [0; 8];
         let unmount = [0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0];
@@ -1823,6 +1959,7 @@ mod tests {
             target: None,
             causes: Default::default(),
             session_values: Default::default(),
+            spare_values: Default::default(),
             created_at: 123.5,
             owning_row: None,
             arguments: PlanTable::new(),
@@ -1945,6 +2082,7 @@ mod tests {
             target: None,
             causes: [(id, cause)].into(),
             session_values: Default::default(),
+            spare_values: Default::default(),
             created_at: 1.,
             owning_row: Some(provisional),
             arguments: [(0, nested)].into(),

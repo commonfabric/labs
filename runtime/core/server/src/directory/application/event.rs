@@ -277,7 +277,7 @@ impl Live {
             || peer.session.acts_for
             || peer.access(self).is_none_or(|r| !r.can_write() || r < role)
             || !self.core.admits_verb(actor, Some(role))
-            || !peer.ids.lock().map_err(|_| ReasonClass::Unavailable)?.permits(m)
+            || !peer.permits_event(m)
             || Some(installed.hash.0) != m.plan
             || m.owning_row.is_some()
             || installed.ui.is_some()
@@ -530,7 +530,7 @@ impl Live {
                         - commonfabric_core_store::events::AdmissionConfig::default()
                             .retry_window_ms as f64
                 || m.created_at_ms > stamp as f64 + settings.clock_lead_ms.unwrap_or(60_000) as f64
-                || !peer.ids.lock().unwrap().permits(m)
+                || !peer.permits_event(m)
             {
                 break;
             }
@@ -1088,8 +1088,9 @@ impl Live {
         let mut changed = false;
         let mut origin = DeliveryOrigin::Other;
         let mut session_changed = false;
-        let mut returned = None;
+        let mut returned = vec![];
         let mut left = None;
+        let space = self.core.space_id();
         let mut frames = BTreeMap::new();
         let mut destination = None;
         let mut journal_guard = None;
@@ -1265,7 +1266,7 @@ impl Live {
                     )
                 };
                 let prepared = prepared.and_then(|writes| {
-                    crate::exec_core::columns::fits(&peer.columns, [&writes.2.session_columns])
+                    crate::exec_core::columns::fits(&peer.columns, [&writes.2.session])
                         .then_some(writes)
                         .ok_or(ReasonClass::Budget)
                 });
@@ -1362,10 +1363,12 @@ impl Live {
                 }
                 // Each admission consumes one ingress. Both writers replenish
                 // the same reservation only after the durable decision.
-                let session_columns = prepared
-                    .as_mut()
-                    .ok()
-                    .map(|(_, _, effects)| std::mem::take(&mut effects.session_columns));
+                let mut session = super::SessionValues::default();
+                let mut called = None;
+                if let Ok((_, _, effects)) = &mut prepared {
+                    session = std::mem::take(&mut effects.session);
+                    called = effects.called.take();
+                }
                 destination = prepared
                     .as_ref()
                     .ok()
@@ -1577,42 +1580,81 @@ impl Live {
                         self.application.pending |= changed && queue.is_some();
                         let applied = applied(&receipt.disposition);
                         if applied {
-                            if let Some(flags) = session_columns
-                                && !flags.is_empty()
-                            {
-                                self.application
-                                    .directory
-                                    .upgrade()
-                                    .ok_or("Directory stopped")?
-                                    .columns
-                                    .install(&peer.columns, flags);
-                                session_changed = true;
+                            session_changed = session != super::SessionValues::default();
+                            let result = |called, plan, values| client::SessionResult {
+                                event: message.client_event_id.clone(),
+                                called,
+                                plan,
+                                values,
+                            };
+                            let own = ui.and_then(|ui| ui.returned.take());
+                            // A browser of an earlier build cannot read a result
+                            // that names its instance, nor the rest of that frame.
+                            let called_values = called
+                                .as_mut()
+                                .and_then(|c| c.returned.take())
+                                .filter(|_| peer.verified.called_values);
+                            // The author's page brings both results, also if it
+                            // does not show the called instance.
+                            if self.application.receipts.always_shown(&store, message)? {
+                                returned.extend(own.map(|v| result(None, installed.hash, v)));
+                                returned.extend(called.as_ref().zip(called_values).map(
+                                    |(called, v)| result(Some(called.instance), called.plan, v),
+                                ));
                             }
-                            if let Some(values) = ui.and_then(|ui| ui.returned.take())
-                                && self.application.receipts.always_shown(&store, message)?
-                            {
-                                returned = Some(commonfabric_core_exec::client::SessionResult {
-                                    event: message.client_event_id.clone(),
-                                    plan: installed.hash,
-                                    values,
-                                });
-                            }
+                            let columns = session.columns.keys().map(|key| key.1).collect();
+                            let batch = report.durable.batch;
                             if let Some(engine) = &mut self.engine
                                 && (session_changed
-                                    || returned.is_some()
+                                    || !returned.is_empty()
                                     || ui.is_some_and(|ui| !ui.edits.borrow().is_empty()))
                             {
                                 engine.commit_controls(
                                     peer,
                                     instance,
                                     installed.hash,
-                                    report.durable.batch,
+                                    batch,
                                     ui.map(|ui| ui.edits.borrow()).as_deref(),
                                     None,
                                     returned.clone(),
-                                    session_changed,
+                                    &columns,
                                 );
                                 session_changed = true;
+                            }
+                            // The called instance can also have a page of its
+                            // own in this session.
+                            if let Some(called) = called {
+                                let fields =
+                                    session.fields.get(&(space, called.instance, called.plan));
+                                if let Some(engine) = &mut self.engine
+                                    && fields.is_some()
+                                {
+                                    engine.commit_controls(
+                                        peer,
+                                        called.instance,
+                                        called.plan,
+                                        batch,
+                                        fields,
+                                        None,
+                                        vec![],
+                                        &columns,
+                                    );
+                                }
+                                let mounts = self.application.mounts.borrow();
+                                if let Some(page) =
+                                    mounts.get(peer, 0, called.instance, called.plan)
+                                {
+                                    let mut page = page.lock().expect("live controls");
+                                    page.write(fields.cloned().unwrap_or_default(), None);
+                                }
+                            }
+                            if session != super::SessionValues::default() {
+                                self.application
+                                    .directory
+                                    .upgrade()
+                                    .ok_or("Directory stopped")?
+                                    .columns
+                                    .install(&peer.columns, session);
                             }
                         }
                         origin = peer.verified.delivery_origin(message, applied);
@@ -1647,11 +1689,11 @@ impl Live {
                 }
                 if applied && let (Some(ui), Some(controls)) = (ui, controls) {
                     let edits = ui.edits.take();
-                    session_changed |= !edits.is_empty() || returned.is_some();
+                    session_changed |= !edits.is_empty() || !returned.is_empty();
                     let mut mount = controls.lock().expect("live controls");
                     mount.write(edits, None);
                     drop(mount);
-                    left = returned.map(|result| (controls, result));
+                    left = self.page_of(peer, instance);
                 }
                 outcome
             }
@@ -1666,9 +1708,9 @@ impl Live {
         }
         // The events of rules publish before this outcome, and the browser uses
         // the values only in the frame with the outcome.
-        if let Some((controls, result)) = left {
-            let mut mount = controls.lock().expect("live controls");
-            mount.returned.push(result);
+        if let Some(page) = left {
+            let mut page = page.lock().expect("live controls");
+            page.returned.append(&mut returned);
         }
         self.application
             .filter_receipt(self.core.store(), peer, message, &mut outcome)?;
@@ -1678,7 +1720,12 @@ impl Live {
         let publication = if changed {
             Some(Publication::Application(instance, destination, origin))
         } else if session_changed {
-            Some(Publication::Session(instance, origin))
+            // The author's page brings the values, and any page of the session
+            // can show the called instance.
+            Some(match destination {
+                Some(_) => Publication::Application(instance, destination, origin),
+                None => Publication::Session(instance, origin),
+            })
         } else {
             None
         };
@@ -2186,6 +2233,7 @@ fn resolved_input_bytes_match_the_browser_record() {
         target: None,
         causes: Default::default(),
         session_values: Default::default(),
+        spare_values: Default::default(),
         created_at: 1.,
         owning_row: None,
         dependencies: vec![],
@@ -2388,6 +2436,16 @@ fn verb_access(
         });
     }
     Ok((handler, verb_role(plan, handler)))
+}
+
+/// Takes the changes to session fields out of what a handler stores (CLIENT-54).
+fn drop_session_changes(plan: &ExecutablePlan, run: &mut commonfabric_core_exec::runtime::Run) {
+    run.changes.retain(|entry| match &entry.change {
+        Change::Set(k, ..) | Change::Remove(k) | Change::Create(k, _) | Change::MoveAfter(k, _) => {
+            plan.relations[&k.relation].scope != Scope::PerSession
+        }
+        _ => true,
+    });
 }
 
 impl Execution<'_> {
@@ -2807,6 +2865,7 @@ impl Execution<'_> {
         };
         let mut external = BTreeMap::new();
         let mut values = client::TabValues::default();
+        let mut carried = client::SessionFields::new();
         // The instances in the tab's values of which the handler can read a field.
         let mut kept = std::collections::BTreeSet::new();
         if installed.ui.is_some()
@@ -2820,10 +2879,12 @@ impl Execution<'_> {
                 &supplied,
                 &Default::default(),
             )
-            .filter(|values| {
-                crate::resolve::valid_tab_values(plan, definition, &policy, &world, values)
-            })
             .ok_or(ReasonClass::Invalid)?;
+            carried = crate::resolve::take_called(plan, definition, &policy, &mut values)
+                .filter(|_| {
+                    crate::resolve::valid_tab_values(plan, definition, &policy, &world, &values)
+                })
+                .ok_or(ReasonClass::Invalid)?;
             let fields = values
                 .fields
                 .iter_mut()
@@ -3164,6 +3225,7 @@ impl Execution<'_> {
         if recompute || !seeks.is_empty() {
             evaluator.seek = Some(&seek);
         }
+        let mut drawn_by_server = false;
         let allocations = Default::default();
         if installed.ui.is_some()
             && let Input::Verb(_, m, ..) = input
@@ -3176,6 +3238,21 @@ impl Execution<'_> {
                 || !client::tab_lists::may_name(&evaluator, &values.lists, &mut labels)
             {
                 return Err(ReasonClass::NotFound);
+            }
+            // The browser holds no session field of an instance that the
+            // server draws inside a page.
+            if let (Some(live), Some(peer)) = (self.live, peer)
+                && installed.branch.is_none()
+                && !live.has_page(peer, instance, installed.hash)
+            {
+                drawn_by_server = true;
+                let fields = self.session_fields(peer, instance, installed.hash);
+                for (slot, field) in fields.unwrap_or_default() {
+                    let key = client::session_key(instance, slot.relation, policy.partition);
+                    let ty = &plan.relations[&slot.relation].fields[&slot.field].ty;
+                    let held = field.restore(plan, ty, &mut labels)?;
+                    values.fields.entry((key, slot.field)).or_insert(held);
+                }
             }
             evaluator.session_inputs = Some(&values.fields);
             evaluator.allocations = Some(&allocations);
@@ -3438,7 +3515,7 @@ impl Execution<'_> {
             return Err(ReasonClass::Invalid);
         }
         if let Some(ui) = &installed.ui {
-            if !client::tab_lists::knew_reads(plan, &run, &values) {
+            if !client::tab_lists::knew_reads(plan, &run, &values, drawn_by_server) {
                 return Err(ReasonClass::Invalid);
             }
             // The page keeps the rows of its lists itself. Only the fields that a
@@ -3478,19 +3555,34 @@ impl Execution<'_> {
                 })
                 .flatten();
         }
+        let mut effects = Effects::default();
+        if drawn_by_server {
+            let space = self.core.ok_or(ReasonClass::Policy)?.space_id();
+            let fields = client::called_writes(
+                plan,
+                &run,
+                instance,
+                policy.partition,
+                &labels,
+                Default::default(),
+            )?;
+            // The browser keeps the values of every instance of its tab.
+            if let Some(ui) = &installed.ui
+                && matches!(disposition, Disposition::Committed { .. })
+            {
+                *ui.returned.borrow_mut() =
+                    client::returned_fields(&world, fields.clone(), &labels);
+            }
+            if !fields.is_empty() {
+                let mount = (space, instance, installed.hash);
+                effects.session.fields.insert(mount, fields);
+            }
+        }
         // An invocation without a page starts with the session values that the
         // instance was created with, or their defaults. Its draft resets, like
         // a mounted editor's, never enter the durable overlay.
-        if matches!(input, Input::Verb(..) | Input::Call(_)) {
-            run.changes.retain(|entry| match &entry.change {
-                Change::Set(k, ..)
-                | Change::Remove(k)
-                | Change::Create(k, _)
-                | Change::MoveAfter(k, _) => plan.relations[&k.relation].scope != Scope::PerSession,
-                _ => true,
-            });
-        }
-        let mut effects = Effects::default();
+        // The same holds for the event of a rule or a response.
+        drop_session_changes(plan, &mut run);
         if let Input::Issue(_, rule, ..) = input
             && let Some((value, label)) =
                 commonfabric_core_exec::firing::returned(plan, rule, &run, &mut labels)?
@@ -3520,6 +3612,7 @@ impl Execution<'_> {
         // original principal and commit the receiver's overlay with the
         // original invocation receipt. Mixed or recursive sends fail closed.
         let origin = (instance, installed);
+        let from_tab = installed.ui.is_some() && matches!(input, Input::Verb(..));
         let mut forwarded = None;
         let (instance, installed, required, policy, configured) = if let [entry] =
             run.changes.as_slice()
@@ -3599,8 +3692,18 @@ impl Execution<'_> {
             let destination = provider.declaration();
             let mut recipient = live
                 .execution()
-                .composed(peer, forwarded, false, &mut labels, &Trail::new(id))
+                .composed(peer, forwarded, false, &mut labels, &Trail::called(id))
                 .ok_or(ReasonClass::Policy)?;
+            let supplied = crate::exec_core::columns::carry(
+                &carried,
+                // The recipient extends the labels of the caller.
+                None,
+                &forwarded.plan,
+                &recipient.policy,
+                &mut recipient.world,
+                &mut recipient.labels,
+            )
+            .ok_or(ReasonClass::Invalid)?;
             let mut frame = recipient.frame(forwarded.hash).ok_or(ReasonClass::Policy)?;
             if let Input::Call(call) = input {
                 frame.session.bind_session_key(call.session_key.into());
@@ -3673,6 +3776,28 @@ impl Execution<'_> {
                     event.ingress,
                 )
                 .map_err(|_| ReasonClass::Policy)?;
+            // A verb that another instance calls cannot make a call itself: only
+            // the first send of an event is delivered, and no other can be stored
+            // with its changes below. The rule of `Analysis::stores` in
+            // exec/src/across/page.rs depends on this: a handler may clear a
+            // draft together with its call, and the argument of the calling
+            // instance is then no stored data. Whoever lets such a verb make a
+            // call has to change that rule too.
+            let mut changes = run.changes.iter();
+            if changes.any(|entry| matches!(entry.change, Change::SendMember(..))) {
+                return Err(ReasonClass::Policy);
+            }
+            // An event names each field that the tab has changed, unless the
+            // browser is of an earlier build.
+            let named = peer.verified.called_values;
+            let held = from_tab && live.has_page(peer, id, forwarded.hash);
+            if supplied.lacks(&forwarded.plan, &run, held, named) {
+                // The same event would lack it again, so the client gets this
+                // refusal and not `busy`.
+                return declined(Disposition::Refused {
+                    reason: call::Reason::new(ReasonClass::Unavailable),
+                });
+            }
             // The receiver's own policies protect what it stores.
             let (_, display) = recipient.policy.session(&session, 0, &labels)?;
             let plan = &forwarded.plan;
@@ -3682,6 +3807,39 @@ impl Execution<'_> {
             if client::tab_lists::leaves_row(plan, &run) {
                 return Err(ReasonClass::Invalid);
             }
+            // The call runs in the session of its caller, so the session fields
+            // of the receiver are those of the tab that the event comes from.
+            // An event from outside a tab has none.
+            if from_tab {
+                let partition = recipient.policy.partition;
+                let written =
+                    client::called_writes(plan, &run, id, partition, &labels, Default::default())?;
+                let mut returned = matches!(disposition, Disposition::Committed { .. })
+                    .then(|| client::returned_fields(&frame.world, written.clone(), &labels))
+                    .flatten();
+                // The caller has these values from another instance, so they tell
+                // that it exists. Each read by another instance adds this label
+                // again.
+                let existence = &forwarded.existence.confidentiality;
+                let fields = returned.iter_mut().flatten();
+                for label in fields.flat_map(|(_, field)| &mut field.labels) {
+                    let known = &mut label.confidentiality;
+                    let added = existence.iter().filter(|clause| !known.contains(clause));
+                    let added: Vec<_> = added.cloned().collect();
+                    known.extend(added);
+                }
+                effects.called = Some(super::compose::Called {
+                    instance: id,
+                    plan: forwarded.hash,
+                    returned,
+                });
+                if !written.is_empty() {
+                    let space = self.core.ok_or(ReasonClass::Policy)?.space_id();
+                    let mount = (space, id, forwarded.hash);
+                    effects.session.fields.insert(mount, written);
+                }
+            }
+            drop_session_changes(plan, &mut run);
             world = frame.world;
             // The receiver owns the rows that its verb creates, whichever kind
             // of instance sent the call.
@@ -4247,7 +4405,7 @@ impl Execution<'_> {
                                     && matches!(input, Input::Verb(..))
                                     && peer.is_some() =>
                             {
-                                effects.session_columns.insert(
+                                effects.session.columns.insert(
                                     (
                                         self.core.ok_or(ReasonClass::Policy)?.space_id(),
                                         instance,

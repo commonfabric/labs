@@ -384,6 +384,8 @@ export class RowClientHost {
   #inFlight: Promise<void> | undefined;
   #closing: Promise<void> | undefined;
   #connected = false;
+  /** Whether the core sends the values of called instances (CLIENT-53). */
+  #calledValues = false;
   #restoringConnection = false;
   #lastSeq = 0n;
   #sessionId?: string;
@@ -1445,6 +1447,20 @@ export class RowClientHost {
       // A press that waits gets no answer on this connection.
       this.#enqueue(() => {});
       return;
+    }
+    const calledValues = welcome?.offers?.includes("called-values") === true;
+    if (calledValues !== this.#calledValues) {
+      this.#calledValues = calledValues;
+      this.#enqueue(() => {
+        const control = new FrameWriter();
+        control.messageKind(0x48);
+        control.u8(calledValues ? 1 : 0);
+        return this.#enter(
+          "deliver",
+          () => core.deliver(control.finishMessage()),
+          () => {},
+        );
+      });
     }
     // The initial subscription belongs to the journal's boot sequence.
     if (this.#recoveryEpoch > 1) {

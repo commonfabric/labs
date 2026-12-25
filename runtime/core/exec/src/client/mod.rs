@@ -36,7 +36,8 @@ pub use image::{
     ConfirmedRow, RowEdit, decode_field, encode_field, encode_result, materialize, session_key,
     storage_columns, update_rows, valid_input,
 };
-pub use session::{SessionResult, session_values};
+use session::calls_member;
+pub use session::{SessionResult, called_writes, returned_fields, session_values};
 pub use tab_lists::{TabLists, TabValues};
 
 /// Authenticated evidence for a subscription, refreshed with its delivered rows.
@@ -214,6 +215,9 @@ pub struct Event {
     pub target: Option<Target>,
     pub causes: PlanTable<Id, AllocationCause>,
     pub session_values: TabValues,
+    /// Those of other instances. The event only has to name these fields if the
+    /// message is too small for the values.
+    pub spare_values: SessionFields,
     pub created_at: f64,
     pub owning_row: Option<[u8; 32]>,
     pub arguments: PlanTable<u32, Datum>,
@@ -271,6 +275,9 @@ struct SessionOverlay {
     instance: Vec<u8>,
     plan: PlanHash,
     edits: Vec<Staged>,
+    /// The server's run wrote the values. It returns only those whose
+    /// confidentiality it can add again.
+    returned: bool,
     /// The fields that a later event can have changed on the server. This
     /// browser cannot tell, because it could not repeat the server's run or
     /// repeated it on newer rows.
@@ -441,13 +448,18 @@ pub struct BrowserCore {
     presence: PlanMap<(u32, FieldUse), presence::Entries>,
     watermarks: PlanMap<Vec<u8>, MemoPosition>,
     subscriptions: BrowserMounts,
+    /// Whether the server of this session reads the values of a called instance
+    /// in an event.
+    called_values: bool,
     /// How many paints contained a new baseline of a view on the page.
     baselines: u32,
     /// What the page showed of each view before the last new baseline of it.
     earlier: PlanMap<u32, Earlier>,
     trees: slots::Trees,
     pending: Vec<Pending>,
+    /// The values per tab of every instance, whether or not a page shows it.
     session_local: Vec<SessionOverlay>,
+    unshown: Vec<session::Unshown>,
     // Only paints register templates. Changes queued between paints
     // survive a failed publication and precede the next diff.
     staged: Vec<Change>,
@@ -729,6 +741,12 @@ impl BrowserCore {
         session_payload(verified.executable(), values, &mut self.labels).map(Some)
     }
 
+    /// Says whether the server of the current session offers `called-values`. An
+    /// earlier server refuses an event that has a value of a called instance.
+    pub fn send_called_values(&mut self, offered: bool) {
+        self.called_values = offered;
+    }
+
     /// Marks the start of a new socket session before its first delivery.
     pub fn reconnect(&mut self) {
         #[cfg(test)]
@@ -738,6 +756,9 @@ impl BrowserCore {
         self.session_id_pending = self.session.is_some() || !self.snapshots.is_empty();
         for snapshot in self.snapshots.values_mut() {
             snapshot.awaiting_resume = true;
+        }
+        for unshown in &mut self.unshown {
+            unshown.lost = true;
         }
     }
 
@@ -920,6 +941,7 @@ impl BrowserCore {
         }
         self.session = Some(first.session);
         self.session_id_pending = false;
+        self.adopt_unshown(&plans);
         self.plans = plans;
         self.last_sequence = first.sequence;
         self.rebase();
@@ -936,11 +958,9 @@ impl BrowserCore {
         let mut plans = self.plans.clone();
         self.install_plans(&mut plans, frame.plans)?;
         let mut replacement = PlanMap::new();
-        let mut returned = PlanMap::new();
+        let mut returned = vec![];
         for mut delta in frame.deltas {
-            for result in std::mem::take(&mut delta.session) {
-                returned.insert(result.event.clone(), result);
-            }
+            returned.append(&mut delta.session);
             let Some(snapshot) = self.snapshots.get(&delta.subscription) else {
                 return Err(Refusal::Missing);
             };
@@ -1076,19 +1096,28 @@ impl BrowserCore {
                     }
                     let replay = replay.map(|run| run.changes);
                     let event = &self.pending[index];
-                    if let Some(result) = returned
-                        .get(&settlement.id)
-                        .filter(|result| result.plan == event.plan)
-                    {
+                    let (plan, owner) = (event.plan, self.session_owner(event));
+                    let mut own = None;
+                    for result in returned.iter().filter(|r| r.event == settlement.id) {
+                        if result.called.is_none() || result.plan == plan && result.called == owner
+                        {
+                            own = Some(result);
+                        } else {
+                            // The handler called a verb of this instance.
+                            self.called_session(index, result.clone());
+                        }
+                    }
+                    if let Some(result) = own {
+                        let event = &self.pending[index];
                         let mut edits = match replay {
                             Some(edits) => edits,
                             None if unresolved => vec![],
                             None => event.edits.clone(),
                         };
                         self.replace_session(index, result, &mut edits);
-                        recovered.insert(settlement.id.clone(), edits);
+                        recovered.insert(settlement.id.clone(), (edits, true));
                     } else if let Some(edits) = replay {
-                        recovered.insert(settlement.id.clone(), edits);
+                        recovered.insert(settlement.id.clone(), (edits, false));
                     }
                     // A gesture can still name an earlier replay's provisional row.
                     for dependent in &self.pending {
@@ -1151,8 +1180,9 @@ impl BrowserCore {
                     }
                     self.session_local.retain(|state| !state.edits.is_empty());
                 }
-                if let Some(edits) = recovered.remove(&entry.id) {
-                    entry.edits = edits;
+                let mut returned = false;
+                if let Some((edits, own)) = recovered.remove(&entry.id) {
+                    (entry.edits, returned) = (edits, own);
                 } else {
                     for overlay in &mut self.session_local {
                         overlay.doubt(&entry);
@@ -1205,6 +1235,7 @@ impl BrowserCore {
                         instance: entry.instance,
                         plan: entry.plan,
                         edits,
+                        returned,
                         uncertain: Default::default(),
                     });
                 }
@@ -1278,10 +1309,11 @@ impl BrowserCore {
             advance(&mut self.watermarks, snapshot);
         }
         self.pending = pending;
-        self.plans = plans;
         for overlay in finalized {
             self.finalize(overlay);
         }
+        self.adopt_unshown(&plans);
+        self.plans = plans;
         for (old, new) in rekeys {
             for &subscription in self.snapshots.keys() {
                 // Child keys depend on their owning rows. Only standalone
@@ -1855,6 +1887,7 @@ impl BrowserCore {
                     fields: values,
                     ..Default::default()
                 },
+                spare_values: Default::default(),
             });
             self.session_local.push(SessionOverlay {
                 ordinal,
@@ -1862,6 +1895,7 @@ impl BrowserCore {
                 instance: request.instance,
                 plan,
                 edits,
+                returned: false,
                 uncertain: Default::default(),
             });
             refresh
@@ -1882,6 +1916,10 @@ impl BrowserCore {
                 &args,
                 &target,
             );
+            let running = remote.or(match &target {
+                Target::Handler(id, _) => Some(*id),
+                _ => None,
+            });
             // The event states these rows itself. No answer lists them.
             for row in lists.values().flatten() {
                 causes.remove(&row.id);
@@ -1902,6 +1940,26 @@ impl BrowserCore {
                 session_values.clone(),
                 &mut self.labels,
             )?;
+            let mut spare_values = SessionFields::new();
+            // A part can show a button for a handler of the page's plan.
+            let source = self.plans[&route.unwrap_or(plan)].verified();
+            if let Some(handler) = running
+                && self.called_values
+                && calls_member(source.executable(), handler)
+            {
+                let run = (remote, route) == (None, None);
+                let run = run.then(|| {
+                    evaluator.predict_handler(
+                        handler,
+                        args.clone(),
+                        ordinal,
+                        &mut self.labels,
+                        BUDGET,
+                    )
+                });
+                let run = run.and_then(Result::ok);
+                spare_values = self.called_fields(&request.space, &policy, run)?;
+            }
             let stated =
                 tab_lists::payload(verified.executable(), lists.clone(), &mut self.labels)?;
             if !preview {
@@ -1968,6 +2026,7 @@ impl BrowserCore {
                     fields: payload,
                     lists: stated,
                 },
+                spare_values,
             })
         };
         // Session-local edits have their own overlay, which every paint shows.
@@ -2270,6 +2329,13 @@ impl BrowserCore {
         Ok(policy)
     }
 
+    /// The world of the page that a subscription shows.
+    fn page_world(&mut self, id: u32) -> Result<World, Refusal> {
+        let policy = self.delivery_policy(id)?;
+        let request = self.snapshots[&id].request.clone();
+        self.world(&request, &policy)
+    }
+
     fn world(
         &mut self,
         request: &BrowserSubscription,
@@ -2372,19 +2438,25 @@ impl BrowserCore {
         let event = &self.pending[index];
         let policy = &self.snapshots[&event.subscription].policy;
         let plan = self.plans[&event.plan].verified();
-        let Ok(instance) = event.instance.as_slice().try_into() else {
+        let Some(owner) = self.session_owner(event) else {
             return;
-        };
-        let owner = if same_target(&self.snapshots[&event.subscription].request, event) {
-            instance
-        } else {
-            slots::child_owner(policy, event.plan, Id::from_bytes(instance))
         };
         let Ok(values) = result.restore(&plan, owner, policy.partition, &mut self.labels) else {
             return;
         };
         edits.retain(|edit| !SessionResult::replaces(&plan, edit, owner, policy.partition));
         edits.extend(values);
+    }
+
+    /// The instance whose session fields the handler of `event` writes.
+    fn session_owner(&self, event: &Pending) -> Option<[u8; 32]> {
+        let snapshot = &self.snapshots[&event.subscription];
+        let instance = event.instance.as_slice().try_into().ok()?;
+        Some(if same_target(&snapshot.request, event) {
+            instance
+        } else {
+            slots::child_owner(&snapshot.policy, event.plan, Id::from_bytes(instance))
+        })
     }
 
     // A finalized session owns current row state, independent of pending capacity.

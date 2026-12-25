@@ -1,5 +1,6 @@
 //! A view in one space calls a verb of an instance in another space.
 
+use super::instance_bindings::{instance, pattern};
 use super::*;
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_identity::Covered;
@@ -1391,6 +1392,115 @@ async fn a_call_does_not_bring_the_label_of_a_text_that_the_board_withholds() {
     assert!(labeled, "{shown:?}");
     let withheld = recorded(&spaces);
     assert!(withheld.is_none_or(|clauses| clauses.is_empty()));
+}
+
+/// The composer clears its draft with each call. Another instance in the tab can
+/// call its verbs too, and its argument is data of the view's space.
+fn composing(exports: &str) -> String {
+    drafting()
+        .replace(r#"s.note="Sent";"#, r#"s.draft=0; s.note="Sent";"#)
+        .replace(
+            "const reset =",
+            "const edit = handler<{by:number},State>(({by},s)=>{s.draft=by;});
+            const reset =",
+        )
+        .replace("send:send(s),", exports)
+        .replace(
+            "<p>{s.note}</p>",
+            "<p>{s.note}</p><button onClick={()=>edit(s)({by:3})}>Edit</button>",
+        )
+}
+
+#[tokio::test]
+async fn an_exported_verb_can_send_a_draft_and_clear_it() {
+    for (exports, class) in [
+        ("send:send(s),", None),
+        ("send:send(s),edit:edit(s),", Some(ReasonClass::Policy)),
+    ] {
+        let mut spaces = Spaces::new(&composing(exports)).await;
+        let mut page = spaces.page(2).await;
+        for draft in [4.0, 5.0] {
+            let press = spaces.submit(&page, "send", draft);
+            let called = reply(&mut page, press).await;
+            assert_eq!(refused(&called), class, "{exports}: {draft}: {called:?}");
+        }
+        spaces.count(if class.is_none() { 9.0 } else { 0.0 }).await;
+        spaces.stop().await;
+    }
+}
+
+/// So what such a verb stores together with its call comes from a page of the
+/// view itself, and never from the instance that called it.
+#[tokio::test]
+async fn a_verb_that_another_instance_calls_cannot_make_a_call() {
+    let caller = r#"
+import {pattern,handler,type PatternState,type InstanceRef,type Verb} from "@commonfabric/pattern-language";
+type Composer = InstanceRef<{send:Verb<void>;edit:Verb<{by:number}>}>;
+type State = {composer:Composer};
+const ask = handler<void,State>((_,{composer})=>{composer.send();});
+const fill = handler<void,State>((_,{composer})=>{composer.edit({by:3});});
+export const Page = pattern((s:PatternState<State>)=>({ask:ask(s),fill:fill(s)}));
+"#;
+    let mut spaces = Spaces::new(&composing("send:send(s),edit:edit(s),")).await;
+    spaces.restart(Spaces::open_view).await;
+    let lock = pattern(&mut spaces.owner, spaces.view_home, caller, 200).await;
+    let bound = [("composer", Value::Ref(spaces.view.1))];
+    let caller = instance(&mut spaces.owner, spaces.view_home, &lock, 201, &bound).await;
+    let shape = described(&mut spaces.tab, caller).await;
+    for (name, class) in [("fill", None), ("ask", Some(ReasonClass::Policy))] {
+        let verb = export(&shape, name).id;
+        let event = spaces.event(caller, shape.plan_hash, verb, BTreeMap::new());
+        let called = reply(&mut spaces.tab, event).await;
+        assert_eq!(refused(&called), class, "{name}: {called:?}");
+    }
+    // The same verb commits if the person calls it directly.
+    let called = spaces.verb("send", []).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    spaces.stop().await;
+}
+
+/// The page rule lets the composer clear its draft with the call because no other
+/// instance can start that call. If one could, its choice would decide what the
+/// tab keeps, and the draft could carry it into the board's space.
+#[tokio::test]
+async fn a_call_from_another_instance_sends_no_draft_and_clears_none() {
+    use super::gesture::{Harness, click};
+    let caller = r#"
+import {pattern,handler,type PatternState,type InstanceRef,type Verb,UI}
+    from "@commonfabric/pattern-language";
+type State = {composer:InstanceRef<{send:Verb<void>}>};
+const ask = handler<void,State>((_,{composer})=>{composer.send();});
+export const Page = pattern((s:PatternState<State>)=>({
+    [UI]:<button onClick={ask(s)}>Ask</button>
+}));
+"#;
+    let composer = composing("send:send(s),").replace("<p>{s.note}</p>", "<b>{s.draft}</b>");
+    let mut spaces = Spaces::new(&composer).await;
+    spaces.restart(Spaces::open_view).await;
+    let lock = pattern(&mut spaces.owner, spaces.view_home, caller, 200).await;
+    let bound = [("composer", Value::Ref(spaces.view.1))];
+    let caller = instance(&mut spaces.owner, spaces.view_home, &lock, 201, &bound).await;
+    let page = lock.views.active["entry#Page.[UI]"];
+    let view = spaces.view_lock.views.active["entry#View.[UI]"];
+    let addr = spaces.server.as_ref().unwrap().addr;
+    let mut tab = Harness::visit(addr, &[(spaces.view, view, 2)]).await;
+    let draft = |tab: &Harness| tab.view(0).one("b").text.clone();
+
+    tab.fire(0, click("Edit")).await;
+    assert_eq!(draft(&tab), "3");
+    tab.turn(0, caller, page).await;
+    let asked = tab.fire(0, click("Ask")).await.outcome.unwrap();
+    assert_eq!(refused(&asked), Some(ReasonClass::Policy), "{asked:?}");
+    spaces.count(0.0).await;
+    tab.turn(0, spaces.view, view).await;
+    assert_eq!(draft(&tab), "3");
+
+    // The person can still send that draft from the composer itself.
+    let sent = tab.fire(0, click("Send")).await.outcome.unwrap();
+    assert_eq!(refused(&sent), None, "{sent:?}");
+    spaces.count(3.0).await;
+    assert_eq!(draft(&tab), "0");
+    spaces.stop().await;
 }
 
 /// A board with a field that only the person who wrote it can read.

@@ -1,6 +1,7 @@
 //! Resolves occurrence fields under the authenticated reader's partition.
 
 use super::*;
+use crate::directory::application::Controls;
 use commonfabric_core_ir::identity::SiteId;
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_store::instances::{Labeled, StateKey};
@@ -8,31 +9,84 @@ use std::sync::Mutex;
 
 type Key = ([u8; 32], [u8; 32], PlanHash, [u8; 32], FieldUse);
 pub(crate) type SessionColumns = BTreeMap<Key, Labeled>;
-type Connection = Arc<Mutex<SessionColumns>>;
+type Connection = Arc<Mutex<SessionValues>>;
+
+/// What the server holds for one session of the values that no store holds.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct SessionValues {
+    /// Fields that a row of the space has once for each session.
+    pub columns: SessionColumns,
+    /// Session fields that the browser does not write itself: those of an
+    /// instance that the server draws inside a page, or that a page calls.
+    pub fields: BTreeMap<Mount, Controls>,
+}
+
+/// The space, the instance and the plan that declares the fields.
+pub(crate) type Mount = ([u8; 32], [u8; 32], PlanHash);
+
+impl SessionValues {
+    fn is_empty(&self) -> bool {
+        self.columns.is_empty() && self.fields.is_empty()
+    }
+
+    /// Later values replace earlier ones, field by field.
+    fn extend(&mut self, later: Self) {
+        self.columns.extend(later.columns);
+        for (mount, fields) in later.fields {
+            self.fields.entry(mount).or_default().extend(fields);
+        }
+    }
+
+    fn spaces(&self) -> BTreeSet<[u8; 32]> {
+        let columns = self.columns.keys().map(|key| key.0);
+        columns
+            .chain(self.fields.keys().map(|mount| mount.0))
+            .collect()
+    }
+
+    fn bytes(&self) -> usize {
+        let columns = self
+            .columns
+            .values()
+            .map(|v| size_of::<Key>() + size_of::<u32>() + v.value.decoded_bytes());
+        let fields = self.fields.values().map(|fields| {
+            fields.values().fold(size_of::<Mount>(), |bytes, field| {
+                bytes
+                    .saturating_add(size_of::<FieldUse>() + size_of::<views::Field>())
+                    .saturating_add(field.value.as_ref().map_or(0, Stored::decoded_bytes))
+                    .saturating_add(field.labels.iter().map(label_bytes).sum())
+                    .saturating_add(field.references.len() * size_of::<[u8; 36]>())
+            })
+        });
+        columns.chain(fields).fold(0, usize::saturating_add)
+    }
+}
+
+/// A charge for the clauses and atoms of a label, whatever they hold.
+fn label_bytes(label: &commonfabric_core_kernel::Label) -> usize {
+    let atoms = label.confidentiality.iter().map(|c| 1 + c.len());
+    (1 + atoms.sum::<usize>() + label.integrity.len()) * size_of::<commonfabric_core_kernel::Atom>()
+}
 
 /// Charge keys, class IDs and decoded values across all spaces on a socket.
 const SESSION_BYTES: usize = 1024 * 1024;
 
 pub(crate) fn fits<'a>(
-    columns: &Connection,
-    writes: impl IntoIterator<Item = &'a SessionColumns>,
+    connection: &Connection,
+    writes: impl IntoIterator<Item = &'a SessionValues>,
 ) -> bool {
-    let changes = writes.into_iter().flatten().collect::<BTreeMap<_, _>>();
-    if changes.is_empty() {
+    let mut writes = writes.into_iter().filter(|w| !w.is_empty()).peekable();
+    if writes.peek().is_none() {
         return true;
     }
-    let current = columns.lock().expect("session columns");
-    let values = current
-        .iter()
-        .filter(|(key, _)| !changes.contains_key(key))
-        .map(|(_, v)| v)
-        .chain(changes.values().copied());
-    values.fold(0usize, |bytes, value| {
-        bytes.saturating_add(size_of::<Key>() + size_of::<u32>() + value.value.decoded_bytes())
-    }) <= SESSION_BYTES
+    let mut values = connection.lock().expect("session values").clone();
+    for write in writes {
+        values.extend(write.clone());
+    }
+    values.bytes() <= SESSION_BYTES
 }
 
-type Connections = Vec<std::sync::Weak<Mutex<SessionColumns>>>;
+type Connections = Vec<std::sync::Weak<Mutex<SessionValues>>>;
 
 /// An exported call can retain values without a subscription. Keep a weak
 /// index per space so owner deletion reaches those sessions after parking.
@@ -40,18 +94,16 @@ type Connections = Vec<std::sync::Weak<Mutex<SessionColumns>>>;
 pub(crate) struct Sessions(Mutex<BTreeMap<[u8; 32], Connections>>);
 
 impl Sessions {
-    pub(crate) fn install(&self, connection: &Connection, values: SessionColumns) {
-        let Some((key, _)) = values.first_key_value() else {
-            return;
-        };
-        let space = key.0;
+    pub(crate) fn install(&self, connection: &Connection, values: SessionValues) {
         let mut sessions = self.0.lock().expect("column sessions");
-        let entries = sessions.entry(space).or_default();
         let handle = Arc::downgrade(connection);
-        if !entries.iter().any(|entry| entry.ptr_eq(&handle)) {
-            entries.push(handle);
+        for space in values.spaces() {
+            let entries = sessions.entry(space).or_default();
+            if !entries.iter().any(|entry| entry.ptr_eq(&handle)) {
+                entries.push(handle.clone());
+            }
         }
-        connection.lock().expect("session columns").extend(values);
+        connection.lock().expect("session values").extend(values);
     }
 
     pub(crate) fn tracks(&self, space: [u8; 32]) -> bool {
@@ -68,7 +120,9 @@ impl Sessions {
             });
     }
 
-    fn prune(&self, space: [u8; 32], remove: impl Fn(&Key) -> bool) {
+    /// Forgets the values of `space` for the instances and the rows that
+    /// `remove` selects. A session field has no row.
+    fn prune(&self, space: [u8; 32], remove: impl Fn(&[u8; 32], Option<&[u8; 32]>) -> bool) {
         let mut sessions = self.0.lock().expect("column sessions");
         let Some(entries) = sessions.get_mut(&space) else {
             return;
@@ -77,9 +131,14 @@ impl Sessions {
             let Some(connection) = entry.upgrade() else {
                 return false;
             };
-            let mut columns = connection.lock().expect("session columns");
-            columns.retain(|key, _| key.0 != space || !remove(key));
-            columns.keys().any(|key| key.0 == space)
+            let mut values = connection.lock().expect("session values");
+            values
+                .columns
+                .retain(|key, _| key.0 != space || !remove(&key.1, Some(&key.3)));
+            values
+                .fields
+                .retain(|mount, _| mount.0 != space || !remove(&mount.1, None));
+            values.spaces().contains(&space)
         });
         if entries.is_empty() {
             sessions.remove(&space);
@@ -87,16 +146,18 @@ impl Sessions {
     }
 
     pub(crate) fn remove_space(&self, space: [u8; 32]) {
-        self.prune(space, |_| true);
+        self.prune(space, |_, _| true);
     }
 
     pub(crate) fn remove_instance(&self, space: [u8; 32], instance: [u8; 32]) {
-        self.prune(space, |key| key.1 == instance);
+        self.prune(space, |owner, _| *owner == instance);
     }
 
     pub(crate) fn removed(&self, space: [u8; 32], report: &BatchReport) {
         if !report.removed.is_empty() {
-            self.prune(space, |key| report.removed.contains(&key.3));
+            self.prune(space, |_, row| {
+                row.is_some_and(|row| report.removed.contains(row))
+            });
         }
     }
 }
@@ -249,7 +310,161 @@ impl From<PrincipalId> for Viewer<'_, '_> {
     }
 }
 
+/// Session fields of other instances, which an event brings for the verbs that
+/// its handler calls.
+pub(crate) type Carried = client::SessionFields;
+
+/// What an event says about the session fields of one instance.
+#[derive(Default)]
+pub(crate) struct Supplied {
+    /// The fields whose values the event brings.
+    pub fields: BTreeSet<(commonfabric_core_exec::RowKey, FieldId)>,
+    /// The fields whose values the browser holds and may not send.
+    pub withheld: BTreeSet<(commonfabric_core_exec::RowKey, FieldId)>,
+}
+
+impl Supplied {
+    pub fn extend(&mut self, other: Self) {
+        self.fields.extend(other.fields);
+        self.withheld.extend(other.withheld);
+    }
+
+    /// Whether `run` read something of the tab that only the browser knows. `held`
+    /// says that the browser holds the session fields and lists of the instance.
+    /// An event brings none of its lists. It names the fields that the tab has
+    /// changed if the session is `named`.
+    pub fn lacks(
+        &self,
+        plan: &ExecutablePlan,
+        run: &commonfabric_core_exec::runtime::Run,
+        held: bool,
+        named: bool,
+    ) -> bool {
+        let reads = &run.observations;
+        let ranges = reads.ranges.iter().map(|range| &range.relation);
+        let mut lists = reads.scans.iter().chain(ranges);
+        reads.fields.keys().any(|key| {
+            plan.relations[&key.0.relation].scope == Scope::PerSession
+                && !self.fields.contains(key)
+                && (held && !named || self.withheld.contains(key))
+        }) || held
+            && lists.any(|id| {
+                let relation = &plan.relations[id];
+                relation.scope == Scope::PerSession && !relation.presence()
+            })
+    }
+}
+
+/// Puts those of one instance into its world and names them. `source` is the
+/// dictionary of their labels, if it is not `labels`. Returns nothing if the
+/// plan does not admit one of them.
+pub(crate) fn carry(
+    carried: &Carried,
+    source: Option<&commonfabric_core_kernel::LabelDictionary>,
+    plan: &ExecutablePlan,
+    policy: &BrowserPolicy,
+    world: &mut commonfabric_core_exec::World,
+    labels: &mut commonfabric_core_kernel::LabelDictionary,
+) -> Option<Supplied> {
+    let mut supplied = Supplied::default();
+    for ((key, field), value) in carried {
+        if *key != client::session_key(policy.instance, key.relation, policy.partition) {
+            continue;
+        }
+        let relation = plan.relations.get(&key.relation)?;
+        let ty = &relation.fields.get(field)?.ty;
+        if relation.scope != Scope::PerSession || relation.presence() {
+            return None;
+        }
+        if matches!(*value.value, Value::Reason(_)) {
+            supplied.withheld.insert((key.clone(), *field));
+            continue;
+        }
+        if !crate::resolve::valid_principals(value) || !client::valid_input(plan, ty, value) {
+            return None;
+        }
+        if let Some(row) = world.rows.get_mut(key) {
+            let value = match source {
+                Some(source) => {
+                    commonfabric_core_exec::across::transfer(value, source, labels).ok()?
+                }
+                None => value.clone(),
+            };
+            row.fields.insert(*field, value);
+        }
+        supplied.fields.insert((key.clone(), *field));
+    }
+    Some(supplied)
+}
+
 impl BrowserBindings {
+    /// Whether the browser of this session holds the session fields of the
+    /// instance: it has a page of it, or draws it as a member of a page. It
+    /// holds none of a member that the server draws.
+    pub(crate) fn browser_holds(&self, id: SessionId, instance: [u8; 32], plan: PlanHash) -> bool {
+        self.peers.get(&id).is_some_and(|peer| {
+            peer.demand.values().any(|d| {
+                d.subscription.instance == instance && d.subscription.plan == plan
+                    || !d.project_children
+                        && d.applied.get(&Id::from_bytes(instance)) == Some(&plan)
+            })
+        })
+    }
+
+    /// The session fields that the server holds for an instance which this
+    /// session shows inside a page or calls, after the earlier events of the
+    /// batch that `overlay` is part of.
+    pub(super) fn session_fields(
+        &self,
+        id: SessionId,
+        (instance, plan): ([u8; 32], PlanHash),
+        overlay: Option<&OverlayView>,
+    ) -> Option<Controls> {
+        let mount = (self.roots.space, instance, plan);
+        let connection = self.directory_links.get(&id)?.columns()?;
+        let mut fields = connection
+            .lock()
+            .expect("session values")
+            .fields
+            .get(&mount)
+            .cloned();
+        if let Some(view) = overlay {
+            let staged = self.columns.0.lock().expect("pending columns");
+            for (&(session, ingress), values) in staged.iter() {
+                if session == id
+                    && view.applied(ingress)
+                    && let Some(later) = values.fields.get(&mount)
+                {
+                    fields.get_or_insert_default().extend(later.clone());
+                }
+            }
+        }
+        fields
+    }
+
+    /// Puts the fields that the server holds into the world of the instance.
+    pub(super) fn show_fields(
+        &self,
+        id: SessionId,
+        plan: &commonfabric_core_exec::VerifiedPlan,
+        policy: &BrowserPolicy,
+        overlay: Option<&OverlayView>,
+        world: &mut commonfabric_core_exec::World,
+        labels: &mut commonfabric_core_kernel::LabelDictionary,
+    ) -> HostResult<()> {
+        let mount = (policy.instance, plan.hash());
+        let fields = self.session_fields(id, mount, overlay);
+        for (slot, field) in fields.unwrap_or_default() {
+            let key = client::session_key(policy.instance, slot.relation, policy.partition);
+            if let Some(row) = world.rows.get_mut(&key) {
+                let ty = &plan.relations[&slot.relation].fields[&slot.field].ty;
+                let value = checked(field.restore(plan, ty, labels))?;
+                row.fields.insert(slot.field, value);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn viewer<'a, 'store>(
         &'a self,
         actor: ActingSession,
@@ -305,7 +520,7 @@ impl Viewer<'_, '_> {
             .directory_links
             .get(&id)
             .and_then(|peer| peer.columns());
-        let session = columns.as_ref().map(|c| c.lock().expect("session columns"));
+        let session = columns.as_ref().map(|c| c.lock().expect("session values"));
         let staged = host.columns.0.lock().expect("pending columns");
         for (field, scope) in &plan.interface.field_scopes {
             let site = flag_key(plan, field);
@@ -330,13 +545,13 @@ impl Viewer<'_, '_> {
                                 .rev()
                                 .find_map(|(&(session, ingress), changes)| {
                                     if session == id && view.applied(ingress) {
-                                        changes.get(&key)
+                                        changes.columns.get(&key)
                                     } else {
                                         None
                                     }
                                 })
                         })
-                        .or_else(|| session.as_ref()?.get(&key)),
+                        .or_else(|| session.as_ref()?.columns.get(&key)),
                     Scope::PerSpace => None,
                 };
                 if let Some(v) = value {
@@ -351,7 +566,7 @@ impl Viewer<'_, '_> {
 
 /// A declined gesture or discarded WAL suffix leaves session fields untouched.
 #[derive(Default)]
-pub(super) struct Pending(Mutex<BTreeMap<(SessionId, u64), SessionColumns>>);
+pub(super) struct Pending(Mutex<BTreeMap<(SessionId, u64), SessionValues>>);
 
 impl Pending {
     pub fn clear(&mut self) {
@@ -364,7 +579,18 @@ impl Pending {
             .expect("pending columns")
             .entry((actor, ingress))
             .or_default()
+            .columns
             .insert(key, value);
+    }
+
+    /// Stages the session fields of an instance that no browser writes.
+    pub fn stage_fields(&self, actor: SessionId, ingress: u64, mount: Mount, fields: Controls) {
+        let values = SessionValues {
+            fields: [(mount, fields)].into(),
+            ..Default::default()
+        };
+        let mut pending = self.0.lock().expect("pending columns");
+        pending.entry((actor, ingress)).or_default().extend(values);
     }
 
     pub fn fits(

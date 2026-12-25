@@ -985,8 +985,8 @@ The result holds the whole visible page, with its menus and footers. Choose the
 part you need afterwards, for example from the first heading on. Convert the
 text in the handler that receives it and store the result. The browser does not
 have the function, so a view cannot call it, and the result appears when the
-server has run the handler. Such a handler cannot change `PerSession` state,
-which only the browser has: clear a draft in another handler. One handler run
+server has run the handler. The compiler refuses such a handler if it writes
+`PerSession` state: clear a draft in another handler. One handler run
 can store about 450,000 bytes of Markdown, which is far more than an ordinary
 page has. LANG-144 lists what is kept.
 
@@ -1210,6 +1210,12 @@ send `null` yet.
 | `PerUser<T>` | Personal settings or notes that follow a person across tabs and sessions. |
 | `PerSession<T>` | A draft or selection local to one tab. It lasts until the page closes or reloads, also when the connection is lost. After a lost connection, a confidential value or a selected row can start with its default again, and so can what the server computes from a value in an embedded pattern. |
 | `Presence<T>` | A transient publication such as a cursor. Read live entries with `present(field)` and clear your own by assigning `undefined`. |
+
+An action of another pattern in the same space runs in the tab that calls it. If
+a button calls `s.board.finish()` and `finish` writes a `PerSession` field of
+the board, the board shows the new value in that tab, and every other tab keeps
+its own. A call into another space, or without a tab, such as one from a rule or
+from `cf call`, reads the default and leaves no value.
 
 `PerUser` and `PerSession` do not make a value private. A value keeps the
 readers that it has. If a handler copies text that every member of the space may
@@ -1491,10 +1497,12 @@ page. Give the instance a page of its own, and link to it, so that people can
 edit the text there. Other fields, such as a `cf-input`, can be changed in place.
 
 **Browser limitation for tab fields in a shown instance.**
-The `PerSession` fields of an instance do not work where a page shows it from a
-stored reference. If a person types a draft there, the text does not appear, and
-the instance's handlers do not save it. Keep the draft in a `PerUser` field if
-other pages show the instance.
+Where a page shows an instance from a stored reference, a handler of the
+instance that only writes `PerSession` fields does nothing. If a person types a
+draft there, the text does not appear, and the instance's other handlers do not
+save it. Keep the draft in a `PerUser` field if other pages show the instance.
+A handler that also writes a stored field works, and the page shows what it
+leaves in a `PerSession` field.
 
 **Browser limitation for wishes in a part.**
 A part that a page applies can declare a

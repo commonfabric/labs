@@ -423,6 +423,7 @@ impl Read<'_> {
             links: _,
             leaves: _,
             waiting: _,
+            members_changed: _,
         } = demand;
         let Read {
             roots,

@@ -1,6 +1,7 @@
 //! Delivers verified member calls inside the originating event’s overlay.
 
 use super::*;
+use crate::directory::application::Controls;
 use commonfabric_core_exec::{
     Reference, VerifiedPlan,
     across::transfer,
@@ -583,17 +584,29 @@ fn sends(
 
 impl Transaction<'_, '_> {
     /// Runs the member calls of `run`, and those that they cause. Returns the
-    /// disposition of an event that it refuses because a called verb needs an
-    /// owner or a reviewed press, or for a file of another space.
+    /// session fields that they wrote, or the disposition of an event that it
+    /// refuses because a called verb needs an owner or a reviewed press, or for a
+    /// file of another space.
+    ///
+    /// A call runs in the session of its caller. It reads the session fields
+    /// that the server holds for the member, under those in `carried`, which
+    /// the browser holds. `supplied` names the fields that the instance of the
+    /// event already has, and `own` holds those that its handler wrote. What a
+    /// call writes to such a field belongs to the tab. The result has it for each
+    /// instance, and no row of the store does (CLIENT-54).
+    #[allow(clippy::too_many_arguments)]
     pub fn deliver(
         &self,
         worlds: &mut Worlds,
         root: PlanHash,
         parent: Participant,
         run: Run,
+        own: Result<Controls, commonfabric_core_exec::Refusal>,
+        mut supplied: columns::Supplied,
+        carried: &columns::Carried,
         budget: u64,
         result: &mut EventOverlay,
-    ) -> HostResult<Option<Disposition>> {
+    ) -> HostResult<Result<Vec<SessionFields>, Disposition>> {
         let host = self.host;
         let actor = self.request.session;
         let root = (self.request.target.instance, root);
@@ -602,6 +615,8 @@ impl Transaction<'_, '_> {
             .checked_sub(run.fuel_used)
             .ok_or("Member fuel exhausted")?;
         let mut pending = VecDeque::from_iter(sends(root, run));
+        let mut own = Some(own);
+        let mut written = BTreeMap::<_, Controls>::new();
         while let Some((hash, entry)) = pending.pop_front() {
             let reader = host.assets.entries[&hash.1].installed.verified();
             let Change::SendMember(target, interface, _, _) = &entry.change else {
@@ -631,9 +646,7 @@ impl Transaction<'_, '_> {
                 actor,
                 self.request.admitted_at_ms(),
             )?;
-            if let std::collections::btree_map::Entry::Vacant(slot) =
-                participants.entry(destination)
-            {
+            if !participants.contains_key(&destination) {
                 let projection = &mut *worlds.project(
                     &provider,
                     host.viewer(
@@ -646,10 +659,32 @@ impl Transaction<'_, '_> {
                     host.root.as_ref().ok_or("Missing image")?,
                     Some(self.overlay),
                 )?;
-                slot.insert(Participant {
-                    projection: std::mem::take(projection),
+                let mut projection = std::mem::take(projection);
+                host.show_fields(
+                    actor.id,
+                    &provider,
+                    &policy,
+                    Some(self.overlay),
+                    &mut projection.world,
+                    &mut projection.dictionary,
+                )?;
+                let source = &participants[&root].projection.dictionary;
+                let Some(brought) = columns::carry(
+                    carried,
+                    Some(source),
+                    definition,
+                    &policy,
+                    &mut projection.world,
+                    &mut projection.dictionary,
+                ) else {
+                    return Ok(Err(refused(ReasonClass::Invalid)));
+                };
+                supplied.extend(brought);
+                let participant = Participant {
+                    projection,
                     edits: Edits::default(),
-                });
+                };
+                participants.insert(destination, participant);
             }
             let source = &mut participants.get_mut(&hash).unwrap().projection.dictionary;
             let (handler, argument) = checked(
@@ -659,11 +694,11 @@ impl Transaction<'_, '_> {
             if definition.interface.owner_handlers.contains(&handler) && person != Some(Role::Owner)
             {
                 let class = ReasonClass::missing_role(person, Role::Owner);
-                return Ok(Some(refused(class)));
+                return Ok(Err(refused(class)));
             }
             let verb = definition.handlers[&handler].exported_verb;
             if verb.is_some_and(|verb| host.reviewed.contains(&(plan, verb))) {
-                return Ok(Some(refused(ReasonClass::Evidence)));
+                return Ok(Err(refused(ReasonClass::Evidence)));
             }
             let mut target = participants.remove(&destination).unwrap();
             let projection = &mut target.projection;
@@ -678,7 +713,7 @@ impl Transaction<'_, '_> {
                 ))?
             };
             let (mut session, display) =
-                checked(policy.session(&browser(&host.connections, actor), 0, dictionary))?;
+                checked(policy.session(&host.browser(actor), 0, dictionary))?;
             if let Some(directory) = &host.installations[&policy.instance].selection.directory {
                 session.bind_owner(subject(directory.creator).as_str().into());
             }
@@ -713,37 +748,81 @@ impl Transaction<'_, '_> {
             fuel = fuel
                 .checked_sub(next.fuel_used.max(1))
                 .ok_or("Member fuel exhausted")?;
-            if !client::tab_lists::knew_reads(definition, &next, &Default::default())
-                || next.changes.iter().any(|entry| match &entry.change {
-                    Change::Set(k, ..)
-                    | Change::Remove(k)
-                    | Change::Create(k, _)
-                    | Change::MoveAfter(k, _) => {
-                        definition.relations[&k.relation].scope == Scope::PerSession
-                    }
-                    _ => false,
-                })
-            {
-                return Err("Unbound provider session".into());
+            // An event names each field that the tab has changed, unless the
+            // browser is of an earlier build.
+            let sessions = &host.roots.sessions;
+            let named = sessions.get(&actor.id).is_some_and(|s| s.called_values);
+            let held = host.browser_holds(actor.id, destination.0, plan);
+            if supplied.lacks(definition, &next, held, named) {
+                return Ok(Err(refused(ReasonClass::Unavailable)));
             }
+            if client::tab_lists::leaves_row(definition, &next) {
+                return Ok(Err(refused(ReasonClass::Invalid)));
+            }
+            let written_fields = next.changes.iter().filter_map(|entry| match &entry.change {
+                Change::Set(key, field, _) => Some((key.clone(), *field)),
+                _ => None,
+            });
+            supplied.fields.extend(written_fields);
             let space = &host.roots.space;
             if let Some(disposition) =
                 next.refuse_foreign_files(space, definition, &display, dictionary)
             {
-                return Ok(Some(disposition));
+                return Ok(Err(disposition));
             }
+            // The values of an instance are those that all its runs left. For
+            // the caller they start with what its own handler wrote.
+            let earlier = match own.take_if(|_| destination == root) {
+                Some(own) => checked(own)?,
+                None => written.remove(&destination).unwrap_or_default(),
+            };
+            let fields = checked(client::called_writes(
+                definition,
+                &next,
+                destination.0,
+                policy.partition,
+                dictionary,
+                earlier,
+            ))?;
+            written.insert(destination, fields);
             target.edits.apply(world, policy.partition, &next, None)?;
             participants.insert(destination, target);
             pending.extend(sends(destination, next));
         }
+        let fields = written
+            .into_iter()
+            .map(|((instance, plan), fields)| {
+                let projection = &participants[&(instance, plan)].projection;
+                let returned = client::returned_fields(
+                    &projection.world,
+                    fields.clone(),
+                    &projection.dictionary,
+                );
+                SessionFields {
+                    instance,
+                    plan,
+                    fields,
+                    returned,
+                }
+            })
+            .collect();
         for ((_, hash), participant) in participants {
             let plan = host.assets.entries[&hash].installed.verified();
             participant
                 .edits
                 .persist(self, plan.executable(), &participant.projection, result)?;
         }
-        Ok(None)
+        Ok(Ok(fields))
     }
+}
+
+/// The session fields that one event wrote for one instance.
+pub(super) struct SessionFields {
+    pub instance: [u8; 32],
+    pub plan: PlanHash,
+    pub fields: Controls,
+    /// What a browser that draws the instance may hold.
+    pub returned: Option<Vec<(FieldUse, views::Field)>>,
 }
 
 #[cfg(test)]
@@ -911,9 +990,8 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
                     target = Some(collaborative::field(plan, address));
                     assert_eq!(world.text[address].version(), event.ingress - 1);
                     let dictionary = &mut projection.dictionary;
-                    let (session, viewer) = policy
-                        .session(&browser(&host.connections, actor), 0, dictionary)
-                        .unwrap();
+                    let (session, viewer) =
+                        policy.session(&host.browser(actor), 0, dictionary).unwrap();
                     let bindings = Default::default();
                     let authority = Default::default();
                     let evaluator = Evaluator::new(
@@ -1047,7 +1125,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
             assets: &host.assets,
             root: reopened.sequenced(),
             actor,
-            session: &browser(&host.connections, actor),
+            session: &host.browser(actor),
             labels: &labels,
             policy: &policy,
             identity: host.identity.as_ref().unwrap(),

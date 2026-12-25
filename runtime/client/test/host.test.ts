@@ -292,6 +292,7 @@ function fixture(
   const entries: CoreEntry[] = [];
   const deliveries: KnownServerMessage[] = [];
   const modes: string[] = [];
+  const calledValues: boolean[] = [];
   const times: { entry: string; now: number }[] = [];
   const targets: UnsubscribeTarget[] = [];
   const notices: unknown[] = [];
@@ -421,6 +422,12 @@ function fixture(
 
   const core: CoreBridge = {
     deliver(bytes) {
+      if (readEnvelope(bytes).kind === 0x48) {
+        calledValues.push(readEnvelope(bytes).body[0] === 1);
+        const writer = new FrameWriter();
+        writer.u8(0);
+        return writer.finish();
+      }
       if (readEnvelope(bytes).kind === 0x47) {
         const writer = new FrameWriter();
         writer.u8(0);
@@ -596,6 +603,7 @@ function fixture(
     deliveries,
     resumed,
     modes,
+    calledValues,
     targets,
     notices,
     loading,
@@ -2057,6 +2065,39 @@ describe("host", () => {
       expect(f.modes.at(-1)).toBe("live");
       f.transport.receive({ ...frame(4n, [], [delta]), identifiers });
       expect(f.modes.at(-1)).toBe("mountReuse");
+    });
+
+    it("tells the core on each connection whether the server reads the values of called instances", () => {
+      const f = fixture();
+      const welcome = (offers: ("base" | "called-values")[]) => ({
+        kind: "welcome" as const,
+        offers,
+        principal: "viewer",
+        expires: 1000n,
+        renewalNonce: empty,
+        retryWindowMs: 100n,
+        limits: { message: 100000, window: 100, eventsPerSecond: 10 },
+        token: empty,
+        serverSignature: empty,
+      });
+      const reconnect = (offers: ("base" | "called-values")[]) => {
+        f.transport.setConnected(false);
+        f.transport.welcome = welcome(offers);
+        f.transport.setConnected(true);
+        f.transport.receive(first(f.transport.subscriptions().at(-1)!, 1n));
+      };
+
+      f.show();
+      // A new core expects no offer.
+      expect(f.calledValues).toEqual([]);
+      reconnect(["base", "called-values"]);
+      expect(f.calledValues).toEqual([true]);
+      reconnect(["base", "called-values"]);
+      expect(f.calledValues).toEqual([true]);
+      // An earlier server can follow a later one.
+      reconnect(["base"]);
+      expect(f.calledValues).toEqual([true, false]);
+      expect(f.errors).toEqual([]);
     });
 
     it("delivers an unsolicited First without a mount reuse tag", () => {

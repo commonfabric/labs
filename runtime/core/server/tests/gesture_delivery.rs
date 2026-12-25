@@ -29,7 +29,9 @@ mod tab_lists;
 use commonfabric_core_abi::event_arguments;
 use commonfabric_core_compiler::CompiledPlan;
 use commonfabric_core_exec::{Reference, Value};
-use commonfabric_core_ir::plan::{RuleTrigger, decode_executable};
+use commonfabric_core_ir::plan::{
+    RuleTrigger, decode_executable, encode_executable, executable_hash,
+};
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_server::protocol::{Outcome, Reason, ReasonClass};
 use commonfabric_core_store::members::Role;
@@ -4981,6 +4983,356 @@ export const App = pattern((s: PatternState<State>) => ({ content: s.content, re
     }
 }
 
+/// CLIENT-53 and CLIENT-54: the page draws its members in the browser. A button
+/// of the page calls a verb of one, which reads and writes a value per tab.
+#[tokio::test]
+async fn a_verb_of_a_member_uses_the_values_of_the_calling_tab() {
+    let source = MEMBERS
+        .replace("type PerUser,", "type PerUser, type PerSession,")
+        .replace(
+            "interface Pin { pinned: Default<boolean, false> }",
+            r#"interface Pin { pinned: Default<boolean, false>; copied: Default<string, "">; mark: PerSession<Default<string, "none">> }
+const local = handler<void, Pin>((_, s) => { s.mark = "local"; });"#,
+        )
+        .replace(
+            "s.pinned = !s.pinned;",
+            r#"s.pinned = !s.pinned; s.copied = s.mark; s.mark = "called";"#,
+        )
+        .replace(
+            r#"<strong>{s.pinned ? "Pinned" : "Note"}</strong>"#,
+            r#"<div><strong>{s.pinned ? "Pinned" : "Free"}</strong><em>{s.mark}</em><code>{s.copied}</code>
+              <button type="button" onClick={local(s)}>Local</button>
+              <button type="button" onClick={toggle(s)}>Own</button></div>"#,
+        );
+    let mut app = Harness::members(compile(&source), &[1, 2], None).await;
+    let alone = app.watch_provider("Note", 1).await;
+    let show = |app: &Harness, tab: usize| {
+        let view = app.view(tab);
+        let get = |tag| view.all(tag).next().unwrap().text.clone();
+        [get("strong"), get("em"), get("code")]
+    };
+    assert_eq!(show(&app, 0), ["Free", "none", ""]);
+
+    // The page's button presses the verb of the note.
+    let pressed = app.fire(0, click("Note")).await;
+    assert!(
+        matches!(pressed.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        pressed.outcome
+    );
+    assert_eq!(show(&app, 0), ["Pinned", "called", "none"]);
+    assert_eq!(show(&app, 1), ["Pinned", "none", "none"]);
+    assert_eq!(show(&app, alone), ["Pinned", "none", "none"]);
+
+    // Only the browser knows this value until the next call carries it.
+    app.fire(0, click("Local")).await;
+    assert_eq!(show(&app, 0), ["Pinned", "local", "none"]);
+    app.fire(0, click("Note")).await;
+    assert_eq!(show(&app, 0), ["Free", "called", "local"]);
+    app.fire(0, click("Note")).await;
+    assert_eq!(show(&app, 0), ["Pinned", "called", "called"]);
+
+    // The note's own button follows the same rule, here and on its own page.
+    app.fire(1, click("Own")).await;
+    assert_eq!(show(&app, 1), ["Free", "called", "none"]);
+    assert_eq!(show(&app, 0), ["Free", "called", "none"]);
+    app.fire(alone, click("Local")).await;
+    app.fire(alone, click("Own")).await;
+    assert_eq!(show(&app, alone), ["Pinned", "called", "local"]);
+    app.shutdown().await;
+}
+
+/// CLIENT-53 and CLIENT-54: a page that stays open while the server is replaced
+/// keeps working. Its session does not name `called-values`, so an event carries
+/// no value of the called member, and the answer leaves out what the verb wrote.
+#[tokio::test]
+async fn an_earlier_browser_or_server_goes_without_the_values_of_a_called_member() {
+    let source = MEMBERS
+        .replace("type PerUser,", "type PerUser, type PerSession,")
+        .replace(
+            "interface Pin { pinned: Default<boolean, false> }",
+            r#"interface Pin { pinned: Default<boolean, false>; mark: PerSession<Default<string, "none">> }
+const local = handler<void, Pin>((_, s) => { s.mark = "local"; });"#,
+        )
+        .replace("s.pinned = !s.pinned;", r#"s.pinned = !s.pinned; s.mark = "called";"#)
+        .replace(
+            r#"<strong>{s.pinned ? "Pinned" : "Note"}</strong>"#,
+            r#"<div><strong>{s.pinned ? "Pinned" : "Free"}</strong><em>{s.mark}</em>
+              <button type="button" onClick={local(s)}>Local</button>
+              <button type="button" onClick={toggle(s)}>Own</button></div>"#,
+        );
+    let mut app = Harness::members(compile(&source), &[1, 2], None).await;
+    let show = |app: &Harness| {
+        let view = app.view(0);
+        ["strong", "em"].map(|tag| view.all(tag).next().unwrap().text.clone())
+    };
+    app.reconnect_earlier(0).await;
+    app.fire(0, click("Local")).await;
+    assert_eq!(show(&app), ["Free", "local"]);
+
+    // The call commits, and the tab keeps its value. So does the next one.
+    for shown in ["Pinned", "Free"] {
+        let press = app.submit(0, click("Note"));
+        let sent = &press.event.as_ref().unwrap().session_values;
+        assert!(matches!(sent[..], [] | [0, 0, 0, 0]), "{sent:?}");
+        let outcome = app.settle(press).await.outcome;
+        assert!(
+            matches!(outcome, Some(Outcome::Committed { .. })),
+            "{outcome:?}"
+        );
+        assert_eq!(show(&app), [shown, "local"]);
+    }
+    // The page's own values come back as before.
+    app.fire(0, click("Own")).await;
+    assert_eq!(show(&app), ["Pinned", "called"]);
+
+    // On a session that names it, the tab gets what a call writes.
+    app.fire(0, click("Local")).await;
+    app.reconnect(0).await;
+    app.fire(0, click("Note")).await;
+    assert_eq!(show(&app), ["Free", "called"]);
+    app.shutdown().await;
+}
+
+/// Members with a draft of `length` characters that their verb copies and clears.
+fn drafts(length: usize) -> String {
+    MEMBERS
+        .replace("type PerUser,", "type PerUser, type PerSession,")
+        .replace(
+            "interface Pin { pinned: Default<boolean, false> }",
+            r#"interface Pin { pinned: Default<boolean, false>; copied: Default<string, "">; draft: PerSession<Default<string, "">> }
+const write = handler<void, Pin>((_, s) => { s.draft = "DRAFT"; });"#,
+        )
+        .replace("DRAFT", &"d".repeat(length))
+        .replace("s.pinned = !s.pinned;", r#"s.copied = s.draft; s.draft = "";"#)
+        .replace(
+            r#"<strong>{s.pinned ? "Pinned" : "Note"}</strong>"#,
+            r#"<div><code>{s.copied}</code><em>{s.draft}</em>
+              <button type="button" onClick={write(s)}>Write</button></div>"#,
+        )
+}
+
+/// Returns how many copies and how many drafts of [`drafts`] a tab shows.
+fn copies_and_drafts(app: &Harness) -> (usize, usize) {
+    let view = app.view(0);
+    let count = |tag| view.all(tag).filter(|e| !e.text.is_empty()).count();
+    (count("code"), count("em"))
+}
+
+/// An event has a limited size. A press sends only what the called member can
+/// read, however many drafts the page holds.
+#[tokio::test]
+async fn a_press_sends_the_draft_of_the_member_that_it_calls() {
+    let mut app = Harness::crowd(compile(&drafts(1024)), &[1, 2], 99).await;
+    // The note comes after the 99 copies. The message has two bytes for each
+    // character, so not all of these drafts would fit.
+    for index in 60..100 {
+        app.fire(0, click("Write").nth(index)).await;
+    }
+    assert_eq!(copies_and_drafts(&app), (0, 40));
+    let pressed = app.fire(0, click("Note")).await;
+    let sent = pressed.submission.event.unwrap().session_values.len();
+    assert!((1024..4096).contains(&sent), "{sent}");
+    assert!(
+        matches!(pressed.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        pressed.outcome
+    );
+    assert_eq!(copies_and_drafts(&app), (1, 39));
+    app.shutdown().await;
+}
+
+/// A handler can call the members of a stored list, which the browser does not
+/// know before the handler runs. It then sends the drafts that fit. A verb that
+/// reads another one is refused, and does not take the draft for empty.
+#[tokio::test]
+async fn a_verb_never_reads_a_draft_that_did_not_fit() {
+    let source = drafts(8192)
+        .replace(
+            "interface Reader {",
+            "interface Reader { kept: Default<{item: InstanceRef<Card>}[], []>;",
+        )
+        .replace(
+            "export default pattern((s: PatternState<Reader>) => {",
+            r#"const keep = handler<{item: InstanceRef<Card>}, Pick<Reader, "kept">>(({item}, s) => { s.kept.push({item}); });
+const all = handler<void, Pick<Reader, "kept">>((_, s) => { for (const {item} of s.kept) item.toggle(); });
+export default pattern((s: PatternState<Reader>) => {
+  const kept = keep(s);"#,
+        )
+        .replace(
+            "<div>{item}<button",
+            r#"<div>{item}<button type="button" onClick={() => kept({item})}>Keep</button><button"#,
+        )
+        .replace("<nav>", r#"<button type="button" onClick={all(s)}>All</button><nav>"#);
+    let mut app = Harness::crowd(compile(&source), &[1, 2], 9).await;
+    // The list is in the order of the titles, so the note comes after nine copies.
+    app.fire(0, click("Keep").nth(9)).await;
+    // The event also carries a draft that is still empty.
+    let pressed = app.fire(0, click("All")).await.outcome;
+    assert!(
+        matches!(pressed, Some(Outcome::Committed { .. })),
+        "{pressed:?}"
+    );
+    app.fire(0, click("Write").nth(9)).await;
+    let pressed = app.fire(0, click("All")).await.outcome;
+    assert!(
+        matches!(pressed, Some(Outcome::Committed { .. })),
+        "{pressed:?}"
+    );
+    assert_eq!(copies_and_drafts(&app), (1, 0));
+
+    for index in 0..10 {
+        app.fire(0, click("Write").nth(index)).await;
+        if index < 9 {
+            app.fire(0, click("Keep").nth(index)).await;
+        }
+    }
+    let refused = app.fire(0, click("All")).await.outcome;
+    assert!(
+        matches!(&refused, Some(Outcome::Refused { reason } | Outcome::Rejected { reason })
+            if reason.class() == ReasonClass::Unavailable),
+        "{refused:?}"
+    );
+    assert_eq!(copies_and_drafts(&app), (1, 10));
+    app.shutdown().await;
+}
+
+/// Presses each button of a page with members twice in one tab, and once in
+/// another tab of the same person.
+/// Returns the presses that did not read what the last one left in their tab.
+async fn wrong_places(places: &[(&str, &str)]) -> Vec<String> {
+    let step = r#"s.copied = s.mark; s.mark = "called";"#;
+    let source = MEMBERS
+        .replace("type PerUser,", "type PerUser, type PerSession,")
+        .replace(
+            "interface Pin { pinned: Default<boolean, false> }",
+            r#"interface Tab { copied: Default<string, "">; mark: PerSession<Default<string, "none">> }
+interface Pin extends Tab { pinned: Default<boolean, false> }"#,
+        )
+        .replace("s.pinned = !s.pinned;", step)
+        .replace(
+            r#"<strong>{s.pinned ? "Pinned" : "Note"}</strong>"#,
+            "<h3>{s.copied}</h3>",
+        )
+        .replace("interface Reader {", "interface Reader extends Tab {")
+        .replace(
+            "export default pattern((s: PatternState<Reader>) => {",
+            r#"interface None { none?: boolean }
+interface Verbs { page: Verb<None>; member: Verb<{ item: InstanceRef<Card> }>; item: InstanceRef<Card> }
+const step = handler<None, Tab>((_, s) => { STEP });
+const Inner = pattern((s: PatternState<Verbs>) => ({
+  [UI]: <div><button type="button" onClick={() => s.page({})}>Inner page</button>
+    <button type="button" onClick={() => s.member({ item: s.item })}>Inner member</button></div>,
+}));
+const Part = pattern((s: PatternState<Verbs>) => ({
+  [UI]: <div><button type="button" onClick={() => s.page({})}>Part page</button>
+    <button type="button" onClick={() => s.member({ item: s.item })}>Part member</button>
+    <Inner page={s.page} member={s.member} item={s.item} /></div>,
+}));
+export default pattern((s: PatternState<Reader>) => {"#,
+        )
+        .replace("STEP", step)
+        .replace(
+            "<div>{item}<button",
+            "<div>{item}<Part page={step(s)} member={send(s)} item={item} /><button",
+        )
+        .replace(
+            r#"<button type="button" onClick={flip(s)}>"#,
+            r#"<h1>{s.copied}</h1><button type="button" onClick={() => step(s)({})}>Page</button>
+    <button type="button" onClick={flip(s)}>"#,
+        );
+    let plan = compile(&source);
+    let mut wrong = vec![];
+    for &(button, shown) in places {
+        let mut app = Harness::members(plan.clone(), &[1, 2, 1], None).await;
+        for (tab, copied) in [(0, "none"), (0, "called"), (2, "none")] {
+            let pressed = app.fire(tab, click(button).nth(0)).await.outcome;
+            let text = app.view(tab).all(shown).next().map(|n| n.text.clone());
+            if !matches!(pressed, Some(Outcome::Committed { .. }))
+                || text.as_deref() != Some(copied)
+            {
+                wrong.push(format!(
+                    "{button}, tab {tab}: {text:?}, not {copied:?}: {pressed:?}"
+                ));
+            }
+        }
+        app.shutdown().await;
+    }
+    wrong
+}
+
+/// CLIENT-53 and CLIENT-54: the called handler decides which values per tab an
+/// event reads and writes. The place of the button does not matter.
+#[tokio::test]
+async fn a_button_at_any_place_uses_the_values_of_the_member_that_it_calls() {
+    let places = ["Note", "Part member", "Inner member"].map(|button| (button, "h3"));
+    let wrong = wrong_places(&places).await;
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[tokio::test]
+#[ignore = "a page that the server draws does not keep the values per tab of its own handlers yet"]
+async fn a_button_at_any_place_uses_the_values_of_the_page() {
+    let places = ["Page", "Part page", "Inner page"].map(|button| (button, "h1"));
+    let wrong = wrong_places(&places).await;
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// CLIENT-54: a page calls a verb of its own instance. The tab gets what both
+/// runs left, and of a field that both wrote, the later value.
+#[tokio::test]
+async fn a_verb_that_calls_its_own_instance_adds_to_the_values_of_the_tab() {
+    let source = MEMBERS
+        .replace("type PerUser,", "type PerUser, type PerSession,")
+        .replace(
+            "interface Reader {",
+            r#"interface Tab {
+  copied: Default<string, "">;
+  first: PerSession<Default<string, "none">>;
+  mark: PerSession<Default<string, "none">>;
+}
+const again = handler<void, Tab>((_, s) => { s.copied = s.mark; s.mark = "called"; });
+const keep = handler<void, Tab>((_, s) => { s.copied = s.mark; });
+interface Reader extends Tab {"#,
+        )
+        .replace(
+            "handler<{item: InstanceRef<Card>}, {}>(({item}) => { item.toggle(); });",
+            r#"handler<{item: InstanceRef<Card>}, Tab>(({item}, s) => {
+  s.first = "caller"; s.mark = "caller"; item.toggle();
+});"#,
+        )
+        .replace(
+            "return { [UI]: <div>\n    {s.picking",
+            r#"return { title: "Self", toggle: again(s), [UI]: <div>
+    <h1>{s.copied}</h1><h2>{s.first}</h2><h3>{s.mark}</h3>
+    <button type="button" onClick={keep(s)}>Keep</button>
+    {s.picking"#,
+        )
+        .replace("<div>{item}<button", "<div><button");
+    // The page is a member of its own list.
+    let mut plan = compile(&source);
+    let mut page = decode_executable(&plan.plan_bytes).unwrap();
+    let interface = &mut page.interface;
+    let (&id, contract) = interface.requires.first_key_value().unwrap();
+    interface.provides.insert(id, contract.clone());
+    plan.plan_bytes = encode_executable(&page).unwrap();
+    plan.plan_hash = executable_hash(&page).unwrap().0;
+    let mut app = Harness::members(plan, &[1, 2, 1], None).await;
+    let show = |app: &Harness, tab: usize| {
+        ["h1", "h2", "h3"].map(|tag| app.view(tab).one(tag).text.clone())
+    };
+    let pressed = app.fire(0, click("Self")).await.outcome;
+    assert!(
+        matches!(pressed, Some(Outcome::Committed { .. })),
+        "{pressed:?}"
+    );
+    assert_eq!(show(&app, 0), ["caller", "caller", "called"]);
+    assert_eq!(show(&app, 2), ["caller", "none", "none"]);
+    app.fire(0, click("Keep")).await;
+    assert_eq!(show(&app, 2), ["called", "none", "none"]);
+    app.shutdown().await;
+}
+
 /// A page where a member writes a letter to a person that the page lists.
 const LETTERS: &str = r#"
 import {
@@ -5442,5 +5794,61 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
     app.fire(0, click("Begin")).await;
     app.fire(0, click("Set")).await;
     assert_eq!(notes(&app)[2..], ["new begun", "old begun", "own"]);
+    app.shutdown().await;
+}
+
+/// CLIENT-53: a handler sets a field of the tab and then calls a verb of another
+/// instance, which reads the new value and changes a field of the tab in its own
+/// instance. The press takes the values to the server that both fields had
+/// before, so each call counts once.
+#[tokio::test]
+async fn a_handler_that_sets_a_field_of_the_tab_and_calls_a_member_counts_once() {
+    let source = MEMBERS
+        .replace(
+            "import { handler,",
+            "import { type PerSession, handler,",
+        )
+        .replace(
+            "interface Pin { pinned: Default<boolean, false> }",
+            r#"interface By { by: number }
+interface Pin { pinned: Default<boolean, false>; total: Default<number, 0>; seen: PerSession<Default<number, 0>> }"#,
+        )
+        .replace(
+            "handler<void, Pin>((_, s) => { s.pinned = !s.pinned; })",
+            "handler<By, Pin>(({ by }, s) => { s.seen = s.seen + by; s.total = s.total + s.seen; })",
+        )
+        .replace("toggle: Verb<void>", "toggle: Verb<By>")
+        .replace(
+            r#"<strong>{s.pinned ? "Pinned" : "Note"}</strong>"#,
+            "<div><strong>{s.total}</strong><em>{s.seen}</em></div>",
+        )
+        .replace(
+            "interface Reader {",
+            "interface Reader { count: PerSession<Default<number, 0>>;",
+        )
+        .replace(
+            "{}>(({item}) => { item.toggle(); })",
+            r#"Pick<Reader, "count">>(({item}, s) => {
+  s.count = s.count + 1;
+  item.toggle({ by: s.count });
+  item.toggle({ by: s.count });
+})"#,
+        )
+        .replace("<nav>", "<h1>{s.count}</h1><nav>");
+    let mut app = Harness::members(compile(&source), &[1, 2], None).await;
+    let show = |app: &Harness, tab: usize| {
+        let view = app.view(tab);
+        ["h1", "em", "strong"].map(|tag| view.all(tag).next().unwrap().text.clone())
+    };
+    // The calls add 1 and 1, and at the next press 2 and 2.
+    for (shown, total) in [(["1", "2", "3"], "3"), (["2", "6", "13"], "13")] {
+        let pressed = app.fire(0, click("Note")).await.outcome;
+        assert!(
+            matches!(pressed, Some(Outcome::Committed { .. })),
+            "{pressed:?}"
+        );
+        assert_eq!(show(&app, 0), shown);
+        assert_eq!(show(&app, 1), ["0", "0", total]);
+    }
     app.shutdown().await;
 }

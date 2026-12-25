@@ -346,8 +346,8 @@ impl Engine {
         batch: u64,
         edits: Option<&super::application::Controls>,
         call: Option<u64>,
-        returned: Option<commonfabric_core_exec::client::SessionResult>,
-        columns_changed: bool,
+        returned: Vec<commonfabric_core_exec::client::SessionResult>,
+        columns: &std::collections::BTreeSet<SpaceId>,
     ) {
         if let Some(client) = self.clients.get(&peer.id) {
             self.core.get_mut().commit_controls(
@@ -358,7 +358,7 @@ impl Engine {
                 edits,
                 call,
                 returned,
-                columns_changed,
+                columns,
             );
         }
     }
@@ -427,6 +427,19 @@ impl Engine {
             self.core
                 .borrow()
                 .mounted(client.session.acting.id, instance, hash)
+        })
+    }
+
+    pub(super) fn has_page(
+        &self,
+        peer: &Peer,
+        instance: SpaceId,
+        hash: commonfabric_core_ir::plan::PlanHash,
+    ) -> bool {
+        self.clients.get(&peer.id).is_some_and(|client| {
+            self.core
+                .borrow()
+                .has_page(client.session.acting.id, instance, hash)
         })
     }
 
@@ -691,7 +704,8 @@ impl Live {
 struct Destinations {
     // The socket can disappear during recovery. Accepted occurrence values
     // remain available to every retry of the admitted batch.
-    columns: Arc<std::sync::Mutex<super::application::SessionColumns>>,
+    columns: Arc<std::sync::Mutex<super::application::SessionValues>>,
+    session: [u8; 32],
     reads: Arc<std::sync::Mutex<LinkReads>>,
     space: SpaceId,
     directory: Weak<Shared>,
@@ -699,7 +713,10 @@ struct Destinations {
 }
 
 impl crate::exec_core::DirectoryLinks for Destinations {
-    fn columns(&self) -> Option<Arc<std::sync::Mutex<super::application::SessionColumns>>> {
+    fn session(&self) -> Option<[u8; 32]> {
+        Some(self.session)
+    }
+    fn columns(&self) -> Option<Arc<std::sync::Mutex<super::application::SessionValues>>> {
         Some(self.columns.clone())
     }
     fn busy(&self) -> bool {
@@ -1439,6 +1456,7 @@ impl Live {
                 session.acting.id,
                 Arc::new(Destinations {
                     columns: peer.columns.clone(),
+                    session: peer.id,
                     reads: engine.link_reads.clone(),
                     peer: Arc::downgrade(peer),
                     space: id,
@@ -2267,6 +2285,16 @@ impl Engine {
                                     .get_mut()
                                     .session_inputs(client.session.acting.id, sub);
                                 ids.session_inputs(self.id, sub, inputs);
+                            }
+                            if let ServerMessage::Frame(frame) = message {
+                                for delta in &frame.deltas {
+                                    let sub = delta.sub_id;
+                                    let id = client.session.acting.id;
+                                    let core = self.core.get_mut();
+                                    if let Some(inputs) = core.changed_session_inputs(id, sub) {
+                                        ids.session_inputs(self.id, sub, inputs);
+                                    }
+                                }
                             }
                         }
                         if matches!(message, Ok(ServerMessage::Refusal(_)))
@@ -3953,6 +3981,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
                     target: None,
                     causes: Default::default(),
                     session_values: Default::default(),
+                    spare_values: Default::default(),
                     created_at: crate::lifecycle::now() as f64,
                     owning_row: None,
                     arguments: if budget || links || editor.is_some() {
@@ -4068,6 +4097,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
             let project = |peer: &Arc<Peer>, store: Store| {
                 let links = Destinations {
                     columns: peer.columns.clone(),
+                    session: peer.id,
                     reads: reads.clone(),
                     space: [8; 32],
                     directory: Arc::downgrade(shared),
@@ -4087,7 +4117,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
         }
         if matches!(case, Case::ColumnBudget) {
             let field = plan.interface.field_scopes.keys().next().unwrap().clone();
-            writer.columns.lock().unwrap().insert(
+            writer.columns.lock().unwrap().columns.insert(
                 (id, [7; 32], hash, [8; 32], field),
                 commonfabric_core_store::instances::Labeled {
                     value: commonfabric_core_store::schema::Value::Bytes(vec![
@@ -4103,7 +4133,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
                 matches!(&frame.outcomes[0].kind, crate::protocol::Outcome::Refused{reason} if reason.class() == crate::protocol::ReasonClass::Budget),
                 "{frame:?}"
             );
-            assert_eq!(writer.columns.lock().unwrap().len(), 1);
+            assert_eq!(writer.columns.lock().unwrap().columns.len(), 1);
             assert!(second.try_recv().is_err());
             return Ok(());
         }
@@ -4119,7 +4149,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
                     ),
                     "{frame:?}"
                 );
-                assert_eq!(writer.columns.lock().unwrap().len(), 1);
+                assert_eq!(writer.columns.lock().unwrap().columns.len(), 1);
                 Ok(())
             };
             if matches!(case, Case::Remove) {
@@ -4137,7 +4167,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
                         "{frame:?}"
                     );
                     drop(first.try_recv()?);
-                    assert!(writer.columns.lock().unwrap().is_empty());
+                    assert!(writer.columns.lock().unwrap().columns.is_empty());
                 }
                 return Ok(());
             }

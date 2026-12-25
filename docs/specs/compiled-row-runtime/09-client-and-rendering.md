@@ -72,16 +72,17 @@ dedicated worker.
   evaluated with them. They carry no labels, so the client leaves out a value
   that has a confidentiality label or refers to a row, and forgets it. It
   keeps, but does not send, values that are too large for the message, and a
-  value that an event may have replaced, if the event has no outcome yet or
-  ended without the client knowing which value it left. If it leaves out a
-  value, or sends one, the `subscribe` names no positions, because changes
-  alone would not correct a view that shows it. The server
+  value that an event of the same instance may have replaced, if the event has
+  no outcome yet or ended without the client knowing which value it left. If
+  it leaves out a value, or sends one, the `subscribe` names no positions,
+  because changes alone would not correct a view that shows it. The server
   drops all values of the message if it does not name the plan, or if
   one of them is not a value that an edit in that plan could have sent. The
   fields of an embedded pattern are not carried. A view of a branch does not
-  continue, because its branch ends with the connection. A client that keeps
-  a replica holds the confirmed rows, the plans, the pending events, and the
-  session-scope partitions in it as well, across sessions ([Client replica](30-client-replica.md)).
+  continue, because its branch ends with the connection. A client that keeps a
+  replica holds the confirmed rows, the plans, the pending events, and the
+  session-scope partitions in it as well, across sessions
+  ([Client replica](30-client-replica.md)).
 - **CLIENT-8.** The browser build is the one CORE-16 defines: the function
   representation, the operation library, the kernel, the plan verifier, the
   executor, the memory image, and the entry points, from the same source as
@@ -889,6 +890,48 @@ server's durable store (DATA-24).
   list that the message does not carry, or if it would store a reference to a
   session-scope row. The values are bounded in bytes. An event over the bound is
   refused as `budget` with the bound `event-bytes` (CALL-29).
+
+  The same holds for a verb of another instance that the handler calls: a call
+  runs in the session of the event that causes it, so the verb reads the
+  session-scope values that its instance has in that tab.
+  The message names the session-scope fields that the tab has changed in other
+  instances and that an exported verb of their instance can read. A field that
+  it does not name has the value that the server holds for the tab, or its
+  default. To find the called instances, the browser runs the handler itself.
+  The message has the values of the instances that this run called. It has the
+  changed values of all other instances if the browser cannot run the handler,
+  if the run read a value that the space stores, which the browser can lack, or
+  if a called instance can pass the call on to another one. The limit for all
+  these values is 65,536 bytes. The server keeps them with the event in its log.
+  The message names a field without its value in these cases:
+  - The value does not fit.
+  - The server could not restore its confidentiality from the declaration of
+    the field.
+  - The browser's run did not call the instance. The server's run can still
+    do so, for example if somebody has changed the reference.
+  - The tab continues with a new session (CLIENT-7), and a called verb had left
+    the value in an instance that the page has not shown. The browser cannot
+    send it before it has the plan of that instance.
+
+  If a called verb reads such a field, the server refuses the event as
+  unavailable. It does not read another value instead, since the tab holds one
+  that it does not know.
+  The message states no session-scope list of another instance. The server
+  refuses the event in the same way if a called verb reads such a list of an
+  instance that the browser draws.
+  An event with no tab behind it, such as one from a rule or from `cf call`,
+  reads the defaults, and what it writes to session-scope rows ends with it. A
+  press that calls a verb in another space belongs to its tab in the same way,
+  but the values of the tab do not travel with that call yet. The message
+  carries values of other instances than its own only if the server offers
+  `called-values` (CONN-5). In a session without this feature, the server cannot
+  know what the tab has changed. It then refuses the event as unavailable if a
+  called verb reads a field of an instance that the browser draws.
+  An event that waits for its answer is sent again with the same bytes. If the
+  tab then reaches a server that does not offer the feature, that server
+  refuses an event with such values as invalid. The change does not happen,
+  the page says that the action could not be completed, and a new press goes
+  without the values.
 - **CLIENT-54.** A session-scope write by such a handler, such as clearing a
   draft after a send, belongs to the client. The server does not store it.
   The client makes it final when the event commits and undoes it when the
@@ -917,6 +960,22 @@ server's durable store (DATA-24).
   - The event is on a branch.
   - The outcome reaches the client without the deltas of its frame, or from
     the receipt of an earlier run.
+
+  A session-scope write by a called verb belongs to the tab in the same way.
+  The server's run of the verb decides the value, since the browser can lack
+  the rows and the plan of the called instance. If a verb calls back into the
+  instance of the event, the values are those that both runs left, and the
+  later write of a field counts. The browser core of a tab
+  holds the session-scope values of every instance, by space, instance and
+  plan, also of an instance that no page of the tab shows. Every view of the
+  instance in the tab shows the value, including a view that opens later, no
+  other tab does, and a refused event changes nothing. The server keeps the
+  session-scope fields of an instance that it draws inside a page, or that a
+  page calls, in memory for as long as the session lasts. It drops what a call
+  writes when no tab is behind it, and what a called verb writes to a
+  session-scope list. It sends these values only to a session that
+  understands `called-values`. In any other tab the event commits, and the
+  fields of the called instance keep the values that they have there.
 - **CLIENT-55.** The last stage of a view, which reads session-scope rows, is
   evaluated by the core in the browser. A value that stage computes for a
   hole whose sink class is not plain display is checked by the kernel in the
@@ -2075,7 +2134,12 @@ run in a native application in place of a browser.
   session-scope value after it has looked through stored rows that the page
   does not hold gives the next event the value of the server's run. A button
   bound to a handler that the pattern does not return, which writes a shared
-  field, commits on the server and reaches the second person.
+  field, commits on the server and reaches the second person. A button that
+  calls a verb of another instance changes that instance's session-scope
+  value in its own tab only, whether or not the page shows the instance. The
+  next call reads that value, and so does a page of the instance that opens
+  later in the tab. The server refuses a call whose verb reads a field that
+  the event names without its value.
 - **T-CLIENT-14. The session's principal.** An event whose body names another
   principal, sent from the browser host and from each page that ships with
   the runtime, runs as the session's principal or is refused.

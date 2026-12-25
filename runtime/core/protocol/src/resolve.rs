@@ -316,7 +316,7 @@ pub fn released_rows(bytes: &[u8], delta: bool) -> Option<Vec<[u8; 32]>> {
                 r.take(36).ok()?;
             }
             3 => ids.views(&mut r).ok()?,
-            4 => ids.0.extend(session_rows(&mut r).ok()?),
+            tag @ (4 | 5) => ids.0.extend(session_rows(&mut r, tag == 5).ok()?),
             _ => return None,
         }
     }
@@ -330,26 +330,41 @@ pub fn released_rows(bytes: &[u8], delta: bool) -> Option<Vec<[u8; 32]>> {
 }
 
 /// Reads the session values that an event left in its tab, and returns the rows
-/// that they name.
-pub fn session_rows(frame: &mut Reader<'_>) -> Result<Vec<[u8; 32]>> {
+/// that they name. `called` says that the tag of the entry was 5, so the instance
+/// precedes the plan.
+pub fn session_rows(frame: &mut Reader<'_>, called: bool) -> Result<Vec<[u8; 32]>> {
     let len = frame.u32()? as usize;
     let mut r = Reader::payload(frame.take(len)?);
     let mut ids = Identifiers::default();
     crate::payload::identifier(&mut r)?;
-    r.take(32)?;
+    r.take(if called { 64 } else { 32 })?;
+    let mut last = None;
     for _ in 0..r.count(65536, 9)? {
-        r.take(8)?;
+        ascend(&mut last, (r.u32()?, r.u32()?))?;
         ids.field(&mut r)?;
         for _ in 0..r.count(65536, 4)? {
             skip_blob(&mut r)?;
         }
+        let mut last = None;
         for _ in 0..r.count(65536, 36)? {
-            ids.0.push(r.fixed()?);
+            let id = r.fixed()?;
+            ascend(&mut last, id)?;
+            ids.0.push(id);
             r.u32()?;
         }
     }
     r.finish()?;
     Ok(ids.0)
+}
+
+/// Refuses a key that does not follow the one before it, as the decoder of the
+/// browser does.
+fn ascend<K: Ord>(last: &mut Option<K>, key: K) -> Result<()> {
+    if last.as_ref().is_some_and(|last| *last >= key) {
+        return Err(Error::Encoding);
+    }
+    *last = Some(key);
+    Ok(())
 }
 
 #[derive(Default)]

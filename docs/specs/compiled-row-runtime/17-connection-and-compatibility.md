@@ -117,6 +117,12 @@ named features.
   and labels. Indices increase strictly. A first delivery establishes a new
   baseline and carries no references. A receipt replay without its delta
   discards the policy table.
+  With `called-values`, an event whose handler calls other instances names the
+  values per tab that the tab has changed in them, and its outcome comes with
+  those that the called verbs wrote (CLIENT-53, CLIENT-54). Without it the call
+  runs all the same, and the tab keeps the values of the called instance that
+  it has. The server of a client that comes through a router does not learn the
+  feature.
   An engine client that lists `first-drawing` draws the change list of a
   `first` before its core has rendered
   ([CLIENT-59](09-client-and-rendering.md)). The server confirms it in
