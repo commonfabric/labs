@@ -151,7 +151,7 @@ fn each_row_has_the_fuel_of_the_whole_rule() {
         for id in 1..last {
             tasks.insert(id, PUBLIC, "a", None);
         }
-        tasks.insert(last, private(), &"long ".repeat(200), None);
+        tasks.insert(last, private(), &"long ".repeat(12_000), None);
         limit_fuel(&mut tasks, 400);
         let sent = send(&mut tasks).unwrap();
         assert_eq!(public_events(&mut tasks, &sent).0.len(), last as usize - 1);
@@ -186,8 +186,8 @@ fn an_evaluation_goes_on_at_the_row_where_the_last_one_stopped() {
     for id in 1..=20 {
         tasks.insert(id, PUBLIC, "a", None);
     }
-    // Each of these rows costs 29. Four times 60 is spent after nine of them.
-    limit_fuel(&mut tasks, 60);
+    // Each of these rows costs 24. Four times 50 is spent after nine of them.
+    limit_fuel(&mut tasks, 50);
     let ids = |rows: std::ops::RangeInclusive<u16>| Vec::from_iter(rows.map(row_id));
     let mut turn = Turn::default();
     for rows in [1..=9, 10..=18, 19..=20] {
@@ -227,7 +227,7 @@ fn an_evaluation_goes_on_at_the_row_where_the_last_one_stopped() {
 fn a_row_that_fails_does_not_keep_the_next_one_waiting_for_ever() {
     let mut tasks = Tasks::new(EACH);
     for id in 1..=30 {
-        tasks.insert(id, PUBLIC, &"long ".repeat(200), None);
+        tasks.insert(id, PUBLIC, &"long ".repeat(12_000), None);
     }
     tasks.insert(31, PUBLIC, "a", None);
     limit_fuel(&mut tasks, 400);
