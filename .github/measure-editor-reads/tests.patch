@@ -1,0 +1,58 @@
+diff --git a/runtime/core/server/tests/support/directory.rs b/runtime/core/server/tests/support/directory.rs
+index d9c0cbc1d1..f7277a8ad3 100644
+--- a/runtime/core/server/tests/support/directory.rs
++++ b/runtime/core/server/tests/support/directory.rs
+@@ -420,7 +420,17 @@ async fn invoke(s: &mut Socket, m: EventMessage) -> FrameMessage {
+     frame
+ }
+ async fn commit(s: &mut Socket, target: Space, n: u8, verb: SpaceVerb<'_>) -> FrameMessage {
+-    let m = signed(s, target, n, verb, 1).await;
++    commit_as(s, target, n, verb, 1).await
++}
++/// The same for a session of the person `signer`.
++async fn commit_as(
++    s: &mut Socket,
++    target: Space,
++    n: u8,
++    verb: SpaceVerb<'_>,
++    signer: u8,
++) -> FrameMessage {
++    let m = signed(s, target, n, verb, signer).await;
+     let f = invoke(s, m).await;
+     assert!(
+         matches!(f.outcomes[0].kind, Outcome::Committed { .. }),
+diff --git a/runtime/core/server/tests/support/instance_bindings.rs b/runtime/core/server/tests/support/instance_bindings.rs
+index f41e089989..4b2b2e6707 100644
+--- a/runtime/core/server/tests/support/instance_bindings.rs
++++ b/runtime/core/server/tests/support/instance_bindings.rs
+@@ -7988,7 +7988,7 @@ export const Page = pattern((s:PatternState<State>)=>({title:s.title+" "+s.mine}
+         // The server may end the page instead, and the browser then opens it again.
+         let updated = async {
+             while let Some(Ok(Message::Binary(bytes))) = reader.next().await {
+-                let ServerMessage::Frame(frame) = ServerMessage::decode(&bytes).unwrap() else {
++                let Ok(ServerMessage::Frame(frame)) = ServerMessage::decode(&bytes) else {
+                     return false;
+                 };
+                 let mut deltas = frame.deltas.iter();
+diff --git a/runtime/core/server/tests/support/wished_instances.rs b/runtime/core/server/tests/support/wished_instances.rs
+index 492f94b668..3b23fb92ef 100644
+--- a/runtime/core/server/tests/support/wished_instances.rs
++++ b/runtime/core/server/tests/support/wished_instances.rs
+@@ -281,7 +281,7 @@ async fn reads_what_a_card_finds(editing: bool, rooted: bool, elsewhere: bool) {
+             panic!("{frame:?}")
+         };
+         let grant = SpaceVerb::Grant(person(1), Role::Reader);
+-        commit(&mut third, space, 32, grant).await;
++        commit_as(&mut third, space, 32, grant, 3).await;
+         let found = (space.0, app.as_slice().try_into().unwrap());
+         (found, space, lock.exports.active["input:entry#Page.title"])
+     } else {
+@@ -310,7 +310,7 @@ async fn reads_what_a_card_finds(editing: bool, rooted: bool, elsewhere: bool) {
+     bind_input(owner, target, found.1, input, 36, title("Hopper")).await;
+     tab.follow("the page", vec!["near Hopper"]).await;
+     if elsewhere {
+-        commit(&mut third, target, 37, SpaceVerb::Revoke(person(1))).await;
++        commit_as(&mut third, target, 37, SpaceVerb::Revoke(person(1)), 3).await;
+         tab.follow("the page", vec!["near unavailable"]).await;
+         let (_, first) = Tab::open(&cards.server, "the page", app, &page).await;
+         assert_eq!(shows(&first, "near unavailable"), (1, 1));

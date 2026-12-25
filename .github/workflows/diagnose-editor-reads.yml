@@ -1,0 +1,43 @@
+name: Diagnose pages that read instances
+on:
+  push:
+    branches: [claude/measure-editor-reads]
+    paths: [".github/measure-editor-reads/*.patch", ".github/workflows/diagnose-editor-reads.yml"]
+permissions:
+  contents: read
+env:
+  HEAD: f2182e1a1a8f80e1654873c4a883af7bed30e4df
+  MAIN: 314a2cb28d67a8be0f228cb266a213d809b0e452
+jobs:
+  diagnose:
+    name: "diagnose ${{ matrix.sources }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        sources: [change, main]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cp .github/measure-editor-reads/*.patch "$RUNNER_TEMP/"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.HEAD }}
+          fetch-depth: 0
+          persist-credentials: false
+      - run: git apply "$RUNNER_TEMP/tests.patch"
+      - if: matrix.sources == 'change'
+        run: git apply "$RUNNER_TEMP/diagnose.patch"
+      - if: matrix.sources == 'main'
+        run: git checkout "$MAIN" -- runtime/core/server/src runtime/core/exec/src runtime/core/ir/src
+      - name: Run the tests
+        working-directory: runtime/core
+        run: |
+          cargo test --locked --no-fail-fast -p commonfabric-core-server --test space_admin_wire -- --test-threads=1 \
+            an_open_page_shows_an_instance_of_a_pattern_that_was_saved_later \
+            a_card_finds_through_the_home \
+            a_page_draws_an_instance_that_it_also_reads \
+            an_input_of_a_page_with_a_text_editor_reads_through_another_instance \
+            a_page_with_a_text_editor_shows_that_a_method_is_unavailable
