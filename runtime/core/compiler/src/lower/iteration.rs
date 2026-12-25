@@ -2391,7 +2391,14 @@ impl<'a> Lower<'a, '_> {
                 let ty = if name == "filter" {
                     array.ty
                 } else {
-                    self.scalar(&self.graph.checked(&f.file, c.span)?.clone())?
+                    match self.graph.checked(&f.file, c.span)?.clone() {
+                        // `scalar` gives the type of a stored list of members.
+                        Ty::Array(item, _) if matches!(&*item, Ty::Instance(_)) => {
+                            let element = self.scalar(&item)?;
+                            self.ty(TypeDef::Array { element })
+                        }
+                        ty => self.scalar(&ty)?,
+                    }
                 };
                 f.push(ty, Operation::ArrayNew { elements: vec![] }, Trace::new())
             }
