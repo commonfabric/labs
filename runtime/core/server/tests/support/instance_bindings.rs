@@ -641,36 +641,39 @@ async fn a_page_that_reconnects_shows_the_value_that_an_input_was_bound_to() {
     server.stop().await;
 }
 
-/// A person has no row of their own in a root before their first change. Until
-/// then, they see the value that is bound to the input.
+/// An update that makes a field personal leaves the owner of a home without a
+/// value of their own. Until their first change, they see the bound one.
 #[tokio::test]
-async fn a_root_that_reconnects_shows_the_value_that_an_input_was_bound_to() {
-    let source = CARD
-        .replace("type PatternState", "type PatternState,type PerUser")
-        .replace("title:string", "title:PerUser<string>");
+async fn a_home_that_reconnects_shows_the_value_that_an_input_was_bound_to() {
+    use super::root_upgrades::{FIRST_SAVE, upgrade};
+
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let bindings = |lock: &PlanLock| {
         let title = lock.exports.active["input:entry#Page.title"];
         [(title, text("bound"))].into()
     };
-    let modules = [("main.tsx", source.as_str())];
-    let (frame, card, space) =
-        install_instance(&server, 10, "main.tsx", &modules, bindings, true).await;
+    let (frame, card, space) = set_up_home(&server, &[("main.tsx", CARD)], bindings).await;
     let Value::Bytes(root) = result(&frame) else {
         panic!("{frame:?}")
     };
-    let app: Space = (space.0, root.as_slice().try_into().unwrap());
-    let page = shows(open(&server, 2, app, &card).await, "bound");
+    let home: Space = (space.0, root.as_slice().try_into().unwrap());
     let mut owner = server.connect(1).await;
-    bind_title(&mut owner, space, app.1, &card, 42, text("updated")).await;
-    shows(open(&server, 2, app, &card).await, "updated");
-    let reply = resumed(&server, 2, app, &card, page.positions).await;
+    let personal = CARD
+        .replace("type PatternState", "type PatternState,type PerUser")
+        .replace("title:string", "title:PerUser<string>");
+    let retired = [("relations", "entry#Page/PerSpace")];
+    let card = upgrade(&mut owner, home.0, personal, &card, &retired, FIRST_SAVE).await;
+    let page = shows(open(&server, 1, home, &card).await, "bound");
+    bind_title(&mut owner, space, home.1, &card, 42, text("updated")).await;
+    shows(open(&server, 1, home, &card).await, "updated");
+    let reply = resumed(&server, 1, home, &card, page.positions).await;
     assert_value(&delivered(reply), text("updated"));
     server.stop().await;
 }
 
-/// Changes to rows belong to the version of the pattern that drew the page.
+/// Changes to rows belong to the version of the pattern that drew the page. An
+/// update leaves the space at its position, so another change has to follow it.
 #[tokio::test]
 async fn a_page_that_reconnects_after_an_update_gets_the_new_version() {
     let dir = tempfile::tempdir().unwrap();
@@ -685,6 +688,7 @@ async fn a_page_that_reconnects_after_an_update_gets_the_new_version() {
         matches!(updated, SaveResult::Accepted { .. }),
         "{updated:?}"
     );
+    instance(&mut owner, target, &card, 14, &[("title", text("other"))]).await;
     let reply = resumed(&server, 1, app, &card, page.positions).await;
     shows(reply, "new bound");
     server.stop().await;
