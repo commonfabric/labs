@@ -1,5 +1,7 @@
 //! Checks the types of bindings across separately interned plan schemas.
 
+use std::collections::BTreeMap;
+
 use super::{reasons::*, schema::scan_work, *};
 use crate::upgrade::{Arguments, accepts_arguments};
 
@@ -29,6 +31,7 @@ impl<'a> Schema<'a> {
         let mut seen = TypePairs::new();
         compatible_unless(
             &mut seen,
+            None,
             self.budget,
             (self.plan, local),
             (imported, remote),
@@ -160,14 +163,17 @@ fn compatible(
     remote: TypeId,
 ) -> Check<bool> {
     let mut seen = TypePairs::new();
-    compatible_unless(&mut seen, budget, (plan, local), (imported, remote), true)
+    let (local, remote) = ((plan, local), (imported, remote));
+    compatible_unless(&mut seen, None, budget, local, remote, true)
 }
 
 /// Compares two types, apart from the pairs in `accepted`. The pairs it
-/// compares are added there, also when it does not accept them all. The names
-/// of record fields count only if `named` is set.
+/// compares are added there, also when it does not accept them all. With
+/// `owners`, a reference to a stored row fits by the relation of that row. The
+/// names of record fields count only if `named` is set.
 pub(super) fn compatible_unless(
     accepted: &mut TypePairs,
+    owners: Option<&RowOwners>,
     budget: &schema::Budget,
     (plan, local): (&ExecutablePlan, TypeId),
     (imported, remote): (&ExecutablePlan, TypeId),
@@ -198,7 +204,7 @@ pub(super) fn compatible_unless(
             .types
             .get(remote.0 as usize)
             .ok_or(UnknownType(remote))?;
-        if !shape(budget, plan, local, imported, remote, &mut pairs)? {
+        if !shape(owners, budget, plan, local, imported, remote, &mut pairs)? {
             return Ok(false);
         }
     }
@@ -206,6 +212,7 @@ pub(super) fn compatible_unless(
 }
 
 fn shape(
+    owners: Option<&RowOwners>,
     budget: &schema::Budget,
     plan: &ExecutablePlan,
     local: &TypeDef,
@@ -252,7 +259,10 @@ fn shape(
             return Ok(fields(l, r, pairs));
         }
         (TypeDef::Reference { kind: l }, TypeDef::Reference { kind: r }) => {
-            return reference(budget, plan, l, imported, r, pairs);
+            return match owners {
+                Some(owners) => stored_reference(owners, budget, plan, l, imported, r, pairs),
+                None => reference(budget, plan, l, imported, r, pairs),
+            };
         }
         // Effect-vector provenance is local to the sink that produced it.
         (
@@ -281,6 +291,43 @@ fn fields<K: Ord>(
         pairs.push((l.ty, r.ty));
     }
     true
+}
+
+/// Compares two references that a stored field can hold.
+///
+/// A reference designates a row (DATA-10) and holds nothing of it, so it stays
+/// good while it names rows of the same relations. What may change in those
+/// rows is decided where their relation is compared.
+fn stored_reference(
+    owners: &RowOwners,
+    budget: &schema::Budget,
+    plan: &ExecutablePlan,
+    local: &RefKind,
+    imported: &ExecutablePlan,
+    remote: &RefKind,
+    pairs: &mut Vec<(TypeId, TypeId)>,
+) -> Check<bool> {
+    if let (RefKind::RowRef { row_type: l }, RefKind::RowRef { row_type: r }) = (local, remote)
+        && let Some(same) = owners.same(*l, *r)
+    {
+        return Ok(same);
+    }
+    // It names its owner by a reference to that row.
+    if let RefKind::PerRowRef { .. } = local {
+        return reference(budget, plan, local, imported, remote, pairs);
+    }
+    // Another pattern can supply what any other reference names, and its types
+    // are not compared in this upgrade. So they have to be as before.
+    let (mut named, mut seen) = (Vec::new(), TypePairs::new());
+    if !reference(budget, plan, local, imported, remote, &mut named)? {
+        return Ok(false);
+    }
+    for (l, r) in named {
+        if !compatible_unless(&mut seen, None, budget, (plan, l), (imported, r), true)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn reference(
@@ -804,6 +851,64 @@ impl PlanSchema<'_> {
             local,
             provider.plan,
             remote,
+        )
+        .unwrap_or(false)
+    }
+}
+
+/// The relations that each row type of two versions of one pattern belongs to.
+///
+/// A relation keeps its number through a change of its name or its fields
+/// (LIFE-2). Only relations without fields can share a row type.
+pub(super) struct RowOwners {
+    old: BTreeMap<TypeId, Vec<RelationId>>,
+    new: BTreeMap<TypeId, Vec<RelationId>>,
+}
+
+impl RowOwners {
+    /// Reports whether both row types belong to the same relations. There is
+    /// no answer if neither belongs to one. The store compares a column of
+    /// references in the same way.
+    fn same(&self, before: TypeId, after: TypeId) -> Option<bool> {
+        match (self.old.get(&before), self.new.get(&after)) {
+            (None, None) => None,
+            (before, after) => Some(before == after),
+        }
+    }
+}
+
+/// Compares the types of stored fields between two versions of one pattern.
+pub(crate) struct StoredTypes<'a> {
+    old: &'a PlanSchema<'a>,
+    new: &'a PlanSchema<'a>,
+    owners: RowOwners,
+}
+
+impl<'a> StoredTypes<'a> {
+    pub fn new(old: &'a PlanSchema<'a>, new: &'a PlanSchema<'a>) -> Self {
+        let owners = |schema: &PlanSchema<'_>| {
+            let mut owners = BTreeMap::<TypeId, Vec<RelationId>>::new();
+            for (id, relation) in &schema.plan.relations {
+                owners.entry(relation.row_type).or_default().push(*id);
+            }
+            owners
+        };
+        let owners = RowOwners {
+            old: owners(old),
+            new: owners(new),
+        };
+        Self { old, new, owners }
+    }
+
+    /// Checks that a value stored in a field of type `before` can be read as `after`.
+    pub fn accepts(&self, before: TypeId, after: TypeId) -> bool {
+        compatible_unless(
+            &mut TypePairs::new(),
+            Some(&self.owners),
+            &schema::Budget::default(),
+            (self.old.plan, before),
+            (self.new.plan, after),
+            true,
         )
         .unwrap_or(false)
     }

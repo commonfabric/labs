@@ -7,8 +7,9 @@ use commonfabric_core_exec::{
     client::{
         Allocation, BrowserPolicy, BrowserSession, BrowserSubscription, ConfirmedDelta,
         ConfirmedRow, Event, First, Frame, Gesture, GestureMode, Outcome, PlanBytes, RowEdit,
-        SessionFields, Settlement,
+        SessionFields, Settlement, TabLists, TabValues, tab_lists::TabRow,
     },
+    render::{Change, InstanceRef},
     subs::ViewWindow,
 };
 use commonfabric_core_ir::plan::*;
@@ -123,6 +124,34 @@ impl Core {
             Ok(output)
         })();
         self.page_reply(result)
+    }
+
+    /// Renders the first screen that the host has already drawn from `drawn`,
+    /// the server's changes, so that the next frame has nothing to add. A
+    /// server of another version can draw a screen in another way. The next
+    /// frame then starts with an `Unmount`, which has the host remove what it
+    /// drew, and contains this render.
+    fn take_over(&mut self, drawn: &[u8], now_ms: f64) -> Result<()> {
+        let mut differs = false;
+        let taken = self.browser.tick_with(now_ms, |batch| {
+            let mut rendered = Writer::payload();
+            // The next frame encodes this render again and reports an error
+            // that keeps it from being encoded.
+            differs = render::batch(&mut rendered, &batch).is_err() || rendered.finish() != drawn;
+            // A refused publication leaves the render for the next frame.
+            if differs {
+                Err(Refusal::Refused)
+            } else {
+                Ok(())
+            }
+        });
+        if differs {
+            self.retired.push(Change::Unmount {
+                instance: InstanceRef::Explicit(0),
+            });
+            return Ok(());
+        }
+        taken.map_err(refusal)
     }
 
     /// Flushes the browser's staged changes for the next frame.
@@ -297,19 +326,8 @@ impl Core {
                     plans,
                 };
                 let classes = labels(label_bytes)?;
-                if let Some(changes) = changes {
-                    let mut verified = Writer::payload();
-                    render::batch(
-                        &mut verified,
-                        &first
-                            .initial_render_with_views(&classes, &support, projected.clone())
-                            .map_err(refusal)?,
-                    )?;
-                    if verified.finish() != changes {
-                        return Err(Error::Encoding);
-                    }
-                }
-                let adopt = sequence == 1 && changes.is_some();
+                // The host applies a change list only with the first delivery.
+                let adopted = changes.filter(|_| sequence == 1);
                 let time = first.policy.time;
                 // A host-local history reset retires rows and predictions before
                 // applying a baseline whose counters may have moved backward.
@@ -320,10 +338,8 @@ impl Core {
                     .first_with_views(first, support, classes, projected)
                     .map_err(refusal)?;
                 shown = Some(id);
-                if adopt {
-                    self.browser
-                        .tick_composed(time as f64 * 1000.)
-                        .map_err(refusal)?;
+                if let Some(changes) = adopted {
+                    self.take_over(changes, time as f64 * 1000.)?;
                 }
             }
             5 => {
@@ -1041,16 +1057,16 @@ fn event_message(event: &Event) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Encodes the session fields of an event. It names all of those in
+/// Encodes the tab's values for an event. It names all of those in
 /// `spare_values`, and has as many of their values as fit. The handler's own
 /// values come first.
 fn event_values(event: &Event) -> Result<Vec<u8>> {
     let mut kept = event.session_values.clone();
     let mut room = MAX_SESSION_VALUES;
-    room = room.saturating_sub(session_values(&kept, &event.causes)?.len());
+    room = room.saturating_sub(tab_values(&kept, &event.causes)?.len());
     for named in [true, false] {
         for (slot, value) in &event.spare_values {
-            if event.session_values.contains_key(slot) {
+            if event.session_values.fields.contains_key(slot) {
                 continue;
             }
             let mut value = value.clone();
@@ -1058,7 +1074,7 @@ fn event_values(event: &Event) -> Result<Vec<u8>> {
                 value.value = Value::Reason(UnavailableReason::Refused).into();
             }
             fit(
-                &mut kept,
+                &mut kept.fields,
                 &mut room,
                 slot.clone(),
                 value,
@@ -1067,7 +1083,7 @@ fn event_values(event: &Event) -> Result<Vec<u8>> {
             )?;
         }
     }
-    session_values(&kept, &event.causes)
+    tab_values(&kept, &event.causes)
 }
 
 /// Adds a session field to those that a message carries. Unless it has to be
@@ -1101,6 +1117,34 @@ fn resumed_values(values: SessionFields) -> Result<Vec<u8>> {
         fit(&mut kept, &mut room, slot, value, &causes, false).ok();
     }
     session_values(&kept, &causes)
+}
+
+/// Encodes the values of a tab that an event carries. The lists follow the
+/// fields.
+fn tab_values(values: &TabValues, causes: &Causes) -> Result<Vec<u8>> {
+    let fields = session_values(&values.fields, causes)?;
+    if values.lists.is_empty() {
+        return Ok(fields);
+    }
+    let mut output = Writer::payload();
+    if fields.is_empty() {
+        output.u32(0)?;
+    }
+    output.bytes(&fields)?;
+    count(&mut output, values.lists.len())?;
+    for (relation, rows) in &values.lists {
+        output.u32(relation.0)?;
+        count(&mut output, rows.len())?;
+        for row in rows {
+            output.bytes(row.id.as_bytes())?;
+            count(&mut output, row.fields.len())?;
+            for (field, value) in &row.fields {
+                output.u32(field.0)?;
+                encode_value(&mut output, &value.value, 0, causes, true)?;
+            }
+        }
+    }
+    Ok(output.finish())
 }
 
 fn session_values(values: &SessionFields, causes: &Causes) -> Result<Vec<u8>> {
@@ -1355,8 +1399,6 @@ impl NewRows {
     }
 }
 
-type SessionValues = BTreeMap<(commonfabric_core_exec::RowKey, FieldId), Datum>;
-
 /// Without `NewRows`, a row that a waiting event creates has a zero identifier.
 struct Inputs<'a>(Option<&'a NewRows>, bool);
 
@@ -1460,6 +1502,48 @@ impl Inputs<'_> {
         })?;
         Ok(Value::Record(fields))
     }
+
+    fn tab_values(
+        &self,
+        read: &mut Reader,
+        label: &commonfabric_core_kernel::TimedLabel,
+    ) -> Result<TabValues> {
+        // Only a field outside a list can lack its value.
+        let datum = |read: &mut Reader, lacking: bool| {
+            let field = FieldId(read.u32()?);
+            let value = match read.byte()? {
+                18 if lacking => match read.byte()? {
+                    2 => Value::Reason(UnavailableReason::Refused),
+                    _ => return Err(Error::Encoding),
+                },
+                tag => self.input_value(read, 0, tag, label)?,
+            };
+            Ok((field, Datum::new(value, label.clone())))
+        };
+        let mut fields = SessionFields::new();
+        for _ in 0..read.count(MAX_ITEMS, 42)? {
+            let tag = read.byte()?;
+            let row = self.row(read, tag)?;
+            let (field, value) = datum(read, true)?;
+            if fields.insert((row, field), value).is_some() {
+                return Err(Error::Encoding);
+            }
+        }
+        let mut lists = TabLists::new();
+        if !read.remaining().is_empty() {
+            lists = table(read, 8, |read| {
+                let relation = RelationId(read.u32()?);
+                let rows = entries(read, 36, |read| {
+                    Ok(TabRow {
+                        id: id_from_bytes(&read.fixed()?),
+                        fields: table(read, 5, |read| datum(read, false))?,
+                    })
+                })?;
+                Ok((relation, rows))
+            })?;
+        }
+        Ok(TabValues { fields, lists })
+    }
 }
 
 impl Core {
@@ -1535,41 +1619,32 @@ impl Core {
         Some(write.finish())
     }
 
-    /// Decodes exactly one value per session field with the host-supplied label.
+    /// Decodes the tab's fields and lists that an event carries, with the
+    /// host-supplied label. Each field and each list occurs once.
+    pub fn tab_values(
+        bytes: &[u8],
+        label: &commonfabric_core_kernel::TimedLabel,
+        created: &NewRows,
+    ) -> Option<TabValues> {
+        if bytes.is_empty() {
+            return Some(TabValues::default());
+        }
+        let mut read = Reader::payload(bytes);
+        let values = Inputs(Some(created), false)
+            .tab_values(&mut read, label)
+            .ok()?;
+        read.finish().ok()?;
+        Some(values)
+    }
+
+    /// As `tab_values`, for a message that has no lists.
     pub fn session_inputs(
         bytes: &[u8],
         label: &commonfabric_core_kernel::TimedLabel,
         created: &NewRows,
-    ) -> Option<SessionValues> {
-        let mut fields = BTreeMap::new();
-        if bytes.is_empty() {
-            return Some(fields);
-        }
-        let mut read = Reader::payload(bytes);
-        let inputs = Inputs(Some(created), false);
-        for _ in 0..read.count(MAX_ITEMS, 42).ok()? {
-            let tag = read.byte().ok()?;
-            let row = inputs.row(&mut read, tag).ok()?;
-            let field = FieldId(read.u32().ok()?);
-            let tag = read.byte().ok()?;
-            // Only here can a message name a field without its value.
-            let value = if tag == 18 {
-                if read.byte().ok()? != 2 {
-                    return None;
-                }
-                Value::Reason(UnavailableReason::Refused)
-            } else {
-                inputs.input_value(&mut read, 0, tag, label).ok()?
-            };
-            if fields
-                .insert((row, field), Datum::new(value, label.clone()))
-                .is_some()
-            {
-                return None;
-            }
-        }
-        read.finish().ok()?;
-        Some(fields)
+    ) -> Option<SessionFields> {
+        let values = Self::tab_values(bytes, label, created)?;
+        values.lists.is_empty().then_some(values.fields)
     }
 }
 
@@ -1801,7 +1876,10 @@ mod tests {
             handler: HandlerId(4),
             target: None,
             causes: Default::default(),
-            session_values: SessionFields::from([own.clone()]),
+            session_values: TabValues {
+                fields: SessionFields::from([own.clone()]),
+                ..Default::default()
+            },
             spare_values: spare_values.collect(),
             created_at: 0.0,
             owning_row: None,
@@ -1818,6 +1896,25 @@ mod tests {
         for (n, slot) in event.spare_values.keys().enumerate().take(99) {
             let expected = if n < whole { &text } else { &refused };
             assert_eq!(*sent[slot].value, *expected, "{n}");
+        }
+    }
+
+    #[test]
+    fn the_next_frame_replaces_a_first_drawing_only_if_the_core_renders_another() {
+        let nothing = [0; 8];
+        let unmount = [0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0];
+        let time = [b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat();
+        let cases: [(&[u8], &[u8]); 3] =
+            [(&nothing, &nothing), (&[0; 9], &unmount), (&[], &unmount)];
+        for (drawn, frame) in cases {
+            // A core without views renders nothing.
+            let mut core = Core::default();
+            core.take_over(drawn, 0.).unwrap();
+            for expected in [frame, &nothing] {
+                let reply = core.tick(&time);
+                let payload = reply.strip_prefix(b"CRAB\x01\x00").unwrap();
+                assert!(payload.starts_with(expected), "{payload:?}");
+            }
         }
     }
 
@@ -2005,6 +2102,55 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn the_lists_of_a_tab_follow_its_fields_in_an_event() {
+        use commonfabric_core_exec::RowKey;
+        let label = commonfabric_core_kernel::LabelDictionary::new().public();
+        let row = |id: u8, fields: &[(u32, i64)]| TabRow {
+            id: id_from_bytes(&[id; 32]),
+            fields: fields
+                .iter()
+                .map(|&(field, n)| (FieldId(field), Datum::new(Value::Int(n), label.clone())))
+                .collect(),
+        };
+        let own = RowKey {
+            relation: RelationId(3),
+            id: id_from_bytes(&[8; 32]),
+        };
+        let fields = SessionFields::from([(
+            (own, FieldId(1)),
+            Datum::new(Value::Bool(true), label.clone()),
+        )]);
+        let lists = TabLists::from([
+            (RelationId(4), vec![]),
+            (
+                RelationId(5),
+                vec![row(2, &[(0, 7), (6, 8)]), row(1, &[(0, 9)])],
+            ),
+        ]);
+        let decode = |bytes: &[u8]| Core::tab_values(bytes, &label, &NewRows::default());
+        for fields in [SessionFields::new(), fields] {
+            let without = TabValues {
+                fields: fields.clone(),
+                lists: TabLists::new(),
+            };
+            let bytes = tab_values(&without, &Causes::new()).unwrap();
+            assert_eq!(bytes, session_values(&fields, &Causes::new()).unwrap());
+            assert_eq!(decode(&bytes), Some(without));
+
+            let values = TabValues {
+                fields,
+                lists: lists.clone(),
+            };
+            let bytes = tab_values(&values, &Causes::new()).unwrap();
+            assert_eq!(decode(&bytes), Some(values));
+            assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
+            // A message that can have no list refuses one.
+            let session = Core::session_inputs(&bytes, &label, &NewRows::default());
+            assert_eq!(session, None);
+        }
     }
 
     #[test]

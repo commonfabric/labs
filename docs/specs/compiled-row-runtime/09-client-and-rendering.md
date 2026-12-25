@@ -872,11 +872,22 @@ server's durable store (DATA-24).
 - **CLIENT-53.** A handler that reads session-scope rows and writes rows of
   another scope runs on the client as a prediction and on the server for the
   commit. The plan lists the session-scope fields the handler reads, and the
-  `event` message carries the values that they had before the handler ran. On
-  the server they are inputs of the event, with the label of a value the acting
-  principal supplied. The same holds for a verb of another instance that the
-  handler calls: a call runs in the session of the event that causes it, so the
-  verb reads the session-scope values that its instance has in that tab.
+  `event` message carries the values that they had before the handler ran. It
+  also carries each session-scope list that the handler can read or that has a
+  row which one of these values names. It states every row of the list in order,
+  with the fields that the handler reads, and it states a list without rows too.
+  On the server these are inputs of the event, with the label of a value the
+  acting principal supplied, and the rows of a list exist for this run alone.
+  The message has no labels, so the client leaves out a whole list if not
+  everybody may read each part of it that the message would state. The server
+  refuses an event as `invalid` if its handler read a session-scope field or
+  list that the message does not carry, or if it would store a reference to a
+  session-scope row. The values are bounded in bytes. An event over the bound is
+  refused as `budget` with the bound `event-bytes` (CALL-29).
+
+  The same holds for a verb of another instance that the handler calls: a call
+  runs in the session of the event that causes it, so the verb reads the
+  session-scope values that its instance has in that tab.
   The message names the session-scope fields that the tab has changed in other
   instances and that an exported verb of their instance can read. A field that
   it does not name has the value that the server holds for the tab, or its
@@ -899,6 +910,9 @@ server's durable store (DATA-24).
   If a called verb reads such a field, the server refuses the event as
   unavailable. It does not read another value instead, since the tab holds one
   that it does not know.
+  The message states no session-scope list of another instance. The server
+  refuses the event in the same way if a called verb reads such a list of an
+  instance that the browser draws.
   An event with no tab behind it, such as one from a rule or from `cf call`,
   reads the defaults, and what it writes to session-scope rows ends with it. A
   press that calls a verb in another space belongs to its tab in the same way,
@@ -927,7 +941,9 @@ server's durable store (DATA-24).
   confidentiality that it has on the server and no integrity, since the
   client cannot vouch for it in a later event. The client's own run stays
   in force for changes to a session-scope list, and for the fields too where
-  nothing is returned:
+  nothing is returned. A client that lacks a stored field which the handler
+  writes runs it only once the event has committed, and drops that run if it
+  read anything that the space stores. Nothing is returned in these cases:
   - The person may not read one of the values on this page, or a later event
     could not restore its confidentiality from the declaration of the field.
   - An outcome policy or the label of the instance can hide the outcome
@@ -1002,15 +1018,33 @@ require.
   sequential round trip.
 - **CLIENT-58.** A template the client has never received is unseen content,
   and the cold-open target covers delivering it.
-- **CLIENT-59.** The `first` message also carries a change list, in the
+- **CLIENT-59.** The `first` message can also carry a change list, in the
   encoding of a frame's, that fills every hole of the first screen. The
   server evaluates the per-user stage, and the session stage with the
-  defaults of a new session, to produce it. The host can apply it before the
-  worker has started. When the core has installed the plans and the rows it
-  takes over, and its first change list for unchanged state is empty. A
-  `subscribe` says whether the client needs this change list. A client
-  whose worker is already running does not ask for it, so a move from one
-  space to another inside a running application carries rows only.
+  defaults of a new session, to produce it. The list only saves time. The
+  server leaves it out if it cannot compute or encode it, and a host that
+  cannot decode all of it applies none of it.
+
+  The host can apply the list before the worker has started. When the core
+  has installed the plans and the rows, it renders the screen from them and
+  takes over. If its render equals the list, its first change list for
+  unchanged state is empty. If it differs, its first change list replaces
+  the whole screen. Text that a person typed and did not send is then lost,
+  as is the focus.
+
+  A gesture on the applied list waits for the core's first change list. If
+  that list leaves the screen as it is, the gesture is handled as on any
+  screen, and evidence is signed only for values that the control showed
+  and a delivery holds. If the list replaces the screen, a reviewed
+  gesture is refused with the message that the page changed. Another
+  gesture is handled if the core still has its row and its control, as
+  after any update that arrives just before a press.
+
+  A `subscribe` says whether the client needs this change list. It asks
+  only for the first view of a worker that has rendered nothing yet, and
+  only where the server confirmed `first-drawing`
+  ([CONN-5](17-connection-and-compatibility.md)). A view that a running
+  worker adds, and a view that a session gets again, carry rows only.
 - **CLIENT-79.** The HTTP response that carries a first screen is issued
   for a session the server has already authenticated, and the request
   names that session. The response states the session's generation and
@@ -1974,7 +2008,7 @@ presence.
 | A later edit is applied to another row, because the server allocated rows the client did not predict and the outcome lists identifiers by position | CLIENT-46 | T-CLIENT-5 | D-003 |
 | Evidence of a gesture on one item of a list authorizes the same action on another item that shows the same values | CLIENT-65, CLIENT-80 | T-CLIENT-20 | D-023 |
 | The kept components import the Cell runtime, so bundling one brings it all to the client, and a text field submits during composition or keeps stale text after a reset | CLIENT-11, CLIENT-12 | T-CLIENT-15, T-CLIENT-20 | D-024 |
-| A first screen over HTTP races a frame on the socket and moves the client back, and every move between spaces carries a filled change list the running client does not need | CLIENT-59, CLIENT-79 | T-CLIENT-20 | D-029 |
+| A first screen over HTTP races a frame on the socket and moves the client back, and a view that a running worker adds carries a filled change list the client does not need | CLIENT-59, CLIENT-79 | T-CLIENT-20 | D-029 |
 | A page in a web view holds the session's signing key and signs whatever script in it asks for | CLIENT-124 | T-CLIENT-34 | |
 | Each web view of an application runs a core and a session of its own, so rows are held once per view and a gesture in one view is not predicted in another | CLIENT-122 | T-CLIENT-34 | |
 | A widget shows a value on a locked device that only members of its space may read, because the value's label has no confidentiality | CLIENT-129 | T-CLIENT-35 | |
@@ -2167,7 +2201,12 @@ run in a native application in place of a browser.
   already empty, and sends one event for one tap. A frame that arrives
   before the HTTP response of the first screen leaves the client at the
   later state. A subscription from a running worker receives no filled
-  change list.
+  change list. A plain press, a reviewed press and a message sent from a
+  change list that the worker has not taken over yet each wait. They are
+  sent once if the worker renders the same screen, and refused if it
+  replaces the screen. A change list with an unknown command draws nothing,
+  and the worker draws the screen. A client that does not list
+  `first-drawing` receives no change list in the opening view.
 - **T-CLIENT-24. A reviewed action of a template.** The compiler marks
   the matching declared control. A shortcut bound to the same handler
   without an action gets no mark. A `discloses` value that fills no hole, and an argument that reads a view

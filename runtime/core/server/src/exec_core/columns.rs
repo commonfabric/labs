@@ -2,7 +2,6 @@
 
 use super::*;
 use crate::directory::application::Controls;
-use commonfabric_core_exec::Datum;
 use commonfabric_core_ir::identity::SiteId;
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_store::instances::{Labeled, StateKey};
@@ -313,7 +312,7 @@ impl From<PrincipalId> for Viewer<'_, '_> {
 
 /// Session fields of other instances, which an event brings for the verbs that
 /// its handler calls.
-pub(crate) type Carried = BTreeMap<(commonfabric_core_exec::RowKey, FieldId), Datum>;
+pub(crate) type Carried = client::SessionFields;
 
 /// What an event says about the session fields of one instance.
 #[derive(Default)]
@@ -330,20 +329,29 @@ impl Supplied {
         self.withheld.extend(other.withheld);
     }
 
-    /// Whether `run` read a session field whose value only the browser knows.
-    /// `held` says that the browser holds the instance's session fields, and does
-    /// not name in the event those that it has changed.
+    /// Whether `run` read something of the tab that only the browser knows. `held`
+    /// says that the browser holds the session fields and lists of the instance.
+    /// An event brings none of its lists. It names the fields that the tab has
+    /// changed if the session is `named`.
     pub fn lacks(
         &self,
         plan: &ExecutablePlan,
         run: &commonfabric_core_exec::runtime::Run,
         held: bool,
+        named: bool,
     ) -> bool {
-        run.observations.fields.keys().any(|key| {
+        let reads = &run.observations;
+        let ranges = reads.ranges.iter().map(|range| &range.relation);
+        let mut lists = reads.scans.iter().chain(ranges);
+        reads.fields.keys().any(|key| {
             plan.relations[&key.0.relation].scope == Scope::PerSession
                 && !self.fields.contains(key)
-                && (held || self.withheld.contains(key))
-        })
+                && (held && !named || self.withheld.contains(key))
+        }) || held
+            && lists.any(|id| {
+                let relation = &plan.relations[id];
+                relation.scope == Scope::PerSession && !relation.presence()
+            })
     }
 }
 

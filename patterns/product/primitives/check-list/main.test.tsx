@@ -107,12 +107,12 @@ export const edits =
       r.sees(list.quantities, [2]),
       w.presses(control("checkbox", "Toggle 1: Boots")),
       r.sees(list.completed, [true]),
-      r.sends(list.clearCompleted, undefined).refused("policy"),
-      r.sends(list.addItem, { title: "Other" }).refused("policy"),
+      r.sends(list.clearCompleted, undefined).refused("role"),
+      r.sends(list.addItem, { title: "Other" }).refused("role"),
       r.sends(list.toggleItem, ({ read }) => ({ item: read(list.items)[0] }))
-        .refused("policy"),
+        .refused("role"),
       r.sends(list.removeItem, ({ read }) => ({ item: read(list.items)[0] }))
-        .refused("policy"),
+        .refused("role"),
       a.sees(list.summary, "done: Boots"),
       w.presses(button("Clear completed")),
       r.sees(list.titles, []),

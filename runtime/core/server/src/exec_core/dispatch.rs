@@ -585,8 +585,8 @@ fn sends(
 impl Transaction<'_, '_> {
     /// Runs the member calls of `run`, and those that they cause. Returns the
     /// session fields that they wrote, or the disposition of an event that it
-    /// refuses because a called verb needs a reviewed press, or for a file of
-    /// another space.
+    /// refuses because a called verb needs an owner or a reviewed press, or for a
+    /// file of another space.
     ///
     /// A call runs in the session of its caller. It reads the session fields
     /// that the server holds for the member, under those in `carried`, which
@@ -690,10 +690,11 @@ impl Transaction<'_, '_> {
             let (handler, argument) = checked(
                 Member { instance, plan }.resolve_send(&reader, &provider, &entry, source),
             )?;
-            if definition.interface.owner_handlers.contains(&handler)
-                && role(actor.principal, &host.roots.roles) != Some(Role::Owner)
+            let person = role(actor.principal, &host.roots.roles);
+            if definition.interface.owner_handlers.contains(&handler) && person != Some(Role::Owner)
             {
-                return Err("Member verb requires an owner".into());
+                let class = ReasonClass::missing_role(person, Role::Owner);
+                return Ok(Err(refused(class)));
             }
             let verb = definition.handlers[&handler].exported_verb;
             if verb.is_some_and(|verb| host.reviewed.contains(&(plan, verb))) {
@@ -751,9 +752,12 @@ impl Transaction<'_, '_> {
             // browser is of an earlier build.
             let sessions = &host.roots.sessions;
             let named = sessions.get(&actor.id).is_some_and(|s| s.called_values);
-            let held = !named && host.browser_holds(actor.id, destination.0, plan);
-            if supplied.lacks(definition, &next, held) {
+            let held = host.browser_holds(actor.id, destination.0, plan);
+            if supplied.lacks(definition, &next, held, named) {
                 return Ok(Err(refused(ReasonClass::Unavailable)));
+            }
+            if client::tab_lists::leaves_row(definition, &next) {
+                return Ok(Err(refused(ReasonClass::Invalid)));
             }
             let written_fields = next.changes.iter().filter_map(|entry| match &entry.change {
                 Change::Set(key, field, _) => Some((key.clone(), *field)),

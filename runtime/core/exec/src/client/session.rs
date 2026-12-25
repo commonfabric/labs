@@ -178,7 +178,7 @@ impl BrowserCore {
     }
 
     /// Makes the values of instances final whose plan is here.
-    pub(super) fn adopt_unshown(&mut self, plans: &PlanMap<PlanHash, Rc<InstalledPlan>>) {
+    pub(super) fn adopt_unshown(&mut self, plans: &PlanMap<PlanHash, SharedPlan>) {
         for unshown in std::mem::take(&mut self.unshown) {
             let left = &unshown.left;
             let Some(plan) = plans.get(&left.plan) else {

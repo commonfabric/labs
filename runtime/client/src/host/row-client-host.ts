@@ -122,6 +122,12 @@ export interface RowClientHostOptions {
   /** Reports the number of changes applied at the end of a frame. */
   readonly onTick?: (changes: number) => void;
 
+  /**
+   * The core rendered the first screen in another way than the server, and its
+   * render has replaced the one that the page showed.
+   */
+  readonly onRedrawn?: () => void;
+
   readonly onRenderIssues?: (issues: readonly RenderIssue[]) => void;
   readonly onLoadingChange?: (subId: number, loading: boolean) => void;
   /**
@@ -284,6 +290,18 @@ function compareBytes(a: object, b: object) {
   return true;
 }
 
+/** The first screen that the page drew from the server's changes. */
+interface ServerDrawing {
+  /** Whether the core rendered another screen, which has replaced this one. */
+  replaced: boolean;
+
+  /** Compares each press on this screen with the delivery that it shows. */
+  readonly checks: (() => void)[];
+
+  /** Resolves with the core's first frame. */
+  readonly ended: PromiseWithResolvers<void>;
+}
+
 interface PreparedReview {
   readonly sub: Subscription;
   readonly positions: Positions;
@@ -395,6 +413,9 @@ export class RowClientHost {
   #dirty = false;
   /** How many new baselines of a shown view the page has painted. */
   #baselines = 0;
+
+  /** What the page drew from the server's changes, until the core's first frame. */
+  #drawing?: ServerDrawing;
   #editorPaints = 0;
   #settlement?: PromiseWithResolvers<void>;
   #cancelSettlement?: () => void;
@@ -424,7 +445,7 @@ export class RowClientHost {
       ...options.renderer,
       onReviewPress: (target) => this.#reviewPress(target),
       onReview: (target) => this.#review(target),
-      onEvent: (event) => this.submit(event),
+      onEvent: (event, current) => this.submit(event, undefined, current),
       onGuest: (event, signal) =>
         new Promise((resolve) => {
           const close = () => resolve({ kind: "fault" });
@@ -602,17 +623,25 @@ export class RowClientHost {
   }
 
   /**
+   * Whether the view shows the server's drawing on an open connection. Only the
+   * core's first frame tells whether a delivery holds what the page shows.
+   */
+  #awaitsCore(sub: Subscription | undefined) {
+    return this.#drawing !== undefined && this.#connected &&
+      !this.#restoringConnection && !this.#recoveringSubs.size &&
+      this.#subscriptions.size === 1 && !!sub;
+  }
+
+  /**
    * Compares what a control showed with the latest delivery, each time that
    * the result is called. It gives the bindings if the delivery holds those
    * values, and otherwise says whether a later one still can.
    */
   #disclosure(sub: Subscription, target: ReviewTarget) {
     const digests = new Map<string, string>();
-    return () => {
-      if (
-        !sub.render || !this.#reviewReady(sub) ||
-        this.#subscriptions.get(sub.view.subId) !== sub
-      ) return "changed";
+    const drawing = this.#drawing;
+    const compare = () => {
+      if (!sub.render) return "unconfirmed";
       const bindings: Binding[] = [];
       let settled = false;
       for (const [name, column] of target.columns) {
@@ -637,6 +666,17 @@ export class RowClientHost {
       }
       return settled ? "superseded" : "unconfirmed";
     };
+    const check = () => {
+      if (
+        drawing?.replaced || this.#subscriptions.get(sub.view.subId) !== sub
+      ) return "changed";
+      if (this.#awaitsCore(sub)) {
+        return compare() === "changed" ? "changed" : "unconfirmed";
+      }
+      return sub.render && this.#reviewReady(sub) ? compare() : "changed";
+    };
+    drawing?.checks.push(check);
+    return check;
   }
 
   #reviewPress(target: ReviewTarget) {
@@ -657,29 +697,36 @@ export class RowClientHost {
       this.#options.document === globalThis.document;
     if (direct && target.onFocus) return;
     const sub = this.#subscriptions.values().next().value;
+    const drawing = transport.welcome?.interaction && this.#awaitsCore(sub)
+      ? this.#drawing
+      : undefined;
     // A component may submit directly without a pointer or Space press.
-    if (direct && !this.#reviewReady(sub)) {
+    if (direct && !drawing && !this.#reviewReady(sub)) {
       this.#refuseChanged();
       return;
     }
     if (
       (!confirm && !direct) || !this.#connected ||
-      this.#subscriptions.size !== 1 ||
-      !sub?.view.instance || !sub.positions
+      this.#subscriptions.size !== 1 || !sub?.view.instance
     ) return;
     const { space, instance } = sub.view;
-    const { positions } = sub;
+    const pin = () => {
+      const { positions, render } = sub;
+      const bindings = render?.labels.bindings({
+        ...target,
+        template: target.windowId,
+      });
+      return positions && {
+        positions,
+        render: render && bindings ? { seq: render.seq, bindings } : undefined,
+      };
+    };
+    let pinned = pin();
+    if (!pinned && !drawing) return;
     const owningRow = target.owningRow ?? instance;
-    const bindings = sub.render?.labels.bindings({
-      ...target,
-      template: target.windowId,
-    });
-    const render = sub.render && bindings
-      ? { seq: sub.render.seq, bindings }
-      : undefined;
     const reply = Promise.withResolvers<string | undefined>();
     if (transport.welcome?.interaction) {
-      if (!render && !direct) return;
+      if (!pinned?.render && !direct && !drawing) return;
       // The session signs this single-use identifier with the invocation.
       // The server checks the delivery and validity independently.
       reply.resolve(crypto.getRandomValues(new Uint8Array(32)).toHex());
@@ -695,7 +742,7 @@ export class RowClientHost {
           owningRow,
           templateHash: target.templateHash,
           actionNode: target.node,
-          positions,
+          positions: pinned!.positions,
         },
       });
       this.#reviews.set(
@@ -776,7 +823,8 @@ export class RowClientHost {
             );
           };
           const waits = () =>
-            this.#pending.pending && disclosure() === "unconfirmed";
+            (this.#drawing !== undefined || this.#pending.pending) &&
+            disclosure() === "unconfirmed";
           this.#submit(
             event,
             { target, waits, sign },
@@ -787,7 +835,18 @@ export class RowClientHost {
           );
           return;
         }
-        if (!confirm || (direct && !render)) return;
+        if (!confirm) return;
+        if (drawing) {
+          await drawing.ended.promise;
+          if (left()) return;
+          if (replaced()) return this.#refuseChanged();
+          if (typeof disclosure() === "string") {
+            return this.#refusePress(target);
+          }
+          pinned = pin();
+        }
+        if (!pinned || (direct && !pinned.render)) return;
+        const { positions, render } = pinned;
         // The server would refuse a text that it does not have.
         if (disclosure() === "superseded") return this.#refusePress(target);
         const confirmation = confirm(describe(positions, owningRow));
@@ -920,14 +979,32 @@ export class RowClientHost {
     });
   }
 
-  /** Enters the core once for a gesture and applies its result on return. */
-  submit(event: RenderEvent, evidence?: Bytes): void {
-    this.#submit(event, evidence);
+  /**
+   * Enters the core once for a gesture and applies its result on return. The
+   * events of the renderer's `onEvent` pass here, so a subclass can override
+   * this method to see each of them. `current` is called at most once, when the
+   * event's turn comes. If it returns false, the event is dropped.
+   */
+  submit(
+    event: RenderEvent,
+    evidence?: Bytes,
+    current?: () => boolean,
+  ): void {
+    this.#submit(
+      event,
+      evidence,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      current,
+    );
   }
 
   /**
    * `proof` is the evidence of a reviewed gesture, or the press that signs it.
-   * `baselines` is the page's count when the person made the gesture.
+   * `baselines` is the page's count when the person made the gesture. An event
+   * for which `current` is false when its turn comes is dropped.
    */
   #submit(
     event: RenderEvent,
@@ -936,6 +1013,7 @@ export class RowClientHost {
     signal?: AbortSignal,
     prepared?: PreparedReview,
     baselines = this.#baselines,
+    current?: () => boolean,
   ): void {
     if (this.#closing) return;
     const mounted = activation(event);
@@ -968,7 +1046,9 @@ export class RowClientHost {
     );
     const submit = () => {
       const { core, codec } = this.#options;
-      if (this.#closing || signal?.aborted) return edits.finish(event);
+      if (this.#closing || signal?.aborted || current?.() === false) {
+        return edits.finish(event);
+      }
       let evidence = proof instanceof Uint8Array ? proof : undefined;
       let entered: EnteredPress | undefined;
       if (press) {
@@ -1091,10 +1171,15 @@ export class RowClientHost {
       return reply;
     };
     const gesture: Gesture = {
-      waits: press && (() =>
-        epoch === this.#recoveryEpoch &&
-        (this.#awaits(repeated()) || press.waits())),
+      waits: () =>
+        this.#drawing !== undefined ||
+        press !== undefined && epoch === this.#recoveryEpoch &&
+          (this.#awaits(repeated()) || press.waits()),
       run: () => {
+        // The core's first frame can replace the page on which the person made
+        // the gesture. The reply to the gesture would not say so.
+        const first = this.#drawing ? this.#tick() : undefined;
+        if (first) return first.then(() => gesture.run());
         if (this.#line.keep(gesture)) return;
         // The reply to a gesture also contains what the core has yet to
         // paint. Paint that first, so that it cannot pass for the gesture's
@@ -1911,9 +1996,27 @@ export class RowClientHost {
     ) {
       input = encodeMessage({ ...delivery, identifiers: new Uint8Array() });
     }
-    const fragment = codec.encodeDelivery(input, ordinal, mode);
+    let drawn: RenderBatch | undefined;
+    let passed = input;
     if (ordinal === 1n && delivery.kind === "first" && delivery.changes) {
-      this.#apply(codec.decodeChanges(delivery.changes));
+      try {
+        drawn = codec.decodeChanges(delivery.changes);
+      } catch {
+        // The server can know a command that this page does not. Without the
+        // changes the core renders the whole screen itself.
+        passed = encodeMessage({ ...delivery, changes: undefined });
+        const kept = baselineMode.get(input);
+        if (kept) baselineMode.set(passed, kept);
+      }
+    }
+    const fragment = codec.encodeDelivery(passed, ordinal, mode);
+    if (drawn) {
+      this.#apply(drawn);
+      this.#drawing = {
+        replaced: false,
+        checks: [],
+        ended: Promise.withResolvers(),
+      };
     }
     const accept = (payload: Bytes) => {
       this.#heldPlanHashes = [
@@ -2115,6 +2218,7 @@ export class RowClientHost {
         if (sub) {
           sub.policyEpoch = epoch;
           sub.render = render(message.rows);
+          for (const check of this.#drawing?.checks ?? []) check();
           this.#renderer.validateReviewPresses();
           sub.positions = message.positions;
           sub.heldPlanHashes = this.#heldPlanHashes;
@@ -2577,7 +2681,17 @@ export class RowClientHost {
         this.#requestPaint();
       }, Math.max(0, batch.deadlineMs - this.#clock.now()));
     }
-    this.#apply(batch);
+    const drawing = this.#drawing;
+    this.#drawing = undefined;
+    const [change] = batch.changes;
+    // No view has the instance 0. The core names it to replace the page.
+    if (drawing && change?.kind === "Unmount" && change.instance === 0) {
+      drawing.replaced = true;
+      this.#renderer.clear();
+      this.#apply({ ...batch, changes: batch.changes.slice(1) });
+      this.#options.onRedrawn?.();
+    } else this.#apply(batch);
+    drawing?.ended.resolve();
     this.#options.onTick?.(batch.changes.length);
   }
 

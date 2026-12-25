@@ -123,6 +123,12 @@ named features.
   runs all the same, and the tab keeps the values of the called instance that
   it has. The server of a client that comes through a router does not learn the
   feature.
+  An engine client that lists `first-drawing` draws the change list of a
+  `first` before its core has rendered
+  ([CLIENT-59](09-client-and-rendering.md)). The server confirms it in
+  `welcome`, and gives the opening reads of CONN-9 a change list only in a
+  session that listed it. A client asks for a change list in its own
+  `subscribe` only after that confirmation.
   With `list-reason`, a page can receive why a list has no rows (VIEW-79). A
   page that does not list it receives the refusal of the whole view instead,
   because a list without rows would look empty. A server that opens a view of
@@ -238,13 +244,15 @@ closes that connection without an `open`.
   When enrolling a device, the client may include the issuer's signed
   home-space genesis as a `create` message in tag 12. The issuer must be
   both the space identifier and its first owner. This requires one direct,
-  unrestricted, expiring `represents` link that names this server, with no
-  additional session scope or `reads-for` grant. The server verifies the
-  device signature and delegation before using the genesis. It creates a
-  home space only for a missing local registration, under the ordinary
-  creation policy and quota. It must establish that the delegation is
-  unrevoked before it sends `welcome`. There is no separate reply to the
-  embedded `create`.
+  expiring `represents` link that names this server, with every space and
+  verb in scope and the `owner` role, and no additional session scope or
+  `reads-for` grant. The link may forbid further delegation, as a device's
+  does ([IDENT-10](22-identity-and-delegation.md#representing-a-principal)).
+  The server verifies the device signature and delegation before using the
+  genesis. It creates a home space only for a missing local registration,
+  under the ordinary creation policy and quota. It must establish that the
+  delegation is unrevoked before it sends `welcome`. There is no separate
+  reply to the embedded `create`.
   The server advertises `acts-for-write-bound` in its description,
   challenge and the optional offers field of `welcome` (tag 9). A
   client can require it in `open` to ensure the server applies
@@ -303,7 +311,8 @@ closes that connection without an `open`.
      matching its ID and kind. Without a matching presentation
      the sequence ends. The subscription starts with an empty cursor, a
      window of 65,536, no parameters, no held plans and no saved
-     positions.
+     positions. It asks for a change list if the session listed
+     `first-drawing`.
 - **CONN-10.** A nonce is used once. An `open` that names a nonce the
   server did not send on this connection, or that arrives after the time
   the deployment's configuration allows, is refused.
