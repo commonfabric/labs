@@ -1,6 +1,7 @@
 //! Measures a chat by the number of pattern offers that it stores. The program
 //! is for a comparison of two versions of the server and runs only when asked:
-//! `CASE` is `plain`, `copies` or `distinct`, `SIZES` lists the numbers of offers, and
+//! `CASE` is `plain`, `copies` or `distinct`, `PAIR` adds a second subscription
+//! that every event changes, `SIZES` lists the numbers of offers, and
 //! `CF_WORK_LOG` names the file for the store's own counts.
 
 use super::{
@@ -88,6 +89,7 @@ const open = handler<{name:string;label:string},State>(({name,label},s)=>{
 });
 export const Page = pattern((s:PatternState<State>)=>({
     install:install(s), rename:rename(s), drop:drop(s), open:open(s),
+    names:s.entries.map(e=>({name:e.name,opened:s.opened.length})),
     [UI]:<div><ul>{s.entries.map(e=><li>{e.name}<e.kind/></li>)}</ul><ol>{s.opened.map(o=><li>{o.label}</li>)}</ol></div>
 }));
 "#;
@@ -247,19 +249,31 @@ async fn page(url: &str, app: Space, view: u32) -> (Socket, (Duration, usize), V
     let understands = vec!["base".into(), "mount-reuse".into()];
     let browser = socket::browser();
     let (mut tab, _) = socket::open_with_features(url.into(), 1, browser, None, understands).await;
+    let (cost, first) = subscribe(&mut tab, app, view, 1).await;
+    (tab, cost, first)
+}
+
+/// Subscribes to a view and waits for its first message.
+async fn subscribe(
+    tab: &mut Socket,
+    app: Space,
+    view: u32,
+    sub: u32,
+) -> ((Duration, usize), Vec<u8>) {
     let ClientMessage::Subscribe(mut request) =
         ClientMessage::decode(&subscription(app.0, app.1, view)).unwrap()
     else {
         panic!()
     };
     request.window.count = 2048;
+    request.sub_id = sub;
     let request = ClientMessage::Subscribe(request).encode().unwrap();
     loop {
         let start = Instant::now();
-        let reply = exchange(&mut tab, request.clone()).await;
+        let reply = exchange(tab, request.clone()).await;
         let time = start.elapsed();
         match ServerMessage::decode(&reply).unwrap() {
-            ServerMessage::First(_) => return (tab, (time, reply.len()), reply),
+            ServerMessage::First(_) => return ((time, reply.len()), reply),
             ServerMessage::Refusal(RefusalMessage {
                 reason: Refusal::Busy { retry_after_ms },
                 ..
@@ -297,6 +311,7 @@ async fn settle(tab: &mut Socket) {
 async fn offer_costs() {
     let set = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("Set {name}."));
     let case = set("CASE");
+    let pair = std::env::var_os("PAIR").is_some();
     let copies = match case.as_str() {
         "plain" | "copies" => true,
         "distinct" => false,
@@ -373,7 +388,12 @@ async fn offer_costs() {
             stored += count;
         }
         let (mut tab, _, first) = page(&url, chat, view).await;
-        let what = |step: &str| format!("{case} {size} {step}");
+        if pair {
+            let names = lock.views.active["entry#Page.names"];
+            subscribe(&mut tab, chat, names, 2).await;
+        }
+        let also = if pair { " pair" } else { "" };
+        let what = |step: &str| format!("{case}{also} {size} {step}");
         println!(
             "COST {} | {} offers named, team shown {} times",
             what("page has"),

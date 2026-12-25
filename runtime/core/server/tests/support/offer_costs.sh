@@ -36,4 +36,10 @@ for case in plain copies; do
     run base "$case" "1 100 1000"
   done
 done
+export PAIR=1
+for case in plain copies; do
+  run new "$case" "1 100 1000"
+  run base "$case" "1 100 1000"
+done
+unset PAIR
 run new distinct "1 100 1000"
