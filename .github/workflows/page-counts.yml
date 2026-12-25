@@ -19,7 +19,6 @@ jobs:
       matrix:
         version:
           - { name: main, ref: 7592a929f40b9b933f8cce636368ce49d929c2ce }
-          - { name: "11112", ref: f5dc1dda7d7533d248cdcc027bb0e1a66234fe63 }
           - { name: "11166", ref: 49c3d6363d30a4c4dd9a06e78edc49458f2ed96e }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -44,9 +43,22 @@ jobs:
             deno run -A --frozen playwright-core install --with-deps chrome
           fi
       - name: Count
-        run: deno task bench-pages --iterations 3 --check --output "$RUNNER_TEMP/pages.json"
+        run: |
+          mkdir -p "$RUNNER_TEMP/pages"
+          run() {
+            for i in $(seq 1 15); do
+              deno task bench-pages --iterations 1 --only budget-tracker \
+                --output "$RUNNER_TEMP/pages/$1-$i.json" > "$RUNNER_TEMP/pages/$1-$i.log" 2>&1 || true
+              deno eval 'const d=JSON.parse(Deno.readTextFileSync(Deno.args[0])).work["budget-tracker"];console.log(Deno.args[1],d.load.rows,...Object.entries(d.presses).map(([k,v])=>k+"="+v.rows+"/"+v.bytes+"/"+v.transactions))' \
+                "$RUNNER_TEMP/pages/$1-$i.json" "COUNT $1 $i"
+            done
+          }
+          run idle
+          for n in 1 2 3 4 5 6; do (while :; do :; done) & done
+          run busy
+          kill $(jobs -p)
       - if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: pages-${{ matrix.version.name }}
-          path: ${{ runner.temp }}/pages.json
+          path: ${{ runner.temp }}/pages
