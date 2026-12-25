@@ -2003,6 +2003,12 @@ impl Shared {
         (waiting, fenced().count() - waiting)
     }
 
+    /// When the server tries to open the fenced space `id` again.
+    #[cfg(test)]
+    pub(super) fn reopens_at(&self, id: SpaceId) -> Option<Instant> {
+        self.registry.lock().unwrap().slots.get(&id)?.reopen_at
+    }
+
     pub(super) fn projection_fenced(&self, id: SpaceId, inputs: &BTreeSet<SpaceId>) -> bool {
         self.registry
             .lock()
