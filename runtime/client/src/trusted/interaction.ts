@@ -32,7 +32,7 @@ import type {
 } from "../protocol/messages.ts";
 import type { ResultValue } from "../protocol/outcome.ts";
 import { projectionEdits } from "../protocol/rows.ts";
-import { decodeControl } from "../protocol/session.ts";
+import { type CoreSupport, decodeControl } from "../protocol/session.ts";
 
 function check(ok: boolean): asserts ok {
   if (!ok) throw new TypeError("Invalid interaction");
@@ -901,14 +901,23 @@ export const understoodFeatures = [
 /** A feature a session of this client can list as understood. */
 export type Feature = typeof understoodFeatures[number];
 
-/** Requires compact reviewed evidence on every signed session (CONN-7). */
+/** Features that change what the server sends and that a browser core reads. */
+const coreFeatures: readonly Feature[] = ["mount-reuse"];
+
+/**
+ * Requires compact reviewed evidence on every signed session (CONN-7). A
+ * session with a browser core also understands every feature of the core, so a
+ * host that opens its own session leaves none of them out.
+ */
 export function interactionFeatures(
   understands: readonly Feature[],
   requires: readonly string[] = ["base"],
+  core?: CoreSupport,
 ) {
+  const features = core ? [...understands, ...coreFeatures] : understands;
   return {
     understands: [
-      ...new Set([...understands, editorOccurrence, "d52", compactEvidence]),
+      ...new Set([...features, editorOccurrence, "d52", compactEvidence]),
     ],
     requires: [...new Set([...requires, compactEvidence])],
   };

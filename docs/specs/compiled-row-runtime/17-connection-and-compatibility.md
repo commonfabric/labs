@@ -173,6 +173,12 @@ and signed `event` messages directly after `open` (while `micro` frames
 wait for `welcome`'s `micro_mac_key` and burst limits), and the server
 reads them only after it has sent `welcome`.
 
+A client that learns the server's identity from the description may connect
+before it has verified the description, at the location where it expects the
+socket. It sends no `open` until the description's signature holds. Where the
+signature does not hold, or the description states another location, the client
+closes that connection without an `open`.
+
 | Message | Direction | Carries |
 | --- | --- | --- |
 | `challenge` | Server to client | A nonce, the server's identity, the server's time, and what it offers and requires |
