@@ -70,3 +70,34 @@ async fn a_part_that_cannot_be_drawn_leaves_the_rest_of_the_page() {
     }
     server.stop().await;
 }
+
+/// A part that needs more than its limit loses its place until it needs less.
+#[tokio::test]
+async fn a_part_that_reaches_a_limit_on_the_server_returns_when_it_needs_less() {
+    const LONG: &str = r#"
+import {handler,pattern,UI,type Default,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+const Long = pattern((s:PatternState<{size:number}>)=>({[UI]:<p>{"length "+"x".repeat(s.size).length}</p>}));
+type State = {size:Default<number,3>; cards:Default<{card:InstanceRef<{title:string}>}[],[]>};
+const resize = handler<{size:number},Pick<State,"size">>(({size},s)=>{s.size=size;});
+export const Page = pattern((s:PatternState<State>)=>({
+    resize:resize(s),
+    [UI]: <main><h1>size {s.size}</h1><Long size={s.size}/>
+        {s.cards.map(entry=><section>{entry.card}</section>)}</main>
+}));
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let lock = pattern(&mut owner, space, LONG, 1).await;
+    let app = instance(&mut owner, space, &lock, 2, &[]).await;
+    let (mut tab, first) = Tab::open(&server, "page", app, &lock).await;
+    assert_eq!(times(&first, "length 3"), 1, "{first:?}");
+    assert_eq!(times(&first, UNAVAILABLE), 0, "{first:?}");
+    let size = |size: f64| vec![("size", Argument::Number(Number::new(size)))];
+    call(&mut owner, app, "resize", 90, size(1e9)).await;
+    let failed = tab.follow("page", vec![UNAVAILABLE]).await;
+    assert_eq!(times(&failed, UNAVAILABLE), 1, "{failed:?}");
+    call(&mut owner, app, "resize", 91, size(4.0)).await;
+    tab.follow("page", vec!["length 4"]).await;
+    server.stop().await;
+}

@@ -8,7 +8,7 @@ use crate::{
     http::web_view,
 };
 use commonfabric_core_exec::{
-    Datum, Reference, VerifiedPlan, World,
+    Datum, Reference, Refusal, VerifiedPlan, World,
     cfc::{PartPolicies, Session, meets_requirements},
     client::projected,
     eval::OutputRow,
@@ -144,14 +144,21 @@ const MAX_WINDOWS: usize = 65_536;
 pub(crate) struct Places {
     mounts: Vec<views::Mount>,
     undrawn: Vec<views::Undrawn>,
-    /// Windows made, including those of members that failed afterwards.
+    /// Windows made, and places that could not be drawn.
     made: usize,
+    /// The sub-patterns that the log already names.
+    reported: BTreeSet<(PlanHash, SubPlanUseId)>,
 }
 
 impl Places {
+    /// Whether the subscription has used all the places that it can draw.
+    fn full(&self) -> bool {
+        self.made >= MAX_WINDOWS
+    }
+
     /// Adds a window and returns the ordinal that its own slots name.
     fn push(&mut self, mount: views::Mount) -> Option<u32> {
-        if self.made >= MAX_WINDOWS {
+        if self.full() {
             return None;
         }
         self.made += 1;
@@ -323,25 +330,37 @@ fn walk(
         for (slot, node) in projected::sites(&def.root).into_iter().enumerate() {
             let places = source.places();
             let (mounts, undrawn) = (places.mounts.len(), places.undrawn.len());
-            let drawn = mount(
-                source,
-                eval,
-                request,
-                display,
-                labels,
-                parent,
-                (template, &row, slot),
-                node,
-                trail,
-                roster,
-                parts,
-            );
-            if drawn.is_some() {
+            let mut failure = Failure::new("mount", Refusal::Missing);
+            // A part that fails can cost as much as one that is drawn.
+            if !places.full()
+                && mount(
+                    source,
+                    eval,
+                    request,
+                    display,
+                    labels,
+                    parent,
+                    (template, &row, slot),
+                    node,
+                    trail,
+                    roster,
+                    parts,
+                    &mut failure,
+                )
+                .is_some()
+            {
                 continue;
             }
             let places = source.places();
+            places.made += 1;
             places.mounts.truncate(mounts);
             places.undrawn.truncate(undrawn);
+            if let TemplateNode::Application { sub_plan, .. } = node
+                && places.reported.insert((host.hash(), *sub_plan))
+            {
+                let (plan, view) = (Some(host.hash()), Some(request.view));
+                report(plan, view, "part", "mount", &failure);
+            }
             // An output that the page reads as a value shows nothing, as any
             // value that is not available (LANG-92).
             let value = matches!(node, TemplateNode::Application { sub_plan, .. }
@@ -374,6 +393,7 @@ fn mount(
     trail: &Trail,
     roster: &Roster,
     parts: &mut SharedParts,
+    failure: &mut Failure,
 ) -> Option<()> {
     let host = eval.plan();
     let def = &host.templates[&template];
@@ -521,6 +541,7 @@ fn mount(
                             None => Found::Failed,
                             Some(()) => {
                                 let session = if child.reads_space_members() {
+                                    source.membership();
                                     roster.session(labels)?
                                 } else {
                                     eval.session
@@ -680,7 +701,10 @@ fn mount(
         // What a part looks up is another instance's to choose, so the
         // same holds for any error of such a part.
         Err(_) if looks_up => return Some(()),
-        Err(_) => return None,
+        Err(error) => {
+            *failure = Failure::new("read_view", error);
+            return None;
+        }
     };
     if let Some(((_, next), input)) = cache {
         next.remember(key, hash, view, input, &image);

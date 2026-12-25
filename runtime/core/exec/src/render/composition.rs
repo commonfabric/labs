@@ -799,7 +799,15 @@ impl Evaluator<'_> {
                 cfc::Cause::ChildInput.refused();
             })?;
         counters.fuel_used += run.fuel_used;
-        cfc::event_admitted(&run, self.session.clearance(), labels)?;
+        let clearance = self.session.clearance();
+        // A limit ends the page. The viewer learns of it only if they may see
+        // what the function read.
+        if let Err(fault) = &run.result
+            && labels.can_access_id(clearance, &run.fuel_label) == Ok(true)
+        {
+            return Err(cfc::query_fault(fault.fault));
+        }
+        cfc::event_admitted(&run, clearance, labels)?;
         let value = run.result.map_err(|_| Refusal::Refused)?;
         if !cfc::readable(&value, self.session.clearance(), labels).map_err(|_| Refusal::Refused)? {
             return Err(Refusal::Refused);

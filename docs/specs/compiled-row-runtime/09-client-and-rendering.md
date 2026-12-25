@@ -593,12 +593,14 @@ instance of the sub-pattern's template per item.
   viewer affects only its own place. The rest of the page is drawn, and the
   place shows a short text. The text is the same whether an instance is missing,
   refused or failed, and the surrounding pattern cannot read it. A page cannot
-  run a sub-pattern that stores data yet: one that has a stored field of its own
-  (DATA-36), or a handler that writes a stored field that the page passes to it
-  (LANG-59). An output of a sub-pattern that the page reads as a value shows
-  nothing where the sub-pattern cannot be drawn (LANG-92). A page that reaches a
-  limit while it draws its parts is refused as a whole, because they share one
-  budget. The server also draws no instance inside
+  draw a sub-pattern with a stored field of its own yet (DATA-36). A browser that
+  draws the parts itself also cannot draw one with a handler that writes a stored
+  field that the page passes to it (LANG-59). An output of a sub-pattern that
+  the page reads as a value shows nothing where the sub-pattern cannot be drawn
+  (LANG-92). In the browser all parts share the page's budget, so reaching a
+  limit there refuses the page. The server gives each part a limit of its own,
+  and a part that reaches it loses only its place. The server's log names the
+  pattern of a sub-pattern that it could not draw. The server also draws no instance inside
   itself, at any depth, and at most 12 levels of instances and sub-patterns.
   The place where such a chain ends shows the same text.
 
@@ -2386,7 +2388,7 @@ run in a native application in place of a browser.
   them stands in each row of a list. The page arrives, and only the places of
   these sub-patterns show the text of CLIENT-41. The page follows a change of its
   own state. The same holds if the page can show instances, where the server
-  draws the parts.
+  draws the parts, except that the sub-pattern with the button is drawn there.
 
 ## Interfaces to other modules
 
