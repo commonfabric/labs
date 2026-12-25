@@ -58,7 +58,7 @@ pub(crate) fn run(
     };
     let data = try_map(args, to_data)?;
     let found = op.run(data, regex, fuel).map_err(library_fault)?;
-    typed(found, op.result, label)
+    typed(found, op.result, args.first(), label)
 }
 
 fn operand(datum: &Datum) -> Result<Operand<'_>, RunFault> {
@@ -71,8 +71,14 @@ fn operand(datum: &Datum) -> Result<Operand<'_>, RunFault> {
 
 /// Gives a result the representation that its type has in a plan. The
 /// operation library names the parts of a match as JavaScript does, and a plan
-/// numbers them. A value that can be `null` has a tag.
-fn typed(data: Data, shape: Shape, label: &TimedLabel) -> Result<Value, RunFault> {
+/// numbers them. A value that can be `null` has a tag. Every match of a text holds
+/// that text, which is the `input` of the operation.
+fn typed(
+    data: Data,
+    shape: Shape,
+    input: Option<&Datum>,
+    label: &TimedLabel,
+) -> Result<Value, RunFault> {
     let datum = |value| Datum::new(value, label.clone());
     Ok(match (shape, data) {
         (Shape::Nullable(_), Data::Null) => Value::Union {
@@ -81,15 +87,23 @@ fn typed(data: Data, shape: Shape, label: &TimedLabel) -> Result<Value, RunFault
         },
         (Shape::Nullable(shape), data) => Value::Union {
             tag: 1,
-            payload: datum(typed(data, *shape, label)?),
+            payload: datum(typed(data, *shape, input, label)?),
         },
         (Shape::Array(shape), Data::Array(items)) => Value::Array(try_map(items, |item| {
-            typed(item, *shape, label).map(datum)
+            typed(item, *shape, input, label).map(datum)
         })?),
         (Shape::Record(shapes), Data::Record(parts)) => {
             let parts = parts.into_iter().zip(shapes).enumerate();
             Value::Record(crate::table(try_map(parts, |(id, ((_, part), shape))| {
-                Ok::<_, RunFault>((id as u32, datum(typed(part, *shape, label)?)))
+                let part = match (shape, input) {
+                    (Shape::Input, Some(input)) => {
+                        let mut part = datum(Value::Undefined);
+                        part.value = input.value.clone();
+                        part
+                    }
+                    _ => datum(typed(part, *shape, input, label)?),
+                };
+                Ok::<_, RunFault>((id as u32, part))
             })?))
         }
         (Shape::RegExpGroups, Data::Record(groups)) => Value::Record(crate::table(try_map(
@@ -292,7 +306,7 @@ mod tests {
             find(
                 BootstrapLibraryOp::RegExpMatch,
                 "xb",
-                "(?<first>a)?(?<last>b)",
+                "(?<first>a)?(?<input>b)",
                 false
             ),
             Value::Union {
