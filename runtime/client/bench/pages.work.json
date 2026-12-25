@@ -25,7 +25,7 @@
   },
   "habit-tracker": {
     "load": {
-      "bytes": 92397,
+      "bytes": 106662,
       "rows": 326,
       "syncs": 0,
       "transactions": 0
@@ -80,7 +80,7 @@
   },
   "lunch-poll": {
     "load": {
-      "bytes": 132133,
+      "bytes": 146364,
       "rows": 460,
       "syncs": 0,
       "transactions": 0
@@ -118,7 +118,7 @@
   },
   "shared-note": {
     "load": {
-      "bytes": 142985,
+      "bytes": 157368,
       "rows": 391,
       "syncs": 0,
       "transactions": 0
@@ -156,7 +156,7 @@
   },
   "budget-tracker": {
     "load": {
-      "bytes": 128615,
+      "bytes": 158354,
       "rows": 416,
       "syncs": 0,
       "transactions": 0
@@ -180,7 +180,7 @@
   },
   "project-list": {
     "load": {
-      "bytes": 114980,
+      "bytes": 144313,
       "rows": 322,
       "syncs": 0,
       "transactions": 0
@@ -204,7 +204,7 @@
   },
   "battleship": {
     "load": {
-      "bytes": 192814,
+      "bytes": 288841,
       "rows": 322,
       "syncs": 0,
       "transactions": 0
@@ -235,7 +235,7 @@
   },
   "many-spaces": {
     "load": {
-      "bytes": 83751,
+      "bytes": 93724,
       "rows": 391,
       "syncs": 0,
       "transactions": 0
@@ -273,7 +273,7 @@
   },
   "long-list": {
     "load": {
-      "bytes": 72268,
+      "bytes": 79694,
       "rows": 387,
       "syncs": 0,
       "transactions": 0
