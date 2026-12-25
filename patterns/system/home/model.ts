@@ -127,7 +127,7 @@ interface HomeInput extends InboxState {
   /** Private `IDENT-11` / `IDENT-24` persona credentials controlled by this owner. */
   personas: PerSpace<Private<Default<Persona[], []>>>;
 
-  journal: PerSpace<Private<Default<Journal[], []>>>;
+  journal: PerSpace<Default<Journal[], []>>;
   agentNotices: PerSpace<Private<Default<AgentNotice[], []>>>;
   runs: PerSpace<Private<Default<Run[], []>>>;
   refusals: PerSpace<Private<Default<Refusal[], []>>>;
