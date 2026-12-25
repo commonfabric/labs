@@ -144,6 +144,9 @@ struct Stated {
 }
 ```
 
+If the event was formed under an earlier plan, `upgraded_plan` moves each path
+in `releases` together with its argument.
+
 - _A released argument_ arrives as if the person had typed the same text. The
   session states its limits as for every other argument, and the server calls
   `release` (change 2 of plan 3) with the audience `Everyone`: the limits that

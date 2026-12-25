@@ -44,7 +44,7 @@ use commonfabric_core_store::{
     },
     signers::SignedBy,
 };
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use super::compose::{Effects, Trail};
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
@@ -1083,32 +1083,40 @@ impl Live {
                     }
                     Ok(())
                 };
-                let compatible = message.plan.is_none_or(|hash| {
-                    hash == installed.hash.0
-                        || self
-                            .core
-                            .executable_bytes(PlanHash(hash))
-                            .ok()
-                            .flatten()
-                            .and_then(|bytes| {
-                                self.application.plans.declared(
-                                    self.core.store(),
-                                    PlanHash(hash),
-                                    &bytes,
-                                )
-                            })
-                            .is_some_and(|old| {
-                                crate::describe::same_call(
-                                    &old,
-                                    &installed.plan,
-                                    VerbId(message.handler),
-                                )
-                            })
-                });
+                // The numbers of the arguments belong to the plan that the
+                // event names (CALL-8).
+                let current = match message.plan {
+                    Some(hash) if hash != installed.hash.0 => self
+                        .core
+                        .executable_bytes(PlanHash(hash))
+                        .ok()
+                        .flatten()
+                        .and_then(|bytes| {
+                            self.application.plans.declared(
+                                self.core.store(),
+                                PlanHash(hash),
+                                &bytes,
+                            )
+                        })
+                        .and_then(|old| {
+                            crate::describe::moved_arguments(
+                                &old,
+                                &installed.plan,
+                                VerbId(message.handler),
+                                &message.arguments,
+                            )
+                        })
+                        .map(|arguments| {
+                            let mut moved = message.clone();
+                            moved.arguments = arguments;
+                            Cow::Owned(moved)
+                        }),
+                    _ => Some(Cow::Borrowed(message)),
+                };
                 let resolved = if let Some(resolved) = resolved_pair {
                     Ok(resolved)
-                } else if compatible {
-                    self.resolve_arguments(peer, message, &installed, handler)
+                } else if let Some(current) = current {
+                    self.resolve_arguments(peer, &current, &installed, handler)
                 } else {
                     Ok(message.clone())
                 };
@@ -3476,10 +3484,10 @@ impl Execution<'_> {
             labels = recipient.labels;
             external_fields = recipient.external_fields;
             borrowed = recipient.borrowed;
-            let (handler, argument) = frame
-                .receive(&origin.declaration(), &destination, &routed, &mut labels)
-                .map_err(|_| ReasonClass::Policy)?;
-            let verb = forwarded.plan.handlers[&handler]
+            let receiver = destination
+                .receiver(&origin.declaration(), *interface, *verb)
+                .ok_or(ReasonClass::Policy)?;
+            let verb = forwarded.plan.handlers[&receiver.export.handler]
                 .exported_verb
                 .ok_or(ReasonClass::NotFound)?;
             let (_, role) =
@@ -3489,6 +3497,12 @@ impl Execution<'_> {
             {
                 return Err(missing_role(role, peer.access(live)));
             }
+            if !receiver.fits {
+                return declined(Disposition::PlanChanged);
+            }
+            let (handler, argument) = frame
+                .receive(&origin.declaration(), &destination, &routed, &mut labels)
+                .map_err(|_| ReasonClass::Policy)?;
             if forwarded
                 .plan
                 .interface
