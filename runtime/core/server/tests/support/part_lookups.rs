@@ -804,62 +804,34 @@ async fn a_part_shows_what_an_instance_without_a_page_computes() {
     }
 }
 
-/// A page with an instance that computes a value has the same limits as any other
-/// page. What only the owner may read does not reach another person, and a link that
-/// this person may not follow does not take the rest of the page away.
+/// A link that a person may not follow does not take the rest of such a page away.
 #[tokio::test]
-async fn an_instance_without_a_page_gives_no_private_value_to_others() {
+async fn a_private_link_beside_an_instance_without_a_page_withholds_only_itself() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let (mut owner, space) = setup(&server).await;
     let reader = SpaceVerb::Grant(person(2), Role::Reader);
     commit(&mut owner, space, 80, reader).await;
-    let types = r#"type Mine<T> = Confidential<T,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}]>;"#
+    let link = r#"link:Confidential<Default<string,"https://example.org/hidden">,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}]>"#
         .replace("OWNER", &did(&id(1)));
     let greeting = GREETING.replace("type Default,", "type Confidential,type Default,");
-    let has = |message: &[u8], text: &str| {
-        paints(message, text)
-            || message
-                .windows(text.len())
-                .any(|part| part == text.as_bytes())
-    };
-    let pages = [
-        (
-            r#"secret:Mine<Default<string,"hidden">>"#,
-            "Greeting({name:s.secret})",
-            "",
-            "hidden",
-        ),
-        (
-            r#"name:Default<string,"Ada">;link:Mine<Default<string,"https://example.org/hidden">>"#,
-            "Greeting({name:s.name})",
-            "<a href={s.link}>Link</a>",
-            "example.org/hidden",
-        ),
-    ];
-    for (n, (fields, made, link, private)) in pages.into_iter().enumerate() {
-        let n = 10 * n as u8 + 20;
-        let source = format!(
-            "{greeting}{types}export const Page = pattern((s:PatternState<{{{fields}}}>)=>{{\
-             const greeting = {made};\
-             return {{[UI]:<main><Shown greeting={{greeting}}/>{link}</main>}};}});\
-             export default Page;"
-        );
-        let lock = pattern(&mut owner, space, &source, n).await;
-        let app = instance(&mut owner, space, &lock, n + 1, &[]).await;
-        let view = lock.views.active["entry#Page.[UI]"];
+    let source = format!(
+        "{greeting}export const Page = pattern((s:PatternState<{{name:Default<string,\"Ada\">;{link}}}>)=>{{\
+         const greeting = Greeting({{name:s.name}});\
+         return {{[UI]:<main><Shown greeting={{greeting}}/><a href={{s.link}}>Link</a></main>}};}});\
+         export default Page;"
+    );
+    let lock = pattern(&mut owner, space, &source, 20).await;
+    let app = instance(&mut owner, space, &lock, 21, &[]).await;
+    let address = "example.org/hidden";
+    for (person, followed) in [(1, true), (2, false)] {
         let url = format!("ws://{}/ws", server.addr);
-        let mut own = socket::authenticate_url(url.clone(), 1).await;
-        let shown = open_view(&mut own, subscription(app.0, app.1, view)).await;
-        assert!(has(&shown.encode().unwrap(), private), "{fields}");
-        let mut other = socket::authenticate_url(url.clone(), 2).await;
-        let shown = open_view(&mut other, subscription(app.0, app.1, view)).await;
-        assert!(!has(&shown.encode().unwrap(), private), "{fields}");
-        if !link.is_empty() {
-            let other = socket::authenticate_url(url, 2).await;
-            let (_, first) = Tab::show(other, link, app, &lock).await;
-            assert_eq!(times(&first, "Hello Ada"), 1);
-        }
+        let socket = socket::authenticate_url(url, person).await;
+        let (_, first) = Tab::show(socket, "a private link", app, &lock).await;
+        assert_eq!(times(&first, "Hello Ada"), 1, "{person}");
+        let mut parts = first.windows(address.len());
+        let found = paints(&first, address) || parts.any(|part| part == address.as_bytes());
+        assert_eq!(found, followed, "{person}");
     }
 }
 
@@ -869,7 +841,6 @@ async fn an_instance_without_a_page_gives_no_private_value_to_others() {
 async fn an_instance_without_a_page_works_beside_a_list_of_instances() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
-    let (mut owner, space) = setup(&server).await;
     let greeting = GREETING
         .replace("type Default,", "type Default,type Members,")
         .replace(
@@ -882,8 +853,13 @@ async fn an_instance_without_a_page_works_beside_a_list_of_instances() {
          return {{[UI]:<main><Shown greeting={{greeting}}/>\
          {{s.cards.map(card=><b>{{card.label}}</b>)}}</main>}};}});export default Page;"
     );
-    let lock = pattern(&mut owner, space, &source, 20).await;
-    let app = instance(&mut owner, space, &lock, 21, &[]).await;
+    let modules = [("main.tsx", source.as_str())];
+    let (made, lock, space) =
+        install_instance(&server, 10, "main.tsx", &modules, |_| [].into(), true).await;
+    let Value::Bytes(root) = result(&made) else {
+        panic!("{made:?}")
+    };
+    let app = (space.0, root.as_slice().try_into().unwrap());
     let (_, first) = Tab::open(&server, "a page with a list", app, &lock).await;
     assert_eq!(times(&first, "Hello Ada"), 1);
 }

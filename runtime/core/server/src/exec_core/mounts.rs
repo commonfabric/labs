@@ -906,7 +906,9 @@ fn application(
             withheld.insert(id, source);
             continue;
         }
-        let Some(mut value) = projected_member(eval.world, *handle, interface, export) else {
+        let value = projected_member(eval.world, *handle, interface, export)
+            .or_else(|| received_member(eval, *handle, child, (interface, export), labels));
+        let Some(mut value) = value else {
             continue;
         };
         value.label = labels.observe(&value.label, &instance.label).ok()?;
@@ -979,6 +981,41 @@ fn application(
         }
     }
     Some(world)
+}
+
+/// Finds a field of an instance that the part in `eval` received and passes on to
+/// `child`. No instance is stored for one that only computes values, so no projection
+/// has its fields. The part has them as inputs. The two contracts can differ, since a
+/// part can ask for fewer fields than it was given, but a field keeps its name.
+fn received_member(
+    eval: &Evaluator,
+    instance: Id,
+    child: &VerifiedPlan,
+    (interface, export): (InterfaceId, ExportFieldId),
+    labels: &mut LabelDictionary,
+) -> Option<Datum> {
+    use commonfabric_core_exec::space_instance::instance_interface;
+    let plan = eval.plan();
+    let name = &child
+        .interface
+        .requires
+        .get(&interface)?
+        .outputs
+        .get(&export)?
+        .name;
+    let mut received = plan.interface.member_inputs.iter();
+    let (&input, _) = received.find(|(_, member)| {
+        let given = plan.inputs.get(&member.instance);
+        let given = given.and_then(|def| instance_interface(plan, def));
+        let given = given.and_then(|id| plan.interface.requires.get(&id));
+        given
+            .and_then(|contract| contract.outputs.get(&member.export))
+            .is_some_and(|field| field.name.current == name.current)
+            && eval
+                .input(member.instance, labels)
+                .is_ok_and(|v| *v.value == Value::Reference(Reference::Handle(instance)))
+    })?;
+    eval.input(input, labels).ok()
 }
 
 /// The relations whose rows own the instances that a query of `plan` creates.
