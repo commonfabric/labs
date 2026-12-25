@@ -275,10 +275,10 @@ impl Fixture {
     }
 
     fn receive(&mut self, id: RequestId, time: i64) {
-        self.receive_as(id, time, false);
+        self.receive_as(id, time, None);
     }
 
-    fn receive_as(&mut self, id: RequestId, time: i64, lost: bool) {
+    fn receive_as(&mut self, id: RequestId, time: i64, instead: Option<OutboxResponse>) {
         let request = self.outbox.request(id).unwrap().unwrap();
         let mut event = self.event(time);
         event.ingress = self.outbox.response(id).unwrap().unwrap().ingress;
@@ -290,7 +290,7 @@ impl Fixture {
         .encode();
         let report = self
             .site
-            .receive(&mut self.outbox, event, &[], lost)
+            .receive(&mut self.outbox, event, &[], instead.as_ref())
             .unwrap();
         assert_eq!(report.accepted, 1);
     }
@@ -421,22 +421,30 @@ fn pending_and_outbox_commit_together_and_deduplicate_across_reopen() {
 
 #[test]
 fn a_lost_answer_leaves_an_error_and_a_new_request_can_follow() {
-    let mut f = Fixture::new();
-    f.ask(1, 0, b"first", 1);
-    let id = f.fire(1).outbox[0].idempotency_key;
-    f.answer(id, OutboxResponse::Ok(b"done".to_vec()), 2, false);
-    f.receive_as(id, 3, true);
-    assert_eq!(
-        f.read(1, 0, 3),
-        Some(DerivedState::Failed {
-            failure: DerivedFailure::Sink(Failure::Expired),
-            received_at_ms: 3
-        })
-    );
-    // The row keeps its error for this request, and another payload asks again.
-    assert!(f.fire(4).outbox.is_empty());
-    f.ask(1, 0, b"second", 2000);
-    assert_eq!(f.fire(2000).outbox.len(), 1);
+    for (instead, failure) in [
+        (
+            OutboxResponse::Error(Failure::Expired),
+            DerivedFailure::Sink(Failure::Expired),
+        ),
+        (OutboxResponse::Unknown, DerivedFailure::Unknown),
+    ] {
+        let mut f = Fixture::new();
+        f.ask(1, 0, b"first", 1);
+        let id = f.fire(1).outbox[0].idempotency_key;
+        f.answer(id, OutboxResponse::Ok(b"done".to_vec()), 2, false);
+        f.receive_as(id, 3, Some(instead));
+        assert_eq!(
+            f.read(1, 0, 3),
+            Some(DerivedState::Failed {
+                failure,
+                received_at_ms: 3
+            })
+        );
+        // The row keeps its error for this request, and another payload asks again.
+        assert!(f.fire(4).outbox.is_empty());
+        f.ask(1, 0, b"second", 2000);
+        assert_eq!(f.fire(2000).outbox.len(), 1);
+    }
 }
 
 #[test]
@@ -453,7 +461,7 @@ fn a_lost_failure_stays_the_failure_it_is() {
         f.ask(1, 0, b"first", 1);
         let id = f.fire(1).outbox[0].idempotency_key;
         f.answer(id, response, 2, false);
-        f.receive_as(id, 3, true);
+        f.receive_as(id, 3, Some(OutboxResponse::Error(Failure::Expired)));
         assert_eq!(
             f.read(1, 0, 3),
             Some(DerivedState::Failed {

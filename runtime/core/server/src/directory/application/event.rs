@@ -34,7 +34,7 @@ use commonfabric_core_ir::{
     identity::{Id, SiteId},
     plan::*,
 };
-use commonfabric_core_store::outbox::Outbox;
+use commonfabric_core_store::outbox::{Failure, Outbox};
 use commonfabric_core_store::{
     binding::{self, Row, Store},
     events::{Admission, EventTarget, pending_internal},
@@ -4419,13 +4419,15 @@ struct Attempt {
 }
 
 impl Attempt {
-    /// An event that panics twice gets no third try, and neither does an answer.
+    /// After so many panics an error takes the place of the answer. If the
+    /// error makes the server panic too, only that is stored, and neither the
+    /// handler nor a rule runs.
     const LIMIT: u32 = 2;
 
-    /// Whether the answer has no try left.
-    fn is_spent(&self) -> bool {
+    /// How often the server panicked while it took in the answer.
+    fn panics(&self) -> u32 {
         let interrupted = self.interrupted();
-        interrupted.get(&self.request) >= Some(&Self::LIMIT)
+        interrupted.get(&self.request).copied().unwrap_or(0)
     }
 
     /// Ends the try once the answer is stored.
@@ -4858,9 +4860,10 @@ impl Live {
                 directory: directory.clone(),
                 request: reply.request.request_id,
             };
-            let spent = attempt.is_spent();
+            let given_up = attempt.panics() >= Attempt::LIMIT;
+            let spent = attempt.panics() > Attempt::LIMIT;
             #[cfg(test)]
-            if !spent && let Some(hook) = &settings.before_answer {
+            if !given_up && let Some(hook) = &settings.before_answer {
                 hook(attempt.request);
             }
             // A fetched value is read by the clock that decides its freshness.
@@ -4873,18 +4876,26 @@ impl Live {
             let person = person.copied().unwrap_or(reply.request.principal);
             self.application.response_writer = Some(RuleWriter::new(person, None));
             let mut installed = reply.installation(&self)?.ready();
-            let mut lost = installed.is_none() && reply.target.owning_row.is_some();
+            let lost = installed.is_none() && reply.target.owning_row.is_some();
             if lost {
                 installed = reply.lose(&self)?.ready();
             }
-            if spent {
+            let answered = matches!(reply.result.response, OutboxResponse::Ok(_));
+            if given_up {
                 note(
                     "Gave up an answer to a stored request, because the server failed twice \
                      while it took it in"
                         .into(),
                 );
-                lost = reply.target.owning_row.is_some();
+                if answered {
+                    reply.result.response = OutboxResponse::Unknown;
+                }
             }
+            let instead = if given_up {
+                Some(OutboxResponse::Unknown)
+            } else {
+                lost.then_some(OutboxResponse::Error(Failure::Expired))
+            };
             if let Some(row) = reply.target.owning_row
                 && let Some(installed) = &installed
                 && let Some(site) = super::demand::answered_by(
@@ -4909,8 +4920,8 @@ impl Live {
                         &mut overlay,
                     )?;
                 let mut outbox = super::demand::outbox(self.core.into_store()?)?;
-                let report =
-                    site.receive(&mut outbox, reply.queued, &overlay.rule_firings, lost)?;
+                let firings = &overlay.rule_firings;
+                let report = site.receive(&mut outbox, reply.queued, firings, instead.as_ref())?;
                 attempt.finish();
                 let store = Self::install_batch(
                     &mut self.engine,
@@ -4974,7 +4985,7 @@ impl Live {
                     &mut prepared.0,
                 )?;
             }
-            if !matches!(reply.result.response, OutboxResponse::Ok(_))
+            if !answered
                 && prepared.0.commit_decision.applied()
                 && let Some(queue) = registry.harness_queue(&reply.request.sink_id)
                 && self

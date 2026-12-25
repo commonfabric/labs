@@ -1010,11 +1010,11 @@ none. State `model` only if the pattern needs that model.
 | `Unsupported` | Everybody can read what this service receives, and not everybody may read the space. Or the request uses a `PerSession` value |
 | `Canceled` | The server asks for the person who made the instance, or for an owner of the space. This person may not write in the space any more |
 | `Budget` | The call site has used its requests of this second. The request is sent later |
-| `Expired` | The server did not send the request in time, or it failed twice while it stored the answer |
+| `Expired` | The server did not send the request in time |
 | `Timeout` | The service did not answer in time |
 | `Closed`, `Connector` | The service could not be reached, or it failed |
 | `Decode` | The answer is too long, or it does not have the form that the call asks for. A text that ends at your own `maxTokens` is an answer |
-| `Unknown` | The server stopped before the answer arrived, and it cannot ask this service again |
+| `Unknown` | The server stopped before the answer arrived, or it failed twice while it stored the answer. It does not ask again |
 
 Not every model can answer a `generateObject`. For example, on December 24,
 2026, one gateway accepted the schema for `gpt-5.6-luna` and `gemini-3.5-flash`,

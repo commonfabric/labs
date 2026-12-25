@@ -566,8 +566,11 @@ impl DerivedRequests {
                 {
                     OutboxResponse::Error(f) => DerivedFailure::Sink(f),
                     OutboxResponse::Unknown => DerivedFailure::Unknown,
-                    // The answer was lost before it could run.
-                    OutboxResponse::Ok(_) => DerivedFailure::Sink(Failure::Expired),
+                    // The row got an error in place of the value.
+                    OutboxResponse::Ok(_) => match row.fields.get(&10) {
+                        Some(Value::Bytes(error)) if error == b"Unknown" => DerivedFailure::Unknown,
+                        _ => DerivedFailure::Sink(Failure::Expired),
+                    },
                 };
                 DerivedState::Failed {
                     failure,
@@ -794,7 +797,7 @@ impl DerivedRequests {
         if request.is_none_or(|request| request.sink_id != self.binding.sink_id) {
             return Err(invalid_row());
         }
-        self.site.receive(outbox, event, &[], false)
+        self.site.receive(outbox, event, &[], None)
     }
 }
 
@@ -805,15 +808,15 @@ impl Site {
     /// request was sent has lost their role.
     ///
     /// Queue dependent rules in the response batch only when the request
-    /// still owns the pending row. A `lost` answer has no plan left to run
-    /// in, so its row shows the error of an expired request in place of a
-    /// value. A failure stays the failure it is.
+    /// still owns the pending row. If the host cannot use a value, it passes
+    /// the error that the row gets `instead`. A failure stays the failure it
+    /// is.
     pub fn receive(
         &self,
         outbox: &mut Outbox,
         mut event: QueuedEvent,
         firings: &[commonfabric_core_store::sequencer::RuleFiring],
-        lost: bool,
+        instead: Option<&OutboxResponse>,
     ) -> Result<BatchReport> {
         let response = outbox
             .response_for_ingress(event.ingress)?
@@ -836,10 +839,9 @@ impl Site {
             return Err(invalid_row());
         }
         event.arguments = vec![response.argument()?];
-        let expired = OutboxResponse::Error(Failure::Expired);
         let answer = match &response.response {
-            OutboxResponse::Ok(_) if lost => &expired,
-            answer => answer,
+            value @ OutboxResponse::Ok(_) => instead.unwrap_or(value),
+            failure => failure,
         };
         let time = event.admitted_at_ms;
         let relation = self.relation;
