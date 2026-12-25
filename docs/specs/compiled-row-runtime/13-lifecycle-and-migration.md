@@ -62,7 +62,7 @@ permanent identifiers, and a reader and a writer agree by identifier
 
 | Change | What it needs | What is rewritten |
 | --- | --- | --- |
-| A new field with a default, also in rows that other stored rows refer to; a new relation; a new index | Nothing | No row. An index is built in background turns. |
+| A new field with a default, also in rows that other stored rows refer to (LIFE-12 has an exception for bound lists); a new relation; a new index | Nothing | No row. An index is built in background turns. |
 | A renamed field or relation | The lock entry | Nothing |
 | A required field becomes optional, except a `Text` that people edit together | Nothing | Nothing. Each stored value is valid for the optional field too. |
 | A removed field | Nothing | Nothing. The identifier is retired, and the column is dropped by a later maintenance turn. |
@@ -418,8 +418,8 @@ that space's queue.
     type of that field or the scope of the field or the list changes in a way
     that the link or the instance does not accept (DATA-23). An instance
     accepts a field that is added to the rows of such a list if the field is
-    optional or has a default, unless a field of the row refers to the row's
-    own type;
+    optional or has a default, unless a field of the row refers to a row whose
+    fields change;
   - the lock is missing, or the plan was compiled against another
     lock than the one the space's current plan extends;
   - a migration function fails verification;

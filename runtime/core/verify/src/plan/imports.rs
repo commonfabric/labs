@@ -314,7 +314,7 @@ fn shape(
     Ok(true)
 }
 
-/// Whether the rows of both types are those of the same stored relation.
+/// Whether the same relations, at least one, hold the rows of both types.
 fn rows_of_one_relation(
     budget: &schema::Budget,
     (plan, local): (&ExecutablePlan, TypeId),

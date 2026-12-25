@@ -613,16 +613,24 @@ fn a_stored_reference_can_have_another_contract_in_the_next_version() {
 }
 
 /// LIFE-11. A stored reference to a row follows the relation, whose own fields the
-/// comparison checks. So a new field of the row does not change the reference.
+/// comparison checks. So a new or a removed field of the row does not change the
+/// reference, and another type of a field is refused for that field.
 #[test]
 fn a_row_that_a_stored_reference_names_can_get_a_field() {
     const LISTS: [RelationId; 2] = [RelationId(20), RelationId(21)];
     const ENTRY: FieldId = FieldId(22);
-    // The relation of the test refers to a row of the first or the second list.
-    let with = |added: bool, target: usize| {
+    // The relation of the test refers to a row of the first or the second list. `name`
+    // is the type of the first field of the first list.
+    let with = |name: Option<TypeId>, added: bool, target: usize| {
         let mut plan = plan();
         for (relation, number) in LISTS.into_iter().zip([23, 24]) {
-            let mut fields = PlanTable::from_iter([(FieldId(number), field(INT))]);
+            let name = if relation == LISTS[0] {
+                name
+            } else {
+                Some(INT)
+            };
+            let name = name.map(|ty| (FieldId(number), field(ty)));
+            let mut fields: PlanTable<_, _> = name.into_iter().collect();
             if added && relation == LISTS[0] {
                 let optional = FieldType {
                     optional: true,
@@ -664,10 +672,19 @@ fn a_row_that_a_stored_reference_names_can_get_a_field() {
         (25, LockScope::Fields(LISTS[0]), Some("color")),
     ];
     let (before, after) = (lock(&entries[..5]), lock(&entries));
-    assert!(compare(&with(false, 0), &with(true, 0), &before, &after).is_ok());
+    let old = with(Some(INT), false, 0);
+    assert!(compare(&old, &with(Some(INT), true, 0), &before, &after).is_ok());
+    let mut retired = entries;
+    retired[3].2 = None;
+    assert!(compare(&old, &with(None, true, 0), &before, &lock(&retired)).is_ok());
+    let name = Target::Field(LISTS[0], FieldId(23));
+    assert_eq!(
+        compare(&old, &with(Some(BOOL), false, 0), &before, &before),
+        Err(IncompatibleTypeWithoutMigration(name))
+    );
     // A reference to a row of another list is not one to the first.
     assert_eq!(
-        compare(&with(false, 0), &with(true, 1), &before, &after),
+        compare(&old, &with(Some(INT), true, 1), &before, &after),
         Err(IncompatibleTypeWithoutMigration(Target::Field(R, ENTRY)))
     );
 }
