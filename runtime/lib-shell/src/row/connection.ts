@@ -47,11 +47,14 @@ import {
 /** The transport closed before the server accepted or refused the device. */
 export class DeviceHandshakeInterrupted extends Error {}
 
-/** What a person reads when the server ends a session or opens none. */
+/**
+ * What a person reads when the server ends a session or opens none, without the
+ * final period.
+ */
 export function endedText(reason: EndSession["reason"]) {
   return reason === "unavailable"
     ? "The server cannot sign you in now. It is busy or cannot open your " +
-      "Home. Try again in a few minutes."
+      "Home. Try again in a few minutes"
     : "Session ended (" + reason + ")";
 }
 

@@ -488,7 +488,7 @@ async function browserRuntime(
     release();
     try {
       if (!await session.end(message)) {
-        showEnd(endedText(message.reason));
+        showEnd(endedText(message.reason) + ".");
       }
     } catch {
       showMessage(
