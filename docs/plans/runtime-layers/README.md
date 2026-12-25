@@ -46,22 +46,20 @@ has been measured or run unless a plan says so.
 
 ## The first pull requests
 
-In this order: 6.1, 1.5, 4.6, 3.3, 11.4, 5.1, 12.1, 6.7. Then 12.2,
-12.3, 2.1, 3.1 and 3.2. None of them waits for a specification: code that
-carries out a ruling lands with a marker ([plan
-15](15-specification-and-cleanup.md)).
+In this order: 1.5, 4.6, 3.3, 11.4, 5.1, 12.1, 6.7. Then 12.2, 12.3, 2.1,
+3.1 and 3.2. None of them waits for a specification: code that carries out a
+ruling lands with a marker ([plan 15](15-specification-and-cleanup.md)).
 
 These give people the most:
 
 | Change | A person notices | Needs first |
 | --- | --- | --- |
-| 6.1 | `generateText`, `generateObject` and `fetch` work on a server | nothing; then `commonfabric/infra` adds `services` |
 | 1.5 | The shopping list opens, and one private price reads "Not shown to you" | nothing |
 | 4.6 | Bookmarks open in a private space | nothing |
 | 5.1 | Unfolding and filtering work in a list that they may only read | nothing |
 | 12.1 | A trusted button in a sub-pattern works. Today it is refused | 3.3 |
 | 12.3 | Parts from other spaces appear, and one that cannot be opened says why | 3.3, 12.1, 12.2 |
-| 6.7 | `agent()` works in every space | 6.1 |
+| 6.7 | `agent()` works in every space | nothing |
 | 9.3a | A long list gets done after the tab was closed | labs#11154, labs#11168 |
 | 3.4 | "Post" publishes a private draft with one press | 2.1, 3.2, 3.3, 12.1; specs#157, specs#158 |
 | 2.5 with 3.5 | A private price in a shared list. Private text in menus, forms and charts | 14.2, 2.3a, 2.5b, 3.1, 3.4, 4.1, 4.2 |
@@ -95,7 +93,6 @@ only a part of the change needs it.
 
 | Change | What | Needs | Specification | Until a later change |
 | --- | --- | --- | --- | --- |
-| 6.1 | Services by name, no grant |  | specs#166 (in part) | All viewers of a call share `maxRequests` until 6.2a. Keep `sinks` readable |
 | 1.5 | A withheld field withholds itself |  | specs#161 (in part) | An argument of a click loses its limits until 3.5, as today |
 | 4.6 | A typed text keeps its mark through checks, loops and helpers |  | specs#172 (in part) | Topics opens its links with 4.3 |
 | 14.2 | A page loads from its own server | [labs#11033](https://github.com/commonfabric/labs/pull/11033) for faces |  | A face from an outside address is an initial until [labs#11033](https://github.com/commonfabric/labs/pull/11033) |
@@ -119,8 +116,7 @@ only a part of the change needs it.
 | 8.1 | The read limit moves into the clearance | [labs#11075](https://github.com/commonfabric/labs/pull/11075) |  |  |
 
 One after the other, because they edit the same file: `views.rs` and `links.rs`:
-1.5, then 12.2. `event.rs`: 6.1, then 11.3. `state.rs`:
-1.5, then 4.6, then 13.1.
+1.5, then 12.2. `state.rs`: 1.5, then 4.6, then 13.1.
 
 ### Step 2
 
@@ -134,8 +130,8 @@ One after the other, because they edit the same file: `views.rs` and `links.rs`:
 | 1.7 | An undo looks up the version that each row uses | [labs#11040](https://github.com/commonfabric/labs/pull/11040) |  | Built. Rows whose label names the people of an input still refuse an undo, and an event on a branch cannot create an instance |
 | 1.1b | The log states `role`, `session` and `unsupported` | a release that reads them, on every deployment |  | An event that is sent again gets `policy` in their place |
 | 1.3 | Only the kernel says `label` |  |  | Watch the count of faults in the log |
-| 6.2a | The label decides; requests count per person | 6.1 | specs#166 | Removes the field `sinks`, after `commonfabric/infra` has added `services` for every host |
-| 6.7 | The agent queue is the outbox | 6.1 |  | Look for stored requests in deployed `HarnessRequests` first |
+| 6.2a | The label decides; requests count per person |  | specs#166 | Removes the field `sinks`, after `commonfabric/infra` has added `services` for every host |
+| 6.7 | The agent queue is the outbox |  |  | Look for stored requests in deployed `HarnessRequests` first |
 | 2.2 | Data of a space carries the clause | 2.1, [labs#11075](https://github.com/commonfabric/labs/pull/11075) |  | An agent that read two private spaces cannot add to a shared list until 8.9, or until 2.5 if the list hides rows, as after [labs#11075](https://github.com/commonfabric/labs/pull/11075). Open pages reload |
 | 2.5b | A replaced value does not limit the other writes | 13.1 | A | A handler that writes a private `Text` again and a shared field stays refused |
 | 3.2 | The kernel's release | 2.1 | specs#157, specs#158 | No caller |
@@ -308,7 +304,7 @@ The plans rely on these, and nobody has verified them:
    with two servers.
 5. 12.1: whether an event for a handler of a sub-pattern passes the comparison
    of plans in `event.rs`.
-6. 6.1, 6.5, 6.6 and 8.6: which entries the servers of the team have under
+6. 6.2a, 6.5, 6.6 and 8.6: which entries the servers of the team have under
    `sinks`, and that a harness there still starts.
 7. 10.5: which deployed spaces have an entry `everyone: sender` or a named
    sender. Their patterns have to declare the verb `"anyone"` first, or they

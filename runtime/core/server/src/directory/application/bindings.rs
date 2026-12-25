@@ -2203,9 +2203,15 @@ export const Note=pattern((_s:PatternState<{}>)=>{
         let verified = commonfabric_core_verify::verify_plan(&plan)?;
         let identity = SpaceIdentity::new(&[7; 32]);
         let instance = [1; 32];
-        let effects = compose::model_registry(&verified, instance, vec![])?;
+        let effects = compose::model_registry(vec![])?;
         let dir = tempfile::tempdir()?;
         let mut store = Store::open(dir.path().join("space"))?;
+        let creator = PrincipalId([1; 32]);
+        store.set_member(
+            commonfabric_core_store::members::Subject::Principal(creator),
+            Some(commonfabric_core_store::schema::Role::Owner),
+        )?;
+        let roles = commonfabric_core_exec::roles::SpaceRoles::new(store.members());
         let mut classes = LabelStore::open(&store)?;
         let class = classes.write(&mut store, |tx| tx.intern_class(Label::default()))?;
         let rule = *plan.rules.keys().next().unwrap();
@@ -2257,7 +2263,7 @@ export const Note=pattern((_s:PatternState<{}>)=>{
                 &classes,
                 &session,
                 &effects,
-                &|_| true,
+                Some((roles.clone(), creator)),
             ));
             assert_eq!(requests.expiry(&world).0, end);
             world.requests = Some(requests.clone());

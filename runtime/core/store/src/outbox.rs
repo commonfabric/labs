@@ -9,7 +9,7 @@ use crate::{
     LabelClassId,
     binding::{Error, ReadOnlyDb, Result, Snapshot, Store, Writer},
     events::{EventAdmission, EventTarget, PrincipalId, enqueue_internal},
-    labels::{GrantId, LabelStore},
+    labels::LabelStore,
     log::LoggedArgument,
     schema::install_outbox,
     sequencer::{BatchLimits, queued_len},
@@ -223,15 +223,42 @@ pub enum OutboxResponse {
     Unknown,
 }
 
-/// Authority and response destination captured from the accepted event.
+/// How the answer is stored, captured from the accepted event.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(into = "StoredBinding")]
 pub struct Binding {
-    pub grant: GrantId,
     pub idempotent: bool,
     pub response_label: Label,
     pub instance: [u8; 32],
     pub handler: u32,
     pub owning_row: Option<[u8; 32]>,
+}
+
+/// Servers without services by name cannot read a request without the field
+/// `grant`, and then do not send the other requests of the space either. With the
+/// field they answer this one with `Destination`, because they do not know its
+/// service.
+#[derive(Serialize)]
+struct StoredBinding {
+    grant: [u8; 32],
+    idempotent: bool,
+    response_label: Label,
+    instance: [u8; 32],
+    handler: u32,
+    owning_row: Option<[u8; 32]>,
+}
+
+impl From<Binding> for StoredBinding {
+    fn from(binding: Binding) -> Self {
+        Self {
+            grant: [0; 32],
+            idempotent: binding.idempotent,
+            response_label: binding.response_label,
+            instance: binding.instance,
+            handler: binding.handler,
+            owning_row: binding.owning_row,
+        }
+    }
 }
 
 /// Completes a sequencer entry inside its own batch. Refused overlays have
@@ -446,9 +473,9 @@ pub fn ended(store: &Store, id: RequestId) -> Result<Option<[i64; 2]>> {
     Ok(found.into_iter().next())
 }
 
-/// Whether a dispatcher has installed its tables. A space that never sent a
-/// request can be without them.
-fn dispatches(store: &Store) -> Result<bool> {
+/// Whether the space has the tables for its attempts. The first request
+/// installs them, and so does the first dispatcher.
+pub fn dispatches(store: &Store) -> Result<bool> {
     let tables = store.db().query(
         "SELECT 1 FROM sqlite_schema WHERE type='table'
             AND name IN ('outbox_attempts','outbox_egress')",
@@ -930,13 +957,74 @@ fn a_batch_carries_the_largest_response_and_no_larger_one() -> Result<()> {
     Ok(())
 }
 
+/// The binding is stored with the request, with each reservation, and with each
+/// attempt in the restore journal.
+#[test]
+fn an_older_server_reads_a_stored_binding() -> Result<()> {
+    #[derive(Debug, Deserialize, PartialEq)]
+    #[serde(deny_unknown_fields)]
+    struct Older {
+        grant: [u8; 32],
+        idempotent: bool,
+        response_label: Label,
+        instance: [u8; 32],
+        handler: u32,
+        owning_row: Option<[u8; 32]>,
+    }
+    #[derive(Deserialize)]
+    struct Reserved {
+        binding: Older,
+    }
+    #[derive(Deserialize)]
+    struct Attempted {
+        reservation: Reserved,
+    }
+
+    let binding = Binding {
+        idempotent: true,
+        response_label: Label::default(),
+        instance: [1; 32],
+        handler: 2,
+        owning_row: Some([3; 32]),
+    };
+    let expected = Older {
+        grant: [0; 32],
+        idempotent: true,
+        response_label: Label::default(),
+        instance: [1; 32],
+        handler: 2,
+        owning_row: Some([3; 32]),
+    };
+    let reservation = Reservation {
+        idempotency_key: [4; 32],
+        sink_id: [5; 32],
+        digest: [6; 32],
+        principal: [7; 32],
+        binding: binding.clone(),
+        reserved_at_ms: 8,
+    };
+    let attempt = Attempt {
+        number: 1,
+        reservation: reservation.clone(),
+        egress: None,
+    };
+    assert_eq!(decode::<Older>(&encode(&binding)?)?, expected);
+    assert_eq!(
+        decode::<Reserved>(&encode(&reservation)?)?.binding,
+        expected
+    );
+    let journal = decode::<Attempted>(&encode(&attempt)?)?;
+    assert_eq!(journal.reservation.binding, expected);
+    assert_eq!(decode::<Attempt>(&encode(&attempt)?)?, attempt);
+    Ok(())
+}
+
 /// The directory's journal gives a restored space the attempts that it forgot.
 /// It refuses a record that does not follow from what the space holds.
 #[test]
 fn the_restore_journal_gives_a_request_its_attempts_again() -> Result<()> {
     let id: RequestId = [4; 32];
     let binding = Binding {
-        grant: [7; 32],
         idempotent: true,
         response_label: Default::default(),
         instance: [8; 32],

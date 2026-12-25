@@ -188,10 +188,12 @@ because an older catalog can lack later revocations.
 
 A directory without a catalog requires a one-time scan to import registrations
 and recover writers. The server logs this. Subsequent starts reconcile only
-marked writers, interrupted creations and deletions, and pending effects.
-Disabling connectors leaves pending effects marked for recovery. The catalog
-also holds creator counts, revocations, one-shot wake deadlines and follow
-subscriptions. Deleting the catalog loses schedules and subscriptions.
+marked writers, interrupted creations and deletions, and pending effects. A
+pending effect whose service has no entry any more waits until its time is over
+(`request_ms`, one hour by default) and then ends with an error. If the entry
+comes back before that, the server sends it. The catalog also holds creator
+counts, revocations, one-shot wake deadlines and follow subscriptions. Deleting
+the catalog loses schedules and subscriptions.
 
 `Directory::reschedule` sets or cancels a wake. The parking thread waits for the
 earliest deadline and opens the due writer. `Directory::replace_follows` updates
@@ -363,10 +365,9 @@ setting only when every machine in that tailnet may host pages.
 Install `directory::system::REQUESTS_SOURCE` with the lock from
 `REQUESTS.compiled.updated_lock` and instantiate it in the requesting space.
 Register that instance and the workers' signing keys with
-`Registry::register_harness` before opening `Directory::with_effects`. Bind the
-originating executable and effect as for any other M9 site. Use a
-non-repeatable, idempotent sink with a sink integrity stamp and a live send
-grant. Workers also need write access to the instance.
+`Registry::register_harness` under the name that the effect states, before
+opening `Directory::with_effects`. Use a non-repeatable, idempotent sink with a
+sink integrity stamp. Workers also need write access to the instance.
 
 A handler enqueues text. A direct read of a text field of the person's event
 preserves authorship. The server writes the request locally and releases the

@@ -10,9 +10,9 @@ pub mod http;
 pub mod model;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
@@ -20,6 +20,7 @@ use std::{
 use commonfabric_core_exec::outbox::{
     Failure, OutboxCheck, OutboxResponse, RequestId, SinkId, SinkSpec, State, can_resume, recover,
 };
+use commonfabric_core_kernel::IntegrityAtom;
 use commonfabric_core_store::{
     binding::Store,
     events::{AdmissionConfig, EventAdmission, PrincipalId},
@@ -102,108 +103,216 @@ pub trait Connector {
     }
 }
 
-/// Links a verified plan's effect site to a space-local destination.
-/// A demand rule also needs an explicit sponsor with a live send grant.
-pub struct SinkBinding {
-    pub plan: commonfabric_core_ir::plan::PlanHash,
-    pub effect: commonfabric_core_ir::plan::EffectId,
-    pub name: String,
-    pub site: commonfabric_core_ir::identity::SiteId,
-    pub grant: commonfabric_core_store::labels::GrantId,
-    pub lifetime: Duration,
-    pub demand_installer: Option<PrincipalId>,
+/// Identifies a service in the stored requests of a space. The address is not a
+/// part, so a request that waits goes to the new one after the operator changes
+/// it, and one that was answered is not sent again. A service that is not the
+/// same any more needs another name. Without `response_headers` the service has
+/// the ones of its kind.
+pub fn service_id(name: &str, kind: &str, response_headers: Option<&BTreeSet<String>>) -> SinkId {
+    let parts = (name, kind, response_headers);
+    let bytes = serde_json::to_vec(&parts).expect("the parts of a service are text");
+    commonfabric_core_ir::bundle::content_hash(&[b"service\0".as_slice(), &bytes].concat())
 }
 
-/// Trusted connector bindings for one space. A parked space retains only
-/// configuration. Requests and attempts always come from its own store.
+/// The name that the effect of an `agent` call states.
+pub const AGENTS: &str = "harness";
+
+/// What an answer states as its source: the name of the service, and nothing
+/// about who wrote it.
+pub fn answered_by(service: &str) -> IntegrityAtom {
+    IntegrityAtom::PolicyCertified {
+        policy_id: service.into(),
+        enforcer: None,
+    }
+}
+
+/// What a request needs to know about the service that receives it.
+#[derive(Clone, Copy)]
+pub struct Service<'a> {
+    pub spec: &'a SinkSpec,
+
+    /// How long a request may take, including the time that it waits in the
+    /// server.
+    pub lifetime: Duration,
+}
+
+/// The services that the operator configured. Every pattern in every space
+/// reaches them by the name that its effect states. Requests and attempts always
+/// come from the space's own store.
 #[derive(Default)]
 pub struct Registry {
     harnesses: BTreeMap<SinkId, Harness>,
     specs: BTreeMap<SinkId, SinkSpec>,
     connectors: BTreeMap<SinkId, Mutex<Box<dyn Connector + Send>>>,
-    bindings: BTreeMap<
-        (
-            commonfabric_core_ir::plan::PlanHash,
-            commonfabric_core_ir::plan::EffectId,
-        ),
-        (SinkId, SinkBinding),
-    >,
+    names: BTreeMap<String, (SinkId, Duration)>,
+    unsent: UnsentRequests,
+}
+
+/// The requests of pages that their rule could not make, by the instance and the
+/// row of the response. A page that asks for one reads an error. Nothing is
+/// stored, and each new evaluation of the page tries again.
+#[derive(Clone, Default)]
+pub(crate) struct UnsentRequests(Arc<Mutex<BTreeMap<[u8; 32], Unsent>>>);
+
+/// The unsent requests of one instance, with the time of the first try.
+type Unsent = BTreeMap<[u8; 32], Instant>;
+
+impl UnsentRequests {
+    /// Past this number for one instance, a request that is not sent reads as
+    /// pending unless an entry is older than `KEPT`.
+    const LIMIT: usize = 256;
+    const KEPT: Duration = Duration::from_secs(60 * 60);
+
+    pub(crate) fn contains(&self, instance: &[u8; 32], response: &[u8; 32]) -> bool {
+        let instances = self.instances();
+        let at = instances.get(instance).and_then(|u| u.get(response));
+        at.is_some_and(|at| at.elapsed() < Self::KEPT)
+    }
+
+    pub(crate) fn remove(&self, instance: &[u8; 32], response: &[u8; 32]) {
+        if let Some(unsent) = self.instances().get_mut(instance) {
+            unsent.remove(response);
+        }
+    }
+
+    /// Returns whether the request was not known as unsent.
+    pub(crate) fn insert(&self, instance: [u8; 32], response: [u8; 32]) -> bool {
+        fn forget(unsent: &mut Unsent) {
+            unsent.retain(|_, at| at.elapsed() < UnsentRequests::KEPT);
+        }
+        let mut instances = self.instances();
+        if !instances.contains_key(&instance) {
+            instances.retain(|_, unsent| {
+                forget(unsent);
+                !unsent.is_empty()
+            });
+        }
+        let unsent = instances.entry(instance).or_default();
+        if let Some(at) = unsent.get_mut(&response) {
+            let forgotten = at.elapsed() >= Self::KEPT;
+            if forgotten {
+                *at = Instant::now();
+            }
+            return forgotten;
+        }
+        if unsent.len() >= Self::LIMIT {
+            forget(unsent);
+        }
+        unsent.len() < Self::LIMIT && unsent.insert(response, Instant::now()).is_none()
+    }
+
+    fn instances(&self) -> std::sync::MutexGuard<'_, BTreeMap<[u8; 32], Unsent>> {
+        self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+}
+
+/// Names in the log why a service gets no request.
+pub(crate) fn note_refusal(service: &str, reason: &str) {
+    let service: String = service.chars().take(100).collect();
+    note(format!(
+        "Refused a request to the service {service:?}: {reason}"
+    ));
+}
+
+/// Writes a line to the log, and the same line again only after an hour. Anybody
+/// who may write in a space can cause many refusals and failures, so at most
+/// `LINES` different lines are written in an hour. A line holds no text of a
+/// space.
+pub(crate) fn note(line: String) {
+    const LINES: usize = 1000;
+    const AGAIN: Duration = Duration::from_secs(60 * 60);
+    static WRITTEN: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
+    let mut written = WRITTEN.lock().unwrap_or_else(|poison| poison.into_inner());
+    if written.get(&line).is_some_and(|at| at.elapsed() < AGAIN) {
+        return;
+    }
+    if written.len() >= LINES {
+        written.retain(|_, at| at.elapsed() < AGAIN);
+        if written.len() >= LINES {
+            return;
+        }
+    }
+    eprintln!("{line}");
+    written.insert(line, Instant::now());
+    if written.len() == LINES {
+        eprintln!("The log names no other refused requests and failures of services for a while");
+    }
 }
 
 impl Registry {
-    /// Registers the immutable sink once, with the sites allowed to use it.
+    /// Adds a service under the `name` that effects state.
     pub fn register(
         &mut self,
+        name: &str,
+        lifetime: Duration,
         spec: SinkSpec,
         connector: impl Connector + Send + 'static,
-        bindings: Vec<SinkBinding>,
     ) -> HostResult<()> {
         let id = spec.sink_id;
         if id != connector.sink_id() {
             return Err("Mismatched connector".into());
         }
-        self.register_sites(spec, bindings)?;
+        self.name(name, lifetime, spec)?;
         self.connectors.insert(id, Mutex::new(Box::new(connector)));
         Ok(())
     }
 
-    fn register_sites(&mut self, spec: SinkSpec, bindings: Vec<SinkBinding>) -> HostResult<()> {
+    fn name(&mut self, name: &str, lifetime: Duration, spec: SinkSpec) -> HostResult<()> {
         let id = spec.sink_id;
-        if self.specs.contains_key(&id) || spec.max_response_bytes == 0 {
-            return Err("Invalid or duplicate connector".into());
+        if name.is_empty() || self.names.contains_key(name) || self.specs.contains_key(&id) {
+            return Err(format!("The service {name:?} is configured twice or has no name").into());
+        }
+        if !(1..=i64::MAX as u128).contains(&lifetime.as_millis()) {
+            return Err(format!("The service {name:?} has no valid time limit").into());
         }
         let largest = largest_response();
-        if spec.max_response_bytes > largest {
+        if !(1..=largest).contains(&spec.max_response_bytes) {
             return Err(format!(
-                "`max_response_bytes` of the sink {} is {}, but no response above {largest} \
-                 bytes can be delivered",
-                crate::auth::hex(&id),
+                "The service {name:?} limits an answer to {} bytes. The limit can be from 1 to \
+                 {largest} bytes, because no larger answer can be delivered",
                 spec.max_response_bytes
             )
             .into());
         }
-        let mut sites = self
-            .bindings
-            .values()
-            .map(|(_, b)| b.site)
-            .collect::<std::collections::BTreeSet<_>>();
-        let mut keys = self
-            .bindings
-            .keys()
-            .copied()
-            .collect::<std::collections::BTreeSet<_>>();
-        for binding in &bindings {
-            if binding.name.is_empty()
-                || !keys.insert((binding.plan, binding.effect))
-                || !sites.insert(binding.site)
-                || !(1..=i64::MAX as u128).contains(&binding.lifetime.as_millis())
-                || (binding.demand_installer.is_some() && !spec.repeatable)
-            {
-                return Err("Invalid effect binding".into());
-            }
-        }
         self.specs.insert(id, spec);
-        for binding in bindings {
-            self.bindings
-                .insert((binding.plan, binding.effect), (id, binding));
-        }
+        self.names.insert(name.into(), (id, lifetime));
         Ok(())
     }
 
-    /// Resolves only the installed plan version and declared sink name.
-    pub fn binding(
-        &self,
-        plan: commonfabric_core_ir::plan::PlanHash,
-        effect: commonfabric_core_ir::plan::EffectId,
-        name: &commonfabric_core_ir::plan::Text,
-    ) -> Option<(&SinkSpec, &SinkBinding)> {
-        let (id, binding) = self.bindings.get(&(plan, effect))?;
-        (binding.name.as_bytes() == name.index_key()).then(|| (&self.specs[id], binding))
+    /// Finds the service that an effect names.
+    pub fn service(&self, name: &commonfabric_core_ir::plan::Text) -> Option<Service<'_>> {
+        let (id, lifetime) = self
+            .names
+            .get(std::str::from_utf8(name.index_key()).ok()?)?;
+        Some(Service {
+            spec: &self.specs[id],
+            lifetime: *lifetime,
+        })
+    }
+
+    pub(crate) fn unsent(&self) -> &UnsentRequests {
+        &self.unsent
     }
 
     /// Exposes the core's policy inputs without exposing credentials.
     pub fn specs(&self) -> &BTreeMap<SinkId, SinkSpec> {
         &self.specs
+    }
+}
+
+/// A service for tests, whose identifier repeats one byte.
+#[cfg(test)]
+pub(crate) fn test_service(id: u8, repeatable: bool) -> SinkSpec {
+    SinkSpec {
+        sink_id: [id; 32],
+        ceiling: vec![],
+        integrity: vec![],
+        response_confidentiality: vec![],
+        repeatable,
+        idempotent: true,
+        max_retries: 0,
+        max_response_bytes: 4096,
+        recipient: commonfabric_core_exec::outbox::Recipient::Deployment,
     }
 }
 
@@ -358,10 +467,7 @@ impl OutboxDispatcher {
             let Some(mut request) = recover(&mut self.outbox, id, &self.sinks)? else {
                 continue;
             };
-            let check = OutboxCheck {
-                sinks: &self.sinks,
-                subject: did,
-            };
+            let check = OutboxCheck { sinks: &self.sinks };
             let verified = check
                 .verify(self.outbox.store(), &request, now)
                 .and_then(|_| {
@@ -572,17 +678,31 @@ impl OutboxDispatcher {
             advanced |= match recover(&mut self.outbox, id, &self.sinks)? {
                 Some(request) => match registry.harnesses.get(&sink) {
                     Some(target) => self.harness(target, request, now)?,
-                    None => {
-                        self.outbox
-                            .settle(&request, OutboxResponse::Error(Failure::Destination))?;
-                        true
-                    }
+                    None => self.without_service(&request, now)?,
                 },
                 None => true,
             };
         }
         let deadlines = self.active.values().map(|v| v.request.expires_at_ms);
         Ok((deadlines.min(), unsent))
+    }
+
+    /// Leaves a request whose service is gone until it expires, because the
+    /// operator can bring the service back. Returns whether the request ended.
+    fn without_service(&mut self, request: &Request, now: i64) -> HostResult<bool> {
+        if now < request.expires_at_ms && !request.canceled {
+            note("Stored requests wait for a service that this server no longer has".into());
+            return Ok(false);
+        }
+        // The page of a request that was never sent asks again. Nothing here
+        // tells such a request from one of a handler.
+        let reason = if request.canceled || request.attempt == 0 {
+            Failure::Canceled
+        } else {
+            Failure::Expired
+        };
+        self.outbox.settle(request, OutboxResponse::Error(reason))?;
+        Ok(true)
     }
 
     fn finish(

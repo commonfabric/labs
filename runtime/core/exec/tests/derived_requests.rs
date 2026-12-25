@@ -17,8 +17,8 @@ use commonfabric_core_kernel::{
 };
 use commonfabric_core_store::{
     binding::{Row, Store},
-    events::{AdmissionConfig, EventAdmission, EventTarget, PrincipalId},
-    labels::{Grant, LabelStore},
+    events::{AdmissionConfig, EventAdmission, EventTarget, PrincipalId, pending_internal},
+    labels::LabelStore,
     members::{Role, Subject},
     outbox::{Egress, Outbox},
     schema::Value,
@@ -28,7 +28,6 @@ use commonfabric_core_store::{
 const INSTANCE: [u8; 32] = [5; 32];
 const SINK: [u8; 32] = [6; 32];
 const WRITER: PrincipalId = PrincipalId([1; 32]);
-const GRANT: [u8; 32] = [7; 32];
 
 struct Temp(PathBuf);
 impl Temp {
@@ -145,13 +144,7 @@ impl Fixture {
                     })?,
                     2
                 );
-                tx.record_grant(Grant {
-                    id: GRANT,
-                    kind: "send".into(),
-                    resource: SINK,
-                    grantee: Atom::User(subject(&WRITER.0)),
-                    deadline: None,
-                })
+                Ok(())
             })
             .unwrap();
         let sinks = BTreeMap::from([(
@@ -165,14 +158,14 @@ impl Fixture {
                 idempotent: true,
                 max_retries: 0,
                 max_response_bytes: 1024,
+                recipient: Default::default(),
             },
         )]);
         let binding = Binding {
             sink_id: SINK,
             parameters: embedding_parameters([7; 32], 256),
             allow_demand: true,
-            payer: Some(PayerConfig::Viewer),
-            grant: GRANT,
+            payer: PayerConfig::Viewer,
             expires_at_ms: 1_000_000,
             debounce_ms: 0,
             max_requests: 64,
@@ -225,14 +218,7 @@ impl Fixture {
         self.ingress += 1;
         let event = self.event(time);
         self.rule
-            .fire(
-                &mut self.outbox,
-                &OutboxCheck {
-                    sinks: &self.sinks,
-                    subject,
-                },
-                event,
-            )
+            .fire(&mut self.outbox, &OutboxCheck { sinks: &self.sinks }, event)
             .unwrap()
     }
 
@@ -289,10 +275,10 @@ impl Fixture {
     }
 
     fn receive(&mut self, id: RequestId, time: i64) {
-        self.receive_as(id, time, false);
+        self.receive_as(id, time, None);
     }
 
-    fn receive_as(&mut self, id: RequestId, time: i64, lost: bool) {
+    fn receive_as(&mut self, id: RequestId, time: i64, instead: Option<OutboxResponse>) {
         let request = self.outbox.request(id).unwrap().unwrap();
         let mut event = self.event(time);
         event.ingress = self.outbox.response(id).unwrap().unwrap().ingress;
@@ -303,8 +289,8 @@ impl Fixture {
         }
         .encode();
         let report = self
-            .rule
-            .receive_with_firings(&mut self.outbox, event, &[], lost)
+            .site
+            .receive(&mut self.outbox, event, &[], instead.as_ref())
             .unwrap();
         assert_eq!(report.accepted, 1);
     }
@@ -364,7 +350,7 @@ fn standing_embedding_advances_only_the_sole_readers_partition() {
         model_id: [7; 32],
         dimension: 256,
     };
-    f.binding.payer = Some(PayerConfig::Installer(WRITER));
+    f.binding.payer = PayerConfig::Installer(WRITER);
     let mut index = EmbeddingIndex::new(f.site.clone(), model, f.binding.clone()).unwrap();
     let text = EmbeddingText {
         position: 1,
@@ -379,10 +365,7 @@ fn standing_embedding_advances_only_the_sole_readers_partition() {
         .write(
             [(Id::from_bytes([3; 32]), Some(text))],
             &mut f.outbox,
-            &OutboxCheck {
-                sinks: &f.sinks,
-                subject,
-            },
+            &OutboxCheck { sinks: &f.sinks },
             event,
         )
         .unwrap();
@@ -438,22 +421,44 @@ fn pending_and_outbox_commit_together_and_deduplicate_across_reopen() {
 
 #[test]
 fn a_lost_answer_leaves_an_error_and_a_new_request_can_follow() {
-    let mut f = Fixture::new();
-    f.ask(1, 0, b"first", 1);
-    let id = f.fire(1).outbox[0].idempotency_key;
-    f.answer(id, OutboxResponse::Ok(b"done".to_vec()), 2, false);
-    f.receive_as(id, 3, true);
-    assert_eq!(
-        f.read(1, 0, 3),
-        Some(DerivedState::Failed {
-            failure: DerivedFailure::Sink(Failure::Expired),
-            received_at_ms: 3
-        })
-    );
-    // The row keeps its error for this request, and another payload asks again.
-    assert!(f.fire(4).outbox.is_empty());
-    f.ask(1, 0, b"second", 2000);
-    assert_eq!(f.fire(2000).outbox.len(), 1);
+    for (instead, failure) in [
+        (
+            OutboxResponse::Error(Failure::Expired),
+            DerivedFailure::Sink(Failure::Expired),
+        ),
+        (OutboxResponse::Unknown, DerivedFailure::Unknown),
+    ] {
+        let mut f = Fixture::new();
+        f.ask(1, 0, b"first", 1);
+        let id = f.fire(1).outbox[0].idempotency_key;
+        f.answer(id, OutboxResponse::Ok(b"done".to_vec()), 2, false);
+        f.receive_as(id, 3, Some(instead));
+        assert_eq!(
+            f.read(1, 0, 3),
+            Some(DerivedState::Failed {
+                failure,
+                received_at_ms: 3
+            })
+        );
+        // The service can still finish. A second answer makes no second event,
+        // so it can run no handler again.
+        let request = f.outbox.request(id).unwrap().unwrap();
+        let late = OutboxResponse::Ok(b"late".to_vec());
+        let egress = Egress {
+            response: late.clone(),
+            recorded_at_ms: 4,
+            retry: false,
+        };
+        assert!(f.outbox.record(&request, egress).is_err());
+        assert!(f.outbox.settle(&request, late).is_err());
+        let events = f.outbox.store().read(pending_internal).unwrap();
+        assert!(events.is_empty());
+        assert!(matches!(f.read(1, 0, 4), Some(DerivedState::Failed { .. })));
+        // The row keeps its error for this request, and another payload asks again.
+        assert!(f.fire(4).outbox.is_empty());
+        f.ask(1, 0, b"second", 2000);
+        assert_eq!(f.fire(2000).outbox.len(), 1);
+    }
 }
 
 #[test]
@@ -470,7 +475,7 @@ fn a_lost_failure_stays_the_failure_it_is() {
         f.ask(1, 0, b"first", 1);
         let id = f.fire(1).outbox[0].idempotency_key;
         f.answer(id, response, 2, false);
-        f.receive_as(id, 3, true);
+        f.receive_as(id, 3, Some(OutboxResponse::Error(Failure::Expired)));
         assert_eq!(
             f.read(1, 0, 3),
             Some(DerivedState::Failed {
@@ -605,28 +610,22 @@ fn debounces_ten_changes_and_never_displays_a_superseded_result() {
 }
 
 #[test]
-fn refuses_missing_payer_and_disabled_or_non_repeatable_sinks() {
-    for case in 0..4 {
+fn refuses_disabled_or_non_repeatable_sinks() {
+    for case in 0..3 {
         let mut f = Fixture::new();
         match case {
-            0 => f.binding.payer = None,
-            1 => f.binding.allow_demand = false,
-            2 => f.sinks.get_mut(&SINK).unwrap().repeatable = false,
+            0 => f.binding.allow_demand = false,
+            1 => f.sinks.get_mut(&SINK).unwrap().repeatable = false,
             _ => f.sinks.get_mut(&SINK).unwrap().ceiling.clear(),
         }
         f.reset();
         f.ask(1, 1, b"value", 0);
         assert!(f.fire(0).outbox.is_empty());
         assert!(f.rows().is_empty());
-        let failure = if case == 0 {
-            DerivedFailure::MissingPayer
-        } else {
-            DerivedFailure::Sink(Failure::Denied)
-        };
         assert_eq!(
             f.read(1, 1, 0),
             Some(DerivedState::Failed {
-                failure,
+                failure: DerivedFailure::Sink(Failure::Denied),
                 received_at_ms: 0
             })
         );
@@ -634,10 +633,15 @@ fn refuses_missing_payer_and_disabled_or_non_repeatable_sinks() {
 }
 
 #[test]
-fn refused_grant_rolls_back_pending_and_outbox() {
+fn a_refused_request_rolls_back_pending_and_outbox() {
     let mut f = Fixture::new();
-    f.binding.grant = [0; 32];
-    f.reset();
+    let owner = PrincipalId([9; 32]);
+    for (member, role) in [(owner, Role::Owner), (WRITER, Role::Reader)] {
+        let store = f.outbox.store_mut();
+        store
+            .set_member(Subject::Principal(member), Some(role))
+            .unwrap();
+    }
     f.ask(1, 0, b"x", 0);
     let report = f.fire(0);
     assert_eq!(report.refused, 1);
@@ -798,7 +802,7 @@ fn evaluated_embedding_projects_the_bound_request_and_its_digest() {
 #[test]
 fn space_payer_and_sink_charge_limit_are_explicit() {
     let mut f = Fixture::new();
-    f.binding.payer = Some(PayerConfig::SpaceBudget([42; 32]));
+    f.binding.payer = PayerConfig::SpaceBudget([42; 32]);
     f.binding.charge_per_request = 5;
     f.binding.charge_limit = 9;
     f.reset();

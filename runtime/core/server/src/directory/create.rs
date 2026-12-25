@@ -14,7 +14,10 @@ use std::{
 use commonfabric_core_abi::space::{CreateResult, Genesis};
 use commonfabric_core_exec::space_instance::{self, PrincipalId, SpaceInstance};
 use commonfabric_core_ir::bundle::content_hash;
-use commonfabric_core_store::binding::{Error as StoreError, SenderLimits, Store, is_unused};
+use commonfabric_core_store::{
+    binding::{Error as StoreError, SenderLimits, Store, is_unused},
+    outbox,
+};
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as SpaceMutex, OwnedMutexGuard};
@@ -52,6 +55,10 @@ pub struct CreationPolicy {
     #[cfg(test)]
     #[serde(skip)]
     pub(crate) before_invoke: Option<crate::exec_core::BeforeInvoke>,
+    /// Runs before each try to take in an answer.
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) before_answer: Option<Arc<dyn Fn([u8; 32]) + Send + Sync>>,
     /// Gives a turn no time, so that it sends one request, records one response
     /// and runs the event of at most one.
     #[cfg(test)]
@@ -219,7 +226,7 @@ impl Live {
         // Keep the recovery mark until an enabled dispatcher has settled it.
         let dirty = self.application.undelivered()
             || !self.application.issue_deadlines.is_empty()
-            || commonfabric_core_store::outbox::has_pending(self.core.store())?;
+            || outbox::has_pending(self.core.store())?;
         // Both the projection reader and the receipt reader must close before parking.
         drop(self.engine);
         drop(self.reader);
@@ -846,7 +853,9 @@ impl Directory {
         self.shared.deliveries.available_permits()
     }
 
-    pub(crate) async fn shutdown(&self) {
+    /// Ends the background work. Dropping the directory then releases its lock at
+    /// once, so that another server can open it.
+    pub async fn shutdown(&self) {
         self.shared.stop.cancel();
         self.shared.tasks.close();
         self.shared.tasks.wait().await;
@@ -857,19 +866,6 @@ impl Directory {
 impl Drop for Directory {
     fn drop(&mut self) {
         self.shared.stop.cancel();
-    }
-}
-
-/// Embedded hosts can supply a shared registry. Deployment credentials are
-/// selected by the durable space ID, including on recovery and wake.
-struct Registries {
-    shared: Arc<Effects>,
-    spaces: BTreeMap<SpaceId, Arc<Effects>>,
-}
-
-impl Registries {
-    fn select(&self, id: SpaceId) -> Arc<Effects> {
-        self.spaces.get(&id).unwrap_or(&self.shared).clone()
     }
 }
 
@@ -955,7 +951,7 @@ pub(crate) struct Shared {
     /// The peer streams that read each space.
     pub(crate) commits: Arc<crate::peer_protocol::commits::Commits>,
     pub(super) authority: std::sync::RwLock<()>,
-    effects: Registries,
+    pub(super) effects: Arc<Effects>,
     pub(super) stop: tokio_util::sync::CancellationToken,
     pub(super) tasks: tokio_util::task::TaskTracker,
     pub(super) worlds: super::engine::WorldPool,
@@ -963,6 +959,11 @@ pub(crate) struct Shared {
     /// Limits the threads that help requests to open spaces.
     pub(super) openers: tokio::sync::Semaphore,
     pub(super) worker_timers: Mutex<BTreeMap<SpaceId, tokio::task::AbortHandle>>,
+    /// How many deliveries of a space have failed one after the other.
+    pub(super) failed_deliveries: Mutex<BTreeMap<SpaceId, u32>>,
+    /// How often the server panicked while it took in the answer to a request.
+    /// A restart of the server forgets it.
+    pub(super) interrupted_answers: Mutex<BTreeMap<[u8; 32], u32>>,
     /// The deliveries of calls between spaces that have not finished.
     pub(super) calling: Mutex<BTreeMap<super::calls::Route, super::calls::Progress>>,
     pub(super) view_timers: Mutex<super::clock::Timers>,
@@ -1122,16 +1123,7 @@ impl Directory {
         policy: CreationPolicy,
         effects: Arc<Effects>,
     ) -> HostResult<Self> {
-        Self::open_with(
-            path,
-            policy,
-            Registries {
-                shared: effects,
-                spaces: BTreeMap::new(),
-            },
-            None,
-            Arc::new(NoRemoteView),
-        )
+        Self::open_with(path, policy, effects, None, Arc::new(NoRemoteView))
     }
 
     /// Opens a directory that writes a space only while `gate` admits it.
@@ -1142,14 +1134,10 @@ impl Directory {
         policy: CreationPolicy,
         gate: Option<Arc<dyn InterconnectGate>>,
     ) -> HostResult<Self> {
-        let effects = Registries {
-            shared: Arc::default(),
-            spaces: BTreeMap::new(),
-        };
-        Self::open_with(path, policy, effects, gate, Arc::new(NoRemoteView))
+        Self::open_with(path, policy, Arc::default(), gate, Arc::new(NoRemoteView))
     }
 
-    /// As `gated`, with connectors for the effects of every space.
+    /// As `gated`, with services for the effects of every space.
     #[cfg(test)]
     pub(super) fn gated_with_effects(
         path: &Path,
@@ -1157,10 +1145,7 @@ impl Directory {
         gate: Arc<dyn InterconnectGate>,
         effects: Effects,
     ) -> HostResult<Self> {
-        let effects = Registries {
-            shared: Arc::new(effects),
-            spaces: BTreeMap::new(),
-        };
+        let effects = Arc::new(effects);
         Self::open_with(path, policy, effects, Some(gate), Arc::new(NoRemoteView))
     }
 
@@ -1172,37 +1157,13 @@ impl Directory {
         gate: Arc<dyn InterconnectGate>,
         remote: Arc<dyn RemoteView>,
     ) -> HostResult<Self> {
-        let effects = Registries {
-            shared: Arc::default(),
-            spaces: BTreeMap::new(),
-        };
-        Self::open_with(path, policy, effects, Some(gate), remote)
-    }
-
-    pub(crate) fn with_space_effects(
-        path: &Path,
-        policy: CreationPolicy,
-        spaces: BTreeMap<SpaceId, Effects>,
-    ) -> HostResult<Self> {
-        Self::open_with(
-            path,
-            policy,
-            Registries {
-                shared: Arc::default(),
-                spaces: spaces
-                    .into_iter()
-                    .map(|(id, effects)| (id, Arc::new(effects)))
-                    .collect(),
-            },
-            None,
-            Arc::new(NoRemoteView),
-        )
+        Self::open_with(path, policy, Arc::default(), Some(gate), remote)
     }
 
     fn open_with(
         path: &Path,
         policy: CreationPolicy,
-        effects: Registries,
+        effects: Arc<Effects>,
         gate: Option<Arc<dyn InterconnectGate>>,
         remote: Arc<dyn RemoteView>,
     ) -> HostResult<Self> {
@@ -1332,6 +1293,8 @@ impl Directory {
             deliveries: Arc::new(tokio::sync::Semaphore::new(workers)),
             openers: tokio::sync::Semaphore::new(workers),
             worker_timers: Default::default(),
+            failed_deliveries: Default::default(),
+            interrupted_answers: Default::default(),
             calling: Default::default(),
             view_timers: Default::default(),
             view_refreshes: Arc::new(tokio::sync::Semaphore::new(workers.div_ceil(2))),
@@ -1778,7 +1741,7 @@ impl SpaceSlot {
         root: &Path,
         policy: &CreationPolicy,
         id: SpaceId,
-        effects: &Registries,
+        effects: &Arc<Effects>,
     ) -> HostResult<Option<Live>> {
         let (instance, generation) = match self.record {
             Registration::Active {
@@ -1805,13 +1768,15 @@ impl SpaceSlot {
         }
 
         let journal = layout::locate(&root.join("restore"), id)?;
+        let restore = read_restore(&journal)?;
+        let requests = restore.attempted() || outbox::dispatches(&store)?;
         let Restore {
             authority: records,
             journal_gap_gen,
             ingress,
             follows,
             ..
-        } = read_restore(&journal)?;
+        } = restore;
         commonfabric_core_store::events::IngressReservations::open(
             &mut store,
             1.try_into().unwrap(),
@@ -1836,9 +1801,9 @@ impl SpaceSlot {
         }
         store.install_origins()?;
         let mut application = super::application::Worker::new(&mut store, policy)?;
-        let effects = effects.select(id);
         application.effects = effects.clone();
-        if !effects.specs().is_empty() {
+        // A space that has never sent a request opens without this work.
+        if requests {
             let dispatcher = OutboxDispatcher::open(store, effects.specs().clone())?;
             application.pending = !dispatcher.outbox().ready()?.is_empty()
                 || !reader
@@ -1955,10 +1920,6 @@ impl SpaceSlot {
 }
 
 impl Shared {
-    pub(super) fn effects_for(&self, id: SpaceId) -> Arc<Effects> {
-        self.effects.select(id)
-    }
-
     /// Whether this host answers for the revocations of `id`'s home. The first
     /// answer after a start, an eviction or an unmount puts the revocations in
     /// the home's files on record.
@@ -2733,7 +2694,7 @@ impl Shared {
         let reader = store.reader()?;
         store.install_origins()?;
         let mut application = super::application::Worker::new(&mut store, &self.policy)?;
-        application.effects = self.effects_for(id);
+        application.effects = self.effects.clone();
         let mut core = SpaceInstance::create(
             store,
             space_instance::Genesis {

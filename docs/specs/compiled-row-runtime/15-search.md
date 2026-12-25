@@ -120,11 +120,11 @@ placeholders that
   an argument, and its components are not read by index. A component that
   is not finite is a fault where the vector is made. A vector value also
   holds its _origin_: for a vector from a sink, the digest of the model and
-  the dimension the sink's binding names (SEARCH-30), and for one from
-  `toVector`, its dimension. The type cannot name these, because a sink is
-  bound after the pattern is compiled, and a vector stored in a field under
-  one binding is still there under the next. Two vectors are compared only
-  when their origins are equal (SEARCH-23).
+  the dimension the sink's service names (SEARCH-30), and for one from
+  `toVector`, its dimension. The type cannot name these, because a
+  deployment can change its service after the pattern is compiled, and a
+  vector stored in a field under one service is still there under the next.
+  Two vectors are compared only when their origins are equal (SEARCH-23).
 
 ### Tokens
 
@@ -395,8 +395,8 @@ CREATE VIRTUAL TABLE vectors_2b81 USING vec0(
 - **SEARCH-30.** `embed({ sink, text })` is a request from a derived value
   ([Effects and agents](10-effects-and-agents.md#requests-from-derived-values)).
   Its sink is declared repeatable, and its response type is
-  `Vector<sink>`. The sink's binding names the model and the dimension, and
-  both are part of the request's digest, so binding the sink to another
+  `Vector<sink>`. The sink's service names the model and the dimension, and
+  both are part of the request's digest, so a service with another
   model requests new embeddings and no vector from one model is compared
   with a vector from another.
 - **SEARCH-31.** The per-row derived relation that holds a call site's keys
@@ -405,9 +405,8 @@ CREATE VIRTUAL TABLE vectors_2b81 USING vec0(
   when the row's text is written and not when someone first searches. The
   requests of many rows are one firing (EFFECT-28), are coalesced
   (EFFECT-26), are within the call site's budget (EFFECT-29), and are
-  charged to the configured payer (EFFECT-53). No viewer's demand fires
-  these requests, so their payer is not a viewer. Until a row's response
-  is `ok`, the row is left out of the search (SEARCH-2).
+  charged to the payer of EFFECT-53. Until a row's response is `ok`, the
+  row is left out of the search (SEARCH-2).
 - **SEARCH-32.** The label of the text has to flow to the sink's ceiling
   (EFFECT-23). A row whose text does not is never sent, its embedding reads
   as an error that says so, and the row is left out. A vector carries the

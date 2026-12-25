@@ -20,6 +20,7 @@ async fn worker(addr: SocketAddr, root: &Path) {
     assert!(addr.ip().is_loopback());
     let mut connector = ModelConnector::new(
         HttpConfig {
+            name: "model".into(),
             sink_id: SINK,
             url: format!("http://{addr}/model").parse().unwrap(),
             headers: Default::default(),
@@ -27,8 +28,8 @@ async fn worker(addr: SocketAddr, root: &Path) {
             timeout: Duration::from_secs(30),
             max_response_bytes: LIMIT,
         },
-        "small".into(),
-        ["small".into()].into(),
+        vec!["small".into()],
+        None,
     )
     .unwrap();
     let mut approved = vec![];

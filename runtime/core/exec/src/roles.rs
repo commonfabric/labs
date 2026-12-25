@@ -6,7 +6,7 @@ pub use commonfabric_core_store::members::{Member, Role, Subject};
 use commonfabric_core_store::{
     binding::{self, Store},
     events::PrincipalId,
-    members::Members,
+    members::{MemberEntry, Members},
 };
 
 /// A live view of the durable member relation.
@@ -28,6 +28,30 @@ impl SpaceRoles {
 
     pub fn new(members: &Members) -> Self {
         Self(members.clone())
+    }
+
+    /// The person for whom the pages of an instance ask a service: its creator,
+    /// or an owner of the space after the creator lost the role.
+    pub fn asks_for_pages(&self, creator: PrincipalId) -> Option<PrincipalId> {
+        if role(creator, self).is_some_and(Role::can_write) {
+            return Some(creator);
+        }
+        let owner = |entry: MemberEntry| match entry.member {
+            Member {
+                subject: Subject::Principal(person),
+                role: Role::Owner,
+                ..
+            } => Some(person),
+            _ => None,
+        };
+        self.0.snapshot()?.into_iter().filter_map(owner).min()
+    }
+
+    /// Whether everybody may read the space.
+    pub fn everyone_reads(&self) -> bool {
+        self.0
+            .get(Subject::Everyone)
+            .is_some_and(|member| member.role.can_read())
     }
 }
 

@@ -1,4 +1,4 @@
-//! Offline connector driver. Admission, budget, grant checks and response
+//! Offline connector driver. Admission, budget, role checks and response
 //! commits run normally. Only the exchange with the remote endpoint is mocked.
 use super::{execution::Snapshot, rules::row_order, *};
 use commonfabric_core_exec::{
@@ -12,11 +12,11 @@ use commonfabric_core_exec::{
     },
     requests::{Asked, Classes, Host},
 };
-use commonfabric_core_kernel::{Atom, FactoredLabel, IntegrityAtom};
+use commonfabric_core_kernel::{FactoredLabel, IntegrityAtom};
 use commonfabric_core_server::connectors::AgentPayload;
 use commonfabric_core_store::{
     events::{Admission, AdmissionConfig, EventAdmission, EventTarget, PrincipalId},
-    labels::{Grant, LabelStore},
+    labels::LabelStore,
     outbox::{Egress, Outbox},
     sequencer::QueuedEvent,
 };
@@ -54,9 +54,6 @@ pub(super) struct Effects {
 pub(super) fn did(id: &Id) -> String {
     commonfabric_core_identity::MlDsa65Did::from_digest(*id).to_string()
 }
-pub(super) fn grant(sink: Id, principal: PrincipalId) -> Id {
-    content_hash(&[sink, principal.0].concat())
-}
 fn config() -> AdmissionConfig {
     AdmissionConfig {
         block_size: 1.try_into().unwrap(),
@@ -65,10 +62,9 @@ fn config() -> AdmissionConfig {
 }
 
 pub(super) fn open(
-    mut store: Store,
+    store: Store,
     instances: &[Instance],
     installer: PrincipalId,
-    members: &[PrincipalId],
 ) -> Result<(Writer, Effects)> {
     let mut sinks = Map::new();
     for instance in instances {
@@ -89,31 +85,10 @@ pub(super) fn open(
                     idempotent: true,
                     max_retries: 0,
                     max_response_bytes: 262144,
+                    recipient: Default::default(),
                 })
                 .repeatable |= effect.repeatable;
         }
-    }
-    if !sinks.is_empty() {
-        LabelStore::open(&store)
-            .map_err(debug)?
-            .write(&mut store, |tx| {
-                for &sink in sinks.keys() {
-                    // Each member's `agent` call runs in their own harness.
-                    let every = sink == content_hash(b"harness");
-                    let others = members.iter().filter(|&&m| every && m != installer);
-                    for &member in std::iter::once(&installer).chain(others) {
-                        tx.record_grant(Grant {
-                            id: grant(sink, member),
-                            kind: "send".into(),
-                            resource: sink,
-                            grantee: Atom::User(did(&member.0)),
-                            deadline: None,
-                        })?;
-                    }
-                }
-                Ok(())
-            })
-            .map_err(debug)?;
     }
     let outbox = Outbox::open(EventAdmission::open(store, config(), 0, |_| Ok(())).map_err(debug)?)
         .map_err(debug)?;
@@ -307,10 +282,7 @@ impl Effects {
         site: &Site,
     ) -> Result<()> {
         let queued = event(store, time, self.installer, hash, site.target())?;
-        let check = OutboxCheck {
-            sinks: &self.sinks,
-            subject: did,
-        };
+        let check = OutboxCheck { sinks: &self.sinks };
         if let Some(requests) = self.requests.get_mut(&at) {
             requests.fire(&mut store.0, &check, queued).map_err(debug)?;
         }
@@ -448,8 +420,7 @@ impl Runner<'_> {
                         sink_id: *sink_id,
                         parameters: vec![],
                         allow_demand: true,
-                        payer: Some(PayerConfig::Installer(installer)),
-                        grant: grant(*sink_id, installer),
+                        payer: PayerConfig::Installer(installer),
                         expires_at_ms: i64::MAX,
                         debounce_ms: 0,
                         max_requests: plan.rules[&id].budget.effects,
@@ -495,7 +466,6 @@ impl Runner<'_> {
             let requests = requests.ok_or("missing request site")?;
             let error = match requests.refusal(key) {
                 None => continue,
-                Some(DerivedFailure::MissingPayer) => "MissingPayer",
                 Some(DerivedFailure::Budget) => {
                     requests.release(demand(key));
                     full.insert((id, class));
@@ -537,7 +507,6 @@ impl Runner<'_> {
                 answered = true;
                 let check = OutboxCheck {
                     sinks: &self.effects.sinks,
-                    subject: did,
                 };
                 let permission = check.verify(out.store(), &req, self.time).map(|_| ());
                 if permission.is_ok() {
@@ -613,7 +582,6 @@ impl Runner<'_> {
                         out,
                         &OutboxCheck {
                             sinks: &self.effects.sinks,
-                            subject: did,
                         },
                         queued,
                         dialog::Action::Receive,
@@ -908,7 +876,6 @@ impl Runner<'_> {
                 system: text(system),
                 model: dialog::Destination {
                     sink,
-                    grant: grant(sink, principal),
                     site,
                     receiver: effect.receiver.0,
                     expires_at_ms: i64::MAX,
@@ -924,6 +891,7 @@ impl Runner<'_> {
                 stop,
                 rule: rule.handler.0,
                 approve: u32::MAX,
+                subject: did,
                 verify_gesture: |_, _| None,
                 tools,
             };
@@ -934,7 +902,6 @@ impl Runner<'_> {
             };
             let check = OutboxCheck {
                 sinks: &self.effects.sinks,
-                subject: did,
             };
             let Some(report) = d
                 .run_compiled(
@@ -1014,7 +981,6 @@ impl Runner<'_> {
             let plan = self.instances[key.0].plan.verified();
             let check = OutboxCheck {
                 sinks: &self.effects.sinks,
-                subject: did,
             };
             let report = d
                 .run_compiled(
@@ -1244,7 +1210,6 @@ impl Runner<'_> {
                 &mut self.store.0,
                 &OutboxCheck {
                     sinks: &self.effects.sinks,
-                    subject: did,
                 },
                 queued,
                 dialog::Command::Generate(&model, prompt),

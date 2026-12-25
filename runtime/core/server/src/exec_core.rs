@@ -2724,6 +2724,10 @@ impl Bindings for BrowserBindings {
         if let Some(peer) = self.peers.get_mut(&id) {
             for demand in peer.demand.values_mut() {
                 demand.links = Default::default();
+                if !demand.missing_requests.is_empty() {
+                    // Whether a request was sent is no row that the cache follows.
+                    demand.cache.park();
+                }
             }
         }
         let delivery_time = policy_time(read.sequencer)?;
@@ -2743,6 +2747,7 @@ impl Bindings for BrowserBindings {
                 }) || !d.targets_read.is_empty()
                     || !d.children.is_empty()
                     || !d.applied.is_empty()
+                    || !d.missing_requests.is_empty()
                     || d.expiry.passed(delivery_time.div_euclid(1000))
             })
         }) {
@@ -3788,6 +3793,16 @@ impl ExecSpaceCore {
             .get(&sub)
             .filter(|d| d.withdrawn.is_none() && !d.missing_requests.is_empty())
             .map(|d| (&d.subscription, d.missing_requests.as_slice()))
+    }
+
+    /// Whether a page of the session asks for one of the `responses`.
+    pub(crate) fn asks_for(&self, id: SessionId, responses: &BTreeSet<[u8; 32]>) -> bool {
+        let peer = self.bindings.peers.get(&id);
+        let demands = peer.into_iter().flat_map(|peer| peer.demand.values());
+        demands
+            .filter(|demand| demand.withdrawn.is_none())
+            .flat_map(|demand| &demand.missing_requests)
+            .any(|missing| responses.contains(&missing.response))
     }
 
     pub(crate) fn projection_thread(&mut self) -> &mut Option<Arc<crate::directory::EngineWorlds>> {
