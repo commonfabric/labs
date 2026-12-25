@@ -268,7 +268,7 @@ fn lock(bytes: &[u8]) -> HostResult<PlanLock> {
     PlanLock::parse(std::str::from_utf8(bytes)?).map_err(|_| "Invalid release lock".into())
 }
 
-struct Prior {
+pub(in crate::directory) struct Prior {
     plan: ExecutablePlan,
     hash: PlanHash,
     imports: Vec<(PlanHash, ExecutablePlan)>,
@@ -293,13 +293,19 @@ impl std::fmt::Display for Predecessor {
 impl std::error::Error for Predecessor {}
 
 impl Prior {
-    fn schema(&self) -> HostResult<commonfabric_core_verify::PlanSchema<'_>> {
+    pub(in crate::directory) fn schema(
+        &self,
+    ) -> HostResult<commonfabric_core_verify::PlanSchema<'_>> {
         commonfabric_core_verify::PlanSchema::stored_bundle(&self.plan, self.hash, &self.imports)
             .map_err(|e| Predecessor(self.hash, e.to_string()).into())
     }
 }
 
-fn prior(core: &SpaceInstance, lineage: LineageId) -> HostResult<Option<Prior>> {
+/// The running plan of a lineage and the plans that it imports.
+pub(in crate::directory) fn prior(
+    core: &SpaceInstance,
+    lineage: LineageId,
+) -> HostResult<Option<Prior>> {
     let Some(saved) = core.running(lineage) else {
         return Ok(None);
     };

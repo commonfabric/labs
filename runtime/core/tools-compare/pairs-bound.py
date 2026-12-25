@@ -45,4 +45,11 @@ def delivered(v): return sorted(subprocess.run([A+versions[1]+'/delivered',A+v+'
 both={n for n,r in res if r==[True,True]}
 x,y=({l for l in delivered(v) if l.split('\t')[0] in both} for v in versions)
 print('programs both accept:',len(both),'outputs compared:',len(x),'delivered differently:',len(y-x)); print('\n'.join(sorted(x^y)[:8]))
-print(subprocess.run([A+versions[1]+'/bound',A+versions[0]+'/'+folder,A+versions[1]+'/'+folder],capture_output=True,text=True).stdout[-3000:])
+for check in ('main','content'):
+    env=dict(os.environ); env.pop('CF_MAIN_ORDER',None)
+    if check=='main': env['CF_MAIN_ORDER']='1'
+    text=subprocess.run([A+versions[1]+'/bound',A+versions[0]+'/'+folder,A+versions[1]+'/'+folder],capture_output=True,text=True,env=env).stdout
+    open(A+'../'+folder+'-'+check+'-bound.txt','w').write(text)
+    broken=[l.split('/')[0].split('-') for l in text.splitlines() if 'root.plan' in l]
+    print('check of',check,':',text.splitlines()[-1])
+    for at,what in enumerate(('beside','list','end')): print('  broken by',what,dict(Counter(b[at] for b in broken)))

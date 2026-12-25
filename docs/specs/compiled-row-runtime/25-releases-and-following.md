@@ -558,7 +558,14 @@ statement.
   ones and the follow's installed number, in the monotone plane, is the
   later one ([SERVER-48](11-server-host.md)). The server then installs
   again, in order, each release up to the installed number, whatever the
-  mode: the record of the owner's `apply` was kept as well.
+  mode: the record of the owner's `apply` was kept as well. It does not
+  check again whether a release fits the instances that read the pattern
+  or that the pattern reads (XSPACE-37). The backup holds an earlier state
+  of them: a reader can have been changed or bound to another instance
+  before the release was installed, a provider can have got an export after
+  the backup, and the check can have become stricter. Each read still
+  checks what it takes from another instance (XSPACE-38), and the next
+  release or save of the pattern is checked against all of them.
 - **FOLLOW-47.** An owner who finds a release harmful has these, in order
   of reach. A hold delays every release. The mode `review` installs none
   without an owner. `unfollow` stops every later one. To run earlier
@@ -860,7 +867,8 @@ claim that a follower is safe from a publisher it chose to follow.
   at each migration batch, and at the cutover recovers to one plan or the
   other, and the next occasion completes the upgrade once. After a restore
   from a backup taken two releases earlier, the space installs both again
-  in order under `review` with no new `apply`. An owner's `apply` and the
+  in order under `review` with no new `apply`, also when a reader in the
+  backup would refuse them. An owner's `apply` and the
   follow's event for one release commit one upgrade (FOLLOW-45,
   FOLLOW-46, FOLLOW-48).
 - **T-FOLLOW-14. Going back.** After `unfollow`, a `save` of the modules

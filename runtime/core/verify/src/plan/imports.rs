@@ -798,14 +798,18 @@ impl PlanSchema<'_> {
 
     /// Checks the shape of a named root export across independently interned plans.
     pub fn accepts_export(&self, local: TypeId, provider: &PlanSchema<'_>, remote: TypeId) -> bool {
-        compatible(
-            &schema::Budget::default(),
-            self.plan,
-            local,
-            provider.plan,
-            remote,
-        )
-        .unwrap_or(false)
+        self.accepts_within(&schema::Budget::default(), local, provider, remote)
+    }
+
+    /// Makes the same check with a budget that the caller shares among several.
+    pub(crate) fn accepts_within(
+        &self,
+        budget: &schema::Budget,
+        local: TypeId,
+        provider: &PlanSchema<'_>,
+        remote: TypeId,
+    ) -> bool {
+        compatible(budget, self.plan, local, provider.plan, remote).unwrap_or(false)
     }
 }
 

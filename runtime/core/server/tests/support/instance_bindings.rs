@@ -6642,11 +6642,54 @@ async fn an_upgrade_that_removes_a_field_a_bound_reader_declares_is_refused() {
             panic!("{record}: {reply:?}")
         };
         assert!(
-            format!("{diagnostics:?}").contains("ConsumerContractBroken"),
+            format!("{diagnostics:?}").contains("Keep the exports that it reads"),
+            "{reply:?}"
+        );
+        // T-XSPACE-2 names the reader.
+        assert!(
+            format!("{diagnostics:?}").contains(&lock.lineage),
             "{reply:?}"
         );
         shows(open(&server, 2, app, &lock).await, "1 Bosch 7");
     }
+    server.stop().await;
+}
+
+// XSPACE-37. The author learns which list keeps the reader from fitting.
+#[tokio::test]
+async fn an_upgrade_that_reorders_a_list_a_bound_reader_takes_names_the_list() {
+    let (_dir, server, mut owner, [near, ..]) = three_spaces().await;
+    let provider = r#"import {pattern,type PatternState,type Default} from "@commonfabric/pattern-language";
+type State={items:Default<{at:number;title:string}[],[]>};
+export const Main=pattern((s:PatternState<State>)=>({
+    size:s.items.length,
+    late:s.items.toSorted((a,b)=>(a.at>5?1:0)-(b.at>5?1:0)).map(i=>i.title)
+}));
+"#;
+    let listed = pattern(&mut owner, near, provider, 1).await;
+    let source = instance(&mut owner, near, &listed, 2, &[]).await;
+    let reader = page("{late:string[]}", "<p>{s.card.late.join()}</p>");
+    let lock = pattern(&mut owner, near, &reader, 3).await;
+    let bindings = [("card", Value::Ref(source.1))];
+    instance(&mut owner, near, &lock, 4, &bindings).await;
+    let changed = provider.replace("at>5", "at>9");
+    let reply = upgrade(&mut owner, near, &changed, &listed, 20, 1).await;
+    let SaveResult::Rejected { diagnostics } = &reply else {
+        panic!("{reply:?}")
+    };
+    let expected = "The order or the identity of the rows may change in: late. If";
+    assert!(diagnostics[0].message.contains(expected), "{diagnostics:?}");
+    // The reader can also be the pattern that changes.
+    let changed = page(
+        "{late:string[];early:string[]}",
+        "<p>{s.card.late.concat(s.card.early).join()}</p>",
+    );
+    let reply = upgrade(&mut owner, near, &changed, &lock, 21, 1).await;
+    let SaveResult::Rejected { diagnostics } = &reply else {
+        panic!("{reply:?}")
+    };
+    let expected = "An instance of this pattern is bound to another instance";
+    assert!(diagnostics[0].message.contains(expected), "{diagnostics:?}");
     server.stop().await;
 }
 

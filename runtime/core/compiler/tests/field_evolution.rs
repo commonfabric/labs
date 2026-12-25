@@ -9,8 +9,8 @@ use commonfabric_core_compiler::{
     CompileRequest, CompileResponse, Limits, LockMode, PlanLock, compile_in_process, lock::Edits,
 };
 use commonfabric_core_ir::plan::{
-    ExecutablePlan, FieldId, LabelExpr, PolicyClause, PolicyId, RelationId, TemplateNode,
-    atom_kind, decode_executable, executable_hash,
+    ExecutablePlan, ExportOutput, FieldId, LabelExpr, LineageId, PolicyClause, PolicyId,
+    RelationId, TemplateNode, Text, atom_kind, decode_executable, executable_hash,
 };
 use commonfabric_core_verify::{PlanSchema, upgrade::*, verify_plan};
 
@@ -810,6 +810,187 @@ fn an_earlier_lock_keeps_the_policy_name_of_an_output_beside_a_public_field() {
     let replayed = version(&source, LockMode::Check, Some(&lock));
     assert_eq!(replayed.lock, lock);
     assert_eq!(replayed.plan, current.plan);
+}
+
+/// Whether an instance that reads the output `list` of the first version can
+/// stay bound to the second one (XSPACE-37).
+fn keeps_the_list(old: &str, new: &str) -> bool {
+    let before = version(old, LockMode::Init, None);
+    let after = version(new, LockMode::Update, Some(&before.lock));
+    after.lock.check_extends(&before.lock).unwrap();
+    let bound = verify_plan(&before.plan).unwrap();
+    let next = verify_plan(&after.plan).unwrap();
+    let outputs = &before.plan.interface.outputs;
+    let columns = |(id, output): (&_, &ExportOutput)| {
+        let named = output.name.current == Text::from("list");
+        named.then(|| (*id, output.fields.keys().copied().collect()))
+    };
+    let views: BTreeMap<_, _> = outputs.iter().filter_map(columns).collect();
+    assert_eq!(views.len(), 1);
+    let contract = ConsumerContract {
+        consumer: LineageId([9; 32]),
+        bound: &bound,
+        verbs: Default::default(),
+        views,
+        read: Default::default(),
+        queries: Default::default(),
+    };
+    assert!(contract.accepts(&bound));
+    contract.accepts(&next)
+}
+
+/// The contract covers the order of a sorted list, not the numbers of the plan.
+#[test]
+fn an_upgrade_keeps_the_order_of_a_list_that_another_instance_reads() {
+    let source = |item: &str, before: &str, compare: &str| {
+        format!(
+            r#"
+import {{pattern,type PatternState,type Default}} from '@commonfabric/pattern-language';
+type Item = {{title:string; at:number{item}}};
+const newest = (a:number,b:number)=>b-a;
+export const List = pattern((s:PatternState<{{items:Default<Item[],[]>; limit:Default<number,2>}}>)=>({{
+    {before} list:s.items.toSorted({compare}).map(i=>i.title)
+}}));
+"#
+        )
+    };
+    let text = "(a,b)=>a.title<b.title?-1:1";
+    let late = "(a,b)=>(a.at>5?0:1)-(b.at>5?0:1)";
+    let called = "(a,b)=>newest(a.at,b.at)";
+    for compare in ["(a,b)=>b.at-a.at", text, late, called] {
+        let old = source("", "", compare);
+        for before in [
+            "about:'seven',",
+            "count:s.items.filter(i=>i.at>41).length,",
+            "ats:s.items.filter(i=>i.at>41).map(i=>({at:i.at,n:7})),",
+            "both:s.limit*2,",
+        ] {
+            assert!(
+                keeps_the_list(&old, &source("", before, compare)),
+                "{before} {compare}"
+            );
+        }
+        // The comparator does not read the added field.
+        let item = "; note:Default<string,'none'>";
+        assert!(
+            keeps_the_list(&old, &source(item, "", compare)),
+            "{compare}"
+        );
+    }
+    for (old, new) in [
+        (text, "(a,b)=>a.title<b.title?1:-1"),
+        (late, "(a,b)=>(a.at>9?0:1)-(b.at>9?0:1)"),
+        ("(a,b)=>b.at-a.at", "(a,b)=>a.at-b.at"),
+        ("(a,b)=>b.at-a.at", text),
+        (called, "(a,b)=>newest(b.at,a.at)"),
+    ] {
+        assert!(
+            !keeps_the_list(&source("", "", old), &source("", "", new)),
+            "{new}"
+        );
+    }
+    let old = source("", "", called);
+    assert!(!keeps_the_list(&old, &old.replace("=>b-a;", "=>a-b;")));
+}
+
+/// The same for lists whose order or identity comes from computed values.
+#[test]
+fn an_upgrade_keeps_the_order_and_identity_of_a_computed_list() {
+    let source = |before: &str, list: &str| {
+        format!(
+            r#"
+import {{pattern,decode,type PatternState,type Default}} from '@commonfabric/pattern-language';
+type Item = {{title:string; kind:string; at:number; status:'done'|'open'}};
+const first = (t:string)=>{{const r=decode<{{v:1}}>(JSON.parse(t)); return r.status==='fulfilled'?0:1;}};
+const second = (t:string)=>{{const r=decode<{{v:2}}>(JSON.parse(t)); return r.status==='fulfilled'?0:1;}};
+const some = (t:string)=>{{const r=decode<{{v?:1}}>(JSON.parse(t)); return r.status==='fulfilled'?0:1;}};
+const either = (t:string)=>{{const r=decode<{{v:'a'|'b'}}>(JSON.parse(t)); return r.status==='fulfilled'?0:1;}};
+const other = (t:string)=>{{const r=decode<{{v:'a'|'c'}}>(JSON.parse(t)); return r.status==='fulfilled'?0:1;}};
+export const List = pattern((s:PatternState<{{items:Default<Item[],[]>}}>)=>({{
+    {before} list:{list}
+}}));
+"#
+        )
+    };
+    let shown = "a:s.items.filter(i=>i.at>41).map(i=>({at:i.at,n:7})),";
+    let mapped = "s.items.map(r=>({mid:r.title,title:r.title})).toSorted((a,b)=>a.title<b.title?-1:1).slice(0,3)";
+    let window = "s.items.map(r=>({at:r.at,title:r.title})).toSorted((a,b)=>b.at-a.at).slice(0,3)";
+    let last = "s.items.map(r=>({title:r.title,n:r.at,when:r.at})).toSorted((a,b)=>b.when-a.when).slice(0,3)";
+    let status =
+        "s.items.toSorted((a,b)=>(a.status==='open'?0:1)-(b.status==='open'?0:1)).map(i=>i.title)";
+    let json = "s.items.toSorted((a,b)=>first(a.title)-first(b.title)).map(i=>i.title)";
+    let shorter = format!("{window}.map(i=>i.title)");
+    let either = json.replace("first", "either");
+    let distinct = "[...new Set(s.items.map(i=>i.title))].toSorted((a,b)=>a<b?-1:1)";
+    let mut wrong = vec![];
+    for (old, before, new, expected) in [
+        (mapped, shown, mapped.to_owned(), true),
+        (
+            mapped,
+            "",
+            mapped.replace("mid:r.title", "mid:r.title,zeta:r.title"),
+            true,
+        ),
+        (
+            mapped,
+            "",
+            mapped.replace("a.title<b.title", "a.mid<b.mid"),
+            false,
+        ),
+        (window, shown, window.to_owned(), true),
+        (
+            window,
+            "",
+            window.replace("title:r.title", "title:r.title,zeta:1"),
+            true,
+        ),
+        (window, "", window.replace("b.at-a.at", "a.at-b.at"), false),
+        // The order is a column of the window, and another one takes its place.
+        (
+            window,
+            "",
+            window
+                .replace("at:r.at", "age:r.at")
+                .replace(".at-a.at", ".age-a.age"),
+            false,
+        ),
+        (shorter.as_str(), shown, shorter.clone(), true),
+        (
+            shorter.as_str(),
+            "",
+            shorter.replace("({at:", "({added:1,at:"),
+            true,
+        ),
+        (
+            shorter.as_str(),
+            "",
+            shorter
+                .replace("({at:r.at", "({age:r.at")
+                .replace(".at-a.at", ".age-a.age"),
+            false,
+        ),
+        (last, "", last.replace("when:r", "used:2,when:r"), true),
+        (last, "", last.replace("b.when-a.when", "b.n-a.n"), false),
+        (status, "", status.replace("open", "done"), false),
+        (json, shown, json.to_owned(), true),
+        (json, "", json.replace("first", "second"), false),
+        (json, "", json.replace("first", "some"), false),
+        (either.as_str(), shown, either.clone(), true),
+        (either.as_str(), "", json.replace("first", "other"), false),
+        (distinct, shown, distinct.to_owned(), true),
+        (distinct, "", distinct.replace("i.title", "i.kind"), false),
+    ] {
+        if keeps_the_list(&source("", old), &source(before, &new)) != expected {
+            wrong.push((expected, before, new));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    // A new case moves the numbers of the others.
+    let old = source("", status);
+    assert!(keeps_the_list(
+        &old,
+        &old.replace("'done'|", "'blocked'|'done'|")
+    ));
 }
 
 /// A known exception to LIFE-2 and not the wanted result. Only a lock from an

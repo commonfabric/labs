@@ -69,6 +69,7 @@ pub use viewer::{drawn_properties, emptied_property, viewer_property};
 pub use commonfabric_core_ir::plan::BOOTSTRAP_EXECUTION_PROFILE;
 use derivations::VerifiedLabels;
 pub use profile::BootstrapLibraryOp;
+pub(crate) use schema::Budget;
 use schema::Schema;
 
 type Check<T = ()> = Result<T, Failure>;
@@ -397,6 +398,13 @@ impl<'a> PlanSchema<'a> {
 
     pub fn hash(&self) -> PlanHash {
         self.hash
+    }
+
+    /// A schema that no check has accepted, for tests of one comparison.
+    #[cfg(test)]
+    pub(crate) fn unchecked(plan: &'a ExecutablePlan) -> Self {
+        let hash = PlanHash([0; 32]);
+        Self { plan, hash }
     }
 
     /// Returns the checked executable sections.

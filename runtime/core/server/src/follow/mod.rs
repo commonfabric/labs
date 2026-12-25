@@ -7,6 +7,7 @@ mod event;
 mod exchange;
 mod stage;
 pub(super) use carry::{permits, sink};
+pub(in crate::directory) use stage::prior;
 
 use super::{
     SpaceId,

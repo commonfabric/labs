@@ -17,7 +17,7 @@ pub(super) const fn scan_work(entries: usize) -> usize {
 
 /// Retains the ABI limit signal even if schema construction fails.
 #[derive(Default)]
-pub(super) struct Budget {
+pub(crate) struct Budget {
     exceeded: Cell<bool>,
     used: Cell<usize>,
 }
@@ -25,7 +25,7 @@ pub(super) struct Budget {
 impl Budget {
     /// Charges dereferenced entries before following a shared declaration.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
-    pub fn charge(&self, entries: usize) -> Check {
+    pub(super) fn charge(&self, entries: usize) -> Check {
         let used = self.used.get();
         self.limit(entries <= BUDGET - used)?;
         self.used.set(used + entries);
@@ -33,7 +33,7 @@ impl Budget {
     }
 
     /// Records a resource refusal at the check that exhausted the budget.
-    pub fn limit(&self, within: bool) -> Check {
+    pub(super) fn limit(&self, within: bool) -> Check {
         if !within {
             self.exceeded.set(true);
             return Err(SizeLimit);
