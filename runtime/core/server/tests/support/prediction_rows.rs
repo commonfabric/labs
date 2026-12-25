@@ -238,9 +238,10 @@ async fn a_session_gets_the_rows_of_the_person_it_reads_for() {
     }
 }
 
-/// Two people add rows to one list, and the second one opens the page.
+/// Each person sees only the rows that they added. How many rows of other people
+/// came first is not for them to know.
 #[tokio::test]
-async fn the_stored_rows_of_a_list_with_two_writers() {
+async fn a_row_does_not_tell_how_many_hidden_rows_come_before_it() {
     let source = r#"
 import {
     handler, listWithSkip, pattern, UI, type AllowListingSkip, type Confidential,
