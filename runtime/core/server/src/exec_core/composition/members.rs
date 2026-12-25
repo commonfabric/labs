@@ -204,6 +204,7 @@ impl Declaration<'_> {
         labels: &mut LabelDictionary,
         world: &mut World,
     ) -> HostResult<BTreeMap<InputId, Datum>> {
+        let input_text = input;
         let mut arguments = BTreeMap::new();
         let mut missing = BTreeMap::new();
         let mut withheld = BTreeMap::new();
@@ -246,6 +247,13 @@ impl Declaration<'_> {
                     ),
                 );
             }
+            eprintln!(
+                "TEMPORARY {}.{input_name}.{name}: {:?} arrays {}",
+                self.name,
+                value.as_ref().map(|v| &v.value),
+                world.member_arrays.contains_key(&input),
+                input_name = input_text,
+            );
             match value {
                 Some(value) if !matches!(*value.value, Value::Reason(_)) => {
                     let ty = self.plan.inputs[&input].ty;
@@ -324,6 +332,11 @@ pub(crate) fn absent_lists(
             continue;
         };
         let named = world.rows[&key].fields.get(&field);
+        eprintln!(
+            "TEMPORARY absent_lists {list:?} {:?} readable {:?}",
+            named.map(|d| &d.value),
+            labels.can_access_id(clearance, &label)
+        );
         let named = named.is_some_and(|datum| !matches!(*datum.value, Value::Undefined));
         if named && labels.can_access_id(clearance, &label)? {
             continue;

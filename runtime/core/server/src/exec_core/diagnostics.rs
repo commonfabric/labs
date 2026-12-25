@@ -66,6 +66,7 @@ fn diagnostic(
     step: &'static str,
     error: &(dyn Error + 'static),
 ) -> String {
+    eprintln!("TEMPORARY {error:?}");
     let failure = error.downcast_ref::<Failure>();
     let phase = failure.and_then(|f| f.phase).unwrap_or(phase);
     let step = failure.map_or(step, |f| f.step);
