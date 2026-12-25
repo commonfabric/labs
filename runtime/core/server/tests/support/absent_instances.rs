@@ -162,9 +162,9 @@ async fn comes_and_goes(rooted: bool, source: &str) {
     looks(&server, 1, at, titles(0, 8, 0), 0, "two").await;
 
     call(&mut owner, app, "drop", n + 4, vec![step("three")]).await;
-    let mut texts = NONE.to_vec();
-    texts.push("three");
-    tab.follow("three", texts).await;
+    // The browser has the fixed texts of the page since it opened, and the row's
+    // name comes again.
+    tab.follow("three", vec!["first", "three"]).await;
     looks(&server, 1, at, titles(0, 0, 0), 1, "three").await;
 
     // A card that the viewer may not see is still there, so nothing stands
