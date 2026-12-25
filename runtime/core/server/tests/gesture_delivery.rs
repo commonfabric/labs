@@ -5075,9 +5075,13 @@ async fn a_control_whose_private_text_is_absent_is_empty() {
                 app.reload(1).await;
                 assert_eq!(format!("{:?}", app.view(1)), other, "{form}");
                 assert!(!app.receives(2, "Milk").await, "{form}");
-                app.reload(0).await;
-                let kept = if scope == "PerUser" { "Milk" } else { "" };
-                assert_eq!(shown(&app, 0), kept, "{form}");
+                // A new tab has no value of the old one. The same tab keeps its own.
+                if scope == "PerUser" {
+                    app.reload(0).await;
+                } else {
+                    app.reconnect(0).await;
+                }
+                assert_eq!(shown(&app, 0), "Milk", "{form}");
                 app.fire(0, click("Clear")).await;
                 assert_eq!(shown(&app, 0), "", "{form}");
                 app.reload(0).await;
@@ -5117,4 +5121,27 @@ async fn a_typed_private_text_is_stored_with_the_label_of_its_field() {
     assert_eq!(*owner, installed::id(1));
     let person = commonfabric_core_server::auth::did(owner);
     assert_eq!(*readers, [vec![Atom::User(person)]]);
+}
+
+/// Each control has a value of its own. One that only shows the private text
+/// stays blank, and the one that edits it keeps the text.
+#[tokio::test]
+async fn a_control_that_edits_a_private_text_keeps_it_beside_one_that_shows_it() {
+    let second = "<cf-textarea value={`${s.draft ?? \"\"}`} />";
+    for scope in ["PerSession", "PerUser"] {
+        for value in ["s.draft", r#"s.draft ?? """#] {
+            let source = PRIVATE_DRAFT
+                .replace("SCOPE", scope)
+                .replace("VALUE", value);
+            let plan = compile(&source.replace("ANSWER", second));
+            let mut app = Harness::install(plan, &[1]).await;
+            for text in ["Milk", "Milk and tea"] {
+                app.fire(0, edit(text)).await;
+                app.reconnect(0).await;
+                assert_eq!(app.view(0).one("cf-input").value, text, "{scope} {value}");
+                assert_eq!(app.view(0).one("cf-textarea").value, "", "{scope} {value}");
+            }
+            app.shutdown().await;
+        }
+    }
 }
