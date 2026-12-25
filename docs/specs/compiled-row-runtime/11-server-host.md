@@ -130,7 +130,9 @@ whole life.
 - **SERVER-18.** A reconnecting client sends, for each subscription, the last
   position it applied. The server answers with the changes since that
   position where the change index still holds them, and otherwise with the
-  window again.
+  window again. To find the changes to a view, it needs the value that each
+  input of the view had at that position. If it does not know one of them, it
+  sends the window again.
 - **SERVER-19.** Evidence that a person made a gesture is passed through to
   the core as the client supplied it. The host constructs none and fills in
   no default

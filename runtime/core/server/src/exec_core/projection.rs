@@ -1126,9 +1126,17 @@ pub(super) fn indexed(
     })?)
 }
 
-/// The relations that the views of the page can read.
-fn retained_relations(plan: &ExecutablePlan, demand: &Demand) -> BTreeSet<RelationId> {
+/// The relations that the views of the page can read. A projection gives a field
+/// of the page its default if the image does not have the relation of that field,
+/// so the result includes these relations even if no view scans them.
+fn retained_relations(
+    plan: &ExecutablePlan,
+    policy: &BrowserPolicy,
+    demand: &Demand,
+) -> BTreeSet<RelationId> {
     let mut relations = demand.relations.clone();
+    let fields = policy.inputs.values().map(|field| field.relation);
+    relations.extend(fields.filter(|r| plan.relations[r].scope != Scope::PerSession));
     demand.include_responses(plan, &mut relations);
     if demand.project_children {
         relations.extend(&demand.captures);
@@ -1290,15 +1298,16 @@ impl ExecSpaceCore {
             actor,
             policy_time(read.sequencer)?,
         )?;
+        let directory = host.installations[&policy.instance]
+            .selection
+            .directory
+            .as_ref();
         let mut demand = Demand::new(
             &host.assets,
             plan,
             subscription.clone(),
             &policy,
-            host.installations[&policy.instance]
-                .selection
-                .directory
-                .is_some(),
+            directory.is_some(),
         )?;
         // These inputs have no historical representation in the row log.
         if collaborative::enabled(plan)
@@ -1313,8 +1322,13 @@ impl ExecSpaceCore {
         {
             return Err("Subscription requires a fresh baseline".into());
         }
-        let relations = retained_relations(plan, &demand);
+        let relations = retained_relations(plan, &policy, &demand);
         let old = retained_image(&read, requested, policy.partition, plan, &relations)?;
+        // The projection reads the values that are bound to the inputs now.
+        let rebound = directory.and_then(|inputs| inputs.rebound);
+        if rebound > Some(old.sequenced().positions().batch) {
+            return Err("An input was bound again since the retained position".into());
+        }
         // The old image is evaluated at the current time, which hides the end
         // of a period since the page received its last update.
         let now = i64::try_from(policy.time)?;
