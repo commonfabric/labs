@@ -1420,8 +1420,10 @@ async fn a_press_reads_what_the_session_may_read_for_a_person() {
     let event = ClientMessage::Event(press(10)).encode().unwrap();
     let reply = multiplex::routed(&mut owner, session, event).await;
     let frame = FrameMessage::decode_batch(&reply).unwrap().0;
-    // The handler read the note. Its result is shown only if the grant also
-    // covers the person's Home.
+    // The handler read the note. That its result is withheld is a known fault: the
+    // session may read it (IDENT-24, CALL-17), but the receipt filter asks for a
+    // grant that also covers the person's Home.
+    // TODO(read-grants): Expect `one` here once the filter asks for the grant's own scope.
     assert!(
         matches!(
             receipt(&frame).disposition,
