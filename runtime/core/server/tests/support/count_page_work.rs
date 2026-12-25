@@ -265,12 +265,13 @@ async fn count_session_column() {
 }
 
 const NOTE: Parts = &[
-    ("STATE", "; body:Default<Text,\"abc\">"),
+    ("type Text}", "type Text,type TextRange}"),
+    ("STATE", "; body:Default<Text,\"abc\">; place?:TextRange"),
     (
         "HANDLERS",
-        "const type = handler<void,State>((_,s)=>{for(let n=0;n<10;n+=1) s.body.applyChanges([{from:0,to:0,insert:\"x\"}]);}); const typeMore = handler<void,State>((_,s)=>{for(let n=0;n<100;n+=1) s.body.applyChanges([{from:0,to:0,insert:\"x\"}]);});",
+        "const type = handler<void,State>((_,s)=>{for(let n=0;n<10;n+=1) s.body.applyChanges([{from:0,to:0,insert:\"x\"}]);}); const typeMore = handler<void,State>((_,s)=>{for(let n=0;n<100;n+=1) s.body.applyChanges([{from:0,to:0,insert:\"x\"}]);}); const at = handler<void,State>((_,s)=>{s.place=s.body.range(0,1);}); const old = handler<void,State>((_,s)=>{s.place=s.body.range(0,1,s.body.version-5);});",
     ),
-    ("VERBS", "type:type(s), typeMore:typeMore(s),"),
+    ("VERBS", "type:type(s), typeMore:typeMore(s), at:at(s), old:old(s),"),
     ("CONTENT", "<cf-code-editor $value={s.body}/>"),
 ];
 
@@ -394,7 +395,7 @@ async fn count_edits() {
         }
         let mut tab = bench.tab(1).await;
         settle().await;
-        for press in ["hit", "mark"] {
+        for press in ["hit", "mark", "at", "old"] {
             for _ in 0..2 {
                 measure::take();
                 bench.send(Some(&mut tab), press).await;
@@ -404,10 +405,16 @@ async fn count_edits() {
         }
         drop(tab);
         settle().await;
+        for press in ["hit", "at", "old"] {
+            measure::take();
+            bench.send(None, press).await;
+            settle().await;
+            report("edits of a shared text", edits, "0 tabs", press);
+        }
         measure::take();
-        bench.send(None, "hit").await;
+        drop(bench.tab(1).await);
         settle().await;
-        report("edits of a shared text", edits, "0 tabs", "hit");
+        report("edits of a shared text", edits, "open", "-");
         bench.desk.server.stop().await;
     }
 }
