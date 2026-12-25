@@ -47,9 +47,8 @@ pub(super) struct Demand {
     pub reads_members: bool,
     /// How many instances the last projection read for the ones that it shows.
     pub nested: usize,
-    /// The contracts that the current projection is reading, outermost first,
-    /// each with its instance and the plan of its reader.
-    pub path: Vec<(Id, PlanHash, InterfaceId)>,
+    /// The instances from the page to the one that is being read.
+    pub path: Vec<[u8; 32]>,
     /// The last second for which the time inputs and the rows of the last
     /// projection are current.
     pub expiry: ProviderExpiry,
@@ -67,13 +66,28 @@ pub(super) struct ProjectedEditor {
 impl Demand {
     /// Forgets what the previous projection read. Its cached results do not
     /// outlive its expiry, because a row expires with no change of position.
-    pub(super) fn begin(&mut self, time: u64) {
+    pub(super) fn begin(&mut self, instance: [u8; 32], time: u64) {
         self.targets_read.clear();
         self.nested = 0;
         self.path.clear();
+        self.path.push(instance);
         if std::mem::take(&mut self.expiry).passed(time as i64) {
             self.cache.park();
         }
+    }
+
+    /// Goes from an instance to one that it reads. Returns `None` where that closes
+    /// a cycle (XSPACE-59). The caller passes the result to [`Self::leave`].
+    pub(super) fn enter(&mut self, instance: [u8; 32]) -> Option<usize> {
+        if self.path.contains(&instance) {
+            return None;
+        }
+        self.path.push(instance);
+        Some(self.path.len() - 1)
+    }
+
+    pub(super) fn leave(&mut self, before: usize) {
+        self.path.truncate(before);
     }
 
     /// The end of the period that the views of the page read at `time`. Every

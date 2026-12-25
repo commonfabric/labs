@@ -2143,7 +2143,7 @@ impl BrowserBindings {
                             .ok_or("Missing previous policy")?;
                         let mut empty =
                             self.base_policy(instance, labels, peer.actor, delivery_time);
-                        demand.begin(empty.time);
+                        demand.begin(empty.instance, empty.time);
                         empty.bindings.clone_from(&prior.bindings);
                         empty.floors.clone_from(&prior.floors);
                         empty.policy_space = prior.policy_space;

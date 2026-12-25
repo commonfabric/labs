@@ -380,7 +380,7 @@ impl Read<'_> {
             self.root,
             None,
         )?;
-        demand.begin(self.policy.time);
+        demand.begin(self.policy.instance, self.policy.time);
         if self.host.has_instances(self.policy.instance) {
             let read = demand.shows_exports.then_some(self);
             demand.cache.park();
@@ -433,7 +433,7 @@ impl Read<'_> {
         worlds: &mut Worlds,
     ) -> HostResult<world::Output> {
         self.check_existence()?;
-        demand.begin(self.policy.time);
+        demand.begin(self.policy.instance, self.policy.time);
         self.evaluate_at(
             verified,
             demand,

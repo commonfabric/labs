@@ -1421,7 +1421,17 @@ impl BrowserBindings {
                     continue;
                 };
                 let plan = provider.declaration().plan;
-                let Some((frame, mut guard, role)) = self.provider_frame(
+                let entered = match demand.as_deref_mut() {
+                    Some(demand) => match demand.enter(edge.instance) {
+                        Some(before) => Some(before),
+                        None => {
+                            unavailable(parent)?;
+                            continue;
+                        }
+                    },
+                    None => None,
+                };
+                let projected = self.provider_frame(
                     &plan,
                     provider_id,
                     contract,
@@ -1435,8 +1445,11 @@ impl BrowserBindings {
                     demand.as_deref_mut(),
                     depth,
                     read,
-                )?
-                else {
+                )?;
+                if let (Some(demand), Some(before)) = (demand.as_deref_mut(), entered) {
+                    demand.leave(before);
+                }
+                let Some((frame, mut guard, role)) = projected else {
                     unavailable(parent)?;
                     continue;
                 };
@@ -1726,8 +1739,8 @@ impl<'a, 'r> Neighbors<'a, 'r> {
             && host.installations.contains_key(id.as_bytes())
     }
 
-    /// Projects an instance of this space for one contract that names it. A
-    /// contract that leads back to itself is unavailable where it repeats.
+    /// Projects an instance of this space for one contract that names it. An
+    /// instance that leads back to itself or to the page is unavailable there.
     #[allow(clippy::too_many_arguments)]
     fn project(
         &mut self,
@@ -1738,18 +1751,17 @@ impl<'a, 'r> Neighbors<'a, 'r> {
         id: Id,
         interface: InterfaceId,
     ) {
-        let step = (id, reader.hash(), interface);
-        let projected = !self.demand.path.contains(&step) && {
-            self.demand.path.push(step);
+        let entered = self.demand.enter(*id.as_bytes());
+        let projected = entered.is_some_and(|before| {
             let projected = self
                 .exports(reader, world, session, labels, id, interface)
                 .unwrap_or_else(|error| {
                     diagnostics::provider(&*error);
                     false
                 });
-            self.demand.path.pop();
+            self.demand.leave(before);
             projected
-        };
+        });
         if !projected {
             crate::directory::application::unavailable_instance(
                 world,
@@ -1837,21 +1849,29 @@ impl<'a, 'r> Neighbors<'a, 'r> {
             let provider = host.programs.get(PlanHash(owner.provider));
             let provider = provider.ok_or("Missing provider")?;
             let declaration = provider.declaration();
-            let projected = host.provider_frame(
-                &declaration.plan,
-                Id::from_bytes(owner.instance),
-                contract,
-                worlds,
-                read.actor,
-                read.session,
-                read.policy.time,
-                read.labels,
-                source,
-                &visible,
-                Some(demand),
-                *depth,
-                Some(read),
-            )?;
+            // The caller has entered the instance itself.
+            let before = demand.path.len();
+            let follows = owner.instance == instance || demand.enter(owner.instance).is_some();
+            let projected = if follows {
+                host.provider_frame(
+                    &declaration.plan,
+                    Id::from_bytes(owner.instance),
+                    contract,
+                    worlds,
+                    read.actor,
+                    read.session,
+                    read.policy.time,
+                    read.labels,
+                    source,
+                    &visible,
+                    Some(demand),
+                    *depth,
+                    Some(read),
+                )?
+            } else {
+                None
+            };
+            demand.leave(before);
             let Some((frame, mut guard, role)) = projected else {
                 if plan.interface.delegate.is_none() {
                     // A contract with nothing but methods has no field that says so.

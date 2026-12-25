@@ -1122,7 +1122,11 @@ impl Source for Windows<'_, '_> {
                 None,
             )
             .ok()?;
-        read.host
+        // The drawn instance reads its inputs as on its own page, and they can be
+        // fields of the page around it.
+        let page = std::mem::replace(&mut self.demand.path, vec![*id.as_bytes()]);
+        let composed = read
+            .host
             .compose_inputs(
                 &mut guard,
                 read.actor,
@@ -1135,7 +1139,9 @@ impl Source for Windows<'_, '_> {
                 trail.depth(),
                 None,
             )
-            .ok()?;
+            .ok();
+        self.demand.path = page;
+        composed?;
         read.roots
             .check_local(read.actor, read.labels, guard.classes.keys().copied())
             .ok()?;

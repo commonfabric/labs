@@ -76,6 +76,8 @@ struct Cards {
     server: Server,
     owner: Socket,
     home: Space,
+    /// The space of the home.
+    space: Space,
     cards: Vec<(Space, PlanLock)>,
 }
 
@@ -128,6 +130,7 @@ impl Cards {
             server,
             owner,
             home,
+            space,
             cards: vec![],
         };
         for (n, (app, _)) in made.iter().enumerate() {
@@ -249,19 +252,34 @@ export const Page = pattern((s:PatternState<{near:InstanceRef<Card>;body:Default
 /// The home of the page's reader offers the card that the other card finds.
 #[tokio::test]
 async fn a_page_reads_what_a_card_finds_through_the_home() {
-    each_front(|rooted, elsewhere| reads_what_a_card_finds(false, rooted, elsewhere)).await;
+    reads_what_cards_find(false).await;
 }
 
 #[tokio::test]
 async fn a_page_with_a_text_editor_reads_what_a_card_finds_through_the_home() {
-    each_front(|rooted, elsewhere| reads_what_a_card_finds(true, rooted, elsewhere)).await;
+    reads_what_cards_find(true).await;
 }
 
-/// The card that is found is in the space of the page, or in a space of the
-/// third person, who later excludes the reader.
+async fn reads_what_cards_find(editing: bool) {
+    each_front(|rooted, elsewhere| async move {
+        // The home is the root of its space, so no other page is.
+        if elsewhere || !rooted {
+            reads_what_a_card_finds(editing, rooted, elsewhere).await;
+        }
+    })
+    .await;
+}
+
+/// The page and the card that is found are in the home's space, or the page has a
+/// space of its own and the card is in one of the third person, who later excludes
+/// the reader.
 async fn reads_what_a_card_finds(editing: bool, rooted: bool, elsewhere: bool) {
     let mut cards = Cards::new(&[]).await;
-    let place = space_for_root(&mut cards.owner).await;
+    let place = if elsewhere {
+        space_for_root(&mut cards.owner).await
+    } else {
+        cards.space
+    };
     let source = card("c0");
     let lock = pattern(&mut cards.owner, place, &source, 30).await;
     let title = |title: &str| Value::text(&title.into());
