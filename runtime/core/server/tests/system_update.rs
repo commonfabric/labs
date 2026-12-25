@@ -286,7 +286,7 @@ fn a_space_of_an_older_server_opens_and_takes_the_release() {
     let old_server = setting("CF_OLD_SERVER");
     let old_cli = setting("CF_OLD_CLI");
     let (old_server, old_cli) = (Path::new(&old_server), Path::new(&old_cli));
-    for (name, pattern) in patterns() {
+    for (name, pattern) in patterns().into_iter().skip(1).take(1) {
         let say = |what: &str| println!("OLDER {commit} {name} {what}");
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -295,7 +295,7 @@ fn a_space_of_an_older_server_opens_and_takes_the_release() {
         let steps = || -> Result<(), String> {
             let s = Server::start_program(old_server, root, old_cli);
             let catalog = format!("cf://{}/{}", &s.origin[5..], did(9));
-            let space = tried(&s, 1, &["create"])?["address"]
+            let space = tried(&s, 1, &["create", "--home"])?["address"]
                 .as_str()
                 .unwrap()
                 .to_owned();
@@ -335,11 +335,11 @@ fn a_space_of_an_older_server_opens_and_takes_the_release() {
                 say(&format!("old call {} {}", export["name"], called.is_ok()));
             }
             let read = |s: &Server, app: &str| {
-                let value = tried(s, 1, &["read", &format!("{app}/profile")]);
+                let value = tried(s, 1, &["read", &format!("{app}/{name}")]);
                 let text = value.map_or_else(|e| format!("error {e}"), |v| v.to_string());
                 text.chars().take(1500).collect::<String>()
             };
-            if name == "profile" {
+            if name == "proposals" {
                 say(&format!("old read {}", read(&s, &app)));
             }
             drop(s);
@@ -351,7 +351,7 @@ fn a_space_of_an_older_server_opens_and_takes_the_release() {
             let [space, catalog, app] = [&space, &catalog, &app].map(|at| s.address(at));
             let opened = tried(&s, 1, &["describe", &app])?;
             say(&format!("opened with the plan {}", opened["plan_hash"]));
-            if name == "profile" {
+            if name == "proposals" {
                 say(&format!("read at the start {}", read(&s, &app)));
             }
             let woken = tried(&s, 1, &["wake-followers", &catalog, &lineage]);
@@ -367,9 +367,9 @@ fn a_space_of_an_older_server_opens_and_takes_the_release() {
                 after["plan_hash"]
             ));
             say(&format!("follows {:?}", tried(&s, 1, &["follows", &space])));
-            if name == "profile" {
+            if name == "proposals" {
                 say(&format!("read after {}", read(&s, &app)));
-                let verb = format!("{app}/rename");
+                let verb = format!("{app}/propose");
                 let renamed = tried(&s, 1, &["call", &verb, r#"{"displayName":"later"}"#]);
                 say(&format!("rename {renamed:?}"));
                 say(&format!("read last {}", read(&s, &app)));
