@@ -1627,13 +1627,18 @@ export default pattern((s:PatternState<State>)=>({
 }));
 "#;
 
-/// Signs once when a friend in another space has a name.
+/// Signs once when a friend in another space has a name. Only the person may
+/// read the list, because what is signed follows from the name, and the friend's
+/// space has its own readers.
 const FOLLOW: &str = r#"
 import {pattern, handler, once, type PatternState, type Default, type InstanceRef,
-    type Wish} from "@commonfabric/pattern-language";
+    type Wish, type PerUser, type MaxConfidentiality, type CurrentPrincipal}
+    from "@commonfabric/pattern-language";
+type Private = readonly [{type:"https://commonfabric.org/cfc/atom/User";
+    subject:CurrentPrincipal}];
 type Friend = {friend:InstanceRef<{name:string}>};
 type State = {alias?:Wish<string,"home","alias">; friend?:InstanceRef<{name:string}>;
-    kept:Default<{text:string}[],[]>};
+    kept:PerUser<MaxConfidentiality<Default<{text:string}[],[]>,Private>>};
 const follow = handler<Friend,State>(({friend},s)=>{s.friend=friend;});
 const sign = handler<{text:string},State>(({text},s)=>{
     s.kept.push({text:`${text} by ${s.alias ?? "nobody"}`});
