@@ -199,6 +199,8 @@ rejections! {
     InvalidLabelParameter(ParameterId),
     InvalidBinding,
     InvalidEventBinding,
+    // The template and the node of the reviewed control.
+    UndisclosedArgument(TemplateId, u32),
     DuplicateReviewedTemplate,
     InvalidBoundHandler(HandlerId),
     EventLookups,
