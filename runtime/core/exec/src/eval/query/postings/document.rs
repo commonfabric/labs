@@ -133,6 +133,9 @@ impl Functions {
     /// Whether a reference that the functions read can name a row that this
     /// reader does not find. It reads as absent then (DATA-15), and the
     /// documents still have it, since removing its target writes no row here.
+    /// A document is made from the stored row alone, so it has the reference
+    /// also if the row is written while the target is gone. The documents are
+    /// therefore right again as soon as the reader finds every target.
     pub fn outdated(&self, world: &World) -> bool {
         self.targets.iter().any(|&relation| {
             let mut gone = world.tombstones.range(RowKey::start(relation)..);
