@@ -11033,3 +11033,93 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)
     assert!(wrong.is_empty(), "{wrong:#?}");
     server.stop().await;
 }
+
+/// Prints how long a page with cards takes to open, and to show a press.
+#[tokio::test]
+#[ignore]
+async fn measure_a_page_with_cards() {
+    use commonfabric_core_protocol::argument::Argument;
+    use std::time::Instant;
+    let board = r#"
+import {handler,pattern,type Default,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type State = {cards:Default<{card:InstanceRef<{title:string}>}[],[]>;count:Default<number,0>};
+const press = handler<void,State>((_,s)=>{s.count=s.count+1;});
+const add = handler<{card:InstanceRef<{title:string}>},State>(({card},s)=>{s.cards.push({card});});
+export const Page = pattern((s:PatternState<State>)=>({
+    press:press(s), add:add(s), [UI]:<div><b>{s.count}</b><ul>{s.cards.map(row=><li>{row.card.title}</li>)}</ul></div>
+}));
+"#;
+    let summary = |mut times: Vec<f64>| {
+        times.sort_by(f64::total_cmp);
+        let at = |part: f64| times[(times.len() as f64 * part) as usize];
+        format!("{:.2} ({:.2} to {:.2})", at(0.5), at(0.25), at(0.75))
+    };
+    for elsewhere in [false, true] {
+        for cards in [1, 20, 100] {
+            let (_dir, server, mut owner, [near, middle, _]) = three_spaces().await;
+            let space = if elsewhere { middle } else { near };
+            let card = pattern(&mut owner, space, PASSED, 1).await;
+            let page = pattern(&mut owner, near, board, 2).await;
+            let app = instance(&mut owner, near, &page, 3, &[]).await;
+            for n in 0..cards {
+                let title = text(&format!("card {n}"));
+                let made = instance(&mut owner, space, &card, 10 + n, &[("title", title)]).await;
+                let named = if elsewhere {
+                    Argument::ExternalInstance {
+                        space: made.0,
+                        instance: made.1,
+                    }
+                } else {
+                    Argument::Handle(made.1)
+                };
+                let given = vec![("card", named)];
+                super::part_lookups::call(&mut owner, app, "add", 110 + n, given).await;
+            }
+            let view = page.views.active["entry#Page.[UI]"];
+            let mut opened = vec![];
+            for n in 0..45 {
+                let url = format!("ws://{}/ws", server.addr);
+                let mut tab = socket::authenticate_url(url, 1).await;
+                let start = Instant::now();
+                let reply = open_view(&mut tab, subscription(app.0, app.1, view)).await;
+                let time = start.elapsed().as_secs_f64() * 1000.;
+                let last = format!("card {}", cards - 1);
+                assert!(gives(&reply, &last), "{cards} cards: {reply:?}");
+                if n >= 5 {
+                    opened.push(time);
+                }
+            }
+            let url = format!("ws://{}/ws", server.addr);
+            let mut tab = socket::authenticate_url(url, 1).await;
+            let reply = open_view(&mut tab, subscription(app.0, app.1, view)).await;
+            assert!(matches!(reply, ServerMessage::First(_)), "{reply:?}");
+            let mut pressed = vec![];
+            for n in 0..45 {
+                let mut event = unit_event(&mut owner, app, "press", 0).await;
+                event.client_event_id = [[n; 16], [7; 16]].concat();
+                let start = Instant::now();
+                let reply = invoke_when_free(&mut owner, event).await;
+                let done = matches!(reply.outcomes[0].kind, Outcome::Committed { .. });
+                assert!(done, "press {n}: {reply:?}");
+                loop {
+                    let time = std::time::Duration::from_secs(30);
+                    let shown = tokio::time::timeout(time, receive(&mut tab)).await;
+                    let shown = shown.unwrap_or_else(|_| panic!("press {n} is not shown"));
+                    let reply = ServerMessage::decode(&shown).unwrap();
+                    if matches!(&reply, ServerMessage::Frame(frame) if !frame.deltas.is_empty()) {
+                        break;
+                    }
+                }
+                if n >= 5 {
+                    pressed.push(start.elapsed().as_secs_f64() * 1000.);
+                }
+            }
+            println!(
+                "MEASURED other space {elsewhere}, cards {cards}: open {} ms, press {} ms",
+                summary(opened),
+                summary(pressed)
+            );
+            server.stop().await;
+        }
+    }
+}
