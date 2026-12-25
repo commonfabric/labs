@@ -943,10 +943,9 @@ impl ExecutablePlan {
     /// writer who finds it gone. Every other write names its readers by itself:
     /// whoever may read the replaced value may read what the field declares.
     pub fn observes_replaced(&self, relation: RelationId, field: FieldId) -> bool {
-        let Some(definition) = self.relations.get(&relation) else {
-            return true;
-        };
-        let Some(column) = definition.fields.get(&field) else {
+        let definition = self.relations.get(&relation);
+        let written = definition.and_then(|d| Some((d, d.fields.get(&field)?)));
+        let Some((definition, column)) = written else {
             return true;
         };
         let scope = self

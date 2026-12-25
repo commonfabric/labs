@@ -228,12 +228,8 @@ opens them and takes their events. A value whose declared label names the
 current person can be undone and shown on a branch. The undo leaves its readers
 as they were. On a branch, a value that is declared for somebody else withholds
 only itself, as on the main line. Not built: labels that name the people of an
-input, an event on a branch that creates an instance, which is refused as
-`policy`, and a value of another instance on a page of a branch. The page does
-not read that value, and the server refuses the page as `not-found`, also for a
-value that everybody may read. It should show the value in the branch's state if
-the other instance is in the same space, and in the present state if it is in
-another space.
+input, and an event on a branch that creates an instance, which is refused as
+`policy`.
 
 **8. Later: a version that cannot be read takes only its own pattern from a
 branch.** Opening a branch replays its events in order. If one of them saved a
