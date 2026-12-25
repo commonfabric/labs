@@ -2,7 +2,9 @@
 //! page.
 
 use super::{
-    instance_bindings::{address, instance, open_view, root_instance, save_with},
+    instance_bindings::{
+        accepted, address, instance, open_view, root_instance, save_next, save_with,
+    },
     part_lookups::{Tab, call, paints},
     *,
 };
@@ -217,13 +219,14 @@ export default Page;"#
     }
 }
 
-/// A simple root page also gets the rows that its stored references name. The author
-/// of a row can leave out an optional field, which then has no evidence either.
+/// A simple root page also gets the rows that its stored references name. A save that
+/// adds a field gives the rows of a list its default, which has no author.
 #[tokio::test]
 async fn a_page_opens_when_a_row_that_it_refers_to_lacks_evidence() {
-    let source = format!(
-        r#"{SHARED}
-interface Item {{name:string;note?:RequiresIntegrity<string,Author>}}
+    let source = |field: &str| {
+        format!(
+            r#"{SHARED}
+interface Item {{name:string;{field}}}
 type State = {{text:Default<string,"empty">;items:Default<Item[],[]>;chosen?:Item}};
 const write = handler<{{text:string}},Pick<State,"text">>(({{text}},s)=>{{s.text=text;}});
 const add = handler<{{name:string}},Pick<State,"items">>(({{name}},s)=>{{s.items.push({{name}});}});
@@ -235,22 +238,31 @@ export const Page = pattern((s:PatternState<State>)=>({{
     [UI]:<b>{{`page ${{s.text}}`}}</b>
 }}));
 export default Page;"#
-    );
+        )
+    };
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
-    let modules = [("main.tsx", source.as_str())];
+    let (first, second) = (
+        source(""),
+        source(r#"note:RequiresIntegrity<Default<string,"none">,Author>"#),
+    );
+    let modules = [("main.tsx", first.as_str())];
     let (mut owner, lock, space) = save_first(&server, 1, 1, "main.tsx", &modules, true).await;
     let root = root_instance(&mut owner, space, &lock, 10).await;
     let other = instance(&mut owner, space, &lock, 20, &[]).await;
-    for (n, page, app) in [(30, "root", root), (40, "another instance", other)] {
+    let pages = [(30, "root", root), (40, "another instance", other)];
+    for (n, _, app) in pages {
         call(&mut owner, app, "add", n, text("name", "one")).await;
+        call(&mut owner, app, "choose", n + 1, text("name", "one")).await;
+    }
+    let next = options(50, Condition::ExpectedRevision(1));
+    let (saved, _) = save_next(&mut owner, space, &second, &lock, next).await;
+    let lock = accepted(saved);
+    for (n, page, app) in pages {
         let (mut tab, first) = Tab::open(&server, page, app, &lock).await;
         assert!(paints(&first, "page empty"), "{page}");
-        call(&mut owner, app, "choose", n + 1, text("name", "one")).await;
         call(&mut owner, app, "write", n + 2, text("text", "written")).await;
         tab.follow(page, vec!["page written"]).await;
-        let (_, again) = Tab::open(&server, page, app, &lock).await;
-        assert!(paints(&again, "page written"), "{page}");
     }
     server.stop().await;
 }

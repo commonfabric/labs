@@ -73,7 +73,7 @@ pub(super) async fn save_with(
 }
 
 #[track_caller]
-fn accepted(saved: SaveResult) -> PlanLock {
+pub(super) fn accepted(saved: SaveResult) -> PlanLock {
     let SaveResult::Accepted { lock, .. } = saved else {
         panic!("{saved:?}")
     };
@@ -6227,7 +6227,7 @@ pub(super) async fn upgrade(
 }
 
 /// Saves the next version of a pattern, with the changes to its lock that `options` confirm.
-async fn save_next(
+pub(super) async fn save_next(
     owner: &mut Socket,
     target: Space,
     source: &str,
