@@ -673,7 +673,13 @@ impl Machine<'_, '_, '_> {
 
     /// Checks mandatory clauses for the actual target before producing any
     /// witnesses. A signed review never grants authority over a sibling row.
-    fn conditions(&mut self, key: &RowKey, id: Option<PolicyId>) -> Step<Vec<IntegrityAtom>> {
+    /// `field` is none for the membership of the relation.
+    fn conditions(
+        &mut self,
+        key: &RowKey,
+        field: Option<FieldId>,
+        id: Option<PolicyId>,
+    ) -> Step<Vec<IntegrityAtom>> {
         let lent = self.lent(key.relation);
         let plan = lent.map_or(self.plan, Lent::plan);
         let Some(policy) = id.map(|id| &plan.policies[&id]) else {
@@ -681,14 +687,20 @@ impl Machine<'_, '_, '_> {
         };
         let unmet = || {
             if let Some(lent) = lent {
-                lent.refuse(None, Requirement::Rule);
+                lent.refuse(field, Requirement::Rule);
             }
             Failure::policy_unavailable()
         };
         let mut evidence = vec![];
         if let Some(owner) = policy.condition(atom_kind::OWNER_PRINCIPAL) {
             let subject = self.subject(owner)?;
-            if !self.environment.session.owns(&subject.as_str().into()) {
+            let subject = subject.as_str().into();
+            let session = &self.environment.session;
+            let owns = match lent {
+                Some(lent) => session.acts_for(lent.owner(), &subject),
+                None => session.owns(&subject),
+            };
+            if !owns {
                 return Err(unmet());
             }
         }
@@ -745,7 +757,7 @@ impl Machine<'_, '_, '_> {
     ) -> Step<()> {
         let plan = self.lent(key.relation).map_or(self.plan, Lent::plan);
         let column = &plan.relations[&key.relation].fields[&field];
-        let mut evidence = self.conditions(key, column.write_ceiling)?;
+        let mut evidence = self.conditions(key, Some(field), column.write_ceiling)?;
         if column.ty.requires_integrity.is_some()
             && let Some(site) = site
         {
@@ -1215,7 +1227,7 @@ impl Machine<'_, '_, '_> {
                 if world.references.contains_key(key) {
                     return Err(Failure::read_refused());
                 }
-                self.conditions(key, relation.policies.authorized_writers)?;
+                self.conditions(key, None, relation.policies.authorized_writers)?;
                 if relation
                     .policies
                     .authorized_writers
@@ -1232,7 +1244,7 @@ impl Machine<'_, '_, '_> {
                                     .condition(atom_kind::REVIEWED_HANDLER)
                                     .is_some()
                         }) {
-                            self.conditions(key, column.write_ceiling)?;
+                            self.conditions(key, Some(field), column.write_ceiling)?;
                             if !self.writer_allowed(&Destination::Field(key.relation, field)) {
                                 return Err(Failure::write_refused(&entry.site));
                             }

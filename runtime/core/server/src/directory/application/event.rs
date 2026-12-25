@@ -3485,6 +3485,10 @@ impl Execution<'_> {
                 frame.session.bind_session_key(signer.as_str().into());
             }
             frame.origin = EventOrigin::Engine;
+            if let Some(creator) = live.core.instance_creator(id) {
+                let creator = did(&creator.0);
+                frame.session.bind_owner(creator.as_str().into());
+            }
             labels = recipient.labels;
             external_fields = recipient.external_fields;
             borrowed = recipient.borrowed;
@@ -3934,11 +3938,23 @@ impl Execution<'_> {
         let singletons: std::collections::BTreeSet<_> =
             policy.inputs.values().map(|f| f.relation).collect();
         let mut indexes = BTreeMap::new();
+        let unsupported = |relation, field, missing| {
+            let what = lent::Lack::Unsupported(missing);
+            self.report_refused((instance, installed), (relation, field), what);
+        };
         for k in changed {
             let lender = match lenders.get(&k.relation) {
                 Some(Ok(lender)) => Some(lender),
                 Some(Err(reason)) => return Err(*reason),
-                None if borrowed.contains_key(&k.relation) => return Err(ReasonClass::Policy),
+                None if borrowed.contains_key(&k.relation) => {
+                    unsupported(
+                        k.relation,
+                        None,
+                        "a rule, a member event or a branch cannot write to a list of another \
+                         instance yet",
+                    );
+                    return Err(ReasonClass::Policy);
+                }
                 None => None,
             };
             // The owner of a lent list says how its rows are stored. The values have
@@ -4067,6 +4083,12 @@ impl Execution<'_> {
                 };
                 if external_fields.contains(&column) {
                     if set(field) {
+                        unsupported(
+                            k.relation,
+                            Some(field),
+                            "it is linked to a field of another instance, and such a write \
+                             does not reach that instance yet",
+                        );
                         return Err(ReasonClass::Policy);
                     }
                     continue;
@@ -4126,7 +4148,17 @@ impl Execution<'_> {
                             // row's own label, which the default gets, has the
                             // confidentiality of every value in the `push`.
                             _ if unchanged => {}
-                            _ => return Err(ReasonClass::Policy),
+                            _ => {
+                                if lender.is_some() {
+                                    unsupported(
+                                        k.relation,
+                                        Some(field),
+                                        "a PerSession field of a list that another instance \
+                                         owns cannot be written yet",
+                                    );
+                                }
+                                return Err(ReasonClass::Policy);
+                            }
                         }
                     }
                     stored.fields.insert(field.0, default);
@@ -4223,12 +4255,22 @@ impl Execution<'_> {
         // Include all versions and user partitions of an owner's markers in
         // the deletion batch, so undo and log replay restore them together.
         let owners = overlay.deletes.iter().map(|(_, id)| *id).collect();
-        let markers = commonfabric_core_exec::firing::owned_markers(plan, &owners, |marker| {
-            self.reader
-                .borrow_mut()
-                .read(|s| s.scan_relation(marker))
-                .map_err(|_| ReasonClass::Invalid)
-        })?;
+        // A rule inside a lent list is one of its owner's plan.
+        let lent = lenders.values().flatten();
+        let plans = std::iter::once(&***plan).chain(lent.map(|lender| &**lender.installed.plan));
+        let mut markers = std::collections::BTreeSet::new();
+        for plan in plans {
+            markers.extend(commonfabric_core_exec::firing::owned_markers(
+                plan,
+                &owners,
+                |marker| {
+                    self.reader
+                        .borrow_mut()
+                        .read(|s| s.scan_relation(marker))
+                        .map_err(|_| ReasonClass::Invalid)
+                },
+            )?);
+        }
         overlay.deletes.extend(markers);
         if let Disposition::Committed {
             positions: next, ..

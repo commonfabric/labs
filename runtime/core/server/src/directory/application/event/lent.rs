@@ -169,7 +169,15 @@ impl Execution<'_> {
             let label = labels.intern(label).map_err(|_| ReasonClass::Policy)?;
             resolved.insert(class, label);
         }
-        let lent = Lent::new(known, plan.installed.clone(), &policy, &resolved, labels)?;
+        let creator = self.core.and_then(|core| core.instance_creator(id));
+        let owner = creator.map(|creator| did(&creator.0).as_str().into());
+        let lent = Lent::new(
+            known,
+            (plan.installed.clone(), owner),
+            &policy,
+            &resolved,
+            labels,
+        )?;
         let lender = Lender {
             instance,
             installed: *installed,
@@ -185,26 +193,47 @@ impl Execution<'_> {
             let Some(unmet) = world.lent.get(&relation).and_then(Lent::take_unmet) else {
                 continue;
             };
-            let key = (lender.instance, relation, unmet.field);
-            if !self.application.unmet.borrow_mut().insert(key) {
-                continue;
-            }
+            let owner = (lender.instance, &lender.installed);
+            let what = Lack::Unmet(unmet.what);
+            self.report_refused(owner, (relation, unmet.field), what);
+        }
+    }
+
+    /// Writes once to the log why an instance refused a write to this place.
+    pub(super) fn report_refused(
+        &self,
+        (instance, installed): ([u8; 32], &InstancePlan),
+        (relation, field): (RelationId, Option<FieldId>),
+        what: Lack,
+    ) {
+        let key = (instance, relation, field);
+        if self.application.unmet.borrow_mut().insert(key) {
             eprintln!(
                 "{}",
-                unmet_requirement(lender, relation, unmet.field, unmet.what)
+                refused_write(instance, installed, relation, field, what)
             );
         }
     }
 }
 
+/// Why a write was refused.
+#[derive(Clone, Copy)]
+pub(super) enum Lack {
+    /// The owner of a lent list requires this of a write.
+    Unmet(Requirement),
+    /// The runtime cannot write there yet. No label or rule asks for the refusal.
+    Unsupported(&'static str),
+}
+
 /// Names the instance, the place and the requirement, as its source names them.
-fn unmet_requirement(
-    lender: &Lender,
+fn refused_write(
+    instance: [u8; 32],
+    installed: &InstancePlan,
     relation: RelationId,
     field: Option<FieldId>,
-    what: Requirement,
+    what: Lack,
 ) -> String {
-    let lock = lender.installed.lock.as_deref().and_then(|lock| {
+    let lock = installed.lock.as_deref().and_then(|lock| {
         commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(lock).ok()?).ok()
     });
     let list = lock
@@ -227,6 +256,15 @@ fn unmet_requirement(
             format!("{list}.{name}")
         }
     };
+    let what = match what {
+        Lack::Unmet(what) => what,
+        Lack::Unsupported(missing) => {
+            return format!(
+                "Instance {} refused its own write to {place}: {missing}.",
+                crate::auth::hex(&instance)
+            );
+        }
+    };
     let missing = match what {
         Requirement::Writer(Some(handler)) => {
             let name = lock.as_ref().and_then(|lock| {
@@ -242,6 +280,6 @@ fn unmet_requirement(
     };
     format!(
         "Instance {} refused a write of another instance to {place}: {missing}.",
-        crate::auth::hex(&lender.instance)
+        crate::auth::hex(&instance)
     )
 }

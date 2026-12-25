@@ -17,6 +17,7 @@ use crate::{Refusal, client::BrowserPolicy};
 #[derive(Clone)]
 pub struct Lent {
     plan: Arc<InstalledPlan>,
+    owner: Option<Text>,
     rules: Rc<World>,
     refused: Rc<RefCell<Option<Unmet>>>,
 }
@@ -44,11 +45,11 @@ pub enum Requirement {
 
 impl Lent {
     /// Resolves the rules of the owner for the person who writes. `policy` holds the
-    /// owner's own roles. The owner has to hold every field of the list that the
-    /// recipient declares in `known`.
+    /// owner's own roles, and `owner` is the person who created its instance. The owner
+    /// has to hold every field of the list that the recipient declares in `known`.
     pub fn new(
         (relation, known): (RelationId, &RelationDef),
-        plan: Arc<InstalledPlan>,
+        (plan, owner): (Arc<InstalledPlan>, Option<Text>),
         policy: &BrowserPolicy,
         classes: &PlanTable<u32, TimedLabel>,
         labels: &mut LabelDictionary,
@@ -68,6 +69,7 @@ impl Lent {
         )?;
         Ok(Self {
             plan,
+            owner,
             rules: Rc::new(rules),
             refused: Default::default(),
         })
@@ -76,6 +78,12 @@ impl Lent {
     /// The plan of the instance that owns the list.
     pub fn plan(&self) -> &ExecutablePlan {
         self.plan.verified().executable()
+    }
+
+    /// The person who created the instance that owns the list. A list that only its
+    /// owner may write means that person, and not who created the recipient.
+    pub(super) fn owner(&self) -> Option<&Text> {
+        self.owner.as_ref()
     }
 
     /// The policies of the owner, resolved for the person who writes. It has no rows.

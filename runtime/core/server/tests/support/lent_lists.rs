@@ -2,7 +2,7 @@
 
 use super::{
     cross_space_verbs::refused,
-    instance_bindings::{database, instance, pattern},
+    instance_bindings::{bind_input, database, instance, pattern},
     part_lookups::{Tab, attempt, call, times},
     *,
 };
@@ -11,7 +11,7 @@ use commonfabric_core_protocol::argument::Argument;
 
 /// A page gives its list to cards, and to folders, which give it to cards of their own.
 const SOURCE: &str = r#"
-import {handler,once,pattern,UI,type Default,type InstanceRef,type JSX,type PatternState,type PerUser,type Verb,type WriteAuthorizedBy} from "@commonfabric/pattern-language";
+import {handler,once,pattern,UI,type Cfc,type CurrentPrincipal,type Default,type InstanceRef,type JSX,type PatternState,type PerSession,type PerUser,type Verb,type WriteAuthorizedBy} from "@commonfabric/pattern-language";
 interface Line {text:string}
 type Lines = {lines:Line[]};
 interface Shown {[UI]:JSX.Element}
@@ -82,6 +82,11 @@ impl Desk {
     }
 
     async fn install(source: &str) -> Self {
+        Self::with(source, &[]).await
+    }
+
+    /// Installs a page with these inputs.
+    async fn with(source: &str, inputs: &[(&str, Value)]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let policy = serde_json::json!({
             "creators": {(did(&id(1))): 2},
@@ -103,7 +108,7 @@ impl Desk {
             .await;
         }
         let lock = pattern(&mut owner, space, source, 1).await;
-        let page = instance(&mut owner, space, &lock, 2, &[]).await;
+        let page = instance(&mut owner, space, &lock, 2, inputs).await;
         Self {
             dir,
             server,
@@ -131,11 +136,15 @@ impl Desk {
         self.events
     }
 
-    /// The instances that the page and its folders made.
-    fn made(&self) -> std::collections::BTreeSet<[u8; 32]> {
+    fn store(&self) -> rusqlite::Connection {
         let path = database(self.dir.path(), self.page.0);
         let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
-        let db = rusqlite::Connection::open_with_flags(path, flags).unwrap();
+        rusqlite::Connection::open_with_flags(path, flags).unwrap()
+    }
+
+    /// The instances that the page and its folders made.
+    fn made(&self) -> std::collections::BTreeSet<[u8; 32]> {
+        let db = self.store();
         let mut made = db.prepare("SELECT id FROM linked_instances").unwrap();
         let made = made.query_map([], |row| row.get(0)).unwrap();
         made.collect::<Result<_, _>>().unwrap()
@@ -144,9 +153,15 @@ impl Desk {
     /// Runs a verb of the page or a folder that makes an instance, and returns the
     /// instance.
     async fn make(&mut self, target: Space, verb: &str) -> Space {
+        self.make_as(1, target, verb).await
+    }
+
+    /// Lets a person make an instance.
+    async fn make_as(&mut self, person: u8, target: Space, verb: &str) -> Space {
         let before = self.made();
         let n = self.next();
-        call(&mut self.owner, target, verb, n, vec![]).await;
+        let mut caller = self.server.connect(person).await;
+        call(&mut caller, target, verb, n, vec![]).await;
         let made = self.made();
         let mut made = made.difference(&before);
         (self.page.0, *made.next().expect("a new instance"))
@@ -184,6 +199,35 @@ impl Desk {
         let mut reader = self.server.connect(person).await;
         let rows = rows(&mut reader, target, view, None).await;
         texts.map(|text| times(&rows, text))
+    }
+}
+
+impl Desk {
+    /// How often this person reads a text, or 0 where they get no answer.
+    async fn shown(&self, person: u8, target: Space, text: &str) -> usize {
+        let of = if target == self.page { "Page" } else { "Card" };
+        let view = self.lock.views.active[&format!("entry#{of}.texts")];
+        let mut reader = self.server.connect(person).await;
+        match read(&mut reader, target, view, vec![], None).await {
+            ServerMessage::First(first) => times(&first.rows, text),
+            _ => 0,
+        }
+    }
+
+    /// The number of stored rows of all relations, with the records of rules.
+    fn stored(&self) -> i64 {
+        let db = self.store();
+        let tables = "SELECT m.name FROM sqlite_schema m WHERE m.type='table'
+            AND EXISTS (SELECT 1 FROM pragma_table_info(m.name) WHERE name='owner')
+            AND EXISTS (SELECT 1 FROM pragma_table_info(m.name) WHERE name='created_at_position')";
+        let mut tables = db.prepare(tables).unwrap();
+        let tables = tables.query_map([], |row| row.get::<_, String>(0)).unwrap();
+        let count = |table: rusqlite::Result<String>| {
+            let count = format!("SELECT count(*) FROM {}", table.unwrap());
+            db.query_row(&count, [], |row| row.get::<_, i64>(0))
+                .unwrap()
+        };
+        tables.map(count).sum()
     }
 }
 
@@ -267,6 +311,129 @@ async fn a_card_cannot_write_where_the_page_names_its_own_handler() {
     for target in [page, card] {
         assert_eq!(desk.read(1, target, ["Bread", "Salt"]).await, [1, 1]);
     }
+}
+
+/// LABEL-47. Only the person who made the page may write its list or this field of a
+/// row. Who made the card changes nothing about that.
+#[tokio::test]
+async fn a_card_writes_an_owners_list_for_the_owner_of_the_page_only() {
+    let owned = "Cfc<Line[],{ownerPrincipal:CurrentPrincipal}>";
+    let text = "interface Line {text:Cfc<string,{ownerPrincipal:CurrentPrincipal}>}";
+    let source = |line: &str, lines: &str| {
+        let source = SOURCE.replace("interface Line {text:string}", line);
+        source.replace("LINES", lines)
+    };
+    for source in [
+        source("interface Line {text:string}", owned),
+        source(text, "Line[]"),
+    ] {
+        let mut desk = Desk::install(&source).await;
+        let page = desk.page;
+        let own = desk.make(page, "make").await;
+        let other = desk.make_as(2, page, "make").await;
+        for card in [own, other] {
+            let refusal = desk.press(2, card, "add", "Salt").await;
+            assert_eq!(refusal, Some(ReasonClass::Policy));
+            assert_eq!(desk.press(1, card, "add", "Milk").await, None);
+            for (person, taken) in [(1, true), (2, false)] {
+                let n = desk.next();
+                let mut caller = desk.server.connect(person).await;
+                let passed = vec![
+                    ("text", Argument::Text("Bread".into())),
+                    ("page", Argument::Handle(page.1)),
+                ];
+                let outcome = attempt(&mut caller, card, "pass", n, passed).await;
+                assert_eq!(refused(&outcome).is_none(), taken, "{outcome:?}");
+            }
+        }
+        assert_eq!(
+            desk.press(2, page, "own", "Salt").await,
+            Some(ReasonClass::Policy)
+        );
+        for target in [page, other] {
+            let read = desk.read(2, target, ["Milk", "Bread", "Salt"]).await;
+            assert_eq!(read, [2, 2, 0]);
+        }
+    }
+}
+
+/// A page whose list, or a field of it, only its team may read. The card has a team of
+/// its own.
+const TEAM: &str = r#"
+import {handler,pattern,UI,type Confidential,type Default,type InstanceRef,type JSX,type PatternState,type Principal,type UserRole} from "@commonfabric/pattern-language";
+interface Line {text:FIELD}
+type Lines = {team:Principal[];lines:LIST};
+interface Shown {[UI]:JSX.Element}
+const add = handler<{text:string},Lines>(({text},s)=>{s.lines.push({text});});
+const Card = pattern((s:PatternState<Lines>)=>({add:add(s), texts:s.lines.map(l=>({text:l.text})), [UI]:<ul>{s.lines.map(l=><li>{l.text}</li>)}</ul>}));
+type State = {team:Principal[];lines:LIST;cards:Default<{card:InstanceRef<Shown>}[],[]>};
+const own = handler<{text:string},State>(({text},s)=>{s.lines.push({text});});
+const make = handler<void,State>((_,s)=>{
+    const card:InstanceRef<Shown> = Card({team:s.team,lines:s.lines});
+    s.cards.push({card});
+});
+export const Page = pattern((s:PatternState<State>)=>({own:own(s),make:make(s),texts:s.lines.map(l=>({text:l.text})),[UI]:<main>{s.cards.map(c=><div>{c.card}</div>)}</main>}));
+"#;
+
+/// LABEL-46. The page says who may read its list. Another team of the card adds nobody.
+#[tokio::test]
+async fn a_card_shows_the_list_to_the_team_of_its_page_only() {
+    let secret = |of: &str| format!(r#"Confidential<{of},readonly [UserRole<"team">]>"#);
+    let team = |people: &[u8]| {
+        let people = people.iter();
+        let name = |&person: &u8| Some(Value::text(&did(&id(person)).as_str().into()));
+        Value::Array(people.map(name).collect())
+    };
+    for (field, list) in [
+        (secret("string"), "Line[]".to_owned()),
+        ("string".to_owned(), secret("Line[]")),
+    ] {
+        let source = TEAM.replace("FIELD", &field).replace("LIST", &list);
+        let mut desk = Desk::with(&source, &[("team", team(&[1, 2]))]).await;
+        let page = desk.page;
+        let card = desk.make(page, "make").await;
+        assert_eq!(desk.press(1, card, "add", "Milk").await, None);
+        for target in [page, card] {
+            for (person, reads) in [(1, 1), (2, 1), (3, 0)] {
+                let shown = desk.shown(person, target, "Milk").await;
+                assert_eq!(shown, reads, "{list} for {person}");
+            }
+        }
+        let input = desk.lock.exports.active["input:entry#Card.team"];
+        let n = desk.next();
+        bind_input(&mut desk.owner, page, card.1, input, n, team(&[1, 3])).await;
+        assert_eq!(desk.shown(3, card, "Milk").await, 0);
+        assert_eq!(desk.shown(2, page, "Milk").await, 1);
+    }
+}
+
+/// VIEW-90. A rule inside the list belongs to the page. What it keeps for a row goes
+/// with the row, also if a card removes it.
+#[tokio::test]
+async fn a_row_that_a_card_removes_takes_the_record_of_its_rule_along() {
+    let shown = r#"{s.lines.map(l=>{
+        const ran = once(next,{count:s.lines.length},{text:l.text});
+        return <p>{l.text}{ran.error ?? ""}</p>;
+    })}"#;
+    let source = SOURCE
+        .replace("LINES", "Line[]")
+        .replace(RULE, "")
+        .replace("ran.error ?? ", "")
+        .replace("{s.lines.map(l=><p>{l.text}</p>)}", shown);
+    let mut desk = Desk::install(&source).await;
+    let page = desk.page;
+    let card = desk.make(page, "make").await;
+    let empty = desk.stored();
+    desk.add(card, "Milk").await;
+    let view = desk.lock.views.active["entry#Page.counted"];
+    let counted = rows(&mut desk.owner, page, view, None).await;
+    assert_eq!(times(&counted, "counted 1"), 1);
+    assert!(
+        desk.stored() > empty + 1,
+        "the row and the record of its rule"
+    );
+    assert_eq!(desk.press(1, card, "remove", "Milk").await, None);
+    assert_eq!(desk.stored(), empty);
 }
 
 /// A personal list stays personal in a card.

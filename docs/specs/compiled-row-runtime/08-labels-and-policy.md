@@ -787,9 +787,15 @@ none (D6).
 
   A handler can write to a collection that its instance got as an input. The
   plan of the instance that owns the rows states the requirements of the field,
-  resolved with that instance's inputs. The handler that writes is one of the
-  recipient's plan, so a write policy that names a handler of the owner does not
-  admit it (LABEL-103).
+  resolved with that instance's inputs and with the person who created it. The
+  handler that writes is one of the recipient's plan, so a write policy that
+  names a handler of the owner does not admit it (LABEL-103). The type of the
+  recipient's input can add a limit on readers only where the owner states none,
+  and the owner's rule, that everyone may read the rows, is then the stricter one.
+
+  An instance that reads such a collection shows a row by the rules of its own
+  plan. Where the owner names the readers by a role, that plan has to name the
+  same people, or the collection is not available there.
 - **LABEL-48.** Counting the supplier's integrity applies whether or not the
   recipient states a requirement on its input. It keeps code that is trusted
   to write from lending that trust to an untrusted supplier's choice of

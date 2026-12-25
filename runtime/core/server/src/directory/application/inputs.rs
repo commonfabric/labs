@@ -1090,6 +1090,76 @@ pub(super) fn lent_lists(
         .collect()
 }
 
+/// The clauses about readers that name a role, each as the people who have the role and
+/// the other alternatives. `field` is none for the row. It is `None` where a role has
+/// nobody, or not everyone may read who has it.
+fn role_clauses(
+    plan: &ExecutablePlan,
+    (relation, field): (RelationId, Option<FieldId>),
+    bindings: &BTreeMap<InputId, Binding>,
+    labels: Option<&LabelStore>,
+) -> Option<BTreeSet<(BTreeSet<String>, Vec<PolicyAtom>)>> {
+    let relation = plan.relations.get(&relation)?;
+    let rules = match field {
+        Some(field) => [relation.fields.get(&field)?.floor, None],
+        None => [
+            relation.policies.existence,
+            relation.policies.declared_floor,
+        ],
+    };
+    let rules = rules.iter().flatten().map(|id| &plan.policies[id]);
+    let input = |atom: &PolicyAtom| match atom.parameters.as_slice() {
+        [AtomParameter::Input { input }] => Some(*input),
+        _ => None,
+    };
+    let roles = resolve_roles(
+        policy_parameters(rules.clone()),
+        bindings,
+        &References::new(),
+        labels,
+    )?;
+    let clauses = rules
+        .flat_map(|rule| &rule.confidentiality.clauses)
+        .filter(|clause| clause.alternatives.iter().any(|atom| input(atom).is_some()))
+        .map(|clause| {
+            let mut people = BTreeSet::new();
+            let mut others = Vec::new();
+            for atom in &clause.alternatives {
+                match input(atom).and_then(|input| roles.get(&input)) {
+                    Some(names) => people.extend(names.iter().cloned()),
+                    None => others.push(atom.clone()),
+                }
+            }
+            (people, others)
+        });
+    Some(clauses.collect())
+}
+
+/// Whether a list has the same readers in an instance that reads it as in the one that
+/// owns it. Each instance has its own people for a role, and a page shows a row by the
+/// declaration of its own plan. So that plan has to state every role clause of the
+/// owner, for the same people (LABEL-46).
+fn keeps_readers(
+    relation: RelationId,
+    (plan, bindings): (&ExecutablePlan, &BTreeMap<InputId, Binding>),
+    (owner, bound): (&ExecutablePlan, &BTreeMap<InputId, Binding>),
+    labels: Option<&LabelStore>,
+) -> bool {
+    let fields = owner.relations.get(&relation).into_iter();
+    fields
+        .flat_map(|relation| relation.fields.keys().copied().map(Some))
+        .chain([None])
+        .all(|field| {
+            let place = (relation, field);
+            let Some(required) = role_clauses(owner, place, bound, labels) else {
+                return false;
+            };
+            required.is_empty()
+                || role_clauses(plan, place, bindings, labels)
+                    .is_some_and(|stated| required.is_subset(&stated))
+        })
+}
+
 /// Follows a list to the instance that owns it, through every instance that passed it
 /// on, and takes its binding out of `bindings`. `plan_of` returns the plan of an
 /// instance on the way.
@@ -1098,6 +1168,7 @@ pub(crate) fn collection_owner(
     plan: &ExecutablePlan,
     relation: RelationId,
     bindings: &mut BTreeMap<InputId, Binding>,
+    labels: Option<&LabelStore>,
     plan_of: impl Fn(PlanHash) -> commonfabric_core_store::binding::Result<Option<Declared>>,
     live: impl Fn(Id) -> bool,
 ) -> commonfabric_core_store::binding::Result<Option<Lender>> {
@@ -1143,6 +1214,18 @@ pub(crate) fn collection_owner(
         }
     }
     let instance = *suppliers.last().ok_or(Format("Invalid collection"))?;
+    if uses_roles(plan) {
+        let source = Id::from_bytes(instance);
+        let owner = match snapshot.instance(source)? {
+            Some(row) => plan_of(row.plan)?,
+            None => None,
+        };
+        let owner = owner.ok_or(Format("Unavailable collection"))?;
+        let bound = snapshot.bindings(source)?;
+        if !keeps_readers(relation, (plan, bindings), (&owner, &bound), labels) {
+            return Err(Format("Changed collection authority"));
+        }
+    }
     Ok(Some(Lender {
         instance,
         suppliers,

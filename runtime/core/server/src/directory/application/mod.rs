@@ -1229,6 +1229,7 @@ impl Execution<'_> {
                             plan,
                             relation,
                             &mut bindings,
+                            Some(&store),
                             |hash| {
                                 let bytes = snapshot.plan_bytes(hash)?;
                                 let plans = &self.application.plans;

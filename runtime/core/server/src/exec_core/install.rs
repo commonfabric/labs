@@ -622,6 +622,7 @@ impl BrowserBindings {
                         &plan,
                         relation,
                         &mut bindings,
+                        labels.as_ref(),
                         |hash| declared_plan(&self.assets, snapshot, hash),
                         |id| space.live_instance(id),
                     )? {

@@ -289,7 +289,16 @@ The server refuses these changes from the new instance with `policy`:
   `WriteAuthorizedBy<Review[], typeof addReview>`. The server's log names the
   missing writer. Give the new instance a reference to the one that owns the
   collection, and call its verb.
-- The change comes from a `once` rule, or is made on a branch.
+- Only the owner may write the collection, as with `ownerPrincipal`, and somebody
+  else presses. The owner is the person who created the instance that owns it.
+- The change comes from a `once` rule, or is made on a branch. This is not
+  supported yet.
+- The change sets a `PerSession` field of a row. This is not supported yet
+  either.
+
+If the collection is `Confidential` for a role, such as
+`UserRole<"team">`, give both instances the same people for that role. The new
+instance does not open otherwise.
 
 A view can also pass a collection to a child, as in
 `<Reviews reviews={s.reviews} />`. Both then declare a list of the same
