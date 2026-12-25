@@ -1317,10 +1317,16 @@ fn mixed_list_requires_certified_titles_and_filters_edited_rows_in_order() {
             ("seen", app.value(Value::Bool(false))),
         ],
     );
-    assert!(matches!(
-        app.try_paint(&mut Default::default()),
-        Err(Refusal::Refused)
-    ));
+    // A title without the review is withheld, and the rest of its row stays.
+    let without_title = |app: &mut Survey| {
+        let shown = app.paint(&mut render::Composition::default());
+        assert_eq!(owners(&shown), [task.id, note.id]);
+        rendered(&shown, text("Review"));
+        rendered(&shown, text("Hello"));
+        let title = format!("{:?}", text("Memo"));
+        assert!(!format!("{shown:?}").contains(&title), "{shown:?}");
+    };
+    without_title(&mut app);
     let title = app.field(note.relation, "title");
     let unrelated = app
         .labels
@@ -1338,10 +1344,7 @@ fn mixed_list_requires_certified_titles_and_filters_edited_rows_in_order() {
         .unwrap()
         .fields
         .insert(title, Datum::new(text("Memo"), unrelated));
-    assert!(matches!(
-        app.try_paint(&mut Default::default()),
-        Err(Refusal::Refused)
-    ));
+    without_title(&mut app);
     app.world
         .rows
         .get_mut(&note)
