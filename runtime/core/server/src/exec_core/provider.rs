@@ -995,9 +995,6 @@ impl BrowserBindings {
             if !parent.dictionary.can_access_id(caller.clearance(), &mark)? {
                 continue;
             }
-            if depth >= 12 {
-                return Err("Instance reference depth exceeded".into());
-            }
             // The readers of the instance's space or the label of its existence,
             // once they are known.
             let mut audience = parent.dictionary.public();
