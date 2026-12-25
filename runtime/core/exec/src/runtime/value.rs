@@ -456,12 +456,6 @@ impl Value {
             }
         }
     }
-
-    /// Bounds the height of newly assembled trees before they can be nested again.
-    pub(super) fn exceeds_depth(&self) -> bool {
-        self.children()
-            .any(|child| child.height >= commonfabric_core_oplib::collections::MAX_DEPTH)
-    }
 }
 
 /// Bounds a cloned B-tree with 11 slots per node and at least five occupied
