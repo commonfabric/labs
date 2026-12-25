@@ -214,11 +214,13 @@ interface Subscription {
   window: ViewWindow;
   confirmedWindow?: ViewWindow;
   positions?: Positions;
+
   /**
    * The plans that the core held at the last baseline of this view. Of the
    * view's own pattern, only the version that it shows is one of them.
    */
   heldPlanHashes?: readonly string[];
+
   /** The answered request that a server names when it ends the open view. */
   opened?: number;
   render?: { seq: bigint; labels: ReviewLabels };

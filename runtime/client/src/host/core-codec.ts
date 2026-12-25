@@ -79,7 +79,8 @@ export interface HostCoreCodec {
 
   /**
    * Verifies the applied ordinal before returning the plans that the core
-   * holds. After a first, these are the plans that its view can name.
+   * holds. The reply to a first leaves out every other version of the pattern
+   * that its view shows. The reply to any other delivery has all of them.
    */
   decodeDelivery(
     payload: Bytes,
