@@ -38,19 +38,6 @@ export { RowDisconnected, sessionSocket };
 /** The browser core's name in a build's manifest. */
 const CORE = "commonfabric_core_wasm.wasm";
 
-/** The build that this tab last loaded because its core could not read a plan. */
-const REPLACED = "commonfabric-core-replacement";
-
-/**
- * Notes that this tab loads a build to read a plan. Returns false the second
- * time, so that a plan that no build can read does not reload the page forever.
- */
-function firstReplacement(identifier: string) {
-  if (sessionStorage.getItem(REPLACED) === identifier) return false;
-  sessionStorage.setItem(REPLACED, identifier);
-  return true;
-}
-
 /** Verified assets, including the worker and core. */
 export type VerifiedBuild = Awaited<ReturnType<typeof newestBuild>>;
 
@@ -211,6 +198,8 @@ export class RowSession {
   readonly #principal: string;
   readonly #peer: RecoveryPeer;
   readonly #store: PendingEventsStore;
+  /** Names the builds that this tab has loaded to read a plan. */
+  readonly #tried: string;
   readonly #receipts = new Map<string, PromiseWithResolvers<EventOutcome>>();
   readonly #recovered = new Set<Recovered>();
   readonly #generations = new Map<string, bigint>();
@@ -234,6 +223,7 @@ export class RowSession {
     this.#deployment = deployment;
     this.#principal = principal;
     this.#peer = peer;
+    this.#tried = "cf.row.core." + tab;
     this.#store = new PendingEventsStore(
       deployment.identity,
       principal,
@@ -445,25 +435,27 @@ export class RowSession {
   }
 
   /**
-   * Loads the newest build after the browser core at `core` could not read a
-   * plan (CONN-21). Returns false if the newest build has the same core, or if
-   * this tab has already loaded that build for this reason.
+   * Whether the newest build can replace the browser core at `core`, which
+   * could not read a plan (CONN-21). It cannot if it has the same core. The
+   * answer is yes once for each build, so that a plan that no build can read
+   * does not reload the page forever.
    */
-  async replaceCore(core: string) {
-    if (this.#paused) return true;
-    const build = await verifiedBuild(this.#deployment, this.#peer.buildScope);
-    // Another view of the page can have asked at the same time.
-    if (this.#paused) return true;
-    const { files, identifier } = build.manifest;
-    const { pathname } = new URL(core, this.#deployment.base);
-    if (
-      files.some((f) => f.name === CORE && f.path === pathname) ||
-      !firstReplacement(identifier)
-    ) return false;
-    return await this.#replace(
-      { kind: "closing", reason: "features" },
-      () => Promise.resolve(build),
+  async hasNewerCore(core: string) {
+    const { manifest } = await verifiedBuild(
+      this.#deployment,
+      this.#peer.buildScope,
     );
+    const { pathname } = new URL(core, this.#deployment.base);
+    if (manifest.files.some((f) => f.name === CORE && f.path === pathname)) {
+      return false;
+    }
+    const tried = sessionStorage.getItem(this.#tried)?.split(" ") ?? [];
+    if (tried.includes(manifest.identifier)) return false;
+    sessionStorage.setItem(
+      this.#tried,
+      [...tried, manifest.identifier].join(" "),
+    );
+    return true;
   }
 
   /** Freezes submissions until replacement or a failed verification. */
@@ -474,18 +466,14 @@ export class RowSession {
         ? message.reason !== "features"
         : message.reason !== "update-required")
     ) return false;
-    return await this.#replace(
-      message,
-      () => verifiedBuild(this.#deployment, this.#peer.buildScope),
-    );
-  }
-
-  async #replace(message: EndSession, newest: () => Promise<VerifiedBuild>) {
     this.#paused = true;
     this.#store.stopRecovery();
     clearTimeout(this.#retry);
     try {
-      const build = await newest();
+      const build = await verifiedBuild(
+        this.#deployment,
+        this.#peer.buildScope,
+      );
       return await reloadForUpdate(
         message,
         this.#store,

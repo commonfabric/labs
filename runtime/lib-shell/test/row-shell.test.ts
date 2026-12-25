@@ -313,7 +313,7 @@ function run(
   const submit = () =>
     events.forEach((event, i) => original.submit(event, "Action " + i));
   return {
-    manifest: server.manifest,
+    server,
     open,
     peer,
     original,
@@ -1384,35 +1384,40 @@ describe("Compiled-row shell", () => {
     beforeEach(() => sessionStorage.clear());
     afterEach(() => sessionStorage.clear());
 
-    it("loads a newer build once and keeps the unsettled actions", async () => {
-      const storage = disk();
-      const test = run(storage);
-      await test.original.boot();
-      test.submit();
-      const asked = await Promise.all([
-        test.original.replaceCore(old),
-        test.original.replaceCore(old),
-      ]);
-      expect(asked).toEqual([true, true]);
-      expect(test.snapshots).toHaveLength(1);
-      expect(test.snapshots[0][0].map((r) => r.bytes)).toEqual(
-        test.events.map(encodeMessage),
-      );
+    it("offers a newer build once to each journal", async () => {
+      const { original, peer, server } = run(disk());
+      expect(await original.hasNewerCore(old)).toBe(true);
       // The build did not help, so the tab does not load it again.
-      expect(await test.open().replaceCore(old)).toBe(false);
-      expect(test.snapshots).toHaveLength(1);
+      expect(await original.hasNewerCore(old)).toBe(false);
+      const other = new RowSession(server, "actor", "other", peer, disk());
+      expect(await other.hasNewerCore(old)).toBe(true);
     });
 
-    it("stays when the newest build has the same core", async () => {
-      const test = run(disk());
-      const { path } = test.manifest.files.find((f) =>
+    it("offers no build with the same core", async () => {
+      const { original, server } = run(disk());
+      const { path } = server.manifest.files.find((f) =>
         f.name === "commonfabric_core_wasm.wasm"
       )!;
-      await test.original.boot();
-      expect(await test.original.replaceCore(path)).toBe(false);
-      expect(test.snapshots).toEqual([]);
-      test.submit();
-      expect(test.sent).toHaveLength(3);
+      expect(await original.hasNewerCore(path)).toBe(false);
+    });
+
+    it("ends its session as a server does that needs a newer build", async () => {
+      const { server, device, socket, listening, welcome } = await handshake();
+      const ended: string[] = [];
+      const opening = connectDevice(
+        server,
+        device,
+        device.principal,
+        (message) => {
+          ended.push(message.kind + " " + message.reason);
+          return Promise.resolve();
+        },
+      );
+      await listening;
+      welcome();
+      await (await opening).update();
+      expect(ended).toEqual(["closing features"]);
+      expect(socket.readyState).toBe(WebSocket.CLOSED);
     });
   });
 

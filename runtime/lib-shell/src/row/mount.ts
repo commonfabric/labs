@@ -75,10 +75,9 @@ export function refusalMessage(reason: Reason): string {
   return "The action could not be completed (" + reason.class + ").";
 }
 
-/** Shown if no newer build can read the plan of a page. */
-const UNREADABLE =
-  "This page needs a newer version of Common Fabric, and the " +
-  "server does not offer one yet. Try again later.";
+/** Shown if a page has a plan that its build cannot read, and stays open. */
+const UNREADABLE = "This page needs another version of Common Fabric, " +
+  "which could not be loaded. Reload the page to try again.";
 
 /** Requests for the embedding application. Only it may navigate or open a tab. */
 type MountCallbacks =
@@ -351,9 +350,12 @@ export async function mountPattern(
           return report(error);
         }
         // A server can send a plan that only a newer core can read.
-        session.replaceCore(assets.wasm).then((replacing) => {
-          if (!replacing && !closed) report(new Error(UNREADABLE));
-        }, report);
+        session.hasNewerCore(assets.wasm).then((newer) => {
+          if (closed) return;
+          return newer ? current.update() : report(new Error(UNREADABLE));
+        }).catch((cause) => {
+          if (!closed) report(new Error(UNREADABLE, { cause }));
+        });
       },
       onRenderIssues: (issues) =>
         console.warn("Pattern rendering issues", issues),
@@ -464,7 +466,7 @@ export type MountEnd =
    */
   | { kind: "ended"; message: EndSession }
   /**
-   * The deployment requires a newer build, which is verified here. The host
+   * The mount needs a newer build, which is verified here. The host
    * serves it and mounts again with `journal`, which sends the actions saved
    * under it again. `unconfirmed` lists actions that could not be saved.
    */
