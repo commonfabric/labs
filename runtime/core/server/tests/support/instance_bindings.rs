@@ -10165,6 +10165,7 @@ export const Page=pattern((s:PatternState<State>)=>({{add:add(s),[UI]:<p>{{s.kep
         .await;
     }
     let mut n = 0;
+    let mut locks = vec![];
     for (name, source) in [
         ("list for me", mine),
         ("list for me or the team", shared),
@@ -10199,15 +10200,30 @@ export const Page=pattern((s:PatternState<State>)=>({{add:add(s),[UI]:<p>{{s.kep
             for (path, &view) in &lock.views.active {
                 let bytes = read_bytes(&mut reader, app, view, vec![], None).await;
                 let kind = match ServerMessage::decode(&bytes) {
-                    Ok(ServerMessage::First(_)) => "page",
-                    _ => "refused",
+                    Ok(ServerMessage::First(first)) => {
+                        let rows = String::from_utf8_lossy(&first.rows).replace('\0', "");
+                        let shown: String = rows
+                            .chars()
+                            .filter(|c| c.is_ascii_graphic() || *c == ' ')
+                            .collect();
+                        format!("page [{shown}]")
+                    }
+                    other => format!("{other:?}"),
                 };
-                views.push(format!("{path} {kind} {}", holds(&bytes, "a secret")));
+                let utf8 = bytes.windows(8).any(|w| w == b"a secret");
+                views.push(format!(
+                    "{path} {kind} {} {utf8}",
+                    holds(&bytes, "a secret")
+                ));
             }
             eprintln!("READS {name} | person {who} | {views:?}");
         }
-        let store = Store::open(database(dir.path(), near.0)).unwrap();
-        let labels = LabelStore::open(&store).unwrap();
+        locks.push((name, lock));
+    }
+    server.stop().await;
+    let mut store = Store::open(database(dir.path(), near.0)).unwrap();
+    let labels = LabelStore::open(&store).unwrap();
+    for (name, lock) in locks {
         for (path, &number) in &lock.relations.active {
             let relation = commonfabric_core_store::schema::RelationKey {
                 lineage: commonfabric_core_ir::plan::LineageId(
@@ -10215,7 +10231,6 @@ export const Page=pattern((s:PatternState<State>)=>({{add:add(s),[UI]:<p>{{s.kep
                 ),
                 relation: commonfabric_core_ir::plan::RelationId(number),
             };
-            let mut store = Store::open(database(dir.path(), near.0)).unwrap();
             for row in store.read(|s| s.scan_relation(relation)).unwrap() {
                 let shape = |class| labels.class_shape(class).map(|shape| format!("{shape:?}"));
                 eprintln!(
@@ -10228,5 +10243,4 @@ export const Page=pattern((s:PatternState<State>)=>({{add:add(s),[UI]:<p>{{s.kep
             }
         }
     }
-    server.stop().await;
 }
