@@ -307,9 +307,10 @@ impl<A: Fn(&Json) -> bool> Search<A> {
                 placed.push((edit["at"].as_u64().ok_or("Missing row index")?, *id));
             }
         }
-        // A page can end before its count where the values are long. A message can
-        // leave the field out if no row follows.
-        if window["more"] != true {
+        // A page can end before its count where the values are long. The server
+        // says of each page of these lists whether more rows follow. Without that,
+        // a page that was cut would look like the end of the list.
+        if !window["more"].as_bool().ok_or("Missing continuation")? {
             return Ok(ControlFlow::Break(None));
         }
         placed.sort();
