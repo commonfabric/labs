@@ -199,10 +199,17 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
   });
 });
 
-/** Saves source with its imported siblings and opens a new instance in a fresh space or beside the installed root. */
+/**
+ * Saves source with its imported siblings and opens a new instance in a fresh
+ * space or beside the installed root. The visitor can save the next version of
+ * the entry while the page shows this one.
+ */
 async function exerciseInstance(
   source: URL,
-  visit: (page: Page) => Promise<void>,
+  visit: (
+    page: Page,
+    update: (next: string) => Promise<void>,
+  ) => Promise<void>,
   standalone = false,
   imports: readonly string[] = [],
 ) {
@@ -225,29 +232,35 @@ async function exerciseInstance(
       );
       try {
         const entry = "main.tsx";
-        const { result } = await driver.save(
-          {
-            entry,
-            modules: new Map([
-              [entry, await Deno.readFile(source)],
-              ...await Promise.all(
-                imports.map(async (name) =>
-                  [name, await Deno.readFile(new URL(name, source))] as const
-                ),
-              ),
-            ]),
-          },
-          "init",
-          undefined,
-          {
-            condition: { kind: "first" },
-            clientEventId: crypto.getRandomValues(new Uint8Array(32)).toHex(),
-          },
-        );
-        if (
-          result.kind !== "accepted" || result.outcome.kind !== "committed"
-        ) throw new Error("Save failed");
-        const { lineage } = JSON.parse(new TextDecoder().decode(result.lock));
+        const modules = new Map([
+          [entry, await Deno.readFile(source)],
+          ...await Promise.all(
+            imports.map(async (name) =>
+              [name, await Deno.readFile(new URL(name, source))] as const
+            ),
+          ),
+        ]);
+        let lock: Uint8Array<ArrayBuffer> | undefined;
+        let revision = 0n;
+        const save = async () => {
+          const { result } = await driver.save(
+            { entry, modules, lock },
+            lock ? "update" : "init",
+            undefined,
+            {
+              condition: lock
+                ? { kind: "expectedRevision", revision }
+                : { kind: "first" },
+              clientEventId: crypto.getRandomValues(new Uint8Array(32)).toHex(),
+            },
+          );
+          if (
+            result.kind !== "accepted" || result.outcome.kind !== "committed"
+          ) throw new Error("Save failed");
+          revision++;
+          return lock = result.lock;
+        };
+        const { lineage } = JSON.parse(new TextDecoder().decode(await save()));
         const instance = await instantiate(driver, lineage, false);
         const base = new URL(url);
         const did = didFromDigest(Uint8Array.fromHex(space));
@@ -270,7 +283,10 @@ async function exerciseInstance(
           });
           await page.goto(route.href);
           await page.getByLabel("Identity key file").setInputFiles(key);
-          await visit(page);
+          await visit(page, async (next) => {
+            modules.set(entry, new TextEncoder().encode(next));
+            await save();
+          });
           expect(closed).toEqual([]);
           if (await page.locator("cf-code-editor").count()) {
             expect(admitted).toBe(true);
@@ -431,6 +447,24 @@ describe("directory instances", { ignore: unavailable }, () => {
         await page.locator('p:text-is("Bread")').waitFor();
       },
     );
+  });
+  it("keeps the typed text when a new version of the pattern arrives", async () => {
+    const source = new URL("./optional-draft.fixture.tsx", import.meta.url);
+    await exerciseInstance(source, async (page, update) => {
+      const draft = page.locator("cf-input input");
+      await draft.waitFor();
+      await draft.pressSequentially("Milk");
+      const shown = page.locator('span:text-is("Milk")');
+      await shown.waitFor();
+      const text = await Deno.readTextFile(source);
+      await update(text.replace("<section>", '<section title="Next">'));
+      await page.locator('section[title="Next"]').waitFor();
+      await shown.waitFor();
+      expect(await draft.inputValue()).toBe("Milk");
+      await page.getByRole("button", { name: "Save draft" }).click();
+      await page.locator('p:text-is("Milk")').waitFor();
+      expect(await draft.inputValue()).toBe("");
+    });
   });
   it("keeps every letter that a person types before the server answers", async () => {
     await exerciseInstance(

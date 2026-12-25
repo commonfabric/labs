@@ -19,6 +19,8 @@ mod bundle;
 mod gesture;
 #[path = "gesture_delivery/new_rows.rs"]
 mod new_rows;
+#[path = "gesture_delivery/updated_pattern.rs"]
+mod updated_pattern;
 
 use commonfabric_core_abi::event_arguments;
 use commonfabric_core_compiler::CompiledPlan;

@@ -649,14 +649,78 @@ impl Harness {
     pub async fn edit(&mut self, source: &str, lock: PlanLock, revision: u64) {
         let pages = std::mem::take(&mut self.viewers);
         let signers: Vec<_> = pages.into_iter().map(|page| page.signer).collect();
+        self.save(source, lock, revision).await;
+        for signer in signers {
+            let page = Viewer::open(self.addr, self.hash, self.root, signer).await;
+            self.viewers.push(page);
+        }
+    }
+
+    async fn save(&mut self, source: &str, lock: PlanLock, revision: u64) {
         save_pattern(self.addr, installed::id(SPACE), &lock, revision, source).await;
         let modules = [("main.tsx".into(), source.into())].into();
         let plan = compile_locked(modules, Some(lock));
         self.root = plan.updated_lock.views.active[&format!("{}.[UI]", plan.root)];
         self.hash = PlanHash(plan.plan_hash);
-        for signer in signers {
-            let page = Viewer::open(self.addr, self.hash, self.root, signer).await;
-            self.viewers.push(page);
+    }
+
+    /// Saves the next version while the pages stay open, and returns the values
+    /// that each page brings to it. A page with a `connection` subscribes again
+    /// once the server has ended the view of the older version, on the same
+    /// connection if the server keeps it. Any other page finds the new version
+    /// when it connects again.
+    #[allow(dead_code)]
+    pub async fn update(
+        &mut self,
+        source: &str,
+        lock: PlanLock,
+        revision: u64,
+        connection: bool,
+    ) -> Vec<Vec<u8>> {
+        let held = vec![self.hash.0];
+        self.save(source, lock, revision).await;
+        let mut brought = Vec::new();
+        for index in 0..self.viewers.len() {
+            let connected = connection && self.view_ended(index).await;
+            let values = if connected {
+                None
+            } else {
+                let values = self.resumed_values(index);
+                self.connect(index).await;
+                values
+            };
+            brought.push(values.clone().unwrap_or_default());
+            self.subscribe(index, held.clone(), values, None, !connected)
+                .await;
+        }
+        brought
+    }
+
+    /// Reads what the server still sends to a page until it ends the view, and
+    /// returns whether the connection goes on.
+    async fn view_ended(&mut self, index: usize) -> bool {
+        let viewer = &mut self.viewers[index];
+        loop {
+            let message = timeout(LIMIT, viewer.socket.next()).await;
+            let bytes = match message.expect("The server did not end the view") {
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                Some(Ok(Message::Binary(bytes))) => bytes,
+                None | Some(Ok(Message::Close(_)) | Err(_)) => return false,
+                message => panic!("Expected the end of the view, got {message:?}"),
+            };
+            if matches!(Control::decode(&bytes), Some(Control::Closing { .. })) {
+                continue;
+            }
+            let message = ServerMessage::decode(&bytes).unwrap();
+            if let ServerMessage::Refusal(end) = &message {
+                assert!(matches!(end.reason, Refusal::Busy { .. }), "{end:?}");
+                return true;
+            }
+            viewer.deliver(&message, 0);
+            let ServerMessage::Frame(frame) = message else {
+                panic!("Expected a frame, got {message:?}")
+            };
+            viewer.advance(&frame);
         }
     }
 
@@ -846,11 +910,16 @@ impl Harness {
     /// Sends an event and loses the connection with the reply to it.
     #[allow(dead_code)]
     pub async fn lose_reply(&mut self, submission: &Submission) {
+        self.miss_reply(submission).await;
+        self.reconnect(submission.actor).await;
+    }
+
+    /// Sends an event whose reply does not reach the page.
+    pub async fn miss_reply(&mut self, submission: &Submission) {
         let viewer = &mut self.viewers[submission.actor];
         let event = submission.event.clone().unwrap();
         viewer.send(ClientMessage::Event(event)).await;
         receive(&mut viewer.socket).await;
-        self.reconnect(submission.actor).await;
     }
 
     /// Changes the rows that the stored answer to an event lists.
@@ -888,14 +957,32 @@ impl Harness {
     #[allow(dead_code)]
     pub async fn reconnect_holding(&mut self, index: usize, plans: Vec<[u8; 32]>) {
         let values = self.resumed_values(index);
+        let current = values.is_none().then_some(self.viewers[index].positions);
+        self.connect(index).await;
+        self.subscribe(index, plans, values, current, true).await;
+    }
+
+    /// Replaces the connection of a page.
+    async fn connect(&mut self, index: usize) {
         let viewer = &mut self.viewers[index];
         // The server can have ended the connection already.
         let _ = viewer.socket.close(None).await;
-        let positions = values.is_none().then_some(viewer.positions);
-        let session_values = values.unwrap_or_default();
         let mut socket = authenticate(self.addr, SPACE, viewer.signer).await;
         socket.instance = viewer.socket.instance;
         viewer.socket = socket;
+    }
+
+    /// Asks for the current version with the values that the tab brings to it.
+    /// A `fresh` connection has not delivered anything yet.
+    async fn subscribe(
+        &mut self,
+        index: usize,
+        plans: Vec<[u8; 32]>,
+        values: Option<Vec<u8>>,
+        positions: Option<Positions>,
+        fresh: bool,
+    ) {
+        let viewer = &mut self.viewers[index];
         viewer.request += 1;
         let request = SubscribeMessage {
             sub_id: viewer.subscription,
@@ -911,14 +998,14 @@ impl Harness {
             held_plan_hashes: plans,
             positions,
             include_changes: false,
-            session_values,
+            session_values: values.unwrap_or_default(),
         };
         viewer.send(ClientMessage::Subscribe(request)).await;
         let message = receive(&mut viewer.socket).await;
         let mode = match &message {
             ServerMessage::First(first) => {
                 viewer.positions = first.positions;
-                1
+                u8::from(fresh)
             }
             // A page whose rows are current gets only what changed since.
             ServerMessage::Frame(frame) => {
