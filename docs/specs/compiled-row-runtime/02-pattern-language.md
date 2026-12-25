@@ -1130,7 +1130,9 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   where the view gives its input a value without `R`, and the rest of the
   view is shown. `hasIntegrity<R>(value)` is the guard for a reader that
   wants both cases: it is true when the value carries `R`, and where it is
-  true the value's type is `Integrity<T, R>`. Its spelling is a
+  true the value's type is `Integrity<T, R>`. A row or a record carries `R`
+  when each of its fields does. A view and a handler can call it, and the
+  answer has the confidentiality of the value (LABEL-92). Its spelling is a
   placeholder. This requirement is proposed with LABEL-92.
 - **LANG-92.** A value that is not available (VIEW-79) is read only through
   a guard: `isPending`, `isSyncing`, `isRefused`, `hasError`, and

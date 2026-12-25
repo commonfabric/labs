@@ -1,6 +1,6 @@
 //! Structural proofs used by the native member resolver.
 use super::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Integrity floors observed in the map stage of a listing.
 pub fn map_floors(plan: &VerifiedPlan, query: QueryId) -> BTreeSet<PolicyId> {
@@ -8,10 +8,21 @@ pub fn map_floors(plan: &VerifiedPlan, query: QueryId) -> BTreeSet<PolicyId> {
     let mut policies = BTreeSet::new();
     for node in nodes {
         if let Operator::Map { function, .. } = node.operator {
-            for instruction in &plan.functions[function.0 as usize].body.instructions {
-                if let Operation::LabelMeets { requirement, .. } = instruction.operation {
-                    policies.insert(requirement);
+            let body = &plan.functions[function.0 as usize].body;
+            // A test alone withholds nothing.
+            let mut tests = BTreeMap::new();
+            let mut next = body.parameters.len() as u32;
+            for instruction in &body.instructions {
+                match instruction.operation {
+                    Operation::LabelMeets { requirement, .. } => {
+                        tests.insert(ValueId(next), requirement);
+                    }
+                    Operation::RequireIntegrity { meets, .. } => {
+                        policies.extend(tests.get(&meets));
+                    }
+                    _ => {}
                 }
+                next += u32::from(instruction.result.is_some());
             }
         }
     }

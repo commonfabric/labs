@@ -440,15 +440,6 @@ impl<'a> Lower<'a, '_> {
             return Ok(f.push(ty, Operation::MyRole { viewer, reference }, trace));
         }
         if name == "principalOf" {
-            let source = match self.binding(f, args[0]) {
-                Some(Binding::Row(relation, id)) => Value {
-                    id,
-                    ty: self.plan.relations[&relation].row_type,
-                    trace: Trace::new(),
-                    allocations: Default::default(),
-                },
-                _ => self.expr(f, args[0])?,
-            };
             let Expression::StringLiteral(literal) = args[1].get_inner_expression() else {
                 return Err(f.fail("expected a literal principal kind"));
             };
@@ -457,25 +448,8 @@ impl<'a> Lower<'a, '_> {
                 "authored-for" => atom_kind::AUTHORED_FOR,
                 _ => atom_kind::REPRESENTS_PRINCIPAL,
             };
-            let mut trace = source.trace.clone();
-            let mut values = vec![];
-            let span = args[0].get_inner_expression().span();
-            let ty = self.graph.checked(&f.file, span)?;
-            let fields = match ty {
-                Ty::Ref(key) => self.row_types.get(key).map(|(_, fields)| fields),
-                _ => ty.fields(),
-            };
-            if let Some(fields) = fields {
-                let names: Vec<_> = fields.keys().cloned().collect();
-                for name in names {
-                    let field = self.member(f, source.clone(), &name, span)?;
-                    trace.extend(field.trace);
-                    values.push(field.id);
-                }
-            }
-            if values.is_empty() {
-                values.push(source.id);
-            }
+            let (values, trace) = self.evidence(f, args[0])?;
+            let values = values.iter().map(|value| value.id).collect();
             let principal = self.ty(TypeDef::Principal);
             let result = self.optional(principal);
             return Ok(f.push(result, Operation::PrincipalOf { values, kind }, trace));
@@ -642,23 +616,16 @@ impl<'a> Lower<'a, '_> {
                 .id;
             return self.wish_guard(f, value, name);
         }
+        // RULING-PENDING(LABEL-92) Test what each value carries.
+        if name == "hasIntegrity" {
+            let requirement = self.required(f, c)?;
+            let (values, _) = self.evidence(f, args[0])?;
+            return self.each_meets(f, &values, requirement);
+        }
         // RULING-PENDING(LABEL-92) Check evidence before the listing takes a value.
         if name == "requireIntegrity" {
             let value = self.expr(f, args[0])?;
-            let path = self
-                .sites
-                .get(&(f.file.clone(), c.span.start))
-                .ok_or_else(|| f.fail("require integrity in a view"))?
-                .clone();
-            let (_, _, types) =
-                &self.graph.facts.calls[&(f.file.clone(), c.span.start, c.span.end)];
-            let mut claim = Field::new(Ty::Void);
-            claim
-                .attributes
-                .push(("RequiresIntegrity".into(), types.first().cloned()));
-            let requirement = self
-                .requirement(&path, &claim)?
-                .ok_or_else(|| f.fail("expected an integrity policy"))?;
+            let requirement = self.required(f, c)?;
             let meets = f.push(
                 self.ty(TypeDef::Bool),
                 Operation::LabelMeets {
@@ -738,6 +705,92 @@ impl<'a> Lower<'a, '_> {
         let target = self.expr(f, args[if name == "searchText" { 1 } else { 2 }])?;
         self.rank(f, c, rows, target, Ranker::Snapshot)
             .map(|(v, _)| v)
+    }
+
+    /// The values whose labels say what `value` carries: each field of a row or a
+    /// record, and otherwise the value itself.
+    fn evidence(
+        &mut self,
+        f: &mut Frame,
+        value: &'a Expression<'a>,
+    ) -> Result<(Vec<Value>, Trace)> {
+        let source = match self.binding(f, value) {
+            Some(Binding::Row(relation, id)) => Value {
+                id,
+                ty: self.plan.relations[&relation].row_type,
+                trace: Trace::new(),
+                allocations: Default::default(),
+            },
+            _ => self.expr(f, value)?,
+        };
+        let mut trace = source.trace.clone();
+        let mut values = vec![];
+        let span = value.get_inner_expression().span();
+        let ty = self.graph.checked(&f.file, span)?;
+        let fields = match ty {
+            Ty::Ref(key) => self.row_types.get(key).map(|(_, fields)| fields),
+            _ => ty.fields(),
+        };
+        if let Some(fields) = fields {
+            let names: Vec<_> = fields.keys().cloned().collect();
+            for name in names {
+                let field = self.member(f, source.clone(), &name, span)?;
+                trace.extend(field.trace.iter().cloned());
+                values.push(field);
+            }
+        }
+        if values.is_empty() {
+            values.push(source);
+        }
+        Ok((values, trace))
+    }
+
+    /// The policy with the integrity that a call names as its type argument.
+    fn required(&mut self, f: &Frame, c: &'a CallExpression<'a>) -> Result<PolicyId> {
+        let path = self
+            .sites
+            .get(&(f.file.clone(), c.span.start))
+            .ok_or_else(|| f.fail("test integrity in the body of a pattern or a handler"))?
+            .clone();
+        let (_, _, types) = &self.graph.facts.calls[&(f.file.clone(), c.span.start, c.span.end)];
+        let mut claim = Field::new(Ty::Void);
+        claim
+            .attributes
+            .push(("RequiresIntegrity".into(), types.first().cloned()));
+        self.requirement(&path, &claim)?
+            .ok_or_else(|| f.fail("expected an integrity policy"))
+    }
+
+    /// Whether every value meets the requirement. No value is read after one that
+    /// does not.
+    fn each_meets(
+        &mut self,
+        f: &mut Frame,
+        values: &[Value],
+        requirement: PolicyId,
+    ) -> Result<Value> {
+        let boolean = self.ty(TypeDef::Bool);
+        let (first, rest) = values.split_first().unwrap();
+        let meets = Operation::LabelMeets {
+            value: first.id,
+            requirement,
+        };
+        let meets = f.push(boolean, meets, first.trace.clone());
+        if rest.is_empty() {
+            return Ok(meets);
+        }
+        let mut other = self.branch_frame(f, 0)?;
+        other.branch.extend(meets.trace.iter().cloned());
+        let others = self.each_meets(&mut other, rest, requirement)?;
+        let mut trace = meets.trace.clone();
+        trace.extend(others.trace.iter().cloned());
+        let exit = Exit::Yield {
+            value: Some(meets.id),
+        };
+        let no = self.forwarding_arm(f, Some(boolean), exit)?;
+        let yes = Box::new(other.arm(boolean, Some(others.id)));
+        let condition = meets.id;
+        Ok(f.push(boolean, Operation::If { condition, yes, no }, trace))
     }
 
     pub(super) fn vector_metric(&self, f: &Frame, c: &'a CallExpression<'a>) -> Result<Metric> {

@@ -1924,12 +1924,12 @@ A pattern can have several requests, such as `once`, `agent` or `fetchJson`. An
 update recognizes each one by the constants, properties, attributes and mapped
 lists around it, and by the operation and the handler that it calls. It
 recognizes a pattern reference in the same way, by the name that you apply, such
-as `room.editor`. The same holds for a call of `searchText`, `nearest` or
-`requireIntegrity`, and for an instance that a handler makes through a
-reference. The name of such an instance also has the field that the handler sets
-or the list that it adds to. Adding, removing or moving one of these leaves the
-others with their stored state. After a new name for one, the save asks whether
-it is still the same one.
+as `room.editor`. The same holds for a call of `searchText`, `nearest`,
+`requireIntegrity` or `hasIntegrity`, and for an instance that a handler makes
+through a reference. The name of such an instance also has the field that the
+handler sets or the list that it adds to. Adding, removing or moving one of
+these leaves the others with their stored state. After a new name for one, the
+save asks whether it is still the same one.
 
 An update recognizes a `fetch` in a handler by its method, the function that it
 is in, and its address as you wrote it. After you change one of them, the save

@@ -7,6 +7,8 @@ mod first_view;
 #[allow(dead_code)]
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
+#[path = "support/integrity_tests.rs"]
+mod integrity_tests;
 #[path = "support/release_cli.rs"]
 mod release_cli;
 #[allow(dead_code)]
