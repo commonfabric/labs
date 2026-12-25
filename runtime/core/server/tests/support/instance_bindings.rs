@@ -2690,16 +2690,16 @@ fn team(member: u8) -> Value {
 async fn a_verb_can_be_the_first_use_of_a_page_with_a_team() {
     let open = r#"
 import {handler,pattern,type Default,type PatternState,type UserRole,type Confidential,type Principal,UI} from "@commonfabric/pattern-language";
-type Lines = {team:Principal[]; count:Default<number,0>};
-const add = handler<void,Lines>((_,s)=>{s.count = s.count+1;});
-export const Page = pattern((s:PatternState<Lines>)=>({add:add(s), count:s.count, [UI]:<p>{s.count}</p>}));
+type Lines = {team:Principal[]; lines:Default<{text:string}[],[]>};
+const add = handler<void,Lines>((_,s)=>{s.lines.push({text:"one"});});
+export const Page = pattern((s:PatternState<Lines>)=>({add:add(s), count:s.lines.length, [UI]:<p>{s.lines.length}</p>}));
 "#;
     let closed = open
         .replace(
-            "count:Default<number,0>}",
-            r#"count:Default<number,0>; note?:Confidential<string,readonly [UserRole<"team">]>}"#,
+            "[],[]>}",
+            r#"[],[]>; note?:Confidential<string,readonly [UserRole<"team">]>}"#,
         )
-        .replace("count:s.count,", "count:s.count, note:s.note,");
+        .replace("add:add(s),", "add:add(s), note:s.note,");
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let (mut owner, space) = setup(&server).await;
