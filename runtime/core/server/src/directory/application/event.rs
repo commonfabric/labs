@@ -2435,14 +2435,6 @@ impl Execution<'_> {
             };
             Ok((EventOverlay::new(outcome), vec![], Effects::default()))
         };
-        // A call without the limits of a session has the access that its person
-        // has now.
-        let unlimited = match input {
-            Input::Call(call) if call.session.is_none() => {
-                Some(Peer::detached(actor).map_err(|_| ReasonClass::Unavailable)?)
-            }
-            _ => None,
-        };
         let (peer, definition, required) = match input {
             Input::Verb(peer, m, required, _) => {
                 let definition = verified
@@ -2464,7 +2456,7 @@ impl Execution<'_> {
                 verb_role(plan, handler).max(Role::Writer),
             ),
             Input::Call(call) => (
-                call.session.or(unlimited.as_deref()),
+                Some(call.session),
                 plan.handlers.get(&handler).ok_or(ReasonClass::NotFound)?,
                 verb_role(plan, handler),
             ),
