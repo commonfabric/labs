@@ -640,6 +640,12 @@ impl<'a> Lower<'a, '_> {
         Ok(Some(found))
     }
 
+    /// Whether the input is a list of stored rows.
+    fn is_collection(&self, input: InputId) -> bool {
+        let mut slots = self.state.values();
+        slots.any(|slot| slot.input == input && slot.field.is_none())
+    }
+
     fn pipeline_arguments(
         &self,
         pipe: &mut Pipeline,
@@ -652,11 +658,34 @@ impl<'a> Lower<'a, '_> {
         let prefix = sources.len() as u32;
         prune(&mut sources, live);
         let mut arguments = vec![];
-        for param in params {
-            if !live.contains_key(&ValueId(prefix + param.id.0)) {
-                continue;
+        let types = &self.projection.as_ref().unwrap().base.types;
+        let is_wrapper = |param: &Parameter| {
+            let ty = types[param.id.0 as usize];
+            matches!(self.plan.types[ty.0 as usize], TypeDef::Available { .. })
+        };
+        let is_live = |param: &&Parameter| live.contains_key(&ValueId(prefix + param.id.0));
+        // The inputs whose availability the callback itself tests. It then handles
+        // that the value is missing.
+        let tested = params
+            .iter()
+            .filter(is_live)
+            .filter(|param| is_wrapper(param) && !guards.contains(&ValueId(param.id.0)))
+            .filter_map(|param| match param.source {
+                ParameterSource::Input { input } => Some(input),
+                _ => None,
+            })
+            .collect::<Set<_>>();
+        for param in params.iter().filter(is_live) {
+            let wrapper = is_wrapper(param);
+            let mut guarded = guards.contains(&ValueId(param.id.0));
+            if let ParameterSource::Input { input } = param.source
+                && tested.contains(&input)
+                && (wrapper || !self.is_collection(input))
+            {
+                pipe.inputs.insert(ViewInput::Binding { input });
+                guarded = true;
             }
-            if guards.contains(&ValueId(param.id.0)) {
+            if guarded {
                 pipe.parameter(param);
                 pipe.guards.push(GuardedInput {
                     parameter: param.id,
@@ -666,7 +695,7 @@ impl<'a> Lower<'a, '_> {
                 arguments.push(QueryArgument::GuardedParameter {
                     id: param.id,
                     path: vec![],
-                    available: true,
+                    available: wrapper,
                 });
                 continue;
             }
