@@ -2731,6 +2731,9 @@ export const Page = pattern((s: PatternState<{notes:Default<{text:string}[],[]>}
 
 /// The browser makes the list of members itself. It gets the members again when
 /// one of them has another role, also if nothing else on the page changes.
+/// This is about the members that arrive.
+/// `a_page_without_parts_follows_the_roles_of_its_space` covers whether a changed
+/// role alone makes the server compute a page.
 #[tokio::test]
 async fn a_page_gets_the_members_again_when_a_role_changes() {
     let dir = tempfile::tempdir().unwrap();
