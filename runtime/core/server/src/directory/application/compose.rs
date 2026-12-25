@@ -1314,7 +1314,6 @@ impl Live {
             let passed = self
                 .member_owner(peer, &person, instance, &required.name)
                 .ok()?;
-            wrapper.2.extend(&passed.path);
             let Some((owner, installed)) = passed.owner else {
                 continue;
             };
@@ -1332,7 +1331,6 @@ impl Live {
             let passed = self
                 .member_owner(peer, &person, instance, &required.name)
                 .ok()?;
-            wrapper.2.extend(&passed.path);
             let Some((owner, installed)) = passed.owner else {
                 let slot = (site.handle, site.interface, Some(field));
                 let audience = passed_on(labels, &site.audience, passed.label).ok()?;
@@ -1415,7 +1413,6 @@ impl Live {
             former: Default::default(),
         };
         let passed = self.member_owner(peer, &person, instance, &name).ok()?;
-        wrapper.2.extend(&passed.path);
         let view = passed
             .owner
             .filter(|(owner, p)| *owner == instance || p.existence == Default::default())
