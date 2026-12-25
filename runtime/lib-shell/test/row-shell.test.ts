@@ -23,7 +23,12 @@ import {
   jws,
   readCoseSign1,
 } from "@commonfabric/client/protocol";
-import { describe, it } from "@commonfabric/test-support/test";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 
 import {
   assetPath,
@@ -309,6 +314,7 @@ function run(
   const submit = () =>
     events.forEach((event, i) => original.submit(event, "Action " + i));
   return {
+    server,
     open,
     peer,
     original,
@@ -1434,6 +1440,110 @@ describe("Compiled-row shell", () => {
     expect(test.snapshots).toEqual([]);
   });
 
+  describe("a browser core that cannot read a plan", () => {
+    const old = "/assets/old/commonfabric_core_wasm.wasm";
+    beforeEach(() => sessionStorage.clear());
+    afterEach(() => sessionStorage.clear());
+
+    const unreadable = new Error("Refused", { cause: "invalid_plan" });
+    const message = "This page needs another version of Common Fabric";
+    /** Hands `error` to a page with the core at `core`, and tells what it does. */
+    async function handled(
+      session: RowSession,
+      core = old,
+      error: unknown = unreadable,
+      readyState: number | null = WebSocket.OPEN,
+    ) {
+      const done: string[] = [];
+      const connection = {
+        socket: { readyState } as unknown as WebSocket,
+        update() {
+          done.push("update");
+          return Promise.resolve();
+        },
+      };
+      await session.errors(
+        core,
+        () => readyState === null ? undefined : connection,
+        (error) => done.push(String(error)),
+      )(error);
+      return done;
+    }
+
+    it("loads a newer build once for each journal", async () => {
+      const { original, peer, server } = run(disk());
+      expect(await handled(original)).toEqual(["update"]);
+      // The build did not help, so the page does not load it again.
+      expect(await handled(original)).toEqual([
+        expect.stringContaining(message),
+      ]);
+      const other = new RowSession(server, "actor", "other", peer, disk());
+      expect(await handled(other)).toEqual(["update"]);
+    });
+
+    it("shows a message if the newest build has the same core", async () => {
+      const { original, server } = run(disk());
+      const { path } = server.manifest.files.find((f) =>
+        f.name === "commonfabric_core_wasm.wasm"
+      )!;
+      expect(await handled(original, path)).toEqual([
+        expect.stringContaining(message),
+      ]);
+    });
+
+    it("shows a message if the newest build cannot be verified", async () => {
+      const { original } = run(disk(), true);
+      expect(await handled(original)).toEqual([
+        expect.stringContaining(message),
+      ]);
+    });
+
+    for (
+      const [state, connection] of [
+        ["has closed", null],
+        ["reconnects", WebSocket.CLOSED],
+      ] as const
+    ) {
+      it(`does nothing for a page that ${state}`, async () => {
+        const { original } = run(disk());
+        expect(await handled(original, old, unreadable, connection))
+          .toEqual([]);
+        // The page that follows it can still load the build.
+        expect(await handled(original)).toEqual(["update"]);
+        sessionStorage.clear();
+        const { original: unverified } = run(disk(), true);
+        expect(await handled(unverified, old, unreadable, connection))
+          .toEqual([]);
+      });
+    }
+
+    it("reports every other error as it is", async () => {
+      const { original } = run(disk());
+      expect(await handled(original, old, new Error("Other"))).toEqual([
+        "Error: Other",
+      ]);
+    });
+
+    it("ends its session as a server does that needs a newer build", async () => {
+      const { server, device, socket, listening, welcome } = await handshake();
+      const ended: string[] = [];
+      const opening = connectDevice(
+        server,
+        device,
+        device.principal,
+        (message) => {
+          ended.push(message.kind + " " + message.reason);
+          return Promise.resolve();
+        },
+      );
+      await listening;
+      welcome();
+      await (await opening).update();
+      expect(ended).toEqual(["closing features"]);
+      expect(socket.readyState).toBe(WebSocket.CLOSED);
+    });
+  });
+
   it("retains new actions in memory when private storage throws on read", async () => {
     const storage = disk();
     storage.read = () => {
@@ -1458,6 +1568,33 @@ describe("Compiled-row shell", () => {
     expect(moved).toBe(false);
     expect(order).toEqual(["regression aa", "fresh aa"]);
     expect(original.baseline("aa", 1)).toBeUndefined();
+  });
+
+  it("follows the positions of a frame and drops refused and released baselines", async () => {
+    const { original, order } = run(disk());
+    for (const subId of [1, 2, 3]) {
+      await original.receive("aa", first(1n, subId));
+    }
+    const moved = { generation: 1n, space: 9n };
+    const applied = await original.receive("aa", {
+      ...first(1n),
+      kind: "frame",
+      deltas: [{ subId: 1, positions: moved, delta: Uint8Array.of(5) }],
+      refusals: [{ subId: 2, requestId: 7, code: "not-found" }],
+      outcomes: [],
+    });
+    expect(applied).toBe(true);
+    original.releaseBaseline("aa", 3);
+    expect([1, 2, 3].map((subId) => original.baseline("aa", subId)))
+      .toEqual([Uint8Array.of(77), undefined, undefined]);
+    // The next image starts below the frame's position, so it is a regression.
+    expect(
+      await original.receive("aa", {
+        ...first(1n),
+        positions: { ...moved, space: 8n },
+      }),
+    ).toBe(false);
+    expect(order).toEqual(["regression aa", "fresh aa"]);
   });
 
   for (const kind of ["first", "frame"]) {

@@ -68,6 +68,11 @@ export async function connectDevice(
   const { socket, homeRoot, profileRoot } = await deviceChannel(deployment);
   socket.binaryType = "arraybuffer";
   const ready = Promise.withResolvers<Welcome>();
+  function finish(message: EndSession) {
+    ending = true;
+    socket.close();
+    return end(message);
+  }
   let proof: ReturnType<DeviceIdentity["open"]> | undefined;
   let active = false;
   let ending = false;
@@ -88,14 +93,12 @@ export async function connectDevice(
       event.stopImmediatePropagation();
       const message = decodeControl(bytes);
       if (message.kind === "closing" || message.kind === "refused") {
-        ending = true;
-        socket.close();
         if (
           message.reason === "authority" || message.reason === "authentication"
         ) {
           kept?.forget().catch(cannotRemove);
         }
-        end(message).then(
+        finish(message).then(
           () =>
             ready.reject(new Error("Session ended (" + message.reason + ")")),
           ready.reject,
@@ -205,6 +208,9 @@ export async function connectDevice(
      * is the answer to a person who may no longer read the space.
      */
     forgetPlans,
+
+    /** Ends the session as a server does that needs a newer build (CONN-21). */
+    update: () => finish({ kind: "closing", reason: "features" }),
   };
 }
 
