@@ -5,8 +5,10 @@ use std::{
     sync::{
         Arc, Barrier,
         atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
     },
     thread,
+    time::Duration,
 };
 
 use commonfabric_core_ir::plan::{
@@ -16,7 +18,7 @@ use commonfabric_core_ir::plan::{
 };
 use commonfabric_core_oplib::text::Text;
 use commonfabric_core_store::{
-    binding::{self, Error, Reader, ReferenceLabels, Row, RowLabels, Store, Window},
+    binding::{COMMIT_PAGES, Error, Reader, ReferenceLabels, Row, RowLabels, Store, Window},
     image::Cursor,
     schema::{Index, RelationKey, Value},
 };
@@ -1298,6 +1300,30 @@ fn verify_wal(commits: u64) {
     }
 }
 
+/// A copy of the log can take seconds. A small commit has room in the log until
+/// the copy has ended.
+#[cfg(feature = "test-support")]
+#[test]
+fn t_store_34_a_small_commit_does_not_wait_for_a_copy_of_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("space")).unwrap();
+    store.install_plan(&plan()).unwrap();
+    let held = store.hold_log_copies_for_test().unwrap();
+    store.fill_wal_for_test(COMMIT_PAGES as u32).unwrap();
+    assert!(store.log_is_full().unwrap());
+    let (saved, wait) = mpsc::channel();
+    let release = thread::spawn(move || {
+        let in_time = wait.recv_timeout(Duration::from_secs(10)).is_ok();
+        drop(held);
+        in_time
+    });
+    store
+        .write(|tx| tx.upsert(RELATION, &row(1, GRANTED)))
+        .unwrap();
+    saved.send(()).unwrap();
+    assert!(release.join().unwrap());
+}
+
 #[test]
 fn t_store_8_bounded_wal_with_readers_and_reopen() {
     verify_wal(500);
@@ -1993,9 +2019,11 @@ fn t_store_8_rejects_a_transaction_over_the_frame_budget_and_reopens() {
     ));
     let work = store.take_work();
     assert_eq!(work.transactions, 0);
-    // The frames of one commit plus one WAL header.
-    let commit = store.wal_bound_bytes() * binding::COMMIT_PAGES as u64 / binding::WAL_PAGE_BOUND;
-    assert!(work.bytes_written <= commit + 32, "{work:?}");
+    // Half of the frame allowance plus one WAL header.
+    assert!(
+        work.bytes_written <= (store.wal_bound_bytes() + 32) / 2,
+        "{work:?}"
+    );
     assert!(store.wal_bytes().unwrap() <= store.wal_bound_bytes());
     assert_eq!(
         store

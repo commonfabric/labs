@@ -146,6 +146,8 @@ pub enum FullSyncFailure {
     Publication = 5,
     /// The disk refuses a portion of a large write. Only Linux writes portions.
     Portion = 6,
+    /// The database file cannot be synced after a copy of the log.
+    Copy = 7,
 }
 
 #[cfg(all(

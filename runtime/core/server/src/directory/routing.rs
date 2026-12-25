@@ -541,7 +541,7 @@ impl Peer {
     /// Makes the later events of this session in `space` wait until it sends
     /// `event` again, so that they keep their order (SERVER-21). An event that
     /// did not come from the queue does not return through it.
-    fn await_repeat(&self, admission: &Admission, space: SpaceId, event: &[u8]) {
+    pub(super) fn await_repeat(&self, admission: &Admission, space: SpaceId, event: &[u8]) {
         if admission.aside.is_none() {
             return;
         }
@@ -1365,8 +1365,27 @@ struct Waiting {
 enum Aside {
     /// Images of instances on other servers.
     Images(super::remote::Missing),
-    /// The end of a copy of the log, which also drops the sender if it fails.
-    Log(tokio::sync::oneshot::Receiver<()>),
+    /// The end of a copy of the log, and whether it left almost nothing. A copy
+    /// that panics drops the sender.
+    Log(tokio::sync::oneshot::Receiver<bool>),
+}
+
+/// How the wait of an event outside its space's turn ended.
+enum Resume {
+    Again,
+    /// Almost nothing of the log is left, so the event copies it in its turn.
+    LogCopied,
+    /// Its images did not arrive in time. It ends unsettled.
+    Late,
+}
+
+/// What a turn does with a space's queue.
+enum Next {
+    Batch(Vec<Waiting>),
+    /// The event waits outside the turn until the log is copied.
+    Aside(Waiting),
+    /// The first event has waited often enough. The turn copies the rest.
+    EmptyLog,
 }
 
 #[derive(Default)]
@@ -1407,7 +1426,7 @@ impl Fetches {
 }
 
 /// An event that settled nothing because it lacks remote images.
-struct SetAside {
+pub(super) struct SetAside {
     request: Request,
     extensions: Options,
     /// Counts the event against its sender's share of the queue.
@@ -1416,8 +1435,9 @@ struct SetAside {
 }
 
 impl Pending {
-    /// An event above this size can fill the log by itself or with others like
-    /// it. Smaller ones are what people cause by hand.
+    /// The batches of an import are larger than this and what people cause by
+    /// hand is mostly smaller. How much an event writes is known only after it
+    /// ran.
     const LARGE: usize = 32 * 1024;
     /// The copy that is running can leave out the last large commit, and the
     /// next one leaves out what others save meanwhile. A third leaves so
@@ -1713,7 +1733,11 @@ impl Shared {
                 };
                 Some(deadline)
             }
-            Aside::Log(_) => None,
+            // The images that it has can lapse meanwhile, so it may fetch again.
+            Aside::Log(_) => {
+                item.fetches = Fetches::default();
+                None
+            }
         };
         let session = item.peer.id;
         let mut deferred = Vec::new();
@@ -1736,8 +1760,14 @@ impl Shared {
                 self.tasks.spawn(async move {
                     let wait = async {
                         match lacks {
-                            Aside::Images(missing) => shared.images(missing).await,
-                            Aside::Log(copied) => drop(copied.await),
+                            Aside::Images(missing) => {
+                                shared.images(missing).await;
+                                Resume::Again
+                            }
+                            Aside::Log(copied) => match copied.await {
+                                Ok(true) => Resume::LogCopied,
+                                _ => Resume::Again,
+                            },
                         }
                     };
                     let late = async {
@@ -1746,17 +1776,17 @@ impl Shared {
                             None => std::future::pending().await,
                         }
                     };
-                    let arrived = tokio::select! {
+                    let resume = tokio::select! {
                         biased;
                         _ = shared.stop.cancelled() => {
                             let mut pending = shared.pending.lock().unwrap();
                             pending.get_mut(&id).map(|lane| lane.unhold(session));
                             return;
                         }
-                        () = wait => true,
-                        () = late => false,
+                        resume = wait => resume,
+                        () = late => Resume::Late,
                     };
-                    shared.resume_aside(id, session, arrived, &lookups);
+                    shared.resume_aside(id, session, resume, &lookups);
                 });
             }
         }
@@ -1780,12 +1810,12 @@ impl Shared {
     }
 
     /// Queues a session's events again, ahead of the others and each under a
-    /// fresh permit. An event whose images did not arrive ends unsettled.
+    /// fresh permit.
     fn resume_aside(
         self: &Arc<Self>,
         id: SpaceId,
         session: SpaceId,
-        arrived: bool,
+        resume: Resume,
         lookups: &Arc<crate::http::LookupPool>,
     ) {
         let mut pending = self.pending.lock().unwrap();
@@ -1793,7 +1823,16 @@ impl Shared {
             return;
         };
         let mut held = lane.unhold(session);
-        let expired = if arrived { None } else { held.pop_front() };
+        let mut expired = None;
+        match resume {
+            Resume::Again => {}
+            Resume::LogCopied => {
+                if let Some(first) = held.front_mut() {
+                    first.log_waits = Pending::MAX_LOG_WAITS;
+                }
+            }
+            Resume::Late => expired = held.pop_front(),
+        }
         let mut admitted = Vec::new();
         let mut refused = Vec::new();
         for mut item in held {
@@ -1871,75 +1910,89 @@ impl Shared {
         release.and(sources)
     }
 
-    /// If the first event of the queue is large and the log is full, takes the
-    /// event out of the queue to wait until the log is copied. Copying it can
-    /// take seconds, and small commits of others go on meanwhile.
-    fn await_log(&self, turn: &Turn) -> Option<(Waiting, Aside)> {
-        let store = turn.slot.live.as_ref()?.core.store();
-        let large = |lane: &Pending| {
-            let item = lane.queue.front()?;
-            (item.bytes > Pending::LARGE).then_some(item.log_waits)
-        };
-        let waits = large(self.pending.lock().unwrap().get(&turn.id)?)?;
-        // An error of the log shows in the commit, which reports it.
-        if !store.log_is_full().unwrap_or_default() {
-            return None;
-        }
-        if waits >= Pending::MAX_LOG_WAITS {
-            let _ = store.reset_wal();
-            return None;
-        }
-        let (done, copied) = tokio::sync::oneshot::channel();
-        store
-            .copy_log(move || {
-                let _ = done.send(());
-            })
-            .ok()?;
+    /// Takes the next events of a space out of its queue. A large event does not
+    /// start while the log is `full`, because copying it can take seconds and small
+    /// commits of others can go on meanwhile.
+    fn next_batch(&self, id: SpaceId, full: bool) -> Next {
+        let mut next = Next::Batch(Vec::new());
+        let mut deferred = Vec::new();
         let mut pending = self.pending.lock().unwrap();
-        let lane = pending.get_mut(&turn.id)?;
-        // An event that waited for an image can have come to the front.
-        large(lane)?;
-        let mut item = lane.queue.pop_front()?;
-        lane.bytes -= item.bytes;
-        item.log_waits += 1;
-        Some((item, Aside::Log(copied)))
+        let lane = pending.get_mut(&id).unwrap();
+        let limits = commonfabric_core_store::sequencer::BatchLimits::default();
+        let mut remaining = limits.max_bytes;
+        while let Next::Batch(batch) = &mut next
+            && let Some(item) = lane.queue.front()
+        {
+            if item.peer.awaits_repeat(id, &item.event().client_event_id) {
+                lane.bytes -= item.bytes;
+                deferred.extend(lane.queue.pop_front());
+                continue;
+            }
+            let large = item.bytes > Pending::LARGE;
+            if let Some(first) = batch.first() {
+                // A large event is the first of its batch or follows another.
+                if item.bytes > remaining
+                    || batch.len() >= limits.max_events
+                    || (first.bytes <= Pending::LARGE && large)
+                {
+                    break;
+                }
+            } else if full && large {
+                if item.log_waits >= Pending::MAX_LOG_WAITS {
+                    next = Next::EmptyLog;
+                    break;
+                }
+                let mut item = lane.queue.pop_front().unwrap();
+                lane.bytes -= item.bytes;
+                item.log_waits += 1;
+                next = Next::Aside(item);
+                break;
+            }
+            remaining = remaining.saturating_sub(item.bytes);
+            lane.in_flight += 1;
+            batch.push(lane.queue.pop_front().unwrap());
+        }
+        drop(pending);
+        for item in deferred {
+            item.defer();
+        }
+        next
     }
 
     // Returns the event that has to wait outside the turn, if any.
     fn drain_pending(self: &Arc<Self>, mut turn: Turn) -> Option<(Waiting, Aside)> {
         let id = turn.id;
-        if let Some(aside) = self.await_log(&turn) {
-            return Some(aside);
-        }
-        let mut batch: Vec<Waiting> = Vec::new();
-        let mut deferred = Vec::new();
-        {
-            let mut pending = self.pending.lock().unwrap();
-            let lane = pending.get_mut(&id).unwrap();
-            let limits = commonfabric_core_store::sequencer::BatchLimits::default();
-            let mut remaining = limits.max_bytes;
-            while let Some(item) = lane.queue.front() {
-                if item.peer.awaits_repeat(id, &item.event().client_event_id) {
-                    lane.bytes -= item.bytes;
-                    deferred.extend(lane.queue.pop_front());
-                    continue;
+        let store = turn.slot.live.as_ref().map(|live| live.core.store());
+        // An error of the log shows in the commit, which reports it.
+        let mut full = store.is_some_and(|store| store.log_is_full().unwrap_or_default());
+        let mut batch = loop {
+            match self.next_batch(id, full) {
+                Next::Batch(batch) => break batch,
+                Next::Aside(item) => {
+                    let (done, copied) = tokio::sync::oneshot::channel();
+                    if let Some(live) = &turn.slot.live {
+                        // Without a copy, the wait ends because `done` drops.
+                        let _ = live
+                            .core
+                            .store()
+                            .copy_log(move |copied| drop(done.send(copied)));
+                    }
+                    return Some((item, Aside::Log(copied)));
                 }
-                if let Some(first) = batch.first()
-                    && (item.bytes > remaining
-                        || batch.len() >= limits.max_events
-                        // `await_log` looks only at the first event.
-                        || (first.bytes <= Pending::LARGE && item.bytes > Pending::LARGE))
-                {
-                    break;
+                Next::EmptyLog => {
+                    use commonfabric_core_store::binding::Error;
+                    let reset = turn.slot.live.as_ref()?.core.store().reset_wal();
+                    match reset {
+                        // The commit has room even if a reader is in the way.
+                        Ok(()) | Err(Error::CheckpointBusy) => full = false,
+                        Err(error) => {
+                            turn.slot.fence(&error);
+                            return None;
+                        }
+                    }
                 }
-                remaining = remaining.saturating_sub(item.bytes);
-                lane.in_flight += 1;
-                batch.push(lane.queue.pop_front().unwrap());
             }
-        }
-        for item in deferred {
-            item.defer();
-        }
+        };
         // The first event settles in this turn whichever way the batch goes,
         // and delivery of its effects can go on past it.
         turn.permit = batch.first_mut()?.permit.take();
@@ -6201,7 +6254,7 @@ pub(crate) struct Admission {
     presented: Option<Presentation>,
     /// Receives the event if it lacks remote images. A caller that sets none
     /// has the event answered as unavailable.
-    aside: Option<Arc<Mutex<Option<SetAside>>>>,
+    pub(super) aside: Option<Arc<Mutex<Option<SetAside>>>>,
 }
 
 impl Shared {

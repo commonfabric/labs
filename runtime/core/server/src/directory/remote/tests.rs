@@ -859,6 +859,7 @@ async fn t_store_34_a_large_event_waits_for_the_log_without_the_turn() -> HostRe
 
     let host = Host::new(RemoteLookup::Refused).await?;
     let (mut importer, mut other) = (host.connect(), host.connect());
+    let mut late = host.connect();
     let mut held = None;
     let mut turn = host.directory.shared.turn(host.home).await?;
     turn.slot.update(|mut live| {
@@ -872,9 +873,24 @@ async fn t_store_34_a_large_event_waits_for_the_log_without_the_turn() -> HostRe
 
     let import = host.send(&importer, host.sign(&"a".repeat(40_000), 1));
     let after = host.send(&importer, host.sign("after", 2));
-    let position = committed(host.settle(&mut other, host.sign("small", 3)).await?);
+    let small = host.settle(&mut other, host.sign("small", 3));
+    let small = tokio::time::timeout(Duration::from_secs(10), small).await;
+    let position = committed(small.expect("a small event waited for the log")?);
     assert!(!import.is_finished() && !after.is_finished());
     assert!(importer.is_silent());
+
+    // An event behind an earlier one that its sender repeats does not wait here.
+    let admission = Admission {
+        aside: Some(Default::default()),
+        ..Default::default()
+    };
+    late.peer.await_repeat(&admission, host.home, &[4; 32]);
+    host.send(&late, host.sign(&"b".repeat(40_000), 5))
+        .await??;
+    let ServerMessage::Refusal(refusal) = late.next().await else {
+        panic!("the event did not wait for the repeat");
+    };
+    assert!(matches!(refusal.reason, Refusal::Busy { .. }));
 
     drop(held);
     for id in [1, 2] {

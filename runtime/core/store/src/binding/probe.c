@@ -63,6 +63,8 @@ typedef struct {
     int wal_abort_unconfirmed;
     int wal_pad_commit;
     int wal_commit_reserved;
+    /* Of the database file. The start of SQLite's shared index of the log. */
+    void volatile *log_index;
     const char *path;
 #ifdef CF_MEASURE
     int passthrough;
@@ -165,6 +167,7 @@ enum {
     FAIL_SYNCED_RECORD = 4,
     FAIL_PUBLICATION = 5,
     FAIL_PORTION = 6,
+    FAIL_COPY = 7,
 };
 static _Thread_local int fail_fullfsync;
 
@@ -212,12 +215,22 @@ static int FileControl(sqlite3_file *file, int command, void *arg) {
 }
 FORWARD(SectorSize, (sqlite3_file *file), (underlying(file)))
 FORWARD(DeviceCharacteristics, (sqlite3_file *file), (underlying(file)))
-FORWARD(ShmMap,
-        (sqlite3_file *file, int page, int size, int extend, void volatile **result),
-        (underlying(file), page, size, extend, result))
+
+static int ShmMap(sqlite3_file *file, int page, int size, int extend, void volatile **result) {
+    ObservedFile *observed = (ObservedFile *)file;
+    int rc = observed->methods->xShmMap(underlying(file), page, size, extend, result);
+    if (rc == SQLITE_OK && page == 0) observed->log_index = *result;
+    return rc;
+}
+
+static int ShmUnmap(sqlite3_file *file, int remove) {
+    ObservedFile *observed = (ObservedFile *)file;
+    observed->log_index = NULL;
+    return observed->methods->xShmUnmap(underlying(file), remove);
+}
+
 FORWARD(ShmLock, (sqlite3_file *file, int offset, int size, int flags),
         (underlying(file), offset, size, flags))
-FORWARD(ShmUnmap, (sqlite3_file *file, int remove), (underlying(file), remove))
 
 static void ShmBarrier(sqlite3_file *file) {
     ((ObservedFile *)file)->methods->xShmBarrier(underlying(file));
@@ -297,6 +310,18 @@ static void put_big_endian(unsigned char *bytes, uint32_t value) {
     for (int i = 0; i < 4; i++) bytes[i] = (unsigned char)(value >> (24 - 8 * i));
 }
 
+/* STORE-93. SQLite keeps the number of frames that are in the database file at
+ * byte 96 of its index, in the format that it documents. Reads take the pages of
+ * those frames from the database file, and the next checkpoint starts after
+ * them. The caller fails a checkpoint. SQLite then holds the lock for changing
+ * the number, no reader relies on the database file alone, and SQLite leaves the
+ * number as it is. Its own recovery also starts with 0. */
+static void forget_copied_frames(ObservedFile *file) {
+    enum { COPIED_FRAMES = 96 };
+    if (file->log_index != NULL)
+        *(uint32_t volatile *)((char volatile *)file->log_index + COPIED_FRAMES) = 0;
+}
+
 /* Encodes the synced record (STORE-62): a mark, the WAL salts, the end of the
  * synced frames, and a checksum computed like SQLite's WAL checksum. */
 void cf_store_encode_synced(const unsigned char salts[8], uint64_t end,
@@ -336,11 +361,11 @@ static int write_places(ObservedFile *file, const Place *places, int count) {
                              SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE |
                              SYNC_FILE_RANGE_WAIT_AFTER);
     }
-    // A system without the call leaves all the work to the sync. Any other error
-    // comes from the disk, also EINVAL, because the arguments are valid. The
-    // kernel reports it only once: the next sync of this descriptor would
-    // succeed.
-    return rc == 0 || errno == ENOSYS ? SQLITE_OK : SQLITE_IOERR_WRITE;
+    // A system without the call, or a sandbox that forbids it, leaves all the
+    // work to the sync. Any other error comes from the disk, also EINVAL,
+    // because the arguments are valid. The kernel reports it only once: the next
+    // sync of this descriptor would succeed.
+    return rc == 0 || errno == ENOSYS || errno == EPERM ? SQLITE_OK : SQLITE_IOERR_WRITE;
 }
 
 /* Without portions, the sync at the end of a checkpoint would give the disk all
@@ -360,6 +385,7 @@ static int copy_in_portions(ObservedFile *file, int size, sqlite3_int64 offset) 
     cf_store_copy_ends();
     file->place_count = 0;
     file->place_bytes = 0;
+    if (rc != SQLITE_OK) forget_copied_frames(file);
     return rc;
 }
 
@@ -638,7 +664,8 @@ static int Sync(sqlite3_file *file, int flags) {
         int header_only = observed->wal_header_unsynced && commit == 0;
         observed->wal_unsynced_commit = 0;
         observed->wal_header_unsynced = 0;
-        int fail = fail_fullfsync && fail_fullfsync < FAIL_SYNCED_RECORD;
+        int fail = (fail_fullfsync && fail_fullfsync < FAIL_SYNCED_RECORD) ||
+                   (fail_fullfsync == FAIL_COPY && !observed->is_wal);
         // Open the record first, so that a failure still discards the commit.
         int rc = commit ? keep_synced_open(observed) : SQLITE_OK;
         if (rc == SQLITE_OK) {
@@ -646,6 +673,7 @@ static int Sync(sqlite3_file *file, int flags) {
                 ? SQLITE_IOERR_FSYNC : sync_directory(observed, inner);
         }
         if (rc != SQLITE_OK) {
+            forget_copied_frames(observed);
             // A checkpoint sync can run on a connection that never wrote
             // these frames. Cleanup belongs to the writer holding the lock.
             if (observed->wal_frame_size != 0 &&
@@ -676,6 +704,7 @@ static int Sync(sqlite3_file *file, int flags) {
     }
 #endif
     int result = observed->methods->xSync(underlying(file), flags);
+    if (result != SQLITE_OK) forget_copied_frames(observed);
     if (result == SQLITE_OK && full) full_syncs++;
     return result;
 }

@@ -4,10 +4,9 @@
 
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
-        Arc, Mutex, PoisonError, Weak,
+        Arc, Mutex,
         mpsc::{self, Receiver, Sender, SyncSender, TryRecvError},
     },
     thread,
@@ -18,7 +17,6 @@ use rusqlite::OpenFlags;
 use super::{
     Error, Result,
     connection::{Database, Work},
-    read_gate::ReadGate,
 };
 
 pub(super) const CHECKPOINT_PAGES: u32 = 128;
@@ -28,44 +26,12 @@ const WORKERS: usize = 2;
 struct Connection {
     db: Database,
     error: Option<Error>,
-    /// Whether a checkpoint has failed (STORE-93). The disk reports a page that
-    /// it lost once, and the checkpoint that hears of it may be a later one than
-    /// the checkpoint that wrote the page. SQLite would go on after the frames
-    /// of the earlier one and then discard the log.
-    failed: bool,
 }
 
-impl Connection {
-    fn checkpoint(&mut self, sql: &str) -> Result<()> {
-        if self.failed {
-            return Err(self.error.take().unwrap_or(Error::CheckpointClosed));
-        }
-        let result = checkpoint(&self.db, sql);
-        self.failed = !matches!(result, Ok(()) | Err(Error::CheckpointBusy));
-        result
-    }
-}
-
-/// The spaces whose last checkpoint failed, with the readers that were open.
-static FAILED: Mutex<BTreeMap<PathBuf, Weak<ReadGate>>> = Mutex::new(BTreeMap::new());
-
-/// Refuses to open a space whose last checkpoint failed while an old reader is
-/// open. Without one, SQLite starts with the whole log again.
-pub(super) fn require_whole_log(path: &Path) -> Result<()> {
-    let mut failed = FAILED.lock().unwrap_or_else(PoisonError::into_inner);
-    if failed
-        .get(path)
-        .is_some_and(|readers| readers.strong_count() > 0)
-    {
-        return Err(Error::ReadersOpen);
-    }
-    failed.remove(path);
-    Ok(())
-}
-
-/// What to call when a checkpoint has ended. `None` from then on. Only the job
-/// owns it, so a job that ends in a panic drops the callbacks.
-type Waiting = Mutex<Option<Vec<Box<dyn FnOnce() + Send>>>>;
+/// What to call when a checkpoint has ended, with whether it left almost nothing
+/// of the log. `None` from then on. Only the job owns it, so a job that ends in a
+/// panic drops the callbacks.
+type Waiting = Mutex<Option<Vec<Box<dyn FnOnce(bool) + Send>>>>;
 
 struct Job {
     connection: Box<Connection>,
@@ -121,12 +87,13 @@ fn pool() -> Result<Sender<Job>> {
                                 *held
                             }),
                     );
-                    let result = job.connection.checkpoint("PRAGMA wal_checkpoint(PASSIVE)");
+                    let result = checkpoint(&job.connection.db, "PRAGMA wal_checkpoint(PASSIVE)");
+                    let copied = matches!(result, Ok(left) if left < CHECKPOINT_PAGES as i32);
                     job.connection.error = result.err();
                     let waiting = job.waiting.lock().expect("checkpoint waiters").take();
                     let _ = job.reply.send(job.connection);
                     for ended in waiting.into_iter().flatten() {
-                        ended();
+                        ended(copied);
                     }
                 }
             })?;
@@ -157,11 +124,7 @@ impl Checkpointer {
         crate::park::fault::wake("checkpoint worker startup")?;
         Ok(Self {
             queue: pool()?,
-            state: RefCell::new(State::Ready(Box::new(Connection {
-                db,
-                error: None,
-                failed: false,
-            }))),
+            state: RefCell::new(State::Ready(Box::new(Connection { db, error: None }))),
             #[cfg(feature = "test-support")]
             hold: Default::default(),
         })
@@ -194,9 +157,10 @@ impl Checkpointer {
     }
 
     /// Requests a passive checkpoint, or uses the one that is queued or
-    /// running. Calls `ended` when it has ended, or drops it if the checkpoint
+    /// running. When it has ended, calls `ended` with whether less than one
+    /// ordinary checkpoint is left to copy. Drops `ended` if the checkpoint
     /// panics.
-    pub(super) fn passive_then(&self, ended: impl FnOnce() + Send + 'static) {
+    pub(super) fn passive_then(&self, ended: impl FnOnce(bool) + Send + 'static) {
         self.passive();
         let waiting = match &*self.state.borrow() {
             State::Running(_, waiting) => waiting.upgrade(),
@@ -208,7 +172,7 @@ impl Checkpointer {
             waiting.push(Box::new(ended));
             return;
         }
-        ended();
+        ended(false);
     }
 
     #[cfg(feature = "test-support")]
@@ -246,27 +210,11 @@ impl Checkpointer {
         self.reset("PRAGMA wal_checkpoint(RESTART)")
     }
 
-    /// If a checkpoint has failed, keeps the log when the space closes, and lets
-    /// it open again only without `readers`.
-    pub(super) fn close(&self, db: &Database, path: &Path, readers: &Arc<ReadGate>) {
-        let failed = self.with_connection(|connection| {
-            if connection.failed {
-                connection.db.keep_wal_on_close()?;
-                db.keep_wal_on_close()?;
-            }
-            Ok(connection.failed)
-        });
-        if failed.unwrap_or(true) {
-            let mut spaces = FAILED.lock().unwrap_or_else(PoisonError::into_inner);
-            spaces.insert(path.to_path_buf(), Arc::downgrade(readers));
-        }
-    }
-
     fn reset(&self, sql: &str) -> Result<()> {
         self.with_connection(|connection| {
-            match (connection.checkpoint(sql), connection.error.take()) {
+            match (checkpoint(&connection.db, sql), connection.error.take()) {
                 (Err(Error::CheckpointBusy), Some(error)) => Err(error),
-                (result, _) => result,
+                (result, _) => result.map(drop),
             }
         })
     }
@@ -280,13 +228,14 @@ impl Drop for Checkpointer {
     }
 }
 
-fn checkpoint(db: &Database, sql: &str) -> Result<()> {
+/// Returns the number of frames that are left to copy.
+fn checkpoint(db: &Database, sql: &str) -> Result<i32> {
     #[cfg(all(test, unix))]
     let _io = crate::crash_tests::io::Trace::checkpoint(&db.db);
-    let results = db.query(sql, [], |row| row.get::<_, i32>(0))?;
+    let results = db.query(sql, [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
     match results.as_slice() {
-        [0] => Ok(()),
-        [1] => Err(Error::CheckpointBusy),
+        &[(0, frames, copied)] => Ok(frames - copied),
+        [(1, ..)] => Err(Error::CheckpointBusy),
         _ => Err(Error::Format("Unexpected WAL checkpoint result")),
     }
 }

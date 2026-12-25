@@ -100,33 +100,17 @@ const FORMAT: &[u8] = b"6";
 /// including sector padding. At 4 KiB per page the ceiling is 48 MiB.
 pub const COMMIT_PAGES: i32 = 12_288;
 
+/// A transaction that finds this many pages in the WAL waits until they are
+/// copied. The host starts no large commit above half of it (`log_is_full`), so
+/// that the other half has room for small commits while the WAL is copied.
+const HIGH_WATER_PAGES: u32 = 2 * COMMIT_PAGES as u32;
+
 /// Recovery must accept the largest commit starting just below high water.
-pub const WAL_PAGE_BOUND: u64 = 3 * COMMIT_PAGES as u64;
+pub const WAL_PAGE_BOUND: u64 = HIGH_WATER_PAGES as u64 + COMMIT_PAGES as u64;
 
-/// The WAL sizes, in pages, that decide when a write transaction checkpoints.
-#[derive(Clone, Copy)]
-struct WalLimits {
-    /// A transaction that leaves this many frames asks for a passive checkpoint.
-    checkpoint: u32,
-    /// A transaction that finds this many pages waits for the WAL to drain.
-    high_water: u32,
-}
-
-impl WalLimits {
-    const ORDINARY: Self = Self {
-        checkpoint: CHECKPOINT_PAGES,
-        high_water: BACKPRESSURE_PAGES,
-    };
-    /// A single bulk event can cross the ordinary checkpoint threshold many
-    /// times. These limits leave room for a full commit while the
-    /// checkpointer drains the preceding frames on its own connection. The
-    /// host starts no large commit above half the high water (`log_is_full`),
-    /// so the other half has room for the small commits of that time.
-    const BULK: Self = Self {
-        checkpoint: COMMIT_PAGES as u32 * 2 / 3,
-        high_water: 2 * COMMIT_PAGES as u32,
-    };
-}
+/// A bulk transaction asks for a passive checkpoint when it leaves this many
+/// frames. One event of an import can pass `CHECKPOINT_PAGES` many times.
+const BULK_CHECKPOINT_PAGES: u32 = COMMIT_PAGES as u32 * 2 / 3;
 
 /// Errors from the store's schema, codec, or SQLite binding.
 #[derive(Debug)]
@@ -765,7 +749,6 @@ impl Store {
         #[cfg(all(test, unix))]
         crate::park::fault::wake("lock")?;
         let (path, lock) = lock::acquire(path)?;
-        checkpoint::require_whole_log(&path)?;
         #[cfg(all(test, unix))]
         crate::park::fault::wake("WAL validation")?;
         let wal_bytes_read = wal::validate(&path)?;
@@ -1294,9 +1277,7 @@ impl Store {
     ) -> Result<T> {
         pass.remaining -= 1;
         let next = u64::from(self.text_merges.next).to_le_bytes();
-        // A step at the ordinary limits would wait for the WAL of a
-        // preceding bulk commit to drain.
-        let result = self.transact_limited(frames, WalLimits::BULK, |db, catalog| {
+        let result = self.transact_limited(frames, BULK_CHECKPOINT_PAGES, |db, catalog| {
             if pass.save_rotation {
                 db.execute(
                     "INSERT OR REPLACE INTO meta(k,v) VALUES ('text_maintenance_next',?)",
@@ -1691,7 +1672,7 @@ impl Store {
         self.wal_budget_rollbacks
     }
 
-    /// Returns the WAL test bound in bytes for this file's SQLite page size.
+    /// Returns the size in bytes that this store's WAL never passes.
     pub fn wal_bound_bytes(&self) -> u64 {
         wal_bound_bytes(self.page_size)
     }
@@ -1810,7 +1791,7 @@ impl Store {
         Ok(())
     }
 
-    fn wal_at_high_water(&self) -> Result<bool> {
+    fn wal_needs_drain(&self) -> Result<bool> {
         Ok(self.wal_bytes()? >= wal_high_water_bytes(self.page_size, BACKPRESSURE_PAGES))
     }
 
@@ -1822,10 +1803,11 @@ impl Store {
     }
 
     /// Copies the log into the database file on another connection, while
-    /// reads and commits go on, and calls `copied` when that has ended. If a
-    /// copy is already running, waits for that one, which can leave out the
-    /// last commits. `copied` is dropped if the copy panics.
-    pub fn copy_log(&self, copied: impl FnOnce() + Send + 'static) -> Result<()> {
+    /// reads and commits go on. When that has ended, calls `copied` with whether
+    /// almost nothing is left to copy. If a copy is already running, waits for
+    /// that one, which can leave out the last commits. `copied` is dropped if the
+    /// copy panics.
+    pub fn copy_log(&self, copied: impl FnOnce(bool) + Send + 'static) -> Result<()> {
         self.checkpointer()?.passive_then(copied);
         Ok(())
     }
@@ -1843,7 +1825,7 @@ impl Store {
     }
 
     /// Commits bulk transactions until the WAL has at least `pages`.
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn fill_wal_for_test(&mut self, pages: u32) -> Result<()> {
         let bytes = self.page_size * COMMIT_PAGES as u64 * 3 / 4;
         let full = wal_high_water_bytes(self.page_size, pages);
@@ -1874,22 +1856,24 @@ impl Store {
         frames: i32,
         f: impl FnOnce(&Database, &Catalog) -> Result<T>,
     ) -> Result<T> {
-        let limits = if frames == COMMIT_PAGES {
-            WalLimits::BULK
+        let checkpoint = if frames == COMMIT_PAGES {
+            BULK_CHECKPOINT_PAGES
         } else {
-            WalLimits::ORDINARY
+            CHECKPOINT_PAGES
         };
-        self.transact_limited(frames, limits, f)
+        self.transact_limited(frames, checkpoint, f)
     }
 
+    /// Asks for a passive checkpoint if the transaction leaves `checkpoint`
+    /// frames or more.
     fn transact_limited<T>(
         &mut self,
         frames: i32,
-        limits: WalLimits,
+        checkpoint: u32,
         f: impl FnOnce(&Database, &Catalog) -> Result<T>,
     ) -> Result<T> {
         self.ensure_writable_connection()?;
-        if self.wal_bytes()? >= wal_high_water_bytes(self.page_size, limits.high_water) {
+        if self.wal_bytes()? >= wal_high_water_bytes(self.page_size, HIGH_WATER_PAGES) {
             self.reset_wal()?;
         }
         probe::take_wal_frames();
@@ -1901,7 +1885,7 @@ impl Store {
         if matches!(result, Err(Error::WalBudgetExceeded)) {
             self.wal_budget_rollbacks += 1;
         }
-        if probe::take_wal_frames() >= limits.checkpoint {
+        if probe::take_wal_frames() >= checkpoint {
             self.checkpointer
                 .as_ref()
                 .expect("writer connection")
@@ -1990,9 +1974,6 @@ impl Drop for Store {
         self.idle_reader.take();
         self.idle_projections.take();
         self.readers.close();
-        if let Some(checkpointer) = &self.checkpointer {
-            checkpointer.close(&self.db, &self.path, &self.readers);
-        }
         #[cfg(feature = "test-support")]
         TEST_GATES.lock().unwrap().remove(&self.path);
     }
@@ -3315,15 +3296,34 @@ mod tests {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    fn filled(store: &Store, byte: u8) -> u32 {
-        store
-            .db
-            .query(
-                "SELECT count(*) FROM scattered WHERE substr(v, 3001) = CAST(char(?) AS BLOB)",
-                [byte],
-                |row| row.get(0),
-            )
-            .unwrap()[0]
+    fn filled(db: &Database, byte: u8) -> u32 {
+        db.query(
+            "SELECT count(*) FROM scattered WHERE substr(v, 3001) = CAST(char(?) AS BLOB)",
+            [byte],
+            |row| row.get(0),
+        )
+        .unwrap()[0]
+    }
+
+    /// Changes the rows in the pages of the database file that end with `byte`.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn lose_rows(path: &Path, page_size: u64, byte: u8, other: u8) {
+        use std::os::unix::fs::FileExt;
+
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        for page in 1..file.metadata().unwrap().len() / page_size {
+            // The last byte of a row is the last one of its page.
+            let at = (page + 1) * page_size - 1;
+            let mut last = [0];
+            file.read_exact_at(&mut last, at).unwrap();
+            if last == [byte] {
+                file.write_all_at(&[other], at).unwrap();
+            }
+        }
     }
 
     /// Opens the database file without its log.
@@ -3357,7 +3357,7 @@ mod tests {
         };
         // 800 rows need more than one portion of the log.
         refused(&mut || fill(&mut store, 1, 800, b'a'));
-        assert_eq!(filled(&store, b'a'), 0);
+        assert_eq!(filled(&store.db, b'a'), 0);
         fill(&mut store, 1, 800, b'a').unwrap();
         store.checkpointer().unwrap().backfill().unwrap();
         // 100 rows fit in one, but lie in more than 32 places of the store.
@@ -3366,12 +3366,13 @@ mod tests {
         })
         .unwrap();
         refused(&mut || store.checkpointer().unwrap().backfill());
-        drop(store);
-        let store = scattered(&path);
         store.checkpointer().unwrap().backfill().unwrap();
         drop(store);
         let store = without_log(&path);
-        assert_eq!([filled(&store, b'a'), filled(&store, b'b')], [700, 100]);
+        assert_eq!(
+            [filled(&store.db, b'a'), filled(&store.db, b'b')],
+            [700, 100]
+        );
     }
 
     /// SQLite's writes and syncs have to reach the coordination of all spaces.
@@ -3420,59 +3421,51 @@ mod tests {
     /// starts after the frames of the first.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
-    fn t_store_33_a_failed_copy_makes_the_space_copy_its_whole_log_again() {
-        use std::os::unix::fs::FileExt;
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("lost");
-        let mut store = scattered(&path);
-        fill(&mut store, 1, 100, b'a').unwrap();
-        let mut reader = store.reader().unwrap();
-        reader
-            .read(|snapshot| {
-                snapshot
-                    .db
-                    .query("SELECT count(*) FROM scattered", [], |_| Ok(()))?;
-                fill(&mut store, 2, 100, b'b')?;
-                // This copy ends at the snapshot, without a sync of the store.
-                store.checkpointer()?.backfill()
-            })
-            .unwrap();
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
-            .unwrap();
-        let mut page = vec![0; store.page_size as usize];
-        let mut lost = 0;
-        for number in 1..file.metadata().unwrap().len() / store.page_size {
-            let at = number * store.page_size;
-            file.read_exact_at(&mut page, at).unwrap();
-            // The last byte of a row is the last one of its page.
-            if page.last() == Some(&b'a') {
-                file.write_all_at(&vec![0; page.len()], at).unwrap();
-                lost += 1;
-            }
+    fn t_store_33_after_a_failed_copy_the_whole_log_counts_again() {
+        let mut failures = vec![probe::FullSyncFailure::Copy];
+        if cfg!(target_os = "linux") {
+            failures.push(probe::FullSyncFailure::Portion);
         }
-        // It left out the pages that the log holds again after the snapshot.
-        assert_eq!(lost, 50);
+        for failure in failures {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("lost");
+            let mut store = scattered(&path);
+            fill(&mut store, 1, 100, b'a').unwrap();
+            let mut before = store.reader().unwrap();
+            before
+                .read(|snapshot| {
+                    filled(snapshot.db, b'a');
+                    fill(&mut store, 2, 100, b'b')?;
+                    // This copy ends at the snapshot, without a sync of the store.
+                    store.checkpointer()?.backfill()
+                })
+                .unwrap();
+            lose_rows(&path, store.page_size, b'a', b'z');
+            let count = |reader: &mut Reader| {
+                let rows = |snapshot: &Snapshot<'_>| Ok(b"abz".map(|b| filled(snapshot.db, b)));
+                reader.read(rows).unwrap()
+            };
+            assert_eq!(count(&mut before), [0, 50, 50], "{failure:?}");
 
-        let copy = |store: &Store| store.checkpointer().unwrap().backfill();
-        probe::with_failed_fullfsync(probe::FullSyncFailure::Commit, || copy(&store)).unwrap_err();
-        for _ in 0..2 {
-            copy(&store).unwrap_err();
+            let copy = |store: &Store| store.checkpointer().unwrap().backfill();
+            let refused = probe::with_failed_fullfsync(failure, || copy(&store));
+            assert!(matches!(refused, Err(Error::Sqlite(_))), "{refused:?}");
+            assert_eq!(
+                count(&mut store.reader().unwrap()),
+                [50, 50, 0],
+                "{failure:?}"
+            );
+            fill(&mut store, 100, 100, b'c').unwrap();
+            // The reader still has the index of the log open.
+            copy(&store).unwrap();
+            drop((before, store));
+            let store = without_log(&path);
+            assert_eq!(
+                b"abc".map(|byte| filled(&store.db, byte)),
+                [50, 49, 1],
+                "{failure:?}"
+            );
         }
-        // Commits go on until the log is full.
-        fill(&mut store, 100, 100, b'c').unwrap();
-        drop(store);
-        let refused = Store::open_locked(&path, None, true).map(|_| ());
-        assert!(matches!(refused, Err(Error::ReadersOpen)), "{refused:?}");
-        drop(reader);
-        let store = scattered(&path);
-        copy(&store).unwrap();
-        drop(store);
-        let store = without_log(&path);
-        assert_eq!(b"abc".map(|byte| filled(&store, byte)), [50, 49, 1]);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -3716,17 +3709,6 @@ mod tests {
         store.park().unwrap();
     }
 
-    fn cross_high_water(store: &mut Store) {
-        for position in 1..=WAL_PAGE_BOUND {
-            assert!(!store.wal_at_high_water().unwrap());
-            write_position(store, position).unwrap();
-            if store.wal_at_high_water().unwrap() {
-                return;
-            }
-        }
-        panic!("WAL did not cross high water with readers holding snapshots");
-    }
-
     #[test]
     fn t_store_8_drains_readers_that_overlap_the_high_water_crossing() {
         let dir = tempfile::tempdir().unwrap();
@@ -3754,7 +3736,7 @@ mod tests {
             for _ in 0..2 {
                 ready.recv_timeout(Duration::from_secs(5)).unwrap();
             }
-            cross_high_water(&mut store);
+            store.fill_wal_for_test(HIGH_WATER_PAGES).unwrap();
             let before = store.wal_bytes().unwrap();
             write_position(&mut store, 9000).unwrap();
             assert!(store.wal_bytes().unwrap() < before);
@@ -3773,7 +3755,7 @@ mod tests {
         let mut stuck = store.reader().unwrap();
         stuck
             .read(|snapshot| {
-                cross_high_water(&mut store);
+                store.fill_wal_for_test(HIGH_WATER_PAGES)?;
                 let start = Instant::now();
                 let result = write_position(&mut store, 9000);
                 assert!(matches!(result, Err(Error::CheckpointBusy)), "{result:?}");
