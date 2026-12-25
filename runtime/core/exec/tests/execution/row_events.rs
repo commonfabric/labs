@@ -178,6 +178,49 @@ fn the_answer_of_once_has_the_labels_of_the_values_in_its_key() {
     }
 }
 
+/// The same outside a list, beside a value that reads nothing private.
+#[test]
+fn the_answer_of_one_call_has_the_labels_of_the_values_in_its_key() {
+    for key in ["s.prompt", "{ text: s.prompt }"] {
+        for shown in [
+            format!(r#"sent: once(send, {{ note: "x" }}, {key}).pending"#),
+            format!(
+                r#"[UI]: <p>{{once(send, {{ note: "x" }}, {key}).pending ? "yes" : "no"}}</p>"#
+            ),
+        ] {
+            let mut tasks = Tasks::new(&format!("{{ send, {shown} }}"));
+            let private = tasks.labels.intern(private()).unwrap();
+            let verified = verify_plan(&tasks.plan).unwrap();
+            let views: Vec<_> = tasks.plan.views.values().map(|view| view.query).collect();
+            let mut labels = vec![];
+            for query in views {
+                for parameter in &tasks.plan.queries[&query].parameters {
+                    let prompt = Datum::new(Value::Text("b".into()), private.clone());
+                    let parameters = &mut tasks.world.query_parameters;
+                    parameters.insert((query, parameter.id), prompt);
+                }
+                let alice = session(&tasks.labels, "alice", 1);
+                let identity = SpaceIdentity::new(&[8; 32]);
+                let (bindings, authority) = Default::default();
+                let evaluator = Evaluator::new(
+                    &verified,
+                    &tasks.world,
+                    &alice,
+                    &identity,
+                    &bindings,
+                    &authority,
+                );
+                let mut counts = EvalCounters::default();
+                let output = evaluator.query(query, &[], &mut tasks.labels, 1_000_000, &mut counts);
+                for row in output.unwrap().rows {
+                    labels.push(row.record.joined_label(&mut tasks.labels).unwrap());
+                }
+            }
+            assert!(labels.contains(&private), "{key} {shown}: {labels:?}");
+        }
+    }
+}
+
 /// The same holds for the run of an agent, which also starts with a new key.
 #[test]
 fn a_run_of_an_agent_has_the_labels_of_the_values_in_its_key() {
