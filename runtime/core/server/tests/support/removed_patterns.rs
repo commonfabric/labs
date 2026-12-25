@@ -41,7 +41,7 @@ const add = handler<{name:string},State>(({name},s)=>{s.entries.push({name});});
 const PAGE: &str = r#"
 const rename = handler<{title:string},State>(({title},s)=>{s.title=title;});
 export const Page = pattern((s:PatternState<State>)=>({
-    add:add(s),rename:rename(s),title:s.title,titles:s.entries.map(e=>({title:e.card?.title ?? "none"})),
+    add:add(s),rename:rename(s),title:s.title,titles:s.entries.map(e=>({title:e.card?.title ?? "no card"})),
     [UI]:<ul>{s.entries.map(e=><li>{e.name}{e.card ? <b>{e.card}</b> : null}</li>)}</ul>
 }));
 "#;

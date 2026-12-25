@@ -792,7 +792,7 @@ pub(super) fn mixed_labels(enabled: bool) {
                         },
                         |id| {
                             let (provider, value) = &projections[&id];
-                            Ok((provider, value))
+                            Ok(Some((*provider, value)))
                         },
                     );
                     let refuse = if line {
