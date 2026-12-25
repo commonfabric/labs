@@ -102,6 +102,54 @@ async fn a_counter_predicts_clicks_alongside_a_sorted_list() {
     check_counter(&source, true).await;
 }
 
+/// Bob adds a note while Alice closes the list, so his page still shows it as
+/// open. A page does not predict a row of a shared list. It gets the rows of the
+/// branch that the server runs.
+#[tokio::test]
+async fn a_page_shows_only_the_rows_of_the_branch_that_the_server_ran() {
+    let source = r#"
+import { handler, pattern, UI, type PatternState, type PerSpace, type Default } from "@commonfabric/pattern-language";
+interface State {
+  open: PerSpace<Default<boolean, true>>;
+  notes: PerSpace<Default<{ text: string }[], []>>;
+}
+const close = handler<void, State>((_, s) => { s.open = false; });
+const add = handler<void, State>((_, s) => {
+  if (s.open) {
+    s.notes.push({ text: "first" });
+    s.notes.push({ text: "second" });
+  } else {
+    s.notes.push({ text: "late" });
+  }
+});
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <em>{s.open ? "open" : "closed"}</em>
+    <button onClick={add(s)}>Add</button>
+    <button onClick={close(s)}>Close</button>
+    {s.notes.map((note) => <p>{note.text}</p>)}
+  </main>,
+}));"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    let added = app.submit(1, click("Add"));
+    assert_eq!(added.predicted.one("em").text, "open");
+    assert!(texts(&added.predicted, "p").is_empty());
+    app.fire(0, click("Close")).await;
+    assert_eq!(app.view(1).one("em").text, "closed");
+    let added = app.settle(added).await;
+    assert!(
+        matches!(added.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        added.outcome
+    );
+    for viewer in 0..2 {
+        assert_eq!(texts(app.view(viewer), "p"), ["late"]);
+        app.reload(viewer).await;
+        assert_eq!(texts(app.view(viewer), "p"), ["late"]);
+    }
+    app.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_session_condition_hides_a_child_that_the_server_composes() {
     let source = r#"
@@ -1413,6 +1461,106 @@ async fn a_new_session_takes_no_draft_from_a_tab_without_the_plan() {
     app.fire(0, edit("Bread")).await;
     app.reconnect_holding(0, vec![]).await;
     assert_eq!(app.view(0).one("span").text, "");
+    app.shutdown().await;
+}
+
+/// A list of people. `person` declares one, `added` is the person that a press
+/// adds, and `row` draws one.
+fn people(person: &str, added: &str, row: &str) -> String {
+    format!(
+        r#"import {{ handler, pattern, UI, type Default, type PatternState }} from "@commonfabric/pattern-language";
+interface Person {{ {person} }}
+interface State {{ people: Default<Person[], []> }}
+const add = handler<void, State>((_, s) => {{ s.people.push({{ {added} }}); }});
+export const People = pattern((s: PatternState<State>) => ({{
+  [UI]: <div>
+    <button type="button" onClick={{add(s)}}>Add</button>
+    {{s.people.map((person) => {row})}}
+  </div>
+}}));
+"#
+    )
+}
+
+/// Shows `first` and makes each of the `saves`, while one page is open and
+/// another one has no connection. Both must show `[after the save, after one
+/// more press]`.
+///
+/// A page keeps its rows and their positions while it has no connection
+/// (CLIENT-7). The changes since then belong to the version that runs now, so a
+/// page that shows another version gets the whole view (SERVER-18).
+async fn pages_show_saves(first: &str, before: &str, saves: &[(&str, [&str; 2])]) -> Harness {
+    let compiled = compile(first);
+    let lock = compiled.updated_lock.clone();
+    let app = Harness::install(compiled, &[1, 2]).await;
+    // The next save extends this one. The server starts again so that the
+    // views open after it.
+    let mut saved = socket::save_pattern(app.addr, installed::id(7), &lock, 1, first).await;
+    let mut app = app.restart(compile(first), &[1, 2]).await;
+    let added = app.fire(0, click("Add")).await;
+    assert!(matches!(added.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(1).one("div").text, before);
+
+    for (source, after) in saves {
+        let offline = app.go_offline().await;
+        let (revision, lock) = saved;
+        saved = socket::save_pattern(app.addr, installed::id(7), &lock, revision, source).await;
+        // The save ends the connection of an open page, which connects again.
+        app.ended(0).await;
+        app.reconnect(0).await;
+        assert_eq!(app.view(0).one("div").text, after[0]);
+        let added = app.fire(0, click("Add")).await;
+        assert!(matches!(added.outcome, Some(Outcome::Committed { .. })));
+        app.come_back(offline).await;
+        for index in 0..2 {
+            assert_eq!(app.view(index).one("div").text, after[1]);
+        }
+    }
+    app
+}
+
+#[tokio::test]
+async fn a_page_shows_a_new_field_that_was_saved_while_it_had_no_connection() {
+    let second = people(
+        "name: string; nick?: string",
+        "name: \"Grace\", nick: \"Amazing\"",
+        "<b>{person.nick ?? person.name}!</b>",
+    );
+    let app = pages_show_saves(
+        &people("name: string", "name: \"Ada\"", "<p>{person.name}</p>"),
+        "AddAda",
+        &[(&second, ["AddAda!", "AddAda!Amazing!"])],
+    )
+    .await;
+    app.shutdown().await;
+}
+
+// LIFE-17: the second save brings back the first version, whose plan the pages
+// still hold.
+#[tokio::test]
+async fn a_page_shows_an_exchange_and_its_return_that_were_saved_while_it_had_no_connection() {
+    let person = "name: string; town: string";
+    let first = people(
+        person,
+        "name: \"Ada\", town: \"London\"",
+        "<p>Name {person.name} town {person.town}.</p>",
+    );
+    let exchanged = people(
+        person,
+        "name: \"Grace\", town: \"New York\"",
+        "<p>Town {person.town} name {person.name}.</p>",
+    );
+    let turned = [
+        "AddTown London name Ada.",
+        "AddTown London name Ada.Town New York name Grace.",
+    ];
+    let both = "AddName Ada town London.Name Grace town New York.";
+    let all = format!("{both}Name Ada town London.");
+    let saves = [(exchanged.as_str(), turned), (first.as_str(), [both, &all])];
+    let mut app = pages_show_saves(&first, "AddName Ada town London.", &saves).await;
+    // A new page asks for the plan of the first version.
+    app.reload(0).await;
+    assert_eq!(app.view(0).one("div").text, all);
     app.shutdown().await;
 }
 
@@ -3795,10 +3943,24 @@ async fn subscribed_answer(
 // the page can ask again.
 #[tokio::test]
 async fn a_lost_answer_ends_the_wait_of_its_row() {
+    lost_answer("Notes", false).await;
+}
+
+// LIFE-98. The answer waits until the row's plan runs again.
+#[tokio::test]
+async fn a_lost_answer_waits_while_the_plan_of_its_row_is_refused() {
+    lost_answer("Remarks", true).await;
+}
+
+/// Loses the history of a request before its answer comes. A server that
+/// refuses the plan can take the answer first. `label` gives each plan a hash
+/// of its own.
+async fn lost_answer(label: &str, refused: bool) {
     use commonfabric_core_abi::Core;
     use commonfabric_core_ir::plan::{HandlerId, PlanHash};
     use commonfabric_core_server::{launch, protocol::ServerMessage};
     use commonfabric_core_store::{binding::Store, log::trim_batch_log};
+    use commonfabric_core_verify::REFUSED;
     use futures_util::SinkExt;
     use std::time::Duration;
     use tokio::{
@@ -3847,7 +4009,7 @@ async fn a_lost_answer_ends_the_wait_of_its_row() {
         )
         .replace(
             "<p>",
-            "<button onClick={note(s)}>Notes: {s.notes}</button>\n      <p>",
+            &format!("<button onClick={{note(s)}}>{label}: {{s.notes}}</button>\n      <p>"),
         );
     let compiled = compile(&source);
     let dir = tempfile::tempdir().unwrap();
@@ -3892,21 +4054,44 @@ async fn a_lost_answer_ends_the_wait_of_its_row() {
     while trim_batch_log(&mut store, head).unwrap() < head {}
     store.park().unwrap();
 
-    let (ready, started) = tokio::sync::oneshot::channel();
-    let options = launch::Options {
-        base: dir.path().to_owned(),
-        ..Default::default()
+    let serve = || async {
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let options = launch::Options {
+            base: dir.path().to_owned(),
+            ..Default::default()
+        };
+        let task = tokio::spawn(launch::serve(
+            dir.path().join("server.json"),
+            options,
+            Some(ready),
+        ));
+        (started.await.unwrap(), task)
     };
-    let task = tokio::spawn(launch::serve(
-        dir.path().join("server.json"),
-        options,
-        Some(ready),
-    ));
-    let ready = started.await.unwrap();
+    if refused {
+        REFUSED.lock().unwrap().insert(hash);
+        let (ready, task) = serve().await;
+        answer(asked(&service).await).await;
+        let stored = async {
+            let db = rusqlite::Connection::open(installed::path(dir.path(), 7)).unwrap();
+            let sql = "SELECT count(*) FROM outbox_responses";
+            while db.query_row(sql, [], |row| row.get::<_, u32>(0)).unwrap() == 0 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        timeout(LIMIT, stored).await.expect("a stored answer");
+        ready.stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        REFUSED.lock().unwrap().remove(&hash);
+    }
+    let (ready, task) = serve().await;
     let (mut browser, first) = socket::connect_view(ready.address, 7, hash, 1, false, ui).await;
-    assert!(has_text(&first.rows, "pending"));
-    answer(asked(&service).await).await;
-    shows(&mut browser, "Expired").await;
+    if !refused {
+        assert!(has_text(&first.rows, "pending"));
+        answer(asked(&service).await).await;
+    }
+    if !has_text(&first.rows, "Expired") {
+        shows(&mut browser, "Expired").await;
+    }
     let ask = click(&browser, 3, "entry#ask");
     browser.send(ask).await.unwrap();
     shows(&mut browser, "pending").await;
@@ -4620,5 +4805,42 @@ async fn a_returned_tab_value_preserves_newer_typing() {
     app.fire(0, click("Save")).await;
     app.fire(0, click("Start")).await;
     assert_eq!(app.view(0).one("cf-input").value, "Rolls");
+    app.shutdown().await;
+}
+
+/// A press can add rows to one list in several places. The answer brings all of
+/// them to each page at once.
+#[tokio::test]
+async fn a_press_adds_a_row_in_each_place_that_it_reaches() {
+    let source = r#"
+import { type Default, handler, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+interface Line { text: string; kind: Default<string, ""> }
+interface State { lines: Default<Line[], []> }
+const add = handler<void, State>((_, s) => {
+  const note = (text: string) => { s.lines.push({ text, kind: "note" }); };
+  const count = s.lines.length;
+  s.lines.push({ text: `first ${count}` });
+  if (count === 0) note("empty"); else s.lines.push({ text: `more ${count}` });
+  note("last");
+});
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <button onClick={add(s)}>Add</button>
+    {s.lines.map((line) => <p>{line.kind}:{line.text}</p>)}
+  </main>,
+}));"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    let first = [":first 0", "note:empty", "note:last"];
+    let second = [":first 3", ":more 3", "note:last"];
+    for shown in [first.to_vec(), [first, second].concat()] {
+        let answer = app.fire(0, click("Add")).await;
+        assert!(matches!(answer.outcome, Some(Outcome::Committed { .. })));
+        for viewer in 0..2 {
+            assert_eq!(texts(app.view(viewer), "p"), shown, "viewer {viewer}");
+        }
+    }
+    let shown = texts(app.view(0), "p");
+    app.reload(1).await;
+    assert_eq!(texts(app.view(1), "p"), shown);
     app.shutdown().await;
 }
