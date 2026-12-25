@@ -1158,6 +1158,16 @@ impl Read<'_> {
                 }
                 Ok(walk)
             })?;
+            if cursor::check_loads() {
+                eprintln!(
+                    "LOADS2 editor walk: live {}, walk {:?}, step {step}, only projected {}, denied {}, unavailable {:?}",
+                    mode == ProjectionMode::Live,
+                    walk.as_ref().err(),
+                    demand.projected_only,
+                    counters.clearance_denied,
+                    world.member_unavailable.len(),
+                );
+            }
             if matches!(walk, Err(Refusal::Refused))
                 && demand.projected_only
                 && counters.clearance_denied

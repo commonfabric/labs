@@ -797,26 +797,31 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         display: bool,
     ) -> HostResult<Result<(ExternalInstance, super::application::ProviderExpiry), UnavailableReason>>
     {
-        let refused = Ok(Err(UnavailableReason::Refused));
+        let refuse = |why: &str| {
+            if crate::exec_core::cursor::check_loads() {
+                eprintln!("LOADS2 editor page refuses an instance: {why}");
+            }
+            Ok(Err(UnavailableReason::Refused))
+        };
         let Some(peer) = self.peer.upgrade() else {
-            return refused;
+            return refuse("exit 1");
         };
         if !peer.active() || !peer.verified.covers(&self.space) {
-            return refused;
+            return refuse("exit 2");
         }
         if peer.verified.live(crate::lifecycle::now()).is_err() {
-            return refused;
+            return refuse("exit 3");
         }
         let Some(target) = external(handle)?
             .or_else(|| homes.external(peer.session.principal, Some(&peer.verified), handle))
         else {
-            return refused;
+            return refuse("exit 4");
         };
         if target.space == self.space || !peer.verified.covers(&target.space) {
-            return refused;
+            return refuse("exit 5");
         }
         let Some(directory) = self.directory.upgrade() else {
-            return refused;
+            return refuse("exit 6");
         };
         // Concurrent recipients share these source turns. A second reader
         // must wait until the first has returned its borrowed reservations.
@@ -837,7 +842,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             let path = vec![self.space];
             let Some(key) = super::remote::ImageKey::new(&peer, target, reader, interface, path)
             else {
-                return refused;
+                return refuse("exit 7");
             };
             let super::remote::RemoteLookup::Ready(image) =
                 reads.remote.read(directory.remote.as_ref(), &key)
@@ -849,7 +854,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             if image.hops >= super::wave::MAX_DERIVATION_HOPS
                 || image.sources.iter().any(|s| s.space_id == self.space)
             {
-                return refused;
+                return refuse("exit 8");
             }
             let LinkReads {
                 observed, remote, ..
@@ -878,7 +883,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             return Ok(Err(reads.absence(&directory, &target)));
         };
         let Some(remote) = turn.slot.live.as_ref() else {
-            return refused;
+            return refuse("exit 9");
         };
         // Both the primary projection and inherited owners can consult
         // another space. Return their exact observations to the reader.
@@ -942,6 +947,15 @@ impl crate::exec_core::DirectoryLinks for Destinations {
                 reads.busy.insert(space);
                 ready = false;
             }
+        }
+        if crate::exec_core::cursor::check_loads() {
+            eprintln!(
+                "LOADS2 editor page read an instance: value {}, error {}, ready {ready}, held {held}, busy {}, active {}",
+                matches!(result, Some(Ok(_))),
+                matches!(result, Some(Err(_))),
+                reads.busy.len(),
+                peer.active()
+            );
         }
         match result {
             Some(Ok(expiry)) if ready => Ok(Ok((target, expiry))),

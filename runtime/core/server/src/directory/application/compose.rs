@@ -263,6 +263,13 @@ impl Worker {
             Entry::Occupied(entry) => {
                 let first = entry.get();
                 if first.basis != observation.basis || !first.cut.same(&observation.cut) {
+                    if crate::exec_core::cursor::check_loads() {
+                        eprintln!(
+                            "LOADS2 another head: same generation and position {}, same head {}",
+                            first.basis == observation.basis,
+                            first.cut.same(&observation.cut)
+                        );
+                    }
                     self.disagree(provider, [&first.cut, &observation.cut]);
                     return None;
                 }
@@ -1019,7 +1026,13 @@ impl Live {
                 })
                 && (!reader.reads_space_members() || source.members.is_some())
             {
-                self.record_head(address.space, &head)?;
+                let seen = self.record_head(address.space, &head).is_some();
+                if crate::exec_core::cursor::check_loads() {
+                    eprintln!("LOADS2 kept instance: same head as before {seen}");
+                }
+                if !seen {
+                    return None;
+                }
                 if !peer.active() || peer.verified.live(now()).is_err() {
                     return None;
                 }
@@ -1118,7 +1131,11 @@ impl Live {
                     labels,
                 );
             }
-            let remote = self.acquire_source(address.space)?;
+            let remote = self.acquire_source(address.space);
+            if crate::exec_core::cursor::check_loads() && remote.is_none() {
+                eprintln!("LOADS2 no turn of the space");
+            }
+            let remote = remote?;
             let live = remote.slot.live.as_deref()?;
             let result = self.project_provider(
                 peer,
@@ -1131,7 +1148,14 @@ impl Live {
             );
             // Loading a cold relation can republish the same batch. Record
             // the resulting head while we still own the provider turn.
-            self.observe(address.space)?;
+            let value = matches!(result, Some(Ok(_)));
+            let seen = self.observe(address.space).is_some();
+            if crate::exec_core::cursor::check_loads() {
+                eprintln!("LOADS2 read an instance: value {value}, same head as before {seen}");
+            }
+            if !seen {
+                return None;
+            }
             result
         } else {
             let context = (labels, dependencies);

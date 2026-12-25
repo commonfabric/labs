@@ -588,7 +588,7 @@ impl Subscription {
                 dependencies.extend(root.ok().flatten().map(|root| *root.id.as_bytes()));
             }
             if check_loads() {
-                let short = |id: &[u8; 32]| hex::encode(&id[..4]);
+                let short = |id: &[u8; 32]| crate::auth::hex(&id[..4]);
                 let worker = &live.application;
                 let read: Vec<_> = worker
                     .observed
