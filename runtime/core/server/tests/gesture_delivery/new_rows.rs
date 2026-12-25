@@ -121,11 +121,16 @@ async fn a_held_press_reaches_no_row_in_another_place() {
         let add = format!(r#"if (s.open) put("mine"); else {late}; s.chosen = s.lines.at(-1);"#);
         // The list shows a new row only after the answer. The value of the tab
         // names it at once.
-        let source = lines("PerSpace", &add).replace(
-            "    {s.lines.map",
-            "    {s.chosen ? <button onClick={() => marked({ line: s.chosen })}>Chosen</button> : null}
+        let source = lines("PerSpace", &add)
+            .replace(
+                "  const marked = mark(s);",
+                "  const marked = mark(s);\n  const chosen = s.chosen;",
+            )
+            .replace(
+                "    {s.lines.map",
+                "    {chosen ? <button onClick={() => marked({ line: chosen })}>Chosen</button> : null}
     {s.lines.map",
-        );
+            );
         for button in ["Strike", "Chosen"] {
             for list in [List::Kept, List::Closed] {
                 for answered in [false, true] {
