@@ -1731,6 +1731,48 @@ mod tests {
         }
     }
 
+    /// CALL-8. The bytes of a value stay, also of one that names a row by the
+    /// waiting event that creates it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_event_gets_the_numbers_of_another_plan_for_its_arguments() {
+        use commonfabric_core_exec::client::Creation;
+        let label = commonfabric_core_kernel::LabelDictionary::new().public();
+        let waiting = AllocationCause {
+            event: vec![4],
+            creation: Creation {
+                site: SiteId([7; 32]),
+                ordinal: 1,
+                place: None,
+            },
+        };
+        let arguments = |numbers: [u32; 2]| {
+            let mut write = Writer::payload();
+            write.u32(2).unwrap();
+            write.u32(numbers[0]).unwrap();
+            write.byte(20).unwrap();
+            write.u32(9).unwrap();
+            cause(&mut write, &waiting).unwrap();
+            write.u32(numbers[1]).unwrap();
+            write.bytes(&[1, 1]).unwrap();
+            write.finish()
+        };
+        let sent = arguments([0, 1]);
+        let moved = |bytes: &[u8], slot: fn(u32) -> Option<u32>| {
+            Core::renumbered_arguments(bytes, &label, slot)
+        };
+        assert_eq!(moved(&sent, |n| Some(n + 1)), Some(arguments([1, 2])));
+        // One argument has no number in the other plan, or two have the same.
+        assert_eq!(moved(&sent, |n| (n == 0).then_some(0)), None);
+        assert_eq!(moved(&sent, |_| Some(0)), None);
+        // A message that ends too early or too late is no list of arguments.
+        assert_eq!(moved(&sent[..sent.len() - 1], Some), None);
+        assert_eq!(moved(&[&sent[..], &[0]].concat(), Some), None);
+        // The handler gets the row only once the other event has run.
+        let resolved = Core::resolved_arguments(&sent, &label, &NewRows::default());
+        assert!(resolved.is_none());
+    }
+
     #[test]
     fn outbound_provisional_owner_and_nested_reference_use_the_same_cause() {
         use commonfabric_core_exec::{Reference, RowKey, client::Creation};

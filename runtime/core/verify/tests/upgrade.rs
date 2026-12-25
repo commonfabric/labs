@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use UpgradeRejection::*;
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_verify::{
-    BOOTSTRAP_EXECUTION_PROFILE, InstalledPlan, upgrade::*, verify_plan,
+    BOOTSTRAP_EXECUTION_PROFILE, InstalledPlan, PlanRejection, upgrade::*, verify_plan,
 };
 
 const LINEAGE: LineageId = LineageId([1; 32]);
@@ -813,6 +813,122 @@ fn provider(args: &[(FieldId, FieldType)], result: TypeId) -> ExecutablePlan {
         },
     );
     p
+}
+
+fn texts(names: &[&str]) -> Vec<Text> {
+    names.iter().map(|&name| name.into()).collect()
+}
+
+/// A plan whose verb has these arguments. Only `amount` is optional.
+fn naming(names: &[&str]) -> ExecutablePlan {
+    let row = (0..).zip(names).map(|(id, &name)| {
+        let ty = FieldType {
+            optional: name == "amount",
+            ..field(INT)
+        };
+        (FieldId(id), ty)
+    });
+    let mut plan = provider(&row.collect::<Vec<_>>(), INT);
+    plan.interface.verb_arguments = [(VERB, texts(names))].into_iter().collect();
+    plan
+}
+
+/// The same rules hold for a verb that the plan exports and for one that it
+/// calls.
+#[test]
+fn a_plan_states_one_name_for_each_argument_of_a_verb() {
+    let interface = InterfaceId(14);
+    let calling = || {
+        let mut plan = naming(&["from", "to"]);
+        let verb = ContractVerb {
+            name: name("set"),
+            argument_row_type: TypeId(3),
+            result: INT,
+            caller_requirements: None,
+        };
+        let contract = MinimumInterface {
+            inputs: Default::default(),
+            outputs: Default::default(),
+            queries: Default::default(),
+            verbs: [(VERB, verb)].into(),
+            allow_skip: false,
+        };
+        plan.interface.requires = [(interface, contract)].into();
+        plan
+    };
+    let checked = |plan: ExecutablePlan| verify_plan(&plan).map(drop);
+    let exported = |verb: VerbId, names: &[&str]| {
+        let mut plan = naming(&["from", "to"]);
+        plan.interface.verb_arguments = [(verb, texts(names))].into_iter().collect();
+        checked(plan)
+    };
+    let called = |verb: VerbId, names: &[&str]| {
+        let mut plan = calling();
+        let verbs = [(verb, texts(names))].into_iter().collect();
+        plan.interface.member_arguments = [(interface, verbs)].into_iter().collect();
+        checked(plan)
+    };
+    type Check<'a> = &'a dyn Fn(VerbId, &[&str]) -> Result<(), PlanRejection>;
+    let checks: [Check<'_>; 2] = [&exported, &called];
+    for check in checks {
+        assert_eq!(check(VERB, &["from", "to"]), Ok(()));
+        let wrong: [&[&str]; 4] = [&[], &["from"], &["from", "from"], &["from", "to", "by"]];
+        for names in wrong {
+            let refused = Err(PlanRejection::InvalidBinding);
+            assert_eq!(check(VERB, names), refused, "{names:?}");
+        }
+        let unknown = VerbId(99);
+        assert_eq!(
+            check(unknown, &["from", "to"]),
+            Err(PlanRejection::UnknownVerb(unknown))
+        );
+    }
+    let mut empty = calling();
+    empty.interface.member_arguments = [(interface, Default::default())].into_iter().collect();
+    assert_eq!(checked(empty), Err(PlanRejection::InvalidBinding));
+    // The names stand for the numbers from zero.
+    let mut other = provider(&[(F, field(INT))], INT);
+    other.interface.verb_arguments = [(VERB, texts(&["from"]))].into_iter().collect();
+    assert_eq!(checked(other), Err(PlanRejection::InvalidBinding));
+}
+
+/// XSPACE-37, XSPACE-38. A connection that fits only by the numbers and types
+/// stays, and its calls do not go through.
+#[test]
+fn a_call_finds_the_arguments_of_its_verb_by_name() {
+    let caller = naming(&["from", "to"]);
+    let old = verify_plan(&caller).unwrap();
+    let sent = Arguments::exported(&caller, VERB).unwrap();
+    let cases: [(&[&str], [Option<u32>; 2], bool); 4] = [
+        (&["from", "to"], [Some(0), Some(1)], true),
+        (&["amount", "from", "to"], [Some(1), Some(2)], true),
+        (&["receiver", "sender"], [None, None], false),
+        (&["from", "receiver"], [Some(0), None], false),
+    ];
+    for (names, slots, fits) in cases {
+        let called = naming(names);
+        let next = verify_plan(&called).unwrap();
+        let received = Arguments::received(&called, HANDLER).unwrap();
+        let found = [0, 1].map(|id| Some(sent.slot(FieldId(id), &received)?.0));
+        assert_eq!(found, slots, "{names:?}");
+        assert_eq!(
+            accepts_arguments(&old, sent, &next, received),
+            fits,
+            "{names:?}"
+        );
+        assert!(keeps_arguments(&old, sent, &next, received), "{names:?}");
+    }
+
+    // A plan of an earlier compiler states no names, so the numbers decide.
+    let mut unnamed = naming(&["receiver", "sender"]);
+    unnamed.interface.verb_arguments = Default::default();
+    let next = verify_plan(&unnamed).unwrap();
+    let received = Arguments::received(&unnamed, HANDLER).unwrap();
+    assert_eq!(sent.slot(FieldId(1), &received), Some(FieldId(1)));
+    assert!(accepts_arguments(&old, sent, &next, received));
+    assert!(Arguments::received(&unnamed, HandlerId(99)).is_none());
+    let number = Arguments::unnamed(INT);
+    assert!(!accepts_arguments(&old, sent, &next, number));
 }
 
 #[test]

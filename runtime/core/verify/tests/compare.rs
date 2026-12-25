@@ -1528,6 +1528,17 @@ fn every_kind_of_change_is_listed_at_its_number() {
         assert_eq!(changes.len(), 1, "{changes:?}");
         assert_eq!((changes[0].0, changes[0].1), (Interface, part));
     }
+    // The same for a verb that the plan calls.
+    let [old, new] = ["from", "sender"].map(|name| {
+        let mut plan = plan();
+        let verbs = [(VERB, vec![name.into()])].into_iter().collect();
+        plan.interface.member_arguments = [(InterfaceId(14), verbs)].into_iter().collect();
+        plan
+    });
+    assert_eq!(
+        between(&old, &new),
+        [(Interface, "argument names", Some(6))]
+    );
     // Two fields of one type change places. A stored record has no names, so
     // the new code reads the first value as the second.
     let [old, new] = [["width", "height"], ["height", "width"]].map(|names| {
