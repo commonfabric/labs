@@ -8,34 +8,41 @@ use std::collections::BTreeSet;
 /// Style texts that passed the check. A paint checks each computed style
 /// again, and most texts are those of the paint before.
 #[derive(Default)]
-struct SafeStyles(BTreeSet<Box<str>>);
+struct SafeStyles {
+    texts: BTreeSet<Box<str>>,
+    /// The texts from before `texts` was last full. One that is still in use
+    /// moves to `texts`, so a page with more texts than one set holds does not
+    /// lose all of them at once.
+    before: BTreeSet<Box<str>>,
+}
 
 impl SafeStyles {
-    /// The largest number of texts, after which all are dropped.
+    /// The largest number of texts in one set.
     const TEXTS: usize = 512;
     /// The length in bytes over which a text is checked each time.
     const BYTES: usize = 512;
 
     /// Answers with the result of `check`, which has to depend on the text only.
     fn accepts(&mut self, text: &str, check: impl FnOnce(&str) -> bool) -> bool {
-        if self.0.contains(text) {
+        if self.texts.contains(text) {
             return true;
         }
-        if !check(text) {
+        let kept = self.before.take(text);
+        if kept.is_none() && !check(text) {
             return false;
         }
         if text.len() <= Self::BYTES {
-            if self.0.len() == Self::TEXTS {
-                self.0.clear();
+            if self.texts.len() == Self::TEXTS {
+                self.before = std::mem::take(&mut self.texts);
             }
-            self.0.insert(text.into());
+            self.texts.insert(kept.unwrap_or_else(|| text.into()));
         }
         true
     }
 }
 
 thread_local! {
-    static SAFE_STYLES: RefCell<SafeStyles> = const { RefCell::new(SafeStyles(BTreeSet::new())) };
+    static SAFE_STYLES: RefCell<SafeStyles> = RefCell::default();
 }
 
 fn safe_style(text: &str) -> bool {
@@ -263,12 +270,28 @@ mod tests {
         let mut safe = SafeStyles::default();
         let long = format!("width: {}px", "1".repeat(SafeStyles::BYTES));
         assert!(safe.accepts(&long, |_| true));
-        assert!(safe.0.is_empty());
-        for n in 0..=SafeStyles::TEXTS {
+        assert!(safe.texts.is_empty());
+        for n in 0..3 * SafeStyles::TEXTS {
             assert!(safe.accepts(&format!("width: {n}px"), |_| true));
         }
-        assert_eq!(safe.0.len(), 1);
+        assert_eq!(safe.texts.len(), SafeStyles::TEXTS);
+        assert_eq!(safe.before.len(), SafeStyles::TEXTS);
         assert!(!safe.accepts("width: 0px", |_| false));
+    }
+
+    #[test]
+    fn a_style_in_use_stays_accepted_when_a_set_is_full() {
+        let mut safe = SafeStyles::default();
+        let mut checks = 0;
+        for n in 0..3 * SafeStyles::TEXTS {
+            for text in ["color: red", &format!("width: {n}px")] {
+                assert!(safe.accepts(text, |text| {
+                    checks += usize::from(text == "color: red");
+                    true
+                }));
+            }
+        }
+        assert_eq!(checks, 1);
     }
 
     #[test]
