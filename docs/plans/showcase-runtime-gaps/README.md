@@ -24,7 +24,7 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 22 | An embedded view stays inside its own area | SHOW-39 | session of #10891 | | ☐ | | | ☐ | ☐ | open again: goes away when `{ref}` in JSX draws an instance in the same tree, which that session builds next. The confirmation of `25cb7e1188` was for a version that does not merge |
 | 4 | Shapes and colors in a drawing follow data |  | Showcase builder | `claude/showcase-drawing` | ✅ | #10995 | `1ce6a62552` | ✅ | ✅ | merged as `e12c58f59d` (head `a7ddd3ce00`, `main` taken in twice without a conflict); the Two Sleeves chart has 23% of the elements and is not slower |
 | 5 | Turn, move and scale |  | Showcase builder | `claude/showcase-transform` | ✅ | #11167 | `312737a7ab` | ✅ | ☐ | confirmed. `main` is merged without a conflict, and CI runs again before the merge. A message that a pattern can cover is item 50. The crank with one drawing follows |
-| 6 | An event arrow can use what the event sends |  | Showcase builder | `claude/showcase-event-arrow` | ✅ | #11259 | `767a8c1508` | ✅ | ☐ | confirmed at `ffffd9a0c0`. Since then: the sentence of CLIENT-30 is out, LANG-122 names the line of the control, the wrong advice is out, and `main` is merged. CI runs. Merges after item 5 |
+| 6 | An event arrow can use what the event sends |  | Showcase builder | `claude/showcase-event-arrow` | ✅ | #11259 | `767a8c1508` | ✅ | ☐ | confirmed. The merge was read against the confirmed commit, so no new build is needed. Merges after item 5 when CI is green |
 | 7 | Where a press or a drop happened |  | Showcase builder | `claude/showcase-event-place` | ☐ | #11291 | | ☐ | ☐ | building: every point of the Confirm list passes in Chrome at `f2838fdbc5`; nine review comments answered, CI runs at `5c7f1853ff` |
 | 33 | A drop says which row was dropped, and where |  | Showcase builder | `claude/showcase-drop-row` | ☐ | #11300 | | ☐ | ☐ | building: every point of the Confirm list passes in Chrome at `f2838fdbc5`, with Line 4 on one zone; nine review comments answered, CI runs at `42e07a76bb` |
 | – | A message field has a name for a screen reader | SHOW-52 | Showcase builder | `claude/message-field-name` | ✅ | #11302 | `ff47c6680d` | ✅ | ✅ | merged as `ecdc203f2a` |
@@ -39,35 +39,40 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 32 | A page that got too large says so, and can be repaired | SIDE-167 | fix session "pages" | | ☐ | | | ☐ | ☐ | not for the builder; that session takes it after its current repair |
 | 34 | The shell does not write the address before the content |  | Showcase confirmer | `claude/late-address-write` | ✅ | #11345 | `2725777401` | ☐ | ✅ | merged as `766ee39e15`; saves about 20 ms; reload, back and forward still to be tried in Chrome |
 | 35 | Socket, key storage and worker start at once |  | session of labs#11134 |  | ✅ | #11369 |  | ☐ | ✅ | merged; first content 16 to 54 ms earlier in the median |
-| 36 | Old history is trimmed after the answer |  | Showcase builder | `claude/showcase-trim-later` | ✅ | #11330 | `6c9b0f5bbd` | ☐ | ☐ | handed over: CI is green, and a test counts 0 and 0 for a session press and 1 and 1 for a storing one. On a page that reads no other instance the queue stores the outcome of each event, so a session press makes 1 and 1 there, as without old history |
+| 36 | Old history is trimmed after the answer |  | Showcase builder | `claude/showcase-trim-later` | ✅ | #11330 | `6c9b0f5bbd` | ☐ | ☐ | handed over: CI is green. The confirmer accepts both differences: the steps of a trim stay separate transactions, and the session press on the other route is item 66. Being built and timed |
 | 37 | A plan from an older compiler is compiled again |  | session "updates-server-recompile" | | ☐ | | | ☐ | ☐ | after #11237; the owner first counts which compiler changes save work |
 | 38 | The rows of a short list go to the page |  | session "incremental-views" |  | ☐ |  |  | ☐ | ☐ | step 1 of the plan in #11304. A trial for patterns without confidential fields is dropped: the same bytes, rows and times on three showcases, and two of the benchmark's pages broke. The others wait for the ruling of REPLICA-10 |
 | 39 | A verb that a parent passes in can be predicted |  |  | | ☐ | | | ☐ | ☐ | not started; part of step 2 of #11304 |
 | 40 | The first view is drawn from the server's list of changes |  | Showcase confirmer | `claude/first-view-drawn-at-once` | ☐ | #11361 |  | ☐ | ☐ | CI green; reviewed; opened again, the content of four showcases shows after 144 to 330 ms instead of 234 to 561, with a third to a half more bytes; one complete run is left |
-| 41 | The first message is smaller |  | Showcase confirmer | `claude/keep-plans` | ☐ | #11373 |  | ☐ | ☐ | CI green, reviewed; three small changes, then it merges after #11361; the browser keeps plans, which are 71% of the largest first message |
-| 42 | Unchanged views and parts are not computed again |  | Showcase confirmer (opening), session "rules-and-time" (rest) |  | ☐ |  |  | ☐ | ☐ | an opening with unchanged data reuses the finished view: designed, and being measured before it is built; saves 38 to 133 ms on three showcases |
+| 41 | The first message is smaller |  | Showcase confirmer | `claude/keep-plans` | ☐ | #11373 |  | ☐ | ☐ | a draft; kept plans now arrive in time: the first message of Topics falls from 134 to 87 KB; merges after #11361 |
+| 42 | Unchanged views and parts are not computed again |  | Showcase confirmer (opening), session "rules-and-time" (rest) | `claude/fewer-own-writes` | ☐ | #11391 |  | ☐ | ☐ | step 1, an opening writes nothing of its own: #11391, CI green, reviewed; opening an unchanged space makes 2 transactions instead of 4. Step 2, reusing a finished view, waits for the review of what a press reads |
 | 43 | A finished view is checked once |  |  | | ☐ | | | ☐ | ☐ | not started; CFC code |
-| 44 | A first opening does not open spaces one after another |  | Showcase confirmer | `claude/open-spaces-together` | ☐ | #11366 |  | ☐ | ☐ | CI green; 21 paired rounds: a page with 24 spaces completes after 3.8 s instead of 4.5 s, and presses during the opening are not slower; last review |
+| 44 | A first opening does not open spaces one after another |  | Showcase confirmer | `claude/open-spaces-together` | ☐ | #11366 |  | ☐ | ☐ | CI green; at `604ca2dfd4` the pages of other spaces are found with one query, because the first version read twice the rows on a page with 20 spaces; merges after five open changes to the same code |
 | 45 | The shell asks once for what it needs after the content |  |  | | ☐ | | | ☐ | ☐ | not started |
 | 46 | A handler bound directly to `oncf-selection-change` gets the selection, or is refused |  | Showcase builder | | ☐ | | | ☐ | ☐ | not started; tried in Chrome: every selection is refused; after the current list |
 | 47 | A child may read a field that only one handler writes |  | Showcase builder | | ☐ | | | ☐ | ☐ | not started; specified below; after the current list |
 | 48 | A child with a handler may take an object written in place |  | Showcase builder | | ☐ | | | ☐ | ☐ | not started; specified below; after item 47 |
-| 49 | The evaluator spends less on labels and memory |  | Showcase confirmer | `claude/evaluator-label-joins` | ☐ | #11363 |  | ☐ | ☐ | a draft; the server executes 2% and 4% fewer instructions for a press on two large pages; decided after item 62 |
+| 49 | The evaluator spends less on labels and memory |  | Showcase confirmer | `claude/evaluator-label-joins` | ☐ | #11363 |  | ☐ | ☐ | the draft #11363 is taken over by item 63 and then closed |
 | 50 | A pattern cannot cover the message of its own refused press | | | | ☐ | | | ☐ | ☐ | not started; small, in `lib-shell` |
 | 51 | A value from a row does not get the authorship of the person who presses | | | | ☐ | | | ☐ | ☐ | not started; security; built by the plan for the runtime's layers, see below |
-| 52 | The answer to a press does not wait for the pages of others | | Showcase confirmer | `claude/answer-before-others` | ☐ | #11370 | | ☐ | ☐ | building: a draft; latency with several people |
+| 52 | The answer to a press does not wait for the pages of others |  | Showcase confirmer | `claude/answer-before-others` | ☐ | #11370 |  | ☐ | ☐ | one joint run of every Rust test is left (#11394); with ten visitors a vote is answered after 48 ms instead of 132 |
 | 53 | A visitor who may not create spaces can sign in, or learns why not | | | | ☐ | | | ☐ | ☐ | not started |
 | 54 | The compiler refuses an element that no renderer has | | | | ☐ | | | ☐ | ☐ | not started; `cf-link-preview` is one, so the Remove button of Bookmarks cannot be reached with the mouse |
 | 55 | A page asks again when the server was too busy for its first view | | Showcase confirmer | `claude/busy-first-view` | ✅ | #11376 | `f471e5ced9` | ✅ | ✅ | merged as `038fd5155b`; the page stayed empty until a reload |
 | 56 | A page that opens slowly says that it is loading |  | Showcase confirmer | `claude/page-loading-sign` | ✅ | #11377 |  | ☐ | ✅ | merged as `eef11f290f`; still to be seen in Chrome |
-| 57 | A press leaves before the page is computed again | | Showcase confirmer | `claude/press-without-redraw` | ☐ | #11384 | | ☐ | ☐ | CI green, reviewed; saves about 25 ms per press on large pages; the paired figures are left |
-| 58 | An answer does not send unchanged parts again | | Showcase confirmer | `claude/shell-reuses-unchanged-parts` | ☐ | #11385 | | ☐ | ☐ | a draft; a press on the page with the most parts receives 44 KB instead of 342 |
-| 59 | A page whose first connection breaks connects again | | Showcase confirmer | `claude/empty-page-reconnects` | ✅ | #11379 | | ☐ | ☐ | merged, joined with item 35 |
-| 60 | An answer draws only the parts that changed | | Showcase confirmer | `claude/repaint-changed-parts` | ☐ | #11389 | | ☐ | ☐ | a draft; with twelve parts, a change of one computes two queries |
-| 61 | A style text is checked once | | Showcase confirmer | `claude/cheaper-style-check` | ☐ | #11387 | | ☐ | ☐ | CI green, reviewed; the check was 19 of 48 ms of painting per press on a large page; the paired figures are left |
-| 62 | An arm of a condition takes only the values that it uses | | Showcase confirmer | `claude/pass-only-used-values` | ☐ | #11388 | | ☐ | ☐ | a draft; copying values into arms was 29% of the evaluator's time on a large page; merges alone, after the open compiler changes |
+| 57 | A press leaves before the page is computed again |  | Showcase confirmer | `claude/press-without-redraw` | ☐ | #11384 |  | ☐ | ☐ | CI green, reviewed; one joint run of every Rust test with items 60 and 61 is left (#11392) |
+| 58 | An answer does not send unchanged parts again |  | Showcase confirmer | `claude/shell-reuses-unchanged-parts` | ✅ | #11385 |  | ☐ | ✅ | merged as `0a67dce3e0`; a press on the page with the most parts receives 44 KB instead of 342 |
+| 59 | A page whose first connection breaks connects again |  | Showcase confirmer | `claude/empty-page-reconnects` | ✅ | #11379 |  | ☐ | ✅ | merged, joined with item 35 |
+| 60 | An answer draws only the parts that changed |  | Showcase confirmer | `claude/repaint-changed-parts` | ☐ | #11389 |  | ☐ | ☐ | as item 57; the tests of nested parts are added |
+| 61 | A style text is checked once |  | Showcase confirmer | `claude/cheaper-style-check` | ☐ | #11387 |  | ☐ | ☐ | as item 57; the check was 19 of 48 ms of painting per press on a large page |
+| 62 | An arm of a condition takes only the values that it uses |  | Showcase confirmer | `claude/pass-only-used-values` | ☐ | #11388 |  | ☐ | ☐ | CI green; a press on a large page executes 1,071 instead of 1,164 million instructions; merges alone, after the open compiler changes |
+| 63 | The evaluator needs fewer instructions for a step | | Showcase confirmer | `claude/evaluator-steps` | ☐ | | | ☐ | ☐ | building; the same values, labels, fuel and faults |
+| 64 | An equal call of a pure function is not computed twice | | Showcase confirmer | `claude/keep-pure-calls` | ☐ | | | ☐ | ☐ | building; on one large page 56% of the work of a paint repeats a call with equal arguments |
+| 65 | A parked space wakes without decoding every stored plan | SIDE-401 | Showcase confirmer | `claude/waking-cost` | ☐ | | | ☐ | ☐ | building; most of the first opening after a server start is this work. SIDE-398, a test limit, goes first |
+| 66 | A press that stores nothing writes nothing, on every route | | | | ☐ | | | ☐ | ☐ | not started; on a page that reads no other instance, the queue stores the outcome of a press that changes only a session value |
+| 67 | A press that changes nothing on another page does not compute that page | SIDE-281 | | | ☐ | | | ☐ | ☐ | not started; the benchmark for it is #11399: with ten visitors the server spends 56 ms instead of 17 on such a press |
 
-Items 34 to 45 make pages open within 300 ms and presses show at once. Their measurements, causes and specs are in
+Items 34 to 45, 52, 57 to 62 and 63 to 67 make pages open within 300 ms and presses show at once. Their measurements, causes and specs are in
 [latency.md](latency.md).
 
 ### Items that already have an owner
@@ -1110,3 +1115,52 @@ values that it uses, as in a view function.
 **Done when** the server executes clearly fewer instructions for a press on a
 page whose view calls functions with conditions, and the results and their
 labels are the same.
+
+### 63. The evaluator needs fewer instructions for a step
+
+**Fault.** The evaluator of the server and the browser executes about 680 machine instructions for each unit of fuel. About 20% go
+into joining labels that are equal or cannot change, and about 20% into allocating and freeing small pieces of memory.
+**Build.** Keep used vectors, share the results of common constants, do not copy the path of a frame for each arm, and skip a join
+only where the kernel's rules say that it returns the same label. A join of a label with itself drops evidence that is bound to a
+value, so equal labels alone are not enough.
+**Confirm.** The same values, labels, fuel, bounds and faults in every test. The number of instructions for a press on two large
+pages, before and after.
+
+### 64. An equal call of a pure function is not computed twice
+
+**Fault.** On one large page, 56% of the work of a paint is a call whose arguments are equal to those of an earlier call of the same
+paint.
+**Build.** Within one paint on the server, keep the result of a call that reads nothing, writes nothing and has no mutable argument,
+with its labels, its fuel and what it observed. A later equal call takes it and is charged the same fuel. If it is not certain that
+the result would be the same, the call is computed.
+**Confirm.** A mode for tests computes each kept call again and compares everything. The instructions for a press on the same two
+pages.
+
+### 65. A parked space wakes without decoding every stored plan
+
+**Fault.** The first opening after a start of the server, or after 30 s without a visitor, opens the space again. For a large space
+that is 442 million instructions, and 60% of them decode and check plans. A third of the whole goes into learning which plan belongs
+to which pattern, for which each stored plan is decoded.
+**Build.** Store that fact in a column beside the plan. An older server still opens the file, and a plan that it adds without the
+column is decoded once. What a plan may do is still decided from the plan.
+**Confirm.** Opening a space with 17 plans decodes only the plans that it uses. The first opening of every page of the benchmark
+after a start of the server, before and after.
+
+### 66. A press that stores nothing writes nothing, on every route
+
+**Fault.** On a page that reads no other instance, events go through the queue. It stores the outcome of each event, so a press that
+changes only a session value makes one transaction and one sync. On a page that reads another instance the same press makes none.
+**Build.** First find out who needs the stored outcome of such a press: a page that connects again asks whether its press arrived. If
+the session is gone after a restart, its value is gone too, and the outcome says nothing useful.
+**Confirm.** 0 transactions and 0 syncs on both routes. A press whose answer is lost is still not carried out twice in the same
+session.
+
+### 67. A press that changes nothing on another page does not compute that page
+
+**Fault.** Ten people have a page open that shows 20 of 2,000 rows. One of them presses a button that changes only a count of their
+own. The server computes the pages of the ten others again and finds that nothing changed. The press costs the server 56 ms instead
+of 17 (labs#11399, on a busy Mac).
+**Build.** Before a page is computed again, compare what changed with what the page read. A value that belongs to one person or one
+session can change only that person's pages.
+**Confirm.** With ten visitors, "Count for me" costs the server as much as without them. A change that the others do see still
+reaches them.
