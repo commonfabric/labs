@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Runs browser tests with the page of one commit and the server of another, in
 # both directions: cross.sh NEW OLD FILE… (from the repository's root). With
-# REPEAT=n, each file runs n times, and also with page and server of NEW.
+# REPEAT=n, each file runs n times, and also with page and server of NEW. PAIRS
+# names the pairs to run instead, each as PAGE/SERVER, such as "new/new new/old".
 set -uo pipefail
 new=$1 old=$2
 shift 2
@@ -29,9 +30,10 @@ try() { # PAGE SERVER FILE
 }
 for file in "$@"; do
   for ((n = 0; n < ${REPEAT:-1}; n++)); do
-    try "$old" "$new" "$file"
-    try "$new" "$old" "$file"
-    if [ -n "${REPEAT:-}" ]; then try "$new" "$new" "$file"; fi
+    for pair in ${PAIRS:-old/new new/old ${REPEAT:+new/new}}; do
+      page=${pair%/*} server=${pair#*/}
+      try "${!page}" "${!server}" "$file"
+    done
   done
 done
 exit "$code"
