@@ -3773,7 +3773,7 @@ export const Page = pattern((s:PatternState<State>)=>({
 }
 
 // CONN-5. Tabs of one person share what the server computes. A tab that cannot
-// show the reason of a list is ended, whichever tab the server serves first.
+// show the reason of a list never receives it, whichever tab is served first.
 #[tokio::test]
 async fn a_tab_that_cannot_show_a_reason_receives_none() {
     let dir = tempfile::tempdir().unwrap();
@@ -3808,13 +3808,23 @@ export const Page = pattern((s:PatternState<State>)=>({
     let reply = call_verb(&server, dir.path(), target, "lower", argument, [9; 32]).await;
     assert_eq!(reply["status"], "committed", "{reply}");
     for (tab, older) in &mut tabs {
-        until(tab, |frame, ended| {
-            let changed = !frame.deltas.is_empty();
-            assert!(!(changed && *older), "{frame:?}");
-            assert!(ended == 0 || *older);
-            changed || ended > 0
-        })
-        .await;
+        if !*older {
+            until(tab, |frame, ended| {
+                assert_eq!(ended, 0);
+                !frame.deltas.is_empty()
+            })
+            .await;
+            continue;
+        }
+        // Its session ends, and the view is refused when its client returns.
+        loop {
+            let bytes = receive(tab).await;
+            if let Some(Control::Closing { .. }) = Control::decode(&bytes) {
+                break;
+            }
+            let (frame, _) = FrameMessage::decode_batch(&bytes).unwrap();
+            assert!(frame.deltas.is_empty(), "{frame:?}");
+        }
     }
     server.stop().await;
 }
