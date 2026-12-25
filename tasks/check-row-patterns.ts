@@ -1,9 +1,10 @@
 /**
  * Checks category boundaries and compiles entries and scenarios with Rust.
  * The compiler checks flows and verifies every plan with its imports
- * before publishing the manifest.
+ * before publishing the manifest. `--out DIR` keeps the compiled plans.
  */
 
+import { parseArgs } from "@std/cli/parse-args";
 import { exists } from "@std/fs/exists";
 import { join, resolve } from "@std/path";
 import * as posix from "@std/path/posix";
@@ -166,22 +167,30 @@ export async function rowEntries(
   return { entries, tests };
 }
 
-/** Compiles every entry and scenario, and returns the entries. */
-export async function checkRowPatterns(root = REPO_ROOT): Promise<string[]> {
+/**
+ * Compiles every entry and scenario, and returns the entries. `keep` is a
+ * directory for the compiled plans, with one directory for each entry. Without
+ * it, they are deleted.
+ */
+export async function checkRowPatterns(
+  root = REPO_ROOT,
+  keep?: string,
+): Promise<string[]> {
   const { entries, tests } = await rowEntries(root);
   const compiler = await compilerPath();
   const temp = await Deno.makeTempDir({ prefix: "row-patterns-" });
+  const plans = keep ?? temp;
   try {
     for (const { file, args, lock } of entries) {
-      const out = join(temp, file);
+      const out = join(plans, file);
       const check = lock === undefined ? [] : ["--check-lock", lock];
       await compile(compiler, file, [...args, "--out-dir", out, ...check]);
       const manifest: { links: unknown[] } = JSON.parse(
         await Deno.readTextFile(join(out, "manifest.json")),
       );
-      const plans = manifest.links.length + 1;
+      const count = manifest.links.length + 1;
       console.log(
-        `Verified ${file} (${plans} ${plans === 1 ? "plan" : "plans"})`,
+        `Verified ${file} (${count} ${count === 1 ? "plan" : "plans"})`,
       );
     }
     if (tests.length) {
@@ -195,6 +204,10 @@ export async function checkRowPatterns(root = REPO_ROOT): Promise<string[]> {
 }
 
 if (import.meta.main) {
-  const entries = await checkRowPatterns();
+  const { out } = parseArgs(Deno.args, { string: ["out"] });
+  const entries = await checkRowPatterns(
+    REPO_ROOT,
+    out === undefined ? undefined : resolve(out),
+  );
   console.log(`Checked ${entries.length} compiled-row entries.`);
 }

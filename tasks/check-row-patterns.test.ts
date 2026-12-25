@@ -103,6 +103,11 @@ describe("check-row-patterns", () => {
         `,
         );
         expect(await checkRowPatterns(root)).toEqual([entry]);
+        const out = join(root, "out");
+        expect(await checkRowPatterns(root, out)).toEqual([entry]);
+        const manifest = join(out, entry, "manifest.json");
+        expect(JSON.parse(await Deno.readTextFile(manifest)).root.plan)
+          .toBe("root.plan");
       } finally {
         await Deno.remove(root, { recursive: true });
       }

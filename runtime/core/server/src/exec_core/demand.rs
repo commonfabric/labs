@@ -168,6 +168,51 @@ pub(crate) fn passes_collection<'a>(
     passes
 }
 
+/// Why the server computes every view of a page, so that the browser gets
+/// finished views and not the rows that they read.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Finished {
+    /// A reviewed control needs confirmed view labels and provenance for its
+    /// disclosure set, even on a locally editable root.
+    ReviewedWriter,
+    /// The server has to compose the patterns that the page embeds.
+    Parts,
+    /// The instance was not created as the root of its space.
+    NotRoot,
+    /// A field has a scope of its own within a shared row, or a value that each
+    /// person has declares its readers.
+    Private,
+    /// The page has a link, a title or an image, and the kernel checks where
+    /// its address leads.
+    Destination,
+    /// The page requires or provides text that several people edit.
+    TextContract,
+}
+
+/// Lists the reasons that apply to a page of `plan`.
+pub(super) fn finished(
+    plan: &ExecutablePlan,
+    project_children: bool,
+    directory: bool,
+) -> impl Iterator<Item = Finished> {
+    [
+        (
+            Finished::ReviewedWriter,
+            !plan.interface.reviewed_writers.is_empty(),
+        ),
+        (Finished::Parts, project_children),
+        (Finished::NotRoot, directory),
+        (Finished::Private, columns::private(plan)),
+        (Finished::Destination, checked_destinations(plan)),
+        (
+            Finished::TextContract,
+            !plan.interface.text_contracts.is_empty(),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(reason, applies)| applies.then_some(reason))
+}
+
 /// The directory resolves membership, checked destinations and the endpoints of
 /// captured verbs in the mounted plan's own namespace.
 pub(crate) fn needs_mounted_window(child: &ExecutablePlan) -> bool {
@@ -619,14 +664,7 @@ impl Demand {
                         .map(|hash| assets.entries[hash].installed.verified().executable()),
                 ),
             );
-        // A reviewed control needs confirmed view labels and provenance
-        // for its disclosure set, even on a locally editable root.
-        let projected_only = !plan.interface.reviewed_writers.is_empty()
-            || project_children
-            || directory
-            || columns::private(plan)
-            || checked_destinations(plan)
-            || !plan.interface.text_contracts.is_empty();
+        let projected_only = finished(plan, project_children, directory).next().is_some();
         if projected_only {
             // A local singleton can contain the source of a withheld URL.
             // Deliver only the checked outputs for every view of this plan.
