@@ -68,6 +68,12 @@ const refuse = () => {
 };
 
 export const sent: EditorRequest[] = [];
+
+/** Whether the page has a connection that takes messages. */
+export const connection = { open: true };
+
+/** Text that the host shows after the page has removed the editor. */
+export const unsaved: string[] = [];
 export const edits: TextEdit[] = [];
 
 /** Changes that the editor has taken, whether or not it shows them. */
@@ -93,18 +99,28 @@ export const editor = new CollaborativeEditor(element, {
     tick: refuse,
     unsubscribe: refuse,
   },
-  send: (message) => !!sent.push(message),
+  send: (message) => connection.open && !!sent.push(message),
+  unsaved: (notice) => unsaved.push(notice.textContent ?? ""),
   submit: (edit) => "event" + edits.push(edit),
 });
 
-/** Hands an edit of another person to the editor, as the host's queue does. */
-export function insert(version: number, from: number, text: string) {
+/**
+ * Hands an edit to the editor, as the host's queue does. It belongs to another
+ * person, unless `own` names the event of this one.
+ */
+export function insert(
+  version: number,
+  from: number,
+  text: string,
+  own?: string,
+) {
   editor.receive({
     kind: "edit",
     ...address,
     version: BigInt(version),
+    clientEventId: own,
     changes: [{ from, to: from, insert: text }],
-  }).then(() => taken.push(text));
+  }).then(() => taken.push(text), (error) => taken.push(String(error)));
 }
 
 /** Sends the events of a composition that shows `texts` one after the other. */

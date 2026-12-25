@@ -229,4 +229,124 @@ describe("collaborative-composition", { ignore: unitOnly }, () => {
       await reached(page, 261);
       expect((await state(page)).value).toBe("-".repeat(257) + "Bring cups an");
     }));
+
+  it("ends a composition when the changes that wait hold too much text", () =>
+    withEditor(async (page) => {
+      await page.evaluate(() => {
+        fixture.compose(" an");
+        fixture.insert(5, 0, "-".repeat(2 ** 20));
+      });
+      expect((await state(page)).value).toBe("Bring cups an");
+      await page.evaluate(() => fixture.insert(6, 0, "-"));
+      await reached(page, 6);
+      expect((await state(page)).edits).toHaveLength(1);
+    }));
+
+  it("lets new highlights replace the ones that wait, without ending a composition", () =>
+    withEditor(async (page) => {
+      await page.evaluate(() => {
+        fixture.compose(" an");
+        fixture.insert(5, 0, "Please. ");
+        for (let i = 0; i < 300; i++) {
+          fixture.property("highlights", [
+            { range: { from: i < 299 ? 0 : 8, to: 13 }, active: true },
+          ]);
+        }
+        fixture.insert(6, 0, "Hi! ");
+      });
+      expect((await state(page)).value).toBe("Bring cups an");
+      await page.evaluate(() =>
+        fixture.input().dispatchEvent(new CompositionEvent("compositionend"))
+      );
+      await reached(page, 6);
+      expect(await page.locator("mark").allTextContents()).toEqual(["Bring"]);
+    }));
+
+  it("keeps the changes that wait when the editor reaches the limit", () =>
+    withEditor(async (page) => {
+      await page.evaluate(() => {
+        fixture.compose(" an");
+        fixture.insert(5, 0, "Please. ");
+        fixture.insert(6, 0, "Hi! ");
+        fixture.editor.close("limit");
+      });
+      expect((await state(page)).value).toBe("Hi! Please. Bring cups");
+      expect(await page.getByRole("alert").locator("p").textContent())
+        .toBe(" an");
+    }));
+
+  it("asks for the saved text again when a refusal is applied without a connection", () =>
+    withEditor(async (page) => {
+      await page.keyboard.type("!");
+      const actions = await page.evaluate(() => {
+        fixture.compose(" an");
+        fixture.editor.settle({
+          kind: "refused",
+          clientEventId: "event1",
+          reason: { class: "policy" },
+          generation: 0n,
+        });
+        fixture.connection.open = false;
+        fixture.input().dispatchEvent(new CompositionEvent("compositionend"));
+        return Promise.resolve().then(() => {
+          fixture.connection.open = true;
+          const before = fixture.sent.length;
+          fixture.editor.connect(fixture.address);
+          return fixture.sent.slice(before).map((m) => m.action);
+        });
+      });
+      expect(actions).toEqual(["snapshot", "join"]);
+    }));
+
+  it("takes the confirmation of its own edit during a composition", () =>
+    withEditor(async (page) => {
+      await page.keyboard.type("!");
+      await page.evaluate(() => {
+        fixture.compose(" an");
+        fixture.insert(5, 10, "!", "event1");
+        fixture.insert(6, 0, "Hi! ");
+        fixture.input().dispatchEvent(new CompositionEvent("compositionend"));
+      });
+      await reached(page, 6);
+      expect(await state(page)).toEqual({
+        value: "Hi! Bring cups! an",
+        taken: ["!", "Hi! "],
+        edits: [
+          [{ from: 10, to: 10, insert: "!" }],
+          [{ from: 11, to: 11, insert: " an" }],
+        ],
+      });
+    }));
+
+  it("shows the changes that arrive after a new connection", () =>
+    withEditor(async (page) => {
+      await page.evaluate(() => {
+        fixture.compose(" an");
+        fixture.insert(5, 0, "Please. ");
+        fixture.editor.disconnect();
+        fixture.editor.connect(fixture.address);
+        fixture.insert(6, 0, "Hi! ");
+        fixture.input().dispatchEvent(new CompositionEvent("compositionend"));
+      });
+      await reached(page, 6);
+      expect((await state(page)).value).toBe("Hi! Please. Bring cups an");
+    }));
+
+  it("submits the composed text when the page removes the editor", () =>
+    withEditor(async (page) => {
+      const { unsaved, edits } = await page.evaluate(async () => {
+        fixture.compose(" an");
+        fixture.insert(5, 0, "Please. ");
+        const released = Promise.withResolvers<void>();
+        fixture.editor.dispose(released.resolve);
+        fixture.insert(6, 18, " an", "event1");
+        await released.promise;
+        return {
+          unsaved: fixture.unsaved,
+          edits: fixture.edits.map((e) => e.changes),
+        };
+      });
+      expect(unsaved).toEqual([]);
+      expect(edits).toEqual([[{ from: 10, to: 10, insert: " an" }]]);
+    }));
 });

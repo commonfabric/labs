@@ -51,13 +51,15 @@ type Arrival =
   | EventOutcome
   | { readonly kind: "highlights"; readonly marks: readonly Highlight[] };
 
-/** How many arrivals can wait for a composition, as many as the host queues. */
+/** How many changes of the text can wait for a composition. */
 const maxArrivals = 256;
 
-/** Returns how much text an arrival holds, in UTF-16 code units. */
-function units(item: Arrival): number {
+const isText = (item: Arrival): item is TextUpdate =>
+  item.kind === "snapshot" || item.kind === "edit";
+
+/** Returns how much text a change holds, in UTF-16 code units. */
+function units(item: TextUpdate): number {
   if (item.kind === "snapshot") return item.text.length;
-  if (item.kind !== "edit") return 0;
   return item.changes.reduce((sum, { insert }) => sum + insert.length, 0);
 }
 
@@ -144,8 +146,12 @@ export class CollaborativeEditor {
   /** The last report of unsaved text, which outlives the editor. */
   #notice?: HTMLElement;
   #composing = false;
+
   /** What has arrived and is not applied yet, the oldest first. */
   #arrivals: Arrival[] = [];
+
+  /** Whether the editor needs the saved text and has not received it yet. */
+  #requested = false;
   #applying?: Promise<void>;
   #selectionPending = false;
   #selected = false;
@@ -206,9 +212,14 @@ export class CollaborativeEditor {
       case "highlights": {
         const marks = highlights(value);
         // The ranges belong to the text after the edits that still wait.
-        if (this.#arrivals.length) {
+        if (!this.#arrivals.length) this.#mark(marks);
+        else {
+          // Later ranges for the same text replace the earlier ones.
+          if (this.#arrivals.at(-1)?.kind === "highlights") {
+            this.#arrivals.pop();
+          }
           this.#arrivals.push({ kind: "highlights", marks });
-        } else this.#mark(marks);
+        }
         break;
       }
       case "title":
@@ -241,12 +252,9 @@ export class CollaborativeEditor {
     this.#address = address;
     const target = { kind: "editor", ...address } as const;
     // Edits that still wait have arrived, so the server need not repeat them.
-    const latest =
-      this.#arrivals.findLast((item) =>
-        item.kind === "snapshot" || item.kind === "edit"
-      ) ?? this.#confirmed;
+    const latest = this.#arrivals.findLast(isText) ?? this.#confirmed;
     this.#host.send(
-      latest
+      latest && !this.#requested
         ? {
           ...target,
           action: "resume",
@@ -273,8 +281,21 @@ export class CollaborativeEditor {
    * template's text. At the limit it keeps the text that the server has sent.
    */
   close(reason: EditorEnd) {
-    const kept = reason === "limit" ? this.#confirmed?.text : undefined;
+    const kept = reason === "limit" ? this.#received()?.text : undefined;
     this.#end(kept ?? this.#value, ends[reason]);
+  }
+
+  /** Returns the saved text with every change that has arrived. */
+  #received(): DocumentVersion | undefined {
+    let latest = this.#confirmed;
+    for (const item of this.#arrivals.filter(isText)) {
+      const { version } = item;
+      if (item.kind === "snapshot") latest = { version, text: item.text };
+      else if (latest && version === latest.version + 1n) {
+        latest = { version, text: apply(latest.text, item.changes) };
+      }
+    }
+    return latest;
   }
 
   #end(text: string, reason: string) {
@@ -390,11 +411,11 @@ export class CollaborativeEditor {
     if (this.#closed) return;
     this.#arrivals.push(message);
     // A composition that somebody leaves open must not collect without limit.
+    const texts = this.#arrivals.filter(isText);
     if (
       this.#composing &&
-      (this.#arrivals.length > maxArrivals ||
-        this.#arrivals.reduce((sum, item) => sum + units(item), 0) >
-          MAX_TEXT_UNITS)
+      (texts.length > maxArrivals ||
+        texts.reduce((sum, item) => sum + units(item), 0) > MAX_TEXT_UNITS)
     ) this.#endComposition();
     await this.#apply();
   }
@@ -411,7 +432,9 @@ export class CollaborativeEditor {
       while (!this.#composing && (next = this.#arrivals[0])) {
         // The arrival stays the first one while it is applied, so that
         // everything after it waits for its turn.
-        if (await this.#take(next)) this.#arrivals.shift();
+        if (await this.#take(next) && this.#arrivals[0] === next) {
+          this.#arrivals.shift();
+        }
       }
     } finally {
       this.#applying = undefined;
@@ -452,6 +475,7 @@ export class CollaborativeEditor {
   /** Applies a change to the text, or nothing of it during a composition. */
   async #change(message: TextUpdate): Promise<boolean> {
     if (message.kind === "snapshot") {
+      this.#requested = false;
       this.#report();
       this.#selected = false;
       this.#lastSelection = undefined;
@@ -519,8 +543,9 @@ export class CollaborativeEditor {
     else this.#request();
   }
 
-  /** Asks for the saved text. */
+  /** Asks for the saved text, and again after a lost connection. */
   #request() {
+    this.#requested = true;
     this.#host.send({ kind: "editor", ...this.#address!, action: "snapshot" });
   }
 
