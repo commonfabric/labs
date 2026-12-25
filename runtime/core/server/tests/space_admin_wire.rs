@@ -2669,7 +2669,7 @@ import {members,myRole,pattern,UI,type Default,type PatternState} from "@commonf
 export const Page = pattern((s: PatternState<{notes:Default<{text:string}[],[]>}>) => ({
     [UI]:<div>{myRole()==="writer"?"Writer":"Other"}<b>{members().length}</b>
         <i>{s.notes.length===0?"No notes":"Notes"}</i>
-        {members().map(m=><p>{m.role==="reader"?"Guest":"Member"}</p>)}</div>
+        <p>{members().filter(m=>m.role==="reader").length}</p></div>
 }));
 "#;
     let modules = [("main.tsx", source)];
@@ -2685,7 +2685,7 @@ export const Page = pattern((s: PatternState<{notes:Default<{text:string}[],[]>}
         socket::subscription(browser, target.0.to_vec(), instance.clone(), false, view).await;
     let word = |text: &str| Value::text(&text.into());
     let count = |members: f64| Value::Number(members.to_bits());
-    for value in [word("Writer"), word("Member"), count(2.0)] {
+    for value in [word("Writer"), count(2.0), count(0.0)] {
         assert_value(&first.rows, value);
     }
     // The role of the viewer changes, and then that of somebody else. A frame
@@ -2694,22 +2694,22 @@ export const Page = pattern((s: PatternState<{notes:Default<{text:string}[],[]>}
         (
             11,
             SpaceVerb::Grant(person(2), Role::Reader),
-            [word("Other"), word("Guest")],
+            [word("Other"), count(1.0)],
         ),
         (
             12,
             SpaceVerb::Grant(person(2), Role::Writer),
-            [word("Writer"), word("Member")],
+            [word("Writer"), count(0.0)],
         ),
         (
             13,
             SpaceVerb::Grant(person(3), Role::Reader),
-            [count(3.0), word("Guest")],
+            [count(3.0), count(1.0)],
         ),
         (
             14,
             SpaceVerb::Grant(person(3), Role::Writer),
-            [word("Member"), word("Member")],
+            [count(0.0), count(0.0)],
         ),
         (15, SpaceVerb::Revoke(person(3)), [count(2.0), count(2.0)]),
     ] {
