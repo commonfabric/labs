@@ -1648,3 +1648,143 @@ export const Work=pattern((s:PatternState<State>)=>{
         store.park().unwrap();
     }
 }
+/// The tab of a linked device starts an agent and closes before the first result
+/// is there. The pattern gives each result to the next run, and nobody acts.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_works_on_its_own_results_after_the_tab_has_closed() {
+    use commonfabric_core_exec::firing::HOP_LIMIT;
+    use harness_kit::{
+        http::{Bind, Reply, Request, Server},
+        wire::write_reply,
+    };
+    use std::sync::{Mutex, mpsc};
+    const RUNS: usize = HOP_LIMIT as usize + 8;
+    let source = r#"import { pattern, agent, once, handler, type Default, type PatternState } from "@commonfabric/pattern-language";
+interface State { steps:Default<{text:string}[],[]>; last:Default<string,"">; }
+const save=handler<{text:string},State>(({text},s)=>{s.steps.push({text});s.last=text;});
+export const Work=pattern((s:PatternState<State>)=>{
+ const run=agent<{answer:string}>(s.last!==""?{prompt:["Continue from",s.last],inputs:{list:s.steps},key:s.last,ceiling:[]}:undefined);
+ const send=save(s);
+ const kept=once(send,run.result!==undefined?{text:run.result.answer}:undefined,run.result!==undefined?run.result.answer:"").pending;
+ return {set:save(s),send,steps:s.steps.map(step=>({text:step.text})),run,kept};
+});"#;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::create_dir(dir.join("public")).unwrap();
+    let (plan, lineage) = install_work(dir, source);
+    let instance = install_queue(dir);
+    home(dir);
+    let Deployment { addr, stop, task } =
+        serve_work(dir, &plan, instance, &[], Default::default()).await;
+    let mut owner = connect(dir, addr, 1, 1, &[]).await;
+    let requests = address(addr, instance, "requests");
+    let base = owner.home_address().unwrap();
+    make_home(&mut owner).await;
+    instantiate(&mut owner, &requests, &lineage, json!({}), 29).await;
+    drop(owner);
+
+    let now = commonfabric_core_client::now();
+    let link = Delegation::issue(
+        &key(1),
+        key(5).did().clone(),
+        Some(key(99).did().clone()),
+        Kind::Represents,
+        Scope::ALL,
+        now - 1000,
+        Some(now + 600_000),
+    )
+    .unwrap();
+    let credentials = Credentials {
+        signer: key(5),
+        chain: vec![link],
+        scope: None,
+        deployment: Some(key(99).did().clone()),
+    };
+    let url = format!("ws://{addr}");
+    let journal = Journal(dir.join("journal-tab"));
+    let mut tab = Client::connect(&url, Arc::new(credentials), journal, None)
+        .await
+        .unwrap();
+    let set = commonfabric_core_client::at(&requests, Entity::Root, vec!["set".into()]).unwrap();
+    let pressed = call(&mut tab, set, json!({"text":"0"}), 20).await;
+    assert_eq!(pressed["status"], "committed", "{pressed}");
+
+    let worker = connect(dir, addr, 2, 1, &[1]).await;
+    let queue = worker.read(&requests, Read::default()).await.unwrap();
+    let inputs: Json = serde_json::from_str(fields(&queue)["3"].as_str().unwrap()).unwrap();
+    let app = commonfabric_core_client::fixed(inputs["list"]["instance"].as_str().unwrap());
+    let app = commonfabric_core_client::at(&requests, Entity::Row(app.unwrap()), vec![]).unwrap();
+    drop(worker);
+
+    let accepts = json!({"ceiling":Label {
+        confidentiality: vec![vec![Atom::User(key(1).did().to_string())]], ..Default::default()
+    }});
+    let mut world = World::new(vec![], accepts);
+    work_for(&mut world, 1, &base, &app, &["fabric_read"], &["main"]);
+    let (started, mut runs) = tokio::sync::mpsc::unbounded_channel();
+    let (release, closed) = mpsc::channel::<()>();
+    let state = Mutex::new((0, Some(closed)));
+    let gateway = Server::start(
+        Bind::Loopback,
+        Arc::new(move |request: Request| {
+            let view = read_request(WireFormat::Responses, &request.body).unwrap();
+            let outputs = view.items.iter();
+            let step = outputs
+                .filter(|item| matches!(item, Item::Output { .. }))
+                .count();
+            let response = if step == 0 {
+                let (run, first) = {
+                    let mut state = state.lock().unwrap();
+                    state.0 += 1;
+                    (state.0, state.1.take())
+                };
+                let _ = started.send(run);
+                // The first answer comes only after the tab has closed.
+                if let Some(closed) = first {
+                    closed.recv().unwrap();
+                }
+                calls(
+                    "submit_result",
+                    json!({"result":{"answer":run.to_string()}}),
+                )
+            } else {
+                says("finished")
+            };
+            let reply = serde_json::from_value(response["respond"]["message"].clone()).unwrap();
+            Reply::Respond(write_reply(
+                WireFormat::Responses,
+                &reply,
+                step,
+                view.model.as_deref().unwrap(),
+                view.stream,
+            ))
+        }),
+    )
+    .unwrap();
+    let url = gateway.address().url().unwrap();
+    world.configure(&json!({"gateways":{"kit":{"address":url.trim_end_matches('/')}}}));
+    let mut command = world.command("serve");
+    command.arg("--requests");
+    let serving = world.serve_command(command);
+    let first = timeout(LIMIT, runs.recv()).await;
+    assert_eq!(first.expect("the first run starts"), Some(1));
+    drop(tab);
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let start = std::time::Instant::now();
+    release.send(()).unwrap();
+    let mut last = 1;
+    while last < RUNS {
+        match timeout(LIMIT, runs.recv()).await {
+            Ok(Some(run)) => last = run,
+            _ => break,
+        }
+    }
+    println!(
+        "CHAIN {last} runs, {:?} after the tab closed",
+        start.elapsed()
+    );
+    assert_eq!(last, RUNS, "the chain ended");
+    drop(serving);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
