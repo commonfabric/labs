@@ -660,7 +660,10 @@ computation never receives an unavailable value as if it were data.
   changes nothing, such as a call that only checks its argument, or if it
   contains a `throw`, since the statements after it may then not run. In a
   function that computes one row of a list, its failure makes each field
-  of that row unavailable, and elsewhere the view. A fault that no value
+  of that row unavailable, and elsewhere the view. A list whose filter, order
+  or number of rows is unavailable has the reason in the place of its rows,
+  and the rest of the view stays. If the viewer may not learn the reason
+  (VIEW-83), the view is unavailable. A fault that no value
   of the view decides alone, such as exhausted fuel, makes the view
   unavailable. A handler, an effect, and a rule fail as a whole.
 - **VIEW-80.** A computation one of whose inputs is unavailable does not
@@ -824,8 +827,8 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   whoever installed the rule.
 - **VIEW-112.** The events of issues (VIEW-90) are sent in rounds, so that a
   long list does not keep the other users of its space waiting. A round has the
-  turn of the space, and a round that a change in another space causes has that
-  space reserved too. A rule sends at most one allowance (VIEW-69) for each
+  turn of the space, and that of another space only where a rule has to read it
+  and found it occupied (VIEW-95). A rule sends at most one allowance (VIEW-69) for each
   label class in a round, also where the round lasts longer than the interval.
   A round that a commit or a read asks for sends all of that. Nobody waits for a
   round that a change in another space causes, or that sends held events. Such a
@@ -835,7 +838,7 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   instance can send one event, and the round begins with the instance that the
   last one did not reach. After a round that left events, the next one starts
   after a pause of at least the same length, in which all spaces of the round
-  are free.
+  are free. A later change in the space that caused the round ends the pause.
   After a change in another space, an event that runs as a person does not wait
   for another round, because a later change would refuse it (VIEW-95). An event
   that an earlier change left can make one due that runs as a person. That one
@@ -856,11 +859,13 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   not a failure: the rule waits for it. Where a change of another space asked
   for the evaluation, a space that the rule or its handler reads and that is
   occupied with other work is not a failure either. The rule is evaluated again
-  once that space is free. If the changed space has by then a later change that
-  asks for the same evaluation, the earlier one no longer sends an event that
-  has the principal of a person. It is as if the later change had come before
-  the evaluation began: the next evaluation that somebody who may write causes
-  sends what is due, for that person (VIEW-90). An event of a person that the
+  once that space is free. If the changed space has a later change that asks for
+  the same evaluation by the time the rule runs, the earlier one no longer sends
+  an event that has the principal of a person. It is as if the later change had
+  come before the evaluation began: the next evaluation that somebody who may
+  write causes sends what is due, for that person (VIEW-90). So where the later
+  change is by somebody who may not write in the space of the rule, the event
+  waits for the next change by a person who may. An event of a person that the
   budget still holds back (VIEW-69) is refused then. A rule that still has to
   read the changed space waits too while that space is sealed for a move. If
   that space leaves the server, the next evaluation with another cause sends
@@ -926,7 +931,12 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
 - **VIEW-70.** An event carries the number of rule firings between it and
   the gesture, response, or schedule that started the chain. The engine
   sets that number when it creates the firing, and no caller supplies it. A
-  firing past a stated limit is refused and recorded.
+  firing past a stated limit is refused and recorded. A change that wakes a
+  rule in another space passes its number on, so a chain through several
+  spaces has the same limit. An evaluation reads the last state of every space
+  that it watches. If changes of other spaces wait, it counts from the least
+  number among the change it runs for, the earlier ones of the same space that
+  this change replaced, and those that arrived after it.
 - **VIEW-71.** A rule with a schedule records the time it is next due. When
   its space parks, that time and the spaces its trigger watches are written
   to the directory of parked spaces (STORE-60), so the rule fires in a space

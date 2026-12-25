@@ -3,6 +3,7 @@
 import {
   type Anchor,
   anchorsOf,
+  type BlobRef,
   type Default,
   type FieldAnchors,
   handler,
@@ -261,5 +262,44 @@ export const inputControls = (
     <input type={state.picked} onInput={check} />
     {/* @ts-expect-error Inputs supply no label. */}
     <input onInput={pickLabel(state)} />
+  </div>
+);
+
+/** An arrow combines what the event sends with a value of the view. */
+export const eventArrows = (
+  s: { round: number; label: string },
+  note: Verb<{ round: number; text: string }>,
+  tick: Verb<{ round: number; on: boolean }>,
+  attach: Verb<{ round: number; files: { file: BlobRef; name: string }[] }>,
+) => (
+  <div>
+    <input onChange={(e) => note({ round: s.round, text: e.value })} />
+    <input
+      type="date"
+      onInput={(e) => note({ round: s.round, text: e.value })}
+    />
+    <input
+      type="checkbox"
+      onChange={(e) => tick({ round: s.round, on: e.checked })}
+    />
+    <textarea onInput={(e) => note({ round: s.round, text: e.value })} />
+    <select onChange={(e) => note({ round: s.round, text: e.value })} />
+    <cf-input oncf-submit={(e) => note({ round: s.round, text: e.value })} />
+    <cf-message-input
+      oncf-send={({ message }) => note({ round: s.round, text: message })}
+    />
+    <cf-checkbox
+      oncf-change={(e) => tick({ round: s.round, on: e.checked })}
+    />
+    <cf-file oncf-files={(e) => attach({ round: s.round, files: e.files })} />
+    <cf-message-input
+      // @ts-expect-error The event sends its message directly.
+      oncf-send={(e) => note({ round: s.round, text: e.detail.message })}
+    />
+    <input
+      type="checkbox"
+      // @ts-expect-error A checkbox supplies checked.
+      onChange={(e) => note({ round: s.round, text: e.value })}
+    />
   </div>
 );

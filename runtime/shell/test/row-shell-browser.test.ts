@@ -27,7 +27,11 @@ import {
 } from "../../client/integration/directory.ts";
 import { RowDriver } from "../../client/src/driver/mod.ts";
 import { commitGesture } from "../../client/scripts/browser-transfers.ts";
-import { decodeDelegation, SigningKey } from "../../client/src/identity/mod.ts";
+import {
+  decodeDelegation,
+  didFromPublicKey,
+  SigningKey,
+} from "../../client/src/identity/mod.ts";
 import { decodeSigned } from "../../client/src/trusted/interaction.ts";
 import { rowLocation } from "../src/row/mod.ts";
 import {
@@ -121,14 +125,14 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
             }));
           const saved = await storage();
           const device = await page.evaluate(readBrowserDevice);
-          expect(new SigningKey(Uint8Array.fromHex(device.deviceSeed)).did)
+          expect(didFromPublicKey(Uint8Array.fromHex(device.publicKey!)))
             .toBe(delegation.delegate);
           expect(Object.keys(saved.local)).toEqual([]);
           expect(saved.session).toEqual({});
           expect(saved.databases.map((d) => d.name)).toContain("cf.row");
           expect(device).toEqual({
             principal,
-            deviceSeed: device.deviceSeed,
+            publicKey: device.publicKey,
             chain: records,
           });
           for (
@@ -347,14 +351,14 @@ type Cut =
 /**
  * Ends the page's connections one after the other as `cuts` says, and passes
  * the later ones to the server. The lists that this returns get the time at
- * which each connection opened, its socket, and the target instance of each
- * action that the page sent on any of them.
+ * which each connection opened, its socket, and the identifier and the target
+ * instance of each action that the page sent on any of them.
  */
 async function cutConnections(page: Page, cuts: Iterable<Cut> = []) {
   const next = cuts[Symbol.iterator]();
   const opened: number[] = [];
   const sockets: WebSocketRoute[] = [];
-  const actions: string[] = [];
+  const actions: { id: string; instance: string }[] = [];
   await page.routeWebSocket(/\/ws$/, (socket) => {
     opened.push(performance.now());
     sockets.push(socket);
@@ -365,7 +369,12 @@ async function cutConnections(page: Page, cuts: Iterable<Cut> = []) {
       if (ended) return;
       if (typeof bytes !== "string" && bytes[5] === 41) {
         const event = decodeSigned(new Uint8Array(bytes));
-        if (event.kind === "event") actions.push(event.target.instance.toHex());
+        if (event.kind === "event") {
+          actions.push({
+            id: event.clientEventId.toHex(),
+            instance: event.target.instance.toHex(),
+          });
+        }
       }
       server.send(bytes);
     });
@@ -659,9 +668,16 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         await item.waitFor();
         expect(await item.count()).toBe(1);
         expect(later.opened).toHaveLength(3);
+        // The letters go out again too if their answers had not arrived. Only
+        // the press is new, and nothing goes out twice.
         const instance = new URL(page.url()).pathname.split("cfrow1:")[1];
-        expect(later.actions.filter((target) => target === instance))
-          .toHaveLength(1);
+        const sent = (actions: typeof later.actions) =>
+          actions.filter((action) => action.instance === instance)
+            .map((action) => action.id);
+        const ids = sent(later.actions);
+        expect(new Set(ids).size).toBe(ids.length);
+        expect(new Set(ids).difference(new Set(sent(earlier.actions))).size)
+          .toBe(1);
       },
     );
   });
@@ -981,6 +997,54 @@ describe("directory instances", { ignore: unavailable }, () => {
         expect(await page.locator("cf-input input").inputValue()).toBe("");
         await page.reload();
         await item.waitFor();
+      },
+    );
+  });
+  it("shows its own message and navigation over a view that tries to cover them", async () => {
+    await exerciseInstance(
+      new URL("./covering-view.fixture.tsx", import.meta.url),
+      async (page) => {
+        await page.getByRole("button", { name: "grant…" }).press("Enter");
+        const messages = page.locator(".row-messages");
+        const message = messages.getByRole("alert").locator("p");
+        await message.waitFor();
+        const inSight = async () => {
+          for (const own of [message, page.locator("nav a").first()]) {
+            expect(
+              await own.evaluate((element) => {
+                const { x, y, width, height } = element.getBoundingClientRect();
+                const top = document.elementFromPoint(
+                  x + width / 2,
+                  y + height / 2,
+                );
+                return element.contains(top);
+              }),
+            ).toBe(true);
+          }
+        };
+        await inSight();
+        expect(await page.evaluate(() => scrollY)).toBe(0);
+        const scrolled = await page.evaluate(() => {
+          document.querySelector<HTMLElement>(".row-shell > main")!.style
+            .minHeight = "3000px";
+          scrollTo(0, 1000);
+          return scrollY;
+        });
+        expect(scrolled).toBe(1000);
+        await inSight();
+        // While a notice hides the page, a message stands beside it.
+        const hidden = await page.evaluate(() => {
+          const notice = document.createElement("section");
+          notice.className = "row-interruption";
+          document.body.append(notice);
+          const selector = ".row-shell:not(:has(~ .row-interruption)) > nav";
+          const found = document.body.querySelector(selector);
+          notice.remove();
+          return !found && !!document.body.querySelector(selector);
+        });
+        expect(hidden).toBe(true);
+        await messages.getByRole("button", { name: "Dismiss" }).click();
+        await message.waitFor({ state: "detached" });
       },
     );
   });

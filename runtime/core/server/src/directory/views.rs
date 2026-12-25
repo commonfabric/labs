@@ -216,11 +216,27 @@ pub(super) fn members_label(live: &Live) -> Label {
     }
 }
 
+/// The label of what the space governs because it has none of its own (D38).
+/// A viewer who is no reader, such as a `sender`, is told only that it may
+/// see what it is shown (SHARE-15).
+pub(super) fn space_label(live: &Live, peer: &super::Peer) -> Label {
+    if peer.read_access(live).is_some_and(Role::can_read) {
+        return members_label(live);
+    }
+    Label {
+        confidentiality: vec![vec![Atom::User(peer.verified.issuer().to_string())]],
+        integrity: vec![],
+    }
+}
+
 pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer, live: &Live) -> Described {
     let space = live.core.space_id();
     let home = peer.session.principal.0 == space
         && !peer.session.acts_for
         && peer.verified.owner_metadata();
+    // A read delegation alone covers rows, and of the space's own views only
+    // `row` and the two that need no role.
+    let direct = peer.direct_read(live).is_some();
     let mut exports = Vec::new();
     for (index, name) in SPACE_VIEWS.iter().enumerate() {
         let id = index as u32 + 1;
@@ -228,6 +244,7 @@ pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer, live: &L
             continue;
         };
         if id == 14 && !home
+            || !direct && !matches!(id, 5 | 13 | 16)
             || !role.can_read() && !matches!(id, 1 | 13)
             || (id == 3 && !peer.verified.admits_label(&members_label(live)))
             || (matches!(id, 4 | 6..=11) && (!role.is_owner() || !peer.verified.owner_metadata()))
@@ -345,7 +362,7 @@ pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer, live: &L
         e.rows = Some(fields(cols));
         exports.push(e);
     }
-    if role.can_read() {
+    if direct && role.can_read() {
         // Everybody has their own requests here, and only those.
         let (id, name, cols) = requests::VIEW;
         let mut view = export(id, name, ExportKind::View);
@@ -363,6 +380,8 @@ pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer, live: &L
             });
             exports.push(e);
         }
+    }
+    if role.can_read() {
         for &(name, verb, cols) in following::VERBS {
             let mut e = export(verb as u32, name, ExportKind::Verb);
             e.event = Some(fields(cols));
@@ -556,7 +575,7 @@ impl Live {
         // read uses. A session that may not read here itself reads for another
         // person, and only with the access of that person.
         let access = peer.access(self);
-        let reads = access.is_some_and(|role| role.can_read());
+        let reads = peer.direct_read(self).is_some_and(|role| role.can_read());
         let reader = || peer.reader(self).filter(|_| branch.is_none());
         let person = (!reads).then(reader).flatten();
         let direct = person.is_none() && access.is_some();
@@ -579,7 +598,10 @@ impl Live {
         id: Id,
         branch: Option<u64>,
     ) -> Option<(commonfabric_core_store::instances::Instance, Label)> {
-        peer.read_access(self)?;
+        // A write reaches an instance its session may not read. Each release
+        // tests the session's bound on reads with `read_access`.
+        peer.access(self)
+            .or(peer.reader(self).map(|_| Role::Reader))?;
         let direct = peer.access(self).is_some();
         let mut reader = self.reader.borrow_mut();
         let row = reader.read(|s| s.instance(id)).ok()??;
@@ -1207,7 +1229,7 @@ impl Demand {
         let access = if self.row.is_some() {
             peer.read_access(live)
         } else {
-            peer.access(live)
+            peer.direct_read(live)
         };
         if !matches!(self.view, 5 | 16)
             && (!access?.can_read() && !matches!(self.view, 1 | 13)
@@ -1331,8 +1353,8 @@ impl Demand {
                     return None;
                 }
                 let lineage = LineageId(id.as_slice().try_into().ok()?);
-                let member =
-                    peer.access(live).is_some_and(Role::can_read) && peer.verified.owner_metadata();
+                let member = peer.direct_read(live).is_some_and(Role::can_read)
+                    && peer.verified.owner_metadata();
                 if !member
                     && !live.core.store().list_publications().ok()?.iter().any(|p| {
                         p.lineage == lineage.0 && p.audience == following::Audience::Everyone
@@ -1409,7 +1431,10 @@ impl Demand {
                 );
             }
             3 => {
-                for member in live.core.members(actor).ok()? {
+                // A row keeps its place when its role changes (READ-21).
+                let mut members = live.core.members(actor).ok()?;
+                members.sort_unstable_by_key(|member| member.subject);
+                for member in members {
                     let entry = live.core.store().members().entry(member.subject)?;
                     let key = content_hash(&entry.id);
                     add(
@@ -1632,6 +1657,11 @@ impl Demand {
                 }
             }
             _ => return None,
+        }
+        // The row before the page is gone, so nobody knows where the page
+        // begins. An empty page would say that the list ends here.
+        if seeking {
+            return None;
         }
         for row in &mut output.rows {
             if let Some(label) = existence.remove(row.id.as_bytes()) {

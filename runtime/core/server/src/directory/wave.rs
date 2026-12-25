@@ -175,32 +175,6 @@ impl WaveCoordinator {
         groups.into_values().collect()
     }
 
-    /// Leaves the spaces of `ranks` out that neither read one of `consumers`,
-    /// directly or through others, nor are read by one.
-    pub(super) fn keep_related(
-        ranks: &mut Vec<BTreeMap<SpaceId, BTreeSet<SpaceId>>>,
-        consumers: &BTreeSet<SpaceId>,
-    ) {
-        // Every space comes after those that it reads.
-        let mut related = consumers.clone();
-        for (id, inputs) in ranks.iter().flatten() {
-            if !inputs.is_disjoint(&related) {
-                related.insert(*id);
-            }
-        }
-        let mut sources = consumers.clone();
-        for (id, inputs) in ranks.iter().rev().flatten() {
-            if sources.contains(id) {
-                sources.extend(inputs);
-            }
-        }
-        related.append(&mut sources);
-        for group in ranks.iter_mut() {
-            group.retain(|id, _| related.contains(id));
-        }
-        ranks.retain(|group| !group.is_empty());
-    }
-
     fn ranks(
         edges: impl Iterator<Item = (SpaceId, SpaceId)> + Clone,
     ) -> Option<BTreeMap<SpaceId, usize>> {
@@ -374,38 +348,4 @@ pub(super) fn parallel<I: Sync, T: Send>(
         })?;
     }
     Ok(results)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The changed space 1 is read by 2, 3 and 4, and 3 by 5. Space 6 reads 5
-    /// and 4.
-    #[test]
-    fn a_next_round_reaches_only_what_its_rules_read_and_change() {
-        let space = |n: u8| [n; 32];
-        let set = |ids: &[u8]| ids.iter().map(|&n| space(n)).collect::<BTreeSet<_>>();
-        let graph = || {
-            WaveCoordinator::delivery_ranks(space(1), |from| match from[0] {
-                1 => set(&[2, 3, 4]),
-                3 => set(&[5]),
-                4 | 5 => set(&[6]),
-                _ => BTreeSet::new(),
-            })
-        };
-        for (consumers, kept) in [
-            (&[2][..], &[2][..]),
-            (&[5], &[3, 5, 6]),
-            (&[4], &[4, 6]),
-            (&[2, 6], &[2, 3, 4, 5, 6]),
-            (&[7], &[]),
-        ] {
-            let mut ranks = graph();
-            WaveCoordinator::keep_related(&mut ranks, &set(consumers));
-            let ids: BTreeSet<_> = ranks.iter().flat_map(|g| g.keys().copied()).collect();
-            assert_eq!(ids, set(kept), "{consumers:?}");
-            assert!(ranks.iter().all(|group| !group.is_empty()));
-        }
-    }
 }

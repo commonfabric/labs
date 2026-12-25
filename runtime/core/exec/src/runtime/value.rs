@@ -14,7 +14,9 @@ use commonfabric_core_kernel::{
 
 use super::QueryCursor;
 
-/// RULING-PENDING(LABEL-105) The upload channel binds the server's
+/// The evidence of how a file came into its space, bound to its digest. For a
+/// picture that was added by its address it says so, and not from where.
+/// RULING-PENDING(LABEL-105) The channel of an upload binds the server's
 /// receipt identifier to this digest and space across same-space copies.
 pub fn file_evidence(
     file: &commonfabric_core_store::schema::BlobRef,
@@ -29,7 +31,12 @@ pub fn file_evidence(
     }
     let upload = file.upload.as_ref()?;
     Some(IntegrityAtom::ExternalIngest(ExternalIngest::Channel {
-        channel: format!("upload/{}", hex(&upload.id)),
+        channel: if upload.from_address {
+            // SPEC-PENDING https://github.com/commonfabric/specs/pull/170
+            "picture-address".into()
+        } else {
+            format!("upload/{}", hex(&upload.id))
+        },
         audience: hex(&file.space),
         received_at: upload.received_at.to_string(),
         value_digest: hex(&file.hash),
@@ -447,12 +454,6 @@ impl Value {
             }
         }
     }
-
-    /// Bounds the height of newly assembled trees before they can be nested again.
-    pub(super) fn exceeds_depth(&self) -> bool {
-        self.children()
-            .any(|child| child.height >= commonfabric_core_oplib::collections::MAX_DEPTH)
-    }
 }
 
 /// Bounds a cloned B-tree with 11 slots per node and at least five occupied
@@ -551,9 +552,10 @@ impl Value {
         value
     }
 
-    /// Compares key contents with SameValueZero. Callers observe labels separately.
+    /// Compares key contents with SameValueZero, and does not compare labels.
+    /// A caller whose result depends on the comparison observes them itself.
     /// Ordinary datum equality still distinguishes labels and signed zeros.
-    pub(crate) fn same_key(&self, other: &Self) -> bool {
+    pub fn same_key(&self, other: &Self) -> bool {
         match (self.key_payload(), other.key_payload()) {
             (Self::Number(a), Self::Number(b)) => {
                 let (a, b) = (f64::from_bits(a.bits()), f64::from_bits(b.bits()));
@@ -879,6 +881,30 @@ fn same_key_compares_ordered_collections_and_tagged_payloads_without_labels() {
 }
 
 #[test]
+fn the_evidence_of_a_picture_from_an_address_does_not_name_the_upload() {
+    use commonfabric_core_store::schema::{BlobRef, Upload};
+    let channel = |from_address| {
+        let file = BlobRef {
+            space: [1; 32],
+            hash: [2; 32],
+            media_type: "image/png".into(),
+            size: 5,
+            upload: Some(Box::new(Upload {
+                id: [3; 32],
+                received_at: 7,
+                from_address,
+            })),
+        };
+        match file_evidence(&file) {
+            Some(IntegrityAtom::ExternalIngest(ExternalIngest::Channel { channel, .. })) => channel,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(channel(false), format!("upload/{}", "03".repeat(32)));
+    assert_eq!(channel(true), "picture-address");
+}
+
+#[test]
 fn same_key_uses_blob_identity_without_upload_evidence() {
     use commonfabric_core_store::schema::{BlobRef, Upload};
 
@@ -890,6 +916,7 @@ fn same_key_uses_blob_identity_without_upload_evidence() {
         upload: Some(Box::new(Upload {
             id: [3; 32],
             received_at: 7,
+            from_address: false,
         })),
     };
     let blob = |file| Value::Blob(Box::new(file));

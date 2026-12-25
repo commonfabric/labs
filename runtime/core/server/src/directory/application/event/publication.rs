@@ -44,8 +44,7 @@ impl Live {
         let Some(directory) = self.application.directory.upgrade() else {
             return Ok(false);
         };
-        let spaces = directory.catalog.rule_wakes(self.core.space_id(), true)?;
-        Ok(!spaces.is_empty())
+        directory.catalog.causes_rules(self.core.space_id())
     }
 
     /// Counts a commit in `instance` that an evaluation makes. Where publications

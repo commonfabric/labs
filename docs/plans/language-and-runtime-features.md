@@ -271,7 +271,7 @@ result on every target
 
 ## Failed values
 
-19. [ ] **A failed value stays local.** When a derived value of a view throws,
+19. [x] **A failed value stays local.** When a derived value of a view throws,
     the whole view becomes unavailable. VIEW-79 and VIEW-80 say that only that
     value and the values computed from it do, with the reason `error`, and that
     an expression can guard it (VIEW-81). A reason is delivered as VIEW-83 says.
