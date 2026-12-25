@@ -10,6 +10,7 @@ mod context;
 mod demand;
 pub(crate) use demand::{Missing, Requests};
 pub(crate) mod inputs;
+mod layout;
 mod pattern;
 pub(super) use context::Edit;
 mod event;
@@ -98,6 +99,9 @@ pub(super) struct Worker {
     pub(super) creators: BTreeMap<commonfabric_core_store::events::PrincipalId, Arc<Peer>>,
     /// The plan and the cause that the operator was told of each failed rule.
     pub(super) failed_triggers: BTreeMap<RuleRun, (PlanHash, String)>,
+    /// The fields for which the operator was told that an instance on an
+    /// earlier plan cannot write a row, or that its value was dropped.
+    unmatched: RefCell<std::collections::BTreeSet<(RelationKey, FieldId)>>,
     /// The rules that have no event left to send, and what can change that.
     pub(super) settled_rules: BTreeMap<event::RuleKey, event::Settled>,
     /// Who caused the changes of a commit that no connected session makes, for
@@ -395,6 +399,7 @@ impl Worker {
             issue_deadlines: Default::default(),
             creators: Default::default(),
             failed_triggers: Default::default(),
+            unmatched: Default::default(),
             settled_rules: Default::default(),
             #[cfg(test)]
             issue_time: None,
@@ -980,9 +985,16 @@ impl Execution<'_> {
             let Some(live) = self.live else {
                 return scan();
             };
+            // All instances share this image, so it has the table's fields.
+            let def = &plan.relations[&key.relation];
+            let table = layout::installed_plan(&self.application.plans, snapshot, key, def)?;
+            let table: &ExecutablePlan = match &table {
+                Some((_, installed)) => installed,
+                None => plan,
+            };
             let (root, work) = live
                 .with_space_engine(|engine| {
-                    engine.directory_root(live.core.store(), plan, key.relation, &head)
+                    engine.directory_root(live.core.store(), table, key.relation, &head)
                 })
                 .map_err(|_| {
                     commonfabric_core_store::binding::Error::Format("Cannot load directory image")
@@ -1155,6 +1167,17 @@ impl Execution<'_> {
                 if peer.is_none() {
                     named = named.scanning();
                 }
+                named = reader
+                    .read(|snapshot| {
+                        Ok(named.over_stored_indexes(|relation| {
+                            let key = RelationKey {
+                                lineage: plan.header.lineage,
+                                relation,
+                            };
+                            snapshot.has_indexes(key, &plan.relations[&relation])
+                        }))
+                    })
+                    .ok()?;
                 // A lineage-wide index cannot page past a sibling's rows.
                 if !other_owners.is_empty() {
                     return None;
@@ -1573,7 +1596,9 @@ impl Execution<'_> {
                     relation,
                 };
                 if !reader
-                    .read(|s| viewer.projection_admitted(s, key, &instance))
+                    .read(|s| {
+                        viewer.projection_admitted(s, key, &instance, &plan.relations[&relation])
+                    })
                     .ok()?
                 {
                     return None;
@@ -1610,7 +1635,12 @@ impl Execution<'_> {
                         }
                         return relation_rows(snapshot, key).map(Some);
                     }
-                    if !viewer.projection_admitted(snapshot, key, &instance)? {
+                    if !viewer.projection_admitted(
+                        snapshot,
+                        key,
+                        &instance,
+                        &plan.relations[&relation],
+                    )? {
                         // A grant outside this space requires actor clearance only
                         // if Home supplies a fallback. Let the full load decide.
                         if viewer.has_read_grant && viewer.grant.is_none() {
@@ -1661,6 +1691,9 @@ impl Execution<'_> {
                     .map(|row| ConfirmedRow { relation, row }),
             );
         }
+        reader
+            .read(|s| layout::fit_earlier_plan(plan, s, &store, &mut rows))
+            .ok()?;
         if configured || installed.branch.is_some() {
             crate::exec_core::columns::defaults(plan, &mut rows).ok()?;
         } else if !plan.interface.field_scopes.is_empty() {
