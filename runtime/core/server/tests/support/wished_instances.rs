@@ -891,7 +891,7 @@ async fn a_revoked_grant_ends_the_session_that_shows_a_card() {
     let revoked = commonfabric_core_identity::Revocation::sign(&key(1), issuer, Target::Id(id));
     let revoked = one(revoked.unwrap().encode().unwrap());
     let revoke = event(
-        cards.space,
+        cards.spaces[0],
         81,
         SpaceVerbId::RevokeDelegation,
         revoked,
