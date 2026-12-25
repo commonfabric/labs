@@ -1357,7 +1357,7 @@ async fn a_merge_keeps_a_file_that_was_added_on_a_branch() {
     // A new branch ends the sessions that have a page of the space open, so this
     // person calls the verbs of the pattern without one.
     let url = format!("ws://{}/ws", site.addr);
-    let kind = commonfabric_core_server::session::ClientKind::Row;
+    let kind = commonfabric_core_abi::session::ClientKind::Row;
     let (mut owner, token) = socket::open_kind(url, 1, kind).await;
     let bytes = |value: Vec<u8>| arguments(&[(1, call::Value::Bytes(value))].into()).unwrap();
     let at = bytes(head.to_le_bytes().to_vec());
@@ -1375,7 +1375,8 @@ async fn a_merge_keeps_a_file_that_was_added_on_a_branch() {
 
     let (picture, code) = site.picture(token).await;
     let picture = Some(Argument::Blob(Box::new(picture), code));
-    let append = site.message(&owner, site.verbs["append"], None, picture);
+    let mut append = site.message(&owner, site.verbs["append"], None, picture);
+    append.instance = site.instance.to_vec();
     let id = append.client_event_id.clone();
     let scope = u64::from_le_bytes(branch.as_slice().try_into().unwrap());
     let append = ClientMessage::Event(append).encode_scoped(Some(scope));

@@ -294,8 +294,11 @@ async fn save_next(desk: &mut Desk, app: &App, source: String, branch: Option<u6
 /// saved on the branch has a field that this plan does not have.
 #[tokio::test]
 async fn an_event_writes_a_field_that_a_save_on_its_branch_added() {
-    let (mut desk, root) = Desk::rooted(LOOK).await;
-    let source = LOOK
+    let first = LOOK
+        .replace("type State = {", "type State = {before:Default<number,0>;")
+        .replace("add:add(s),", "add:add(s), before:s.before,");
+    let (mut desk, root) = Desk::rooted(&first).await;
+    let source = first
         .replace("type State = {", "type State = {level:Default<number,0>;")
         .replace(
             "export const Page",
