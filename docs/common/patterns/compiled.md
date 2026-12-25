@@ -103,13 +103,14 @@ call has to read every row, `cf check` and `cf save` list a notice with the rule
 its rows hold a reference, a record or an array, or when the same handler also
 reads the list in another way.
 
-Declare an empty stored collection as `Default<Row[], []>`. An entry pattern
-can start a shared collection with public literals such as
+Declare an empty stored collection as `Default<Row[], []>`. An entry pattern can
+start a shared collection with public literals such as
 `Default<Row[], [{ flavor: "plum" }]>`. Use plain scalar fields without
 policies, scope overrides or field defaults. Passing rows at creation replaces
 the starting rows. Passing `[]` starts empty. In a handler, append an inline
 object literal with `rows.push({ flavor: "pear" })` or remove a row with
-`rows.remove(row)`. Read any field you still need into a `const` before you
+`rows.remove(row)`. A handler can add to one list in several places, such as the
+two branches of an `if`. Read any field you still need into a `const` before you
 remove its row. A loop collects the rows to remove in an array and removes them
 afterwards, unless each step removes only the row it visits. Never reassign the
 collection field.
@@ -1873,6 +1874,20 @@ event binding where it cannot, `cf check` and `cf save` return a `CLIENT-50`
 notice, and the page shows the result only when the answer arrives. The notice
 is for information. It remains when the control shows a pending action.
 
+A pressed control that still waits for the server's answer after 150 ms, and
+whose result the page does not show yet, pulses slowly between 90 and 70 percent
+of its opacity, and the browser marks it `aria-busy`. With the reduced motion
+preference it fades to 70 percent and stays there. A checkbox, a select, a chip,
+a file picker, a submitting field and a row with `onClick` get this sign too. A
+control that a trusted surface confirms gets it after the confirmation. Typing
+does not, and neither does a set of tabs or a map. The control can still be
+used, and the sign ends when the server has accepted or refused every press of
+the control, or when the view is gone. While the connection is lost, the sign of
+a press stays. Only a press on a reviewed control that still waited in the page
+is refused then, with a message, and its sign ends. A control that sets
+`aria-busy` in the view keeps its own value and gets no sign. Neither does a
+control with a pending text, as the rest of this section describes.
+
 A browser may have enough information to show a proposed value even when a
 handler reads rows outside the window. Give a button or a submitting
 `cf-textarea` a nonempty `data-pending-group` and a `data-pending-text` string
@@ -2187,3 +2202,8 @@ to preserve an ID or `--retire SECTION:NAME` to reserve it permanently.
 Repeat the same flags with `cf save` after reviewing the changes. Only a
 successful save updates the lock. See [Spaces and source](../../development/cf.md#spaces-and-source)
 for revision guards and examples.
+
+An entry with `interface:` in its name is what the pattern declares of another
+one, such as the type in `InstanceRef<Board>`. The rest of the name changes with
+that type. Pass `--rename` for these entries, because an existing connection has
+their ID. After `--retire`, the save is refused while an instance is connected.
