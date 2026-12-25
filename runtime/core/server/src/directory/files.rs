@@ -653,13 +653,7 @@ mod tests {
                 Value::Upload(Box::new((file.clone(), code.clone()))),
                 labels.public(),
             );
-            admit(
-                &mut datum,
-                (alice, author.as_ref()),
-                Some(&store),
-                &mut labels,
-            )
-            .unwrap();
+            admit(&mut datum, (alice, author.as_ref()), &store, &mut labels).unwrap();
             let integrity = labels.resolve(&datum.label).unwrap().integrity().to_vec();
             let authors = integrity.iter().filter(|a| a.is_authorship());
             assert!(authors.eq(author.iter()), "{integrity:?}");
