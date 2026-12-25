@@ -29,7 +29,7 @@ keeps the file of the change it takes back and adds one of its own.
 `deno task compare-row-plans` fails where a file of the base commit is missing
 or changed.
 
-The version is the number of files here plus the 35 changes that
+The version is the number of files here plus the changes that
 `../src/version.rs` lists. To find the change behind a later version, count the
 files in the order in which they reached `main`:
 

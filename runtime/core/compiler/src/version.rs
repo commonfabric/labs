@@ -43,10 +43,11 @@ const PLAN_CHANGES: &[&str] = &[
     "A plan states the names of the arguments of its verbs and of the verbs it calls.",
     "A handler can `push` to a list that it takes from its state by name.",
     "A function can end with an assignment, and with a call that gives no value.",
+    "An event arrow passes values that the event sends by their own names. [refused]",
 ]; // Closed. Add a file to `plan-changes/` instead.
 
 const _: () = assert!(
-    PLAN_CHANGES.len() == 35,
+    PLAN_CHANGES.len() == 36,
     "`PLAN_CHANGES` is closed. Move your line to a file of its own, \
      `runtime/core/compiler/plan-changes/<pull request number>.txt`."
 );
