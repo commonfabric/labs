@@ -82,7 +82,9 @@ impl AgentPayload {
     }
 }
 
-/// Only a host constructs this envelope, from the admitted typed event.
+/// Only a host constructs this envelope, from the admitted typed event. A press
+/// counts only for the run that it started, and the request does not say which
+/// press that is. So the evidence of a press stays here (LABEL-129).
 pub fn agent_bytes(
     payload: &commonfabric_core_exec::Datum,
     labels: &LabelDictionary,
@@ -126,7 +128,11 @@ pub fn agent_bytes(
                     // VIEW-68 applies to the firing. Authorship belongs to
                     // the bytes of this part alone (AGENT-50).
                     confidentiality: label.join(trigger).confidentiality().to_vec(),
-                    integrity: label.integrity().to_vec(),
+                    integrity: {
+                        let mut claims = label.integrity().to_vec();
+                        claims.retain(|claim| !matches!(claim, IntegrityAtom::PromptSlotBound(_)));
+                        claims
+                    },
                 },
             ))
         })
@@ -251,7 +257,7 @@ impl Registry {
         if spec.repeatable
             || !spec.idempotent
             || spec.integrity.is_empty()
-            || spec.integrity.iter().any(IntegrityAtom::is_authorship)
+            || spec.integrity.iter().any(IntegrityAtom::is_of_one_value)
             || target.workers.is_empty()
             || !(1..=9_007_199_254_740_991).contains(&target.max_lease_ms)
             || self.harness_target(target.instance).is_some()
@@ -772,6 +778,49 @@ mod tests {
         ] {
             assert!(agent_bytes(&request, &labels, [1; 32], true, 1).is_none());
         }
+    }
+
+    #[test]
+    fn the_evidence_of_a_press_does_not_reach_a_harness() {
+        use commonfabric_core_kernel::{CommandCapture, FactoredLabel};
+
+        let mut labels = LabelDictionary::new();
+        let author = IntegrityAtom::AuthoredBy {
+            sender: "did:ada".into(),
+            message_id: None,
+        };
+        let press = IntegrityAtom::PromptSlotBound(Box::new(CommandCapture {
+            kernel_name: "commonfabric-server".into(),
+            subject: "did:ada".into(),
+            surface: "bakery".into(),
+            event_id: "e1".into(),
+            value_digest: [2; 32],
+        }));
+        let label = Label {
+            confidentiality: vec![],
+            integrity: vec![author.clone(), press],
+        };
+        let label = labels
+            .intern(FactoredLabel::new(label, vec![]).unwrap())
+            .unwrap();
+        let datum = |v| Datum::new(v, labels.public());
+        let text = |v: &str| V::Text(Text::from(v));
+        let payload = datum(V::Record(
+            [
+                (
+                    0,
+                    datum(V::Array(vec![Datum::new(text("Order rye"), label)])),
+                ),
+                (1, datum(V::Array(vec![]))),
+                (2, datum(text(""))),
+                (3, datum(V::Bool(false))),
+                (4, datum(text("{}"))),
+            ]
+            .into(),
+        ));
+        let bytes = agent_bytes(&payload, &labels, [1; 32], true).unwrap();
+        let task = AgentPayload::decode(&bytes).unwrap();
+        assert_eq!(task.parts[0].1.integrity, [author]);
     }
 
     #[test]

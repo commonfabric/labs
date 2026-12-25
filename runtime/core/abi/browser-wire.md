@@ -132,10 +132,12 @@ canonical envelopes.
   contiguous u64 delivery number starting at one. The tag's high nibble
   identifies a live delivery (0), replacement first (1), deferred frame fragment
   (2), or window refusal (3). The reply echoes the applied number followed by a
-  sorted list of plan hashes. If the core canceled events, a list of their
-  identifiers follows the hashes. A gap or repeat fails the call. The host
-  advances confirmed positions, settles events, and stops retries for canceled
-  events on this acknowledgment, before the next paint.
+  sorted list of the hashes of the plans that the core holds. After a first,
+  this list has no other version of the pattern that the view shows, and the
+  host sends it when it continues that view. If the core canceled events, a list
+  of their identifiers follows the hashes. A gap or repeat fails the call. The
+  host advances confirmed positions, settles events, and stops retries for
+  canceled events on this acknowledgment, before the next paint.
 - Before delivering views from a new authenticated session to a retained core,
   the host calls `deliver` with a local reconnect control. Its CRAB header is
   followed by kind `0x47` and a zero u32 body length. It consumes no delivery

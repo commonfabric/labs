@@ -999,6 +999,117 @@ async fn principal_arrays_require_a_canonical_did_for_every_element() -> Result<
     Ok(())
 }
 
+/// Reads a type as `messages.json` writes it.
+fn declared(json: &Json) -> commonfabric_core_protocol::describe::Type {
+    use commonfabric_core_protocol::describe::{Field, Type};
+    let inner = || Box::new(declared(&json["element"]));
+    let number = |json: &Json| json.as_u64().unwrap().try_into().unwrap();
+    let fields = || {
+        let field = |f: &Json| Field {
+            id: number(&f["id"]),
+            name: f["name"].as_str().unwrap().into(),
+            optional: f["optional"].as_bool().unwrap(),
+            label: String::new(),
+            ty: declared(&f["type"]),
+        };
+        json["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(field)
+            .collect()
+    };
+    match json["kind"].as_str().unwrap() {
+        "scalar" => Type::Scalar(json["name"].as_str().unwrap().into()),
+        "array" => Type::Array(inner()),
+        "optional" => Type::Optional(inner()),
+        "record" => Type::Record(fields()),
+        "union" => Type::Union(fields()),
+        "reference" => Type::Reference(number(&json["rowType"])),
+        "instance" => Type::Instance(number(&json["interfaceId"])),
+        kind => panic!("Unknown kind {kind}"),
+    }
+}
+
+/// The file holds, for each kind of type, the JSON texts that an event takes.
+#[tokio::test]
+async fn an_event_takes_exactly_the_values_of_the_shared_file() -> Result<()> {
+    use commonfabric_core_ir::plan::{LineageId, PlanHash};
+    use commonfabric_core_protocol::describe::{ExportKind, Field, Type};
+    use commonfabric_core_protocol::resolve::{Kind, Resolve, Resolved, ResolvedMessage};
+    let file: Json = serde_json::from_str(include_str!("../../../abi/vectors/arguments.json"))?;
+    let target = commonfabric_core_address::parse_strict(file["target"].as_str().unwrap())?;
+    let dir = tempfile::tempdir()?;
+    let (mut client, mut peer) = journal_session(Journal(dir.path().to_owned())).await?;
+
+    // Every address belongs to an instance.
+    let resolves = async {
+        for seq in 1.. {
+            let request = Resolve::decode(&binary(&mut peer).await?).unwrap();
+            let address = commonfabric_core_address::parse_strict(&request.address)?;
+            let reply = ResolvedMessage {
+                seq,
+                request_id: request.request_id,
+                result: Resolved::Found {
+                    kind: Kind::Instance {
+                        lineage: LineageId([1; 32]),
+                        plan: PlanHash([2; 32]),
+                    },
+                    space: crate::space(&address)?,
+                    entity: [0; 32],
+                    canonical: request.address,
+                },
+            };
+            send(&mut peer, 0, reply.encode().unwrap()).await?;
+        }
+        Ok(())
+    };
+    let checks = async {
+        for case in file["cases"].as_array().unwrap() {
+            let mut verb = items_query();
+            verb.kind = ExportKind::Verb;
+            verb.event = Some(Type::Record(vec![Field {
+                id: 0,
+                name: "value".into(),
+                optional: false,
+                label: String::new(),
+                ty: declared(&case["type"]),
+            }]));
+            for (list, taken) in [("takes", true), ("takesByNumber", true), ("refuses", false)] {
+                for value in case[list].as_array().into_iter().flatten() {
+                    let text = format!(r#"{{"value":{}}}"#, value.as_str().unwrap());
+                    let event = match serde_json::from_str(&text) {
+                        Ok(args) => {
+                            let plan = PlanHash([2; 32]);
+                            let id = [3; 32];
+                            crate::values::event(
+                                &mut client,
+                                &target,
+                                [1; 32],
+                                plan,
+                                &verb,
+                                id,
+                                &args,
+                            )
+                            .await
+                        }
+                        Err(e) => Err(e.into()),
+                    };
+                    assert_eq!(event.is_ok(), taken, "{} {text}", case["name"]);
+                }
+            }
+        }
+        Ok(())
+    };
+    timeout(TIMEOUT, async {
+        tokio::select! {
+            done = checks => done,
+            done = resolves => done,
+        }
+    })
+    .await?
+}
+
 /// Resolves one instance with an empty verb and a query backed by a separate view.
 async fn describe_target(peer: &mut Socket, space: Id) -> Result<()> {
     describe_export(peer, space, items_query()).await

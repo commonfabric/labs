@@ -1180,6 +1180,47 @@ export const shows = test("shows", t => {
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
+#[test]
+fn a_button_sends_the_optional_fields_of_an_event() {
+    let main = r##"import {type Default, handler, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+type Item = { name: string; size?: number };
+type State = { items: Default<Item[], []>; got: Default<string, ""> };
+const add = handler<Item, State>(({ name, size }, s) => { s.items.push({ name, size }); });
+const pick = handler<Item, State>(({ name, size }, s) => { s.got = name + (size === undefined ? "" : String(size)); });
+export const App = pattern((s: PatternState<State>) => {
+  const send = pick(s);
+  return {
+    add: add(s),
+    got: s.got,
+    [UI]: <div>
+      <button onClick={() => send({ name: "constant ", size: 3 })}>Constant</button>
+      <button onClick={() => send({ name: "missing" })}>Missing</button>
+      {s.items.map((item) => <button onClick={() => send({ name: item.name, size: item.size })}>{"Item " + item.name}</button>)}
+    </div>,
+  };
+});"##;
+    let tests = r##"import {button, test} from "@commonfabric/pattern-language/test";
+import {App} from "./main.tsx";
+export const sends = test("sends", t => {
+  const ada = t.owner("Ada");
+  const app = App({});
+  return [
+    ada.sends(app.add, { name: "fig", size: 4 }),
+    ada.sends(app.add, { name: "plum" }),
+    ada.presses(button("Constant")),
+    ada.sees(app.got, "constant 3"),
+    ada.presses(button("Missing")),
+    ada.sees(app.got, "missing"),
+    ada.presses(button("Item fig")),
+    ada.sees(app.got, "fig4"),
+    ada.presses(button("Item plum")),
+    ada.sees(app.got, "plum"),
+  ];
+});"##;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
 fn compile_list(source: &str, tests: &str) -> commonfabric_core_ir::pattern_test::TestPlan {
     compile_test_bundle(&CompileRequest {
         entry: "main.test.tsx".into(),

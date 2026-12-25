@@ -4795,6 +4795,7 @@ impl Shared {
             Request::Describe(m) => crate::describe::describe_path(
                 live.core.store(),
                 m,
+                &live.path_reader(peer, branch),
                 |m, names| {
                     let p = live.instance_plan(peer, m.instance, branch)?;
                     let mut d = p.describe(m, access, peer, &live.core, names)?;
