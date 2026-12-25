@@ -6888,9 +6888,9 @@ export const Page = pattern((s:PatternState<State>)=>{
     server.stop().await;
 }
 
-// VIEW-79. A list of another instance that is missing itself has a reason too.
+// VIEW-79. A list of another instance that failed there has a reason too.
 #[tokio::test]
-async fn a_page_stays_when_the_list_that_it_shows_is_dropped() {
+async fn a_page_stays_when_the_list_of_another_instance_fails() {
     use commonfabric_core_ir::plan::UnavailableReason;
     use commonfabric_core_protocol::payload::{Edit, decode_projection};
 
@@ -6899,7 +6899,8 @@ async fn a_page_stays_when_the_list_that_it_shows_is_dropped() {
     let (mut owner, space) = setup(&server).await;
     let topic = r#"
 import {pattern,type PatternState} from "@commonfabric/pattern-language";
-export const Page = pattern((s:PatternState<{title:string}>)=>({title:s.title, names:[s.title]}));
+const named = (title:string):string[] => { if (title==="Bad") throw new Error("bad"); return [title]; };
+export const Page = pattern((s:PatternState<{title:string}>)=>({title:s.title, names:named(s.title)}));
 "#;
     let source = r#"
 import {pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
@@ -6909,33 +6910,31 @@ export const Page = pattern((s:PatternState<{card:Topic;note:string}>)=>({
 }));
 "#;
     let topics = pattern(&mut owner, space, topic, 1).await;
-    let card = instance(&mut owner, space, &topics, 2, &[("title", text("Tea"))]).await;
-    let lock = pattern(&mut owner, space, source, 3).await;
-    let inputs = [("card", Value::Ref(card.1)), ("note", text("here"))];
-    let page = instance(&mut owner, space, &lock, 4, &inputs).await;
-    drop(watch(&server, 1, page, &lock, "Tea").await);
-    let without = topic.replace(", names:[s.title]", "");
-    let updated = upgrade(&mut owner, space, &without, &topics, 20, 1).await;
-    assert!(
-        matches!(updated, SaveResult::Accepted { .. }),
-        "{updated:?}"
-    );
-    let ServerMessage::First(first) = open(&server, 1, page, &lock).await else {
-        panic!("no page")
-    };
-    let edits = decode_projection(&first.rows, false).unwrap();
-    let reasons: Vec<_> = edits
-        .values()
-        .flatten()
-        .filter_map(|edit| match edit {
-            Edit::Reason(reason) => *reason,
-            _ => None,
-        })
-        .collect();
-    assert_eq!(reasons, [UnavailableReason::Error]);
-    let table = [first.rows, first.dictionaries.identifiers].concat();
-    assert!(contains_value(&table, text("here")));
-    assert!(!contains_value(&table, text("Tea")));
+    let lock = pattern(&mut owner, space, source, 2).await;
+    for (n, title, expected) in [
+        (3, "Tea", vec![]),
+        (5, "Bad", vec![UnavailableReason::Error]),
+    ] {
+        let card = instance(&mut owner, space, &topics, n, &[("title", text(title))]).await;
+        let inputs = [("card", Value::Ref(card.1)), ("note", text("here"))];
+        let page = instance(&mut owner, space, &lock, n + 1, &inputs).await;
+        let ServerMessage::First(first) = open(&server, 1, page, &lock).await else {
+            panic!("no page for {title}")
+        };
+        let edits = decode_projection(&first.rows, false).unwrap();
+        let reasons: Vec<_> = edits
+            .values()
+            .flatten()
+            .filter_map(|edit| match edit {
+                Edit::Reason(reason) => *reason,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasons, expected);
+        let table = [first.rows, first.dictionaries.identifiers].concat();
+        assert!(contains_value(&table, text("here")));
+        assert_eq!(contains_value(&table, text("Tea")), title == "Tea");
+    }
     server.stop().await;
 }
 
