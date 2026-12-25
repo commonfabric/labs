@@ -39,7 +39,7 @@ export const Page = pattern((s:PatternState<State>)=>({send:send(s),items:s.item
 /// arrives and is drawn.
 #[tokio::test]
 async fn a_part_of_another_program_shows_no_other_field_of_the_page() {
-    let nothing = PAGE.replace(" item={s.items.at(0)}", "");
+    let nothing = PAGE.replace("s.items.at(0)", "undefined");
     let same = "text:string;hidden:string";
     let swapped = "hidden:string;text:string";
     let cases = [(nothing.as_str(), same), (PAGE, same), (PAGE, swapped)];
