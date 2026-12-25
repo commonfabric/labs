@@ -4,6 +4,7 @@ import { changedReview } from "@commonfabric/client";
 import { holderLocation, refusalMessage } from "../src/row/mount.ts";
 import { binaryRecords } from "@commonfabric/client/host";
 import { expect } from "@std/expect";
+import { stub } from "@std/testing/mock";
 import { FakeTime } from "@std/testing/time";
 
 import { sha256 } from "@commonfabric/content-hash";
@@ -1764,17 +1765,20 @@ describe("T-SHARE-14 room creation", () => {
 
     // 2. Persistent busy refusals stop once maxWaitMs expires.
     {
-      let attempts = 0;
+      using time = new FakeTime();
+      // `FakeTime` leaves the monotonic clock alone.
+      using _now = stub(performance, "now", () => Date.now());
+      const sent: number[] = [];
       const messages: unknown[] = [];
       const fakeSocket = {
         readyState: WebSocket.OPEN,
         send(bytes: Bytes) {
-          attempts++;
+          sent.push(Date.now() - time.start);
           const decoded = decodeSpaceMessage(bytes);
           if (decoded.kind !== "create") throw new Error("Expected create");
           messages.push({
             kind: "refusal",
-            seq: BigInt(attempts),
+            seq: BigInt(sent.length),
             subId: 0,
             requestId: decoded.requestId,
             reason: "busy",
@@ -1788,7 +1792,8 @@ describe("T-SHARE-14 room creation", () => {
         messages,
         receive: (index: number) => Promise.resolve(messages[index]),
       } as unknown as Parameters<typeof exchangeGenesis>[1];
-      await expect(
+      let waiting = true;
+      const ended = expect(
         exchangeGenesis(
           fakeSocket,
           fakeDriver,
@@ -1800,8 +1805,15 @@ describe("T-SHARE-14 room creation", () => {
           undefined,
           { maxWaitMs: 35 },
         ),
-      ).rejects.toThrow(DirectoryBusy);
-      expect(attempts).toBeGreaterThanOrEqual(2);
+      ).rejects.toThrow(DirectoryBusy).finally(() => waiting = false);
+      while (waiting) {
+        if (!await time.nextAsync() && waiting) {
+          throw new Error("The client waits for an answer that never comes");
+        }
+      }
+      await ended;
+      expect(sent).toEqual([0, 10, 20, 30]);
+      expect(Date.now() - time.start).toBe(35);
     }
   });
 
