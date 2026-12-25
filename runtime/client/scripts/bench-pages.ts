@@ -76,6 +76,7 @@ const callSchema = z.strictObject({
 
 type Call = z.infer<typeof callSchema>;
 
+/** An instance of an entry that the benchmark makes and fills. */
 const instanceSchema = z.strictObject({
   entry: z.string(),
 
@@ -122,6 +123,7 @@ const pageSchema = instanceSchema.extend({
   { error: "A source has neither visitors nor sources" },
 );
 
+/** The file that names the pages, such as `runtime/client/bench/pages.json`. */
 export const listSchema = z.strictObject({
   /** The directory of the entries, relative to the list. */
   root: z.string(),
@@ -740,6 +742,9 @@ async function main() {
     const serve = (visit: (local: string) => Promise<void>) =>
       withServer(binary, ["serve", home, "--assets", assets], visit, {
         CF_WORK_LOG: logPath,
+        // One person saves a pattern in every space, which on a fast machine is
+        // more than the 30 that a server compiles for a person in a minute.
+        CF_COMPILE_PER_MINUTE: "1000",
       });
     const client = (local: string) => ({ file }: Person): Cf => (...args) =>
       output(binary, [
