@@ -54,17 +54,17 @@ of plan 5 ends that. `editor_rows` sends only the fields that a control shows.
 
 ### Changes to the CFC specification, in order
 
-L and A to F are new. The first six serve the changes that give people the most.
-B and F come next, because 10.2 and 8.9 land early. The others are written when
-their plan starts.
+A to F are new, and A is written. The first six serve the changes that give
+people the most. B and F come next, because 10.2 and 8.9 land early. The others
+are written when their plan starts.
 
 | | Pull request | What it has to say | Carried out by |
 | --- | --- | --- | --- |
-| 1 | L, small: specs#172 | Following a link is the person's act (CFC §8.10.8) | 14.1 for private bookmarks, 14.3 |
+| 1 | specs#172, open | Following a link is the person's act | LABEL-109 for typed links, 14.3 |
 | 2 | specs#161, one option to choose | Only the person concerned may read the answer that they may not read a value | 1.5 for `isRefused` |
 | 3 | specs#157, as it is | A release removes a clause only if it covers every alternative | 3.2 |
 | 4 | specs#158, as it is | A press on a declared control publishes what the control showed, without an endorsement. The audience of a field without readers is the members of its space, and a member of X may lift `Space(X)` | 3.2, 3.4 |
-| 5 | A | A field without readers has the label of its space, which no write changes. A value keeps its label. What decided a write has to fit (text in plan 2). A declaration that names the acting person is bound at the write | 2.5, 13.1 |
+| 5 | A: specs#173, open | A field without readers has the label of its space, which no write changes. A value keeps its label. What decided a write has to fit. A declaration that names the acting person is bound at the write. Still to add: a space fits another one if everybody who reads the second reads the first (plan 2) | 2.5, 2.5b, 13.1 |
 | 6 | specs#166, amended | One statement for every service, not only models. Typed text has the readers of its field | 6.2a, 6.5, 6.6 |
 | 7 | E | A refused list withholds its place and not the page (§8.17.2) | 1.6 |
 | 8 | specs#50, one sentence | The runtime names no second author for an unchanged value | 4.2 for `attest`, 4.3 |
@@ -77,7 +77,7 @@ their plan starts.
 Most changes follow specs#158, so it states only what 3.2 and 3.4 need.
 specs#157 is based on `codex/cfc-chain-proofs`, not on `main`; its author says
 whether it can move. The code conforms to specs#165 already. specs#168 uses the
-gate of A and follows it. L comes first because 14.1 has to land before 2.2.
+gate of A and follows it.
 
 Each pull request has one marker, at the function of the kernel that decides.
 Change 1 frees three, and the merge of specs#126 frees 25. A change of what CFC
