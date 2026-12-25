@@ -7,7 +7,7 @@
 ///
 /// No line is ever removed or changed, because stored plans can already name
 /// its version.
-const PLAN_CHANGES: &[&str; 35] = &[
+const PLAN_CHANGES: &[&str] = &[
     "The compiler has a version.",
     "A tuple has a type of its own beside a record with the same types.",
     "A freshness interval of less than one minute is refused.",
@@ -44,6 +44,12 @@ const PLAN_CHANGES: &[&str; 35] = &[
     "A handler can `push` to a list that it takes from its state by name.",
     "A function can end with an assignment, and with a call that gives no value.",
 ];
+
+const _: () = assert!(
+    PLAN_CHANGES.len() == 35,
+    "`PLAN_CHANGES` is closed. Move your line to a file of its own, \
+     `runtime/core/compiler/plan-changes/<pull request number>.txt`."
+);
 
 /// The compiler's version: the number of changes in `PLAN_CHANGES` and in
 /// `plan-changes/`. A higher one is a later compiler.
