@@ -207,6 +207,7 @@ const close = handler<void, State>((_, s) => { s.open = false; });
 const rename = handler<void, State>((_, s) => { for (const line of s.lines) line.text = line.text + "!"; });
 const first = handler<void, State>((_, s) => { s.lines.push({ text: "first" }); s.chosen = s.lines.at(-1); });
 const add = handler<void, State>((_, s) => { ADD });
+const strike = handler<void, State>((_, s) => { for (const mark of s.marks) mark.line.text = mark.line.text + " struck"; });
 const Bar = pattern((s: PatternState<{ press: Verb<void> }>) => ({
   [UI]: <nav><button onClick={s.press}>Child</button></nav>,
 }));
@@ -214,7 +215,7 @@ export default pattern((s: PatternState<State>) => ({
   [UI]: <main>
     <button onClick={add(s)}>Add</button><button onClick={close(s)}>Close</button>
     <button onClick={rename(s)}>Rename</button><button onClick={first(s)}>First</button>
-    <Bar press={add(s)} />
+    <button onClick={strike(s)}>Strike</button><Bar press={add(s)} />
     <i>{s.open ? "open" : "closed"}</i>{s.lines.map((line) => <p>{line.text}</p>)}
     <b>{s.chosen?.text ?? "none"}</b><em>{s.picked?.text ?? "none"}</em>
     <q>{s.mode ?? "view"}</q><u>{s.draft}</u>
@@ -245,15 +246,21 @@ fn held(view: &View) -> [String; 5] {
     ]
 }
 
-/// Loses the answer to a press that creates rows, lets another person press
-/// `other`, and gives what the tab holds once the stored answer has come.
-async fn held_after(plan: CompiledPlan, earlier: bool, other: Option<(&str, &str)>) -> [String; 5] {
+/// Loses the answer to a press on `button` that creates rows, lets another
+/// person press `other`, and gives what the tab holds once the stored answer
+/// has come.
+async fn held_after(
+    plan: CompiledPlan,
+    button: &str,
+    earlier: bool,
+    other: Option<(&str, &str)>,
+) -> [String; 5] {
     let mut app = Harness::install(plan, &[1, 2]).await;
     if earlier {
         app.fire(1, click("First")).await;
         assert_eq!(app.view(1).one("b").text, "first");
     }
-    let added = app.submit(1, click("Add"));
+    let added = app.submit(1, click(button));
     app.lose_reply(&added).await;
     if let Some((button, shown)) = other {
         app.fire(0, click(button)).await;
@@ -267,24 +274,65 @@ async fn held_after(plan: CompiledPlan, earlier: bool, other: Option<(&str, &str
 }
 
 /// Every way of holding a row forgets it. The other values of the press stay,
-/// and the row from before the press does not come back beside them.
+/// and the row from before the press does not come back beside them. After a
+/// press in a pattern within the page, the stored answer has no row to compare.
 #[tokio::test]
 async fn a_tab_forgets_a_new_row_that_it_cannot_find_again() {
     let add = format!(
         r#"for (const text of ["other", "mine"]) if (s.open || text !== "other") s.lines.push({{ text }}); {HOLD}"#
     );
     for earlier in [false, true] {
-        let kept = held_after(choices(&add), earlier, None).await;
+        let close = Some(("Close", "closed"));
+        let kept = held_after(choices(&add), "Add", earlier, None).await;
         assert_eq!(kept, ["mine", "mine", "mine", "edit", ""], "{earlier}");
-        let lost = held_after(choices(&add), earlier, Some(("Close", "closed"))).await;
-        assert_eq!(lost, ["none", "none", "", "edit", ""], "{earlier}");
+        for (button, other) in [("Add", close), ("Child", None), ("Child", close)] {
+            let lost = held_after(choices(&add), button, earlier, other).await;
+            let name = format!("{earlier} {button} {other:?}");
+            assert_eq!(lost, ["none", "none", "", "edit", ""], "{name}");
+        }
+    }
+}
+
+/// A field that needs a row keeps the one from before the press. The tab shows
+/// that row, so the next press changes the row that the person sees.
+#[tokio::test]
+async fn a_field_that_needs_a_row_keeps_the_one_that_the_tab_shows() {
+    let add = r#"const mark = s.marks.at(0);
+  if (mark === undefined) {
+    s.lines.push({ text: "first" });
+    const line = s.lines.at(-1);
+    if (line !== undefined) s.marks.push({ line });
+  } else {
+    for (const text of ["other", "mine"]) if (s.open || text !== "other") s.lines.push({ text });
+    const line = s.lines.at(-1);
+    if (line !== undefined) mark.line = line;
+  }"#;
+    for (close, held, lines) in [
+        (false, "mine struck", ["first", "other", "mine struck"]),
+        (true, "first struck", ["first struck", "other", "mine"]),
+    ] {
+        let mut app = Harness::install(choices(add), &[1, 2]).await;
+        app.fire(1, click("Add")).await;
+        let added = app.submit(1, click("Add"));
+        app.lose_reply(&added).await;
+        if close {
+            app.fire(0, click("Close")).await;
+            app.shows(1, "closed").await;
+        }
+        app.settle(added).await;
+        let shown = held.trim_end_matches(" struck");
+        assert_eq!(texts(app.view(1), "li"), [shown]);
+        app.fire(1, click("Strike")).await;
+        assert_eq!(texts(app.view(1), "li"), [held]);
+        assert_eq!(texts(app.view(1), "p"), lines);
+        app.shutdown().await;
     }
 }
 
 #[tokio::test]
 async fn a_tab_forgets_a_new_row_that_somebody_changed_before_the_answer() {
     let add = format!(r#"s.lines.push({{ text: "mine" }}); {HOLD}"#);
-    let held = held_after(choices(&add), false, Some(("Rename", "mine!"))).await;
+    let held = held_after(choices(&add), "Add", false, Some(("Rename", "mine!"))).await;
     assert_eq!(held, ["none", "none", "", "edit", ""]);
 }
 
@@ -318,7 +366,7 @@ async fn a_tab_forgets_new_rows_that_differ_in_a_withheld_field() {
     let add = format!(
         r#"for (const secret of ["a", "b"]) if (s.open || secret !== "a") s.lines.push({{ text: "same", secret }}); {HOLD}"#
     );
-    let held = held_after(choices(&add), false, Some(("Close", "closed"))).await;
+    let held = held_after(choices(&add), "Add", false, Some(("Close", "closed"))).await;
     assert_eq!(held, ["none", "none", "", "edit", ""]);
 }
 
