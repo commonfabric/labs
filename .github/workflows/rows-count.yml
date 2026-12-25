@@ -1,0 +1,37 @@
+# A trial on a branch of its own. It is not for main.
+name: Rows of short lists, count
+
+on:
+  push:
+    branches: [claude/rows-of-short-lists-count]
+
+permissions:
+  contents: read
+
+jobs:
+  count:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/deno-setup
+      - uses: ./.github/actions/deno-install
+      - run: rustup show
+        working-directory: runtime/core
+      - name: Clippy
+        working-directory: runtime/core
+        run: cargo clippy --locked -p commonfabric-core-server --all-targets -- -D warnings
+      - name: Tests of the facts
+        if: ${{ !cancelled() }}
+        working-directory: runtime/core
+        run: cargo test --locked -p commonfabric-core-server --lib exec_core::facts
+      - name: Count
+        if: ${{ !cancelled() }}
+        run: |
+          deno task check-row-patterns --out "$RUNNER_TEMP/plans" | tail -1
+          cd runtime/core
+          find "$RUNNER_TEMP/plans" -name manifest.json -printf '%h\0' | sort -z |
+            xargs -0 cargo run --locked -q -p commonfabric-core-server --example count_pages |
+            sed "s#$RUNNER_TEMP/plans/##"
