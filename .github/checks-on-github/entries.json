@@ -2,9 +2,11 @@
   {
     "pull": 11219,
     "kinds": [
-      "previous deployment"
+      "own checks"
     ],
-    "extra": "press",
+    "extra": [
+      "press"
+    ],
     "previous": [
       "89ba795313"
     ],
@@ -26,6 +28,9 @@
   },
   {
     "pull": 11208,
+    "extra": [
+      "reasons"
+    ],
     "previous": [
       "89ba795313"
     ],
@@ -33,6 +38,32 @@
   },
   {
     "pull": 11186,
+    "extra": [
+      "homes"
+    ],
+    "previous": [
+      "89ba795313"
+    ],
+    "seconds": 2400
+  },
+  {
+    "pull": 11186,
+    "kinds": [
+      "own checks"
+    ],
+    "extra": [
+      "scans"
+    ],
+    "previous": [
+      "89ba795313"
+    ],
+    "seconds": 2400
+  },
+  {
+    "pull": 11186,
+    "kinds": [
+      "counter-check"
+    ],
     "previous": [
       "89ba795313"
     ],
