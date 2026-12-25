@@ -225,6 +225,9 @@ impl Peer {
     }
 }
 
+/// Fields that say who has a role, each with its instance.
+type RoleFields = BTreeSet<([u8; 32], FieldUse)>;
+
 /// Installed instances share verified plans and retain independent input bindings.
 pub struct BrowserBindings {
     effects: Arc<crate::connectors::Registry>,
@@ -239,7 +242,7 @@ pub struct BrowserBindings {
     reference_consumers: BTreeMap<[u8; 32], BTreeSet<[u8; 32]>>,
     /// The field of each instance that says who has a role, here or in an instance
     /// that takes it from there.
-    role_fields: Arc<std::sync::RwLock<BTreeSet<([u8; 32], FieldUse)>>>,
+    role_fields: Arc<std::sync::RwLock<RoleFields>>,
     links: Option<Arc<dyn LinkResolver>>,
     directory_links: BTreeMap<SessionId, Arc<dyn DirectoryLinks>>,
     publication: engine::Publication,
