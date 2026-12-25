@@ -152,6 +152,12 @@ holds something withheld, but not what it is. The list then works as it does
 today. This step writes the decision into REPLICA-10 and adds no refusal for the
 case.
 
+The decision answers the second question of
+[specs#143](https://github.com/commonfabric/specs/pull/143), whether a local view
+may switch to the server when a withheld row arrives. That request proposes a
+stricter rule and is open. Until it records the decision, the code of this step
+carries `// SPEC-PENDING https://github.com/commonfabric/specs/pull/143`.
+
 A browser that holds the rows does the same work as the server. In a check list
 each row looks for its own position in the list (`indexOf`), so the work grows
 with the square of the length. The evaluator has to answer such a search without
