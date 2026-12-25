@@ -1,24 +1,20 @@
 [
-  {
-    "pulls": [
-      11221
-    ],
-    "kinds": [
-      "clippy"
-    ]
-  },
-  {
-    "pulls": [
-      11112
-    ],
-    "previous": [
-      "83ee3d51e6"
-    ],
-    "kinds": [
-      "previous deployment",
-      "rust 1/2",
-      "rust 2/2",
-      "clippy"
-    ]
-  }
+    {
+        "pulls": [
+            11178
+        ],
+        "kinds": [
+            "clippy"
+        ]
+    },
+    {
+        "pulls": [
+            11232
+        ],
+        "kinds": [
+            "rust 1/2",
+            "rust 2/2",
+            "clippy"
+        ]
+    }
 ]
