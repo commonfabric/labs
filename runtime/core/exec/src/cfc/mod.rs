@@ -222,7 +222,7 @@ impl Session {
         ))
     }
 
-    pub(crate) fn event_time(&self) -> i64 {
+    pub fn event_time(&self) -> i64 {
         self.time
     }
 

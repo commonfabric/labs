@@ -50,15 +50,28 @@ enum Loaded {
 impl Links {
     /// Compiles the pattern for tasks that `readers` may read.
     fn new(readers: &str) -> Self {
-        Self::with_lists(readers, readers)
+        Self::compile(readers, None)
     }
 
     /// Compiles the pattern for two lists of tasks, each with its readers.
     fn with_lists(readers: &str, others: &str) -> Self {
-        let [tasks, others] = [readers, others].map(|readers| match readers {
+        Self::compile(readers, Some(others))
+    }
+
+    fn compile(readers: &str, others: Option<&str>) -> Self {
+        let list = |readers| match readers {
             EVERYBODY => "Default<Task[], []>".to_owned(),
             readers => format!("Confidential<Default<Task[], []>, {readers}>"),
-        });
+        };
+        let tasks = list(readers);
+        // With two lists of tasks, a reference has no list to search.
+        let (others, found) = match others {
+            Some(others) => (format!("others: {};", list(others)), ""),
+            None => (
+                String::new(),
+                r#"found: s.links.map((l) => ({ text: l.note, title: s.tasks.find((t) => t === l.task)?.title ?? "none" })),"#,
+            ),
+        };
         let compiled = compile_pattern(&format!(
             r#"import {{type Confidential, type CurrentPrincipal, type Default, isUnavailable, pattern, type PatternState}} from "@commonfabric/pattern-language";
 interface Task {{ title: string }}
@@ -66,14 +79,14 @@ interface Link {{ note: string; task: Task; also?: Task }}
 interface State {{
   tasks: {tasks};
   links: Link[];
-  others: {others};
+  {others}
 }}
 export const Links = pattern((s: PatternState<State>) => ({{
   notes: s.links.map((l) => ({{ text: l.note }})),
   also: s.links.map((l) => ({{ text: l.note, title: l.also?.title ?? "none" }})),
   titles: s.links.map((l) => ({{ text: l.note, title: l.task.title }})),
   tested: s.links.map((l) => ({{ text: l.note, unread: isUnavailable(l.task.title) }})),
-  found: s.links.map((l) => ({{ text: l.note, title: s.tasks.find((t) => t === l.task)?.title ?? "none" }})),
+  {found}
 }}));"#
         ));
         let mut labels = LabelDictionary::new();
@@ -337,7 +350,7 @@ fn the_list_of_a_row_that_a_reader_may_not_know_of_stays_unknown() {
         for list in ["tasks", "others"] {
             links.task = (list, ALICES);
             for reference in [Reference::Public, Reference::Bobs] {
-                for name in ["notes", "also", "titles", "tested", "found"] {
+                for name in ["notes", "also", "titles", "tested"] {
                     let [before, after] = [true, false].map(|present| {
                         let world = links.world("bob", present, reference, Loaded::All);
                         let list = links.list(name, "bob", &world.unwrap());
