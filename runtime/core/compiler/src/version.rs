@@ -48,6 +48,7 @@ const PLAN_CHANGES: &[&str] = &[
     "Casing follows Unicode 18.",
     "A name in the lock keeps every character of an identifier.",
     "A handler can add to one list in several places.",
+    "A plan states the names of the arguments of its verbs and of the verbs it calls.",
     "A page shows an instance that can be absent or `null`, and a list of texts.",
     "Each arm of a condition in a page shows its own kind of value.",
 ];
