@@ -2341,10 +2341,12 @@ type State = {
     chosen:Wish<string,"space","chosen">;
     told:Default<string,"nothing">;
     choice:Default<string,"nothing">;
+    stamp:Default<number,0>;
     own:PerUser<Confidential<Default<string,"nothing">,Own>>;
 };
 const tell = handler<{note:string},State>(({note},s)=>{s.told=note;});
 const choose = handler<{note:string},State>(({note},s)=>{s.choice=note;});
+const touch = handler<void,State>((_,s)=>{s.stamp+=1;});
 const keep = handler<{note:string},State>(({note},s)=>{s.own=note;});
 export const Page = pattern((s:PatternState<State>)=>{
     const telling=tell(s);
@@ -2354,8 +2356,8 @@ export const Page = pattern((s:PatternState<State>)=>{
     const chosen=once(choosing,{note:isUnavailable(s.chosen) ? "no choice" : "a choice"});
     const kept=once(keeping,{note:isUnavailable(s.chosen) ? "kept" : "not kept"});
     return {
-        telling,choosing,keeping,own:s.own,
-        state:told.pending||chosen.pending||kept.pending ? "waiting" : "done",
+        telling,choosing,keeping,touch:touch(s),own:s.own,
+        waiting:told.pending||chosen.pending||kept.pending,
         [UI]:<p>{s.told}{s.choice}</p>
     };
 });
@@ -2364,24 +2366,29 @@ export const Page = pattern((s:PatternState<State>)=>{
     let page = pattern(&mut owner, space, source, 22).await;
     let mut second = server.connect(2).await;
     let app = instance(&mut second, space, &page, 23, &[]).await;
-    let view = |name: &str| page.views.active[&format!("entry#Page.{name}")];
-    let started = std::time::Instant::now();
-    loop {
-        let url = format!("ws://{}/ws", server.addr);
-        let mut tab = socket::authenticate_url(url, 2).await;
-        let state = open_view(&mut tab, subscription(app.0, app.1, view("state"))).await;
-        if gives(&state, "done") {
-            break;
+    let own = page.views.active["entry#Page.own"];
+    // The rule runs after an event. The second one finds that its events have run.
+    for n in [24, 25] {
+        let press = unit_event(&mut second, app, "touch", n).await;
+        let reply = invoke_when_free(&mut second, press).await;
+        assert!(
+            matches!(reply.outcomes[0].kind, Outcome::Committed { .. }),
+            "{reply:?}"
+        );
+        let started = std::time::Instant::now();
+        loop {
+            let url = format!("ws://{}/ws", server.addr);
+            let mut tab = socket::authenticate_url(url, 2).await;
+            let own = open_view(&mut tab, subscription(app.0, app.1, own)).await;
+            let third = open(&server, 3, app, &page).await;
+            assert!(!gives(&third, "no choice"), "{third:?}");
+            if gives(&own, "kept") && gives(&third, "no text") {
+                break;
+            }
+            assert!(started.elapsed().as_secs() < 20, "{own:?} {third:?}");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        assert!(started.elapsed().as_secs() < 20, "{state:?}");
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
-    let own = open_view(&mut tab, subscription(app.0, app.1, view("own"))).await;
-    assert!(gives(&own, "kept"), "{own:?}");
-    let third = open(&server, 3, app, &page).await;
-    assert!(gives(&third, "no text"), "{third:?}");
-    assert!(!gives(&third, "no choice"), "{third:?}");
     server.stop().await;
 }
 
