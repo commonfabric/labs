@@ -62,6 +62,39 @@ export const Page = pattern((s:PatternState<State>)=>({
 }));
 "#;
 
+/// `look` stores what a press sees: the rows of the space, the person's own number and the
+/// members. Only the creator of the instance may write `kept`.
+const LOOK: &str = r#"
+import {pattern,handler,members,UI,type PatternState,type Default,type PerUser} from "@commonfabric/pattern-language";
+import {type Cfc,type CurrentPrincipal} from "@commonfabric/pattern-language";
+type Seen = {items:number; mine:number; people:number};
+type State = {
+    items:Default<{title:string}[],[]>; mine:PerUser<Default<number,0>>; seen:Default<Seen[],[]>;
+    kept:Cfc<Default<string,"">,{ownerPrincipal:CurrentPrincipal}>
+};
+const add = handler<void,State>((_,s)=>{s.items.push({title:"noted"});});
+const mark = handler<void,State>((_,s)=>{s.mine = s.mine + 1;});
+const look = handler<void,State>((_,s)=>{
+    s.seen.push({items:s.items.length, mine:s.mine, people:members().length});
+});
+const keep = handler<void,State>((_,s)=>{s.kept = "for the creator";});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), mark:mark(s), look:look(s), count:s.items.length, mine:s.mine, kept:s.kept,
+    items:s.seen.map(r=>r.items), marks:s.seen.map(r=>r.mine), people:s.seen.map(r=>r.people),
+    [UI]:<p>{s.items.length}<button onClick={keep(s)}>Keep</button></p>
+}));
+"#;
+
+/// The root of the space offers no `absent`.
+const LOOKUP: &str = r#"
+import {pattern,handler,UI,type PatternState,type Default,type Wish} from "@commonfabric/pattern-language";
+type State = {items:Default<{title:string}[],[]>; found?:Wish<string,"space","absent">};
+const add = handler<void,State>((_,s)=>{s.items.push({title:s.found===undefined ? "nothing" : s.found});});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), count:s.items.length, titles:s.items.map(i=>i.title), [UI]:<p>{s.items.length}</p>
+}));
+"#;
+
 /// Returns the instances that a page created, in the order of their creation.
 /// `installed` are all others.
 fn cards(desk: &Desk, installed: &[&App]) -> Vec<Space> {
@@ -131,12 +164,113 @@ async fn a_merge_keeps_what_was_done_on_a_page_with_parts_and_cards() {
     shows(&mut desk, page, "count", None, 1).await;
     // The new process has not loaded the plan yet.
     let mut desk = desk.restart().await;
+    merged(&mut desk, branch, 1).await;
+    shows(&mut desk, page, "count", None, 2).await;
+    desk.server.stop().await;
+}
+
+/// Merges a branch of which every event commits.
+async fn merged(desk: &mut Desk, branch: u64, events: usize) {
     let n = desk.next();
     let id = one(branch.to_le_bytes());
     let merge = event(desk.space, n, SpaceVerbId::Merge, id, None);
     let merge = invoke(&mut desk.owner, merge).await;
-    assert_merge(result(&merge), &[None]);
-    shows(&mut desk, page, "count", None, 2).await;
+    assert_merge(result(&merge), &vec![None; events]);
+}
+
+/// The numbers below ten that the rows of an export hold, and how many rows it has.
+async fn numbers(
+    desk: &mut Desk,
+    target: Space,
+    name: &str,
+    branch: Option<u64>,
+) -> (Vec<u8>, usize) {
+    let view = exported(desk, target, name).await.unwrap();
+    let read = rows(&mut desk.owner, target, view, branch).await;
+    let held = |n: &u8| contains_value(&read, Value::Number(f64::from(*n).to_bits()));
+    ((0..10).filter(held).collect(), ids(&read).len())
+}
+
+/// The rows of the root page belong to the people who made them. A person's own number and the
+/// list of the members also count for the second run.
+#[tokio::test]
+async fn a_merge_reads_what_the_press_on_a_root_page_read() {
+    let (mut desk, root) = Desk::rooted(LOOK).await;
+    let page = root.address;
+    joined(&mut desk).await;
+    press(&mut desk, page, "add").await;
+    desk.owner = desk.server.connect(1).await;
+    for verb in ["add", "mark", "look"] {
+        press(&mut desk, page, verb).await;
+    }
+    assert_eq!(numbers(&mut desk, page, "items", None).await, (vec![2], 1));
+    let (people, _) = numbers(&mut desk, page, "people", None).await;
+    assert!(people.len() == 1 && people[0] > 1, "{people:?}");
+
+    let branch = desk.branch().await;
+    for verb in ["add", "mark", "look"] {
+        press_on_branch(&mut desk, page, verb, branch).await;
+    }
+    for at in [Some(branch), None] {
+        if at.is_none() {
+            merged(&mut desk, branch, 3).await;
+        }
+        shows(&mut desk, page, "count", at, 3).await;
+        shows(&mut desk, page, "mine", at, 2).await;
+        let mut seen = async |name| numbers(&mut desk, page, name, at).await;
+        assert_eq!(seen("items").await, (vec![2, 3], 2), "{at:?}");
+        assert_eq!(seen("marks").await, (vec![1, 2], 2), "{at:?}");
+        assert_eq!(seen("people").await, (people.clone(), 2), "{at:?}");
+    }
+    desk.server.stop().await;
+}
+
+/// A field for the creator alone is written by a press in the page, not by an export.
+#[tokio::test]
+async fn a_merge_knows_the_creator_of_an_instance() {
+    let (mut desk, root) = Desk::rooted(LOOK).await;
+    let app = desk.install(LOOK).await;
+    for app in [&root, &app] {
+        let branch = desk.branch().await;
+        let url = format!("ws://{}/ws", desk.server.addr);
+        let mut tab = socket::authenticate_url(url, 1).await;
+        let (space, instance) = app.address;
+        let open = ClientMessage::decode(&subscription(space, instance, app.page)).unwrap();
+        let first = exchange(&mut tab, open.encode_scoped(Some(branch)).unwrap()).await;
+        let first = ServerMessage::decode(&first).unwrap();
+        assert!(matches!(first, ServerMessage::First(_)), "{first:?}");
+        let mut keep = event(
+            app.address,
+            desk.next(),
+            SpaceVerbId::Leave,
+            vec![0; 4],
+            None,
+        );
+        keep.handler = app.lock.handlers.active["entry#keep"];
+        keep.plan = Some(app.plan.0);
+        keep.session_values = vec![0; 4];
+        let keep = ClientMessage::Event(keep).encode_scoped(Some(branch));
+        let reply = exchange(&mut tab, keep.unwrap()).await;
+        let (reply, _) = FrameMessage::decode_batch(&reply).unwrap();
+        assert!(
+            matches!(reply.outcomes[0].kind, Outcome::Committed { .. }),
+            "{reply:?}"
+        );
+        merged(&mut desk, branch, 1).await;
+        assert!(gets(&mut desk, app.address, "kept", None, "for the creator").await);
+    }
+    desk.server.stop().await;
+}
+
+/// The branch and the merge both find out that the root has no such export.
+#[tokio::test]
+async fn a_merge_resolves_a_lookup_that_finds_nothing() {
+    let (mut desk, _) = Desk::rooted(&PAGE.replace("NAME", "root")).await;
+    let app = desk.install(LOOKUP).await;
+    let branch = desk.branch().await;
+    press_on_branch(&mut desk, app.address, "add", branch).await;
+    merged(&mut desk, branch, 1).await;
+    assert!(gets(&mut desk, app.address, "titles", None, "nothing").await);
     desk.server.stop().await;
 }
 
@@ -163,11 +297,7 @@ async fn an_undo_and_a_branch_work_on_the_cards_that_a_page_creates() {
             press_on_branch(&mut desk, card, verb, branch).await;
             shows(&mut desk, card, name, Some(branch), merged + 1).await;
             shows(&mut desk, card, name, None, merged).await;
-            let n = desk.next();
-            let id = one(branch.to_le_bytes());
-            let merge = event(desk.space, n, SpaceVerbId::Merge, id, None);
-            let merge = invoke(&mut desk.owner, merge).await;
-            assert_merge(result(&merge), &[None]);
+            merged(&mut desk, branch, 1).await;
             shows(&mut desk, card, name, None, merged + 1).await;
         }
     }
