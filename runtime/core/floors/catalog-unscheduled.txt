@@ -106,3 +106,7 @@ T-LIFE-30
 
 # Which slots of a page stay without a view, and what stands there.
 T-CLIENT-40
+
+# How large writes let commits pass.
+T-STORE-32
+T-STORE-33
