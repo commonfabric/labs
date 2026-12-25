@@ -346,7 +346,7 @@ impl<'a> Evaluator<'a> {
     }
 
     /// Reads the query of a view, where each expression fails by itself.
-    pub(crate) fn as_view(&self) -> Self {
+    pub fn as_view(&self) -> Self {
         Self {
             isolated: true,
             ..*self

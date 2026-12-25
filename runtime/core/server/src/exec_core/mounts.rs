@@ -696,6 +696,7 @@ fn read_lookups(
     {
         let (bindings, authority) = Default::default();
         let eval = Evaluator::new(part, world, session, page.identity, &bindings, &authority);
+        let eval = eval.as_view();
         let mut values = BTreeMap::new();
         for (&query, def) in &part.queries {
             for parameter in &def.parameters {
