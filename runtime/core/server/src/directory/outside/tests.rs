@@ -41,7 +41,7 @@ struct Session {
 struct Fixture {
     directory: Directory,
     _files: tempfile::TempDir,
-    _host: Deployment,
+    host: Deployment,
     space: SpaceId,
     instance: SpaceId,
     handler: u32,
@@ -81,7 +81,7 @@ fn fixture() -> HostResult<Fixture> {
     let mut fixture = Fixture {
         directory,
         _files: files,
-        _host: host,
+        host,
         space,
         instance,
         handler,
@@ -400,7 +400,7 @@ fn a_session_that_ends_during_the_evaluation_gets_nothing() -> HostResult<()> {
     let mut fixture = fixture()?;
     let (_, answer) = fixture.outside(|fixture, step| {
         let resumed = fixture.evaluate(step);
-        let ended = connect_as(&fixture._host, AuthorityCase::Direct, 6).0;
+        let ended = connect_as(&fixture.host, AuthorityCase::Direct, 6).0;
         drop(std::mem::replace(&mut fixture.reader.lease, ended));
         assert!(!fixture.reader.peer.active());
         Ok(resumed)

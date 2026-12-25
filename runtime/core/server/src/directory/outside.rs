@@ -3,7 +3,7 @@
 //!
 //! Every read begins in the turn. If it takes longer than its [`Share`], it
 //! starts again on a read-only copy of the space, which stays at one position
-//! ([`Copy::evaluate`]). The answer waits for the turn again. There,
+//! ([`SpaceCopy::evaluate`]). The answer waits for the turn again. There,
 //! [`Evaluated::holds`] decides whether the person may still see what the copy
 //! showed. If a right has changed, nothing of the result is sent, and the view
 //! is evaluated again.
@@ -18,7 +18,7 @@ use std::{
 };
 
 use commonfabric_core_abi::administration::Options;
-use commonfabric_core_exec::space_instance::{Code, Members, PrincipalId, Role};
+use commonfabric_core_exec::space_instance::{Code, PrincipalId, Role};
 use commonfabric_core_ir::{
     identity::Id,
     plan::{InputId, PlanHash},
@@ -30,6 +30,7 @@ use commonfabric_core_store::{
     instances::{Binding, Instance},
     labels::LabelStore,
     log::LaterRights,
+    members::MemberEntry,
 };
 use tokio::sync::oneshot;
 
@@ -267,7 +268,7 @@ pub(crate) struct Next {
 enum Work {
     /// Waits for a place among the copies.
     Wait,
-    Evaluate(Box<Copy>),
+    Evaluate(Box<SpaceCopy>),
 }
 
 /// What one turn did for a request that reads a view once.
@@ -332,7 +333,7 @@ impl Outside {
             let directory = live.application.directory.upgrade()?;
             directory.places.try_take(space)
         });
-        let work = match place.map(|place| Copy::new(live, policy, place)) {
+        let work = match place.map(|place| SpaceCopy::new(live, policy, place)) {
             None => Work::Wait,
             Some(Ok(copy)) => Work::Evaluate(Box::new(copy)),
             Some(Err(error)) => {
@@ -442,14 +443,14 @@ fn again_in_turn(cause: &str) {
 }
 
 /// One space at one position, for the evaluation of one view.
-pub(super) struct Copy {
+pub(super) struct SpaceCopy {
     live: Live,
     copied: Copied,
     /// Given back when the connections of the copy have closed.
     _place: Option<Place>,
 }
 
-impl Copy {
+impl SpaceCopy {
     /// Copies `live`. The caller holds its turn.
     fn new(live: &Live, policy: &CreationPolicy, place: Place) -> HostResult<Self> {
         let mut copy = Self::at(live, policy, crate::lifecycle::now() / 1000)?;
@@ -527,7 +528,7 @@ struct Rights {
     /// The role under which the session reads, the one that it has itself and
     /// the person it reads for.
     access: (Option<Role>, Option<Role>, Option<PrincipalId>),
-    members: Members,
+    members: Option<Vec<MemberEntry>>,
     policies: MemoPosition,
     code: Code,
     /// The instance and those that it reads.
@@ -565,7 +566,7 @@ impl Rights {
         Some(Self {
             installed: installed.map(|found| (found.hash, found.lock, found.existence)),
             access: access(live, peer),
-            members: live.core.store().members().clone(),
+            members: live.core.store().members().snapshot(),
             policies: LabelStore::open(live.core.store()).ok()?.position(),
             code: live.core.code(),
             instances,
@@ -578,9 +579,8 @@ impl Rights {
     fn are_those_of(&self, live: &Live) -> bool {
         let store = live.core.store();
         let policies = LabelStore::open(store).map(|labels| labels.position());
-        self.members
-            .snapshot()
-            .is_some_and(|members| Some(members) == store.members().snapshot())
+        self.members.is_some()
+            && self.members == store.members().snapshot()
             && policies.is_ok_and(|policies| policies == self.policies)
             && live.core.code() == self.code
             && installed_at(live, self.instances.keys().copied())
@@ -726,7 +726,7 @@ pub(super) fn check_copy(
 ) {
     let time = crate::lifecycle::now() / 1000;
     // A store in memory cannot be copied.
-    let Ok(copy) = Copy::at(live, policy, time) else {
+    let Ok(copy) = SpaceCopy::at(live, policy, time) else {
         return;
     };
     if let Ok(evaluated) = copy.evaluate(peer, m, options, None) {

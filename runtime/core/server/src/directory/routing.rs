@@ -4546,7 +4546,7 @@ impl Shared {
 
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
-    fn serve(
+    pub(super) fn serve(
         &self,
         slot: &mut SpaceSlot,
         peer: &Arc<Peer>,
