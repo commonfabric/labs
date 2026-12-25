@@ -243,8 +243,9 @@ impl Machine<'_, '_, '_> {
             && store.totals.bytes.get() < MAX_KEPT_BYTES
             // Copying the result is only worth it if it costs less than the call.
             && let limit = (outcome.fuel / 4) as usize
-            && let ty = self.plan.functions[function.0 as usize].signature.result
-            && (!holds_references(self.plan, ty) || lists_are_given(&result, &given, limit))
+            && let ty = self.plan.functions[function.0 as usize].body.result
+            && (!ty.is_some_and(|ty| holds_references(self.plan, ty))
+                || lists_are_given(&result, &given, limit))
             && let Some((copy, cells)) = Copies::of(&result, limit)
         {
             let kept = Kept {
