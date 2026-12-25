@@ -1,11 +1,11 @@
 //! Resolves projections, restricted delivery and ordered append operations.
 
 use super::*;
-use crate::exec_core::diagnostics;
+use crate::{directory::application::passed_on, exec_core::diagnostics};
 use commonfabric_core_exec::availability::Reason;
 use commonfabric_core_exec::eval::member::FailedRead;
 use commonfabric_core_exec::runtime::{ListingOmission, Staged, WithheldSource};
-use commonfabric_core_kernel::TimedLabel;
+use commonfabric_core_kernel::{Label, TimedLabel};
 use commonfabric_core_verify::MemberResult;
 
 /// An export resolved at the same policy position as its reader.
@@ -84,6 +84,9 @@ pub struct ReferenceSite {
     /// The readers of the instance's space, or the label of its existence in the
     /// reader's own space. It guards availability even when an export is absent.
     pub audience: TimedLabel,
+    /// The label of the inputs through which the instance passes on the selected
+    /// fields. The reader's role in the space does not depend on them.
+    pub path: Label,
 }
 
 impl ReferenceSite {
@@ -124,6 +127,32 @@ impl ReferenceSite {
             })
     }
 }
+
+/// The provider lacks something that its reader requires, or has it with
+/// another type. It is then unavailable to that reader (VIEW-80), with the
+/// reason `error`: no label decides it, and waiting does not change it.
+#[derive(Debug)]
+pub(crate) struct Unfit {
+    pub reader: PlanHash,
+    pub provider: PlanHash,
+}
+
+impl Unfit {
+    pub fn new(reader: &VerifiedPlan, provider: &VerifiedPlan) -> Self {
+        Self {
+            reader: reader.hash(),
+            provider: provider.hash(),
+        }
+    }
+}
+
+impl std::fmt::Display for Unfit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Provider does not fit its reader")
+    }
+}
+
+impl std::error::Error for Unfit {}
 
 impl Declaration<'_> {
     /// Match a stored occurrence against the provider's current or former
@@ -295,7 +324,7 @@ impl Frame {
         source_plan: impl FnOnce() -> std::rc::Rc<dyn commonfabric_core_exec::eval::member::SourcePlan>,
         identity: &SpaceIdentity,
         labels: &mut LabelDictionary,
-        source_labels: Option<(&mut LabelDictionary, TimedLabel)>,
+        mut source_labels: Option<&mut LabelDictionary>,
         world: &mut World,
         session: &Session,
     ) -> HostResult<()> {
@@ -306,24 +335,26 @@ impl Frame {
         if site.selected.is_none() {
             world.member_queries.remove(&key);
         }
+        // A person without access does not learn whether the provider fits.
+        if !site.role.can_read() {
+            return Err("Unavailable instance".into());
+        }
         use commonfabric_core_exec::eval::member::Member;
         let mut queries = Vec::new();
         for (id, contract) in site.methods(reader) {
             if site.selected.is_some() && reader.member_query(contract, &provider.plan).is_none() {
-                return Err("Mismatched provider query".into());
+                return Err(Unfit::new(reader, &provider.plan).into());
             }
             queries.push(Member::Method(id));
         }
         for (id, field) in site.windows(reader) {
             if reader.array_result(field, &provider.plan).is_none() {
-                return Err("Mismatched window source".into());
+                return Err(Unfit::new(reader, &provider.plan).into());
             }
             queries.push(Member::Window(id));
         }
-        let audience = source_labels
-            .as_ref()
-            .map_or_else(|| site.audience.clone(), |(_, audience)| audience.clone());
-        let mut source_labels = source_labels;
+        let direct = site.path == Label::default();
+        let audience = passed_on(labels, &site.audience, site.path.clone())?;
         let mut counters = EvalCounters::default();
         Self::project_exports(
             reader,
@@ -335,10 +366,10 @@ impl Frame {
             world,
             session,
             |name, _, shape, labels| {
-                if let Some((source, audience)) = source_labels.as_mut() {
+                if let Some(source) = source_labels.as_mut() {
                     let export =
                         self.export_member(provider, identity, source, name, shape, &mut counters)?;
-                    transfer_export(export, source, labels, audience)
+                    transfer_export(export, source, labels, &audience)
                 } else {
                     Ok(self
                         .export_member(provider, identity, labels, name, shape, &mut counters)?
@@ -358,8 +389,9 @@ impl Frame {
                 plan,
                 self.world.clone(),
                 self.session.clone(),
-                source_labels.map(|(source, _)| std::mem::take(source)),
+                source_labels.map(std::mem::take),
                 audience,
+                direct,
             ));
             let sources = world.member_queries.entry(key).or_default();
             for id in queries {
@@ -395,13 +427,16 @@ impl Frame {
             handle,
             interface,
             role,
-            audience,
+            audience: known,
+            path,
         } = site;
-        if selected.is_none() && !reader.accepts_slot(interface, provider) {
-            return Err("Mismatched instance".into());
-        }
+        let direct = path == Label::default();
+        let audience = passed_on(labels, &known, path)?;
         if !role.can_read() {
             return Err("Unavailable instance".into());
+        }
+        if selected.is_none() && !reader.accepts_slot(interface, provider) {
+            return Err(Unfit::new(reader, provider).into());
         }
         let mut projected = Vec::new();
         let mut windows = Vec::new();
@@ -429,7 +464,7 @@ impl Frame {
                               labels: &mut LabelDictionary|
              -> HostResult<MemberOutcome<Datum>> {
                 Ok(lookup(name, ty, shape, labels)?.map(|export| {
-                    plain = export.plain;
+                    plain = export.plain && direct;
                     export.value
                 }))
             };
@@ -494,15 +529,13 @@ impl Frame {
                     })
                 } else if is_optional {
                     Ok(Datum::new(Value::Undefined, audience.clone()))
-                } else if column.is_none() {
-                    return Err("Missing export field".into());
                 } else {
-                    return Err("Mismatched export".into());
+                    return Err(Unfit::new(reader, provider).into());
                 }
             } else if is_optional {
                 Ok(Datum::new(Value::Undefined, audience.clone()))
             } else {
-                return Err("Missing required export".into());
+                return Err(Unfit::new(reader, provider).into());
             };
             let value = match value {
                 Ok(datum)
@@ -528,7 +561,7 @@ impl Frame {
         // fields have been checked.
         world
             .instance_roles
-            .insert(handle, (principal.into(), role, audience.clone()));
+            .insert(handle, (principal.into(), role, known));
         if selected.is_none() {
             Self::project_view(
                 world,
@@ -896,6 +929,7 @@ impl Frame {
     }
 
     /// Resolves a latest-N listing at the verified slice, after existence filtering.
+    /// `resolve` gives nothing for an instance whose value is unavailable.
     pub fn listing<'a>(
         &mut self,
         reader: &Declaration,
@@ -903,7 +937,7 @@ impl Frame {
         via: FieldId,
         labels: &mut LabelDictionary,
         options: &mut Listing<'_>,
-        mut resolve: impl FnMut(Id) -> HostResult<(&'a Declaration<'a>, &'a Projection)>,
+        mut resolve: impl FnMut(Id) -> HostResult<Option<(&'a Declaration<'a>, &'a Projection)>>,
     ) -> HostResult<()> {
         let plan = &reader.plan;
         let node = plan
@@ -952,7 +986,9 @@ impl Frame {
             let Value::Reference(Reference::Handle(id)) = *source.value else {
                 return Err("Expected member".into());
             };
-            let (provider, projected) = resolve(id)?;
+            let Some((provider, projected)) = resolve(id)? else {
+                continue;
+            };
             let readable = self.project(reader, &key, via, provider, projected, labels)?;
             let mut sufficient = true;
             // A row shows that its value failed. No other value has evidence.

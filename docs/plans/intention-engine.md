@@ -188,11 +188,11 @@ any of them. Each is one pull request. An open pull request whose title names an
 item, such as "intention engine, item 5", means that somebody has it. Look for
 one before you start.
 
-1. [ ] **Requests in the mode `observe`, and a count of the gaps.** No test
-   covers a request run whose profile observes. `cf-harness audit` reads the
-   gaps of an export and does not report them. It should count them by check and
-   tool, so that a person reads "12 runs, 3 mails sent without a command, 1
-   fetch that carried private data". Change 8.7 replaces the two tests of the
+1. [x] **Requests in the mode `observe`, and a count of the gaps.** A request run
+   whose profile observes changes rows and calls tool endpoints, and
+   `cf-harness audit` counts what its checks would have refused, by check,
+   subject and tool. So a person reads "12 runs, 3 mails sent without a command,
+   1 fetch that carried private data". Change 8.7 replaces the two tests of the
    gate with one. In an enforcing mode the new gate refuses, and in `observe` it
    records the same reason and lets the call go on. A result has one label
    today, that of its strictest part. So after a list with one private entry
@@ -200,22 +200,20 @@ one before you start.
    when each part has its own label (change 8.11, in
    [labs#11159](https://github.com/commonfabric/labs/pull/11159)). The first
    runs do not need that.
-   _Done when_ a scripted request run in this mode changes a row and calls a
-   tool endpoint, the same run in `enforce-explicit` does neither, and the audit
-   of the first names exactly the calls that the second refused.
 2. [ ] **`agent()` on every server.** Today only tests connect the harness to a
    server, so `agent()` returns an error on a server that `cf serve` or `cf dev`
    started. Change 6.7 does this. It replaces the part of CFS that starts the
    runs. The harness that claims them is still Ana's.
    _Done when_ a rule in Ana's Home starts a run in her own harness, on a server
    with nothing but its usual setup.
-3. [ ] **Several profiles for one person.** A harness follows the requests of a
-   person with one profile. It refuses a second queue for the same person, and a
-   request that names another profile stays pending with no reason. The engine
-   has at least two: one that only reads and writes the instructions, and one
-   for the work. Ana's other patterns use a third. A queue should list profiles.
-   A request names one of them or gets the first. A request for a profile that
-   is not in the list ends with an error that names it.
+3. [x] **Several profiles for one person.** A harness follows the requests of a
+   person with a list of profiles. The engine has at least two: one that only
+   reads and writes the instructions, and one for the work. Ana's other patterns
+   use a third. A request names one of them or gets the first. Ana can have a
+   second harness with another list. So a request for a profile that is not in
+   the list waits, for a minute unless the configuration says otherwise. If no
+   other harness claims it in that time, it ends with an error. The log of the
+   harness names the profile, and the pattern gets the reason with item 4.
    _Done when_ one harness serves two requests of one person with two profiles,
    and a wrong name reaches the pattern as an error.
 4. [ ] **The reason of a failure.** The worker records a failed run as an empty
@@ -224,24 +222,21 @@ one before you start.
    after an outage, and asks Ana after a limit.
    _Done when_ a pattern shows the class for a run that reached a limit, a run
    whose model service failed, and a canceled one.
-5. [ ] **Child runs beside each other.** A run waits for each child before it
-   starts the next. To prepare a trip, one child reads mail, one looks for
-   trains and one reads the calendar, and Ana waits for the sum. A child whose
-   profile only reads should run beside others, as reading tools do (AGENT-13).
-   A child that can change something keeps its place in the order. The profile
-   says how many run at once, and four are enough for the engine. The limits of
-   the parent count all of them. If one fails, the others go on. The parent gets
-   each result or failure as it gets one today, and decides whether it can do
+5. [x] **Child runs beside each other.** To prepare a trip, one child reads mail,
+   one looks for trains and one reads the calendar, and Ana waits for the
+   slowest and not for the sum. Children whose profiles only read run at the
+   same time, as reading tools do (AGENT-13). A child that can change something
+   keeps its place in the order. The profile's `child_runs_at_once` says how
+   many run at once, and four do where it says nothing. All of them count toward
+   the parent's limits on cost and elapsed time. If one fails, the others go on.
+   The parent gets each result or failure, and decides whether it can do
    without.
-   _Done when_ three reading children overlap in a scripted run, one of them
-   fails and the parent gets two results and one failure, a canceled parent ends
-   all three, and together they cannot pass the parent's cost limit.
-6. [ ] **What a run read.** The record holds each call and its output, but no
-   list of sources. A person who checks a run needs one ("which message says
-   that the table is booked?"), and so does every later check of a citation. A
-   tool outcome should state each source that its view shows: the query, page or
-   file, its revision or the digest of its text, and whether the view shows all
-   of it. The terminal report joins them.
+6. [x] **What a run read.** A person who checks a run needs a list of its
+   sources ("which message says that the table is booked?"), and so does every
+   later check of a citation. A tool outcome states each source that its view
+   shows: the query, page or file, its revision or the digest of its text, and
+   whether the view shows all of it. The terminal report joins them (TOOL-6). A
+   shell command and a search of the pattern index name no source.
 
    _Who may see it._ The list says what somebody has, so it can be as private as
    what was read. Each entry carries the label of its source. The list stays in
@@ -256,10 +251,6 @@ one before you start.
    each row. The same source at the same revision is listed once, with the calls
    that read it. A report lists at most 1,000 sources and says how many it left
    out. The events of the run still hold every call.
-
-   _Done when_ the report of a run that read a long list, a web page and a part
-   of a file names the three with their labels, and says that the list and the
-   file are partial. A run that reads 5,000 rows in 50 pages has 50 entries.
 7. [ ] **Dates.** An item waits for a day, and Ana wants a look at the open
    items each morning. This is step 3 of [the language
    plan](language-and-runtime-features.md#rules-and-time), and

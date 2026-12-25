@@ -62,7 +62,11 @@ else.
   described.
   Under [LABEL-100](08-labels-and-policy.md#rulings-needed), tagged
   field 5 carries the session identifier and dictionary entry for the
-  instance's existence label, in the format of CALL-28.
+  instance's existence label, in the format of CALL-28. For the space
+  instance it carries the label of what the space governs because it has
+  no label (D38): public where everyone may read the space, and otherwise
+  one clause of the space's readers. A viewer who is no reader of the space
+  is told a clause of the viewer alone.
   Tagged field 9, which has no content, is present where the server
   supplies the instance's plan itself and enforces rules of its own for its
   verbs. Two patterns have it: `Proposals` (EFFECT-54), in each release
@@ -96,8 +100,9 @@ else.
   access, the installed plans, and authenticated instance bindings.
   For a result spread (LANG-61), the server checks access again at every
   provider. It follows only an absent name. A reserved name, an ambiguous
-  match, a denial, or a failed read ends that lookup. A repeated instance
-  or a path beyond sixteen edges stops traversal.
+  match, a denial, or a failed read ends that lookup, and so does an input
+  that the caller may not read. A repeated instance or a path beyond
+  sixteen edges stops traversal.
 
   Each inherited export retains its owning instance, lineage, plan hash,
   and identifier. The caller resolves the provider's address for a read,
