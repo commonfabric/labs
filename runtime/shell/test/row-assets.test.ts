@@ -2837,6 +2837,7 @@ async function openLetter({ page, install, writer, open }: Deployment) {
   const send = page.getByRole("button", { name: "Send", exact: true });
   await send.waitFor();
   await settled(page);
+  await settle(page);
   return {
     address,
     hold,
@@ -2923,6 +2924,8 @@ it("refuses a reviewed press whose disclosed value changes, until the next press
       expect(await f.sent.innerText()).toBe("");
       expect(await f.message.inputValue()).toBe("See you at ten!");
 
+      // The place of the other device has just arrived.
+      await settle(page);
       await f.send.click();
       await settled(page);
       expect(await f.sent.innerText()).toBe("See you at ten! / Harbor");

@@ -291,6 +291,7 @@ export class ReviewPresses {
     // The page can have written another text into the field since.
     if (event.type !== "input" && this.#typed.get(field)?.text !== text) return;
     this.#typed.delete(field);
+    if (!text) return;
     this.#typed.set(field, { text, time: performance.now() });
     if (this.#typed.size > TYPED_KEPT) {
       this.#typed.delete(this.#typed.keys().next().value!);
