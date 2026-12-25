@@ -27,6 +27,7 @@ use commonfabric_core_ir::plan::{
     TemplateNode, ViewId, ViewInput,
 };
 use commonfabric_core_kernel::LabelDictionary;
+use commonfabric_core_store::events::PrincipalId;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -40,8 +41,9 @@ type Evaluation = (
 
 pub(crate) struct Window {
     pub lease: super::WindowLease,
-    /// The last change to a relation of the plan, in any instance.
-    revision: u64,
+    /// The last change to a relation of the plan, in any instance, that was
+    /// compared with the page.
+    revision: std::cell::Cell<u64>,
     /// The instances whose rows the page shows, and the last change to them.
     /// `None` stands for all instances.
     shown: Option<(BTreeSet<[u8; 32]>, u64)>,
@@ -88,7 +90,7 @@ impl ExecSpaceCore {
         lease.reattach(self);
         Some(Window {
             lease,
-            revision: 0,
+            revision: Default::default(),
             shown: None,
             slot: ViewId(request.view),
             session_independent: cursor::session_independent(&plan),
@@ -99,6 +101,14 @@ impl ExecSpaceCore {
             range: None,
         })
     }
+}
+
+/// How the rows of a page's relations have changed.
+pub(crate) enum Change {
+    None,
+    /// Only rows that the page does not have changed.
+    Elsewhere,
+    Shown,
 }
 
 impl Window {
@@ -114,28 +124,39 @@ impl Window {
             .unwrap_or_default()
     }
 
-    /// The last change to the rows that a person can have in `instances`.
+    /// The last change to the rows that `people` can have in `instances`.
     fn revision_in(
         &self,
         engine: &ExecSpaceCore,
         instances: &BTreeSet<[u8; 32]>,
-        person: [u8; 32],
+        people: &[PrincipalId],
     ) -> u64 {
         let relations = self.plan.relations.iter().flat_map(|(&id, relation)| {
-            let owner = move |i| crate::directory::application::owner(i, person, relation.scope);
             let key = super::key(&self.plan, id);
-            instances
-                .iter()
-                .map(move |&i| engine.bindings.revisions.of(key, owner(i)))
+            people.iter().flat_map(move |person| {
+                instances.iter().map(move |&instance| {
+                    let owner =
+                        crate::directory::application::owner(instance, person.0, relation.scope);
+                    engine.bindings.revisions.of(key, owner)
+                })
+            })
         });
         relations.max().unwrap_or_default()
     }
 
-    pub(crate) fn changed(&self, engine: &ExecSpaceCore, person: [u8; 32]) -> bool {
-        self.revision != self.revision(engine)
-            && self.shown.as_ref().is_none_or(|(instances, last)| {
-                *last != self.revision_in(engine, instances, person)
-            })
+    /// What has changed since the page was computed, or since the last call.
+    pub(crate) fn change(&self, engine: &ExecSpaceCore, people: &[PrincipalId]) -> Change {
+        let revision = self.revision(engine);
+        if self.revision.get() == revision {
+            return Change::None;
+        }
+        match &self.shown {
+            Some((instances, last)) if *last == self.revision_in(engine, instances, people) => {
+                self.revision.set(revision);
+                Change::Elsewhere
+            }
+            _ => Change::Shown,
+        }
     }
 
     pub(crate) fn observe(
@@ -144,12 +165,12 @@ impl Window {
         pins: &super::WindowTargets,
         targets: BTreeSet<super::Target>,
         instances: Option<BTreeSet<[u8; 32]>>,
-        person: [u8; 32],
+        people: &[PrincipalId],
     ) {
         self.lease.update(engine, pins, targets);
-        self.revision = self.revision(engine);
+        self.revision.set(self.revision(engine));
         self.shown = instances.map(|instances| {
-            let last = self.revision_in(engine, &instances, person);
+            let last = self.revision_in(engine, &instances, people);
             (instances, last)
         });
     }

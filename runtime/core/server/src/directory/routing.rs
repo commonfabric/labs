@@ -321,8 +321,17 @@ impl Peer {
         relay.replace(self.id, space, combined);
     }
 
+    /// Whose own rows a page of the session can show: those of its person, and
+    /// in a Home those of the person it reads for.
+    pub(super) fn people(&self) -> Vec<commonfabric_core_store::events::PrincipalId> {
+        [Some(self.session.principal), self.verified.read_home()]
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
     pub(super) fn uses_home(&self, id: SpaceId) -> bool {
-        self.session.principal.0 == id || self.verified.read_home().is_some_and(|p| p.0 == id)
+        self.people().iter().any(|person| person.0 == id)
     }
 
     pub(super) fn reader(
@@ -5574,8 +5583,8 @@ pub(super) enum Publication {
     Rebind(SpaceId),
     Removed(SpaceId),
     /// The instance of an event, the other instance that it wrote, and the
-    /// person who owns each row that changed, if they all have one owner. No
-    /// page of another person can have such a row.
+    /// person who owns each row that changed, if they all have one owner. Only
+    /// their pages and those that read for them can have such a row.
     Application(
         SpaceId,
         Option<SpaceId>,
@@ -5849,20 +5858,25 @@ impl Live {
                     if branch.is_some() && branch != demand.branch {
                         return true;
                     }
-                    // Nothing that the page can have changed. One that waits
-                    // for a source or lacks something is computed all the same.
-                    let spared = matches!(
-                        (&demand.application, &publication),
-                        (Some(read), Publication::Application(_, _, _, Some(person)))
-                            if *person != peer.session.principal
-                                && demand.branch.is_none()
-                                && !read.deferred
-                                && read.limit.is_none()
-                                && read.overlay.is_none()
-                                && read.missing_requests.is_empty()
-                                && !read.expiry.passed((crate::lifecycle::now() / 1000) as i64)
-                    );
-                    if spared && !crate::exec_core::cursor::check_loads() {
+                    let check_loads = crate::exec_core::cursor::check_loads();
+                    // One that waits for a source or lacks something is computed
+                    // all the same.
+                    let complete = demand.application.as_ref().is_some_and(|read| {
+                        demand.branch.is_none()
+                            && !read.deferred
+                            && read.limit.is_none()
+                            && read.overlay.is_none()
+                            && read.missing_requests.is_empty()
+                            && !read.expiry.passed((crate::lifecycle::now() / 1000) as i64)
+                    });
+                    // Nothing that the page can have changed.
+                    let mut spared = complete
+                        && matches!(
+                            &publication,
+                            Publication::Application(_, _, _, Some(person))
+                                if !peer.people().contains(person)
+                        );
+                    if spared && !check_loads {
                         return true;
                     }
                     // A membership or plan change can end an application read
@@ -5885,19 +5899,28 @@ impl Live {
                             let affected = |id: &SpaceId| {
                                 read.instance() == *id || read.dependencies.contains(id)
                             };
-                            if branch != demand.branch
-                                || !affected(instance)
-                                    && !destination.as_ref().is_some_and(affected)
-                                    && (branch.is_some()
-                                        || !self
-                                            .with_space_engine(|engine| {
-                                                Ok(read
-                                                    .window
-                                                    .changed(engine, peer.session.principal.0))
-                                            })
-                                            .unwrap_or(true))
-                            {
+                            if branch != demand.branch {
                                 return true;
+                            }
+                            if !affected(instance) && !destination.as_ref().is_some_and(affected) {
+                                if branch.is_some() {
+                                    return true;
+                                }
+                                use crate::exec_core::window::Change;
+                                let change = self.with_space_engine(|engine| {
+                                    Ok(read.window.change(engine, &peer.people()))
+                                });
+                                match change.unwrap_or(Change::Shown) {
+                                    Change::Shown => {}
+                                    // The check leaves out what another space
+                                    // can have changed at the same time.
+                                    Change::Elsewhere
+                                        if check_loads && complete && read.upstream.is_empty() =>
+                                    {
+                                        spared = true;
+                                    }
+                                    Change::Elsewhere | Change::None => return true,
+                                }
                             }
                         }
                         (Some(read), Publication::Session(instance, _)) => {
@@ -5988,11 +6011,11 @@ impl Live {
                     if let Some(delta) = released {
                         // Do not announce writes that changed no visible row.
                         // Of a request, not even the sender may know them.
-                        if outcome.is_none() || demand.view == 18 {
+                        if outcome.is_none() || demand.view == 18 || spared {
                             let same = demand.suppress_unchanged(self, &peer, sub);
                             assert!(
                                 same || !spared,
-                                "CF_CHECK_LOADS: another person's rows changed a page"
+                                "CF_CHECK_LOADS: rows that a page does not have changed it"
                             );
                             if same {
                                 return true;

@@ -532,6 +532,8 @@ impl Subscription {
         let compute = |named| {
             let mut failure = None;
             let mut dependencies = BTreeSet::new();
+            let failed = &live.application.failed_reads;
+            let outer = failed.replace(Some(BTreeSet::new()));
             let mut scan = None;
             let mut evaluate = |named, scan: &mut Option<super::TextRead>| {
                 #[cfg(feature = "measure")]
@@ -579,6 +581,7 @@ impl Subscription {
                 // contributors under the same snapshot and policy.
                 rendered = evaluate(None, &mut scan);
             }
+            dependencies.extend(failed.replace(outer).into_iter().flatten());
             (rendered, failure, dependencies)
         };
         // All deltas at one publication observe expiry at the same instant.
@@ -612,8 +615,8 @@ impl Subscription {
                 let result = evaluate()?;
                 // An image that lacks a source is not kept, because its next
                 // viewer would not learn that something is missing. The
-                // dependencies do not name each such source: those of an
-                // instance that fails are not among them.
+                // dependencies do not name each such source: another space
+                // does not say what an instance that failed there has read.
                 if let Some(image) = &result.0
                     && live.application.busy_sources.borrow().is_empty()
                 {
@@ -706,9 +709,8 @@ impl Subscription {
             read.chain([self.instance]).collect()
         });
         live.with_space_engine(|engine| {
-            let person = peer.session.principal.0;
             self.window
-                .observe(engine, &rendered.pins, targets, instances, person);
+                .observe(engine, &rendered.pins, targets, instances, &peer.people());
             Ok(())
         })
         .ok()?;

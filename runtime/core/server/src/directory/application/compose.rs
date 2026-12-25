@@ -1956,6 +1956,7 @@ impl Execution<'_> {
             .compose_handles(peer, installed, skip, &mut current, trail);
         if composed.is_none() {
             *labels = current.labels;
+            self.application.failed(current.dependencies);
             return None;
         }
         Some(current)

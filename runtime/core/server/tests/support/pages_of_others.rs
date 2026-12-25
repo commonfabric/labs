@@ -3,7 +3,7 @@
 //! that is always there reaches the page like its own values, through the queue.
 
 use super::{
-    instance_bindings::{address, instance, open_view, pattern, text},
+    instance_bindings::{address, alice, field_reference, instance, open_view, pattern, text},
     part_lookups::{paint, paints},
     *,
 };
@@ -44,6 +44,14 @@ export const Page = pattern((s:PatternState<{poll?:InstanceRef<{shown:string}>}>
 }));
 "#;
 
+/// Shows the title of another instance, or that it is gone.
+const TITLE: &str = r#"
+import {pattern,isUnavailable,UI,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{card?:InstanceRef<{title:string}>}>)=>({
+    [UI]:<b>{s.card===undefined||isUnavailable(s.card.title)?"gone":`title ${s.card.title}`}</b>
+}));
+"#;
+
 /// Sends its votes to a poll.
 const VOTER: &str = r#"
 import {pattern,handler,type InstanceRef,type PatternState,type Verb} from "@commonfabric/pattern-language";
@@ -65,8 +73,8 @@ fn observe() {
     assert!(set.is_ok());
 }
 
-/// With `CF_CHECK_LOADS`, the server computes every page, some of them twice,
-/// and compares the results.
+/// With `CF_CHECK_LOADS`, the server also computes the pages that it otherwise
+/// leaves out, and some pages twice, and compares the results.
 fn checked() -> bool {
     std::env::var_os("CF_CHECK_LOADS").is_some()
 }
@@ -298,4 +306,24 @@ async fn a_press_in_one_instance_computes_no_page_of_another() {
         assert_eq!(computed, 4 * 2);
     }
     server.stop().await;
+}
+
+/// The title of the card is a field of a third instance. While that field is
+/// empty, the card fails, and the page shows this in its place.
+#[tokio::test]
+async fn a_page_follows_what_a_failed_instance_on_it_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let link = field_reference(dir.path(), alice(), None).await;
+    let mut owner = link.server.connect(1).await;
+    let lock = pattern(&mut owner, link.target, TITLE, 15).await;
+    let card = [("card", address(&link.server, link.consumer))];
+    let app = instance(&mut owner, link.target, &lock, 16, &card).await;
+    let mut tab = Tab::open(&link.server, 1, app, &lock).await;
+    tab.shows("title bound").await;
+    let mut writer = link.writer().await;
+    link.write(&mut writer, 17, "entry#clear").await;
+    tab.shows("gone").await;
+    link.write(&mut writer, 18, "entry#rename").await;
+    tab.shows("title updated").await;
+    link.server.stop().await;
 }

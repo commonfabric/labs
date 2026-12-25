@@ -9,8 +9,8 @@ type Owner = [u8; 32];
 /// in it. Instances of one lineage share their relations, and the rows of each
 /// have an owner of their own.
 ///
-/// These counts live in memory only. `BrowserBindings::loaded` covers all
-/// changes before the image was loaded.
+/// These counts live in memory only. A page compares them for equality, so it
+/// also takes a lower count, after the image was loaded again, for a change.
 #[derive(Default)]
 pub(super) struct Revisions {
     relations: BTreeMap<RelationKey, u64>,

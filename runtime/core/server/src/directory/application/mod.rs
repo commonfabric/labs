@@ -126,6 +126,9 @@ pub(super) struct Worker {
     pub catalog_edges: BTreeMap<super::SpaceId, super::catalog::EdgeKind>,
     pub watching: std::collections::BTreeSet<super::SpaceId>,
     pub remote_dependencies: RefCell<std::collections::BTreeSet<super::SpaceId>>,
+    /// While a page is computed, what was read for the instances on it that
+    /// failed. A change there can repair them.
+    failed_reads: RefCell<Option<std::collections::BTreeSet<super::SpaceId>>>,
     pub busy_sources: RefCell<std::collections::BTreeSet<super::SpaceId>>,
     /// The providers that a space behind them blocked for the current reads.
     pub blocked: RefCell<BTreeMap<super::SpaceId, Blocked>>,
@@ -172,6 +175,33 @@ struct Sequencing {
     misfits: std::collections::BTreeSet<PlanHash>,
 }
 
+/// The instances that a projection has read so far. If it fails, they count for
+/// the page that shows it as failed.
+struct Dependencies<'a> {
+    read: std::collections::BTreeSet<super::SpaceId>,
+    application: &'a Worker,
+}
+
+impl std::ops::Deref for Dependencies<'_> {
+    type Target = std::collections::BTreeSet<super::SpaceId>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.read
+    }
+}
+
+impl std::ops::DerefMut for Dependencies<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.read
+    }
+}
+
+impl Drop for Dependencies<'_> {
+    fn drop(&mut self) {
+        self.application.failed(std::mem::take(&mut self.read));
+    }
+}
+
 impl Sequencing {
     /// The position an earlier commit left, if the store is as it left it.
     fn position(&self, store: &Store, relation: RelationKey, owner: [u8; 32]) -> Option<u64> {
@@ -192,6 +222,13 @@ impl Sequencing {
 }
 
 impl Worker {
+    /// Records what a failed projection has read.
+    fn failed(&self, read: std::collections::BTreeSet<super::SpaceId>) {
+        if let Some(failed) = &mut *self.failed_reads.borrow_mut() {
+            failed.extend(read);
+        }
+    }
+
     pub(super) fn clear_page(&mut self) {
         self.plans.forget_roots();
         self.pages.get_mut().page.lock().expect("index page").take();
@@ -419,6 +456,7 @@ impl Worker {
             catalog_edges: Default::default(),
             watching: Default::default(),
             remote_dependencies: Default::default(),
+            failed_reads: Default::default(),
             busy_sources: Default::default(),
             blocked: Default::default(),
             held: Default::default(),
@@ -1088,7 +1126,10 @@ impl Execution<'_> {
                 });
             }
         };
-        let mut dependencies = std::collections::BTreeSet::new();
+        let mut dependencies = Dependencies {
+            read: Default::default(),
+            application: self.application,
+        };
         let mut borrowed = std::collections::BTreeSet::new();
         let mut member_branch = None;
         let mut branch_keys = None;
@@ -1470,6 +1511,7 @@ impl Execution<'_> {
         let mut references = inputs::References::new();
         for (&input, binding) in &bindings {
             if let Source::Reference(edge) = &binding.source {
+                dependencies.insert(edge.instance);
                 let live = self.live?;
                 let peer = peer?;
                 if installed.branch.is_some()
@@ -1501,7 +1543,6 @@ impl Execution<'_> {
                 {
                     return None;
                 }
-                dependencies.insert(edge.instance);
                 references.insert(input, reference);
             } else {
                 inputs::readable(binding, &store, &clearance)?;
@@ -2187,7 +2228,7 @@ impl Execution<'_> {
             classes: store,
             session,
             home_inputs,
-            dependencies,
+            dependencies: std::mem::take(&mut dependencies.read),
             omissions: Default::default(),
             positions,
         })
