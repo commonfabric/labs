@@ -766,8 +766,7 @@ fn a_list_that_skips_withheld_rows_labels_each_shown_row_on_its_own() {
 fn an_arm_depends_on_the_condition_and_not_on_the_values_it_does_not_read() {
     let functions = r#"
 function pick(flag: boolean, plain: string, other: string): string {
-    const long = `${other}!`;
-    return flag ? plain : long;
+    return flag ? plain : other;
 }
 function outer(flag: boolean, other: string): string { return pick(flag, "plain", other); }
 "#;
@@ -805,7 +804,7 @@ function outer(flag: boolean, other: string): string { return pick(flag, "plain"
         // The arms use nothing private, but the choice shows the condition.
         (true, &own, &public, &own, &own),
         (false, &own, &public, &own, &own),
-        // The function computes with the private text before it chooses.
+        // The private text is passed on and can be left unread.
         (true, &public, &own, &public, &own),
         (false, &public, &own, &own, &own),
     ] {
@@ -817,7 +816,7 @@ function outer(flag: boolean, other: string): string { return pick(flag, "plain"
             .function(outer, args, &mut tasks.labels, 1_000)
             .unwrap();
         let value = run.result.unwrap();
-        let text = if flag { "plain" } else { "b!" };
+        let text = if flag { "plain" } else { "b" };
         assert_eq!(*value.value, Value::Text(text.into()));
         assert_eq!(value.label, *value_label, "{flag} {text}");
         assert_eq!(run.fuel_label, *work_label, "{flag} {text}");
