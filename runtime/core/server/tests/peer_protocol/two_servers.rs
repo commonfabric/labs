@@ -731,10 +731,10 @@ async fn a_page_with_editors_keeps_what_a_card_wished() {
     pair.stop().await;
 }
 
-/// A card of another space wishes for the home of whoever reads it. The page
+/// A card of another space wishes for the home of whoever reads it. The view
 /// that lists the card keeps the name while that home is on another server.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_page_keeps_what_a_card_wished_from_a_home_that_is_away() {
+async fn a_view_keeps_what_a_card_of_another_space_wished() {
     let pair = Pair::start().await;
     let mut owner = pair.consumer.client(OWNER).await;
     let mut own = pair.install_root(&mut owner, 60, PROFILE, true).await;
