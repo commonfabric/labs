@@ -935,20 +935,34 @@ server's durable store (DATA-24).
   follow later because another space is in use. A value carries the
   confidentiality that it has on the server and no integrity, since the
   client cannot vouch for it in a later event. The client's own run stays
-  in force for changes to a session-scope list, and for the fields too where
-  nothing is returned. A client that lacks a stored field which the handler
+  in force where nothing is returned, and for changes to a session-scope list
+  if the session does not name the feature of CLIENT-143. A client that lacks a stored field which the handler
   writes runs it only once the event has committed, and drops that run if it
   read anything that the space stores. Nothing is returned in these cases:
   - The person may not read one of the values on this page, or a later event
     could not restore its confidentiality from the declaration of the field.
   - An outcome policy or the label of the instance can hide the outcome
     (CALL-16).
-  - One of the values is a pattern reference or names a row of a session-scope
-    list, whose rows the client's run creates.
+  - One of the values is a pattern reference, or names a row of a session-scope
+    list whose changes are not returned.
   - The handler belongs to a parent pattern and an embedded child calls it.
   - The event is on a branch.
   - The outcome reaches the client without the deltas of its frame, or from
     the receipt of an earlier run.
+- **CLIENT-143.** To a session that names the feature `tab-list-changes`, the
+  committed outcome of CLIENT-54 also states what the server's run changed in
+  the session-scope lists that the handler can write. For each list these are
+  the steps in their order. A step creates a row, sets values of a row, moves it
+  behind another one or removes it. The client applies them in place of what its
+  own run did to this list, so that its rows are the ones that the server knows.
+  If its own run created the same row, the client keeps the identifier that the
+  row has on the page. It is the same row if both runs created it in the same
+  place of the handler, or, in a loop, with the same number and the same values.
+  A value that a later event could not restore the confidentiality of stays on
+  the server, and the row has an unavailable value there. If the declaration of
+  the list does not add the confidentiality of what decided a step, the outcome
+  says only that the list has changes which the tab does not learn, and the
+  client keeps what its own run did.
 - **CLIENT-55.** The last stage of a view, which reads session-scope rows, is
   evaluated by the core in the browser. A value that stage computes for a
   hole whose sink class is not plain display is checked by the kernel in the

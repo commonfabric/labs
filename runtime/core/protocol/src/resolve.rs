@@ -361,8 +361,10 @@ fn skip_blob(r: &mut Reader<'_>) -> Result<()> {
 impl Identifiers {
     /// Reads the changes of the lists of a tab.
     fn lists(&mut self, r: &mut Reader<'_>) -> Result<()> {
-        for _ in 0..r.count(65536, 9)? {
-            r.take(5)?;
+        for _ in 0..r.count(65536, 13)? {
+            r.take(4)?;
+            skip_blob(r)?;
+            r.byte()?;
             for _ in 0..r.count(65536, 33)? {
                 let place = r.byte()?;
                 self.0.push(r.fixed()?);

@@ -775,3 +775,104 @@ fn a_session_value_is_returned_only_if_its_field_declares_its_label() {
         );
     }
 }
+
+/// CLIENT-143: who learns of a new row learns that the run came to its creation.
+/// The answer says neither which row that is nor where the run created it if the
+/// condition is private and the list does not say so.
+#[test]
+fn a_tab_learns_of_a_new_row_only_if_its_list_declares_what_decided_it() {
+    use commonfabric_core_exec::runtime::{Change, Run, Staged};
+    use commonfabric_core_kernel::TimedLabel;
+    use commonfabric_core_store::schema::projection::Place;
+    let mut plan = fixture();
+    plan.relations.get_mut(&REL).unwrap().scope = Scope::PerSession;
+    let mut labels = LabelDictionary::new();
+    let public = labels.public();
+    let mut private = |name: &str| {
+        let confidentiality = vec![vec![Atom::User(name.into())]];
+        let label = Label {
+            confidentiality,
+            ..Default::default()
+        };
+        labels.intern(label).unwrap()
+    };
+    let (ada, ben) = (private("Ada"), private("Ben"));
+    let instance = [9; 32];
+    let id = mint(
+        &SpaceIdentity::new(&[7; 32]),
+        &Cause::Created {
+            ingress: 1,
+            ordinal: 0,
+            site: SiteId([4; 32]),
+        },
+    );
+    let made = Creation {
+        site: SiteId([4; 32]),
+        ordinal: 0,
+        place: Some(Place::new([6; 32])),
+    };
+    let key = RowKey { relation: REL, id };
+    for (declared, label, told) in [
+        (&public, &public, true),
+        (&ada, &public, true),
+        (&ada, &ada, true),
+        (&public, &ada, false),
+        (&ben, &ada, false),
+    ] {
+        let mut world = world(&labels);
+        world.existence.insert(REL, declared.clone());
+        let staged = |change, label: &TimedLabel| Staged {
+            bound_verbs: Default::default(),
+            text: None,
+            change,
+            destination: Destination::Membership(REL),
+            site: InstructionSite {
+                function: FunctionId(0),
+                block_path: vec![],
+                instruction: 0,
+            },
+            label: label.clone(),
+        };
+        let row = |value| Row {
+            existence: public.clone(),
+            fields: [(KEY, Datum::new(Value::Int(value), public.clone()))].into(),
+        };
+        let mut run = Run {
+            branch_label: label.clone(),
+            result: Ok(Datum::new(Value::Undefined, public.clone())),
+            changes: vec![staged(Change::Create(key.clone(), row(3)), label)],
+            observations: Default::default(),
+            fuel_used: 0,
+            fuel_label: public.clone(),
+            bound: None,
+        };
+        run.observations.allocations.insert(id, made);
+        // A public change after it would say how many rows there are.
+        run.changes
+            .push(staged(Change::Remove(key.clone()), &public));
+        let owner = (instance, 0);
+        let changes = tab_changes(&plan, HANDLER, &world, &run, owner, &mut labels, true).unwrap();
+        let [(REL, list)] = &changes.lists.unwrap()[..] else {
+            panic!("one list");
+        };
+        assert_eq!(list.withheld, !told, "{label:?} in {declared:?}");
+        if told {
+            let [ListStep::Put { place, fields, .. }, ListStep::Remove { .. }] = &list.steps[..]
+            else {
+                panic!("{:?}", list.steps);
+            };
+            assert_eq!((*place, fields.len()), (ListPlace::New(made), 1));
+        } else {
+            assert_eq!(
+                *list,
+                ListChange {
+                    withheld: true,
+                    ..Default::default()
+                }
+            );
+        }
+        // A page without the feature gets no list at all.
+        let older = tab_changes(&plan, HANDLER, &world, &run, owner, &mut labels, false);
+        assert!(older.is_none_or(|changes| changes.lists.is_none()));
+    }
+}

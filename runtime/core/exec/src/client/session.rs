@@ -9,7 +9,7 @@ use crate::{
     Reference, Row, RowKey,
     runtime::{Destination, Run},
 };
-use commonfabric_core_ir::identity::{Id, SiteId};
+use commonfabric_core_ir::identity::Id;
 
 /// Every session value that the committed run of one event wrote.
 #[derive(Clone, Debug, PartialEq)]
@@ -35,6 +35,8 @@ pub type ListChanges = Vec<(RelationId, ListChange)>;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ListChange {
+    /// Who may know which rows the list has.
+    pub label: Label,
     /// The changes in their order.
     pub steps: Vec<ListStep>,
     /// Whether the tab may not learn what changed. There are no steps then, and
@@ -61,10 +63,9 @@ pub enum ListStep {
 pub enum ListPlace {
     /// The row stays where it is.
     Kept,
-    /// The row is new and becomes the last one. The site and the number say how
-    /// the run created it, so that a browser that ran the same handler finds
-    /// its own row.
-    Last(SiteId, u64),
+    /// The row is new and becomes the last one. A browser that ran the same
+    /// handler finds its own row by the way in which the run created it.
+    New(Creation),
     /// The row goes behind this one.
     After([u8; 32]),
 }
@@ -209,9 +210,14 @@ fn list_changes(
         let list = lists.entry(key.relation).or_default();
         // The number of its rows, and which ones they are, says what the run
         // read before it changed them.
-        let open = crate::cfc::membership(world, key.relation, labels)
-            .is_ok_and(|declared| permits(entry, &declared, labels));
-        list.withheld |= !open;
+        let declared = crate::cfc::membership(world, key.relation, labels).ok();
+        let open = declared.filter(|declared| permits(entry, declared, labels));
+        let label = open.and_then(|declared| views::portable(labels, &declared).ok());
+        list.withheld |= label.is_none();
+        list.label = Label {
+            confidentiality: label.map_or_else(Vec::new, |label| label.confidentiality),
+            ..Default::default()
+        };
         if list.withheld {
             list.steps.clear();
             continue;
@@ -225,7 +231,7 @@ fn list_changes(
                 });
                 ListStep::Put {
                     id,
-                    place: ListPlace::Last(made.site, made.ordinal),
+                    place: ListPlace::New(*made),
                     fields: fields.collect(),
                 }
             }
@@ -300,8 +306,9 @@ impl TabChanges {
         Ok(())
     }
 
-    /// The label of every value.
+    /// The label of every value and every list.
     pub(super) fn labels(&self) -> impl Iterator<Item = &Label> {
+        let lists = self.lists.iter().flatten().map(|(_, list)| &list.label);
         let fields = self.fields.iter().flatten().map(|(_, value)| value);
         let steps = (self.lists.iter().flatten()).flat_map(|(_, list)| &list.steps);
         let rows = steps.flat_map(|step| match step {
@@ -311,55 +318,97 @@ impl TabChanges {
         fields
             .chain(rows.map(|(_, value)| value))
             .flat_map(|value| &value.labels)
+            .chain(lists)
     }
 }
 
 impl SessionResult {
     /// The rows that this browser's own run created too, by the identifiers that
-    /// the server gave them.
-    pub(super) fn own_rows(
+    /// the server gave them. The place says that both are the same row. In a
+    /// loop there is none, so the values have to be equal as well. `edits` is
+    /// what the own run did.
+    fn own_rows(
         &self,
-        allocations: &PlanTable<Id, prediction::Creation>,
+        plan: &ExecutablePlan,
+        allocations: &PlanTable<Id, Creation>,
+        edits: &[Staged],
+        labels: &mut LabelDictionary,
     ) -> Vec<(Id, Id)> {
-        let lists = self.changes.lists.iter().flatten();
-        lists
-            .flat_map(|(_, list)| &list.steps)
-            .filter_map(|step| {
+        let mut found = Vec::new();
+        for (relation, list) in self.changes.lists.iter().flatten() {
+            for step in &list.steps {
                 let ListStep::Put {
                     id,
-                    place: ListPlace::Last(site, ordinal),
-                    ..
+                    place: ListPlace::New(made),
+                    fields,
                 } = step
                 else {
-                    return None;
+                    continue;
                 };
-                let (own, _) = (allocations.iter())
-                    .find(|(_, made)| (made.site, made.ordinal) == (*site, *ordinal))?;
-                Some((image::parse_id(id), *own))
-            })
-            .collect()
+                let mut same = |own: &Row| {
+                    own.fields.len() == fields.len()
+                        && fields.iter().all(|(field, value)| {
+                            let ty = plan
+                                .relations
+                                .get(relation)
+                                .and_then(|r| r.fields.get(field));
+                            let value = ty.and_then(|ty| value.restore(plan, &ty.ty, labels).ok());
+                            value.is_some_and(|value| {
+                                (own.fields.get(field)).is_some_and(|own| own.value == value.value)
+                            })
+                        })
+                };
+                let own = edits.iter().find_map(|edit| match &edit.change {
+                    RowChange::Create(key, row)
+                        if key.relation == *relation
+                            && (allocations.get(&key.id)).is_some_and(|own| {
+                                own.site == made.site
+                                    && own.place == made.place
+                                    && (made.place.is_some()
+                                        || own.ordinal == made.ordinal && same(row))
+                            }) =>
+                    {
+                        Some(key.id)
+                    }
+                    _ => None,
+                });
+                if let Some(own) = own {
+                    found.push((image::parse_id(id), own));
+                }
+            }
+        }
+        // Nothing tells two rows of one place apart.
+        let counted = found.clone();
+        found.retain(|(_, own)| counted.iter().filter(|(_, other)| other == own).count() == 1);
+        found
     }
 
-    /// Restores the writes under the keys that this browser uses for them.
-    /// `own` has the rows that it knows by another identifier.
+    /// Restores the writes under the keys that this browser uses for them. Its
+    /// own run made `edits` and created the rows in `allocations`.
     pub(super) fn restore(
         &self,
         plan: &ExecutablePlan,
-        owner: [u8; 32],
-        partition: u32,
-        own: &[(Id, Id)],
+        (owner, partition): ([u8; 32], u32),
+        allocations: &PlanTable<Id, Creation>,
+        edits: &[Staged],
         labels: &mut LabelDictionary,
     ) -> Result<Vec<Staged>, Refusal> {
+        let own = self.own_rows(plan, allocations, edits, labels);
         let session = |id: &RelationId| {
             (plan.relations.get(id))
                 .filter(|def| def.scope == Scope::PerSession && !def.presence())
                 .ok_or(Refusal::InvalidInput)
         };
         let public = labels.public();
-        let staged = |destination, change| Staged {
+        let mut classes = PlanTable::new();
+        for (relation, list) in self.changes.lists.iter().flatten() {
+            let label = labels.intern(list.label.clone());
+            classes.insert(*relation, label.map_err(|_| Refusal::Refused)?);
+        }
+        let staged = |label: &TimedLabel, destination, change| Staged {
             bound_verbs: Default::default(),
             text: None,
-            label: public.clone(),
+            label: label.clone(),
             destination,
             site: InstructionSite {
                 function: FunctionId(0),
@@ -371,7 +420,7 @@ impl SessionResult {
         let mut read = |relation: RelationId, field: FieldId, value: &views::Field| {
             let field = (session(&relation)?.fields.get(&field)).ok_or(Refusal::InvalidInput)?;
             let mut value = value.restore(plan, &field.ty, labels)?;
-            for &(id, own) in own {
+            for &(id, own) in &own {
                 rewrite_reference(&mut value, id, own);
             }
             Ok::<_, Refusal>(value)
@@ -381,6 +430,7 @@ impl SessionResult {
             let value = read(slot.relation, slot.field, value)?;
             let key = session_key(owner, slot.relation, partition);
             edits.push(staged(
+                &public,
                 Destination::Field(slot.relation, slot.field),
                 RowChange::Set(key, slot.field, value),
             ));
@@ -388,6 +438,7 @@ impl SessionResult {
         for (relation, list) in self.changes.lists.iter().flatten() {
             let relation = *relation;
             session(&relation)?;
+            let label = &classes[&relation];
             let row = |id: &[u8; 32]| {
                 let id = image::parse_id(id);
                 let known = own.iter().find(|(of_server, _)| *of_server == id);
@@ -401,7 +452,7 @@ impl SessionResult {
                 let (id, place, fields) = match step {
                     ListStep::Put { id, place, fields } => (id, place, fields),
                     ListStep::Remove { id } => {
-                        edits.push(staged(of_list.clone(), RowChange::Remove(row(id))));
+                        edits.push(staged(label, of_list.clone(), RowChange::Remove(row(id))));
                         continue;
                     }
                 };
@@ -410,20 +461,21 @@ impl SessionResult {
                 for (field, value) in fields {
                     values.insert(*field, read(relation, *field, value)?);
                 }
-                if let ListPlace::Last(..) = place {
+                if let ListPlace::New(_) = place {
                     let made = Row {
-                        existence: public.clone(),
+                        existence: label.clone(),
                         fields: values,
                     };
-                    edits.push(staged(of_list.clone(), RowChange::Create(key, made)));
+                    edits.push(staged(label, of_list.clone(), RowChange::Create(key, made)));
                     continue;
                 }
                 if let ListPlace::After(previous) = place {
                     let moved = RowChange::MoveAfter(key.clone(), row(previous));
-                    edits.push(staged(of_list.clone(), moved));
+                    edits.push(staged(label, of_list.clone(), moved));
                 }
                 for (field, value) in values {
                     edits.push(staged(
+                        &public,
                         Destination::Field(relation, field),
                         RowChange::Set(key.clone(), field, value),
                     ));

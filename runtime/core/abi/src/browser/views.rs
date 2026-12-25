@@ -8,6 +8,7 @@ use commonfabric_core_exec::client::{
 use commonfabric_core_ir::identity::SiteId;
 use commonfabric_core_kernel::Label;
 use commonfabric_core_protocol::payload;
+use commonfabric_core_store::schema::projection::{Creation, Place};
 
 pub(crate) fn write(
     out: &mut Writer,
@@ -163,6 +164,7 @@ fn write_lists(
     count(out, lists.len())?;
     for (relation, list) in lists {
         out.u32(relation.0)?;
+        evidence::encode(out, &expose(&list.label))?;
         out.byte(u8::from(list.withheld))?;
         count(out, list.steps.len())?;
         for step in &list.steps {
@@ -176,15 +178,15 @@ fn write_lists(
             };
             out.byte(match place {
                 ListPlace::Kept => 1,
-                ListPlace::Last(..) => 2,
+                ListPlace::New(_) => 2,
                 ListPlace::After(_) => 3,
             })?;
             out.bytes(id)?;
             match place {
                 ListPlace::Kept => {}
-                ListPlace::Last(site, ordinal) => {
-                    out.bytes(&site.0)?;
-                    out.bytes(&ordinal.to_le_bytes())?;
+                ListPlace::New(made) => {
+                    out.bytes(&made.site.0)?;
+                    out.u64(Place::join(made.place, made.ordinal))?;
                 }
                 ListPlace::After(previous) => out.bytes(previous)?,
             }
@@ -243,8 +245,9 @@ fn read_tab_value(input: &mut Reader) -> Result<Field> {
 }
 
 fn read_lists(input: &mut Reader) -> Result<ListChanges> {
-    ascending(input, 9, |input| {
+    ascending(input, 13, |input| {
         let relation = RelationId(input.u32()?);
+        let label = evidence::decode(input)?;
         let withheld = match input.byte()? {
             0 => false,
             1 => true,
@@ -256,7 +259,15 @@ fn read_lists(input: &mut Reader) -> Result<ListChanges> {
             let place = match tag {
                 0 => return Ok(ListStep::Remove { id }),
                 1 => ListPlace::Kept,
-                2 => ListPlace::Last(SiteId(input.fixed()?), u64::from_le_bytes(input.fixed()?)),
+                2 => {
+                    let site = SiteId(input.fixed()?);
+                    let (place, ordinal) = Place::split(input.u64()?);
+                    ListPlace::New(Creation {
+                        site,
+                        ordinal,
+                        place,
+                    })
+                }
                 3 => ListPlace::After(input.fixed()?),
                 _ => return Err(Error::Encoding),
             };
@@ -268,7 +279,12 @@ fn read_lists(input: &mut Reader) -> Result<ListChanges> {
         if withheld && !steps.is_empty() {
             return Err(Error::Encoding);
         }
-        Ok((relation, ListChange { steps, withheld }))
+        let list = ListChange {
+            label,
+            steps,
+            withheld,
+        };
+        Ok((relation, list))
     })
 }
 
@@ -489,6 +505,7 @@ fn a_session_result_keeps_its_values_and_labels() {
 
 #[test]
 fn a_session_result_keeps_the_changes_of_the_lists_in_their_order() {
+    use commonfabric_core_kernel::Atom;
     use commonfabric_core_store::schema;
     let title = Field {
         wrapped: false,
@@ -509,17 +526,30 @@ fn a_session_result_keeps_the_changes_of_the_lists_in_their_order() {
             .map(|(id, value)| (FieldId(*id), (*value).clone()))
             .collect(),
     };
+    let made = Creation {
+        site: SiteId([4; 32]),
+        ordinal: 7,
+        place: Some(Place::new([6; 32])),
+    };
     let steps = vec![
-        put(
-            1,
-            ListPlace::Last(SiteId([4; 32]), 7),
-            &[(1, &title), (2, &missing)],
-        ),
+        put(1, ListPlace::New(made), &[(1, &title), (2, &missing)]),
         ListStep::Remove { id: [2; 32] },
         put(3, ListPlace::After([1; 32]), &[]),
         put(3, ListPlace::Kept, &[(1, &title)]),
     ];
-    let list = |id, steps, withheld| (RelationId(id), ListChange { steps, withheld });
+    let private = Label {
+        confidentiality: vec![vec![Atom::User("ada".into())]],
+        ..Default::default()
+    };
+    let list = |id, steps, withheld| {
+        let label = private.clone();
+        let list = ListChange {
+            label,
+            steps,
+            withheld,
+        };
+        (RelationId(id), list)
+    };
     let result = SessionResult {
         event: vec![7; 24],
         plan: PlanHash([5; 32]),

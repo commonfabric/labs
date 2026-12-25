@@ -2598,9 +2598,8 @@ impl BrowserCore {
         } else {
             slots::child_owner(policy, event.plan, Id::from_bytes(instance))
         };
-        let own = result.own_rows(allocations);
-        let Ok(values) = result.restore(&plan, owner, policy.partition, &own, &mut self.labels)
-        else {
+        let own = (owner, policy.partition);
+        let Ok(values) = result.restore(&plan, own, allocations, edits, &mut self.labels) else {
             return;
         };
         edits.retain(|edit| !result.replaces(&plan, edit, owner, policy.partition));
