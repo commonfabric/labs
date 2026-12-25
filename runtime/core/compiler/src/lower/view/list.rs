@@ -2081,7 +2081,7 @@ impl<'a> Lower<'a, '_> {
         if depth > 64 {
             return Err(self.plan_error(&file, site, "list pipeline too deep"));
         }
-        let text = self.graph.sources[&file].program.source_text;
+        let text = self.graph.sources[file.as_str()].program.source_text;
         if let Some(list) = list_if_present(e, text) {
             return self.list_source(pipe, list, site, depth + 1);
         }
