@@ -18711,7 +18711,7 @@ interface Bare {}
 interface Line {text:string FIELD}
 type CardInput={lines:Line[]};
 export const Card=pattern<CardInput,{n:number}>((s:PatternState<CardInput>)=>({n:s.lines.length}));
-type State={lines:Default<Line[],[]>; cards:Default<{piece:InstanceRef<Bare>}[],[]>};
+type State={lines:Line[]; cards:Default<{piece:InstanceRef<Bare>}[],[]>};
 const make=handler<void,State>((_,s)=>{
     const piece:InstanceRef<Bare>=Card({lines:[{text:"first"}]});
     s.cards.push({piece});
