@@ -15,7 +15,6 @@ import { describe, it } from "@commonfabric/test-support/test";
 
 import {
   encodeDelegation,
-  fullScope,
   issueDelegation,
   SigningKey,
   welcomeStatement,
@@ -26,7 +25,7 @@ import {
   encodeResolution,
 } from "../../client/src/protocol/resolve.ts";
 import { connectDevice, DeviceIdentity, mountAddress } from "../src/row/mod.ts";
-import { spaceDigest } from "../src/row/device-identity.ts";
+import { deviceScope, spaceDigest } from "../src/row/device-identity.ts";
 import { boundWelcome, savedDevice } from "./device.fixture.ts";
 
 const offers = ["base", "held-plans"];
@@ -53,6 +52,11 @@ class Browser {
 
   readonly #server = new SigningKey();
 
+  /** The deployment's identity. */
+  get identity() {
+    return this.#server.did;
+  }
+
   /** Links a new device key to `person`, as signing in does. */
   link(person: SigningKey, lifetimeMs = 60_000) {
     return DeviceIdentity.link(
@@ -65,14 +69,14 @@ class Browser {
   }
 
   /** Links the key of a request to `person`, as a host does. */
-  accept(person: SigningKey) {
-    const request = DeviceIdentity.request(this.storage);
+  async accept(person: SigningKey) {
+    const request = await DeviceIdentity.request(this.storage);
     const now = BigInt(Date.now());
-    return request.accept(
+    return await request.accept(
       encodeDelegation(issueDelegation(person, {
         kind: "represents",
         delegate: request.did,
-        scope: fullScope,
+        scope: deviceScope,
         notBefore: now,
         expires: now + 60_000n,
         server: this.#server.did,
@@ -212,8 +216,16 @@ class Browser {
     await mounted;
   }
 
-  /** Opens a page whose plans the server sends as `table`. */
-  async page(device: DeviceIdentity, table: Bytes, offered = offers) {
+  /**
+   * Opens a page whose plans the server sends as `table`, with its drawing of
+   * the page as `drawing`.
+   */
+  async page(
+    device: DeviceIdentity,
+    table: Bytes,
+    offered = offers,
+    drawing = Uint8Array.of(8),
+  ) {
     const { connection, open, deliver } = await this.open(device, offered);
     const space = spaceDigest(device.principal);
     const view = connection.engine.mount();
@@ -238,13 +250,13 @@ class Browser {
       labels: Uint8Array.of(5),
       rows: Uint8Array.of(6),
       supportRows: Uint8Array.of(7),
-      changes: Uint8Array.of(8),
+      changes: drawing,
     } as FirstMessage));
-    const { plans } = await screen;
+    const { plans, changes } = await screen;
     connection.keepPlans(space, plans);
     await turn();
     connection.socket.close();
-    return { open, plans };
+    return { open, plans, changes };
   }
 
   /** Returns the keys and values of the records with plans. */
@@ -277,6 +289,25 @@ describe("held plans", () => {
     expect(claim(second.open)).toEqual([hash]);
     expect(second.open.understands).toContain("held-plans");
     expect(second.plans).toEqual(whole);
+  });
+
+  it("leave each opening the drawing that the server sent with it", async () => {
+    const browser = new Browser();
+    const device = await browser.link(new SigningKey());
+    await browser.page(device, whole);
+
+    for (const drawing of [Uint8Array.of(9), Uint8Array.of(10, 11)]) {
+      const page = await browser.page(device, named, offers, drawing);
+
+      expect(claim(page.open)).toEqual([hash]);
+      expect(page.open.understands).toContain("first-drawing");
+      expect(page.plans).toEqual(whole);
+      expect(page.changes).toEqual(drawing);
+    }
+    // The storage has the plans alone, so no page can show an earlier drawing.
+    expect((await browser.records()).map(([, record]) => record)).toEqual([
+      whole,
+    ]);
   });
 
   it("are read before the page knows its deployment", async () => {
@@ -375,6 +406,36 @@ describe("held plans", () => {
     await turn();
 
     expect(await browser.records()).toEqual([]);
+  });
+
+  it("stay when a key that the browser holds replaces the saved seed", async () => {
+    const browser = new Browser();
+    const deviceSeed = crypto.getRandomValues(new Uint8Array(32));
+    const person = new SigningKey();
+    const now = BigInt(Date.now());
+    const records = binaryRecords(browser.storage);
+    await records.write("cf.row.device.v1", {
+      principal: person.did,
+      deviceSeed: deviceSeed.slice(),
+      chain: [encodeDelegation(issueDelegation(person, {
+        kind: "represents",
+        delegate: new SigningKey(deviceSeed).did,
+        scope: deviceScope,
+        notBefore: now,
+        expires: now + 60_000n,
+        server: browser.identity,
+      }))],
+    });
+    const seeded = await records.read("cf.row.device.v1");
+
+    const device = await DeviceIdentity.restore(browser.storage);
+    await browser.page(device!, whole);
+    await records.write("cf.row.device.v1", seeded);
+    const again = await DeviceIdentity.restore(browser.storage);
+
+    // `savedDevice()` refuses a record that still has a seed.
+    expect((await savedDevice(browser.storage)).principal).toBe(person.did);
+    expect(claim((await browser.page(again!, named)).open)).toEqual([hash]);
   });
 
   it("are removed when the link is removed", async () => {

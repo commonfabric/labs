@@ -451,7 +451,7 @@ client hold anything.
   shown as waiting. A view under an input hold is evaluated again over the
   predicted rows, so a list, a count, and an order all show the gesture.
 - **REPLICA-31.** A trusted action is not taken with no session. Its
-  evidence names a confirmed delivery within `render_validity_ms`
+  evidence names a confirmed delivery that is still valid
   (CLIENT-68), which a stored view does not have. No `micro` frame is sent
   with no session: edits of a text field are queued as edit events
   (CLIENT-81). An effect that leaves from a handler's commit (D14) happens

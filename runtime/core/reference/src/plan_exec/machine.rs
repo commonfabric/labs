@@ -137,6 +137,11 @@ struct Machine<'p, 'e, 'k> {
     changes: Vec<Staged>,
     rows: BTreeMap<super::RowKey, Option<super::Row>>,
     represented_rows: BTreeMap<super::RowKey, String>,
+
+    /// Fields of new rows that name who may write them and hold the default
+    /// that the plan declares, because the handler gave no value.
+    defaults: std::collections::BTreeSet<(super::RowKey, FieldId)>,
+
     ordinals: BTreeMap<SiteId, u64>,
     occurrence_ordinal: u64,
     handler: Option<HandlerId>,
@@ -184,6 +189,7 @@ pub(super) fn execute(
         changes: Vec::new(),
         rows: BTreeMap::new(),
         represented_rows: BTreeMap::new(),
+        defaults: Default::default(),
         ordinals: BTreeMap::new(),
         occurrence_ordinal: 0,
         allocated: 0,

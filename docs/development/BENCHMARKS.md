@@ -209,6 +209,57 @@ prints the page's counts.
 `--pages FILE` times patterns outside the repository. The accepted counts are
 then in `FILE` with `.work.json` in place of `.json`.
 
+## How the work of a press grows
+
+`deno task bench-pages` counts at one size of the data. The server test
+[`work_of_a_press.rs`](../../runtime/core/server/tests/support/work_of_a_press.rs)
+shows whether a press does more work because the page lists more or because more
+people have it open. It starts the real server, opens a page on a socket, sends
+the same press at two sizes, and divides the difference between the counts by the
+number of added items. A press that does not depend on the size has a growth of 0.
+The counts are the same on a busy machine, so the comparison is exact. It needs at
+least four processors: with fewer, the server computes the pages of several people
+in more groups, which changes `writer_rows_read`.
+
+| Page | Presses | Grows with |
+| --- | --- | --- |
+| Lists cards and shows only their titles, which the page holds itself. Each card is an instance with rows of its own. | Adds 1 to a number of the page (`hit`), adds a plain row (`note`), makes a card (`add`) | The cards, 10 and 100 |
+| Lists the same cards and shows a number that each card holds | The three above, and one that adds 1 to the number of one card (`like`) | The cards, 10 and 100 |
+| Lists plain rows | Adds 1 to a number of the page (`hit`), adds a row (`add`) | The rows, 10 and 100 |
+| Lists ten plain rows | Adds 1 to a number of the page (`hit`) | The other people who have the page open, 1 and 4 |
+
+The first page shows the work that a press does for cards which its handler does
+not read. The second adds the work of showing the page again. `hit` on the page of
+plain rows shows that the measurement itself adds nothing.
+
+The counts come from the line that `CF_WORK_LOG` holds for the press:
+
+- `projections`: how often `project_with()` collected the rows of an instance. It
+  also grows when those rows were in memory and nothing was read. It does not
+  grow with the people who have the page open. The two counts of rows do.
+- `rows_read`: the rows that the server read to compute pages.
+- `writer_rows_read`, `transactions` and `syncs`: the work of saving the change.
+  `writer_rows_read` also grows with the people who have the page open.
+
+The test needs no browser. It is part of the server's tests, so it runs on `main`
+and in `deno task test-gap`. A pull request runs it only if it changes the test,
+or if the test is among those that its lanes choose.
+
+```bash
+cd runtime/core
+cargo test --locked --workspace --test space_admin_wire work_of_a_press
+```
+
+[`work_of_a_press.json`](../../runtime/core/server/tests/support/work_of_a_press.json)
+holds the accepted growth. The test fails when a number is higher. When a number
+is lower, the test passes and prints that the accepted number can be lowered.
+CI does not show what a passing test prints, so run the test locally after a
+change that should lower a number. Both messages name the press with its old and
+new number. After an intended change, run the test with `CF_ACCEPT_WORK=1`, which
+writes the new numbers, and commit the file. A press whose growth is not 0 needs a
+`reason` in the file, which says why it grows or what will repair it. A change
+that repairs a press lowers its numbers in the same pull request.
+
 ## The nightly comparison of the Topics page
 
 The Topics page timing workflow (`.github/workflows/topics-timing.yml`) times
