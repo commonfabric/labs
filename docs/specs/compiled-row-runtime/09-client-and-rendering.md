@@ -121,7 +121,10 @@ dedicated worker.
   unanswered, what the core received before a gesture is painted before that
   gesture is submitted, because the reply contains both. When a view waits
   for a new baseline, that paint is not possible, and the text field values in
-  the reply wait too. A composition counts as an edit when it starts and when
+  the reply wait too. The same holds for a native `input`, `select` or
+  `textarea`. One that reports only `change` tells the core of its text when
+  the person leaves it, and a value that arrives before that replaces the text.
+  A composition counts as an edit when it starts and when
   it ends. A value that waited for it is applied after the field has reported
   the composed text, so the value cannot replace that text first.
   The binding of a text field is required to do three things,
@@ -1113,6 +1116,31 @@ collaboration were compared against the real-time targets:
   returns. Unrelated deliveries leave the press valid. On reconnect,
   the browser refuses direct activations until the subscription has
   a confirmed view on the new connection.
+  A disclosed text field, text area or native `select` shows what the person
+  entered, so that is part of the slice, also while the server has yet to
+  confirm it. The text of the activated control itself is an input of the
+  action, and not part of the slice unless an unreviewed handler also receives
+  its edits.
+  An activation discloses the slice that the page showed at that moment,
+  whatever the person types next. If the newest delivery holds other values,
+  the activation waits in the browser while an event of the page is unanswered,
+  unless a disclosed field shows a text that no answer can confirm any longer.
+  An activation also waits for the answer to an unanswered one of the same
+  control that the person made directly before it, with the same slice and the
+  same input. Later gestures of the page wait behind it, except the edits of a
+  shared text. The page shows no result of an activation that waits, because
+  closing the page would lose it. As soon as a delivery holds the disclosed
+  values, the shell signs the evidence from that delivery. If the wait ends
+  without such a delivery, or if the connection breaks first, the activation is
+  refused: nothing is sent, and no confirmation surface opens. A disclosed
+  field then shows what the core made of the person's entry, so that another
+  activation can succeed. It keeps a text that the server refused. If an event
+  committed at positions that the view has not reached, its rows can still
+  come, and the field keeps the text at the first refusal, unless the core gave
+  the field an older text before. The message of a refusal stays until something
+  that the person did after it commits. A repeated activation ends without a
+  message if that answer commits or refuses the first one, and the control is
+  then gone or discloses something else. After any other answer it is refused.
   The evidence is signed
   in zero extra round trips with the session's signing key
   (`"cf-gesture-v2\0"`). The signature covers every field of CLIENT-112
@@ -1135,13 +1163,14 @@ collaboration were compared against the real-time targets:
   a list that show the same values share a plan, a template, and an action
   node, and evidence of a gesture on one does not authorize the action on
   the other.
-- **CLIENT-90.** The shell signs the gesture evidence of CLIENT-65 at the
-  moment the person activates the element that the host drew from the
-  template (CLIENT-31), or confirms on the shell's confirmation surface
-  (CLIENT-73), on a browser event marked trusted (`event.isTrusted`), and
-  sends one `event` message. A session with an `acts-for` link (IDENT-15),
-  code of a pattern, and a guest frame never produce gesture evidence, and
-  gesture evidence presented on an `acts-for` session is refused.
+- **CLIENT-90.** The shell signs the gesture evidence of CLIENT-65 when the
+  person activates the element that the host drew from the template
+  (CLIENT-31), or confirms on the shell's confirmation surface (CLIENT-73), on
+  a browser event marked trusted (`event.isTrusted`), and sends one `event`
+  message. CLIENT-65 says when the signature waits for a delivery. A session
+  with an `acts-for` link (IDENT-15), code of a pattern, and a guest frame
+  never produce gesture evidence, and gesture evidence presented on an
+  `acts-for` session is refused.
 - **CLIENT-66.** The server verifies the signature and each covered field
   against the session's authenticated key and `session_anchor`. It does not
   construct evidence, and no field has a default. A reviewed action with no
@@ -1175,9 +1204,11 @@ collaboration were compared against the real-time targets:
   new `render_seq` and asks for a fresh gesture. Both times are the
   server's. The `created_at_ms` that the evidence signs is the device's. It
   is within the bounds of [CALL-6](20-invocation-and-outcomes.md), as for
-  every event, and is compared with neither of them. The shell that signs the
-  evidence names only a delivery that it has received, so the gesture came
-  after that delivery.
+  every event, and is compared with neither of them. It can be earlier than the
+  delivery, because a press right after typing waits for the delivery that
+  holds the typed text (CLIENT-65). The shell names only a delivery that it
+  has received, and for a direct activation only one that holds what the
+  control showed at the press.
 - **CLIENT-69.** The digest of the signed gesture evidence is consumed in
   the transaction that commits the handler, in the monotone plane of
   LABEL-51 (LABEL-77). A redelivery of the same `(principal, target,
@@ -1501,17 +1532,23 @@ LANG-140](02-pattern-language.md#views)).
 - **CLIENT-110.** The `href` hole of an outside link has a sink class of its
   own. The value is read as a URL (CLIENT-63), and it is refused unless its
   scheme is `http`, `https`, `mailto`, or `tel`. An `http` or `https` location
-  also names a host and holds no user name and no password. The server sends
-  the value only where [LABEL-109](08-labels-and-policy.md#observations)
-  admits its release to the destination, and the host decides nothing about it
-  (CLIENT-2). A refused link is drawn as its children, and the client is sent
-  no URL for it. The client requests nothing from the location before the
-  person activates the link: no preview, no icon, and no load ahead of the
-  gesture. On the person's trusted activation the host application opens an
-  `http` or `https` location in a new browsing context that has no opener and
-  is sent no referrer, and never in the page or in a frame of the page. It
-  hands a `mailto` or `tel` location to the device's program for that scheme.
-  No surface of the host reviews a URL.
+  also names a host and holds no user name and no password. The server sends the
+  value only where [LABEL-109](08-labels-and-policy.md#observations) admits its
+  release to the destination, and the host decides nothing about it (CLIENT-2).
+  A refused link is drawn as its children, and the client is sent no URL for it.
+  The anchor has the URL as its `href`, with `rel="noopener noreferrer"` and
+  `target="_blank"`, so that the browser can show, copy and open it. A link in
+  Markdown text has the same two attributes and no title, because a title could
+  name another location. The client requests nothing from the location before
+  the person activates the link: no preview, no icon, no load ahead of the
+  gesture, and no lookup of its host (CLIENT-133). A browser can load a preview
+  when the person holds the link down to look at it, which is an act of theirs
+  too. A press on a control inside the link is no activation of the link. On the
+  person's trusted activation the host application opens an `http` or `https`
+  location in a new browsing context that has no opener and is sent no referrer,
+  and never in the page or in a frame of the page. It hands a `mailto` or `tel`
+  location to the device's program for that scheme. No surface of the host
+  reviews a URL.
 - **CLIENT-111.** The title of the instance the address designates is sent
   with the first screen and with each change, checked as a hole of the sink
   class of text is (CLIENT-62). The host application shows it as plain text
@@ -1584,7 +1621,10 @@ presence.
   element that changes the page's address, and no form target. It names no
   exception for a development server. A host that serves the shell's build from
   its own origin sets its own policy. The policy does not protect the page
-  from a script the server itself serves.
+  from a script the server itself serves. The page is also sent with
+  `Referrer-Policy: no-referrer` and `X-DNS-Prefetch-Control: off`. The
+  requests of `cf-map` for its background name the page's origin, because the
+  site that serves it asks for one.
 - **CLIENT-75.** To the engine a guest is an opaque function. The host keeps
   one label per frame, which is the join of the labels of everything delivered
   to the frame since it was made and only grows
@@ -2019,8 +2059,16 @@ run in a native application in place of a browser.
   zero pre-flight messages. A scripted activation supplies no proof.
   Changing the disclosed title while the pointer or Space key is down
   cancels the press without signing or clearing the draft. A new press
-  succeeds. When the disclosed title changes after signing and before
-  the gesture commits, the action is
+  succeeds. A press right after typing, before the server has answered,
+  commits the text that stood on the page at the press, and a letter typed
+  after it stays in its field. Until then the page shows nothing of what the
+  press does. This holds for a field whose edits the page predicts and for
+  one whose edits it does not. A second press before the first one's answer is
+  sent only if that answer leaves the same text. When a disclosed value
+  changes elsewhere in that time, or because the press makes a field report
+  its text, the press is refused. The message stays when the answer to a
+  letter arrives and goes with the next press. When the disclosed title
+  changes after signing and before the gesture commits, the action is
   refused and the client is given the new title; when the title is changed
   and changed back to the disclosed value, or when a non-disclosed field
   on the same row changes, the action commits. An event whose payload
@@ -2337,13 +2385,12 @@ session's signing key by the shell. The last is
 evidence at the assurance of the client shell and the session's key, and the
 server never mints it.
 
-Three items remain open in that table.
+Two items remain open in that table.
 
 | Item | Why it needs a ruling |
 | --- | --- |
 | Comparing hidden atoms across sessions | CLIENT-20 and CLIENT-89 allow comparisons across sessions of the same issuer on one deployment. |
 | Session-scope values carried in an event and recorded as its inputs | A value that is never stored on the server by its scope is stored in the batch log when a handler reads it. |
-| The exchange rules that release a link's URL | LABEL-109 releases a composed URL only by an exchange rule guarded by intent stated upstream, and the specification has yet to state those rules for a person's own browser. |
 
 ## Open questions
 
