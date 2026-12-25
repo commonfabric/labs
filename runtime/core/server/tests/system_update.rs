@@ -70,8 +70,9 @@ fn earlier_version(compiler: &str, dir: &Path, pattern: &Pattern) -> Pattern {
     let mut compile = Command::new(compiler);
     compile.arg("--compile").arg(dir.join("main.tsx"));
     compile.arg("--lock").arg(file("earlier.lock"));
-    let made = compile.arg("--out-dir").arg(out.path()).status().unwrap();
-    assert!(made.success(), "Cannot compile {}", dir.display());
+    let made = compile.arg("--out-dir").arg(out.path()).output().unwrap();
+    let errors = String::from_utf8_lossy(&made.stderr);
+    assert!(made.status.success(), "{}: {errors}", dir.display());
 
     let manifest = fs::read(file("manifest.json")).unwrap();
     let manifest: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
