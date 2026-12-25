@@ -1867,6 +1867,64 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
     );
 }
 
+/// Each person has their own stops, and everyone sees the photos. A person who
+/// cannot see a stop that a photo names sees the same after it is removed, and
+/// their open page gets no more updates than for a new name of the stop.
+#[tokio::test]
+async fn a_removed_row_sends_nothing_to_a_person_who_could_not_see_it() {
+    let source = r#"import { type Default, handler, isUnavailable, pattern, type PatternState, type PerUser, UI } from "@commonfabric/pattern-language";
+interface Stop { name: string }
+interface Photo { caption: string; stop: Stop; also?: Stop }
+type State = { stops: PerUser<Default<Stop[], []>>; photos: Default<Photo[], []> };
+const add = handler<void, State>((_, s) => { s.stops.push({ name: "Harbor" }); });
+const photo = handler<{ stop: Stop }, State>(({ stop }, s) => { s.photos.push({ caption: "Boats", stop, also: stop }); });
+const rename = handler<void, State>((_, s) => { for (const stop of s.stops) stop.name = "Market"; });
+const remove = handler<void, State>((_, s) => {
+  const stop = s.stops.at(0);
+  if (stop !== undefined) s.stops.remove(stop);
+});
+const caption = handler<void, State>((_, s) => { for (const p of s.photos) p.caption = "Ships"; });
+export default pattern((s: PatternState<State>) => {
+  const link = photo(s);
+  return { link, [UI]: <main>
+    <button onClick={add(s)}>Add</button>
+    {s.stops.map((stop) => <button onClick={() => link({ stop })}>Photo</button>)}
+    <button onClick={rename(s)}>Rename</button>
+    <button onClick={remove(s)}>Remove</button>
+    <button onClick={caption(s)}>Caption</button>
+    {s.photos.map((p) => <p><i>{p.caption}</i><em>{isUnavailable(p.stop.name) ? "not here" : p.stop.name}</em><strong>{p.also?.name ?? "none"}</strong></p>)}
+  </main> };
+});"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    let texts = |app: &Harness, viewer: usize| {
+        let view = app.view(viewer);
+        assert!(!view.refused, "{viewer}");
+        ["i", "em", "strong"].map(|tag| view.one(tag).text.clone())
+    };
+    let press = async |app: &mut Harness, name: &str| {
+        let done = app.fire(0, click(name)).await;
+        let committed = matches!(done.outcome, Some(Outcome::Committed { .. }));
+        assert!(committed, "{name}: {:?}", done.outcome);
+        done.broadcasts
+    };
+    press(&mut app, "Add").await;
+    press(&mut app, "Photo").await;
+    assert_eq!(texts(&app, 0), ["Boats", "Harbor", "Harbor"]);
+    let hidden = texts(&app, 1);
+    assert_eq!(hidden[..2], ["Boats", "not here"]);
+    let mut updates = Vec::new();
+    for name in ["Rename", "Remove", "Add"] {
+        updates.push(press(&mut app, name).await);
+        assert_eq!(texts(&app, 1), hidden, "{name}");
+    }
+    assert_eq!(updates, [0, 0, 0]);
+    assert_eq!(texts(&app, 0)[1], "not here");
+    // The page still gets what its person may see.
+    assert_eq!(press(&mut app, "Caption").await, 1);
+    assert_eq!(texts(&app, 1)[0], "Ships");
+    app.shutdown().await;
+}
+
 /// Photos name a stop and an earlier photo. `READS` is what the page asks.
 const PHOTOS: &str = r#"import { type Default, handler, pattern, type PatternState, type PerSession, searchText, UI } from "@commonfabric/pattern-language";
 interface Stop { name: string }
