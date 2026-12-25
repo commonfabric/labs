@@ -14,6 +14,9 @@ pub use routing::Routing;
 /// The server accepts the first view address in field 15 of an engine open.
 pub const FIRST_VIEW: &str = "first-view";
 
+/// The page draws the changes of a first message before its core has rendered.
+pub const FIRST_DRAWING: &str = "first-drawing";
+
 /// Requests one more challenge on an authenticated connection.
 pub const FURTHER: u8 = 30;
 

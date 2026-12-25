@@ -473,7 +473,9 @@ use commonfabric_core_kernel::trusted::interaction::Review;
 #[derive(Default)]
 pub(crate) struct Renders {
     subscriptions: BTreeMap<u32, (Vec<u8>, Vec<u8>, u32)>,
-    history: BTreeMap<(u64, u32), Render>,
+
+    /// Deliveries by subscription and sequence number.
+    history: BTreeMap<(u32, u64), Render>,
 }
 
 #[derive(Clone)]
@@ -481,6 +483,18 @@ pub(crate) struct Render {
     pub view: u32,
     pub positions: Positions,
     pub at: u64,
+
+    /// Until when a press can name this delivery. There is no end while it is
+    /// the latest one of its subscription.
+    pub until: u64,
+}
+
+impl Render {
+    /// Whether history certainly reaches back to the delivery. The space keeps
+    /// what an open session got in the last `validity` milliseconds (STORE-64).
+    pub fn is_recent(&self, now: u64, validity: u64) -> bool {
+        now.saturating_sub(self.at) <= validity
+    }
 }
 
 impl Renders {
@@ -500,33 +514,33 @@ impl Renders {
             }
             _ => return,
         };
-        self.history.retain(|(_, sub), _| *sub != id);
+        self.history.retain(|(sub, _), _| *sub != id);
     }
 
     pub(crate) fn delivered(&mut self, bytes: &[u8], seq: u64, at: u64, validity: u64) {
         if self.subscriptions.is_empty() || !matches!(bytes[5], 4 | 5) {
             return;
         }
-        while self
-            .history
-            .first_key_value()
-            .is_some_and(|(_, r)| at.saturating_sub(r.at) > validity)
-        {
-            self.history.pop_first();
-        }
-        let mut add = |sub, positions| {
+        let mut add = |sub: u32, positions| {
             let Some((_, _, view)) = self.subscriptions.get(&sub) else {
                 return;
             };
-            if self.history.len() >= 65536 {
-                self.history.pop_first();
+            let earlier = (sub, 0)..(sub, seq);
+            if let Some((_, replaced)) = self.history.range_mut(earlier.clone()).next_back() {
+                replaced.until = at.saturating_add(validity);
+            }
+            while let Some((&oldest, render)) = self.history.range(earlier.clone()).next()
+                && (render.until < at || self.history.len() >= 65536)
+            {
+                self.history.remove(&oldest);
             }
             self.history.insert(
-                (seq, sub),
+                (sub, seq),
                 Render {
                     view: *view,
                     positions,
                     at,
+                    until: u64::MAX,
                 },
             );
         };
@@ -543,6 +557,10 @@ impl Renders {
         }
     }
 
+    /// Returns the delivery that a review names, if a press can still name it.
+    /// It can while the delivery is the latest one of its subscription, and for
+    /// `validity` after the next one was sent, which can still be on its way to
+    /// the page (CLIENT-68).
     pub(crate) fn resolve(
         &self,
         event: &EventMessage,
@@ -552,7 +570,7 @@ impl Renders {
     ) -> Option<Render> {
         let sub = u32::from_le_bytes(r.path.get(..4)?.try_into().ok()?);
         let (space, instance, view) = self.subscriptions.get(&sub)?;
-        let render = self.history.get(&(r.render_seq, sub))?;
+        let render = self.history.get(&(sub, r.render_seq))?;
         let mut pos = render.positions.space.to_le_bytes().to_vec();
         if let Some(user) = render.positions.user {
             pos.extend(user.to_le_bytes());
@@ -565,8 +583,8 @@ impl Renders {
             && r.row_handle == event.owning_row.as_ref().unwrap_or(instance).as_slice()
             && r.path.get(4..8)? == view.to_le_bytes()
             && pos == r.rendered_positions
-            && now.checked_sub(render.at)? <= validity)
-            .then(|| render.clone())
+            && (render.at..=render.until).contains(&now))
+        .then(|| render.clone())
     }
 }
 
@@ -577,34 +595,35 @@ mod tests {
 
     const SUB: u32 = 1;
     const VIEW: u32 = 4;
+    const VALIDITY: u64 = 60;
     const POSITIONS: Positions = Positions {
         space: 7,
         user: None,
     };
 
-    /// The deliveries of one subscription that got its first view at `at`.
-    fn delivered(seq: u64, at: u64, validity: u64) -> Renders {
-        let mut renders = Renders::default();
-        renders.request(
-            &ClientMessage::Subscribe(SubscribeMessage {
-                sub_id: SUB,
-                request_id: 1,
-                space: vec![2; 32],
-                instance: vec![3; 32],
-                view: VIEW,
-                parameters: vec![],
-                window: ViewWindow {
-                    cursor: vec![],
-                    count: 64,
-                },
-                held_plan_hashes: vec![],
-                positions: None,
-                include_changes: false,
-                session_values: vec![],
-            }),
-            true,
-        );
-        let first = ServerMessage::First(FirstMessage {
+    fn subscribe(renders: &mut Renders) {
+        let subscribe = ClientMessage::Subscribe(SubscribeMessage {
+            sub_id: SUB,
+            request_id: 1,
+            space: vec![2; 32],
+            instance: vec![3; 32],
+            view: VIEW,
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 64,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
+            session_values: vec![],
+        });
+        renders.request(&subscribe, true);
+    }
+
+    /// Sends the subscription a view as the message `seq`.
+    fn deliver(renders: &mut Renders, seq: u64, at: u64) {
+        let view = ServerMessage::First(FirstMessage {
             seq,
             sub_id: SUB,
             request_id: 1,
@@ -614,8 +633,7 @@ mod tests {
             support_rows: vec![],
             changes: None,
         });
-        renders.delivered(&first.encode().unwrap(), seq, at, validity);
-        renders
+        renders.delivered(&view.encode().unwrap(), seq, at, VALIDITY);
     }
 
     /// A press on the view that the message `render_seq` delivered.
@@ -648,17 +666,62 @@ mod tests {
         (event, review)
     }
 
+    /// Whether a press on the message `render_seq` can commit at `now`.
+    fn valid(renders: &Renders, render_seq: u64, now: u64) -> bool {
+        // The clock of the device takes no part in it.
+        let [slow, right, fast] = [0., now as f64, 1e12].map(|created_at_ms| {
+            let (event, review) = press(render_seq, created_at_ms);
+            renders.resolve(&event, &review, now, VALIDITY).is_some()
+        });
+        assert_eq!((slow, fast), (right, right), "{render_seq} {now}");
+        right
+    }
+
     #[test]
-    fn a_press_is_judged_by_the_age_of_its_delivery_and_not_by_the_device() {
-        let renders = delivered(5, 1000, 60);
-        for created_at_ms in [0., 1000., 1e12] {
-            let (event, review) = press(5, created_at_ms);
-            for (now, valid) in [(999, false), (1000, true), (1060, true), (1061, false)] {
-                let render = renders.resolve(&event, &review, now, 60);
-                assert_eq!(render.is_some(), valid, "{now} {created_at_ms}");
-            }
+    fn a_press_can_name_what_a_page_shows_for_as_long_as_it_shows_it() {
+        let mut renders = Renders::default();
+        subscribe(&mut renders);
+        deliver(&mut renders, 5, 1000);
+        assert!(!valid(&renders, 5, 999));
+        assert!(valid(&renders, 5, 1000));
+        assert!(valid(&renders, 5, 900_000));
+        assert!(!valid(&renders, 6, 900_000));
+
+        // The page can still show a view while the next one is on its way.
+        deliver(&mut renders, 8, 900_000);
+        assert!(valid(&renders, 5, 900_060));
+        assert!(!valid(&renders, 5, 900_061));
+        assert!(valid(&renders, 8, 900_061));
+    }
+
+    #[test]
+    fn a_page_that_stood_longer_than_the_validity_is_not_rebuilt() {
+        let mut renders = Renders::default();
+        subscribe(&mut renders);
+        deliver(&mut renders, 5, 1000);
+        for (now, recent) in [(1000, true), (1060, true), (1061, false)] {
+            let (event, review) = press(5, now as f64);
+            let render = renders.resolve(&event, &review, now, VALIDITY).unwrap();
+            assert_eq!(render.is_recent(now, VALIDITY), recent, "{now}");
         }
-        let (event, review) = press(6, 1000.);
-        assert!(renders.resolve(&event, &review, 1000, 60).is_none());
+    }
+
+    #[test]
+    fn a_new_delivery_removes_those_that_a_press_can_no_longer_name() {
+        let mut renders = Renders::default();
+        subscribe(&mut renders);
+        for (seq, at) in [(5, 1000), (6, 1010), (7, 1070), (8, 1071)] {
+            deliver(&mut renders, seq, at);
+        }
+        // The second one replaced the first at 1010, and 60 passed since then.
+        let kept: Vec<_> = renders.history.keys().map(|(_, seq)| *seq).collect();
+        assert_eq!(kept, [6, 7, 8]);
+        assert!(valid(&renders, 6, 1130));
+        assert!(!valid(&renders, 6, 1131));
+
+        // The view of an earlier subscription is not one of the present one.
+        subscribe(&mut renders);
+        assert!(!valid(&renders, 8, 1071));
+        assert!(renders.history.is_empty());
     }
 }
