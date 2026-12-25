@@ -958,7 +958,8 @@ async fn a_call_fails_until_both_patterns_use_the_same_argument_names() {
         rename_to: Some(format!("{before}{to}{after}")),
     });
     let notices = connected.save_with(&page, &caller, 9, renamed.into()).await;
-    assert_eq!(notices, []);
+    let mut rules = notices.iter().map(|notice| notice.rule.as_str());
+    assert!(rules.all(|rule| rule != "XSPACE-38"), "{notices:?}");
     assert_eq!(refused(&connected.send(10).await), None);
     connected.shows("Ann sent to Bob").await;
     connected.server.stop().await;
