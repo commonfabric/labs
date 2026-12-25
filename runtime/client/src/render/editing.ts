@@ -95,17 +95,18 @@ function reportComposed(
   cleanups: (() => void)[],
 ): void {
   let before: unknown;
+  let composing = false;
   const start = () => {
+    composing = true;
     before = Reflect.get(element, "value");
   };
   const end = () => {
-    const value: unknown = Reflect.get(element, "value");
-    if (value === before) control.buffered = false;
-    else {
-      // The input method can still end a composition that the person has left.
-      before = value;
-      element.dispatchEvent?.(new Event("input", { bubbles: true }));
-    }
+    // An input method can end a composition that the client has ended before.
+    // The field may show a value of the core by then.
+    if (!composing) return;
+    composing = false;
+    if (Reflect.get(element, "value") === before) control.buffered = false;
+    else element.dispatchEvent?.(new Event("input", { bubbles: true }));
   };
   element.addEventListener("compositionstart", start);
   element.addEventListener("compositionend", end);

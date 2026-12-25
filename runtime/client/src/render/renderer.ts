@@ -481,7 +481,11 @@ export class Renderer {
     // field reports its text for the last time.
     this.#leaveComposition = (event) => {
       if (event.target !== this.#composing) return;
-      event.composedPath()[0]?.dispatchEvent(
+      const field = event.composedPath()[0] as Element | undefined;
+      const root = field?.getRootNode() as Document | ShadowRoot | undefined;
+      // The field keeps the focus while the person uses another window.
+      if (event.type === "blur" && root?.activeElement === field) return;
+      field?.dispatchEvent(
         new Event("compositionend", { bubbles: true, composed: true }),
       );
     };

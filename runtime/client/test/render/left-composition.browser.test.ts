@@ -53,15 +53,20 @@ describe("a composition that a person leaves", { ignore: unitOnly }, () => {
           composed: true,
         });
         await page.keyboard.type("ka");
+        const endsLate = () =>
+          field(first).dispatchEvent("compositionend", {
+            bubbles: true,
+            composed: true,
+          });
+
+        // The person uses another window, and the field keeps the focus.
+        await field(first).dispatchEvent("blur", { composed: true });
+        expect(await page.evaluate(() => fixture.sent)).toEqual({});
+
         await field(second).focus();
+        await endsLate();
         await page.keyboard.type("Milk");
         await page.getByRole("button").focus();
-
-        // An input method that is late repeats nothing.
-        await field(first).dispatchEvent("compositionend", {
-          bubbles: true,
-          composed: true,
-        });
 
         const sent = await page.evaluate(() => fixture.sent);
         expect([sent[first], sent[second]?.at(-1)]).toEqual([["ka"], "Milk"]);
@@ -75,6 +80,10 @@ describe("a composition that a person leaves", { ignore: unitOnly }, () => {
           await field(first).inputValue(),
           await field(second).inputValue(),
         ]).toEqual(["tea", "bread"]);
+
+        // The end of the composition does not report that value as typed.
+        await endsLate();
+        expect(await page.evaluate(() => fixture.sent)).toEqual(sent);
       });
     });
   }
