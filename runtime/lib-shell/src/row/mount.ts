@@ -17,6 +17,7 @@ import {
   RowClientHost,
   type ViewSubscription,
   WebSocketRowTransport,
+  type WorkerCore,
 } from "@commonfabric/client";
 import {
   formatAddress,
@@ -111,6 +112,12 @@ export interface PatternAssets {
    * guest itself.
    */
   guestHolder?: string;
+
+  /**
+   * Hands over a worker that the page started before a view needed it, once.
+   * Without one, or after that, a view starts its own.
+   */
+  startedWorker?: () => WorkerCore | undefined;
 }
 
 /** Locates the document that holds a guest frame, on the page's own origin. */
@@ -166,7 +173,7 @@ export async function mountPattern(
   let current = connection;
   let closed = false;
   const startWorker = () =>
-    openWorkerCore(
+    assets.startedWorker?.() ?? openWorkerCore(
       new URL(assets.wasm, location.origin),
       new URL(assets.worker, location.origin),
     );
@@ -485,6 +492,14 @@ export interface MountOptions extends MountCallbacks {
   onError?: (error: unknown) => void;
 
   /**
+   * Says that the view has lost its connection (`false`), and that it has one
+   * again (`true`). In between, the view shows what it last received, and its
+   * actions wait in the journal. The mount says nothing of its first
+   * connection, of a renewed delegation, or after it has ended.
+   */
+  onConnectionChange?: (connected: boolean) => void;
+
+  /**
    * Names the journal of actions not yet confirmed. A mount given the
    * journal of a mount that ended with `update` sends the actions saved
    * there again. It defaults to a name of the mount's own.
@@ -525,7 +540,7 @@ export interface Mount {
  * renew, and a server restart each move the view onto a new session. The view
  * keeps what it has drawn, focus, text not yet committed, and the values that
  * belong to this tab. While the server cannot be reached, the mount keeps the
- * view and tries again. When the server refuses the view, the mount opens the
+ * view, tries again, and says so with `onConnectionChange`. When the server refuses the view, the mount opens the
  * address again and draws it from the start. Either way the journal checks
  * unconfirmed actions and retries eligible ordinary writes under their
  * original identifiers. Reviewed actions require a fresh gesture after a
@@ -565,7 +580,14 @@ export async function mountAddress(
   let ending = false;
   let restartDelay: number | undefined;
   let unconfirmed: readonly UnconfirmedAction[] = [];
+  let connected = true;
   const backoff = new Backoff();
+
+  function sayConnected(now: boolean) {
+    if (connected === now) return;
+    connected = now;
+    options.onConnectionChange?.(now);
+  }
 
   function release() {
     const active = pattern;
@@ -678,14 +700,16 @@ export async function mountAddress(
       move(active);
       return;
     }
+    sayConnected(true);
     chain = renewal;
     socket.addEventListener("close", () => {
+      if (pattern !== active || active.socket !== socket || done || ending) {
+        return;
+      }
+      sayConnected(false);
       // A move in progress decides: it ends on a new session or opens the
       // address again.
-      if (
-        pattern === active && active.socket === socket &&
-        moving !== active && !done && !ending
-      ) move(active);
+      if (moving !== active) move(active);
     }, { once: true });
     if (renewal !== renewals) move(active);
   }
@@ -728,6 +752,8 @@ export async function mountAddress(
   function move(active: Mounted) {
     const renewal = renewals;
     const { socket } = active;
+    // A renewal moves the view while its connection is open.
+    if (socket.readyState !== WebSocket.OPEN) sayConnected(false);
     moving = active;
     const settled = () => {
       if (moving === active) moving = undefined;

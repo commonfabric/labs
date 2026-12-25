@@ -552,8 +552,9 @@ impl Policy {
                 def.fields.contains_key(&FieldId(id))
             })?;
             let rule = self.check(declaring, at, integrity, &data, actor.is_some())?;
-            if !row.fields.contains_key(&id) {
-                row.field_labels.remove(&id);
+            // A label without a value stays too. Without it, everybody who may
+            // read the row would learn that there is no value.
+            if !row.fields.contains_key(&id) && !row.field_labels.contains_key(&id) {
                 continue;
             }
             let value = combine(&data, &FactoredLabel::new(rule, vec![])?, integrity)?;
@@ -572,27 +573,37 @@ impl Policy {
                 }
             }
         }
+        if let Action::Restore(_, later) = action {
+            // The version that wrote the row can have had other indexes. The
+            // loop below computes the class of each entry from the table's.
+            row.visibility = later.indexes().map(|index| (index, 0)).collect();
+        }
         let first = self.labels.next_class(0)?;
         let public = FactoredLabel::default();
         for index in row.visibility.keys().copied().collect::<Vec<_>>() {
-            let declaring = self.declarations.having(store, plan, relation, |def| {
-                !matches!(index, Index::Declared(id) if !def.indexes.contains_key(&SearchIndexId(id)))
-            })?;
-            let shape = row
-                .index_label(
-                    &self.declarations.plan(declaring).relations[&relation.relation],
-                    index,
-                    |id| {
-                        if id == 0 {
-                            Some(&public)
-                        } else {
-                            self.labels
-                                .class_shape(id)
-                                .or_else(|| self.staged.get(id.checked_sub(first)? as usize))
-                        }
-                    },
-                )
-                .ok_or(labels::Error::Write("Unknown index label class"))?;
+            let resolve = |id: u32| {
+                if id == 0 {
+                    Some(&public)
+                } else {
+                    self.labels
+                        .class_shape(id)
+                        .or_else(|| self.staged.get(id.checked_sub(first)? as usize))
+                }
+            };
+            let shape = if let Action::Restore(_, later) = action {
+                row.key_label(later.index_keys(index), resolve)
+            } else {
+                let declaring = match index {
+                    Index::Declared(id) => {
+                        let index = SearchIndexId(id);
+                        self.declarations.ordering(store, plan, relation, index)?
+                    }
+                    _ => plan,
+                };
+                let def = &self.declarations.plan(declaring).relations[&relation.relation];
+                row.index_label(def, index, resolve)
+            };
+            let shape = shape.ok_or(labels::Error::Write("Unknown index label class"))?;
             row.visibility.insert(index, self.intern(shape)?);
         }
         Ok(())

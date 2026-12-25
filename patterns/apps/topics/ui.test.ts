@@ -39,6 +39,56 @@ export const discussion =
     ];
   });
 
+/** The text is gone from the form, so a later press has nothing to add. */
+export const emptied =
+  test("Filing, commenting and linking empty the fields they took", (t) => {
+    const ada = t.owner("Ada");
+    const board = Topics({});
+    return [
+      ada.fills(field("Title", board), "Lunch"),
+      ada.fills(field("Body", board), "Where"),
+      ada.sends(board.file, {
+        rows: [{
+          author: "Ada",
+          title: "Lunch",
+          body: "Where",
+          continuation: [],
+        }],
+      }),
+      ada.sees(field("Title", board).value, ""),
+      ada.sees(field("Body", board).value, ""),
+      ada.presses(button("File Topic", board)).refused("handler"),
+      ada.sees(board.topics, [{ title: "Lunch", number: 1 }]),
+      ada.sends(board.selectTopic, { number: 1 }),
+      ada.fills(field("Comment", board), "Noon"),
+      ada.fills(field("Link URL", board), "https://example.com/menu"),
+      ada.sends(board.comment, ({ read }) => ({
+        rows: [{
+          author: "Ada",
+          continuation: [],
+          removed: false,
+          text: "Noon",
+          topic: read(board.activity)[0].address,
+        }],
+      })),
+      ada.sees(field("Comment", board).value, ""),
+      ada.sees(field("Link URL", board).value, "https://example.com/menu"),
+      ada.presses(button("Post Comment", board)).refused("handler"),
+      ada.sends(board.link, ({ read }) => ({
+        rows: [{
+          author: "Ada",
+          caption: "",
+          kind: "web",
+          removed: false,
+          topic: read(board.activity)[0].address,
+          url: "https://example.com/menu",
+        }],
+      })),
+      ada.sees(field("Link URL", board).value, ""),
+      ada.presses(button("Add link", board)).refused("handler"),
+    ];
+  });
+
 export const sharedLink =
   test("The open topic is shared with the page's URL, from the list and from a private search", (t) => {
     const ada = t.owner("Ada");
