@@ -158,6 +158,7 @@ fn event(kind: u8, fuel: u64) -> Event {
             plan_hash: [kind; 32],
             arguments: vec![],
             fuel: NonZeroU64::new(fuel).unwrap(),
+            ends_batch: false,
         },
         None,
     )

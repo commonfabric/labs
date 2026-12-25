@@ -4,11 +4,12 @@ use std::time::Duration;
 
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_protocol::describe::Type;
+use commonfabric_core_store::{binding::Store, labels::LabelStore};
 
 use super::{
     cross_space_verbs::{described, holds},
     instance_bindings::{
-        address, bind_input, fork_now, instance, open, open_view, owned_page, pattern,
+        address, bind_input, database, fork_now, instance, open, open_view, owned_page, pattern,
         private_space, removes, text,
     },
     roles::agent,
@@ -113,6 +114,42 @@ async fn gets_words(tab: &mut Socket, words: &str) -> bool {
     false
 }
 
+/// A request for the page of an instance, as one of several that a connection has.
+fn page_request(app: Space, page: &PlanLock, sub_id: u32) -> Vec<u8> {
+    ClientMessage::Subscribe(SubscribeMessage {
+        sub_id,
+        request_id: 9,
+        space: app.0.to_vec(),
+        instance: app.1.to_vec(),
+        view: page.views.active["entry#Page.[UI]"],
+        parameters: vec![],
+        window: ViewWindow {
+            cursor: vec![],
+            count: 20,
+        },
+        held_plan_hashes: vec![],
+        positions: None,
+        include_changes: false,
+        session_values: vec![],
+    })
+    .encode()
+    .unwrap()
+}
+
+/// How many updates a connection gets until one has these words.
+async fn updates_until(tab: &mut Socket, words: &str) -> usize {
+    let mut updates = 0;
+    while let Ok(Some(Ok(message))) = timeout(LIMIT, tab.next()).await {
+        if let Message::Binary(frame) = message {
+            updates += 1;
+            if holds(&frame, words) {
+                return updates;
+            }
+        }
+    }
+    panic!("No update with {words:?} after {updates}")
+}
+
 /// Whether an open page loses its notes, because it ends or because the server takes
 /// them away.
 async fn loses(tab: &mut Socket) -> bool {
@@ -152,6 +189,18 @@ async fn admit(owner: &mut Socket, space: Space) {
 
 /// Runs a verb that takes one text.
 async fn send(socket: &mut Socket, app: Space, name: &str, words: &str, nonce: u8) -> Outcome {
+    let message = words_event(socket, app, name, words, nonce).await;
+    let mut reply = invoke(socket, message).await;
+    reply.outcomes.remove(0).kind
+}
+
+async fn words_event(
+    socket: &mut Socket,
+    app: Space,
+    name: &str,
+    words: &str,
+    nonce: u8,
+) -> EventMessage {
     let shape = described(socket, app).await;
     let verb = shape.exports.iter().find(|e| e.name == name).unwrap();
     let Some(Type::Record(fields)) = &verb.event else {
@@ -161,8 +210,28 @@ async fn send(socket: &mut Socket, app: Space, name: &str, words: &str, nonce: u
     let mut message = event(app, nonce, SpaceVerbId::Leave, words, None);
     message.handler = verb.id;
     message.plan = Some(shape.plan_hash.0);
-    let mut reply = invoke(socket, message).await;
-    reply.outcomes.remove(0).kind
+    message
+}
+
+/// Sends an event from an open page, without waiting for the answer.
+async fn press(tab: &mut Socket, event: &EventMessage) {
+    let event = ClientMessage::Event(event.clone()).encode().unwrap();
+    tab.send(Message::Binary(event.into())).await.unwrap();
+}
+
+/// What became of an event that an open page sent.
+async fn answer(tab: &mut Socket, event: &EventMessage) -> Outcome {
+    while let Ok(Some(Ok(message))) = timeout(LIMIT, tab.next()).await {
+        if let Message::Binary(bytes) = message
+            && let Ok((frame, _)) = FrameMessage::decode_batch(&bytes)
+        {
+            let mut outcomes = frame.outcomes.into_iter();
+            if let Some(found) = outcomes.find(|o| o.client_event_id == event.client_event_id) {
+                return found.kind;
+            }
+        }
+    }
+    panic!("No answer to {:?}", event.client_event_id)
 }
 
 /// Whether the answer to an event says that it changed something.
@@ -336,6 +405,87 @@ async fn an_event_that_changes_a_role_has_the_people_from_before_it() {
     assert!(!holds(&received(&mut bens_page).await, "a last note"));
     let shown = once(&mut ben, app, &page, "shown").await;
     assert!(!holds(&shown, "a last note"));
+    server.stop().await;
+}
+
+/// When somebody comes onto the list, each connection hears of it at most once, and the
+/// space stores the same labels for 100 open pages as for one.
+#[tokio::test]
+async fn a_new_person_in_a_role_costs_each_connection_one_update() {
+    let mut classes = vec![];
+    for (connections, pages) in [(1, 1), (20, 5)] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let (mut ana, space) = setup(&server).await;
+        admit(&mut ana, space).await;
+        let page = pattern(&mut ana, space, BAKERY, 20).await;
+        let given = [("bakers", people(&[ANA, BEN]))];
+        let app = instance(&mut ana, space, &page, 21, &given).await;
+        invoke_unit(&mut ana, app, "first", 22).await;
+        let mut tabs = vec![];
+        for _ in 0..connections {
+            let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), BEN).await;
+            for sub in 0..pages {
+                let request = page_request(app, &page, sub);
+                let reply = open_view(&mut tab, request).await;
+                assert!(matches!(reply, ServerMessage::First(_)), "{reply:?}");
+            }
+            tabs.push(tab);
+        }
+        let mut carl = server.connect(CARL).await;
+        invoke_unit(&mut carl, app, "join", 23).await;
+        invoke_unit(&mut ana, app, "second", 24).await;
+        for (n, tab) in tabs.iter_mut().enumerate() {
+            let updates = updates_until(tab, "the second note").await;
+            assert!(updates <= 2, "connection {n}: {updates} updates");
+        }
+        drop((tabs, carl, ana));
+        server.stop().await;
+        let store = Store::open(database(dir.path(), space.0)).unwrap();
+        classes.push(LabelStore::open(&store).unwrap().next_class(0).unwrap());
+    }
+    assert_eq!(classes[0], classes[1]);
+}
+
+/// Ben has the page open and presses while the event that removes him is on its way.
+/// If his event runs first, he is a baker and the other event removes him. If it runs
+/// second, it is refused. In both cases only Ana is left.
+#[tokio::test]
+async fn an_event_after_the_one_that_removes_its_sender_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut ana, space) = setup(&server).await;
+    admit(&mut ana, space).await;
+    let page = pattern(&mut ana, space, BAKERY, 20).await;
+    let given = [("bakers", people(&[ANA, BEN]))];
+    let app = instance(&mut ana, space, &page, 21, &given).await;
+    invoke_unit(&mut ana, app, "first", 22).await;
+    let mut ben = server.connect(BEN).await;
+    for round in 0..5 {
+        let nonce = 30 + 10 * round;
+        if round > 0 {
+            invoke_unit(&mut ben, app, "join", nonce).await;
+        }
+        let mut anas_page = stay(&server, ANA, app, &page).await;
+        let mut bens_page = stay(&server, BEN, app, &page).await;
+        let alone = unit_event(&mut ana, app, "alone", nonce + 1).await;
+        let enter = words_event(&mut ben, app, "enter", "flour", nonce + 2).await;
+        press(&mut anas_page, &alone).await;
+        press(&mut bens_page, &enter).await;
+        let removed = answer(&mut anas_page, &alone).await;
+        assert!(committed(&removed), "{round}: {removed:?}");
+        answer(&mut bens_page, &enter).await;
+        let size = once(&mut ana, app, &page, "size").await;
+        assert!(holds(&size, "one baker"), "{round}");
+
+        // The same page sends again after the removal.
+        let again = words_event(&mut ben, app, "enter", "flour", nonce + 3).await;
+        press(&mut bens_page, &again).await;
+        let refused = answer(&mut bens_page, &again).await;
+        assert!(!committed(&refused), "{round}: {refused:?}");
+        let size = once(&mut ana, app, &page, "size").await;
+        assert!(holds(&size, "one baker"), "{round}");
+    }
     server.stop().await;
 }
 

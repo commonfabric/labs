@@ -3190,6 +3190,7 @@ impl Bindings for BrowserBindings {
                     plan_hash,
                     arguments: vec![],
                     fuel: NonZeroU64::MIN,
+                    ends_batch: false,
                 });
             }
             if message.handler == EDIT {
@@ -3235,6 +3236,15 @@ impl Bindings for BrowserBindings {
                 plan_hash,
                 arguments,
                 fuel: NonZeroU64::new(1_000_000).unwrap(),
+                // The engine reads who has a role when a batch is committed.
+                ends_batch: crate::directory::application::inputs::may_change_a_role(
+                    verified.executable(),
+                    HandlerId(message.handler),
+                    || {
+                        let installed = assets.installed_plans();
+                        installed.map(|(_, asset)| asset.installed.verified().executable())
+                    },
+                ),
             })
         })
     }

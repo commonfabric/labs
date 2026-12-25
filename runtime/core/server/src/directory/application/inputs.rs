@@ -680,6 +680,86 @@ pub(crate) fn uses_roles(plan: &ExecutablePlan) -> bool {
     parameters(plan).any(|p| matches!(p, AtomParameter::Input { .. }))
 }
 
+/// Whether an event of this handler can change who has a role in a space with these
+/// `plans`. An instance can take the people of a role from a field of another one, so
+/// each field that holds a person counts, whether or not its own plan has a role.
+pub(crate) fn may_change_a_role<'a, P: Iterator<Item = &'a ExecutablePlan>>(
+    plan: &ExecutablePlan,
+    handler: HandlerId,
+    plans: impl Fn() -> P,
+) -> bool {
+    let Some(handler) = plan.handlers.get(&handler) else {
+        return false;
+    };
+    let writes = may_write_a_person(plan, handler);
+    // An event also runs the handlers that it sends to.
+    let sends = !handler.effects.sends.is_empty();
+    let writer = |plan: &ExecutablePlan| {
+        let mut handlers = plan.handlers.values();
+        handlers.any(|handler| may_write_a_person(plan, handler))
+    };
+    (writes || sends) && plans().any(uses_roles) && (writes || plans().any(writer))
+}
+
+/// Whether a handler can change or remove a stored field that holds a person. A new
+/// row does not count, because nothing refers to it yet.
+fn may_write_a_person(plan: &ExecutablePlan, handler: &HandlerDef) -> bool {
+    let effects = &handler.effects;
+    let fields = |relation: &RelationId| plan.relations.get(relation).map(|r| &r.fields);
+    let written = |place: &FieldUse| {
+        let field = fields(&place.relation).and_then(|fields| fields.get(&place.field));
+        field.is_none_or(|field| holds_a_person(plan, field.ty.ty))
+    };
+    let removed = |relation: &RelationId| {
+        let mut fields = fields(relation).into_iter().flat_map(|f| f.values());
+        fields.any(|field| holds_a_person(plan, field.ty.ty))
+    };
+    let passed = |parameter: &ParameterId| {
+        let input = handler.state.get(parameter);
+        let input = input.and_then(|input| plan.inputs.get(input));
+        input.is_none_or(|input| holds_a_person(plan, input.ty))
+    };
+    effects.writes.iter().any(written)
+        || effects.removes.iter().any(removed)
+        || effects.writes_through_parameters.keys().any(passed)
+}
+
+/// Whether a value of this type, or the field that it refers to, can hold a person.
+fn holds_a_person(plan: &ExecutablePlan, ty: TypeId) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut pending = vec![ty];
+    while let Some(ty) = pending.pop() {
+        if !seen.insert(ty) {
+            continue;
+        }
+        match plan.types.get(ty.0 as usize) {
+            Some(TypeDef::Principal) => return true,
+            Some(TypeDef::Record { fields }) => pending.extend(fields.values().map(|f| f.ty)),
+            Some(TypeDef::Row { fields }) => pending.extend(fields.values().map(|f| f.ty)),
+            Some(TypeDef::Union { cases }) => pending.extend(cases.values().copied()),
+            Some(
+                TypeDef::Array { element: inner }
+                | TypeDef::Set { element: inner }
+                | TypeDef::Optional { value: inner }
+                | TypeDef::Available { value: inner },
+            ) => pending.push(*inner),
+            Some(TypeDef::Map { key, value }) => pending.extend([*key, *value]),
+            Some(TypeDef::Reference {
+                kind: RefKind::FieldRef { row_type, field } | RefKind::Writable { row_type, field },
+            }) => {
+                if let Some(TypeDef::Row { fields }) = plan.types.get(row_type.0 as usize) {
+                    pending.extend(fields.get(field).map(|f| f.ty));
+                }
+            }
+            Some(TypeDef::Reference {
+                kind: RefKind::RowRef { row_type } | RefKind::Collection { row_type },
+            }) => pending.push(*row_type),
+            _ => {}
+        }
+    }
+    false
+}
+
 /// The stored value of each input that names the people of a role, with its label
 /// classes. An input without a stored value is left out and has the value of its
 /// binding. `None` stands for an input whose field is not known, and it names

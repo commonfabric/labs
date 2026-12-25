@@ -687,7 +687,11 @@ impl Queue {
             };
             state.queued_bytes -= request.size;
             sessions.push(request.session);
+            let last = request.message.ends_batch;
             events.push(*request.message);
+            if last {
+                break;
+            }
         }
         let work = state
             .admission
