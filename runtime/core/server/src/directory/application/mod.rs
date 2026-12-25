@@ -25,7 +25,6 @@ pub(crate) use cursor::prediction_windows;
 mod bindings;
 mod windows;
 pub(super) use windows::Action as TemplateAction;
-pub(crate) use windows::review_path;
 
 pub(super) use bindings::{Ui, append_delta, combine_deliveries, outside_url};
 
@@ -59,7 +58,7 @@ use commonfabric_core_store::{
     schema::RelationKey,
 };
 use commonfabric_core_verify::VerifiedPlan;
-pub(super) use event::Setter;
+pub(super) use event::{RuleRetry, Setter};
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -219,21 +218,6 @@ impl Worker {
             mounts_instances,
             installed.plan.parts.composed(),
         )
-    }
-
-    /// Calls `read` with the checked plan of `installed`. A plan that links
-    /// another one is read with the imports of its installation, from `store`.
-    pub(super) fn verified<T>(
-        &self,
-        store: Option<&Store>,
-        installed: &InstancePlan,
-        read: impl FnOnce(&VerifiedPlan<'_>) -> Option<T>,
-    ) -> Option<T> {
-        if let Some(plan) = installed.checked() {
-            return read(&plan.verified());
-        }
-        let assets = self.assets(store?, installed.hash).ok()?;
-        read(&assets.root(installed.hash)?.installed.verified())
     }
 
     pub(super) fn assets(
@@ -774,7 +758,7 @@ impl Live {
 /// What the root of a space declares about one of its exports.
 #[derive(Clone, Copy)]
 enum Offer {
-    /// The space has no root.
+    /// The space has no root that runs.
     NoRoot,
     /// The root exports nothing by that name.
     Missing(Id),
@@ -821,6 +805,10 @@ impl Offer {
         };
         let plans = &live.application.plans;
         let plan = bytes.and_then(|bytes| plans.declared(core.store(), hash, &bytes));
+        if plans.refusal(hash).is_some() {
+            // To its readers a root that does not run is as if removed (LIFE-98).
+            return Some(Self::NoRoot);
+        }
         let missing = plan.is_some_and(|plan| {
             let mut outputs = plan.interface.outputs.values();
             outputs.all(|output| output.name.current != *name)
@@ -834,22 +822,6 @@ impl Offer {
 }
 
 impl Execution<'_> {
-    /// Calls `read` with the checked plan of `installed` and of the plans that
-    /// it uses.
-    pub(super) fn verified<T>(
-        &self,
-        installed: &InstancePlan,
-        read: impl FnOnce(&VerifiedPlan<'_>) -> Option<T>,
-    ) -> Option<T> {
-        match self.member_asset {
-            Some(asset) => read(&asset.installed.verified()),
-            None => {
-                let store = self.core.map(|core| core.store());
-                self.application.verified(store, installed, read)
-            }
-        }
-    }
-
     fn project_for(
         &self,
         actor: commonfabric_core_store::events::PrincipalId,
@@ -1146,8 +1118,9 @@ impl Execution<'_> {
                 keys.retain(|(key, _)| !context::contextual(plan, key.relation));
             }
             let clearance = crate::describe::clearance_at(actor, &store, time);
+            let mut reader = branch.reader(core.store(), actor, &clearance).ok()?;
             for (key, id) in keys {
-                if let Some(row) = branch.get(core.store(), actor, &clearance, key, &id).ok()? {
+                if let Some(row) = reader.get(key, &id).ok()? {
                     collect(key, row.clone().into());
                 }
             }
@@ -1698,43 +1671,23 @@ impl Execution<'_> {
                 }
             }
         }
-        let local =
-            if installed.branch.is_some() && installed.ui.is_some() && skip {
-                bindings::local_rows(plan, &policy, &rows)
-            } else if installed.branch.is_none() && skip && configured && installed.ui.is_some() {
-                // Pin candidates before materialization consumes the page. Only
-                // a fully released row may enter the recipient's prediction set.
-                rows.iter()
-                    .filter(|entry| {
-                        let row = &entry.row;
-                        self.windows
-                            .is_some_and(|keys| keys.contains(&entry.relation))
-                            && row.partition == 0
-                            && row.labels.declared == 0
-                            && row.labels.integrity == 0
-                            && row.labels.link == 0
-                            && row.reference_labels.is_empty()
-                            && std::iter::once(&row.labels.existence)
-                                .chain(row.field_labels.values())
-                                .chain(row.fields.keys().map(|f| {
-                                    row.field_labels.get(f).unwrap_or(&row.labels.derived)
-                                }))
-                                .all(|&id| {
-                                    cursor::resolved_class(&store, id).is_some_and(|shape| {
-                                        clearance.allows(shape)
-                                            || delegated.is_some_and(|p| {
-                                                crate::describe::clearance_at(p, &store, time)
-                                                    .allows(shape)
-                                            })
-                                    })
-                                })
-                            && cursor::local_fields(plan, entry.relation)
-                    })
-                    .cloned()
-                    .collect()
-            } else {
-                vec![]
-            };
+        let local = if installed.branch.is_some() && installed.ui.is_some() && skip {
+            bindings::local_rows(plan, &policy, &rows, |_| true)
+        } else if installed.branch.is_none() && skip && configured && installed.ui.is_some() {
+            // Pin candidates before materialization consumes the page. The
+            // checked page then says which of them the viewer gets.
+            rows.iter()
+                .filter(|entry| {
+                    self.windows
+                        .is_some_and(|keys| keys.contains(&entry.relation))
+                        && entry.row.partition == 0
+                        && cursor::local_fields(plan, entry.relation)
+                })
+                .cloned()
+                .collect()
+        } else {
+            vec![]
+        };
         labels.advance_positions(store.position()).ok()?;
         let mut classes = BTreeMap::new();
         for &id in policy
@@ -1997,20 +1950,18 @@ impl Execution<'_> {
             }
             if plan.rules.keys().any(|&id| plan.reply(id).is_some()) {
                 let (caller, _) = policy.session(&session, 0, labels).ok()?;
-                let host = std::rc::Rc::new(self.verified(installed, |verified| {
-                    Some(Requests::new(
-                        verified,
-                        &policy,
-                        &store,
-                        &caller,
-                        &self.application.effects,
-                        &|installer| {
-                            self.core
-                                .and_then(|core| core.role(installer))
-                                .is_some_and(|r| r.can_write())
-                        },
-                    ))
-                })?);
+                let host = std::rc::Rc::new(Requests::new(
+                    &installed.plan.verified(),
+                    &policy,
+                    &store,
+                    &caller,
+                    &self.application.effects,
+                    &|installer| {
+                        self.core
+                            .and_then(|core| core.role(installer))
+                            .is_some_and(|r| r.can_write())
+                    },
+                ));
                 provider_expiry.include(host.expiry(&world));
                 world.requests = Some(host.clone());
                 // A branch sends no request (LIFE-21), so a view waits for a
@@ -2046,17 +1997,15 @@ impl Execution<'_> {
             }
             let home_inputs = if fallback.needs_binding() {
                 let (caller, _) = policy.session(&session, 0, labels).ok()?;
-                self.verified(installed, |verified| {
-                    fallback
-                        .bind(
-                            verified,
-                            &mut world,
-                            &caller,
-                            &self.application.identity,
-                            labels,
-                        )
-                        .ok()
-                })?
+                fallback
+                    .bind(
+                        &installed.plan.verified(),
+                        &mut world,
+                        &caller,
+                        &self.application.identity,
+                        labels,
+                    )
+                    .ok()?
             } else {
                 BTreeMap::new()
             };
