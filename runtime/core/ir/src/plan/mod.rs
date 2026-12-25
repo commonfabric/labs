@@ -969,6 +969,57 @@ impl ExecutablePlan {
                 })
     }
 
+    /// The readers that a value keeps when `writer` stores it in a field, or a
+    /// row when `writer` creates it if `field` is absent (LABEL-130). They come
+    /// from the declarations that name the acting person, and only the write
+    /// tells who that is. A place that each person has for themselves keeps none.
+    pub fn stored_readers(
+        &self,
+        relation: RelationId,
+        field: Option<FieldId>,
+        writer: &Text,
+    ) -> Confidentiality {
+        let shared = |field| {
+            let column = FieldUse { relation, field };
+            let scope = self.interface.field_scopes.get(&column);
+            scope.is_none_or(|scope| *scope == Scope::PerSpace)
+        };
+        let declared = self
+            .relations
+            .get(&relation)
+            .filter(|definition| definition.scope == Scope::PerSpace && field.is_none_or(shared))
+            .map(|definition| match field {
+                Some(field) => [
+                    definition.policies.declared_floor,
+                    definition.fields.get(&field).and_then(|field| field.floor),
+                ],
+                None => [definition.policies.existence, None],
+            });
+        let policies = declared.into_iter().flatten().flatten();
+        let clauses = policies
+            .filter_map(|id| self.policies.get(&id))
+            .flat_map(|policy| policy.confidentiality.bound_to(writer))
+            .collect();
+        Confidentiality { clauses }
+    }
+
+    /// Whether `stored_readers` names any.
+    pub fn keeps_readers(&self, relation: RelationId, field: Option<FieldId>) -> bool {
+        let readers = self.stored_readers(relation, field, &Text::default());
+        !readers.clauses.is_empty()
+    }
+
+    /// Whether a write to the field can put a value in place of another
+    /// person's and depend on nothing of it, not even on its label (LABEL-131).
+    /// An edit of a collaborative text depends on the text before it, and the
+    /// field keeps the history of its text.
+    pub fn replaces_unseen(&self, relation: RelationId, field: FieldId) -> bool {
+        let definition = self.relations.get(&relation);
+        let column = definition.and_then(|definition| definition.fields.get(&field));
+        column.is_some_and(|column| column.storage != StorageClass::CollaborativeText)
+            && self.keeps_readers(relation, Some(field))
+    }
+
     /// Whether a value of the type can itself be a text.
     pub fn is_text(&self, ty: TypeId) -> bool {
         let mut seen = PlanKeys::new();

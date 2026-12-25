@@ -54,6 +54,7 @@ import {
   blockSender,
   dismissOffer,
   listedOffers,
+  type Offer,
   offer,
   pruneOffers,
   unblockSender,
@@ -90,12 +91,12 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
     { id: "deleted", label: "Deleted" },
     { id: "other", label: "Other states" },
   ];
-  const listed = new Set(
-    listedOffers(state.offers, state.choices, state.blocked),
-  );
-  const activeOffers = state.offers.filter((row) =>
-    viewer === state.owner && listed.has(row)
-  );
+  // Only the owner may read the rows of a private list, so every output asks
+  // who reads before it reads one.
+  const listed = viewer === state.owner
+    ? new Set(listedOffers(state.offers, state.choices, state.blocked))
+    : new Set<Offer>();
+  const activeOffers = state.offers.filter((row) => listed.has(row));
   const chosen = state.defaultProfile !== undefined &&
       !state.defaultProfile.retired &&
       state.profiles.includes(state.defaultProfile)
@@ -114,62 +115,68 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
     addProfile: registerProfile,
     chooseProfile: selectProfile,
     setRetired: retire,
-    personas: state.personas.filter(() => viewer === state.owner).map((
-      row,
-    ) => ({
-      principal: row.principal,
-      control: row.control,
-      readsFor: row.readsFor,
-      profileAddress: row.profileAddress,
-      label: row.label,
-    })),
+    personas: viewer === state.owner
+      ? state.personas.map((row) => ({
+        principal: row.principal,
+        control: row.control,
+        readsFor: row.readsFor,
+        profileAddress: row.profileAddress,
+        label: row.label,
+      }))
+      : [],
     recordPersona: recordPersona(state),
     updatePersonaReadsFor: updatePersonaReadsFor(state),
     removePersona: removePersona(state),
-    spaces: state.spaces.filter((row) =>
-      viewer === state.owner && row.membershipId !== ""
-    ).map((row) => ({
-      did: row.did,
-      membershipId: row.membershipId,
-      name: row.name,
-      role: row.role,
-    })),
+    spaces: viewer === state.owner
+      ? state.spaces.filter((row) => row.membershipId !== "").map((row) => ({
+        did: row.did,
+        membershipId: row.membershipId,
+        name: row.name,
+        role: row.role,
+      }))
+      : [],
     announceAgent: announceAgent(state),
     // The private collection also admits a worker bounded to the owner's label.
-    agentNotices: state.agentNotices.map(
-      (r) => ({ queue: r.queue, requestId: r.requestId, space: r.space }),
-    ),
+    agentNotices: viewer === state.owner
+      ? state.agentNotices.map(
+        (r) => ({ queue: r.queue, requestId: r.requestId, space: r.space }),
+      )
+      : [],
     // Ended requests stay here until their requester removes them.
-    agentRuns: state.runs.map((r) => ({
-      queue: r.queue,
-      requestId: r.title,
-      space: r.space,
-      status: r.status === "Completed"
-        ? "completed"
-        : r.status === "Canceled"
-        ? "canceled"
-        : r.status === "In progress"
-        ? "claimed"
-        : "pending",
-    })),
+    agentRuns: viewer === state.owner
+      ? state.runs.map((r) => ({
+        queue: r.queue,
+        requestId: r.title,
+        space: r.space,
+        status: r.status === "Completed"
+          ? "completed"
+          : r.status === "Canceled"
+          ? "canceled"
+          : r.status === "In progress"
+          ? "claimed"
+          : "pending",
+      }))
+      : [],
     startSpaceAct: startSpaceAct(state),
     acknowledgeSpaceAct: acknowledgeSpaceAct(state),
-    pendingSpaceActs: state.spaceActs.filter((row) =>
-      viewer === state.owner && !row.complete
-    ).map((row) => ({ runId: row.runId, proposal: row.proposal })),
-    spaceActReceipts: state.receipts.filter(() => viewer === state.owner)
-      .map((row) => ({ runId: row.runId, step: row.step })),
-    pendingRuns: state.protocolRuns.filter((row) =>
-      viewer === state.owner && !row.complete
-    ).map((row) => ({
-      run: row,
-      kind: row.kind,
-      did: row.did,
-      instance: row.instance,
-      invitationId: row.invitationId,
-      membershipId: row.membershipId,
-      needsSecret: row.needsSecret,
-    })),
+    pendingSpaceActs: viewer === state.owner
+      ? state.spaceActs.filter((row) => !row.complete)
+        .map((row) => ({ runId: row.runId, proposal: row.proposal }))
+      : [],
+    spaceActReceipts: viewer === state.owner
+      ? state.receipts.map((row) => ({ runId: row.runId, step: row.step }))
+      : [],
+    pendingRuns: viewer === state.owner
+      ? state.protocolRuns.filter((row) => !row.complete).map((row) => ({
+        run: row,
+        kind: row.kind,
+        did: row.did,
+        instance: row.instance,
+        invitationId: row.invitationId,
+        membershipId: row.membershipId,
+        needsSecret: row.needsSecret,
+      }))
+      : [],
     activeOffers: activeOffers.map((row) => ({
       delivery: row,
       did: row.did,
@@ -181,9 +188,9 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
       note: row.note,
       title: row.title,
     })),
-    blockedSenders: state.blocked.filter(() => viewer === state.owner).map((
-      row,
-    ) => ({ who: row.who })),
+    blockedSenders: viewer === state.owner
+      ? state.blocked.map((row) => ({ who: row.who }))
+      : [],
     acceptOffer: acceptOffer(state),
     dismissOffer: dismissOffer(state),
     blockSender: blockSender(state),

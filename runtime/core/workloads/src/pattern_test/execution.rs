@@ -675,16 +675,17 @@ impl Runner<'_> {
             .map_err(debug)?;
         let durable = LabelStore::open(&self.store).map_err(debug)?;
         let mut classes = Map::new();
-        for r in &rows {
-            for &id in r
-                .row
-                .field_labels
-                .values()
-                .chain([&r.row.labels.existence, &r.row.labels.derived])
-            {
-                let shape = durable.class_shape(id).ok_or("unknown durable label")?;
-                classes.insert(id, self.labels.intern(shape.clone()).map_err(debug)?);
-            }
+        let stored = rows.iter().flat_map(|r| {
+            let labels = [&r.row.labels.existence, &r.row.labels.derived];
+            r.row.field_labels.values().chain(labels).copied()
+        });
+        let given = inputs.values().filter_map(|binding| match &binding.source {
+            Source::Value(value) => Some(value.label),
+            _ => None,
+        });
+        for id in stored.chain(given) {
+            let shape = durable.class_shape(id).ok_or("unknown durable label")?;
+            classes.insert(id, self.labels.intern(shape.clone()).map_err(debug)?);
         }
         let browser = client::BrowserSession {
             id: (actor as u64).to_le_bytes().to_vec(),
@@ -760,9 +761,6 @@ impl Runner<'_> {
                 if let Some(binding) = inputs.get(&input) {
                     match &binding.source {
                         Source::Value(v) => {
-                            if v.label != self.public {
-                                return Err("input not available".into());
-                            }
                             row.fields.insert(col, v.value.clone());
                             row.field_labels.insert(col, v.label);
                         }
@@ -1844,11 +1842,14 @@ impl Runner<'_> {
             // none for a rule's event.
             if firing.is_none()
                 && creations.next().is_none()
-                && let Ok((pending, state)) =
+                && let Ok((mut pending, state)) =
                     instance.stage_child(staged, &snap.world, &self.labels, &mut self.store)
             {
                 match pending.prepare(&mut self.store, principal).map_err(debug)? {
                     Ok(rows) => {
+                        let labels = &mut self.labels;
+                        let state =
+                            children::Children::labeled(state, &pending, labels, &self.store)?;
                         first = rows;
                         Some((pending, state))
                     }

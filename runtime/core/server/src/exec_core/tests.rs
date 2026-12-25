@@ -1182,6 +1182,71 @@ export const Board=pattern((s:PatternState<State>)=>({[UI]:<div><span>{s.title}<
     Ok(())
 }
 
+/// A place can keep the readers that it declares and also the evidence of who
+/// wrote the value (LABEL-130). The queue stores only labels that the space has.
+#[test]
+fn a_space_has_the_labels_of_what_a_person_stores_in_a_place_that_names_them() {
+    let compiled = compile(
+        r#"
+import {pattern, type AnyOf, type Confidential, type CurrentPrincipal, type Default,
+    type PatternState, type Principal, type RepresentsCurrentUser,
+    type UserRole} from "@commonfabric/pattern-language";
+type Person = {type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal};
+type Shared = readonly [AnyOf<readonly [Person, UserRole<"baker">]>];
+type Friend = {type: "https://commonfabric.org/cfc/atom/User"; subject: "did:key:friend"};
+interface Review {
+    by: RepresentsCurrentUser<Principal>;
+    hint: Confidential<string, readonly [AnyOf<readonly [Person, Friend]>]>;
+}
+interface State {
+    baker: Principal;
+    reviews: Confidential<Default<Review[], []>, readonly [Person]>;
+    tips: Confidential<Default<{text: string}[], []>, Shared>;
+    open: Default<string, "">;
+}
+export const Page = pattern((s: PatternState<State>) => ({open: s.open}));
+"#,
+    );
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let ada = PrincipalId([2; 32]);
+    let name = subject(ada);
+    let labels = stored_labels(&plan, ada);
+
+    let shapes = |labels: Vec<Label>| {
+        let shapes = labels.into_iter().map(FactoredLabel::try_from);
+        shapes.collect::<Result<Vec<_>, _>>().unwrap()
+    };
+    let user = |name: &str| Atom::User(name.into());
+    let own = vec![user(&name)];
+    let shared = vec![user(&name), user("did:key:friend")];
+    let represents = IntegrityAtom::RepresentsPrincipal {
+        subject: name.clone(),
+    };
+    // The review, its `by`, and its `hint`, which declares readers of its own.
+    let expected = shapes(vec![
+        Label {
+            confidentiality: vec![own.clone()],
+            integrity: vec![],
+        },
+        Label {
+            confidentiality: vec![own.clone()],
+            integrity: vec![represents],
+        },
+        Label {
+            confidentiality: vec![own, shared],
+            integrity: vec![],
+        },
+    ]);
+    let found = shapes(labels);
+    for shape in expected {
+        assert!(found.contains(&shape), "{shape:?} is not in {found:?}");
+    }
+    // The people of a role are looked up at each read, so `tips` adds none.
+    let mut clauses = found.iter().flat_map(|shape| shape.confidentiality());
+    let role = clauses.find(|clause| clause.contains(&user("did:key:baker")));
+    assert_eq!(role, None);
+}
+
 /// Compiles a module that needs no import of another module.
 pub(super) fn compile(source: &str) -> Box<commonfabric_core_compiler::CompiledPlan> {
     use commonfabric_core_compiler::{

@@ -569,6 +569,26 @@ impl Inputs {
             let indexes = store.indexes(key)?;
             let rel = &plan.relations[&relation];
             let label = stamp(rel.policies.existence.map_or(0, |p| policy.bindings[&p]));
+            let mut field_labels = BTreeMap::new();
+            for (&id, column) in &rel.fields {
+                let declared = [rel.policies.declared_floor, column.floor];
+                let declared = declared.into_iter().flatten();
+                let mut declared = declared
+                    .map(|p| stamp(policy.bindings[&p]))
+                    .collect::<BTreeSet<_>>();
+                if declared.is_empty() && self.floor.is_some() {
+                    declared.insert(stamp(0));
+                }
+                if declared.is_empty() {
+                    continue;
+                }
+                let mut shape = FactoredLabel::default();
+                for class in declared {
+                    shape = shape.join(classes.class_shape(class).ok_or_else(invalid)?);
+                }
+                let class = stored_class(store, &mut classes, &shape)?;
+                field_labels.insert(id.0, class);
+            }
             for (i, fields) in seeds.iter().enumerate() {
                 let mut row = initial_occurrence(
                     &identity,
@@ -579,23 +599,12 @@ impl Inputs {
                     &indexes,
                     label,
                 );
-                for (&id, column) in &rel.fields {
-                    if let Some(p) = column.floor.or(rel.policies.declared_floor) {
-                        row.field_labels.insert(id.0, stamp(policy.bindings[&p]));
-                    } else if self.floor.is_some() {
-                        row.field_labels.insert(id.0, stamp(0));
-                    }
-                }
+                row.field_labels.extend(&field_labels);
                 for &index in &indexes {
                     let shape = row
                         .index_label(rel, index, |id| classes.class_shape(id))
                         .ok_or_else(invalid)?;
-                    let id = match classes.find_class(&shape) {
-                        Some(id) => id,
-                        None => classes
-                            .write(store, |tx| tx.intern_class_shape(&shape))
-                            .map_err(refusal(ReasonClass::Policy))?,
-                    };
+                    let id = stored_class(store, &mut classes, &shape)?;
                     row.visibility.insert(index, id);
                 }
                 rows.push((key, row));
@@ -603,7 +612,13 @@ impl Inputs {
         }
         let mut labels = LabelDictionary::new();
         let mut map = BTreeMap::new();
-        for &class in policy.bindings.values().chain(raised.values()) {
+        let stored = rows.iter().flat_map(|(_, row)| row.field_labels.values());
+        for &class in policy
+            .bindings
+            .values()
+            .chain(raised.values())
+            .chain(stored)
+        {
             let shape = classes
                 .class_shape(class)
                 .and_then(bindings::portable)
@@ -622,6 +637,60 @@ impl Inputs {
             rows,
         })
     }
+}
+
+/// Adds the readers that each of `places` declares through `actor`, who gives
+/// the values of a new instance.
+pub(super) fn keep_readers(
+    store: &mut Store,
+    plan: &ExecutablePlan,
+    places: &BTreeMap<InputId, FieldUse>,
+    bindings: &mut BTreeMap<InputId, Binding>,
+    actor: PrincipalId,
+) -> Result<()> {
+    for (input, place) in places {
+        let mut classes = LabelStore::open(store).map_err(refusal(ReasonClass::Invalid))?;
+        let field = Some(place.field);
+        let readers = stored_readers(plan, place.relation, field, actor)?;
+        let class = match bindings.get_mut(input).map(|binding| &mut binding.source) {
+            Some(Source::Value(value)) => &mut value.label,
+            _ => continue,
+        };
+        let given = classes.class_shape(*class).ok_or_else(invalid)?;
+        let mut confidentiality = given.confidentiality().to_vec();
+        confidentiality.extend(readers.confidentiality);
+        let label = commonfabric_core_kernel::Label {
+            confidentiality,
+            integrity: given.integrity().to_vec(),
+        };
+        let label = FactoredLabel::new(label, given.exchange_units().to_vec());
+        let label = label.map_err(|_| invalid())?;
+        *class = stored_class(store, &mut classes, &label)?;
+    }
+    Ok(())
+}
+
+/// The class of a label, which the store gets if it has none.
+fn stored_class(store: &mut Store, classes: &mut LabelStore, label: &FactoredLabel) -> Result<u32> {
+    if let Some(class) = classes.find_class(label) {
+        return Ok(class);
+    }
+    classes
+        .write(store, |tx| tx.intern_class_shape(label))
+        .map_err(refusal(ReasonClass::Policy))
+}
+
+/// The readers that a value keeps in a field, or a row if there is no `field`,
+/// because `actor` stores it (LABEL-130).
+pub(crate) fn stored_readers(
+    plan: &ExecutablePlan,
+    relation: RelationId,
+    field: Option<FieldId>,
+    actor: PrincipalId,
+) -> Result<commonfabric_core_kernel::Label> {
+    let writer = did(&actor.0).as_str().into();
+    let readers = plan.stored_readers(relation, field, &writer);
+    exec_core::bound_readers(&readers).map_err(|_| invalid())
 }
 
 fn parameters(plan: &ExecutablePlan) -> impl Iterator<Item = &AtomParameter> {

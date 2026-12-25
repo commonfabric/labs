@@ -2165,6 +2165,121 @@ fn a_write_observes_a_replaced_text_and_another_persons_value() {
     }
 }
 
+#[test]
+fn a_shared_place_keeps_the_readers_that_name_the_acting_person() {
+    let policy = |parameter, from| {
+        let atom = PolicyAtom {
+            kind: 0,
+            parameters: vec![parameter],
+            guards: Default::default(),
+            evidence: Default::default(),
+        };
+        let named = PolicyAtom {
+            parameters: vec![AtomParameter::Int { value: from }],
+            ..atom.clone()
+        };
+        PolicyDef {
+            integrity: IntegrityExpr::None,
+            confidentiality: Confidentiality {
+                clauses: [PolicyClause {
+                    alternatives: [named, atom].into(),
+                }]
+                .into(),
+            },
+            authorship: None,
+            represented_principal: None,
+            authorized_writers: None,
+        }
+    };
+    let context = |value, from| policy(AtomParameter::Context { value }, from);
+    let (listed, column, constant, later) = (PolicyId(1), PolicyId(2), PolicyId(3), PolicyId(4));
+    let mut plan = generated_plan(0).executable;
+    plan.policies = [
+        (listed, context(ContextValue::Principal, 1)),
+        (column, context(ContextValue::Principal, 2)),
+        (constant, policy(AtomParameter::Int { value: 2 }, 3)),
+        (later, context(ContextValue::Time, 4)),
+    ]
+    .into();
+    plan.interface.field_scopes = PlanMap::new();
+    let relation = plan.relations.get_mut(&RELATION).unwrap();
+    relation.scope = Scope::PerSpace;
+    relation.policies.existence = Some(listed);
+    relation.policies.declared_floor = Some(listed);
+    let set = |plan: &mut ExecutablePlan, floor, storage| {
+        let relation = plan.relations.get_mut(&RELATION).unwrap();
+        let field = relation.fields.get_mut(&FIELD).unwrap();
+        (field.floor, field.storage) = (floor, storage);
+    };
+    // Each stored clause names Ada, and says which declaration it is from.
+    let kept = |plan: &ExecutablePlan, field| -> Vec<i64> {
+        let readers = plan.stored_readers(RELATION, field, &"ada".into());
+        let clauses = readers.clauses.into_iter().map(|clause| {
+            let parameters = clause.alternatives.iter().map(|a| a.parameters.as_slice());
+            match parameters.collect::<Vec<_>>().as_slice() {
+                [
+                    [AtomParameter::Principal { value }],
+                    [AtomParameter::Int { value: from }],
+                ]
+                | [
+                    [AtomParameter::Int { value: from }],
+                    [AtomParameter::Principal { value }],
+                ] if *value == "ada".into() => *from,
+                other => panic!("{other:?}"),
+            }
+        });
+        clauses.collect()
+    };
+
+    set(&mut plan, Some(column), StorageClass::Column);
+    assert_eq!(kept(&plan, None), [1]);
+    assert_eq!(kept(&plan, Some(FIELD)), [1, 2]);
+    assert!(plan.replaces_unseen(RELATION, FIELD));
+    // The next text is an edit of the one before it.
+    set(&mut plan, Some(column), StorageClass::CollaborativeText);
+    assert_eq!(kept(&plan, Some(FIELD)), [1, 2]);
+    assert!(!plan.replaces_unseen(RELATION, FIELD));
+
+    // A role is looked up at each read, so a clause that also names one is not
+    // kept. Another clause of the same declaration is.
+    let mut mixed = context(ContextValue::Principal, 5);
+    let input = AtomParameter::Input { input: InputId(1) };
+    let mut role = mixed.confidentiality.clauses.first().unwrap().clone();
+    role.alternatives.insert(PolicyAtom {
+        kind: 0,
+        parameters: vec![input],
+        guards: Default::default(),
+        evidence: Default::default(),
+    });
+    mixed.confidentiality.clauses.insert(role.clone());
+    plan.policies.insert(column, mixed);
+    set(&mut plan, Some(column), StorageClass::Column);
+    assert_eq!(kept(&plan, Some(FIELD)), [1, 5]);
+    let alone = plan.policies.get_mut(&column).unwrap();
+    alone.confidentiality.clauses = [role].into();
+    assert_eq!(kept(&plan, Some(FIELD)), [1]);
+
+    for fixed in [constant, later] {
+        set(&mut plan, Some(fixed), StorageClass::Column);
+        assert_eq!(kept(&plan, Some(FIELD)), [1]);
+    }
+
+    // Each person has this column for themselves.
+    let own = [(use_field(), Scope::PerUser)];
+    plan.interface.field_scopes = own.into();
+    assert_eq!(kept(&plan, None), [1]);
+    assert!(kept(&plan, Some(FIELD)).is_empty());
+    assert!(!plan.replaces_unseen(RELATION, FIELD));
+    plan.interface.field_scopes = PlanMap::new();
+
+    let relation = plan.relations.get_mut(&RELATION).unwrap();
+    relation.scope = Scope::PerSession;
+    assert!(kept(&plan, None).is_empty());
+    assert!(kept(&plan, Some(FIELD)).is_empty());
+    let unknown = plan.stored_readers(RelationId(99), None, &"ada".into());
+    assert!(unknown.clauses.is_empty());
+}
+
 /// A plan whose last constant is the shape of
 /// `{ kind: "a"; list?: number[]; mark?: true } | { kind: "b"; "é.": [string, "x" | "y"] }`.
 fn json_plan() -> (ExecutablePlan, ConstantId) {

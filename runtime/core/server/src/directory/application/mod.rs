@@ -665,10 +665,9 @@ impl Live {
         };
         let name = did(&actor.0);
         let mut missing = Vec::new();
-        for def in plan.policies.values() {
-            let Ok(label) = crate::exec_core::audience(def, &name, &roles) else {
-                continue;
-            };
+        let readers = |def: &PolicyDef| crate::exec_core::audience(def, &name, &roles);
+        let declared = plan.policies.values().flat_map(readers);
+        for label in declared.chain(crate::exec_core::stored_labels(plan, actor)) {
             if labels.find_class(&label.clone().try_into()?).is_none() {
                 missing.push(label);
             }

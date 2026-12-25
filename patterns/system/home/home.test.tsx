@@ -30,6 +30,8 @@ export const agentRequests =
         requestId: "job",
       }]),
       visitor.lacks(control("tab", "Agent runs", home)),
+      visitor.sees(home.agentNotices, []),
+      visitor.sees(home.agentRuns, []),
       owner.sends(home.announceAgent, {
         queue: "queue",
         space: "origin",

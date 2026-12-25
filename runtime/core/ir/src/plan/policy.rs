@@ -257,6 +257,32 @@ impl Confidentiality {
             )
         })
     }
+
+    /// The clauses that a write binds to `writer`: those that name the acting
+    /// person and no role. Who has a role is looked up at each read.
+    fn bound_to<'a>(&'a self, writer: &'a Text) -> impl Iterator<Item = PolicyClause> + 'a {
+        self.clauses.iter().filter_map(move |clause| {
+            let mut found = false;
+            let mut alternatives = PlanKeys::new();
+            for mut atom in clause.alternatives.iter().cloned() {
+                match atom.parameters.as_mut_slice() {
+                    [AtomParameter::Input { .. }] => return None,
+                    [
+                        person @ AtomParameter::Context {
+                            value: ContextValue::Principal,
+                        },
+                    ] => {
+                        let value = writer.clone();
+                        *person = AtomParameter::Principal { value };
+                        found = true;
+                    }
+                    _ => {}
+                }
+                alternatives.insert(atom);
+            }
+            found.then_some(PolicyClause { alternatives })
+        })
+    }
 }
 
 record! {

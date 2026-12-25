@@ -359,6 +359,65 @@ pub(crate) fn principal_labels(principal: PrincipalId) -> [Label; 7] {
     ]
 }
 
+/// The labels of what a person stores in the shared places whose readers name
+/// them (LABEL-130), and of the indexes over it, each also with the evidence of
+/// its writer that it can have.
+pub(crate) fn stored_labels(plan: &ExecutablePlan, principal: PrincipalId) -> Vec<Label> {
+    let name = subject(principal);
+    let writer = name.as_str().into();
+    let mut places = BTreeSet::new();
+    for (&relation, definition) in &plan.relations {
+        let readers = |field| plan.stored_readers(relation, field, &writer).clauses;
+        let row = readers(None);
+        let mut add = |fields: &[FieldId], row: &PlanKeys<PolicyClause>| {
+            let mut clauses = row.clone();
+            clauses.extend(fields.iter().flat_map(|field| readers(Some(*field))));
+            if !clauses.is_empty() {
+                places.insert(clauses);
+            }
+        };
+        add(&[], &row);
+        for &field in definition.fields.keys() {
+            add(&[field], &PlanKeys::new());
+            add(&[field], &row);
+        }
+        for index in definition.indexes.values() {
+            if let IndexDef::Ordered { keys } = index {
+                let fields = keys.iter().filter_map(|key| match key.column {
+                    OrderColumn::Field { field } => Some(field),
+                    _ => None,
+                });
+                add(&fields.collect::<Vec<_>>(), &row);
+            }
+        }
+    }
+    let [_, authored, represented, direct, ..] = principal_labels(principal);
+    let evidence = [Label::default(), authored, represented, direct];
+    let readers = places.into_iter().filter_map(|clauses| {
+        // The write refuses a declaration that this cannot bind.
+        bound_readers(&Confidentiality { clauses }).ok()
+    });
+    readers
+        .flat_map(|readers| {
+            evidence.clone().map(|evidence| Label {
+                confidentiality: readers.confidentiality.clone(),
+                ..evidence
+            })
+        })
+        .collect()
+}
+
+/// The label of readers that a plan has bound to a writer.
+pub(crate) fn bound_readers(readers: &Confidentiality) -> HostResult<Label> {
+    let roles = PlanTable::new();
+    Ok(Label {
+        confidentiality: checked(commonfabric_core_exec::cfc::resolve_readers(
+            readers, "", &roles,
+        ))?,
+        integrity: vec![],
+    })
+}
+
 /// The classes a delegate's writes need beside the
 /// ones of the principal it acts for.
 pub(crate) fn delegate_labels(principal: PrincipalId, delegate: PrincipalId) -> [Label; 2] {
@@ -641,6 +700,9 @@ impl BrowserBindings {
                         });
                     }
                 }
+            }
+            for &writer in writers {
+                initial.extend(stored_labels(plan, writer));
             }
         }
         initial.extend(writers.iter().flat_map(|&p| principal_labels(p)));

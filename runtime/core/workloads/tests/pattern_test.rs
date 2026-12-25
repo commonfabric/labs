@@ -2460,8 +2460,7 @@ fn a_listing_leaves_out_the_rows_a_member_may_not_see() {
 type Own = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal}];
 interface Review { text: string; stars: number }
 interface State { reviews: AllowListingSkip<Confidential<Default<Review[], []>, Own>> }
-type Added = { text: Confidential<string, Own>; stars: Confidential<number, Own> };
-const add = handler<Added, State>(({text, stars}, s) => { s.reviews.push({text, stars}); });
+const add = handler<Review, State>(({text, stars}, s) => { s.reviews.push({text, stars}); });
 export default pattern((s: PatternState<State>) => {
   const all = s.reviews;
   return {
@@ -2521,6 +2520,204 @@ export const own = test("own", t => {
             "{source}: {report}"
         );
     }
+}
+
+/// Runs steps of Ada, who installs the pattern, and Ben over a note that only
+/// the person who stored it may read. `written` counts the writes for everybody.
+fn note_test(arguments: &str, steps: &str) -> Report {
+    let main = r#"import {type Confidential, type CurrentPrincipal, type Default,
+  handler, pattern, type PatternState} from "@commonfabric/pattern-language";
+type Own = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal}];
+interface Line { text: string }
+interface State {
+  note: Confidential<Default<string, "">, Own>;
+  lines: Confidential<Default<Line[], []>, Own>;
+  written: Default<number, 0>;
+}
+const write = handler<Line, State>(({text}, s) => { s.note = text; s.written = s.written + 1; });
+const add = handler<Line, State>(({text}, s) => { s.lines.push({text}); s.written = s.written + 1; });
+const count = handler<void, State>((_, s) => { s.written = s.written + 1; });
+export default pattern((s: PatternState<State>) => ({
+  write: write(s), add: add(s), count: count(s), note: s.note, written: s.written,
+  lines: s.lines.map(line => ({text: line.text})),
+}));"#;
+    let tests = r#"import {test} from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const own = test("own", t => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const app = App(ARGUMENTS);
+  return [STEPS];
+});"#;
+    let tests = tests
+        .replace("ARGUMENTS", arguments)
+        .replace("STEPS", steps);
+    list_test(main, &tests)
+}
+
+#[test]
+fn a_private_field_belongs_to_the_person_who_wrote_it_last() {
+    let report = note_test(
+        "{}",
+        r#"ben.sees(app.note, ""),
+        ada.sends(app.write, {text: "One"}),
+        ada.sends(app.write, {text: "Two"}),
+        ben.sends(app.count, undefined),
+        ada.sees(app.note, "Two"),
+        ben.sees(app.written, 3),
+        ben.sends(app.write, {text: "Three"}),
+        ben.sees(app.note, "Three"),
+        ada.sees(app.written, 4)"#,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+/// Each step before the last one passes. The last one asks for a value that
+/// another person stored.
+#[test]
+fn a_member_does_not_read_what_another_one_stored_in_a_private_place() {
+    for (arguments, steps) in [
+        (
+            "{}",
+            r#"ada.sends(app.write, {text: "One"}), ada.sees(app.note, "One"),
+            ben.sees(app.note, "One")"#,
+        ),
+        (
+            "{}",
+            r#"ada.sends(app.write, {text: "One"}), ben.sends(app.write, {text: "Two"}),
+            ben.sees(app.note, "Two"), ada.sees(app.note, "Two")"#,
+        ),
+        (
+            "{}",
+            r#"ada.sends(app.add, {text: "One"}), ada.sees(app.lines, [{text: "One"}]),
+            ben.sees(app.lines, [{text: "One"}])"#,
+        ),
+        // Ada gave the first values when she installed the pattern.
+        (
+            r#"{note: "One"}"#,
+            r#"ada.sees(app.note, "One"), ben.sees(app.note, "One")"#,
+        ),
+        (
+            r#"{lines: [{text: "One"}]}"#,
+            r#"ada.sees(app.lines, [{text: "One"}]), ben.sees(app.lines, [{text: "One"}])"#,
+        ),
+    ] {
+        let report = note_test(arguments, steps);
+        assert_eq!(report.kind, ResultKind::TestFailed, "{steps}: {report}");
+        let failure = report.tests[0].failure.as_ref().unwrap();
+        assert!(steps.ends_with(&failure.step), "{steps}: {report}");
+    }
+}
+
+/// A copy in another private place keeps its reader, and a shared field takes
+/// none. What the runtime sends stores for whom it runs, here Ada, who made the
+/// instance.
+#[test]
+fn a_private_value_keeps_its_reader_in_a_copy_and_in_an_event_of_the_runtime() {
+    let main = r#"import {type Confidential, type CurrentPrincipal, type Default, handler, once,
+  pattern, type PatternState} from "@commonfabric/pattern-language";
+type Own = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal}];
+interface Line { text: string }
+interface State {
+  note: Confidential<Default<string, "">, Own>;
+  copy: Confidential<Default<string, "">, Own>;
+  heard: Confidential<Default<string, "">, Own>;
+  open: Default<string, "">;
+  asked: Default<Line[], []>;
+}
+const write = handler<Line, State>(({text}, s) => { s.note = text; });
+const copy = handler<void, State>((_, s) => { s.copy = s.note; });
+const publish = handler<void, State>((_, s) => { s.open = s.note; });
+const ask = handler<Line, State>(({text}, s) => { s.asked.push({text}); });
+const hear = handler<Line, State>(({text}, s) => { s.heard = text; });
+export default pattern((s: PatternState<State>) => {
+  const heardLine = hear(s);
+  return {
+    write: write(s), copyNote: copy(s), publish: publish(s), ask: ask(s), heardLine,
+    copied: s.copy, heard: s.heard, open: s.open,
+    sent: s.asked.map(line => once(heardLine, {text: line.text})),
+  };
+});"#;
+    for (steps, passes) in [
+        (
+            r#"ada.sends(app.write, {text: "One"}), ada.sends(app.copyNote, undefined),
+            ada.sees(app.copied, "One")"#,
+            true,
+        ),
+        (
+            r#"ada.sends(app.write, {text: "One"}), ada.sends(app.copyNote, undefined),
+            ben.sees(app.copied, "One")"#,
+            false,
+        ),
+        (
+            r#"ada.sends(app.write, {text: "One"}), ada.sends(app.publish, undefined)"#,
+            false,
+        ),
+        (
+            r#"ben.sends(app.ask, {text: "Rye"}), ada.sees(app.heard, "Rye")"#,
+            true,
+        ),
+        (
+            r#"ben.sends(app.ask, {text: "Rye"}), ada.sees(app.heard, "Rye"),
+            ben.sees(app.heard, "Rye")"#,
+            false,
+        ),
+    ] {
+        let tests = r#"import {test} from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const own = test("own", t => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const app = App({});
+  return [STEPS];
+});"#;
+        let report = list_test(main, &tests.replace("STEPS", steps));
+        if passes {
+            assert_eq!(report.kind, ResultKind::Passed, "{steps}: {report}");
+            continue;
+        }
+        assert_eq!(report.kind, ResultKind::TestFailed, "{steps}: {report}");
+        let failure = report.tests[0].failure.as_ref().unwrap();
+        assert!(steps.ends_with(&failure.step), "{steps}: {report}");
+    }
+}
+
+/// The last step asks for a value that Ada's event gave the note.
+#[test]
+fn a_created_instance_keeps_private_what_it_got() {
+    let main = r#"import {type Confidential, type CurrentPrincipal, type Default, handler,
+  type InstanceRef, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+type Own = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal}];
+interface Card { title: string; wish: string }
+export const Note = pattern((s: PatternState<{title: string; wish: Confidential<string, Own>}>) => ({
+  title: s.title, wish: s.wish, [UI]: <p>{s.title}</p>,
+}));
+interface State { cards: Default<{ card: InstanceRef<Card> }[], []> }
+const make = handler<void, State>((_, s) => {
+  const card: InstanceRef<Card> = Note({title: "New", wish: "Rye"});
+  s.cards.push({card});
+});
+export default pattern((s: PatternState<State>) => ({
+  make: make(s), titles: s.cards.map(row => row.card.title),
+  wishes: s.cards.map(row => row.card.wish),
+}));"#;
+    let tests = r#"import {test} from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const own = test("own", t => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const app = App({});
+  return [
+    ada.sends(app.make, undefined),
+    ada.sees(app.wishes, ["Rye"]),
+    ben.sees(app.titles, ["New"]),
+    ben.sees(app.wishes, ["Rye"]),
+  ];
+});"#;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::TestFailed, "{report}");
+    let failure = report.tests[0].failure.as_ref().unwrap();
+    assert_eq!(failure.step, r#"ben.sees(app.wishes, ["Rye"])"#, "{report}");
 }
 
 /// Two rules in sequence: a posted review is summarized by an agent run, and

@@ -111,6 +111,9 @@ T-CLIENT-40
 T-STORE-32
 T-STORE-33
 
+# Who has a value that somebody stored in a private place.
+T-LABEL-46
+
 # Tool providers: the sources that a run read (TOOL-6). Run by
 # harness/loop/tests/turn.rs, harness/records/tests/schemas.rs,
 # harness/skills/src/lib.rs and harness/cf-harness/tests/fabric.rs.

@@ -577,12 +577,16 @@ impl Machine<'_, '_, '_> {
         Ok(())
     }
 
-    fn principal(&mut self) -> Step<Text> {
-        let value = self
-            .environment
+    /// The person for whom this runs.
+    fn person(&mut self) -> Step<Datum> {
+        self.environment
             .session
             .parameter(&ParameterSource::Viewer, self.labels)
-            .ok_or_else(Failure::policy_unavailable)?;
+            .ok_or_else(Failure::policy_unavailable)
+    }
+
+    fn principal(&mut self) -> Step<Text> {
+        let value = self.person()?;
         self.use_label(&value.label)?;
         match &*value.value {
             Value::Principal(principal) => Ok(principal.clone()),
@@ -1119,6 +1123,7 @@ impl Machine<'_, '_, '_> {
         let attempted = self.operation_label()?;
         // The check of `readable_at` below keeps what decided a write from
         // readers of the replaced value who may not know it.
+        let mut replaced = vec![];
         for entry in &changes {
             if let Change::Set(key, field, _) = &entry.change
                 && self.plan.observes_replaced(key.relation, *field)
@@ -1133,7 +1138,27 @@ impl Machine<'_, '_, '_> {
                             .map(|v| v.label.clone())
                     })
             {
-                self.operand(&previous)?;
+                let row = self.snapshot.rows.get(key);
+                if let Some(row) = row.or_else(|| self.overlay.fetched.get(key))
+                    && self.plan.replaces_unseen(key.relation, *field)
+                {
+                    replaced.push((row.existence.clone(), previous));
+                } else {
+                    self.operand(&previous)?;
+                }
+            }
+        }
+        // Whoever stored a replaced value finds it gone. That may tell them
+        // only what everybody who knows the row may know.
+        // RULING-PENDING(LABEL-131)
+        let decided = self.operation_label()?;
+        let mut told = true;
+        for (existence, _) in &replaced {
+            told &= self.labels.can_write_ids(&decided, existence)?;
+        }
+        if !told {
+            for (_, previous) in &replaced {
+                self.operand(previous)?;
             }
         }
         self.branch_on()?;
@@ -1201,11 +1226,13 @@ impl Machine<'_, '_, '_> {
                 if !self.labels.can_write_ids(&entry.label, &readable_at)? {
                     return Err(Failure::write_refused(&entry.site));
                 }
+                self.keep_readers(key.relation, Some(*field), &mut value.label)?;
             } else {
                 self.admit(&entry.destination, &entry.label, &entry.site)?;
             }
             if let Change::Create(key, row) = &mut entry.change {
                 Self::join_into(self.labels, admission.as_ref(), &mut row.existence)?;
+                self.keep_readers(key.relation, None, &mut row.existence)?;
                 for (field, value) in row.fields.iter_mut() {
                     self.join_write(self.branch.clone().as_ref(), value)?;
                     self.stamp_field(&entry.site, value)?;
@@ -1216,6 +1243,7 @@ impl Machine<'_, '_, '_> {
                         &value.label,
                         &entry.site,
                     )?;
+                    self.keep_readers(key.relation, Some(*field), &mut value.label)?;
                 }
             }
         }
@@ -1230,6 +1258,35 @@ impl Machine<'_, '_, '_> {
             }
         }
         self.overlay.staged = changes;
+        Ok(())
+    }
+
+    /// Adds the readers that the place declares through the acting person
+    /// (LABEL-130). Admission comes first, so they do not limit the event's
+    /// other writes.
+    // RULING-PENDING(LABEL-130)
+    // SPEC-PENDING https://github.com/commonfabric/specs/pull/173
+    fn keep_readers(
+        &mut self,
+        relation: RelationId,
+        field: Option<FieldId>,
+        label: &mut TimedLabel,
+    ) -> Step<()> {
+        if !self.plan.keeps_readers(relation, field) {
+            return Ok(());
+        }
+        let writer = self.person()?;
+        let Value::Principal(writer) = &*writer.value else {
+            return Err(Failure::invalid_value());
+        };
+        let readers = self.plan.stored_readers(relation, field, writer);
+        let confidentiality = crate::cfc::resolve_readers(&readers, "", &PlanTable::new())
+            .map_err(|_| Failure::policy_unavailable())?;
+        let readers = self.labels.intern(Label {
+            confidentiality,
+            ..Default::default()
+        })?;
+        *label = self.labels.declare(label, &readers)?;
         Ok(())
     }
 

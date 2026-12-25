@@ -5,7 +5,8 @@ use commonfabric_core_ir::{
     plan::*,
 };
 use commonfabric_core_kernel::{
-    FactoredLabel, IntegrityAtom, IntegrityPattern, Label, TimedLabel, integrity_satisfies_floor,
+    Atom, FactoredLabel, IntegrityAtom, IntegrityPattern, Label, TimedLabel,
+    integrity_satisfies_floor,
 };
 
 use super::{Datum, Frame, Machine, RunFault, Staged, Step, Value};
@@ -266,13 +267,15 @@ impl Machine<'_, '_, '_> {
         Ok(())
     }
 
+    /// The person for whom this runs.
+    fn person(&self) -> Step<Datum> {
+        let context = &self.environment.world.context;
+        let person = context.get(&ContextValue::Principal);
+        Ok(person.ok_or(RunFault::PolicyUnavailable)?.clone())
+    }
+
     fn principal(&mut self) -> Step<Text> {
-        let value = self
-            .environment
-            .world
-            .context
-            .get(&ContextValue::Principal)
-            .ok_or(RunFault::PolicyUnavailable)?;
+        let value = self.person()?;
         self.use_read_label(&value.label)?;
         match &*value.value {
             Value::Principal(principal) => Ok(principal.clone()),
@@ -707,11 +710,28 @@ impl Machine<'_, '_, '_> {
         let attempted = self.operation_label()?;
         // The check of `readable_at` below keeps what decided a write from
         // readers of the replaced value who may not know it.
+        let mut replaced = vec![];
         for entry in &changes {
             if let Change::Set(key, field, _) = &entry.change
                 && self.plan.observes_replaced(key.relation, *field)
                 && let Some(previous) = previous_field_label(world, key, *field)
             {
+                if self.plan.replaces_unseen(key.relation, *field) {
+                    replaced.push((&world.rows[key].existence, previous));
+                } else {
+                    self.operand(previous)?;
+                }
+            }
+        }
+        // Whoever stored a replaced value finds it gone. That may tell them
+        // only what everybody who knows the row may know.
+        let decided = self.operation_label()?;
+        let mut told = true;
+        for (existence, _) in &replaced {
+            told &= self.labels.can_write_ids(&decided, existence)?;
+        }
+        if !told {
+            for (_, previous) in replaced {
                 self.operand(previous)?;
             }
         }
@@ -739,12 +759,13 @@ impl Machine<'_, '_, '_> {
                 if !self.labels.can_write_ids(&entry.label, &readable_at)? {
                     return Err(RunFault::WriteRefused(entry.site.clone()).into());
                 }
-                value.label = label;
+                value.label = self.keep_readers(key.relation, Some(*field), label)?;
             } else {
                 self.admit(&entry.destination, &entry.label, &entry.site)?;
             }
             if let Change::Create(key, row) = &mut entry.change {
-                row.existence = self.joined(admission.as_ref(), &row.existence)?;
+                let existence = self.joined(admission.as_ref(), &row.existence)?;
+                row.existence = self.keep_readers(key.relation, None, existence)?;
                 for (field, value) in &mut row.fields {
                     let label = self.joined(admission.as_ref(), &value.label)?;
                     value.label = self.attest(key, *field, value, label, true)?;
@@ -754,6 +775,8 @@ impl Machine<'_, '_, '_> {
                         &value.label,
                         &entry.site,
                     )?;
+                    let label = value.label.clone();
+                    value.label = self.keep_readers(key.relation, Some(*field), label)?;
                 }
             }
         }
@@ -790,6 +813,47 @@ impl Machine<'_, '_, '_> {
             observed.exchange_units().to_vec(),
         )?;
         Ok(self.labels.intern(label)?)
+    }
+
+    /// Adds the readers that the place declares through the acting person
+    /// (LABEL-130). Admission comes first, so they do not limit the event's
+    /// other writes.
+    fn keep_readers(
+        &mut self,
+        relation: RelationId,
+        field: Option<FieldId>,
+        label: TimedLabel,
+    ) -> Step<TimedLabel> {
+        if !self.plan.keeps_readers(relation, field) {
+            return Ok(label);
+        }
+        let writer = self.person()?;
+        let Value::Principal(writer) = &*writer.value else {
+            return Err(RunFault::InvalidValue.into());
+        };
+        let readers = self.plan.stored_readers(relation, field, writer);
+        let mut confidentiality = vec![];
+        for clause in &readers.clauses {
+            let atoms = clause.alternatives.iter().map(|atom| {
+                let [AtomParameter::Principal { value }] = atom.parameters.as_slice() else {
+                    return Err(RunFault::PolicyUnavailable);
+                };
+                let name = String::from_utf16(&value.to_utf16());
+                let name = name.map_err(|_| RunFault::InvalidValue)?;
+                match atom.kind {
+                    atom_kind::USER => Ok(Atom::User(name)),
+                    atom_kind::SERVICE => Ok(Atom::Service(name)),
+                    atom_kind::DISPLAYABLE_TO_USER => Ok(Atom::DisplayableToUser(name)),
+                    _ => Err(RunFault::PolicyUnavailable),
+                }
+            });
+            confidentiality.push(atoms.collect::<Result<Vec<_>, _>>()?);
+        }
+        let readers = self.labels.intern(Label {
+            confidentiality,
+            ..Default::default()
+        })?;
+        Ok(self.labels.declare(&label, &readers)?)
     }
 
     pub(super) fn storable(value: &Datum) -> Step<()> {
