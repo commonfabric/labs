@@ -10045,6 +10045,13 @@ export const Page = pattern((s:PatternState<{name:string}>)=>({name:s.name}));
 import {pattern,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
 export const Page = pattern((s:PatternState<{person:InstanceRef<{name:string}>}>)=>({author:s.person.name}));
 "#;
+    // It says so itself when it cannot read the person.
+    let telling_source = r#"
+import {isUnavailable,pattern,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{person:InstanceRef<{name:string}>}>)=>({
+    author:isUnavailable(s.person.name) ? "nobody" : s.person.name
+}));
+"#;
     let page_source = r#"
 import {handler,isUnavailable,pattern,UI,type Confidential,type Default,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
 type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
@@ -10068,24 +10075,39 @@ export const Page = pattern((s:PatternState<State>)=>({
         )),
     };
     let places = [
-        ("one space", near, near, near),
-        ("the card elsewhere", near, middle, near),
-        ("the person elsewhere", near, near, middle),
-        ("three spaces", near, middle, far),
+        ("one space", card_source, near, near, near),
+        ("the card elsewhere", card_source, near, middle, near),
+        ("the person elsewhere", card_source, near, near, middle),
+        ("three spaces", card_source, near, middle, far),
+        ("one space, told", telling_source, near, near, near),
+        (
+            "the card elsewhere, told",
+            telling_source,
+            near,
+            middle,
+            near,
+        ),
     ];
     let mut seen = vec![];
-    for (n, (name, page, card, person)) in places.into_iter().enumerate() {
+    for (n, (name, source, page, card, person)) in places.into_iter().enumerate() {
         let n = 10 * n as u8 + 100;
         let lock = pattern(&mut owner, person, person_source, n).await;
         let inputs = [("name", text("Ada"))];
         let person = instance(&mut owner, person, &lock, n + 1, &inputs).await;
-        let lock = pattern(&mut owner, card, card_source, n + 2).await;
+        let lock = pattern(&mut owner, card, source, n + 2).await;
         let inputs = [("person", address(card, person))];
         let card = instance(&mut owner, card, &lock, n + 3, &inputs).await;
         let lock = pattern(&mut owner, page, &page_source, n + 4).await;
         let inputs = [("card", address(page, card))];
         let page = instance(&mut owner, page, &lock, n + 5, &inputs).await;
-        let texts = ["shows Ada", "shows nothing", "stored Ada", "stored nothing"];
+        let texts = [
+            "shows Ada",
+            "shows nobody",
+            "shows nothing",
+            "stored Ada",
+            "stored nobody",
+            "stored nothing",
+        ];
         let shown = |painted: &[u8]| texts.into_iter().find(|text| paints(painted, text));
         let (_, painted) = Tab::open(&server, name, page, &lock).await;
         let shows = shown(&painted).unwrap_or("no text");
@@ -10094,7 +10116,7 @@ export const Page = pattern((s:PatternState<State>)=>({
         let outcome = match &reply.outcomes[0].kind {
             Outcome::Committed { .. } => {
                 let (_, painted) = Tab::open(&server, name, page, &lock).await;
-                let stored = texts[2..].iter().find(|text| paints(&painted, text));
+                let stored = texts[3..].iter().find(|text| paints(&painted, text));
                 stored.copied().unwrap_or("no note").to_string()
             }
             refused => format!("{refused:?}"),
