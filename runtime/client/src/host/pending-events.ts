@@ -134,6 +134,11 @@ export class PendingEvents {
     return this.#events.get(clientEventId)?.space;
   }
 
+  /** Returns the subscription whose view made an event that is retained. */
+  subscriptionOf(clientEventId: string): number | undefined {
+    return this.#events.get(clientEventId)?.subId;
+  }
+
   /** Canceled sends can still have an ID while a reply is in flight. */
   hasTransmission(id: string): boolean {
     return this.#events.get(id)?.transmission !== undefined;

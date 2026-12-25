@@ -672,9 +672,11 @@ unreadable text gives a `reason` that does not repeat it. `from`, for example
 `Temporal.PlainDate.from("2026-12-23")`, refuses the event instead, so use it for
 texts that you wrote yourself.
 
-- There is no `Temporal.Now`. A handler gets the time of its event in seconds:
-  `Temporal.Instant.fromEpochMilliseconds(context.time * 1000)`. A view gets the
-  start of the current period: [Show what depends on the time of
+- There is no `Temporal.Now`. A handler gets the time of its event as
+  `context.time`, in seconds since 1970. `Temporal.Instant` and `Date` take
+  milliseconds: `Temporal.Instant.fromEpochMilliseconds(context.time * 1000)` or
+  `new Date(context.time * 1000)`. A view gets the start of the current period,
+  also in seconds: [Show what depends on the time of
   day](#show-what-depends-on-the-time-of-day).
 - `pattern((s, { utcDay }) => ...)` gives a view the present day in UTC, in days
   since 1970. `new Temporal.PlainDate(1970, 1, 1).add({ days: utcDay })` is its
@@ -1263,11 +1265,15 @@ is visible and again after it leaves.
 A page can show another instance whose view has a
 [shared editor](../../specs/compiled-row-runtime/02-pattern-language.md#views),
 `<cf-code-editor $value={note.body} />`. A person can type in it there, and the
-text is saved in that instance. One browser tab can have 1,024 editors of one space open. An
-editor past that number shows the text that was there when it opened, does not
-show later changes, is read-only, and says why. For a page that shows more notes
-than that, show the text of each note as plain text and link to the note's own
-page.
+text is saved in that instance. This includes an editor in a condition or in a
+list of that view. An editor in a pattern that the view applies can be read-only,
+and then it says why. Put such an editor into the view itself, or show an
+instance that has it.
+
+One browser tab can have 1,024 editors of one space open. An editor past that
+number shows the text that was there when it opened, does not show later
+changes, is read-only, and says why. For a page that shows more notes than that,
+show the text of each note as plain text and link to the note's own page.
 
 **Browser limitation for tab fields in a shown instance.**
 The `PerSession` fields of an instance do not work where a page shows it from a

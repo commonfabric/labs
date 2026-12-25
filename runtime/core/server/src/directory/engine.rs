@@ -241,7 +241,7 @@ pub(super) struct Engine {
     members: Option<super::application::Members>,
     paused: Option<Paused>,
     publication: Option<super::routing::EnginePublication>,
-    /// The directory has written a batch that the editor streams lack.
+    /// The directory has changed something that the editor streams lack.
     editors_behind: bool,
 }
 
@@ -2570,14 +2570,27 @@ impl Live {
         Ok(self)
     }
 
-    /// Ends the editors of a subscription that the directory served.
-    pub(super) fn forget_editors(&mut self, peer: &Peer, sub: u32) {
-        if let Some(engine) = &mut self.engine
-            && let Some(client) = engine.clients.get(&peer.id)
-        {
-            let session = client.session.acting.id;
-            engine.paused().forget_editors(session, sub);
+    /// Ends the editors of a subscription that the directory served. Returns
+    /// whether other pages can still show a caret of one of them.
+    pub(super) fn forget_editors(&mut self, peer: &Peer, sub: u32) -> bool {
+        let Some(engine) = &mut self.engine else {
+            return false;
+        };
+        let Some(client) = engine.clients.get(&peer.id) else {
+            return false;
+        };
+        let session = client.session.acting.id;
+        engine.paused().forget_editors(session, sub)
+    }
+
+    /// Sends the carets of the rooms that an editor has left.
+    pub(super) fn send_carets(mut self) -> HostResult<Self> {
+        if let Some(engine) = &mut self.engine {
+            engine.editors_behind = true;
+            let (store, resume) = self.core.pause_rows()?;
+            self.core = resume(Self::pump(&mut self.engine, store, self.generation)?)?;
         }
+        Ok(self)
     }
 
     fn disconnect(mut self, id: SpaceId, _policy: &CreationPolicy) -> HostResult<Self> {

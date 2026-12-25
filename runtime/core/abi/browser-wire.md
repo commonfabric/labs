@@ -176,8 +176,11 @@ canonical envelopes.
   from the outside), the 32-byte plan hash, the u32 view, the u32 template and
   its optional 32-byte row. The instance is empty in the entry of a subscription
   that names no instance. A template that is no longer painted has no entry. An
-  event of the template goes to the same instance. An editor in the template
-  uses the entry as its address.
+  event of the template goes to the same instance. The entry has everything in
+  the address of an editor in the template except two numbers that the host
+  adds: the hole of the editor in the template, and the number that the host
+  gave the editor when it mounted it. Two editors that show one text on the same
+  page differ only in the second number.
 - `tick` accepts only the binary64 host time and replies with a render batch.
   When a future stored deadline exists, the earliest one follows the batch as
   u64 seconds. The host schedules another paint at that deadline, even if the
