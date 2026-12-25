@@ -802,8 +802,10 @@ fn a_page_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
         (Change::Row(hidden, 9), 104, [0, 0, 2]),
         (Change::Unnamed(REL, 10), 105, [1, 1, 3]),
         (Change::Row(hidden, 11), 106, [0, 0, 3]),
-        (Change::Labeled(REL, 12), 107, [1, 1, 4]),
-        (Change::Row(hidden, 13), 108, [1, 0, 4]),
+        // The class of a label does not hold its deadline, so nobody may read
+        // the row and the list is refused.
+        (Change::Labeled(REL, 12), 107, [1, 1, 0]),
+        (Change::Row(hidden, 13), 108, [1, 0, 0]),
     ] {
         let mut changed = vec![];
         match change {
