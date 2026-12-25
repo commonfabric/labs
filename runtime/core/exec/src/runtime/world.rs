@@ -370,16 +370,15 @@ impl World {
                 let Some(&Operator::Scan { relation }) = source.map(|node| &node.operator) else {
                     continue;
                 };
-                if !self.existence.contains_key(&relation) {
-                    self.existence.insert(relation, public.clone());
-                }
+                let label = self.existence.get(&relation).unwrap_or(public).clone();
+                self.existence.insert(relation, label.clone());
                 let key = RowKey {
                     relation,
                     id: owner,
                 };
                 if !self.rows.contains_key(&key) {
                     let row = Row {
-                        existence: self.existence[&relation].clone(),
+                        existence: label,
                         fields: Default::default(),
                     };
                     self.rows.insert(key, row);
