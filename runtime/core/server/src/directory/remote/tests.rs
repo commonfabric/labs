@@ -1781,28 +1781,30 @@ async fn a_file_here_that_another_server_names_follows_the_label_it_states() -> 
 
 /// The other server chooses the identities in what it sends, and one of them can be
 /// that of a line here. A page sends a line that it shows back with an event.
-#[tokio::test]
-async fn another_server_cannot_name_a_row_of_the_page() -> HostResult<()> {
-    let host = Host::with(LINES, RemoteLookup::Refused).await?;
-    let (mut client, mut page) = (host.connect(), host.connect());
+async fn name_a_row_of_the_page(page: &str, card: &str, export: &str) -> HostResult<()> {
+    let host = Host::with(page, RemoteLookup::Refused).await?;
+    let (mut client, mut viewer) = (host.connect(), host.connect());
     let text = |text: &str| Argument::Text(text.into());
     let fill = host.event("fill", text("first"), 1);
     committed(host.settle(&mut client, fill).await?);
     let own = host.named(&mut client, "texts").await?;
 
     let line = Value::Reference(Reference::Row(own.clone()));
-    let lines = |public| Value::Array(vec![Datum::new(line, public)]);
-    host.peers.answer(ready(image(LINES, "texts", lines, 1)));
+    let value = |public| match export {
+        "line" => line,
+        _ => Value::Array(vec![Datum::new(line, public)]),
+    };
+    host.peers.answer(ready(image(card, export, value, 1)));
     let mut editor = host.connect();
     committed(host.settle(&mut editor, host.remote("addCard", 2)).await?);
 
     // The page shows the line of the card and sends it to its handler.
-    let given = host.named(&mut page, "given").await?;
+    let given = host.named(&mut viewer, "given").await?;
     let mark = |line: &RowKey, id| {
         let line = Argument::Row(line.relation.0, *line.id.as_bytes());
         host.event("mark", line, id)
     };
-    let outcome = host.settle(&mut page, mark(&given, 3)).await?;
+    let outcome = host.settle(&mut viewer, mark(&given, 3)).await?;
     let texts = host.subscribe(&mut host.connect(), "own").await?;
     assert_eq!(texts, ["first"], "{outcome:?}");
     assert_ne!(given, own);
@@ -1817,4 +1819,38 @@ async fn another_server_cannot_name_a_row_of_the_page() -> HostResult<()> {
     let texts = host.subscribe(&mut host.connect(), "own").await?;
     assert_eq!(texts, ["marked"]);
     Ok(())
+}
+
+#[tokio::test]
+async fn another_server_cannot_name_a_row_of_the_page() -> HostResult<()> {
+    name_a_row_of_the_page(LINES, LINES, "texts").await
+}
+
+/// The other server also chooses its plan. Lists of a plan that names no record are
+/// compared by position.
+#[tokio::test]
+async fn another_server_cannot_name_a_row_of_the_page_without_record_names() -> HostResult<()> {
+    let card = r#"
+import {pattern, type PatternState, type Default} from "@commonfabric/pattern-language";
+interface Line {text:string}
+export default pattern((s:PatternState<{lines:Default<Line[],[]>}>)=>({texts:s.lines}));
+"#;
+    name_a_row_of_the_page(LINES, card, "texts").await
+}
+
+#[tokio::test]
+async fn another_server_cannot_name_a_row_of_the_page_by_itself() -> HostResult<()> {
+    let card = r#"
+import {pattern, type PatternState, type Default} from "@commonfabric/pattern-language";
+interface Line {text:string}
+export default pattern((s:PatternState<{lines:Default<Line[],[]>; line:Line}>)=>({line:s.line}));
+"#;
+    let page = LINES
+        .replace("texts:Line[]", "line:Line")
+        .replace("lines:row.card.texts", "line:row.card.line")
+        .replace(
+            "for (const line of row.card.texts) line.text",
+            "row.card.line.text",
+        );
+    name_a_row_of_the_page(&page, card, "line").await
 }
