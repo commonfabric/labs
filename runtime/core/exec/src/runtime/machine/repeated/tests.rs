@@ -286,7 +286,7 @@ fn a_run_with_too_little_fuel_stops_where_a_computed_one_does() {
     let plan = compiled(
         r#"const whole = (text: string): number => {
             let sum = 0;
-            for (let i = 0; i < 3; i++) sum += words(text, 8).length;
+            for (let i = 0; i < 4; i++) sum += words(text, 8).length;
             return sum;
         };"#,
     );
@@ -297,6 +297,7 @@ fn a_run_with_too_little_fuel_stops_where_a_computed_one_does() {
         .intern(readers(&[Atom::User("reader".into())]))
         .unwrap();
     let (complete, counts) = runs(&verified, &[call.clone()], &mut labels);
+    // The first call raises the control label, so the second one is not equal.
     assert_eq!(counts.repeated, 2);
     let used = complete[0].fuel_used;
     for fuel in 0..=used {
