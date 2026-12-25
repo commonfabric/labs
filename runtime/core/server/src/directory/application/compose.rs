@@ -1995,6 +1995,7 @@ impl Live {
                             audience,
                             reason,
                         );
+                        self.withhold_busy(&mut host.world, id, external);
                     }
                 }
             }
@@ -2014,6 +2015,29 @@ impl Live {
         let busy = self.application.busy_sources.borrow();
         let remote = self.application.remote.borrow();
         remote.absence(&directory, &target, &busy)
+    }
+
+    /// Withholds an instance that could not be loaded from a request to a service
+    /// if that can be because a space is in use. For an instance of this space it
+    /// is one that the instance reads.
+    fn withhold_busy(
+        &self,
+        world: &mut World,
+        id: Id,
+        external: Option<commonfabric_core_store::instances::ExternalInstance>,
+    ) {
+        let worker = &self.application;
+        if !worker.remote.borrow().request {
+            return;
+        }
+        let busy = worker.busy_sources.borrow();
+        let space = match external {
+            Some(address) => busy.get(&address.space),
+            None => busy.first(),
+        };
+        if let Some(&space) = space {
+            world.withheld.instance(id, space);
+        }
     }
 
     pub(super) fn compose_projection(
@@ -2151,6 +2175,7 @@ impl Live {
                         Err(reason) => {
                             let world = &mut host.world;
                             unavailable_instance(world, &d.plan, id, interface, audience, reason);
+                            self.withhold_busy(&mut host.world, id, external);
                         }
                     }
                     current.home_inputs.extend(
@@ -2229,6 +2254,7 @@ impl Live {
                     let reason = UnavailableReason::Error;
                     let known = existence.clone();
                     unavailable_instance(&mut host.world, &d.plan, id, interface, known, reason);
+                    self.withhold_busy(&mut host.world, id, None);
                     program
                         .external_arguments(id, interface, &mut current.labels, &mut host.world)
                         .ok()?;
@@ -2335,6 +2361,7 @@ impl Live {
                                 let world = &mut host.world;
                                 let known = audience.clone();
                                 unavailable_instance(world, &d.plan, id, interface, known, reason);
+                                self.withhold_busy(world, id, None);
                                 let labels = &mut current.labels;
                                 program
                                     .external_arguments(id, interface, labels, world)
@@ -3547,15 +3574,24 @@ pub(super) fn model_registry(
         fn accepts(&self, bytes: &[u8]) -> bool {
             bytes.starts_with(br#"{"prompt":"Note"#)
         }
-        fn send(&mut self, _: Delivery<'_>) -> Reply {
+        fn send(&mut self, request: Delivery<'_>) -> Reply {
             self.0 += 1;
-            let text = if self.0 == 1 { "done" } else { "second" };
+            let text = match self.0 {
+                _ if request.bytes.starts_with(br#"{"prompt":"Note again""#) => "renamed",
+                1 => "done",
+                _ => "second",
+            };
             Reply::Immediate(Ok(
                 serde_json::to_vec(&serde_json::json!({"text":text})).unwrap()
             ))
         }
         fn decodes(&self, bytes: &[u8]) -> bool {
-            matches!(bytes, br#"{"text":"done"}"# | br#"{"text":"second"}"#)
+            [
+                &br#"{"text":"done"}"#[..],
+                br#"{"text":"second"}"#,
+                br#"{"text":"renamed"}"#,
+            ]
+            .contains(&bytes)
         }
     }
     registry.register(
@@ -3712,6 +3748,14 @@ enum Check {
     Diamond,
     Triangle,
     Between,
+    /// A page with a request and the title of a note in another space, which can be
+    /// private to the reader. The request `reads` the title or has a text of its
+    /// own. The service is `admitted` if it may have a private title.
+    Prompt {
+        private: bool,
+        admitted: bool,
+        reads: bool,
+    },
     /// Presses `verb` while another request uses the person's home.
     Home {
         verb: &'static str,
@@ -3764,6 +3808,52 @@ fn a_busy_source_does_not_hold_back_what_a_press_left_in_the_tab() {
 async fn a_rule_does_not_separate_what_a_press_left_in_the_tab_from_its_outcome() -> HostResult<()>
 {
     foreign_windows(RENAMED, Check::Press { rule: true }).await
+}
+
+/// The prompt is the title of an instance in another space. A new title asks
+/// again, also if that space is in use when the request is to be sent. A person
+/// who may not read the title gets no page and causes no request.
+#[tokio::test]
+async fn a_request_can_read_an_instance_of_another_space() -> HostResult<()> {
+    let leaf = r#"
+import {pattern, handler, type PatternState, type Default} from "@commonfabric/pattern-language";
+type State={name:Default<string,"Note">};
+const rename=handler<void,State>((_,s)=>{s.name="Note again";});
+export const Note=pattern((s:PatternState<State>)=>({rename:rename(s),title:s.name}));
+"#;
+    // The page also shows the title if its request does not read it. Such a
+    // request does not wait for the other space.
+    for reads in [true, false] {
+        let check = Check::Prompt {
+            private: false,
+            admitted: true,
+            reads,
+        };
+        foreign_windows(leaf, check).await?;
+    }
+    Ok(())
+}
+
+/// The title keeps its label on the way into the page of another space. A
+/// service that may not have it gets no request, and the page reads why.
+#[tokio::test]
+async fn a_private_title_of_another_space_goes_only_to_a_service_that_may_have_it() -> HostResult<()>
+{
+    let leaf = r#"
+import {pattern, type PatternState, type Default, type PerSpace, type Confidential, type CurrentPrincipal} from "@commonfabric/pattern-language";
+type Private<T>=Confidential<T,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;
+type State={name:PerSpace<Private<Default<string,"Note">>>};
+export const Note=pattern((s:PatternState<State>)=>({title:s.name}));
+"#;
+    for admitted in [false, true] {
+        let check = Check::Prompt {
+            private: true,
+            admitted,
+            reads: true,
+        };
+        foreign_windows(leaf, check).await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -4525,7 +4615,185 @@ export const Rooms = pattern((s:PatternState<State>)=>{
         server.await??;
         return Ok(());
     }
-    if matches!(check, Check::Between | Check::Press { .. }) {
+    if matches!(
+        check,
+        Check::Between | Check::Prompt { .. } | Check::Press { .. }
+    ) {
+        if let Check::Prompt {
+            private,
+            admitted,
+            reads,
+        } = check
+        {
+            use commonfabric_core_store::{members::Subject, schema::Role};
+            let mut code = r#"
+import {pattern, generateText, type PatternState, type InstanceRef} from "@commonfabric/pattern-language";
+export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>{
+    const answer=generateText({prompt:s.card.title});
+    return {title:answer.result??answer.error??"Waiting"};
+});
+"#
+            .to_string();
+            if !reads {
+                code = code
+                    .replace("prompt:s.card.title", "prompt:\"Note alone\"")
+                    .replace("title:answer", "title:s.card.title===\"\"?\"\":answer");
+            }
+            let (page, lock) = install_bound(&mut client, 20, &code, &note).await?;
+            let Some(Entity::Row(instance)) = page.entity() else {
+                panic!()
+            };
+            let hash = client.describe_labeled(&page).await?.plan_hash;
+            let reader = commonfabric_core_kernel::Atom::User(key(1).did().to_string());
+            let ceiling = match private && admitted {
+                true => vec![vec![reader]],
+                false => vec![],
+            };
+            shared.turn(space(&page)?).await?.slot.update(|mut live| {
+                let mut store = live.core.into_store()?;
+                store.set_member(Subject::Everyone, Some(Role::Reader))?;
+                LabelStore::open(&store)?.write(&mut store, |tx| tx.record_grant(send_grant()))?;
+                live.core =
+                    commonfabric_core_exec::space_instance::SpaceInstance::open(store, false)?;
+                if reads {
+                    configure_demand(&mut live, hash, *instance, ceiling)?;
+                }
+                Ok(live)
+            })?;
+            let requests = |live: &mut Live| -> HostResult<usize> {
+                let assets = live.application.assets(live.core.store(), hash)?;
+                let plan = assets.entries[&hash].installed.verified();
+                let rule = plan.rules.keys().next().unwrap();
+                let relation = RelationKey {
+                    lineage: plan.header.lineage,
+                    relation: RelationId(rule.0),
+                };
+                let rows = live.core.store().read(|s| s.scan_relation(relation))?;
+                Ok(rows.len())
+            };
+
+            // This person may read the space of the page and not the note. They
+            // get no page, and nothing is sent.
+            let view = lock.views.active["entry#Page.title"];
+            let subscribe = ClientMessage::Subscribe(SubscribeMessage {
+                sub_id: 1,
+                request_id: 42,
+                space: space(&page)?.to_vec(),
+                instance: instance.to_vec(),
+                view,
+                parameters: vec![],
+                window: ViewWindow {
+                    cursor: vec![],
+                    count: 10,
+                },
+                held_plan_hashes: vec![],
+                positions: None,
+                include_changes: false,
+                session_values: vec![],
+            });
+            let mut other = socket::authenticate_url(format!("{endpoint}/ws"), 2).await;
+            let first = exchange(&mut other, subscribe.encode()?).await;
+            let ServerMessage::Refusal(refusal) = first else {
+                panic!("{first:?}")
+            };
+            assert_eq!(refusal.reason, crate::protocol::Refusal::NotFound);
+            shared.turn(space(&page)?).await?.slot.update(|live| {
+                let mut live = live.activate_missing(&shared.policy)?;
+                assert_eq!(requests(&mut live)?, 0);
+                shared.finish_sources(&mut live)?;
+                Ok(live)
+            })?;
+            drop(other);
+
+            // Now only the label that the pattern declares can keep the title from
+            // the service.
+            shared.turn(space(&note)?).await?.slot.update(|mut live| {
+                let mut store = live.core.into_store()?;
+                store.set_member(Subject::Everyone, Some(Role::Reader))?;
+                live.core =
+                    commonfabric_core_exec::space_instance::SpaceInstance::open(store, false)?;
+                Ok(live)
+            })?;
+            async fn answered(reader: &mut socket::Socket, text: &str) {
+                let wait = std::time::Duration::from_secs(30);
+                let update = async {
+                    loop {
+                        let ServerMessage::Frame(frame) = socket::receive(reader).await else {
+                            panic!("Expected a new title")
+                        };
+                        if frame.deltas.iter().any(|d| has_text(&d.delta, true, text)) {
+                            break;
+                        }
+                    }
+                };
+                tokio::time::timeout(wait, update).await.expect(text);
+            }
+            let reader = socket::authenticate_url(format!("{endpoint}/ws"), 1).await;
+            let (mut reader, first) = socket::subscription(
+                reader,
+                space(&page)?.to_vec(),
+                instance.to_vec(),
+                false,
+                view,
+            )
+            .await;
+            // The answer can arrive before the page has its first rows.
+            let expected = if admitted { "done" } else { "Denied" };
+            if reads && !has_text(&first.rows, false, expected) {
+                answered(&mut reader, expected).await;
+            }
+            if private {
+                let mut turn = shared.turn(space(&page)?).await.unwrap();
+                let live = turn.slot.live.as_mut().unwrap();
+                assert_eq!(requests(live)?, usize::from(admitted));
+                drop(turn);
+                stop.cancel();
+                server.await??;
+                return Ok(());
+            }
+
+            let mut consumer = shared.turn(space(&page)?).await.unwrap();
+            let rename = parse_lenient(&format!("{note}/rename"), None)?;
+            let reply = client
+                .call(&rename, json!({}), [60; 32], &mut |_| Ok(false))
+                .await?;
+            assert_eq!(reply["status"], "committed", "{reply}");
+            // The page reads the new title and asks again, or asks for the first
+            // time. Then the title that the page has kept is lost, and another
+            // user takes its space.
+            let leaf = space(&note)?;
+            let source = shared.turn(leaf).await.unwrap();
+            let mut held = None;
+            consumer.slot.update(|mut live| {
+                live.application.sources.get_mut().insert(leaf, source);
+                if !reads {
+                    configure_demand(&mut live, hash, *instance, vec![])?;
+                }
+                let mut live = live.refresh_home([leaf].into(), &shared.policy)?;
+                held = live.application.sources.get_mut().remove(&leaf);
+                shared.finish_sources(&mut live)?;
+                live.application.foreign.get_mut().clear();
+                Ok(live)
+            })?;
+            assert!(held.is_some());
+            consumer.slot.update(|live| {
+                let mut live = live.activate_missing(&shared.policy)?;
+                assert_eq!(live.held_demand().is_some(), reads);
+                assert_eq!(requests(&mut live)?, 1);
+                shared.finish_sources(&mut live)?;
+                Ok(live)
+            })?;
+            drop(held);
+            shared.deliver(consumer);
+            let (answer, count) = if reads { ("renamed", 2) } else { ("done", 1) };
+            answered(&mut reader, answer).await;
+            let mut turn = shared.turn(space(&page)?).await.unwrap();
+            assert_eq!(requests(turn.slot.live.as_mut().unwrap())?, count);
+            drop(turn);
+            stop.cancel();
+            server.await??;
+            return Ok(());
+        }
         if let Check::Press { rule } = check {
             use commonfabric_core_exec::{Datum, client as browser};
             use commonfabric_core_kernel::LabelDictionary;
