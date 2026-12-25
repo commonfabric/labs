@@ -328,6 +328,14 @@ impl Peer {
         relay.replace(self.id, space, combined);
     }
 
+    /// Whether the session is open and shows a page of `space`. It does not
+    /// check authority, which a delivery does itself. The provider can block,
+    /// and runtime workers can wait for the caller's locks.
+    pub(super) fn shows(&self, space: &SpaceId) -> bool {
+        self.registry.registered(&self.token)
+            && self.subs.lock().unwrap().values().any(|v| v == space)
+    }
+
     pub(super) fn uses_home(&self, id: SpaceId) -> bool {
         self.session.principal.0 == id || self.verified.read_home().is_some_and(|p| p.0 == id)
     }
@@ -803,7 +811,33 @@ impl std::fmt::Display for SessionEnded {
 
 impl std::error::Error for SessionEnded {}
 
-pub(super) type Watchers = BTreeMap<SpaceId, BTreeMap<(SpaceId, SpaceId), Weak<Peer>>>;
+/// The readers of each space: the space and the peer of a page that reads it.
+pub(super) type Watchers = BTreeMap<SpaceId, BTreeMap<(SpaceId, SpaceId), Watcher>>;
+
+#[derive(Clone)]
+pub(super) struct Watcher {
+    pub(super) peer: Weak<Peer>,
+    /// Whether the page reads rows, for which the space has to be open. A
+    /// lookup in a Home reads what the Home has published.
+    pub(super) rows: bool,
+}
+
+impl Watcher {
+    /// Adds the readers in `entries` to `readers`.
+    pub(super) fn add(
+        readers: &mut BTreeMap<(SpaceId, SpaceId), Self>,
+        entries: impl IntoIterator<Item = ((SpaceId, SpaceId), Self)>,
+    ) {
+        for (reader, watcher) in entries {
+            let entry = readers.entry(reader).or_insert_with(|| watcher.clone());
+            entry.rows |= watcher.rows;
+        }
+    }
+}
+
+pub(super) fn reads_rows(target: &crate::exec_core::Target) -> bool {
+    matches!(target, crate::exec_core::Target::Handle(_))
+}
 
 pub(super) struct Subscriber {
     pub(super) peer: Weak<Peer>,
@@ -1979,7 +2013,7 @@ impl Shared {
             None,
             Publication::Application(instance, None, DeliveryOrigin::Other),
         );
-        let sources = self.finish_sources(live);
+        let sources = self.finish_request(live);
         release.and(sources)
     }
 
@@ -2175,7 +2209,7 @@ impl Shared {
                 }
             }
         } else {
-            turn.slot.last_activity = std::time::Instant::now();
+            turn.slot.last_activity = tokio::time::Instant::now();
             for (item, verdict) in batch.into_iter().zip(verdicts) {
                 let outcome = match verdict {
                     Ok(()) => Ok(()),
@@ -2366,6 +2400,8 @@ impl Shared {
             }
             _ => return None,
         }
+        drop(guard);
+        self.used([&id]);
         Some(())
     }
 
@@ -2694,7 +2730,11 @@ impl Shared {
                         live.application.watching.insert(source.0);
                     }
                     let mut watchers = self.watchers.lock().unwrap();
-                    let entry = ((id, peer.id), Arc::downgrade(peer));
+                    let watcher = Watcher {
+                        peer: Arc::downgrade(peer),
+                        rows: false,
+                    };
+                    let entry = ((id, peer.id), watcher);
                     self.watch(&mut watchers, source.0, [entry].into());
                 }
             }
@@ -2749,7 +2789,7 @@ impl Shared {
             peer.ids.lock().unwrap().end(id, sub);
         }
         if let Some(live) = slot.live.as_mut() {
-            self.finish_sources(live)?;
+            self.finish_request(live)?;
         }
         if let Some(kind) = recorded
             && let Some(live) = slot.live.as_ref()
@@ -2767,7 +2807,7 @@ impl Shared {
         if write && (result.is_ok() || slot.live.is_some()) {
             self.invalidate_from(id, Some(RuleCause::session(peer)))?;
         }
-        slot.last_activity = std::time::Instant::now();
+        slot.last_activity = tokio::time::Instant::now();
         if let Some(live) = slot.live.as_ref() {
             self.deliver_calls(id, &live.application.calls.routes);
         }
@@ -2799,6 +2839,13 @@ impl Shared {
 
     // Resolve each target on its first acquire. A peer can release its
     // last demand while another peer still owns the same engine target.
+    /// Ends the reads of a turn that a page, a call or an event has asked for.
+    /// The spaces that it has read stay open as long as its own space does.
+    pub(super) fn finish_request(self: &Arc<Self>, live: &mut Live) -> HostResult<()> {
+        self.used(live.application.remote_dependencies.get_mut().iter());
+        self.finish_sources(live)
+    }
+
     pub(super) fn finish_sources(self: &Arc<Self>, live: &mut Live) -> HostResult<()> {
         use crate::exec_core::Target;
         live.finish_links();
@@ -2876,22 +2923,19 @@ impl Shared {
                     continue;
                 };
                 let trigger = demand.branch.is_none() && read.change_trigger();
-                for &source in read
-                    .window
-                    .lease
-                    .targets()
-                    .iter()
-                    .filter_map(|t| leases.get(t))
-                    .chain(&read.upstream)
-                {
+                let targets = read.window.lease.targets().iter();
+                let targets = targets.filter_map(|t| Some((leases.get(t)?, reads_rows(t))));
+                for (&source, rows) in targets.chain(read.upstream.iter().map(|s| (s, true))) {
                     if trigger {
                         edges.insert(source, EdgeKind::WatchingRule);
                     } else if demand.branch.is_none() {
                         edges.entry(source).or_insert(EdgeKind::DerivedExport);
                     }
-                    next.entry(source)
-                        .or_default()
-                        .insert((id, peer), sub.peer.clone());
+                    let watcher = Watcher {
+                        peer: sub.peer.clone(),
+                        rows,
+                    };
+                    Watcher::add(next.entry(source).or_default(), [((id, peer), watcher)]);
                 }
             }
         }
@@ -3021,9 +3065,9 @@ impl Shared {
         &self,
         watchers: &mut Watchers,
         source: SpaceId,
-        entries: BTreeMap<(SpaceId, SpaceId), Weak<Peer>>,
+        entries: BTreeMap<(SpaceId, SpaceId), Watcher>,
     ) {
-        watchers.entry(source).or_default().extend(entries);
+        Watcher::add(watchers.entry(source).or_default(), entries);
         let mut followed = self.followed.lock().unwrap();
         if let std::collections::btree_map::Entry::Vacant(slot) = followed.entry(source)
             && let Some(guard) = self.follow_gate(source)
@@ -3175,14 +3219,8 @@ impl Shared {
                 let Some(entries) = watchers.get_mut(&source) else {
                     return targets;
                 };
-                entries.retain(|(space, _), weak| {
-                    weak.upgrade().is_some_and(|p| {
-                        // Only schedules a delivery, which checks authority
-                        // itself. The provider can block, and runtime workers
-                        // can wait for this lock through the registry's.
-                        p.registry.registered(&p.token)
-                            && p.subs.lock().unwrap().values().any(|v| v == space)
-                    })
+                entries.retain(|(space, _), watcher| {
+                    watcher.peer.upgrade().is_some_and(|p| p.shows(space))
                 });
                 targets.extend(entries.keys().map(|(space, _)| *space));
                 targets
@@ -5748,6 +5786,12 @@ pub(super) enum Publication {
 }
 
 impl Live {
+    /// Whether a session that can still receive changes reads the space.
+    pub(super) fn watched(&self) -> bool {
+        (self.subscribers.values()).any(|s| s.peer.strong_count() != 0)
+            || self.engine.as_ref().is_some_and(|e| e.active() > 0)
+    }
+
     pub(super) fn active_subscriptions(&mut self) -> usize {
         self.prune_subscribers();
         self.subscribers
@@ -6882,7 +6926,14 @@ pub(super) mod tests {
         peer.subs.lock().unwrap().insert(1, consumer.to_vec());
         shared.watchers.lock().unwrap().insert(
             source,
-            [((consumer, peer.id), Arc::downgrade(&peer))].into(),
+            [(
+                (consumer, peer.id),
+                Watcher {
+                    peer: Arc::downgrade(&peer),
+                    rows: true,
+                },
+            )]
+            .into(),
         );
 
         let checks = provider.0.load(Ordering::Relaxed);
@@ -11143,6 +11194,9 @@ export const Work = pattern((s: PatternState<State>) => {
         let baseline = output.try_recv()?.0;
         let held = shared.available(id).unwrap();
         assert!(shared.available(id).is_err());
+        tokio::time::pause();
+        let idle = std::time::Duration::from_secs(30);
+        tokio::time::advance(idle).await;
         shared.read_metadata(&peer, &me()).unwrap();
         assert_eq!(output.try_recv()?.0, baseline);
         shared.read_metadata(&peer, &describe(2)).unwrap();
@@ -11151,7 +11205,10 @@ export const Work = pattern((s: PatternState<State>) => {
             Some(expected)
         );
         drop(held);
-        assert_eq!(directory.park_idle(std::time::Duration::ZERO)?, 1);
+        // These reads take no turn, and count as use of the space.
+        assert_eq!(directory.park_idle(idle)?, 0);
+        tokio::time::advance(idle).await;
+        assert_eq!(directory.park_idle(idle)?, 1);
         assert!(shared.read_metadata(&peer, &describe(3)).is_none());
         Ok(())
     }
@@ -18908,6 +18965,153 @@ export const Page=pattern((s:PatternState<State>)=>({
             )?;
         }
         Ok((board, [first, second]))
+    }
+
+    const IDLE: std::time::Duration = std::time::Duration::from_secs(30);
+
+    impl RuleSpace {
+        /// Reads the value `name` as subscription `sub` of a page, or once.
+        async fn read(
+            &self,
+            shared: &Arc<Shared>,
+            (peer, output): (&Arc<Peer>, &mut DeliveryQueue),
+            (sub, once): (u32, bool),
+            name: &str,
+        ) -> HostResult<()> {
+            let mut outputs = self.plan.interface.outputs.iter();
+            let (view, _) = outputs
+                .find(|(_, o)| o.name.current.index_key() == name.as_bytes())
+                .unwrap();
+            peer.ids.lock().unwrap().sent(self.id, self.instance);
+            let subscribe = SubscribeMessage {
+                sub_id: sub,
+                request_id: sub,
+                space: self.id.to_vec(),
+                instance: self.instance.to_vec(),
+                view: view.0,
+                parameters: vec![],
+                window: ViewWindow {
+                    cursor: vec![],
+                    count: 10,
+                },
+                held_plan_hashes: vec![],
+                positions: None,
+                include_changes: false,
+                session_values: vec![],
+            };
+            let options = crate::protocol::ReadOptions {
+                once,
+                ..Default::default()
+            };
+            shared.dispatch(
+                Some(shared.turn(self.id).await?),
+                Default::default(),
+                peer,
+                Request::View(ClientMessage::Subscribe(subscribe), options),
+                Default::default(),
+                Default::default(),
+            )?;
+            let reply = ServerMessage::decode(&output.try_recv()?.0)?;
+            assert!(matches!(&reply, ServerMessage::First(_)), "{reply:?}");
+            Ok(())
+        }
+    }
+
+    /// Leaves it to the test to park spaces.
+    fn never_park(dir: &std::path::Path) {
+        let parking = format!(r#"{{"idle_ms":{},"sweep_ms":1000}}"#, u64::MAX);
+        std::fs::write(dir.join("parking.json"), parking).unwrap();
+    }
+
+    /// Nobody keeps a page open. Each read finds the space behind the page
+    /// open, however long ago that space opened.
+    #[tokio::test]
+    async fn a_linked_space_parks_after_its_last_read() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, mut output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        never_park(dir.path());
+        let directory = open_watched(dir.path())?;
+        let shared = &directory.shared;
+        let relay = RuleSpace::install_seeded(&directory, &peer, 10, RELAY, |_| {}).await?;
+        let board = RuleSpace::install_seeded(&directory, &peer, 9, BOARD, |_| {}).await?;
+        let mut turn = shared.turn(relay.id).await?;
+        relay.act(shared, &mut turn, (1, &peer), "connect", Some(&board))?;
+        drop(turn);
+        directory.park_idle(std::time::Duration::ZERO)?;
+        assert_eq!(directory.open_spaces(), 0);
+        shared.openings.lock().unwrap().clear();
+
+        tokio::time::pause();
+        for sub in 1..=4 {
+            let page = (&peer, &mut output);
+            relay.read(shared, page, (sub, true), "n").await?;
+            tokio::time::advance(IDLE * 2 / 3).await;
+            assert_eq!(directory.park_idle(IDLE)?, 0);
+        }
+        let once = BTreeMap::from([(relay.id, 1), (board.id, 1)]);
+        assert_eq!(*shared.openings.lock().unwrap(), once);
+        tokio::time::advance(IDLE / 3).await;
+        assert_eq!(directory.park_idle(IDLE)?, 2);
+        assert_eq!(directory.open_spaces(), 0);
+        Ok(())
+    }
+
+    /// Two spaces read each other. Their pages keep both open, and nothing
+    /// does after the pages have closed.
+    #[tokio::test]
+    async fn an_open_page_keeps_the_spaces_that_it_reads_open() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, owner, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        never_park(dir.path());
+        let directory = open_watched(dir.path())?;
+        let shared = &directory.shared;
+        let mut boards = vec![];
+        let mut relays = vec![];
+        for seed in [9, 10] {
+            let board = RuleSpace::install_seeded(&directory, &owner, seed, BOARD, |_| {}).await?;
+            relays.push(board.beside(&directory, &owner, RELAY).await?);
+            boards.push(board);
+        }
+        for (relay, board) in relays.iter().zip(boards.iter().rev()) {
+            let mut turn = shared.turn(relay.id).await?;
+            relay.act(shared, &mut turn, (1, &owner), "connect", Some(board))?;
+        }
+        directory.park_idle(std::time::Duration::ZERO)?;
+        assert_eq!(directory.open_spaces(), 0);
+        shared.openings.lock().unwrap().clear();
+
+        // One page alone keeps the space behind it open.
+        tokio::time::pause();
+        let both = BTreeMap::from([(boards[0].id, 1), (boards[1].id, 1)]);
+        let mut pages = vec![];
+        for relay in &relays {
+            let (lease, viewer, mut output) = connect(&host);
+            let page = (&viewer, &mut output);
+            relay.read(shared, page, (1, false), "n").await?;
+            pages.push((lease, viewer, output));
+            for _ in 0..3 {
+                tokio::time::advance(IDLE).await;
+                assert_eq!(directory.park_idle(IDLE)?, 0);
+            }
+            assert_eq!(*shared.openings.lock().unwrap(), both);
+        }
+
+        // The time starts when the last page has closed. Maintenance is no use
+        // of a space.
+        drop(pages);
+        assert_eq!(directory.park_idle(IDLE)?, 0);
+        for _ in 0..2 {
+            tokio::time::advance(IDLE / 3).await;
+            directory.collect_files()?;
+            assert_eq!(directory.park_idle(IDLE)?, 0);
+        }
+        tokio::time::advance(IDLE / 3).await;
+        directory.collect_files()?;
+        assert_eq!(directory.park_idle(IDLE)?, 2);
+        assert_eq!(*shared.openings.lock().unwrap(), both);
+        Ok(())
     }
 
     /// The turn of a writer, which has to be free without the help of the test.

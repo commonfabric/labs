@@ -335,7 +335,7 @@ impl Arrivals {
             .unwrap()
             .get(&space)
             .into_iter()
-            .flat_map(|watchers| watchers.values().filter_map(Weak::upgrade))
+            .flat_map(|watchers| watchers.values().filter_map(|w| w.peer.upgrade()))
             .collect();
         peers.iter().any(|peer| {
             peer.session.principal == viewer
@@ -700,7 +700,7 @@ impl Shared {
         let peers: Vec<_> = {
             let watchers = self.watchers.lock().unwrap();
             let entries = watchers.get(&space).into_iter().flatten();
-            entries.filter_map(|(_, peer)| peer.upgrade()).collect()
+            entries.filter_map(|(_, w)| w.peer.upgrade()).collect()
         };
         if self.elsewhere(space) {
             // A wish reads its viewer's home only in place.

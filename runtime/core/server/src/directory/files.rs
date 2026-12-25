@@ -374,7 +374,12 @@ impl Shared {
         };
         let _isolated = Isolated::new(&live.application, &[]);
         live.application.sources.replace(sources);
-        self.fetch_from(live, id, peer, at)
+        let fetched = self.fetch_from(live, id, peer, at);
+        if matches!(fetched, Fetched::File { .. }) {
+            self.used(live.application.remote_dependencies.borrow().iter());
+            self.used([&id]);
+        }
+        fetched
     }
 
     fn fetch_from(&self, live: &Live, id: SpaceId, peer: &Peer, at: &Location) -> Fetched {

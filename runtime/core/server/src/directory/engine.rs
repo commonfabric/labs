@@ -4,6 +4,7 @@
 use super::{
     Peer, SpaceId,
     create::{CreationPolicy, Live, Shared, SpaceSlot},
+    routing::{Watcher, Watchers, reads_rows},
 };
 use crate::session::DeliveryOrigin;
 use crate::{
@@ -443,16 +444,18 @@ impl Engine {
         &self,
         leases: &BTreeMap<crate::exec_core::Target, SpaceId>,
         id: SpaceId,
-        watchers: &mut super::routing::Watchers,
+        watchers: &mut Watchers,
     ) {
         let core = self.core.borrow();
         for (&peer, client) in &self.clients {
             for target in core.session_targets(client.session.acting.id) {
+                let rows = reads_rows(target);
                 let mut watch = |&source: &SpaceId| {
-                    watchers
-                        .entry(source)
-                        .or_default()
-                        .insert((id, peer), client.peer.clone());
+                    let watcher = Watcher {
+                        peer: client.peer.clone(),
+                        rows,
+                    };
+                    Watcher::add(watchers.entry(source).or_default(), [((id, peer), watcher)]);
                 };
                 if let Some(source) = leases.get(target) {
                     watch(source);

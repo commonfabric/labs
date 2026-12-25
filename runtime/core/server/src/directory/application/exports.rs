@@ -217,7 +217,7 @@ impl Shared {
             head,
         });
         // A reader on another server keeps the space open as a local one does.
-        turn.slot.last_activity = std::time::Instant::now();
+        turn.slot.last_activity = tokio::time::Instant::now();
         Ok(Some(result))
     }
 }

@@ -18,6 +18,8 @@ use commonfabric_core_store::binding::{Error as StoreError, SenderLimits, Store,
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as SpaceMutex, OwnedMutexGuard};
+// A test can stop this clock and advance it.
+use tokio::time::Instant as Clock;
 
 use super::remote::{Arrivals, NoRemoteView, RemoteView};
 use super::restore::{Restore, read_restore, record_bound, save};
@@ -243,7 +245,7 @@ pub(crate) struct SpaceSlot {
     readers: Readers,
     record: Registration,
     pub(super) live: Option<Box<Live>>,
-    pub(super) last_activity: Instant,
+    pub(super) last_activity: Clock,
     pub(super) delivering: Option<Arc<tokio::sync::Notify>>,
     /// Aborts the task that owns `delivering`.
     pub(super) delivery: Option<futures_util::future::AbortHandle>,
@@ -256,7 +258,7 @@ impl SpaceSlot {
             record,
             readers: Default::default(),
             live: None,
-            last_activity: Instant::now(),
+            last_activity: Clock::now(),
             delivering: None,
             delivery: None,
             faults: Default::default(),
@@ -453,10 +455,23 @@ struct Resident {
     callers: usize,
     open: bool,
     subscribed: bool,
-    activity: Instant,
+    activity: Clock,
+    /// When a page, a call or an event last used the space without a turn that
+    /// sets its activity: from another space, or as a page that stays open.
+    used: Clock,
+    /// Whether the last sweep found an open page that reads the space from
+    /// another one.
+    read_by_page: bool,
     fenced: bool,
     /// When to try reopening the space, if it is fenced and can be reopened.
     reopen_at: Option<Instant>,
+}
+
+impl Resident {
+    /// How long the space has been idle.
+    fn unused(&self) -> Duration {
+        self.activity.max(self.used).elapsed()
+    }
 }
 
 /// Every queued caller owns a lease, including while waiting for the writer.
@@ -554,12 +569,7 @@ impl Drop for Turn {
         } else {
             self.slot.readers.lock().unwrap().take();
         }
-        let subscribed = self.slot.live.as_ref().is_some_and(|live| {
-            live.subscribers
-                .values()
-                .any(|s| s.peer.strong_count() != 0)
-                || live.engine.as_ref().is_some_and(|e| e.active() > 0)
-        });
+        let subscribed = self.slot.live.as_ref().is_some_and(|live| live.watched());
         // The lease drops after the writer unlocks. Wake maintenance then.
         self.lease.maintenance = self.slot.live.as_ref().is_some_and(|live| {
             (!self.sweeping && live.application.needs_maintenance())
@@ -570,6 +580,9 @@ impl Drop for Turn {
         let changed = resident.open != self.slot.live.is_some()
             || resident.activity != self.slot.last_activity
             || resident.subscribed != subscribed;
+        if resident.subscribed && !subscribed {
+            resident.used = Clock::now();
+        }
         resident.subscribed = subscribed;
         resident.activity = self.slot.last_activity;
         resident.open = self.slot.live.is_some();
@@ -776,15 +789,15 @@ impl Sweeper {
                         }
                     }
                     // A socket's last strong reference wakes the sweeper.
-                    // Until then a subscribed space cannot become idle.
+                    // Until then a space that a page reads cannot become idle.
                     let parking = shared
                         .registry
                         .lock()
                         .unwrap()
                         .slots
                         .values()
-                        .filter(|s| s.open && (signaled || !s.subscribed))
-                        .map(|s| idle.saturating_sub(s.activity.elapsed()).max(retry))
+                        .filter(|s| s.open && (signaled || !(s.subscribed || s.read_by_page)))
+                        .map(|s| idle.saturating_sub(s.unused()).max(retry))
                         .min();
                     if let Some(wait) = parking {
                         delay = Some(delay.map_or(wait, |d| d.min(wait)));
@@ -928,6 +941,9 @@ pub(crate) struct Shared {
     /// can still refuse one of them.
     #[cfg(test)]
     pub(super) refreshes: Mutex<BTreeMap<SpaceId, usize>>,
+    /// How often each space has opened.
+    #[cfg(test)]
+    pub(super) openings: Mutex<BTreeMap<SpaceId, usize>>,
     #[cfg(test)]
     pub(super) completed_rules: Mutex<BTreeMap<(super::catalog::RuleCut, SpaceId), usize>>,
     pub(super) federation: super::federation::Federation,
@@ -1313,6 +1329,8 @@ impl Directory {
             issue_busy: Default::default(),
             #[cfg(test)]
             refreshes: Default::default(),
+            #[cfg(test)]
+            openings: Default::default(),
             #[cfg(test)]
             completed_rules: Default::default(),
             federation: Default::default(),
@@ -1916,6 +1934,10 @@ impl SpaceSlot {
                 directory.catch_up(id)?;
             }
             if let Some(mut live) = self.reopen(directory, id)? {
+                #[cfg(test)]
+                {
+                    *directory.openings.lock().unwrap().entry(id).or_default() += 1;
+                }
                 directory.failed_effects.lock().unwrap().remove(&id);
                 if let Some(cut) = super::restore::transfer_engine_intent(
                     live.core.store(),
@@ -1945,7 +1967,7 @@ impl SpaceSlot {
                     shared.resume_calls(Some(id));
                 }
                 self.live = Some(Box::new(live));
-                self.last_activity = Instant::now();
+                self.last_activity = Clock::now();
             } else {
                 directory.delete(id, self)?;
             }
@@ -2054,7 +2076,9 @@ impl Shared {
                 callers: 0,
                 open: false,
                 subscribed: false,
-                activity: Instant::now(),
+                activity: Clock::now(),
+                used: Clock::now(),
+                read_by_page: false,
                 fenced: false,
                 reopen_at: None,
             }
@@ -2382,7 +2406,7 @@ impl Shared {
                 continue;
             }
             if turn.slot.live.is_some() {
-                turn.slot.last_activity = Instant::now();
+                turn.slot.last_activity = Clock::now();
                 count += 1;
             }
             self.catalog.schedule(id, None)?;
@@ -2390,17 +2414,58 @@ impl Shared {
         failure.map_or(Ok(count), Err)
     }
 
-    pub(super) fn sweep(&self, idle: Duration) -> HostResult<usize> {
-        let ids: Vec<_> = self
-            .registry
-            .lock()
-            .expect("directory registry")
-            .slots
-            .iter()
-            .filter_map(|(&id, r)| {
-                (r.open && r.callers == 0 && r.activity.elapsed() >= idle).then_some(id)
+    /// Notes that a page, a call or an event has read `spaces` from another
+    /// space. Work that nobody asked for must not call this, or two spaces that
+    /// read each other could keep each other open.
+    pub(super) fn used<'a>(&self, spaces: impl IntoIterator<Item = &'a SpaceId>) {
+        let now = Clock::now();
+        let mut registry = self.registry.lock().expect("directory registry");
+        for id in spaces {
+            if let Some(resident) = registry.slots.get_mut(id) {
+                resident.used = now;
+            }
+        }
+    }
+
+    /// The spaces whose rows an open page of another space shows. The page's
+    /// space holds a demand lease on each of them (XSPACE-58).
+    fn read_by_pages(&self) -> BTreeSet<SpaceId> {
+        // The last reference to a peer must not drop under the lock.
+        let mut peers = vec![];
+        let watchers = self.watchers.lock().unwrap();
+        let read = watchers.iter().filter(|(_, readers)| {
+            readers.iter().any(|((page, _), watcher)| {
+                watcher.rows
+                    && watcher.peer.upgrade().is_some_and(|peer| {
+                        let shows = peer.shows(page);
+                        peers.push(peer);
+                        shows
+                    })
             })
-            .collect();
+        });
+        let read = read.map(|(&source, _)| source).collect();
+        drop(watchers);
+        read
+    }
+
+    pub(super) fn sweep(&self, idle: Duration) -> HostResult<usize> {
+        let read = self.read_by_pages();
+        let ids: Vec<_> = {
+            let now = Clock::now();
+            let mut registry = self.registry.lock().expect("directory registry");
+            let slots = registry.slots.iter_mut();
+            slots
+                .filter_map(|(&id, r)| {
+                    let before = std::mem::replace(&mut r.read_by_page, read.contains(&id));
+                    // The time starts when no page reads the space any more.
+                    if before || r.read_by_page {
+                        r.used = now;
+                    }
+                    let parks = r.open && r.callers == 0 && !r.read_by_page;
+                    (parks && r.unused() >= idle).then_some(id)
+                })
+                .collect()
+        };
         self.columns.sweep();
         self.plans.sweep();
         let mut parked = 0;
@@ -2411,8 +2476,18 @@ impl Shared {
             };
             // A caller can acquire a reader lease after the candidate scan
             // and release the writer before the sweeper takes its turn.
-            if self.registry.lock().unwrap().slots[&id].callers != 1 {
-                continue;
+            let watched = turn.slot.live.as_ref().is_some_and(|l| l.watched());
+            {
+                let registry = self.registry.lock().unwrap();
+                let resident = &registry.slots[&id];
+                if resident.callers != 1 || resident.unused() < idle {
+                    continue;
+                }
+                // The last page of the space has closed since its last turn.
+                // The end of this turn starts the time.
+                if resident.subscribed && !watched && !idle.is_zero() {
+                    continue;
+                }
             }
             // A space can park with calls that have stalled. They continue at
             // its next request, or when a failed space on their way reopens.
@@ -2431,8 +2506,8 @@ impl Shared {
         let registry = self.registry.lock().expect("directory registry");
         let mut watchers = self.watchers.lock().unwrap();
         watchers.retain(|_, targets| {
-            targets.retain(|(target, _), peer| {
-                peer.strong_count() > 0 && registry.slots.contains_key(target)
+            targets.retain(|(target, _), watcher| {
+                watcher.peer.strong_count() > 0 && registry.slots.contains_key(target)
             });
             !targets.is_empty()
         });
@@ -2478,6 +2553,8 @@ impl Shared {
     ///   active locally, or known to exist in the cluster (`Here`, `Elsewhere`,
     ///   or `Parked`), return the refusal so the caller retries.
     pub(super) fn load_home(&self, id: SpaceId) -> HostResult<()> {
+        // A Home that is open answers without a turn.
+        self.used([&id]);
         if self.homes.get(id).is_none() {
             // A resident Home with no designation is a published miss.
             if self.heads.get(id).is_some() {
@@ -2709,7 +2786,7 @@ impl Shared {
         }
         slot.record = record;
         slot.live = Some(Box::new(live));
-        slot.last_activity = Instant::now();
+        slot.last_activity = Clock::now();
         slot.retry(id, digest)
     }
 

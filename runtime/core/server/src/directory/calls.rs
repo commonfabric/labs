@@ -15,7 +15,7 @@ use commonfabric_core_exec::space_instance::{Busy, PrincipalId, QueueSlot};
 use std::{
     collections::BTreeSet,
     sync::{Arc, Weak},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 /// The calls by one person from one space to another. They run in the order
@@ -224,7 +224,7 @@ impl Shared {
             if result.is_err() {
                 shared.stall_calls(route);
             }
-            turn.slot.last_activity = Instant::now();
+            turn.slot.last_activity = tokio::time::Instant::now();
             if turn
                 .slot
                 .live
@@ -284,7 +284,7 @@ impl Shared {
             live.application.writer = maker.as_ref().map(Arc::downgrade).unwrap_or_default();
             let (mut live, reply) = live.receive_call(delivery, &self.policy, admitted, charge)?;
             live.application.writer = Weak::new();
-            self.finish_sources(&mut live)?;
+            self.finish_request(&mut live)?;
             if before != live.application.changed.as_ref().map(|c| c.0) {
                 self.invalidate_from(id, Some(delivery.cause(maker.as_ref())))?;
             }

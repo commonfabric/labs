@@ -344,9 +344,15 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
 - **SERVER-30.** A space parks when it has no subscription, no queued event,
   no turn in progress, and no upgrade under a follow in progress
   ([FOLLOW-17](25-releases-and-following.md#learning-of-a-release)), and has
-  been idle for the configured time. Under memory pressure the server first
-  asks the core to drop relations nobody reads, then parks the least
-  recently used spaces that have no subscription.
+  been idle for the configured time. A space is in use while the page of
+  another space holds a demand lease on it
+  ([XSPACE-58](12-across-spaces-and-servers.md)), and whenever a page, a
+  call or an event of another space reads it. Its idle time starts at the
+  end of the last of these. Maintenance does not count as use, nor does a read
+  by a rule of another space, so spaces that read each other park as well.
+  Under memory pressure the server first asks the core to drop relations
+  nobody reads, then parks the least recently used spaces that have no
+  subscription.
 - **SERVER-31.** Parking writes the space's `next_due`: the earliest of its
   due rules, its expiries that fire rules, and its space-owned lease
   renewals (peer `RuleWatch` registrations for parked cross-space rules are
