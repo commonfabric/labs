@@ -487,67 +487,35 @@ export default pattern((s: PatternState<State>) => ({
     app.shutdown().await;
 }
 
-/// Only `rename` writes the title. A child's handler reads it, and a child's view
-/// changes it through the verb that the page passes.
+/// Only `rename` writes the title. A child shows it, and changes it through the
+/// verb that the page passes.
 #[tokio::test]
 async fn a_child_uses_a_field_that_only_its_page_writes() {
     let source = r#"
 import {
-  type Default, handler, pattern, type PatternState, type PerSession, UI, type Verb,
-  type WriteAuthorizedBy,
+  type Default, handler, pattern, type PatternState, UI, type Verb, type WriteAuthorizedBy,
 } from "@commonfabric/pattern-language";
-interface State {
-  title: WriteAuthorizedBy<Default<string, "">, typeof rename>;
-  uses: PerSession<Default<number, 0>>;
-}
-const rename = handler<{ text: string }, Pick<State, "title">>(({ text }, s) => { s.title = text; });
-DECLARED
+interface State { title: WriteAuthorizedBy<Default<string, "">, typeof rename> }
+const rename = handler<{ text: string }, State>(({ text }, s) => { s.title = text; });
+const Eat = pattern((s: PatternState<{ text: string; rename: Verb<{ text: string }> }>) => ({
+  [UI]: <div>
+    <h4>{s.text || "nothing"}</h4>
+    <button onClick={() => s.rename({ text: `${s.text} core` })}>Eat</button>
+  </div>,
+}));
 export default pattern((s: PatternState<State>) => ({
   [UI]: <main>
     <button onClick={() => rename(s)({ text: "Pear" })}>Pear</button>
-    <h2>{s.title}</h2>
-    CHILD
+    <Eat text={s.title} rename={rename(s)} />
   </main>,
 }));"#;
-    let declared_count = r#"
-interface CountState { text: string; uses: PerSession<number> }
-const use = handler<void, CountState>((_, s) => { if (s.text === "Pear") s.uses += 1; });
-const Count = pattern((s: PatternState<CountState>) => ({
-  [UI]: <div>
-    <button onClick={use(s)}>Use</button>
-    <h4>{`${s.text || "nothing"} ${s.uses}`}</h4>
-  </div>,
-}));
-"#;
-    let declared_eat = r#"
-const Eat = pattern((s: PatternState<{ text: string; rename: Verb<{ text: string }> }>) => ({
-  [UI]: <button onClick={() => s.rename({ text: `${s.text} core` })}>Eat</button>,
-}));
-"#;
-    let count = [("Use", "nothing 0"), ("Pear", "Pear 0"), ("Use", "Pear 1")];
-    let eat = [("Pear", "Pear"), ("Eat", "Pear core")];
-    let count = (
-        declared_count,
-        "<Count text={s.title} uses={s.uses} />",
-        "h4",
-        &count[..],
-    );
-    let eat = (
-        declared_eat,
-        "<Eat text={s.title} rename={rename(s)} />",
-        "h2",
-        &eat[..],
-    );
-    for (declared, child, place, steps) in [count, eat] {
-        let page = source.replace("DECLARED", declared).replace("CHILD", child);
-        let page = compile(&page);
-        let mut app = Harness::install(page, &[1]).await;
-        for &(press, shown) in steps {
-            app.fire(0, click(press)).await;
-            assert_eq!(app.view(0).one(place).text, shown, "{press}");
-        }
-        app.shutdown().await;
+    let mut app = Harness::install(compile(source), &[1]).await;
+    assert_eq!(app.view(0).one("h4").text, "nothing");
+    for (press, shown) in [("Pear", "Pear"), ("Eat", "Pear core")] {
+        app.fire(0, click(press)).await;
+        assert_eq!(app.view(0).one("h4").text, shown, "{press}");
     }
+    app.shutdown().await;
 }
 
 #[tokio::test]

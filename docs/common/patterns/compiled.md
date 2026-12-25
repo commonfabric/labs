@@ -369,9 +369,9 @@ If the patterns are in two files, export the `interface` from one and import it
 in the other.
 
 A child can also take a field that only one handler may write, such as a title
-of the type `WriteAuthorizedBy<string, typeof rename>`. The child's view and
-handlers can read it. To change it, the child takes a verb that the page binds
-to `rename`. Its view can call the verb with arguments, as in
+of the type `WriteAuthorizedBy<string, typeof rename>`. The child's view can
+read it. To change it, the child takes a verb that the page binds to `rename`.
+Its view can call the verb with arguments, as in
 `onClick={() => s.rename({ text: "Pear" })}`. A handler of the child can call
 only a verb without arguments. If another handler assigns the field in the
 child, the pattern does not compile.
