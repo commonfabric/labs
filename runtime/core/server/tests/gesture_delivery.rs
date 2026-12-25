@@ -19,6 +19,8 @@ mod bundle;
 mod gesture;
 #[path = "gesture_delivery/new_rows.rs"]
 mod new_rows;
+#[path = "gesture_delivery/shown_tab_lists.rs"]
+mod shown_tab_lists;
 #[path = "gesture_delivery/tab_lists.rs"]
 mod tab_lists;
 

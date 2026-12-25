@@ -512,9 +512,16 @@ impl Read<'_, '_> {
         let mut params = Vec::new();
         for parameter in &query.parameters {
             self.charge(1)?;
-            let value = self
-                .evaluator
-                .query_parameter(id, parameter, &mut caller, self.labels)?;
+            let lacking = self.evaluator.partial
+                && matches!(&parameter.source, ParameterSource::Input { input }
+                    if !self.evaluator.world.inputs.contains_key(input));
+            let value = if lacking {
+                let reason = Value::Reason(UnavailableReason::Error);
+                Datum::new(reason, self.labels.public())
+            } else {
+                self.evaluator
+                    .query_parameter(id, parameter, &mut caller, self.labels)?
+            };
             // Each expression that uses a failed value fails by itself, and so
             // does one that uses a wish whose offer is unavailable. Another
             // value that is refused or not there yet stops the query, and so

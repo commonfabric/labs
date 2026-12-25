@@ -2469,16 +2469,18 @@ impl BrowserCore {
             let views = &snapshot.views;
             let mut delivered = snapshot.delivered.clone();
             let empty_rooms = views::projected_rooms(&verified, &policy, &mut delivered);
+            let own = Evaluator::new(
+                &verified, &world, &session, &identity, &bindings, &authority,
+            );
             views::overlay(
-                &Evaluator::new(
-                    &verified, &world, &session, &identity, &bindings, &authority,
-                ),
+                &own,
                 &policy,
                 &request,
                 &self.session_local,
                 &mut delivered,
                 &mut self.labels,
             )?;
+            tab_lists::show(&own, &policy, &mut delivered, &mut self.labels);
             let mut sub = sub;
             if views.contains_key(&(request.view, 0)) {
                 sub.window = ViewWindow::default();
