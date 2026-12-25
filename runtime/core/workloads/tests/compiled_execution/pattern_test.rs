@@ -1236,14 +1236,14 @@ import P from "./main.tsx";
 export const shops=test("shops",t=>{
  const a=t.owner("ada");
  const p=P({});
- const bakery={name:"bakery",goods:["bread","rolls"]};
- const kiosk={name:"kiosk, small",goods:["tea"]};
  return [
   a.sends(p.open,{name:"bakery"}),
-  a.sees(p.shops,[bakery]),
+  a.sees(p.shops,[{name:"bakery",goods:["bread","rolls"]}]),
   a.sends(p.open,{name:"kiosk"}),
   a.sends(p.open,{name:"bank"}),
-  a.sees(p.shops,[bakery,kiosk,{name:"bank",goods:[]}]),
+  a.sees(p.shops,[
+   {name:"bakery",goods:["bread","rolls"]},{name:"kiosk, small",goods:["tea"]},{name:"bank",goods:[]},
+  ]),
  ];
 });"#,
         42,
