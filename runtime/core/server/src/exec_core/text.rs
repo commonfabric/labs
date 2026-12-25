@@ -271,9 +271,21 @@ pub(super) fn install(
     }
     let mut searches = Vec::new();
     let mut numbers = BTreeSet::new();
+    let mut unserved = BTreeSet::new();
     for (&hash, asset) in assets.roots() {
         let plan = asset.installed.verified().executable();
         let lineage = plan.header.lineage;
+        if demand.is_none() {
+            // Another build can have kept an index for a query for which this
+            // one keeps none, and would find it out of date.
+            let published = store.read(|s| s.published_text_sites(&lineage.0))?;
+            let scanned = plan.queries.iter();
+            let scanned = scanned.filter(|(_, query)| Site::new(plan, query, 0).is_none());
+            let indexes = scanned.filter_map(|(&id, _)| {
+                published.get(&Layout::Directory.definition(lineage, hash, id))
+            });
+            unserved.extend(indexes.copied());
+        }
         if let Some(known) = sites.get_mut(&lineage)
             && let Cow::Owned(ready) = store.read(|s| ready_sites(s, lineage, hash, known))?
         {
@@ -361,6 +373,9 @@ pub(super) fn install(
     }
     if demand.is_none() {
         store.clear_removed_root_sites(&numbers)?;
+    }
+    for id in unserved {
+        store.clear_text_site(id)?;
     }
     Ok(())
 }
