@@ -246,7 +246,7 @@ fn image(
         pending: Default::default(),
         members: None,
         sources: vec![],
-        hops: 0,
+        levels: 0,
         plan: Arc::new(plan),
     }
 }
@@ -987,6 +987,7 @@ async fn images_from_different_cuts_of_one_space_are_both_requested_again() -> H
         authority: [2; 32],
         exports: Arc::new(["name".to_owned()].into()),
         path: [home].into(),
+        open_levels: 1,
     };
     let first = image([0x99; 32], 1);
     for (second, viewer, mixed) in [
@@ -1034,6 +1035,7 @@ async fn one_viewers_loading_image_does_not_change_what_another_is_told() -> Hos
         authority: [2; 32],
         exports: Arc::new(["name".to_owned()].into()),
         path: [host.home].into(),
+        open_levels: 1,
     };
     let mut pass = Pass {
         display: true,
@@ -1324,7 +1326,28 @@ async fn a_view_tells_a_value_that_can_still_arrive_from_a_refused_one() -> Host
         ..profile("Ada", 1)
     };
     let page = crate::http::web_view(host.plan.verified().executable()).unwrap();
+    // The page may not show what only the readers of this space may read.
+    let others = Label {
+        confidentiality: vec![vec![Atom::User(did(&[9; 32]))]],
+        ..Default::default()
+    };
+    let withheld = ExportImage {
+        audience: others,
+        ..profile("Ada", 1)
+    };
+    // An input that leads to the instance can end.
+    let now = crate::lifecycle::now() / 1000;
+    let until = |time| ExportImage {
+        audience: Label {
+            confidentiality: vec![vec![Atom::Expires(time)]],
+            ..Default::default()
+        },
+        ..profile("Ada", 1)
+    };
     for (answer, expected) in [
+        (ready(withheld), "unavailable"),
+        (ready(until(now + 3600)), "Ada"),
+        (ready(until(now - 3600)), "unavailable"),
         (RemoteLookup::Pending, "syncing"),
         (RemoteLookup::Unavailable, "syncing"),
         (ready(waiting), "syncing"),
@@ -1474,7 +1497,7 @@ async fn an_export_that_needs_a_third_server_is_waited_for() -> HostResult<()> {
     let mut turn = shared.source_turn(host.home).await.unwrap();
     let mut read = |name: &str| {
         shared.read_source(&mut turn, &client.peer, &[], |source| {
-            source.exports(host.people, &[name.to_owned()].into())
+            source.exports(host.people, &[name.to_owned()].into(), 0)
         })
     };
     let names = read("names")?.flatten().unwrap();
@@ -1498,7 +1521,7 @@ async fn an_export_that_needs_a_third_server_is_waited_for() -> HostResult<()> {
 }
 
 #[tokio::test]
-async fn a_view_does_not_follow_a_path_back_to_its_own_space_or_past_the_limit() -> HostResult<()> {
+async fn a_view_does_not_follow_a_path_back_to_its_own_space() -> HostResult<()> {
     let host = Host::new(ready(profile("Ada", 1))).await?;
     let mut client = host.connect();
     committed(
@@ -1513,15 +1536,12 @@ async fn a_view_does_not_follow_a_path_back_to_its_own_space_or_past_the_limit()
         generation: 0,
         position: 1,
     };
-    let limit = crate::directory::wave::MAX_DERIVATION_HOPS;
-    for (sources, hops, expected) in [
-        (vec![home], 1, "unavailable"),
-        (vec![], limit, "unavailable"),
-        (vec![], limit - 1, "Ada"),
-    ] {
+    // The other server counts the levels, and its image takes no stack here.
+    let most = crate::directory::wave::MAX_DERIVATION_HOPS;
+    for (sources, levels, expected) in [(vec![home], 1, "unavailable"), (vec![], most, "Ada")] {
         host.peers.answer(ready(ExportImage {
             sources,
-            hops,
+            levels,
             ..profile("Ada", 1)
         }));
         let mut viewer = host.connect();
