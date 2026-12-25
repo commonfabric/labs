@@ -1,0 +1,81 @@
+{
+  "counter": {
+    "load": {
+      "bytes": 67173,
+      "rows": 312,
+      "syncs": 0,
+      "transactions": 0
+    },
+    "presses": {
+      "+ Increment": {
+        "local": false,
+        "bytes": 5818,
+        "rows": 22,
+        "syncs": 1,
+        "transactions": 1
+      },
+      "- Decrement": {
+        "local": false,
+        "bytes": 5818,
+        "rows": 22,
+        "syncs": 1,
+        "transactions": 1
+      }
+    }
+  },
+  "habit-tracker": {
+    "load": {
+      "bytes": 92256,
+      "rows": 316,
+      "syncs": 0,
+      "transactions": 0
+    },
+    "presses": {
+      "Toggle Read": {
+        "local": false,
+        "bytes": 6233,
+        "rows": 23,
+        "syncs": 1,
+        "transactions": 1
+      }
+    }
+  },
+  "topics": {
+    "load": {
+      "bytes": 131066,
+      "rows": 323,
+      "syncs": 0,
+      "transactions": 0
+    },
+    "presses": {
+      "#1 First topic*": {
+        "local": false,
+        "bytes": 8703,
+        "rows": 28,
+        "syncs": 1,
+        "transactions": 1
+      },
+      "#2 Second topic*": {
+        "local": false,
+        "bytes": 8705,
+        "rows": 28,
+        "syncs": 1,
+        "transactions": 1
+      },
+      "Words": {
+        "local": false,
+        "bytes": 6862,
+        "rows": 28,
+        "syncs": 1,
+        "transactions": 1
+      },
+      "Activity": {
+        "local": false,
+        "bytes": 6862,
+        "rows": 28,
+        "syncs": 1,
+        "transactions": 1
+      }
+    }
+  }
+}
