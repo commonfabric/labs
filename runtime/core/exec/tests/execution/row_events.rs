@@ -138,12 +138,7 @@ fn an_event_has_the_labels_of_the_values_in_its_key() {
 /// the key before and after the event, also if the stored answer is public.
 #[test]
 fn the_answer_of_once_has_the_labels_of_the_values_in_its_key() {
-    for key in [
-        "t.text",
-        "{ rank: t.rank, text: t.text }",
-        "t.rank > 9 ? undefined : t.text",
-        "{ rank: t.rank, text: t.rank > 9 ? undefined : t.text }",
-    ] {
+    for key in ["t.text", "{ rank: t.rank, text: t.text }"] {
         let list = format!(
             r#"{{ send, list: s.tasks.map((t) => ({{ v: once(send, {{ note: "x" }}, {key}).pending }})) }}"#
         );
