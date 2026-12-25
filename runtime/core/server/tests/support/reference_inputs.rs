@@ -1,4 +1,4 @@
-//! A page that leaves out inputs of a part which it chooses at run time.
+//! A page that leaves out optional inputs of its parts.
 
 use super::{
     instance_bindings::{instance, invoke_when_free, pattern},
@@ -6,15 +6,18 @@ use super::{
     *,
 };
 
-/// Applies each part that it was sent without its input, and again with it.
+/// Applies each part that it was sent without its input, and again with it. It
+/// does the same with a part that it names.
 const PAGE: &str = r#"
-import {pattern,handler,UI,type JSX,type PatternState,type PatternRef,type Default} from "@commonfabric/pattern-language";
+import {pattern,handler,UI,type JSX,type PatternState,type PatternRef,type Default,type Wish} from "@commonfabric/pattern-language";
 type Kind = PatternRef<{text?:string},{[UI]:JSX.Element}>;
 type State = {kinds:Default<{kind:Kind}[],[]>};
+const Named = pattern((s:PatternState<{text?:string}>)=>({[UI]:<p><b>named</b>{s.text ?? "unset"}</p>}));
+const Title = pattern((s:PatternState<{title?:Wish<string,"home","title">}>)=>({[UI]:<i>{s.title ?? "no title"}</i>}));
 const add = handler<{kind:Kind},State>(({kind},s)=>{s.kinds.push({kind});});
 export const Page = pattern((s:PatternState<State>)=>({
     add:add(s),
-    [UI]:<main><h1>page</h1>{s.kinds.map(row=><section><row.kind/><row.kind text="given"/></section>)}</main>
+    [UI]:<main><h1>page</h1><Named/><Named text="set"/>{s.kinds.map(row=><section><row.kind/><row.kind text="given"/></section>)}</main>
 }));
 "#;
 
@@ -31,22 +34,33 @@ export const Page = pattern((s:PatternState<State>)=>({send:send(s)}));
 "#;
 
 #[tokio::test]
-async fn a_part_chosen_at_run_time_is_shown_without_an_optional_input() {
+async fn a_part_is_shown_without_an_optional_input() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("creation.json"), r#"{"default":4}"#).unwrap();
     let server = Server::start(dir.path(), 99).await;
     let (mut owner, space) = setup(&server).await;
-    let page = pattern(&mut owner, space, PAGE, 20).await;
     let source = SENDER.replace("GIVEN", "text?:string");
-    let sender = pattern(&mut owner, space, &source, 21).await;
-    let app = instance(&mut owner, space, &page, 22, &[]).await;
-    let bound = [("page", Value::Ref(app.1))];
-    let other = instance(&mut owner, space, &sender, 23, &bound).await;
-    call(&mut owner, other, "send", 24, vec![]).await;
-
-    let (_, render) = Tab::open(&server, "Page", app, &page).await;
-    let shown = ["page", "part", "none", "given"].map(|text| times(&render, text));
-    assert_eq!(shown, [1, 2, 1, 1]);
+    let sender = pattern(&mut owner, space, &source, 20).await;
+    // The browser composes the first page. The server composes the second one,
+    // because a part of it looks something up.
+    let mut pages = vec![];
+    for (n, title) in [(30, ""), (40, "<Title/>")] {
+        let source = PAGE.replace("<h1>page</h1>", &format!("<h1>page</h1>{title}"));
+        let page = pattern(&mut owner, space, &source, n).await;
+        let app = instance(&mut owner, space, &page, n + 1, &[]).await;
+        let bound = [("page", Value::Ref(app.1))];
+        let other = instance(&mut owner, space, &sender, n + 2, &bound).await;
+        call(&mut owner, other, "send", n + 3, vec![]).await;
+        pages.push((title, app, page));
+    }
+    for (title, app, page) in pages {
+        let (_, render) = Tab::open(&server, "Page", app, &page).await;
+        let texts = ["named", "unset", "set", "part", "none", "given"];
+        let shown = texts.map(|text| times(&render, text));
+        // "unset" contains "set".
+        assert_eq!(shown, [2, 1, 2, 2, 1, 1], "{title:?}");
+        assert_eq!(times(&render, "no title"), usize::from(!title.is_empty()));
+    }
 }
 
 /// The page does not say that its parts can require a text, so a program that

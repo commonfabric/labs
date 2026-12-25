@@ -880,8 +880,14 @@ fn application(
     labels: &mut LabelDictionary,
 ) -> Option<World> {
     use commonfabric_core_exec::{
-        eval::with_presence, runtime::ArraySource, space_instance::instance_interface,
+        eval::{optional_inputs, with_presence},
+        runtime::ArraySource,
+        space_instance::instance_interface,
     };
+    for id in optional_inputs(child) {
+        let absent = || Datum::new(Value::Undefined, labels.public());
+        values.entry(id).or_insert_with(absent);
+    }
     let array_input = |id| Some(child.is_list(child.inputs.get(&id)?.ty));
     let mut arrays = BTreeMap::new();
     let mut withheld = BTreeMap::new();

@@ -449,6 +449,10 @@ impl<'a> Lower<'a, '_> {
             }
             ArgumentValue::String(s) => crate::frontend::jsx_attribute(s),
         };
+        let ty = match self.plan.types[ty.0 as usize] {
+            TypeDef::Optional { value } => value,
+            _ => ty,
+        };
         let TypeDef::Enum { cases } = &self.plan.types[ty.0 as usize] else {
             return Ok(self.literal(f, TypeDef::String, Literal::String { value: text }));
         };
@@ -534,7 +538,7 @@ impl<'a> Lower<'a, '_> {
             let message = format!(
                 "give the input `{name}` a value. A pattern reference has no default for an input."
             );
-            return Err(self.graph.error(&f.file, span, "LANG-89", &message));
+            return Err(self.graph.error(&f.file, span, "LANG-119", &message));
         }
         let mode = if p.item {
             SubPlanMode::PerRow {

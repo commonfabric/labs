@@ -55,6 +55,7 @@ fn an_optional_input_of_a_reference_takes_a_literal() {
         ("text?: string", r#"text="a""#),
         ("on?: boolean", "on"),
         (r#"tone: "calm" | "loud""#, r#"tone="loud""#),
+        (r#"tone?: "calm" | "loud""#, r#"tone="loud""#),
     ] {
         let (_, mut plan) = accepted(&page(given, given, attributes));
         assert_eq!(bound(&mut plan).len(), 1, "{given} {attributes}");

@@ -1101,13 +1101,12 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   reference's type: the attributes are checked against `Input`, and the
   host reads only what `Output` declares (LANG-109, PLAN-88). The site can
   leave out an input that `Input` declares with `?`. The applied plan then
-  uses its own default, or reads the input as `undefined`. Every other
-  input needs an attribute, also one that `Input` declares with
-  `Default`. A reference whose type includes `undefined` is narrowed
-  before it is applied (LANG-106), so an optional input that nothing
-  binds applies nothing and the host says what is shown in its place. An
-  element with children is a
-  compile error, because a view value is not an input (LANG-52): a host
+  reads the input as `undefined`. Every other input needs an attribute,
+  also one that `Input` declares with `Default`. A reference whose type
+  includes `undefined` is narrowed before it is applied (LANG-106), so an
+  optional input that nothing binds applies nothing and the host says what
+  is shown in its place. An element with children is a compile error,
+  because a view value is not an input (LANG-52): a host
   hands content over as a value, a reference, a verb reference
   (LANG-111), or another pattern reference. When the site first applies a
   plan, the core checks that plan against the site's interface

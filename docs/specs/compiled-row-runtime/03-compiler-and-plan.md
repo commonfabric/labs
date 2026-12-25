@@ -366,8 +366,9 @@ struct Plan {
   A site is applied per row of a query, or once, where its owner is the
   instance. It states where it reads the reference: an input, a field of
   the instance's state, or a field of the row. The verifier rejects a
-  site whose reference is computed, and one that supplies an input or
-  reads an export its interface does not state.
+  site whose reference is computed, one that supplies an input or reads an
+  export its interface does not state, and one that leaves out an input
+  that its interface does not declare with `?`.
 
 #### Queries
 
