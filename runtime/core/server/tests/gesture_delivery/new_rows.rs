@@ -548,3 +548,65 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
     assert_eq!(app.view(0).one("p").text, "both");
     app.shutdown().await;
 }
+
+/// Measures presses beside open tabs that name rows of a long list. It is not a
+/// check: it prints times. The times include the work of the pages, which run
+/// in this process.
+#[tokio::test]
+async fn measure_tabs_that_name_rows() {
+    println!("| rows | tabs | rows that each tab names | other press, median ms | slowest ms |");
+    println!("| ---: | ---: | ---: | ---: | ---: |");
+    for rows in [100, 10_000] {
+        for tabs in [1, 10, 50] {
+            let source = r#"
+import { type Default, handler, pattern, type PatternState, type PerSession, UI } from "@commonfabric/pattern-language";
+interface Task { title: string }
+interface Pick { task?: Task }
+interface State {
+  tasks: Default<Task[], []>;
+  presses: Default<number, 0>;
+  picked: PerSession<Default<Pick[], []>>;
+}
+const fill = handler<void, State>((_, s) => {
+  for (let n = 0; n < 100; n += 1) s.tasks.push({ title: `t${n}` });
+});
+const pick = handler<{ count: number }, State>(({ count }, s) => {
+  s.picked = s.tasks.slice(0, count).map((task) => ({ task }));
+});
+const press = handler<void, State>((_, s) => { s.presses += 1; });
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <button onClick={fill(s)}>Fill</button><button onClick={press(s)}>Press</button>
+  <button onClick={() => pick(s)({ count: 1 })}>One</button>
+  <button onClick={() => pick(s)({ count: 100 })}>Hundred</button>
+  <button onClick={() => pick(s)({ count: 1000 })}>Thousand</button>
+  <i>{s.picked.length}</i><p>{s.presses}</p>
+</main> }));"#;
+            let signers: Vec<u8> = (1..=tabs).collect();
+            let mut app = Harness::everyone_writes(compile(source), &signers).await;
+            for _ in 0..rows / 100 {
+                app.fire(0, click("Fill")).await;
+            }
+            for (named, button) in [(0, ""), (1, "One"), (100, "Hundred"), (1000, "Thousand")] {
+                if named > rows {
+                    continue;
+                }
+                for tab in (0..signers.len()).filter(|_| named > 0) {
+                    app.fire(tab, click(button)).await;
+                    assert_eq!(app.view(tab).one("i").text, named.to_string());
+                }
+                let mut times = vec![];
+                for _ in 0..20 {
+                    let began = std::time::Instant::now();
+                    app.fire(0, click("Press")).await;
+                    times.push(began.elapsed().as_secs_f64() * 1000.0);
+                }
+                times.sort_by(f64::total_cmp);
+                println!(
+                    "| {rows} | {tabs} | {named} | {:.1} | {:.1} |",
+                    times[10], times[19]
+                );
+            }
+            app.shutdown().await;
+        }
+    }
+}
