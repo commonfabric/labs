@@ -1848,6 +1848,7 @@ impl Live {
             &mut argument,
             &mut edges,
             &mut external,
+            false,
         )
         .ok_or(ReasonClass::Invalid)?;
         let reader = p.plan.verified();
@@ -2789,7 +2790,7 @@ impl Execution<'_> {
             }
             for ((row, field), value) in &mut values {
                 let ty = plan.relations[&row.relation].fields[field].ty.ty;
-                super::inputs::instance_arguments(plan, ty, value, &mut kept, &mut external)
+                super::inputs::instance_arguments(plan, ty, value, &mut kept, &mut external, true)
                     .ok_or(ReasonClass::Invalid)?;
             }
             kept.retain(|&(_, interface)| {
@@ -2819,6 +2820,7 @@ impl Execution<'_> {
                 &mut argument,
                 &mut edges,
                 &mut external,
+                false,
             )
             .ok_or(ReasonClass::Invalid)?;
             if installed.branch.is_none()
