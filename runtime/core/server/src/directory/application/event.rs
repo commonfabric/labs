@@ -53,6 +53,11 @@ use super::{
     layout,
 };
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
+
+/// The most instances of one press that only its tab names and whose fields the
+/// handler can read. A read of any other one is refused.
+const MAX_KEPT: usize = 64;
+
 pub(super) mod calls;
 mod issues;
 pub(super) use issues::Settled;
@@ -1882,6 +1887,7 @@ impl Live {
             &mut argument,
             &mut edges,
             &mut external,
+            false,
         )
         .ok_or(ReasonClass::Invalid)?;
         let reader = p.plan.verified();
@@ -2835,7 +2841,7 @@ impl Execution<'_> {
             });
             for (relation, field, value) in fields.chain(listed) {
                 let ty = plan.relations[&relation].fields[&field].ty.ty;
-                super::inputs::instance_arguments(plan, ty, value, &mut kept, &mut external)
+                super::inputs::instance_arguments(plan, ty, value, &mut kept, &mut external, true)
                     .ok_or(ReasonClass::Invalid)?;
             }
             kept.retain(|&(_, interface)| {
@@ -2847,6 +2853,7 @@ impl Execution<'_> {
                         interface,
                     )
             });
+            kept = kept.into_iter().take(MAX_KEPT).collect();
             client::tab_lists::state_lists(&mut world, &values.lists, &caller, &supplied);
         }
         let mut supplied = None;
@@ -2865,6 +2872,7 @@ impl Execution<'_> {
                 &mut argument,
                 &mut edges,
                 &mut external,
+                false,
             )
             .ok_or(ReasonClass::Invalid)?;
             if installed.branch.is_none()
@@ -2940,9 +2948,14 @@ impl Execution<'_> {
                     // cannot read, or call it. Only a read of its fields is
                     // refused then, and the receipt names no position of it.
                     let before = kept.contains(&(id, interface)).then(|| {
-                        let missing = self.application.remote.borrow().missing.clone();
-                        let observed = self.application.observed.borrow().clone();
-                        (host.world.clone(), observed, missing)
+                        let worker = &self.application;
+                        (
+                            host.world.clone(),
+                            worker.observed.borrow().clone(),
+                            worker.remote.borrow().missing.clone(),
+                            worker.busy_sources.borrow().clone(),
+                            worker.blocked.borrow().clone(),
+                        )
                     });
                     // A page names an instance of another space by the handle
                     // that this space stored for it.
@@ -2953,7 +2966,9 @@ impl Execution<'_> {
                     {
                         // A handler cannot read the fields of an instance on
                         // another server.
-                        if before.is_none() {
+                        if before.is_some() {
+                            host.world.withheld.instance(id, target.space);
+                        } else {
                             let edge = (id, interface);
                             live.project_argument(
                                 &directory,
@@ -2985,13 +3000,31 @@ impl Execution<'_> {
                         .filter(|_| target.is_some() || wished || labels.is_public(&audience))
                         .ok_or(ReasonClass::NotFound)
                         .and_then(|projected| projected.map_err(|_| ReasonClass::Invalid));
-                    if let Err(class) = projected {
-                        if let Some((world, observed, missing)) = before {
+                    if let Some((world, observed, missing, busy, blocked)) = before {
+                        // A space that could not be read keeps only a handler
+                        // waiting that reads the instance.
+                        let worker = &self.application;
+                        let closed = (worker.busy_sources.borrow())
+                            .difference(&busy)
+                            .next()
+                            .copied();
+                        let source = target
+                            .map(|target| target.space)
+                            .filter(|_| live.absence(target) == UnavailableReason::Syncing)
+                            .or(closed);
+                        if projected.is_err() || closed.is_some() {
                             host.world = world;
-                            self.application.observed.replace(observed);
-                            self.application.remote.borrow_mut().missing = missing;
-                            continue;
+                            worker.observed.replace(observed);
+                            worker.remote.borrow_mut().missing = missing;
+                            worker.busy_sources.replace(busy);
+                            worker.blocked.replace(blocked);
+                            if let Some(space) = source {
+                                host.world.withheld.instance(id, space);
+                            }
                         }
+                        continue;
+                    }
+                    if let Err(class) = projected {
                         // Only a handler that reads what a lookup found needs it
                         // (LANG-114). One that is away for now still ends the event.
                         let reason = live.absence(target);

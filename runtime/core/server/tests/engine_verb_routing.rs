@@ -2946,6 +2946,8 @@ fn labeled_shelves() -> String {
         (
             "const tellFirst =",
             r#"const look = handler<void, Pick<Board, "open" | "marks">>((_, s) => {
+  // It can read the instance, and does so only after many presses.
+  if (s.marks.length > 99 && s.open !== undefined) s.marks.push({ mark: s.open.label });
   s.marks.push({ mark: s.open === undefined ? "None" : "Open" });
 });
 const forget = handler<void, Pick<Board, "shelf" | "shelves">>((_, s) => {
@@ -3004,6 +3006,51 @@ async fn a_button_reads_the_instance_that_its_page_holds() {
     let marks = stored(shelves.dir.path(), &shelves.lock, "mark");
     let text = commonfabric_core_store::schema::Value::text(&"Empty".into());
     assert_eq!(marks, [text.clone(), text]);
+}
+
+/// A tab can also keep a verb that it was given.
+#[tokio::test]
+async fn a_button_acts_beside_a_verb_that_its_page_keeps() {
+    use commonfabric_core_exec::Reference;
+    use commonfabric_core_ir::identity::Id;
+    let mut source = labeled_shelves();
+    for (from, to) in [
+        (
+            "  presses: PerSession<Default<number, 0>>;",
+            "  act?: PerSession<Verb<{ by: number }>>;\n  presses: PerSession<Default<number, 0>>;",
+        ),
+        (
+            "const forget =",
+            r#"const acts = handler<void, Pick<Board, "act" | "marks">>((_, s) => {
+  s.marks.push({ mark: s.act === undefined ? "None" : "Act" });
+});
+const forget ="#,
+        ),
+        (
+            "<button onClick={look(s)}>Look</button>",
+            "<button onClick={look(s)}>Look</button><button onClick={acts(s)}>Act</button>",
+        ),
+    ] {
+        assert_eq!(source.matches(from).count(), 1, "{from}");
+        source = source.replace(from, to);
+    }
+    let shelves = Shelves::new(&source).await;
+    let (addr, stop, task) = installed::serve(shelves.dir.path()).await;
+    let mut page = shelves.page(addr, 1).await;
+    let mut press = shelves.press(&page, "entry#acts", 1);
+    // The server accepts only an identifier that it sent to the page.
+    let act = Value::Reference(Reference::Handle(Id::from_bytes(shelves.shelf)));
+    shelves.with_session(&mut press, 1, "act", act);
+    let outcome = settle(&mut page, &press).await;
+    drop(page);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    let marks = stored(shelves.dir.path(), &shelves.lock, "mark");
+    assert_eq!(
+        marks,
+        [commonfabric_core_store::schema::Value::text(&"Act".into())]
+    );
 }
 
 /// Only a read of the instance is refused, with the same answer whether the
@@ -3076,6 +3123,7 @@ async fn a_button_does_not_read_an_instance_that_is_closed_to_the_person() {
             press_with_open(&shelves, &mut page, ("entry#look", 1), 2, shelves.shelf).await;
         let closed =
             press_with_open(&shelves, &mut page, ("entry#tellOpen", 2), 2, shelves.shelf).await;
+        // The page never had this identifier.
         let unknown = press_with_open(&shelves, &mut page, ("entry#tellOpen", 3), 2, [9; 32]).await;
         drop(page);
         stop.send(()).unwrap();

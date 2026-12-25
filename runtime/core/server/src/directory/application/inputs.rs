@@ -1334,18 +1334,20 @@ fn validate_target(
 }
 
 /// Replaces qualified wire addresses with their storage handles. Only
-/// declared instance slots can introduce a handle into a verb.
+/// declared instance slots can introduce a handle into a verb. A value of the
+/// tab (`kept`) can also hold a handle of another kind, which stays as it is.
 pub(super) fn instance_arguments(
     plan: &ExecutablePlan,
     ty: TypeId,
     value: &mut commonfabric_core_exec::Datum,
     edges: &mut BTreeSet<(Id, InterfaceId)>,
     external: &mut BTreeMap<Id, commonfabric_core_store::instances::ExternalInstance>,
+    kept: bool,
 ) -> Option<()> {
     use commonfabric_core_exec::{Reference, Value as V};
     let field = &plan.types[ty.0 as usize];
     let mut child = |ty, item: &mut commonfabric_core_exec::Datum| {
-        instance_arguments(plan, ty, item, edges, external)
+        instance_arguments(plan, ty, item, edges, external, kept)
     };
     match std::rc::Rc::make_mut(&mut value.value) {
         V::Reference(r @ (Reference::Handle(_) | Reference::ExternalInstance(_))) => {
@@ -1353,7 +1355,7 @@ pub(super) fn instance_arguments(
                 kind: RefKind::Instance { interface },
             } = field
             else {
-                return None;
+                return (kept && matches!(r, Reference::Handle(_))).then_some(());
             };
             let id = match r {
                 Reference::Handle(id) => *id,

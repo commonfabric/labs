@@ -23,7 +23,7 @@ pub(in crate::directory) type ForeignReads =
     BTreeMap<(Space, Space, Id, PlanHash, InterfaceId), Foreign>;
 
 /// A provider that could be read itself, but not the spaces behind it.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(in crate::directory) struct Blocked {
     /// Every space the provider asked for, also through another one.
     pub asked: std::collections::BTreeSet<Space>,
@@ -2186,7 +2186,7 @@ impl Live {
         Some(expires)
     }
 
-    /// Why an instance that a view could not project has no values.
+    /// Why an instance that could not be projected has no values.
     pub(super) fn absence(
         &self,
         external: Option<commonfabric_core_store::instances::ExternalInstance>,
