@@ -2583,6 +2583,20 @@ impl<'a> Lower<'a, '_> {
         Ok(result)
     }
 
+    /// Puts the elements of a list one after the other, as a page shows them.
+    pub(super) fn run_together(&mut self, f: &mut Frame, list: Value, item: &Ty) -> Result<Value> {
+        self.graph.budget.charge(&f.file, 64)?;
+        let string = self.ty(TypeDef::String);
+        let strings = self.map_values(f, list, string, |this, inner, v| match item {
+            Ty::Array(child, _) => this.run_together(inner, v, child),
+            _ => this.stringify(inner, v),
+        })?;
+        let value = "".into();
+        let between = self.literal(f, TypeDef::String, Literal::String { value });
+        let values = vec![strings, between];
+        Ok(self.library(f, Op::ArrayJoin, TypeDef::String, values))
+    }
+
     // Nested arrays and entry pairs use commas regardless of the outer
     // separator. A row contributes the object string without exposing its ID.
     fn join_item(&mut self, f: &mut Frame, item: Value, ty: &Ty) -> Result<Value> {

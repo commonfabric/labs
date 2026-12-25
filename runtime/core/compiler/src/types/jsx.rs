@@ -27,18 +27,23 @@ impl<'a> Checker<'a, '_> {
                     if let Some(message) = unshown(&value, inner, x) {
                         return Err(self.error(x.span(), message));
                     }
-                    if matches!(value, T::Principal) {
+                    if matches!(inner, T::Principal) {
                         return Err(self.error(x.span(), "use cf-principal to display a principal"));
                     }
-                    if let T::Array(item, _) = &value
-                        && item.admits_null()
-                        && item.present().printable()
-                    {
-                        return Err(self.error(
-                            x.span(),
-                            "A view cannot show a list that holds `null`. Write what to show \
-                             for `null`, as in xs.map((x) => x === null ? \"\" : x)",
-                        ));
+                    let gap = match &value {
+                        T::Array(item, _) if item.present().printable() => match &**item {
+                            item if item.admits_null() => Some(("null", "x === null ? \"\" : x")),
+                            T::Optional(_) => Some(("undefined", "x ?? \"\"")),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some((gap, shown)) = gap {
+                        let message = format!(
+                            "A view cannot show a list that holds `{gap}`. Write what to show \
+                             for `{gap}`, as in xs.map((x) => {shown})"
+                        );
+                        return Err(self.error(x.span(), &message));
                     }
                 }
                 JSXChild::Spread(x) => {
@@ -756,6 +761,10 @@ fn unshown(value: &Ty, item: &Ty, child: &Expression) -> Option<&'static str> {
         if call.callee.as_member_expression().and_then(|m| m.static_property_name())
             == Some("map"));
     match item {
+        Ty::Union(cases) if cases.iter().any(|case| matches!(case, Ty::Array(..))) => Some(
+            "A page cannot show a value that is a list or something else. Use `null` for \
+             nothing, as in `{open ? tags : null}`",
+        ),
         Ty::Row(..) | Ty::Ref(_) | Ty::Record(_) | Ty::Union(_) if !item.printable() => {
             Some(if listed {
                 "A page cannot show a record. Write what to show of each one, as in \
@@ -770,6 +779,19 @@ fn unshown(value: &Ty, item: &Ty, child: &Expression) -> Option<&'static str> {
         Ty::Map(..) | Ty::Set(_) => Some(
             "A page cannot show a `Map` or a `Set`. Make a list of its entries, as in \
              `[...tags].map((tag) => <li>{tag}</li>)`",
+        ),
+        Ty::Blob
+        | Ty::Bytes
+        | Ty::Vector(_)
+        | Ty::Regex(_)
+        | Ty::Match(_)
+        | Ty::Headers(_)
+        | Ty::Tuple(_)
+        | Ty::Function(..)
+        | Ty::Verb(_)
+        | Ty::Handler(..)
+        | Ty::Pattern(..) => Some(
+            "A page cannot show this value. Write a text, a number or an element that shows it",
         ),
         _ => None,
     }

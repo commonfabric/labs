@@ -1485,7 +1485,8 @@ impl<'a> Lower<'a, '_> {
                             nodes.push(output);
                             continue;
                         }
-                        if self.graph.checked(&f.file, inner.span())?.placed()
+                        let shown = self.graph.checked(&f.file, inner.span())?.clone();
+                        if shown.placed()
                             || self.regions.contains_key(&site)
                             || self.lists.contains_key(&site)
                         {
@@ -1495,6 +1496,10 @@ impl<'a> Lower<'a, '_> {
                         let mut v = self.expr(f, e)?;
                         if self.admits_null(v.ty) {
                             v = self.absent_if_null(f, v)?;
+                        }
+                        if let Ty::Array(item, _) = shown.present() {
+                            v = self
+                                .map_optional(f, v, |this, f, v| this.run_together(f, v, &item))?;
                         }
                         p.nodes += 1;
                         nodes.push(TemplateNode::Hole {
