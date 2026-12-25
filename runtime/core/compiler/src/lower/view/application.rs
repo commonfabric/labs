@@ -590,11 +590,17 @@ impl<'a> Lower<'a, '_> {
                     .get_mut(&handler)
                     .ok_or_else(|| f.fail("missing child handler"))?;
                 h.bound = true;
+                let (parameters, result) = (vec![h.argument_row_type], h.result);
                 let state = h
                     .state
                     .iter()
                     .map(|(&id, &input)| (id, Capture::Input { input }))
                     .collect();
+                // The verb can ask for less than the child gives it.
+                let signature = self.ty(TypeDef::Signature { parameters, result });
+                self.ty(TypeDef::Reference {
+                    kind: RefKind::Verb { signature },
+                });
                 bindings.insert(input, Capture::Verb { handler, state });
                 continue;
             }
