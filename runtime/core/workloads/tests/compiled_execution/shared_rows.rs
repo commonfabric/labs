@@ -46,6 +46,9 @@ const HEAD: &str = r#"
         list.push(value);
         return list.length;
     }
+    function place(items: readonly Item[], item: Item): number {
+        return items.indexOf(item) + 1;
+    }
     type State = {
         items: Item[]; marks: Mark[]; parts: Part[]; groups: Item[]; open: boolean;
         config: { sizes: number[] };
@@ -59,12 +62,12 @@ const NAMED: &str = "const named = s.marks.map(m => ({
 
 const USE: &str = "(named.find(m => m.id === r.group)?.amount ?? 0)";
 
-struct List {
-    app: Survey,
-    query: QueryId,
+pub(super) struct List {
+    pub(super) app: Survey,
+    pub(super) query: QueryId,
 }
 
-fn board(body: &str, ui: &str, view: &str) -> List {
+pub(super) fn board(body: &str, ui: &str, view: &str) -> List {
     let app = Survey::source(&format!(
         "{HEAD}
         export const Board = pattern((s: PatternState<State>) => {{
@@ -113,7 +116,7 @@ impl List {
         }
     }
 
-    fn fuel(&mut self) -> u64 {
+    pub(super) fn fuel(&mut self) -> u64 {
         let mut counts = EvalCounters::default();
         self.app.query_output(self.query, &mut counts);
         counts.fuel_used
@@ -148,7 +151,7 @@ impl List {
     }
 
     /// Compares each row's value and label with the reference interpreter's.
-    fn assert_matches_reference(&mut self) {
+    pub(super) fn assert_matches_reference(&mut self) {
         let expected = self.reference().result.unwrap();
         let reference::Value::Array(expected) = &*expected.value else {
             panic!("{expected:?}")

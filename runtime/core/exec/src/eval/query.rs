@@ -5,7 +5,7 @@ use crate::try_map;
 use std::collections::BTreeMap;
 use std::{cmp::Ordering, rc::Rc};
 
-use crate::runtime::{ExecutionOrigin, Limit, QueryCursor, QueryInputs, QueryOrder};
+use crate::runtime::{ExecutionOrigin, Limit, Positions, QueryCursor, QueryInputs, QueryOrder};
 use commonfabric_core_ir::{
     identity::{Cause, Derivation, Id, SpaceIdentity, mint},
     plan::*,
@@ -202,6 +202,7 @@ pub(super) fn evaluate(
         omitted_fuel: 0,
         row_bytes: 0,
         unavailable: Vec::new(),
+        positions: Default::default(),
     };
     let result = read.query(query, arguments);
     // VIEW-8 includes the first refusal and its observation. Check headroom
@@ -316,6 +317,7 @@ impl Evaluator<'_> {
             omitted_fuel: 0,
             row_bytes: 0,
             unavailable: Vec::new(),
+            positions: Default::default(),
         };
         let (params, _) = read.parameters(id, query, arguments).ok()?;
         read.window_prefix(id, &params)
@@ -354,6 +356,8 @@ struct Read<'a, 'b> {
     omitted_fuel: u64,
     row_bytes: usize,
     unavailable: Vec<Unavailable>,
+    /// The lists that the functions of this evaluation search for a row.
+    positions: Positions,
 }
 
 /// The state of a read before a shortcut that may be abandoned.
@@ -2615,6 +2619,7 @@ impl Read<'_, '_> {
         mut inputs: QueryInputs,
     ) -> Result<(Datum, Option<FunctionId>), Refusal> {
         inputs.trace_reads = self.counts.observations.is_some();
+        inputs.positions = Some(self.positions.clone());
         let mut scoped;
         let evaluator = if self.unavailable.is_empty() {
             if self.evaluator.world.reasons.is_empty() {
@@ -3447,6 +3452,7 @@ impl Evaluator<'_> {
             omitted_fuel: 0,
             row_bytes: 0,
             unavailable: Vec::new(),
+            positions: Default::default(),
         }
     }
 

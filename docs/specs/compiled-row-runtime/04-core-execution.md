@@ -562,7 +562,8 @@ boundary.
   it draws the same values.
 - **CORE-67.** The executor produces the same record of observations as the
   reference interpreter for every function run: result, labels, staged
-  effects, fault code, and fuel.
+  effects, fault code, and fuel. The fuel can be less where the run shares
+  work with other runs of the same query (CORE-68).
 - **CORE-68.** A fused pipeline, a pushed-down predicate, a shared operator,
   and a static label derivation are optimizations. Each is admitted with an
   argument that the rows, the labels, the refusals, and the per-row faults
@@ -570,6 +571,11 @@ boundary.
   Counts of work belong to the executor's plan and are not compared with the
   reference. They are held to
   [Targets and measurement](01-targets-and-measurement.md#counts-of-work).
+  The functions of one query evaluation share the positions of the rows in a
+  list that they search, such as with `indexOf`, `includes` or `findIndex`. The
+  evaluation is charged once for each element of the list, and then for each
+  search a number of units that grows with the logarithm of its length. The
+  reference interpreter compares every element in every search.
 
 ### Fuel
 
