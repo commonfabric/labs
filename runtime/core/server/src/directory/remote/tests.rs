@@ -889,8 +889,9 @@ async fn t_store_34_a_large_event_waits_for_the_log_without_the_turn() -> HostRe
     let mut admission = Admission::default();
     admission.aside = Some(Default::default());
     late.peer.await_repeat(&admission, host.home, &[4; 32]);
-    host.send(&late, host.sign(&"b".repeat(40_000), 5))
-        .await??;
+    let repeated = host.send(&late, host.sign(&"b".repeat(40_000), 5));
+    let repeated = tokio::time::timeout(Duration::from_secs(10), repeated).await;
+    repeated.expect("an event waited behind one that its sender repeats")??;
     let (event, outcome) = late.outcome().await;
     assert_eq!(event, [5; 32]);
     assert!(matches!(outcome, Outcome::Busy { .. }), "{outcome:?}");
@@ -977,6 +978,34 @@ async fn an_event_past_those_that_wait_keeps_its_place() -> HostResult<()> {
     assert!(matches!(tenth, Outcome::Busy { .. }), "{tenth:?}");
     for id in [9, 10] {
         committed(host.settle(&mut writer, host.sign("late", id)).await?);
+    }
+    Ok(())
+}
+
+/// An event that finds no room keeps the later ones behind it, also those that
+/// would have room.
+#[tokio::test]
+async fn a_smaller_event_does_not_pass_one_that_has_no_room() -> HostResult<()> {
+    let mut host = Host::new(RemoteLookup::Pending).await?;
+    let mut writer = host.connect();
+    let peer = Arc::get_mut(&mut writer.peer).unwrap();
+    peer.limits.max_queue_bytes = 20_000;
+    let first = host.send(&writer, host.remote("addProfile", 1));
+    host.requests.recv().await.unwrap();
+    let texts = [(2, "a".repeat(19_000)), (3, "small".to_owned())];
+    for (id, text) in &texts {
+        let outcome = host.settle(&mut writer, host.sign(text, *id)).await?;
+        assert!(matches!(outcome, Outcome::Busy { .. }), "{outcome:?}");
+    }
+
+    host.peers.answer(ready(profile("Ada", 1)));
+    let (settled, outcome) = writer.outcome().await;
+    assert_eq!(settled, [1; 32]);
+    let position = committed(outcome);
+    first.await??;
+    for (id, text) in &texts {
+        let outcome = host.settle(&mut writer, host.sign(text, *id)).await?;
+        assert_eq!(committed(outcome), position + u64::from(*id) - 1);
     }
     Ok(())
 }

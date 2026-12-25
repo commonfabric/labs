@@ -32,7 +32,8 @@ struct Connection {
 /// What to call when a checkpoint has ended, with whether it left almost nothing
 /// of the log. `None` from then on. Only the job owns it, so a job that ends in a
 /// panic drops the callbacks.
-type Waiting = Mutex<Option<Vec<Box<dyn FnOnce(bool) + Send>>>>;
+type Waiting = Mutex<Option<Vec<Ended>>>;
+type Ended = Box<dyn FnOnce(bool) + Send>;
 
 struct Job {
     connection: Box<Connection>,
@@ -172,30 +173,57 @@ impl Checkpointer {
 
     /// Coalesces requests while the connection is queued or in use.
     pub(super) fn passive(&self) {
-        if self.take_back().is_err() {
-            return;
+        if self.take_back().is_ok() {
+            self.start_passive(vec![]);
         }
+    }
+
+    /// Starts a passive checkpoint that calls `waiting` when it has ended.
+    /// Returns them if it cannot start.
+    fn start_passive(&self, waiting: Vec<Ended>) -> Vec<Ended> {
         let mut state = self.state.borrow_mut();
         if matches!(&*state, State::Ready(connection)
             if connection.error.as_ref().is_some_and(is_disk_failure))
         {
-            return;
+            return waiting;
         }
         let (reply, receiver) = mpsc::sync_channel(1);
-        let waiting = Arc::new(Mutex::new(Some(vec![])));
+        let waiting = Arc::new(Mutex::new(Some(waiting)));
         let running = State::Running(receiver, Arc::downgrade(&waiting));
         let State::Ready(connection) = std::mem::replace(&mut *state, running) else {
             unreachable!()
         };
         // A disconnected pool drops the reply sender, so the next barrier
         // reports CheckpointClosed without failing an already durable commit.
-        let _ = self.queue.send(Job {
+        let sent = self.queue.send(Job {
             connection,
             reply,
             waiting,
             #[cfg(feature = "test-support")]
             hold: self.hold.clone(),
         });
+        let Err(mpsc::SendError(job)) = sent else {
+            return vec![];
+        };
+        let waiting = job.waiting.lock().expect("checkpoint waiters").take();
+        waiting.unwrap_or_default()
+    }
+
+    /// Calls `ended` with `false` when the running passive checkpoint has ended.
+    /// Returns it if that has happened already.
+    fn join_passive(&self, ended: Ended) -> Option<Ended> {
+        let waiting = match &*self.state.borrow() {
+            State::Running(_, waiting) => waiting.upgrade(),
+            State::Ready(_) => None,
+        };
+        let Some(waiting) = waiting else {
+            return Some(ended);
+        };
+        match &mut *waiting.lock().expect("checkpoint waiters") {
+            Some(waiting) => waiting.push(Box::new(move |_| ended(false))),
+            None => return Some(ended),
+        }
+        None
     }
 
     /// Requests a passive checkpoint, or uses the one that is queued or
@@ -204,19 +232,14 @@ impl Checkpointer {
     /// count the commits since it started, so `ended` then gets `false`. Drops
     /// `ended` if the checkpoint panics.
     pub(super) fn passive_then(&self, ended: impl FnOnce(bool) + Send + 'static) {
-        let joined = self.take_back().is_err();
-        self.passive();
-        let waiting = match &*self.state.borrow() {
-            State::Running(_, waiting) => waiting.upgrade(),
-            State::Ready(_) => None,
+        let ended: Ended = Box::new(ended);
+        let left = match self.take_back() {
+            Ok(()) => self.start_passive(vec![ended]),
+            Err(_) => self.join_passive(ended).into_iter().collect(),
         };
-        if let Some(waiting) = waiting
-            && let Some(waiting) = &mut *waiting.lock().expect("checkpoint waiters")
-        {
-            waiting.push(Box::new(move |copied| ended(copied && !joined)));
-            return;
+        for ended in left {
+            ended(false);
         }
-        ended(false);
     }
 
     #[cfg(feature = "test-support")]

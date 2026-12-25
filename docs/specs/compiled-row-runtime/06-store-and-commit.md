@@ -746,9 +746,13 @@ A _position_ is a point in a space's order of commits.
   [XSPACE-66](12-across-spaces-and-servers.md) sets for events that wait. The
   event waits until a copy has left almost nothing, and for three copies at
   most: one that was already running, one of the rest, and one of what others
-  wrote meanwhile. Then it copies what is left in its turn. Until the copy of a
-  full log has ended, the space's maintenance waits too: merges of the text
-  index would take the room from the small events. The log never has more than
+  wrote meanwhile. Then it copies what is left in its turn. If a read keeps it
+  from emptying the log for as long as a commit waits for reads, the event starts
+  with the log as it is. While a copy runs, the space's maintenance waits too if
+  the log is full, because merges of the text index would take the room from the
+  small events, or if few reserved admissions are left, because a reservation
+  waits for the copy. The size of an event is what it takes in the queue: its
+  arguments and evidence, and 512 bytes. The log never has more than
   36,864 pages, because the largest commit of STORE-83 adds 12,288. This holds
   for the events in a space's queue. Rules, merges and events on a branch have
   room up to the first number.

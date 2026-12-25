@@ -347,12 +347,13 @@ impl Worker {
         if store.is_copying_log() && (self.low_ingress() || store.log_is_full()?) {
             return Err(commonfabric_core_store::binding::Error::CheckpointBusy.into());
         }
-        core.maintain_text_indexes()?;
+        // A merge can start a copy, so the reservation goes first.
         if self.low_ingress() {
             self.admission = Some(core.reserve_application(admission_config())?);
             #[cfg(feature = "measure")]
             super::measurement::record(super::measurement::Observation::IngressReplenished);
         }
+        core.maintain_text_indexes()?;
         if let Some(journal) = &mut self.journal
             && journal.needs_maintenance()
         {

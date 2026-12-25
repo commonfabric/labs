@@ -208,7 +208,9 @@ struct Repeat {
 
 impl Repeat {
     /// Bounds the wait for a client that does not send the event again.
-    const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+    /// A test sends the event again at its own pace.
+    const WAIT: std::time::Duration =
+        std::time::Duration::from_secs(if cfg!(test) { 60 } else { 5 });
 }
 
 #[derive(Default)]
@@ -1467,8 +1469,10 @@ impl Pending {
     const MAX_ASIDE: usize = 64;
 
     /// Holds `item` behind the event its session waits for, without its
-    /// permit, so that the space can be sealed. Returns it if no room is left.
-    fn hold(&mut self, mut item: Waiting) -> Option<Waiting> {
+    /// permit, so that the space can be sealed. Returns it to be answered
+    /// `busy` if no room is left. The session's later events are then returned
+    /// too, until it sends this one again (SERVER-21).
+    fn hold(&mut self, space: SpaceId, mut item: Waiting) -> Option<Waiting> {
         let session = self.aside.get(&item.peer.id).map_or(0, |held| held.len());
         if session >= Self::MAX_ASIDE_PER_SESSION
             || self.aside.values().map(|held| held.len()).sum::<usize>() >= Self::MAX_ASIDE
@@ -1479,6 +1483,12 @@ impl Pending {
                     .max_queue_bytes
                     .saturating_sub(self.aside_bytes)
         {
+            let event = &item.event().client_event_id;
+            item.peer.await_repeat_at(space, event, item.order);
+            return Some(item);
+        }
+        let event = &item.event().client_event_id;
+        if item.peer.awaits_repeat(space, event, item.order) {
             return Some(item);
         }
         item.permit = None;
@@ -1526,14 +1536,6 @@ impl Waiting {
     fn defer(self) {
         self.peer.defer(&self.request);
         let _ = self.done.send(Ok(()));
-    }
-
-    /// Answers `busy` because too many events wait already. The session's later
-    /// events then wait until it sends this one again (SERVER-21).
-    fn overflow(self, space: SpaceId) {
-        let event = &self.event().client_event_id;
-        self.peer.await_repeat_at(space, event, self.order);
-        self.defer();
     }
 
     /// Ends the event without settling it, so its sender can repeat it.
@@ -1719,8 +1721,8 @@ impl Shared {
                 log_waits: 0,
             };
             if lane.aside.contains_key(&item.peer.id) {
-                if let Some(item) = lane.hold(item) {
-                    item.overflow(id);
+                if let Some(item) = lane.hold(id, item) {
+                    item.defer();
                 }
             } else {
                 lane.bytes += bytes;
@@ -1774,7 +1776,7 @@ impl Shared {
         {
             let mut pending = self.pending.lock().unwrap();
             let lane = pending.get_mut(&id).unwrap();
-            if let Some(item) = lane.hold(item) {
+            if let Some(item) = lane.hold(id, item) {
                 deferred.push(item);
             } else {
                 for item in std::mem::take(&mut lane.queue) {
@@ -1783,7 +1785,7 @@ impl Shared {
                         continue;
                     }
                     lane.bytes -= item.bytes;
-                    deferred.extend(lane.hold(item));
+                    deferred.extend(lane.hold(id, item));
                 }
                 let shared = self.clone();
                 let lookups = lookups.clone();
@@ -1821,7 +1823,7 @@ impl Shared {
             }
         }
         for item in deferred {
-            item.overflow(id);
+            item.defer();
         }
     }
 
