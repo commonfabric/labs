@@ -4953,8 +4953,8 @@ export default Page;
 }
 
 // Each instance input keeps the label of its own choice, also when two inputs
-// receive one instance. An outside link shows the label of its list, because
-// the server releases it only if that label is public.
+// receive one instance. A constant address in a link shows the label of its
+// list, because the server releases it only if that label is public.
 #[tokio::test]
 async fn a_child_given_one_instance_twice_labels_each_list_on_its_own() {
     let (_dir, server, mut owner, [near, ..]) = three_spaces().await;

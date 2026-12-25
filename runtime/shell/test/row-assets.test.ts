@@ -2959,3 +2959,112 @@ it("shares Home's engine with two inline counters and retires only the removed v
     expect(sockets).toBe(1);
     expect(clients).toEqual(["engine"]);
   }));
+
+const LETTER = "runtime/shell/test/message-press.fixture.tsx";
+
+/**
+ * Opens the page of `LETTER`. `hold` performs an action while the server
+ * sees nothing that the page sends from its first gesture on.
+ */
+async function openLetter({ page, install, writer, open }: Deployment) {
+  const hold = await holdGestures(page);
+  const address = await install(LETTER, "root");
+  await writer(address);
+  await open(address);
+  const send = page.getByRole("button", { name: "Send", exact: true });
+  await send.waitFor();
+  await settled(page);
+  return {
+    address,
+    hold,
+    send,
+    place: page.getByLabel("Place"),
+    message: page.locator('cf-textarea[aria-label="Message"] textarea'),
+    sent: page.locator('[data-ui-pattern="Letter"] p'),
+    alert: page.getByRole("alert"),
+  };
+}
+
+it("sends the text that a reviewed press showed and keeps a later letter", () =>
+  withPatterns(
+    async (deployment) => {
+      const { page } = deployment;
+      const f = await openLetter(deployment);
+      await f.hold(
+        async () => {
+          await f.place.fill("Garden");
+          await f.message.fill("See you at ten");
+          await f.send.click();
+        },
+        async () => {
+          // The page shows what the press does only once it has sent it.
+          expect(await f.sent.innerText()).toBe("");
+          expect(await f.message.inputValue()).toBe("See you at ten");
+          expect(await f.alert.count()).toBe(0);
+        },
+      );
+      expect(await f.alert.count()).toBe(0);
+      expect(await f.sent.innerText()).toBe("See you at ten / Garden");
+      expect(await f.message.inputValue()).toBe("");
+
+      await f.hold(
+        async () => {
+          await f.place.fill("Harbor");
+          await f.message.fill("See you at nine");
+          await f.send.click();
+          await f.place.press("End");
+          await page.keyboard.type("s");
+          await f.message.press("End");
+          await page.keyboard.type("!");
+        },
+        async () => expect(await f.alert.count()).toBe(0),
+      );
+      expect(await f.alert.count()).toBe(0);
+      expect(await f.sent.innerText()).toBe("See you at nine / Harbor");
+      expect(await f.place.inputValue()).toBe("Harbors");
+      expect(await f.message.inputValue()).toBe("See you at nine!");
+    },
+    false,
+    [LETTER],
+  ));
+
+it("refuses a reviewed press whose disclosed value changes, until the next press", () =>
+  withPatterns(
+    async (deployment) => {
+      const { page, secondDevice } = deployment;
+      const f = await openLetter(deployment);
+      await f.place.fill("Garden");
+      await settled(page);
+      const other = await secondDevice(f.address);
+      const place = other.getByLabel("Place");
+      await place.waitFor();
+      await settled(other);
+      await f.hold(
+        async () => {
+          await f.message.fill("See you at ten");
+          await f.send.click();
+        },
+        async () => {
+          await place.fill("Harbor");
+          await settled(other);
+          const field = await f.place.elementHandle();
+          await page.waitForFunction(
+            (field) => Reflect.get(field!, "value") === "Harbor",
+            field,
+          );
+          await f.message.press("End");
+          await page.keyboard.type("!");
+        },
+      );
+      await f.alert.waitFor();
+      expect(await f.sent.innerText()).toBe("");
+      expect(await f.message.inputValue()).toBe("See you at ten!");
+
+      await f.send.click();
+      await settled(page);
+      expect(await f.sent.innerText()).toBe("See you at ten! / Harbor");
+      expect(await f.alert.count()).toBe(0);
+    },
+    false,
+    [LETTER],
+  ));
