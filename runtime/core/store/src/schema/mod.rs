@@ -35,6 +35,20 @@ pub enum Role {
     Owner = 3,
 }
 
+impl Role {
+    pub const ALL: [Self; 4] = [Self::Sender, Self::Reader, Self::Writer, Self::Owner];
+
+    /// The static identifier used by text presentation surfaces.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Sender => "sender",
+            Self::Reader => "reader",
+            Self::Writer => "writer",
+            Self::Owner => "owner",
+        }
+    }
+}
+
 /// A relation identifier within its plan lineage.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct RelationKey {
@@ -57,6 +71,15 @@ pub enum Index {
 pub struct Upload {
     pub id: [u8; 32],
     pub received_at: u64,
+    /// Whether a server downloaded the file from an address that a person or
+    /// their agent gave. A row leaves it out when it is false. No server sets
+    /// it yet: a server that reads it has to be published first, so that a
+    /// rollback finds one that can read such a row.
+    #[cfg_attr(
+        any(feature = "server", test),
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub from_address: bool,
 }
 
 /// A file's opaque content identity, scoped to its originating store.
