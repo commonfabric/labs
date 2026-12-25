@@ -68,7 +68,9 @@ describe("messages", () => {
     body.append(page);
     const query = (selector: string) => {
       const inBody = page.parent === body;
-      if (selector === ".row-shell > nav") return inBody ? nav : null;
+      if (selector === ".row-shell:not(:has(~ .row-interruption)) > nav") {
+        return inBody && body.children.at(-1) === page ? nav : null;
+      }
       if (selector === ".row-messages > [role=alert]") {
         return (inBody && box()?.children[0]) || null;
       }
@@ -126,5 +128,13 @@ describe("messages", () => {
     expect(body.children.map((n) => [n.tag, n.textContent])).toEqual([
       ["p", "Could not reconnect."],
     ]);
+  });
+
+  it("stand beside a page that the notice of an interruption hides", () => {
+    body.append(new Node("section"));
+    showMessage("Server unavailable");
+
+    expect(box()).toBeUndefined();
+    expect(body.children.at(-1)!.textContent).toBe("Server unavailable");
   });
 });

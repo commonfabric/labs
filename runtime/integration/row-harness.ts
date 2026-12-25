@@ -564,7 +564,7 @@ export async function gotoRow(page: Page, view: AppView, identity: Identity) {
   }
   await waitForCondition(
     page,
-    () => !!document.querySelector("main > *, body > p"),
+    () => !!document.querySelector("main > *, body > p, .row-messages p"),
     { events: ["change", "load"] },
   );
   const state = await page.evaluate(() => ({
