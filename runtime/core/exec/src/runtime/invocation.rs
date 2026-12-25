@@ -1,6 +1,6 @@
 //! Checks authenticated event arguments and separates the observations in a receipt.
 
-use super::{Change, Datum, Destination, Reference, Run, RunFault, Value};
+use super::{Change, Datum, Destination, Run, RunFault};
 use crate::{Refusal, cfc, client, eval::Evaluator};
 use commonfabric_core_ir::plan::{HandlerId, Scope};
 use commonfabric_core_kernel::{Clearance, LabelDictionary};
@@ -26,19 +26,6 @@ impl From<Refusal> for ReasonClass {
 }
 
 impl Evaluator<'_> {
-    /// Requires a live row and readable existence for every nested row argument.
-    pub fn may_name(&self, value: &Datum, labels: &mut LabelDictionary) -> bool {
-        match &*value.value {
-            Value::Reference(Reference::Row(key) | Reference::Field { row: key, .. }) => {
-                self.in_scope(key)
-                    && self.world.rows.get(key).is_some_and(|row| {
-                        labels.can_access_id(self.session.clearance(), &row.existence) == Ok(true)
-                    })
-            }
-            _ => value.children().all(|value| self.may_name(value, labels)),
-        }
-    }
-
     /// Tests the existence of an owner supplied separately from the arguments.
     pub fn may_name_owner(&self, id: &[u8], labels: &mut LabelDictionary) -> bool {
         self.world.rows.iter().any(|(key, row)| {
