@@ -38,7 +38,7 @@ fn main() {
         relation: RelationId(relation),
     };
     let mut store = Store::open(&args[0]).unwrap();
-    let reader = store.reader().unwrap();
+    let mut reader = store.reader().unwrap();
     for gap in &args[3..] {
         let gap: u64 = gap.parse().unwrap();
         let head = reader.read(|s| s.image_positions()).unwrap().space_position;
