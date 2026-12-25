@@ -10215,7 +10215,9 @@ export const Page = pattern((s:PatternState<State>)=>({title:s.title,renamed:s.r
 "#;
 
 /// A bound on what a session reads limits what the server sends it, and not what its
-/// handler reads, because the result stays in the space (IDENT-17).
+/// handler reads, because the result stays in the space (IDENT-17). The handler can also
+/// decide with what it reads whether it calls a verb of another space. A session whose
+/// bound the space does not meet is not told how its event ended.
 #[tokio::test]
 async fn a_handler_reads_a_card_beyond_the_bound_of_its_session() {
     let (_dir, server, mut owner, [near, middle, _]) = three_spaces().await;
@@ -10246,7 +10248,8 @@ async fn a_handler_reads_a_card_beyond_the_bound_of_its_session() {
         let url = format!("ws://{}/ws", server.addr);
         tabs.push(socket::open_with_scope(url, 2, None, scope).await);
     }
-    let mut n = 3;
+    let lock = pattern(&mut owner, middle, PASSED, 3).await;
+    let mut n = 4;
     let mut seen = vec![];
     for (name, space) in [("near", near), ("other space", middle)] {
         let lock = pattern(&mut owner, space, PASSED, n).await;
@@ -10257,29 +10260,53 @@ async fn a_handler_reads_a_card_beyond_the_bound_of_its_session() {
             address(&server, card)
         };
         n += 2;
-        for read in ["s.card.title", "myRole(s.card)"] {
+        let copies = |read| format!("s.log=isUnavailable({read})?\"withheld\":{read};");
+        for (read, runs) in [
+            ("title", copies("s.card.title")),
+            ("role", copies("myRole(s.card)")),
+            (
+                "call",
+                "if(!isUnavailable(myRole(s.card))) s.far.rename({});".into(),
+            ),
+        ] {
             for editing in [false, true] {
-                let stores = format!("s.log=isUnavailable({read})?\"withheld\":{read};");
-                let page = owned_page(
-                    "card:InstanceRef<{title:string}>",
-                    "<p>{s.log}</p>",
-                    editing,
-                )
-                .replace("import {", "import {myRole,")
-                .replace("s.log=\"none\";", &stores);
+                let state = "card:InstanceRef<{title:string}>;
+                    far:InstanceRef<{renamed:string;rename:Verb<{}>}>";
+                let content = r#"<p>{s.log}</p><p>{s.far.renamed==="yes"?"called":"not yet"}</p>"#;
+                let page = owned_page(state, content, editing)
+                    .replace("import {", "import {type Verb,myRole,")
+                    .replace("s.log=\"none\";", &runs);
                 let page = pattern(&mut owner, near, &page, n).await;
                 n += 1;
                 let mut stored = vec![];
                 for tab in &mut tabs {
-                    let app = instance(&mut owner, near, &page, n, &[("card", card.clone())]).await;
-                    let event = unit_event(&mut owner, app, "copy", n + 1).await;
-                    n += 2;
+                    let far = [("title", text("far"))];
+                    let far = instance(&mut owner, middle, &lock, n, &far).await;
+                    let inputs = [("card", card.clone()), ("far", address(&server, far))];
+                    let app = instance(&mut owner, near, &page, n + 1, &inputs).await;
+                    let event = unit_event(&mut owner, app, "copy", n + 2).await;
+                    n += 3;
                     let reply = invoke_when_free(tab, event).await;
-                    eprintln!("{name} {read} {editing}: {:?}", reply.outcomes);
-                    let shown = open(&server, 1, app, &page).await;
-                    let texts = ["first", "reader", "writer", "withheld", "empty"];
-                    let texts = texts.into_iter().filter(|text| gives(&shown, text));
-                    stored.push(texts.collect::<Vec<_>>().join("+"));
+                    let outcome = format!("{:?}", reply.outcomes);
+                    eprintln!("{name} {read} {editing}: {outcome}");
+                    // The other space gets the call after the event has ended.
+                    let mut shown = open(&server, 1, app, &page).await;
+                    for _ in 0..50 {
+                        if read != "call" || gives(&shown, "called") {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        shown = open(&server, 1, app, &page).await;
+                    }
+                    let texts = ["first", "reader", "writer", "withheld", "empty", "called"];
+                    let mut texts: Vec<_> = texts
+                        .into_iter()
+                        .filter(|text| gives(&shown, text))
+                        .collect();
+                    if outcome.contains("Undisclosed") {
+                        texts.push("hidden");
+                    }
+                    stored.push(texts.join("+"));
                 }
                 let stored = stored.join(" | ");
                 seen.push(format!("{name}, {read}, editor {editing}: {stored}"));
@@ -10287,10 +10314,20 @@ async fn a_handler_reads_a_card_beyond_the_bound_of_its_session() {
         }
     }
     let expected = [
-        ("near", "s.card.title", "first | first | first"),
-        ("near", "myRole(s.card)", "writer | writer | writer"),
-        ("other space", "s.card.title", "empty | empty | empty"),
-        ("other space", "myRole(s.card)", "empty | empty | empty"),
+        ("near", "title", "first | first | first+hidden"),
+        ("near", "role", "writer | writer | writer+hidden"),
+        (
+            "near",
+            "call",
+            "empty+called | empty+called | empty+called+hidden",
+        ),
+        ("other space", "title", "empty | empty | empty+hidden"),
+        ("other space", "role", "empty | empty | empty+hidden"),
+        (
+            "other space",
+            "call",
+            "empty+called | empty+called | empty+called+hidden",
+        ),
     ];
     let expected: Vec<_> = expected
         .into_iter()
