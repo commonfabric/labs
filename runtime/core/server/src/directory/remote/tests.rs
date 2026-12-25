@@ -2267,6 +2267,20 @@ impl Host {
         Ok(())
     }
 
+    /// Presses a button. Returns `None` if the press has no answer in time.
+    async fn press(
+        &self,
+        browser: &mut Client,
+        handler: &str,
+        id: u8,
+    ) -> HostResult<Option<Outcome>> {
+        eprintln!("press {handler} {id}");
+        let settled = self.settle(browser, self.action(handler, id));
+        let settled = tokio::time::timeout(Duration::from_secs(30), settled).await;
+        eprintln!("answer {settled:?}");
+        settled.ok().transpose()
+    }
+
     /// Opens the page of the pattern in a browser session of its own.
     async fn open_page(&self) -> HostResult<Client> {
         let mut browser = self.browse();
@@ -2293,8 +2307,10 @@ fn saved(outcome: &Outcome) -> bool {
 /// that another request uses or that is closed for now. Any other press runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_press_waits_only_for_a_space_that_its_handler_reads() -> HostResult<()> {
+    const READS: [&str; 4] = ["greet", "help", "ask", "tell"];
     let plain = NOTEBOOK.replace("<cf-code-editor $value={s.body}/>", "");
-    for page in [NOTEBOOK, plain.as_str()] {
+    let mut wrong = vec![];
+    for (kind, page) in [("editor", NOTEBOOK), ("plain", plain.as_str())] {
         for closed in [false, true] {
             let mut host = Host::with(page, RemoteLookup::Refused).await?;
             host.peers.alone.store(true, Ordering::Relaxed);
@@ -2305,7 +2321,11 @@ async fn a_press_waits_only_for_a_space_that_its_handler_reads() -> HostResult<(
             let follow = host.link("follow", profile.home, profile.people, 1);
             committed(host.settle(&mut client, follow).await?);
 
-            let mut browser = host.open_page().await?;
+            // A session's later presses wait behind one that waits.
+            let mut sessions = vec![];
+            for (id, handler) in (2..).zip(["count"].into_iter().chain(READS)) {
+                sessions.push((id, handler, host.open_page().await?));
+            }
             let name = did(&profile.home);
             let held = if closed {
                 host.gate.seal(&name);
@@ -2313,25 +2333,31 @@ async fn a_press_waits_only_for_a_space_that_its_handler_reads() -> HostResult<(
             } else {
                 Some(host.directory.shared.turn(profile.home).await?)
             };
-            let outcome = host.settle(&mut browser, host.action("count", 2)).await?;
-            assert!(saved(&outcome), "closed: {closed}, {outcome:?}");
-            let reads = ["greet", "help", "ask", "tell"];
-            let reads: Vec<_> = (3..).zip(reads).collect();
-            for &(id, handler) in &reads {
-                let outcome = host.settle(&mut browser, host.action(handler, id)).await?;
-                let busy = matches!(outcome, Outcome::Busy { .. });
-                assert!(busy, "{handler}, closed: {closed}, {outcome:?}");
+            for (id, handler, browser) in &mut sessions {
+                let outcome = host.press(browser, handler, *id).await?;
+                let expected = match *handler {
+                    "count" => outcome.as_ref().is_some_and(saved),
+                    _ => matches!(outcome, Some(Outcome::Busy { .. })),
+                };
+                if !expected {
+                    wrong.push(format!("{kind}, closed {closed}, {handler}: {outcome:?}"));
+                }
             }
 
             drop(held);
             if closed {
                 host.gate.open(&name, 1);
             }
-            for (id, handler) in reads {
-                let outcome = host.settle(&mut browser, host.action(handler, id)).await?;
-                assert!(saved(&outcome), "{handler}, closed: {closed}, {outcome:?}");
+            for (id, handler, browser) in &mut sessions[1..] {
+                let outcome = host.press(browser, handler, *id).await?;
+                if !outcome.as_ref().is_some_and(saved) {
+                    wrong.push(format!(
+                        "{kind}, was closed {closed}, {handler}: {outcome:?}"
+                    ));
+                }
             }
         }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
     Ok(())
 }
