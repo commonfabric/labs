@@ -2166,7 +2166,7 @@ impl<'a> Lower<'a, '_> {
                     "fetch" | "fetchText" | "fetchJson" | "generateText" | "generateObject"
                 )
             {
-                this.request_value(&mut inner, call, &name, Some((f, &condition, index)))?
+                this.request_value(&mut inner, call, &name, Some((f, &condition, index as u32)))?
             } else if let Some(ty) = declared {
                 this.expected(&mut inner, branch, ty)?
             } else if matches!(
