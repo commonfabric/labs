@@ -660,7 +660,7 @@ impl Live {
         actor: commonfabric_core_store::events::PrincipalId,
         instance: [u8; 32],
         installed: &InstancePlan,
-        labels: &LabelStore,
+        labels: &mut LabelStore,
     ) -> HostResult<Vec<commonfabric_core_kernel::Label>> {
         let plan: &ExecutablePlan = &installed.plan;
         if plan.policies.is_empty() {
@@ -668,8 +668,15 @@ impl Live {
         }
         let id = Id::from_bytes(instance);
         let lock = installed.lock.as_deref();
-        let (bindings, present) = if let Some((view, _)) = &installed.branch {
-            let bindings = self.core.bindings_at(actor, id, view.base_batch)?;
+        let roles = if let Some((view, _)) = &installed.branch {
+            use commonfabric_core_exec::space_instance::AdminError;
+            let failed = |error: AdminError| format!("Cannot read a branch: {error:?}");
+            let bindings = match self.core.bindings_at(actor, id, view.base_batch) {
+                Ok(bindings) => bindings,
+                // Who may not open the branch gets no page of it.
+                Err(AdminError::Refused(_)) => return Ok(vec![]),
+                Err(error) => return Err(failed(error).into()),
+            };
             let identity = &self.application.identity;
             let rows = inputs::role_rows(plan, lock, &bindings, instance, identity);
             let keys = rows.into_iter().map(|(relation, id)| {
@@ -679,8 +686,9 @@ impl Live {
             let clearance = crate::describe::clearance_at(actor, labels, now() / 1000);
             let rows = self
                 .core
-                .branch_rows(actor, view.branch_id, &clearance, keys)?;
+                .branch_rows(actor, view.branch_id, &clearance, keys);
             let rows: Vec<_> = rows
+                .map_err(failed)?
                 .into_iter()
                 .map(|(key, row)| ConfirmedRow {
                     relation: key.relation,
@@ -688,17 +696,23 @@ impl Live {
                 })
                 .collect();
             let present = inputs::Present::of_rows(plan, lock, instance, &bindings, &rows);
-            (bindings, present)
+            let references = inputs::References::new();
+            inputs::roles_with_references(plan, &bindings, &present, &references, Some(labels))
         } else {
-            self.reader.borrow_mut().read(|s| {
+            let policies: Vec<_> = plan.policies.values().collect();
+            let roles = self.reader.borrow_mut().read(|s| {
                 let bindings = s.bindings(id)?;
-                let present = inputs::Present::stored(s, plan, lock, id, &bindings)?;
-                Ok((bindings, present))
-            })?
+                let lenders = inputs::lenders(plan, &bindings);
+                let present = inputs::Present::stored(s, plan, lock, id, &bindings, &lenders)?;
+                let plan = |hash| {
+                    let bytes = s.plan_bytes(hash)?;
+                    let plans = &self.application.plans;
+                    Ok(bytes.and_then(|bytes| plans.declared_in_snapshot(hash, &bytes)))
+                };
+                inputs::policy_roles(s, labels, &policies, &bindings, &present, plan)
+            })?;
+            inputs::people(roles)
         };
-        let references = inputs::References::new();
-        let roles =
-            inputs::roles_with_references(plan, &bindings, &present, &references, Some(labels));
         let name = did(&actor.0);
         let mut missing = Vec::new();
         for def in plan.policies.values() {
@@ -724,7 +738,7 @@ impl Live {
             return Ok(self);
         }
         let mut labels = LabelStore::open(self.core.store())?;
-        let missing = self.policy_labels(actor, instance, plan, &labels)?;
+        let missing = self.policy_labels(actor, instance, plan, &mut labels)?;
         if !missing.is_empty() {
             let mut store = self.core.into_store()?;
             labels.write(&mut store, |tx| {
@@ -745,11 +759,13 @@ impl Live {
         Ok(self)
     }
 
-    /// Adds the labels that the policies of an instance have for the readers of
-    /// its open subscriptions. The people of a role can have changed.
+    /// Adds the labels that the policies of an instance have for the readers of the
+    /// open subscriptions on `branch`. The people of a role can have changed in one
+    /// of `instances`, or in any if there are none.
     pub(in crate::directory) fn prepare_subscribers(
         &mut self,
-        instances: &[[u8; 32]],
+        instances: Option<&[[u8; 32]]>,
+        branch: Option<u64>,
     ) -> HostResult<()> {
         let mut readers = BTreeMap::new();
         for subscriber in self.subscribers.values() {
@@ -757,23 +773,33 @@ impl Live {
                 continue;
             };
             for demand in subscriber.demands.values() {
-                if let Some(read) = &demand.application
-                    && demand.branch.is_none()
-                    && instances.contains(&read.instance())
-                    && let Some(plan) = read.current(self, &peer, None)
-                    && inputs::uses_roles(&plan.plan)
+                let Some(read) = &demand.application else {
+                    continue;
+                };
+                let affected =
+                    |id: &[u8; 32]| read.instance() == *id || read.dependencies.contains(id);
+                let key = (peer.session.principal, read.instance());
+                if demand.branch == branch
+                    && instances.is_none_or(|changed| changed.iter().any(affected))
                 {
-                    readers.insert((peer.session.principal, read.instance()), plan);
+                    readers
+                        .entry(key)
+                        .or_insert_with(|| read.current(self, &peer, branch));
                 }
             }
         }
+        readers.retain(|_, plan| {
+            let plan = plan.as_ref();
+            plan.is_some_and(|plan| inputs::uses_roles(&plan.plan))
+        });
         if readers.is_empty() {
             return Ok(());
         }
-        let labels = LabelStore::open(self.core.store())?;
+        let mut labels = LabelStore::open(self.core.store())?;
         let mut missing = vec![];
         for ((actor, instance), plan) in readers {
-            missing.extend(self.policy_labels(actor, instance, &plan, &labels)?);
+            let plan = plan.expect("retained plan");
+            missing.extend(self.policy_labels(actor, instance, &plan, &mut labels)?);
         }
         if !missing.is_empty() {
             self.core.reserve_classes(&missing)?;
@@ -1193,6 +1219,7 @@ impl Execution<'_> {
         let mut pending_search = None;
         let mut loaded = None;
 
+        let mut lenders = Default::default();
         let (bindings, positions) = if let Some((view, image)) = &installed.branch {
             // The store offers checked point reads on a branch. Enumerate
             // candidates from the retained base and the staged overlay keys.
@@ -1336,6 +1363,7 @@ impl Execution<'_> {
                     } else {
                         snapshot.bindings(id)?
                     };
+                    lenders = inputs::lenders(plan, &bindings);
                     let relations = snapshot.relations();
                     for (&relation, def) in &plan.relations {
                         if def.scope == Scope::PerSession {
@@ -1360,10 +1388,8 @@ impl Execution<'_> {
                         let collection = inputs::collection_owner(
                             snapshot,
                             plan,
-                            id,
                             relation,
                             &mut bindings,
-                            Some(&store),
                             |source| self.core.is_some_and(|c| c.live_instance(source)),
                         )?;
                         if let Some(id) = collection {
@@ -1609,7 +1635,7 @@ impl Execution<'_> {
             } else {
                 let id = Id::from_bytes(instance);
                 reader
-                    .read(|s| inputs::Present::stored(s, plan, lock, id, &bindings))
+                    .read(|s| inputs::Present::stored(s, plan, lock, id, &bindings, &lenders))
                     .ok()?
             };
             inputs::roles_with_references(plan, &bindings, &present, &references, Some(&store))

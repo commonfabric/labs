@@ -5957,13 +5957,14 @@ impl Live {
             }
         }
         match &publication {
-            Publication::Application(instance, destination, _) if changed && branch.is_none() => {
+            Publication::Application(instance, destination, _) if changed => {
                 let instances: Vec<_> = [*instance].into_iter().chain(*destination).collect();
-                self.prepare_subscribers(&instances)?;
+                self.prepare_subscribers(Some(&instances), branch)?;
             }
-            Publication::Rebind(instance) if changed && branch.is_none() => {
-                self.prepare_subscribers(&[*instance])?;
+            Publication::Rebind(instance) if changed => {
+                self.prepare_subscribers(Some(&[*instance]), None)?;
             }
+            Publication::Merge if changed => self.prepare_subscribers(None, None)?,
             _ => {}
         }
         if changed {

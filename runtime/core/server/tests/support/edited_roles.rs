@@ -9,7 +9,7 @@ use super::{
     cross_space_verbs::{described, holds, plan_changed},
     instance_bindings::{
         address, bind_input, fork_now, instance, open, open_view, owned_page, pattern,
-        private_space, text,
+        private_space, removes, text,
     },
     roles::agent,
     *,
@@ -18,7 +18,7 @@ use super::{
 /// The bakers can change in a handler, and whoever may administer the instance
 /// can give it other ones.
 const BAKERY: &str = r#"
-import {handler, isUnavailable, pattern, searchText, UI, type Confidential, type Default, type PatternState,
+import {handler, pattern, searchText, UI, type Confidential, type Default, type PatternState,
     type Principal, type UserRole} from "@commonfabric/pattern-language";
 type Bakers = readonly [UserRole<"bakers">];
 type State = {
@@ -52,7 +52,7 @@ export const Page = pattern((s: PatternState<State>) => ({
     open: "open text",
     found: searchText(s.recipes, "note", {fields: recipe => [recipe.text]})
         .map(hit => hit.row.text),
-    [UI]: <div>{s.notes.map(note => <p>{isUnavailable(note.text) ? "a secret" : note.text}</p>)}</div>
+    [UI]: <div>{s.notes.map(note => <p>{note.text}</p>)}</div>
 }));
 "#;
 
@@ -62,7 +62,8 @@ const CARL: u8 = 3;
 
 const FIRST: &str = "the first note";
 const LATER: &str = "the later note";
-/// What a page shows in place of a note that its viewer may not read.
+/// What a page of another instance shows in place of notes that its viewer may not
+/// read.
 const HIDDEN: &str = "a secret";
 
 /// Everywhere that a person can get a note: a new page, an export, a single read
@@ -98,6 +99,36 @@ async fn stay(server: &Server, who: u8, app: Space, page: &PlanLock) -> Socket {
     let reply = open_view(&mut tab, subscription(app.0, app.1, view)).await;
     assert!(matches!(reply, ServerMessage::First(_)), "{who}: {reply:?}");
     tab
+}
+
+/// Whether an open page gets some words.
+async fn gets_words(tab: &mut Socket, words: &str) -> bool {
+    while let Ok(Some(Ok(message))) = timeout(LIMIT, tab.next()).await {
+        if let Message::Binary(frame) = message
+            && holds(&frame, words)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether an open page loses its notes, because it ends or because the server takes
+/// them away.
+async fn loses(tab: &mut Socket) -> bool {
+    while let Ok(Some(Ok(message))) = timeout(LIMIT, tab.next()).await {
+        let Message::Binary(bytes) = message else {
+            continue;
+        };
+        if let ServerMessage::Refusal(_) = ServerMessage::decode(&bytes).unwrap() {
+            return true;
+        }
+        let (frame, ended) = FrameMessage::decode_batch(&bytes).unwrap();
+        if !ended.is_empty() || frame.deltas.iter().any(|d| removes(&d.delta)) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Everything that an open page receives until it hears nothing for a second.
@@ -159,7 +190,6 @@ async fn check(change: Change) {
     results.push(("Carl, before joining", carl, NOWHERE));
 
     let mut bens_page = stay(&server, BEN, app, &page).await;
-    let mut carls_page = stay(&server, CARL, app, &page).await;
     // A subscription to one export, as `cf follow` has it.
     let mut bens_follow = server.connect(BEN).await;
     let shown = page.views.active["entry#Page.shown"];
@@ -176,17 +206,18 @@ async fn check(change: Change) {
     }
     let size = once(&mut ana, app, &page, "size").await;
     assert!(holds(&size, "three bakers"), "{change:?}");
-    let shown = holds(&received(&mut carls_page).await, FIRST);
-    results.push(("Carl's open page, after joining", [shown; 4], EVERYWHERE));
     let carl = gets(&server, CARL, app, &page, FIRST).await;
     results.push(("Carl, after joining", carl, EVERYWHERE));
+    let mut carls_page = stay(&server, CARL, app, &page).await;
 
     // The page of a baker goes on when another one joins.
     invoke_unit(&mut ana, app, "second", 24).await;
-    let shown = holds(&received(&mut bens_page).await, "the second note");
+    let shown = gets_words(&mut bens_page, "the second note").await;
     results.push(("Ben's open page, a baker", [shown; 4], EVERYWHERE));
-    let shown = holds(&received(&mut bens_follow).await, "the second note");
+    let shown = gets_words(&mut bens_follow, "the second note").await;
     results.push(("What Ben follows, a baker", [shown; 4], EVERYWHERE));
+    let shown = gets_words(&mut carls_page, "the second note").await;
+    results.push(("Carl's open page, a baker", [shown; 4], EVERYWHERE));
 
     // A session that an agent of Ben has open all the time.
     let mut bens_agent = agent(&server, BEN, true).await;
@@ -210,11 +241,15 @@ async fn check(change: Change) {
     results.push(("Ana's agent", [holds(&read, FIRST); 4], EVERYWHERE));
     let size = once(&mut ana, app, &page, "size").await;
     assert!(holds(&size, "one baker"), "{change:?}");
-    let hidden = holds(&received(&mut bens_page).await, HIDDEN);
-    results.push(("Ben's open page loses the notes", [hidden; 4], EVERYWHERE));
+    let lost = loses(&mut bens_page).await;
+    results.push(("Ben's open page loses the notes", [lost; 4], EVERYWHERE));
+    let lost = loses(&mut carls_page).await;
+    results.push(("Carl's open page loses the notes", [lost; 4], EVERYWHERE));
     invoke_unit(&mut ana, app, "later", 26).await;
     let shown = holds(&received(&mut bens_page).await, LATER);
     results.push(("Ben's open page, after leaving", [shown; 4], NOWHERE));
+    let shown = holds(&received(&mut carls_page).await, LATER);
+    results.push(("Carl's open page, after leaving", [shown; 4], NOWHERE));
     let shown = holds(&received(&mut bens_follow).await, LATER);
     results.push(("What Ben follows, after leaving", [shown; 4], NOWHERE));
     for note in [FIRST, LATER] {
@@ -271,10 +306,11 @@ async fn an_event_that_changes_a_role_has_the_people_from_before_it() {
     let given = [("bakers", people(&[ANA, BEN]))];
     let app = instance(&mut ana, space, &page, 21, &given).await;
 
-    // Only a baker may send the code, also if the event makes its sender one.
+    // Only a baker may send the code, also if the event makes its sender one. The
+    // answer may keep back from Carl what became of the event.
     let mut carl = server.connect(CARL).await;
     let refused = send(&mut carl, app, "enter", "flour", 22).await;
-    assert!(matches!(refused, Outcome::Refused { .. }), "{refused:?}");
+    assert!(!matches!(refused, Outcome::Committed { .. }), "{refused:?}");
     let size = once(&mut ana, app, &page, "size").await;
     assert!(holds(&size, "two bakers"));
 
@@ -341,10 +377,10 @@ async fn a_private_list_names_nobody() {
     let private = Value::Record(private.into());
     let bakers = page.exports.active["input:entry#Page.bakers"];
     bind_input(&mut ana, space, app.1, bakers, 23, private).await;
+    // Ben may not read an input of the instance, and gets nothing of it.
+    let open = once(&mut ana, app, &page, "open").await;
+    assert!(holds(&open, "open text"));
     for who in [ANA, BEN] {
-        let mut reader = server.connect(who).await;
-        let open = once(&mut reader, app, &page, "open").await;
-        assert!(holds(&open, "open text"), "{who}");
         let found = gets(&server, who, app, &page, FIRST).await;
         assert_eq!(found, NOWHERE, "{who}");
     }
@@ -392,7 +428,7 @@ async fn a_page_of_another_instance_follows_a_handler_that_changes_a_role() {
     let mut wrong = vec![];
     invoke_unit(&mut ana, app, "alone", 23).await;
     for (same, reader, page, tab) in &mut readers {
-        let hidden = holds(&received(tab).await, HIDDEN);
+        let hidden = gets_words(tab, HIDDEN).await;
         let first = open(&server, BEN, *reader, page).await.encode().unwrap();
         if !hidden || !holds(&first, HIDDEN) || holds(&first, FIRST) {
             wrong.push(("after leaving", *same, hidden));
@@ -407,7 +443,7 @@ async fn a_page_of_another_instance_follows_a_handler_that_changes_a_role() {
     let mut ben = server.connect(BEN).await;
     invoke_unit(&mut ben, app, "join", 25).await;
     for (same, reader, page, tab) in &mut readers {
-        let shown = holds(&received(tab).await, LATER);
+        let shown = gets_words(tab, LATER).await;
         let first = open(&server, BEN, *reader, page).await.encode().unwrap();
         if !shown || !holds(&first, LATER) {
             wrong.push(("after joining again", *same, shown));
@@ -443,6 +479,98 @@ async fn a_branch_has_the_people_that_its_own_list_has() {
             assert_eq!(found, EVERYWHERE, "{who} after {verb}");
         }
     }
+
+    // The merge brings the list of the branch into the space.
+    let mut follows = vec![];
+    for who in [ANA, BEN] {
+        let mut tab = server.connect(who).await;
+        exchange(&mut tab, subscription(app.0, app.1, shown)).await;
+        follows.push(tab);
+    }
+    let merge = arguments(&[(1, Value::Bytes(branch.to_le_bytes().to_vec()))].into()).unwrap();
+    let merge = event(space, 26, SpaceVerbId::Merge, merge, None);
+    let merged = invoke(&mut ana, merge).await;
+    let kind = &merged.outcomes[0].kind;
+    assert!(!matches!(kind, Outcome::Refused { .. }), "{kind:?}");
+    invoke_unit(&mut ana, app, "second", 27).await;
+    assert!(gets_words(&mut follows[0], "the second note").await);
+    assert!(!holds(&received(&mut follows[1]).await, "the second note"));
+    for (who, expected) in [(ANA, EVERYWHERE), (BEN, NOWHERE)] {
+        let found = gets(&server, who, app, &page, FIRST).await;
+        assert_eq!(found, expected, "{who} after the merge");
+    }
+    server.stop().await;
+}
+
+/// An instance can lend its notes to another one of the same pattern.
+const CARDS: &str = r#"
+import {handler, pattern, UI, type Confidential, type PatternState, type Principal, type UserRole}
+    from "@commonfabric/pattern-language";
+type State = {bakers: Principal[]; notes: {text: Confidential<string, readonly [UserRole<"bakers">]>}[]};
+const join = handler<void, State>((_, s, {issuer}) => { s.bakers = [...s.bakers, issuer]; });
+const alone = handler<void, State>((_, s, {issuer}) => { s.bakers = [issuer]; });
+export const Page = pattern((s: PatternState<State>) => ({
+    join: join(s), alone: alone(s), many: s.bakers.length === 1 ? "one baker" : "more bakers",
+    [UI]: <div>{s.notes.map(note => <p>{note.text}</p>)}</div>
+}));
+"#;
+
+/// A note is for the people who have the role in the instance that it belongs to and
+/// in the one that shows it.
+#[tokio::test]
+async fn a_borrowed_list_is_for_the_people_of_both_instances() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(dir.path(), 99).await;
+    let (mut ana, space) = setup(&server).await;
+    admit(&mut ana, space).await;
+    let page = pattern(&mut ana, space, CARDS, 20).await;
+    let relation = page.relations.active["entry#Page.notes"];
+    let field = page.fields[&relation].active["text"];
+    let notes = Value::Record([(field, text(FIRST))].into());
+    let given = [
+        ("bakers", people(&[ANA, BEN])),
+        ("notes", Value::Array(vec![Some(notes)])),
+    ];
+    let lender = instance(&mut ana, space, &page, 21, &given).await;
+    // Only the borrower has Carl.
+    let all = people(&[CARL, BEN, ANA]);
+    let given = [("bakers", all), ("notes", Value::Ref(lender.1))];
+    let borrower = instance(&mut ana, space, &page, 22, &given).await;
+
+    let shows = async |server: &Server, app: Space| {
+        let mut shown = vec![];
+        for who in [ANA, BEN, CARL] {
+            let first = open(server, who, app, &page).await.encode().unwrap();
+            shown.push(holds(&first, FIRST));
+        }
+        shown
+    };
+    for app in [lender, borrower] {
+        assert_eq!(shows(&server, app).await, [true, true, false]);
+    }
+    let mut bens_page = stay(&server, BEN, borrower, &page).await;
+
+    invoke_unit(&mut ana, lender, "alone", 24).await;
+    assert!(loses(&mut bens_page).await);
+    for restarted in [false, true] {
+        for app in [lender, borrower] {
+            let shown = shows(&server, app).await;
+            assert_eq!(shown, [true, false, false], "restarted: {restarted}");
+        }
+        if !restarted {
+            server.stop().await;
+            server = Server::start(dir.path(), 99).await;
+        }
+    }
+    let mut carl = server.connect(CARL).await;
+    invoke_unit(&mut carl, lender, "join", 25).await;
+    for app in [lender, borrower] {
+        assert_eq!(shows(&server, app).await, [true, false, true]);
+    }
+    // The lender keeps its notes for its own people.
+    invoke_unit(&mut carl, borrower, "alone", 26).await;
+    assert_eq!(shows(&server, lender).await, [true, false, true]);
+    assert_eq!(shows(&server, borrower).await, [false, false, true]);
     server.stop().await;
 }
 

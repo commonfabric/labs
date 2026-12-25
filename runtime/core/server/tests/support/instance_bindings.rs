@@ -1794,8 +1794,9 @@ import {
 type Person<P> = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: P}];
 type State = {guest: Principal; items: ITEMS};
 const write = handler<{title: string}, State>(({title}, s) => { s.items.push({title}); });
+const visit = handler<void, State>((_, s, {issuer}) => { s.guest = issuer; });
 export const Page = pattern((s: PatternState<State>) => ({
-    write: write(s), [UI]: <p>{s.items.map(i => <b>{i.title}</b>)}</p>
+    write: write(s), visit: visit(s), [UI]: <p>{s.items.map(i => <b>{i.title}</b>)}</p>
 }));
 "#;
 
@@ -1990,9 +1991,19 @@ async fn a_session_reads_a_linked_field_for_the_person_who_may_read_it() {
 }
 
 /// The role is an input of the page that has the list. A page that only links to
-/// a field of the list follows a change of it.
+/// a field of the list follows a change of it, by whoever may administer the
+/// instance or by a handler.
 #[tokio::test]
 async fn an_open_page_loses_a_linked_field_with_the_role_that_reads_it() {
+    linked_field_follows_the_guest(false).await;
+}
+
+#[tokio::test]
+async fn an_open_page_loses_a_linked_field_when_a_handler_changes_the_role() {
+    linked_field_follows_the_guest(true).await;
+}
+
+async fn linked_field_follows_the_guest(by_handler: bool) {
     let items = r#"Default<{title: Confidential<string, readonly [UserRole<"guest">]>}[], []>"#;
     let mut test = linked_page(items, false).await;
     let url = format!("ws://{}/ws", test.server.addr);
@@ -2002,9 +2013,14 @@ async fn an_open_page_loses_a_linked_field_with_the_role_that_reads_it() {
     let first = open_view(&mut open_page, request).await;
     assert!(gives(&first, "item"), "{first:?}");
 
-    let guest = test.page.exports.active["input:entry#Page.guest"];
-    let other = text(&did(&id(3)));
-    bind_input(&mut test.owner, test.target, test.app.1, guest, 30, other).await;
+    if by_handler {
+        let mut other = test.server.connect(3).await;
+        invoke_unit(&mut other, test.app, "visit", 30).await;
+    } else {
+        let guest = test.page.exports.active["input:entry#Page.guest"];
+        let other = text(&did(&id(3)));
+        bind_input(&mut test.owner, test.target, test.app.1, guest, 30, other).await;
+    }
     loop {
         let message = timeout(LIMIT, open_page.next()).await;
         let message = message.expect("The open page keeps the value");
@@ -4637,7 +4653,7 @@ async fn updates(page: &mut Socket, expected: &str) {
     .await;
 }
 
-fn removes(delta: &[u8]) -> bool {
+pub(super) fn removes(delta: &[u8]) -> bool {
     use commonfabric_core_protocol::payload::{Edit, decode_projection};
     decode_projection(delta, true)
         .unwrap()

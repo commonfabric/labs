@@ -1480,6 +1480,9 @@ list that not everyone may read. The rest of the instance works as usual. A
 person who may write the field can also write it then, although they cannot read
 it afterward. Whoever comes into the list later reads what was written before.
 
+An instance can show a list that belongs to another instance of the same pattern.
+Each role then has the people who have it in both instances.
+
 Take somebody off the list, and they no longer read a field that names the role
 alone. That does not hold for every value. A value can keep the people whom a
 role had when the value was written. That happens to an event argument that

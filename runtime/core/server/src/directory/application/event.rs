@@ -881,8 +881,8 @@ impl Live {
         if branch.is_some() {
             self = self.prepare_actor(actor, instance, &installed, settings)?;
         } else {
-            let labels = LabelStore::open(self.core.store())?;
-            certificates = self.policy_labels(actor, instance, &installed, &labels)?;
+            let mut labels = LabelStore::open(self.core.store())?;
+            certificates = self.policy_labels(actor, instance, &installed, &mut labels)?;
             for label in crate::exec_core::certification_labels(&installed.plan, actor)
                 .chain(crate::exec_core::principal_labels(actor))
                 .chain(
@@ -1631,7 +1631,7 @@ impl Live {
         };
         // The event can have changed the people of a role.
         if changed
-            && inputs::uses_roles(&installed.plan)
+            && super::inputs::uses_roles(&installed.plan)
             && let Some(present) = self.instance_plan(peer, instance, branch)
         {
             self = self.prepare_actor(actor, instance, &present, settings)?;
