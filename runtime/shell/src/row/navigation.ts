@@ -143,7 +143,8 @@ export const shellStyles = `
     position:fixed; inset:auto 0 16px; z-index:4; box-sizing:border-box;
     width:fit-content; max-width:calc(100vw - 24px); margin:0 auto; padding:8px 14px;
     color:var(--font-color); background:var(--shell-surface);
-    border:1px solid var(--shell-divider); border-radius:8px; font:14px/1.5 system-ui
+    border:1px solid var(--shell-divider); border-radius:8px; font:14px/1.5 system-ui;
+    &:empty { padding:0; border:0 }
   }
   > :where(nav, aside, section, .row-panel) {
     color:var(--font-color); font:14px/1.5 system-ui;
