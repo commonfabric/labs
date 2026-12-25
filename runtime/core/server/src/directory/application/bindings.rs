@@ -2920,7 +2920,7 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Def
             let source = LinkSource {
                 exported,
                 from_view,
-                reader: None,
+                private: false,
             };
             check_link_copy("s.bookmark=e.value;", link, source, outcome);
         }
@@ -2961,24 +2961,20 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Def
         );
     }
 
-    /// What decided a choice adds its limits to the address, so the address
-    /// tells it to nobody else (LABEL-109, LABEL-116).
+    /// What decided a choice adds its limits to the address (LABEL-116). The
+    /// address keeps the mark, and it opens for the one person who may read it.
     #[test]
     fn t_label_42_a_choice_between_typed_addresses_has_the_limits_of_what_chose() {
-        for (reader, outcome) in [
-            ("viewer", LinkOutcome::Direct),
-            ("another person", LinkOutcome::Withheld),
+        let source = LinkSource {
+            private: true,
+            ..LinkSource::TYPED
+        };
+        for write in [
+            r#"s.bookmark=s.secret==="secret"?e.value:s.composed;"#,
+            r#"s.bookmark=(s.secret==="secret"?e.value:s.composed).trim();"#,
         ] {
-            let source = LinkSource {
-                reader: Some(reader),
-                ..LinkSource::TYPED
-            };
-            for write in [
-                r#"s.bookmark=s.secret==="secret"?e.value:s.composed;"#,
-                r#"s.bookmark=(s.secret==="secret"?e.value:s.composed).trim();"#,
-            ] {
-                check_link_copy(write, "<a href={s.bookmark}>Bookmark</a>", source, outcome);
-            }
+            let link = "<a href={s.bookmark}>Bookmark</a>";
+            check_link_copy(write, link, source, LinkOutcome::Direct);
         }
     }
 
@@ -3011,15 +3007,15 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Def
     struct LinkSource {
         exported: bool,
         from_view: bool,
-        /// The one person who may read `s.secret`. Without one, everyone may.
-        reader: Option<&'static str>,
+        /// Only the viewer may read `s.secret` and the fields that depend on it.
+        private: bool,
     }
 
     impl LinkSource {
         const TYPED: Self = Self {
             exported: false,
             from_view: true,
-            reader: None,
+            private: false,
         };
     }
 
@@ -3060,11 +3056,36 @@ export const Links=pattern((s:PatternState<State>)=>({
         .replace("WRITE", write)
         .replace("DESTINATION", destination)
         .replace("EXPORT", if by.exported { "save:save(s)," } else { "" });
+        let member = link_member(1);
+        let source = if by.private {
+            let private = format!(
+                r#"type Private<T>=Confidential<T,readonly [{{type:"https://commonfabric.org/cfc/atom/User";subject:"{}"}}]>;
+type State = {{"#,
+                member.principal
+            );
+            source
+                .replacen("import {", "import {type Confidential,", 1)
+                .replace("type State = {", &private)
+                .replace(
+                    r#"Default<string,"secret">"#,
+                    r#"Private<Default<string,"secret">>"#,
+                )
+                .replace("bookmark:string", "bookmark:Private<string>")
+                .replace("composed:string", "composed:Private<string>")
+                .replace("selected:string", "selected:Private<string>")
+                .replace(r#" s.attested="https://x.test/"+s.secret;"#, "")
+        } else {
+            source
+        };
         let (plan, lock) = compile_links(&source);
         let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
         let identity = SpaceIdentity::new(&[7; 32]);
         let mut labels = LabelDictionary::new();
-        let member = link_member(1);
+        let only = Label {
+            confidentiality: vec![vec![Atom::User(member.principal.clone())]],
+            ..Label::default()
+        };
+        let classes = [(1, labels.intern(only.clone()).unwrap())].into();
         let mut policy = BrowserPolicy::default();
         let mut rows = vec![];
         bind_locked_inputs(
@@ -3077,7 +3098,9 @@ export const Links=pattern((s:PatternState<State>)=>({
         )
         .unwrap();
         for (&id, def) in &plan.policies {
-            policy.bindings.insert(id, 0);
+            policy
+                .bindings
+                .insert(id, u32::from(!def.confidentiality.is_empty()));
             if def.integrity != IntegrityExpr::None {
                 let mut floor = vec![];
                 integrity(&def.integrity, &member.principal, &mut floor).unwrap();
@@ -3099,37 +3122,8 @@ export const Links=pattern((s:PatternState<State>)=>({
         };
         assert!(verified.person_input(handler, FieldId(0)));
         for channel in ["person", "engine", "connector", "model", "forwarded"] {
-            let mut world = client::materialize(
-                &policy,
-                &plan,
-                rows.clone(),
-                &mut labels,
-                &Default::default(),
-            )
-            .unwrap();
-            if let Some(reader) = by.reader {
-                let reader = match reader {
-                    "viewer" => member.principal.clone(),
-                    _ => link_member(2).principal,
-                };
-                let label = labels
-                    .intern(Label {
-                        confidentiality: vec![vec![Atom::User(reader)]],
-                        ..Label::default()
-                    })
-                    .unwrap();
-                let (key, mut row, field) = world
-                    .rows
-                    .iter()
-                    .find_map(|(key, row)| {
-                        let id = lock.fields.get(&key.relation.0)?.active.get("secret")?;
-                        Some((key.clone(), row.clone(), FieldId(*id)))
-                    })
-                    .unwrap();
-                row.fields
-                    .insert(field, Datum::new(V::Text("secret".into()), label));
-                world.rows.insert(key, row);
-            }
+            let mut world =
+                client::materialize(&policy, &plan, rows.clone(), &mut labels, &classes).unwrap();
             let mut eval = Evaluator::new(
                 &verified, &world, &session, &identity, &bindings, &authority,
             );
@@ -3196,6 +3190,28 @@ export const Links=pattern((s:PatternState<State>)=>({
                 .handler(handler, args, 1, &mut labels, 1_000_000)
                 .unwrap();
             apply_rows(&mut world, &changes, &1u32.to_le_bytes());
+            if by.private {
+                let field = FieldId(
+                    lock.fields
+                        .values()
+                        .find_map(|f| f.active.get("bookmark").copied())
+                        .unwrap(),
+                );
+                let stored = world
+                    .rows
+                    .values()
+                    .find_map(|row| row.fields.get(&field))
+                    .unwrap();
+                let stored = labels.resolve(&stored.label).unwrap();
+                assert_eq!(stored.confidentiality(), only.confidentiality);
+                assert_eq!(
+                    stored
+                        .integrity()
+                        .iter()
+                        .any(commonfabric_core_kernel::links::is_direct_event),
+                    released
+                );
+            }
             let eval = Evaluator::new(
                 &verified, &world, &session, &identity, &bindings, &authority,
             );
@@ -3222,8 +3238,7 @@ export const Links=pattern((s:PatternState<State>)=>({
             actual.sort();
             // Code composed the last two. It chose `selected` between a typed
             // address and its own.
-            let selected =
-                channel == "person" && by.from_view && by.reader != Some("another person");
+            let selected = channel == "person" && by.from_view;
             let mut expected = vec![
                 "https://example.org/".to_owned(),
                 "mailto:team@example.org".to_owned(),

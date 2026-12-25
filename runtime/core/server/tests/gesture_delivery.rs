@@ -2124,7 +2124,9 @@ export default pattern((s: PatternState<State>) => {
     }
     app.reload(0).await;
     assert_eq!(app.view(0).one("p").text, "typed");
-    assert_eq!(app.view(0).one("li").text, "typed");
+    // The shelf's own page shows its private rows.
+    let shelf = app.watch_provider("Shelf", 1).await;
+    assert_eq!(app.view(shelf).one("li").text, "typed");
     app.shutdown().await;
 }
 

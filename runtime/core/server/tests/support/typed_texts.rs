@@ -8,31 +8,39 @@ use commonfabric_core_exec::Datum;
 use commonfabric_core_ir::plan::{HandlerId, PlanHash};
 use commonfabric_core_protocol::argument::Argument;
 
+/// Everybody may read what this page stores.
 const PAGE: &str = r#"
-import {handler,pattern,UI,type AuthoredByCurrentUser,type Confidential,type Default,type PatternState} from "@commonfabric/pattern-language";
-type Reader = readonly [{type:"https://commonfabric.org/cfc/atom/User"; subject:"READER"}];
+import {handler,pattern,UI,type AuthoredByCurrentUser,type Default,type PatternState} from "@commonfabric/pattern-language";
 type State = {
-    shared: Confidential<Default<{url:string}[],[]>, Reader>;
     signed: Default<{url:AuthoredByCurrentUser<string>}[],[]>;
     noted: Default<{url?:string}[],[]>;
 };
-const share = handler<{value:string},State>((e,s)=>{
-    const url = e.value.trim();
-    if (url !== "") s.shared.push({url});
-});
 const sign = handler<{value:string},State>((e,s)=>{
     const url = e.value.trim();
     if (url !== "") s.signed.push({url});
 });
 const note = handler<{value:string},State>((e,s)=>{ s.noted.push({url:e.value}); });
 export const Page = pattern((s:PatternState<State>)=>({
-    share: share(s),
+    note: note(s),
     [UI]:<div>
-        <input onInput={share(s)}/><input onInput={sign(s)}/><input onInput={note(s)}/>
-        {s.shared.map((i)=><a href={i.url}>{i.url}</a>)}
+        <input onInput={sign(s)}/><input onInput={note(s)}/>
         {s.signed.map((i)=><a href={i.url}>{i.url}</a>)}
         {s.noted.map((i)=>i.url===undefined ? <i>None</i> : <a href={i.url}>{i.url}</a>)}
     </div>
+}));
+"#;
+
+/// One person may read the list, and the page opens for nobody else.
+const PRIVATE: &str = r#"
+import {handler,pattern,UI,type Confidential,type Default,type PatternState} from "@commonfabric/pattern-language";
+type Reader = readonly [{type:"https://commonfabric.org/cfc/atom/User"; subject:"READER"}];
+type State = {kept: Confidential<Default<{url:string}[],[]>, Reader>};
+const keep = handler<{value:string},State>((e,s)=>{
+    const url = e.value.trim();
+    if (url !== "") s.kept.push({url});
+});
+export const Page = pattern((s:PatternState<State>)=>({
+    [UI]:<div><input onInput={keep(s)}/>{s.kept.map((i)=><a href={i.url}>{i.url}</a>)}</div>
 }));
 "#;
 
@@ -139,8 +147,8 @@ impl<'a> Open<'a> {
     }
 }
 
-async fn instantiate_page(server: &Server) -> (FrameMessage, PlanLock, Space) {
-    let source = PAGE.replace("READER", &did(&id(1)));
+async fn instantiate_page(server: &Server, source: &str) -> (FrameMessage, PlanLock, Space) {
+    let source = source.replace("READER", &did(&id(1)));
     let modules = [("main.tsx", &*source)];
     instantiate_bound_root(server, "main.tsx", &modules, |_| Default::default()).await
 }
@@ -149,101 +157,123 @@ async fn instantiate_page(server: &Server) -> (FrameMessage, PlanLock, Space) {
 /// has no class for them before the first event.
 #[tokio::test]
 async fn t_label_42_a_typed_address_opens_whatever_the_limits_of_its_field() {
-    let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(dir.path(), 99).await;
-    let created = instantiate_page(&server).await;
-    let open = Open::new(&server, &created, "entry#Page.[UI]").await;
-    let (mut page, _) = open.show(1).await;
-    for (n, handler) in [(1, "entry#share"), (3, "entry#sign"), (5, "entry#note")] {
-        // The second event finds the class that the first one added, also if
-        // the server runs both together.
-        let urls = [n, n + 1].map(|n| (n, format!("https://example.org/{n}")));
-        for (n, url) in &urls {
-            open.send(&mut page, handler, url, *n).await;
-        }
-        Open::committed(&mut page, 2).await;
-        // Only one person may read the first list.
-        let readers = if handler == "entry#share" { 1 } else { 2 };
-        for (_, url) in &urls {
-            for person in 1..=readers {
-                open.check(person, url, true).await;
+    for (source, handlers, readers) in [
+        (PAGE, &["entry#sign", "entry#note"][..], 2),
+        (PRIVATE, &["entry#keep"], 1),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let created = instantiate_page(&server, source).await;
+        let open = Open::new(&server, &created, "entry#Page.[UI]").await;
+        let (mut page, _) = open.show(1).await;
+        for (n, handler) in (1..).step_by(2).zip(handlers) {
+            // The second event finds the class that the first one added, also if
+            // the server runs both together.
+            let urls = [n, n + 1].map(|n| (n, format!("https://example.org/{n}")));
+            for (n, url) in &urls {
+                open.send(&mut page, handler, url, *n).await;
+            }
+            Open::committed(&mut page, 2).await;
+            for (_, url) in &urls {
+                for person in 1..=readers {
+                    open.check(person, url, true).await;
+                }
             }
         }
+        drop(page);
+        server.stop().await;
     }
+}
 
-    // The page declares the control. A call by the verb's export has none.
+/// The page declares the control. A call by the verb's export has none.
+#[tokio::test]
+async fn t_label_42_an_address_in_a_call_does_not_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let created = instantiate_page(&server, PAGE).await;
+    let open = Open::new(&server, &created, "entry#Page.[UI]").await;
     let mut caller = server.connect(1).await;
     let url = "https://example.org/called";
     let argument = Argument::Text(url.into());
-    call(&mut caller, open.app, "share", 7, vec![("value", argument)]).await;
+    call(&mut caller, open.app, "note", 7, vec![("value", argument)]).await;
     open.check(1, url, false).await;
-    drop((page, caller));
+    drop(caller);
     server.stop().await;
 }
 
-/// A branch adds no class to the space, so it drops the mark of the address.
+/// A branch adds no class to the space. The address keeps its mark there only
+/// if an event outside the branch has added the class before.
 #[tokio::test]
-async fn t_label_42_an_address_typed_on_a_branch_is_stored_and_stays_closed_there() {
-    let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(dir.path(), 99).await;
-    let created = instantiate_page(&server).await;
-    let open = Open::new(&server, &created, "entry#Page.[UI]").await;
-    let space = created.2;
-    let file = sharded_path(&dir.path().join("directory/data"), space.0).join("space.sqlite");
-    let read = commonfabric_core_store::binding::ParkedRead::open(file).unwrap();
-    let mut owner = server.connect(1).await;
-    let at = one(read.head().batch.to_le_bytes());
-    let fork = invoke(&mut owner, event(space, 9, SpaceVerbId::Branch, at, None)).await;
-    let Value::Bytes(branch) = result(&fork) else {
-        panic!("{fork:?}")
-    };
-    let branch = Some(u64::from_le_bytes(branch.as_slice().try_into().unwrap()));
+async fn t_label_42_an_address_typed_on_a_branch_opens_if_the_space_has_its_class() {
+    for known in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let created = instantiate_page(&server, PRIVATE).await;
+        let open = Open::new(&server, &created, "entry#Page.[UI]").await;
+        let space = created.2;
+        // Opening the page adds the class of the list itself.
+        let (mut first, _) = open.show(1).await;
+        if known {
+            open.send(&mut first, "entry#keep", "https://example.org/before", 2)
+                .await;
+            Open::committed(&mut first, 1).await;
+        }
+        drop(first);
+        let file = sharded_path(&dir.path().join("directory/data"), space.0).join("space.sqlite");
+        let read = commonfabric_core_store::binding::ParkedRead::open(file).unwrap();
+        let mut owner = server.connect(1).await;
+        let at = one(read.head().batch.to_le_bytes());
+        let fork = invoke(&mut owner, event(space, 9, SpaceVerbId::Branch, at, None)).await;
+        let Value::Bytes(branch) = result(&fork) else {
+            panic!("{fork:?}")
+        };
+        let branch = Some(u64::from_le_bytes(branch.as_slice().try_into().unwrap()));
 
-    let mut page = open.browser(1).await;
-    let ClientMessage::Subscribe(shown) =
-        ClientMessage::decode(&subscription(space.0, open.app.1, open.view)).unwrap()
-    else {
-        panic!("Expected a subscription")
-    };
-    Open::submit(&mut page, ClientMessage::Subscribe(shown), branch).await;
-    let first = socket::receive(&mut page).await;
-    assert!(matches!(first, ServerMessage::First(_)), "{first:?}");
-    let url = "https://example.org/on-a-branch";
-    let typed = open.typed(&page, open.lock.handlers.active["entry#share"], url, 1);
-    Open::submit(&mut page, typed, branch).await;
-    Open::committed(&mut page, 1).await;
-    for (branch, stored) in [(branch, true), (None, false)] {
-        let shown = read_bytes(&mut owner, open.app, open.view, vec![], branch).await;
-        assert_eq!(contains_value(&shown, Value::text(&url.into())), stored);
-        let link = Value::Opaque(url.as_bytes().to_vec());
-        assert!(!contains_value(&shown, link));
+        let mut page = open.browser(1).await;
+        let ClientMessage::Subscribe(shown) =
+            ClientMessage::decode(&subscription(space.0, open.app.1, open.view)).unwrap()
+        else {
+            panic!("Expected a subscription")
+        };
+        Open::submit(&mut page, ClientMessage::Subscribe(shown), branch).await;
+        let first = socket::receive(&mut page).await;
+        assert!(matches!(first, ServerMessage::First(_)), "{first:?}");
+        let url = "https://example.org/on-a-branch";
+        let typed = open.typed(&page, open.lock.handlers.active["entry#keep"], url, 1);
+        Open::submit(&mut page, typed, branch).await;
+        Open::committed(&mut page, 1).await;
+        for (branch, stored) in [(branch, true), (None, false)] {
+            let shown = read_bytes(&mut owner, open.app, open.view, vec![], branch).await;
+            assert_eq!(contains_value(&shown, Value::text(&url.into())), stored);
+            let link = Value::Opaque(url.as_bytes().to_vec());
+            assert_eq!(contains_value(&shown, link), stored && known);
+        }
+        drop((page, owner));
+        server.stop().await;
     }
-    drop((page, owner));
-    server.stop().await;
 }
 
-/// A program can send what a control sends. Without a page it has no control.
+/// A program can send what a control sends. Without a page nobody typed it into
+/// a control.
 #[tokio::test]
 async fn t_label_42_an_event_of_a_session_without_a_page_has_no_mark() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
-    let created = instantiate_page(&server).await;
+    let created = instantiate_page(&server, PAGE).await;
     let open = Open::new(&server, &created, "entry#Page.[UI]").await;
     let mut session = open.browser(1).await;
+    // The person may write the text, so it is stored.
     let url = "https://example.org/sent-without-a-page";
-    let verb = open.lock.exports.active["verb:entry#Page.share"];
-    let event = open.typed(&session, verb, url, 1);
-    Open::submit(&mut session, event, None).await;
+    open.send(&mut session, "entry#note", url, 1).await;
     Open::committed(&mut session, 1).await;
     open.check(1, url, false).await;
-
-    // The number of a control does not show that the session has its page. The
-    // person may write the text, so it is stored without the mark.
-    let url = "https://example.org/sent-as-a-control";
-    open.send(&mut session, "entry#note", url, 2).await;
-    Open::committed(&mut session, 1).await;
-    open.check(1, url, false).await;
-    drop(session);
+    // The same event from a page of this session has the mark.
+    let (mut page, _) = open.show(1).await;
+    let url = "https://example.org/sent-with-a-page";
+    open.send(&mut page, "entry#note", url, 2).await;
+    Open::committed(&mut page, 1).await;
+    open.check(1, url, true).await;
+    drop((session, page));
     server.stop().await;
 }
 
