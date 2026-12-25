@@ -1,0 +1,56 @@
+# Runs all tests of the server with CF_CHECK_LOADS for #11163 and #11166. This file is on a branch of its own and is not for main.
+name: Tests of the server
+
+on:
+  push:
+    branches: [claude/measure-browser-start]
+    paths: [.github/workflows/server-tests.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: server tests ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [lib, 0, 1, 2, 3, 4]
+    steps:
+      - name: 📥 Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 65a1e87ce4af93552d4377c99f3c541e0d4bfc96
+          fetch-depth: 0
+          persist-credentials: false
+      - name: ♻️ Restore the runtime's Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: runtime/core
+          shared-key: lanes
+          cache-bin: "false"
+          save-if: "false"
+      - name: 🦕 Set up Deno
+        uses: ./.github/actions/deno-setup
+      - name: 🧪 Run
+        working-directory: runtime/core
+        env:
+          PART: ${{ matrix.part }}
+          CF_CHECK_LOADS: "1"
+        run: |
+          ulimit -n 65536
+          options=()
+          if [ "$PART" = lib ]; then
+            options=(--lib)
+          else
+            cargo build --locked -p harness-binary --bins
+            n=0
+            for file in server/tests/*.rs; do
+              [ $((n % 5)) = "$PART" ] && options+=(--test "$(basename "$file" .rs)")
+              n=$((n + 1))
+            done
+          fi
+          echo "PROGRAMS ${options[*]}"
+          cargo test --locked --no-fail-fast -p commonfabric-core-server "${options[@]}"
