@@ -394,6 +394,7 @@ describe("Browsing on private pipes", () => {
     const [status, readable] of [
       ["failed", false],
       ["session-ended", false],
+      ["no answer", false],
       ["invalid", true],
     ] as const
   ) {
@@ -410,9 +411,13 @@ describe("Browsing on private pipes", () => {
       browse("handoff", { action: "handoff", reason: "challenge" });
       channel.receive({
         id: (await next()).id,
-        result: { status, message: "ended" },
+        ...status === "no answer"
+          ? { error: { message: status } }
+          : { result: { status, message: "ended" } },
       });
-      expect(JSON.stringify((await next()).result)).toContain(status);
+      expect(JSON.stringify(await next())).toContain(
+        status === "no answer" ? "refused" : status,
+      );
 
       browse("snapshot", { action: "snapshot" });
 
