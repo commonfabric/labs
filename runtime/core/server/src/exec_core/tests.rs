@@ -728,6 +728,134 @@ fn a_directory_scan_activates_only_its_owner_and_reloads_after_a_write() -> Host
     Ok(())
 }
 
+/// A page that has loaded a list keeps its rows and reads only the changed ones.
+/// It then has the same rows as a page that loads the list.
+#[test]
+fn a_kept_list_equals_a_loaded_one_after_each_change() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut core, mut store, mut labels, actor, request) = prepared_scan(dir.path());
+    let instance: [u8; 32] = request.instance.as_slice().try_into()?;
+    let hash = store
+        .read(|s| s.instance(Id::from_bytes(instance)))?
+        .unwrap()
+        .plan;
+    let state = core.bindings.installations.get_mut(&instance).unwrap();
+    Arc::make_mut(&mut state.selection).directory = Some(install::DirectoryInputs::unbound(
+        instance,
+        actor.principal,
+        hash,
+    ));
+    let relation = key(&fixture(), REL);
+    let indexes = store.indexes(relation)?;
+    let own = private(&did(&actor.principal.0));
+    let own = labels.intern_labels(&mut store, &[own])?[0];
+    let sibling = [3; 32];
+    let mut version = 0;
+    // Writes the row with a new content, or removes it if it gets no owner.
+    let mut write = |store: &mut Store, id, owner: Option<[u8; 32]>, expiry, label| {
+        version += 1;
+        store.write(|w| {
+            w.delete(relation, &[id; 32])?;
+            let Some(owner) = owner else { return Ok(()) };
+            let mut row = empty([id; 32], owner, 0, &indexes);
+            row.version = version;
+            row.expiry = expiry;
+            row.labels.existence = label;
+            row.fields.insert(KEY.0, Stored::Int(version as i64));
+            w.upsert(relation, &row)
+        })
+    };
+    for id in 1..=4 {
+        write(&mut store, id, Some(instance), None, 0)?;
+    }
+    write(&mut store, 5, Some(sibling), None, 0)?;
+    let sequencer = Sequencer::open(&mut store, Default::default())?;
+    let now = policy_time(&sequencer)?;
+    let mut worlds = Worlds::default();
+    let read = CoreRead {
+        worlds: &mut worlds,
+        sequencer: &sequencer,
+        labels: &mut labels,
+    };
+    let ViewReply::Delivery(_) = core.subscribe(read, actor, request)? else {
+        panic!("Missing delivery")
+    };
+    drop(sequencer);
+    let later = commonfabric_core_store::TimestampSecs(now / 1000 + 100);
+    let here = Some(instance);
+    let mut revision = 0;
+    // The rows that change, each in a batch of its own, and whether the page
+    // has to load the list again.
+    for (case, rows, loads) in [
+        ("added", vec![(6, here, None, 0)], Some(0)),
+        ("changed", vec![(2, here, None, 0)], Some(0)),
+        ("changed twice", vec![(2, here, None, 0); 2], Some(0)),
+        (
+            "added and changed",
+            vec![(7, here, None, 0), (1, here, None, 0)],
+            Some(0),
+        ),
+        (
+            "added and removed",
+            vec![(8, here, None, 0), (8, None, None, 0)],
+            Some(0),
+        ),
+        ("of a sibling", vec![(5, Some(sibling), None, 0)], Some(0)),
+        ("from a sibling", vec![(5, here, None, 0)], Some(0)),
+        ("to a sibling", vec![(5, Some(sibling), None, 0)], Some(1)),
+        ("removed", vec![(3, None, None, 0)], Some(1)),
+        (
+            "removed and added",
+            vec![(4, None, None, 0), (3, here, None, 0)],
+            Some(1),
+        ),
+        ("that expires", vec![(9, here, Some(later), 0)], Some(0)),
+        (
+            "of many",
+            (20..40).map(|id| (id, here, None, 0)).collect(),
+            Some(1),
+        ),
+        ("with a label", vec![(10, here, None, own)], None),
+        ("without its label", vec![(10, here, None, 0)], None),
+    ] {
+        let mut changed = vec![];
+        for (id, owner, expiry, label) in rows {
+            write(&mut store, id, owner, expiry, label)?;
+            changed.push((relation, [id; 32]));
+            worlds.mark_changed([(relation, [id; 32])].into_iter());
+            worlds.settle();
+        }
+        let sequencer = Sequencer::open(&mut store, Default::default())?;
+        let mut copies = |worlds: &mut Worlds| -> HostResult<_> {
+            revision += 1;
+            core.bindings.revisions.insert(relation, revision);
+            world::LOADS.set(0);
+            core.bindings.refresh(
+                actor.id,
+                &sequencer,
+                &mut labels,
+                now,
+                None,
+                vec![],
+                &changed,
+                worlds,
+                &mut vec![],
+            )?;
+            Ok((worlds.copies(), world::LOADS.get()))
+        };
+        let (kept, loaded) = copies(&mut worlds)?;
+        let (fresh, _) = copies(&mut Worlds::default())?;
+        assert_eq!(kept, fresh, "{case}");
+        assert_eq!(fresh.len(), 1, "{case}");
+        if let Some(loads) = loads
+            && !cursor::check_loads()
+        {
+            assert_eq!(loaded, loads, "{case}");
+        }
+    }
+    Ok(())
+}
+
 /// A page loads its rows only after a change to something that it shows or to
 /// its reader, or when one of its rows expires. A row whose label ends at some
 /// time has no position for that, so its page loads its rows at each change.
