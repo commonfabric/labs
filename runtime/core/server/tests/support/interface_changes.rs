@@ -43,13 +43,14 @@ fn asking(shown: &str) -> String {
         .replace("c.card?.title", "c.card?.note")
 }
 
-/// Asks for the note of each card too, and shows it in place of the title.
+/// Asks for the note of each card too, and gives the notes in an export of their
+/// own. The page does not read them: one unreadable value takes its whole page
+/// away today (VIEW-82).
 fn with_notes() -> String {
     let cards = "cards:s.cards.map(c=>({text:c.card?.title ?? \"none\"})),";
     let notes = "notes:s.cards.map(c=>({text:c.card?.note ?? \"none\"})),";
     PAGE.replace("title:string;[UI]", "title:string;note:string;[UI]")
         .replace(cards, &format!("{cards}{notes}"))
-        .replace("{c.card?.title}", "{c.card?.note ?? \"none\"}")
 }
 
 struct Room {
@@ -195,16 +196,15 @@ async fn a_stored_instance_can_give_less_than_its_page_asks() {
     assert_eq!(room.page(["Ann", "Bob"]).await, [2, 2]);
     assert!(room.save(&with_notes()).await);
     assert_eq!(room.read("cards", titles).await, [1, 1, 1]);
-    let shown = ["Ann", "note of Ann", "Bob", "note of", "none"];
-    assert_eq!(room.page(shown).await, [2, 1, 1, 1, 0]);
+    assert_eq!(room.page(["Ann", "Bob"]).await, [2, 2]);
     // A read of the list by itself has no place for a note that is missing.
     let notes = room.lock.views.active["entry#Page.notes"];
     assert_hidden(&mut room.owner, room.app, notes).await;
     room.add("Dan").await;
     assert_eq!(room.read("cards", ["Bob", "Dan"]).await, [1, 1]);
-    assert_eq!(room.page(["Bob", "note of Dan"]).await, [1, 1]);
+    assert_eq!(room.page(["Bob", "Dan"]).await, [2, 2]);
     assert!(room.save(PAGE).await);
-    assert_eq!(room.page(["Ann", "Bob", "note"]).await, [2, 2, 0]);
+    assert_eq!(room.page(["Ann", "Bob"]).await, [2, 2]);
 }
 
 #[tokio::test]
@@ -219,13 +219,19 @@ async fn a_source_cannot_ask_more_than_a_bound_instance_gives() {
 /// the page does not say that there is none.
 #[tokio::test]
 async fn an_optional_field_of_another_type_is_not_absent() {
-    let mut room = Room::new(PEER).await;
-    for (note, name) in [("note:3,", "Bob"), ("", "Eve")] {
-        let source = PEER.replace("note:\"note of \"+s.name,", note);
-        let peer = room.peer(room.space, &source, name).await;
-        room.call("keep", "card", Argument::Handle(peer.1)).await;
-    }
     let source = with_notes().replace("note:string;", "note?:string;");
-    assert!(room.save(&source).await);
-    assert_eq!(room.page(["Bob", "Eve", "none"]).await, [1, 1, 1]);
+    for (note, name, absent) in [("", "Eve", true), ("note:3,", "Bob", false)] {
+        let mut room = Room::new(PEER).await;
+        let peer = PEER.replace("note:\"note of \"+s.name,", note);
+        let peer = room.peer(room.space, &peer, name).await;
+        room.call("keep", "card", Argument::Handle(peer.1)).await;
+        assert!(room.save(&source).await);
+        assert_eq!(room.read("cards", [name]).await, [1]);
+        if absent {
+            assert_eq!(room.read("notes", ["none"]).await, [1]);
+        } else {
+            let notes = room.lock.views.active["entry#Page.notes"];
+            assert_hidden(&mut room.owner, room.app, notes).await;
+        }
+    }
 }
