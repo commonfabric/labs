@@ -604,7 +604,8 @@ export default pattern((s: PatternState<State>) => ({
 }
 
 /// A withheld value has nothing whose integrity a part could test, so the part
-/// stays (LABEL-92). A press that sends the value is still refused (VIEW-84).
+/// stays (LABEL-92). A press that sends the value is still refused (VIEW-84),
+/// although the handler does not look at it.
 #[tokio::test]
 async fn a_part_that_requires_integrity_stays_beside_a_withheld_value() {
     let owner = socket::key(1).did().to_string();
@@ -626,8 +627,8 @@ interface MemoState {
   text: RequiresIntegrity<string, ByOwner>;
   presses: PerSession<Default<number, 0>>;
 }
-const use = handler<{ text: string }, Pick<MemoState, "presses">>(({ text }, s) => {
-  if (text !== "twelve") s.presses = s.presses + 10;
+const use = handler<{ text: string }, Pick<MemoState, "presses">>((_, s) => {
+  s.presses = s.presses + 10;
 });
 const skip = handler<void, Pick<MemoState, "presses">>((_, s) => {
   s.presses = s.presses + 1;
