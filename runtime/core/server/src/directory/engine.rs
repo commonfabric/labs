@@ -25,7 +25,7 @@ use commonfabric_core_store::{
     instances::{ExternalInstance, Instance},
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Weak},
 };
 use tokio::sync::mpsc;
