@@ -157,25 +157,6 @@ impl Packed<'_> {
     }
 }
 
-/// Retains a log reference in the batch transaction. SQLite stores 1 in
-/// the record header, so updating it to 2 grows the record by a byte and
-/// allocates a second set of overflow pages. Free the matching record first
-/// so SQLite can reuse its pages before the batch writes the WAL.
-fn retain(db: &Database, hash: &[u8; 32], bytes: &[u8]) -> Result<()> {
-    if db.execute(
-        "DELETE FROM blobs WHERE hash = ? AND refs = 1 AND bytes = ?",
-        rusqlite::params![hash, bytes],
-    )? == 0
-    {
-        return retain_blob(db, hash, bytes);
-    }
-    db.execute(
-        "INSERT INTO blobs (hash, refs, bytes) VALUES (?, 2, ?)",
-        rusqlite::params![hash, bytes],
-    )?;
-    Ok(())
-}
-
 /// Shares large values with row fields under their canonical hashes.
 fn pieces(
     db: &Database,
@@ -191,7 +172,7 @@ fn pieces(
             .query("SELECT 1 FROM blobs WHERE hash = ?", [hash], |_| Ok(()))?
             .is_empty()
     {
-        retain(db, &hash, bytes)?;
+        retain_blob(db, &hash, bytes)?;
         return Ok(vec![Piece::Bytes(hash)]);
     }
     let mut output = Vec::new();
@@ -212,7 +193,7 @@ fn pieces(
             payload
         };
         if let Some(hash) = external_hash(stored) {
-            retain(db, &hash, stored)?;
+            retain_blob(db, &hash, stored)?;
             append(db, &mut output, &bytes[start..range.start])?;
             if utf16
                 && let Some(strings) = strings.as_deref_mut()
@@ -316,7 +297,7 @@ fn evidence_pieces(
             && let Some(hash) = strings.get(value.as_bytes())
         {
             append(db, &mut output, &bytes[start..begin])?;
-            retain(db, hash, value.as_bytes())?;
+            retain_blob(db, hash, value.as_bytes())?;
             output.push(json_piece(*hash, &bytes[begin..=i], &value)?);
             start = i + 1;
             quote = None;
@@ -329,7 +310,7 @@ fn evidence_pieces(
 
 fn append(db: &Database, output: &mut Vec<Piece>, bytes: &[u8]) -> Result<()> {
     if let Some(hash) = external_hash(bytes) {
-        retain(db, &hash, bytes)?;
+        retain_blob(db, &hash, bytes)?;
         output.push(Piece::Bytes(hash));
     } else if !bytes.is_empty() {
         output.push(Piece::Inline(bytes.to_vec()));

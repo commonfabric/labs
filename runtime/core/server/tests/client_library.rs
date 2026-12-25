@@ -192,7 +192,7 @@ async fn nested_message_body_shares_one_blob_with_the_application_log() {
     );
     let db = rusqlite::Connection::open(path.join("space.sqlite")).unwrap();
     let blobs = db
-        .prepare("SELECT hash, length(bytes), refs FROM blobs WHERE length(bytes) >= ?")
+        .prepare("SELECT hash, length(bytes), refs % (1 << 40) FROM blobs WHERE length(bytes) >= ?")
         .unwrap()
         .query_map([body.len()], |row| {
             Ok((

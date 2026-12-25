@@ -70,7 +70,7 @@ fn hash(plan: &ExecutablePlan) -> PlanHash {
 fn references(store: &Store) -> BTreeMap<[u8; 32], u64> {
     store
         .db()
-        .query("SELECT hash, refs FROM blobs", [], |row| {
+        .query("SELECT hash, refs % (1 << 40) FROM blobs", [], |row| {
             Ok((row.get(0)?, row.get(1)?))
         })
         .unwrap()

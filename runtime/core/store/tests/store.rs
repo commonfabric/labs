@@ -1128,10 +1128,11 @@ fn t_store_23_repeated_edits_do_not_rewrite_large_payloads() {
         let inspect = Connection::open(&path).unwrap();
         assert_eq!(
             inspect
-                .query_row("SELECT refs, length(bytes) FROM blobs", [], |r| Ok((
-                    r.get::<_, u32>(0)?,
-                    r.get::<_, u32>(1)?
-                )))
+                .query_row(
+                    "SELECT refs % (1 << 40), length(bytes) FROM blobs",
+                    [],
+                    |r| Ok((r.get::<_, u32>(0)?, r.get::<_, u32>(1)?))
+                )
                 .unwrap(),
             (2, 16 * 1024)
         );
@@ -1405,9 +1406,11 @@ fn handled_row_failures_roll_back_the_batch_and_blob_references() {
     );
     let inspect = Connection::open(&path).unwrap();
     let (count, references): (u64, u64) = inspect
-        .query_row("SELECT count(*), sum(refs) FROM blobs", [], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })
+        .query_row(
+            "SELECT count(*), sum(refs % (1 << 40)) FROM blobs",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
         .unwrap();
     assert_eq!((count, references), (2, 2));
     inspect.execute_batch("DROP TRIGGER fail_release").unwrap();
@@ -1888,7 +1891,7 @@ fn t_store_23_external_columns_preserve_full_order_and_release_their_blobs() {
     assert_eq!(blob_count(&inspect), 7);
     assert_eq!(
         inspect
-            .query_row("SELECT sum(refs) FROM blobs", [], |row| row
+            .query_row("SELECT sum(refs % (1 << 40)) FROM blobs", [], |row| row
                 .get::<_, u64>(0))
             .unwrap(),
         13

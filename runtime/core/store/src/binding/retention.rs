@@ -5,7 +5,7 @@ use rusqlite::{Transaction, TransactionBehavior};
 
 use super::{
     COMMIT_PAGES, Database, Error, FORMAT, METADATA, Result, Store, bounded_transaction,
-    rows::release_references,
+    rows::{release_references, remove_unheld},
 };
 use crate::{log, sequencer};
 
@@ -83,7 +83,8 @@ impl Store {
                 super::MergeStep::Cleanup(_) | super::MergeStep::Retire
             )
         });
-        cleanup_pending |= self.maintenance(|db| super::steps::retire(db, history_floor))?;
+        cleanup_pending |= self
+            .maintenance(|db| Ok(super::steps::retire(db, history_floor)? | remove_unheld(db)?))?;
         let before = self.free_pages()?;
         if before != 0 {
             self.maintenance(|db| {
