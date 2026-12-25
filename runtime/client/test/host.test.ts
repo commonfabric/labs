@@ -795,6 +795,37 @@ describe("host", () => {
         .toBe(null);
     });
 
+    it("does not appear when a confirmed press shows its result at once", async () => {
+      const f = fixture(undefined, {
+        confirmReview: () =>
+          Promise.resolve({
+            payload: "approval",
+            key: new Uint8Array(1952),
+            signature: new Uint8Array(3309),
+          }),
+      });
+      f.show();
+      const button = f.root.elements("button")[0]!;
+      button.dispatch(new Event("focusin"));
+      f.transport.listener!.receive(encodeSpaceMessage({
+        kind: "nonce",
+        requestId: 2,
+        seq: 2n,
+        nonce: oldHash,
+        expiresAtMs: 60000n,
+      }));
+      f.submit({
+        event: event("press"),
+        changes: [setHole(1, 0, "predicted")],
+      });
+      await new Promise<void>((resolve) => queueMicrotask(resolve));
+      f.scheduler.advance(150);
+      expect(f.transport.events()).toHaveLength(1);
+      expect(f.text()).toBe("predicted");
+      expect(button.getAttribute("aria-busy")).toBe(null);
+      await f.host.close();
+    });
+
     it("stays while the event waits for the server or the connection", () => {
       const f = pressed();
       f.transport.receive(frame(2n, [{

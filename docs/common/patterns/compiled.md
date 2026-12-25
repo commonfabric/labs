@@ -1877,10 +1877,10 @@ slowly between 90 and 70 percent of its opacity, and the browser marks it
 there. A checkbox, a select, a chip, a file picker, a submitting field and a row
 with `onClick` get this sign too. Typing does not, and neither does a set of
 tabs, which shows the chosen tab itself. The control can still be used, and the
-sign ends when every press of the control is answered. While the connection is
-lost, the sign stays. A control that sets `aria-busy` in the view keeps its own
-value and gets no sign. Neither does a control with a pending text, as the rest
-of this section describes.
+sign ends when the server has accepted or refused every press of the control, or
+when the view is gone. While the connection is lost, the sign stays. A control
+that sets `aria-busy` in the view keeps its own value and gets no sign. Neither
+does a control with a pending text, as the rest of this section describes.
 
 A browser may have enough information to show a proposed value even when a
 handler reads rows outside the window. Give a button or a submitting

@@ -895,9 +895,10 @@ export class RowClientHost {
         }
         : undefined;
       let dispatched = false;
+      let shown = false;
       // During a recovery the reply still contains what is not painted.
       const unpainted = this.#dirty;
-      const displays = this.#renderer.pendingDisplays;
+      const { pendingDisplays: displays, pendingSigns: signs } = this.#renderer;
       const reply = this.#enter(
         "submit",
         () => core.submit(bytes, now, undefined, () => dispatched = true),
@@ -922,9 +923,8 @@ export class RowClientHost {
           submitted?.(result);
           if (result.event) {
             edits.sent(event, result.event.clientEventId);
-            if (result.changes.length) {
-              this.#renderer.pendingSigns.finish(result.event.clientEventId);
-            }
+            shown = result.changes.length > 0;
+            if (shown) signs.finish(result.event.clientEventId);
           }
           this.#apply(result, unpainted && edits.open ? undefined : event);
           edits.finish(event);
@@ -934,6 +934,7 @@ export class RowClientHost {
       if (preview && dispatched) {
         // A confirmed review already identifies the exact invocation.
         register(preview.subId, preview.event);
+        if (shown) signs.finish(preview.event.clientEventId);
         this.#flushEvents();
       } else if (
         dispatched && reply && this.#connected &&
