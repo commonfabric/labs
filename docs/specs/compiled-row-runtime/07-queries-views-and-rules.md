@@ -460,6 +460,21 @@ A view is in one of three states.
   that finds its rows in memory runs to its end. The host never ends a save or
   a rule early, nor the opening of another space that the view reads, and a
   slow evaluation that somebody waits for runs to its end.
+- **VIEW-111.** A view that is read once begins in the turn of its space. If
+  its evaluation takes longer than 25 ms, it ends, and the view is evaluated
+  outside the turn on a read-only copy of the space at one position. All
+  connections of the copy have that position before the turn ends. The answer
+  is sent in a later turn, and only if everything still holds that decided what
+  the person may see: the session, the members, the roles, the policies, the
+  plans, the instances that the view reads and their bindings, the time limits
+  of its rows, and the labels of the rows that commits have changed since the
+  position of the copy. Otherwise the result is dropped, and the view is
+  evaluated again, three times at most and then answered `busy`. A commit that
+  changes only values does not repeat the evaluation, whose answer names the
+  position that it shows. A view that reads another space, a person's Home or
+  the images of another server is evaluated in the turn, and so is one that
+  the copy cannot evaluate. A space has one copy at a time, and all copies
+  together occupy at most half of the threads that serve requests.
 - **VIEW-42.** A relation with no maintained view, no derived relation, and
   no rule costs a write nothing beyond its row.
 - **VIEW-43.** Parked views are kept in a cache bounded in bytes, and the
@@ -940,6 +955,7 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
 | Failure | Prevented by | Found by | Evidence |
 | --- | --- | --- | --- |
 | A slow read goes on after its reader has left, and every save of the space waits for it | VIEW-41 | T-VIEW-31 | |
+| Somebody gets a view that was evaluated outside the turn after losing the right to it | VIEW-111 | T-VIEW-32 | |
 | A window over the rows that hold one value of a field reads every row with that value and sorts them, so its time grows with the rows of that value | PLAN-101, STORE-6, VIEW-14 | T-VIEW-26 | [Floors for a mirrored store](../../history/development/performance/2026-12-14-mirrored-store-floors/README.md) |
 | The newest row of each group is computed by grouping every row of the relation at each read | VIEW-88, VIEW-89, LANG-128 | T-VIEW-26 | [Floors for a mirrored store](../../history/development/performance/2026-12-14-mirrored-store-floors/README.md) |
 | The compiler accepts an aggregate that feeds a window, the aggregate publishes nothing downstream, and the view returns no rows | VIEW-9, VIEW-30 | T-VIEW-4 | B-089 |
@@ -1039,6 +1055,15 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   every row, also of a view over three spaces. A save that waits for the turn
   then commits, and a second session gets the whole view. The rules that wait
   in a space run whole when a view opens it whose session leaves.
+- **T-VIEW-32. A view outside the turn.** The evaluation of a view that is read
+  once is stopped at each question that it asks, one after the other. A save
+  that commits there does not wait and does not reach the view. A reader who is
+  removed there gets nothing. When the reader's role or the installed plans
+  change, the view is evaluated again. A result is dropped for a label that the
+  reader may not see, a row with another owner, a time limit that has passed, a
+  commit that the log no longer has, and a restored space. With
+  `CF_CHECK_LOADS=1`, each view that is read once in the turn equals the one
+  from a copy.
 - **T-VIEW-9. Deltas.** A subscriber that applies every delta holds what a
   fresh read returns, after each event of T-VIEW-1's sequences. Bytes sent
   for a one-row change do not grow with the window's count or the

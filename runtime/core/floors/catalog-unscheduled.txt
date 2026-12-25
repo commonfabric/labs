@@ -14,6 +14,11 @@ T-VIEW-30
 # server/src/directory/routing.rs and server/src/session/first_view.rs.
 T-VIEW-31
 
+# Queries, views, and rules: a view outside the turn. Run by
+# server/src/directory/outside/tests.rs, and by every read of the server's
+# tests under CF_CHECK_LOADS.
+T-VIEW-32
+
 # Client and rendering: native host, web views that only draw, and widgets.
 T-CLIENT-33
 T-CLIENT-34
