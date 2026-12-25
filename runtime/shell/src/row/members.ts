@@ -23,6 +23,7 @@ import {
   spaceVerbs,
 } from "@commonfabric/client/protocol";
 
+import { pagedRows } from "../../../client/src/driver/mod.ts";
 import { action, element } from "./controls.ts";
 import type { PersonalDirectory } from "./directory.ts";
 import { invitationClaims } from "./join-link.ts";
@@ -130,28 +131,15 @@ export async function* reviewRows(
   view: number,
   parameters: Bytes = new Uint8Array(),
 ) {
-  let cursor: Bytes = new Uint8Array();
-  const seen = new Set<string>();
-  for (;;) {
-    const rows = await lookupSettled(() =>
+  yield* pagedRows((cursor) =>
+    lookupSettled(() =>
       driver.read(view, {
         parameters,
         instance,
         window: { count: 1024, cursor },
       }, description)
-    );
-    let last: string | undefined;
-    for (const edit of rows.edits) {
-      if (edit.kind === "place") last = edit.id;
-      if (edit.kind === "update") yield edit;
-    }
-    if (!rows.hasMore) return;
-    if (!last || seen.has(last)) {
-      throw new Error("Incomplete membership review");
-    }
-    seen.add(last);
-    cursor = Uint8Array.fromHex(last);
-  }
+    )
+  );
 }
 
 /** Identifies the issuer by the declared field name in the owner view. */
