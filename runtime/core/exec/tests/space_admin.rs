@@ -2101,7 +2101,7 @@ fn recompiled(
             diagnostics: vec![],
         },
     );
-    installed.unwrap()
+    installed.unwrap().map_err(|declined| declined.reason)
 }
 
 #[test]
@@ -2121,7 +2121,7 @@ fn the_server_installs_what_it_compiled_from_the_running_bundle() {
     assert_eq!(second.bundle_id, first.bundle_id);
     assert_ne!(second.plan_hash, first.plan_hash);
 
-    // An owner saved while the server compiled.
+    // Another version was installed while the server compiled.
     let late = recompiled(&mut space, first, &handler(3), "main").unwrap_err();
     assert!(late.contains("present_revision: Some(2)"), "{late}");
     drop(space);
@@ -2132,9 +2132,20 @@ fn the_server_installs_what_it_compiled_from_the_running_bundle() {
         [(first.plan_hash, second)]
     );
 
-    // An owner goes back to the first plan.
+    // An owner who read the first version has the source that runs, and goes
+    // back to its plan. Another save from there would lose that change.
     let mut space = space;
-    let third = install(&mut space, 3, &handler(1), "main");
+    let mut save_from_first = |id: u8, p: &ExecutablePlan| {
+        let condition = SaveCondition::Revision(first.revision);
+        let request = request(&[id; 16], condition);
+        let result = save(&mut space, session(OWNER), request, p, "main");
+        result.map_err(|error| format!("{error:?}"))
+    };
+    let Ok(SaveResult::Saved(third)) = save_from_first(3, &handler(1)) else {
+        panic!()
+    };
+    let late = save_from_first(4, &handler(3)).unwrap_err();
+    assert!(late.contains("present_revision: Some(3)"), "{late}");
     assert_eq!(third.plan_hash, first.plan_hash);
     assert!(space.replaced_by_host(&third));
     assert!(!space.replaced_by_host(&second));

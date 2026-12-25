@@ -16,7 +16,8 @@ use commonfabric_core_exec::{
     space_instance::{PrivatePlan, outdated},
 };
 use commonfabric_core_ir::plan::{
-    ExecutablePlan, PlanHash, QueryId, WishSource, WishSpec, decode_executable, executable_hash,
+    ExecutablePlan, PlanHash, QueryId, SubPlanTarget, WishSource, WishSpec, decode_executable,
+    executable_hash,
 };
 use commonfabric_core_store::{binding::Store, instances::Instance};
 use commonfabric_core_verify::{InstalledPlan, PlanRejection, VerifiedPlan};
@@ -314,6 +315,17 @@ impl SpacePlans {
     /// the last call.
     pub(crate) fn take_unreplaced(&self) -> BTreeSet<PlanHash> {
         self.unreplaced.take()
+    }
+
+    /// Whether the plan `root` is in `plans` or links a plan that is.
+    pub(crate) fn reaches(&self, root: PlanHash, plans: &BTreeSet<PlanHash>) -> bool {
+        plans.contains(&root)
+            || self.held(root).is_some_and(|plan| {
+                plan.sub_plans.values().any(|part| match part.target {
+                    SubPlanTarget::Plan { hash } => self.reaches(hash, plans),
+                    SubPlanTarget::Reference { .. } => false,
+                })
+            })
     }
 
     /// Verifies the plan in `bytes` if it links no other one. A plan that does

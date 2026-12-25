@@ -67,6 +67,7 @@ pub(crate) struct Service {
     proofs: Mutex<Proofs>,
     plans: Mutex<Cache<Hash, Arc<InstalledPlan>, 128>>,
     compared: compare::Compared,
+    answers: recompile::Answers,
 }
 
 /// A parked destination keeps its follows. Pin proofs by the active

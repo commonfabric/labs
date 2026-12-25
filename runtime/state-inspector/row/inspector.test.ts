@@ -83,11 +83,14 @@ describe("Compiled space inspection", () => {
     if (!update.success) {
       throw new Error(new TextDecoder().decode(update.stderr));
     }
-    const versions = inspectCompiledRowSpace(
+    const { revisions, succession: versions } = inspectCompiledRowSpace(
       recompiled.file,
       undefined,
       decoder,
-    ).succession;
+    );
+    expect(revisions[0]).toMatchObject({
+      recompile: { starts: 1, refused: "main.ts does not compile" },
+    });
     expect(versions.map((version) => version.admittedBy)).toEqual([
       "owner",
       "server",

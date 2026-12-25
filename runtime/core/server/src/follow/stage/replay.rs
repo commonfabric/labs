@@ -2,6 +2,8 @@
 //! alone grants nothing. Only the signed records in the monotone history
 //! select a release, in their original commit order.
 use super::*;
+use crate::source::stored_request;
+use commonfabric_core_compiler::CompiledPlan;
 use commonfabric_core_identity::releases::verify_statement;
 use commonfabric_core_ir::plan::encode_executable;
 use commonfabric_core_kernel::succession::{Evidence, FollowInstallation, SuccessionLink};
@@ -36,17 +38,76 @@ fn take<'a>(data: &mut &'a [u8]) -> HostResult<&'a [u8]> {
     Ok(bytes)
 }
 
-fn path(dir: &Shared, f: Follow, digest: Hash) -> PathBuf {
-    let hash = content_hash(&[f.follow_id, digest].concat());
+/// The file of a release under a follow, or of a plan that the host compiled
+/// for a space.
+fn path(dir: &Shared, owner: Hash, digest: Hash) -> PathBuf {
+    let hash = content_hash(&[owner, digest].concat());
     dir.root
         .join("release-inputs")
         .join(crate::auth::hex(&hash))
 }
 
-pub(super) fn retain(dir: &Shared, f: Follow, digest: Hash, input: &[u8]) -> HostResult<()> {
-    let file = path(dir, f, digest);
+pub(super) fn retain(dir: &Shared, owner: Hash, digest: Hash, input: &[u8]) -> HostResult<()> {
+    let file = path(dir, owner, digest);
     std::fs::create_dir_all(file.parent().unwrap())?;
     crate::directory::create::replace(&file, input)
+}
+
+fn active(live: &Live, lineage: LineageId) -> HostResult<Option<Follow>> {
+    let mut follows = live.core.store().list_follows()?.into_iter();
+    Ok(follows.find(|f| f.status == Status::Active && f.target.lineage == lineage.0))
+}
+
+/// Whether the space was restored from a backup and still lacks releases that
+/// it had installed for `lineage`.
+pub(in crate::directory::follow) fn lacks_releases(
+    live: &Live,
+    lineage: LineageId,
+) -> HostResult<bool> {
+    let Some(f) = active(live, lineage)?.filter(|f| f.installed_number > 0) else {
+        return Ok(false);
+    };
+    let records = live.core.store().list_upgrade_records(f.follow_id)?;
+    let head = records.last().ok_or("Missing upgrade record")?.digest()?;
+    Ok(!api::has_release_link(live.core.store(), head)?)
+}
+
+/// Keeps the plan that the host is about to install for a followed lineage
+/// (LIFE-90). The record of the next release names it as the replaced plan, so
+/// a restore installs it again before that release.
+pub(in crate::directory::follow) fn retain_recompiled(
+    dir: &Shared,
+    live: &Live,
+    lineage: LineageId,
+    compiled: &CompiledPlan,
+) -> HostResult<()> {
+    if active(live, lineage)?.is_none() {
+        return Ok(());
+    }
+    let input = rmp_serde::to_vec_named(compiled)?;
+    retain(dir, live.core.space_id(), compiled.plan_hash, &input)
+}
+
+/// Installs `prior` again if the host had compiled it from the running plan's
+/// source.
+fn restore_recompiled(
+    dir: &Shared,
+    live: &mut Live,
+    lineage: LineageId,
+    prior: Hash,
+) -> HostResult<()> {
+    let running = live.core.running(lineage);
+    let Some(running) = running.filter(|r| r.plan_hash.0 != prior) else {
+        return Ok(());
+    };
+    let input = std::fs::read(path(dir, live.core.space_id(), prior))?;
+    let source = live.core.installed_source(running.plan_hash)?;
+    let source = source.ok_or("Missing source of a recompiled plan")?;
+    let request = stored_request(&source).map_err(|error| format!("{error:?}"))?;
+    let compiled = Box::new(rmp_serde::from_slice(&input)?);
+    live.install_recompiled(running, request, compiled)?
+        .map_err(|declined| declined.reason)?;
+    Ok(())
 }
 
 fn pairing(
@@ -142,12 +203,11 @@ pub(super) fn restore(dir: &Shared, live: &mut Live, key: Key) -> HostResult<()>
     else {
         return Ok(());
     };
-    let records = live.core.store().list_upgrade_records(f.follow_id)?;
     let lineage = LineageId(key.lineage);
-    let head = records.last().ok_or("Missing upgrade record")?.digest()?;
-    if api::has_release_link(live.core.store(), head)? {
+    if !lacks_releases(live, lineage)? {
         return Ok(());
     }
+    let records = live.core.store().list_upgrade_records(f.follow_id)?;
     let present = api::release_links(live.core.store())?
         .into_iter()
         .map(|l| l.record)
@@ -173,7 +233,7 @@ pub(super) fn restore(dir: &Shared, live: &mut Live, key: Key) -> HostResult<()>
         }
         let server = dir.following.runtime().key.did();
         verify_statement(&signed, None, server, 0)?;
-        let input = std::fs::read(path(dir, f, u.release_digest))?;
+        let input = std::fs::read(path(dir, f.follow_id, u.release_digest))?;
         let mut rest = input.as_slice();
         let (replacement, edge) = pairing(live, f, u.number, u.new_plan, &mut rest)?.unzip();
         let mut rest = rest
@@ -233,6 +293,7 @@ pub(super) fn restore(dir: &Shared, live: &mut Live, key: Key) -> HostResult<()>
                 .transpose()?
                 .map(|h| h.0),
         };
+        restore_recompiled(dir, live, lineage, u.prior_plan)?;
         let old = prior(&live.core, lineage)?;
         let before = old.as_ref().map(Prior::schema).transpose()?;
         let revision = live.core.running(lineage).map_or(0, |v| v.revision);

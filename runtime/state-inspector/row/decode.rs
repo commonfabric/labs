@@ -181,7 +181,12 @@ fn main() -> Result<()> {
             .lineages(actor)
             .map_err(|_| "Missing lineage history")?
         {
-            versions.push(json!({"lineage":hex(&item.lineage.0),"hash":hex(&item.plan_hash.0),"revision":item.revision,"execution":execution(item.lineage, item.plan_hash, |hash| space.executable_bytes(hash))?}));
+            // The last try of the server to compile this plan again.
+            let recompile = space.recompile(item.lineage)?;
+            let recompile = recompile.map(
+                |last| json!({"build":last.build,"starts":last.starts,"refused":last.refused}),
+            );
+            versions.push(json!({"lineage":hex(&item.lineage.0),"hash":hex(&item.plan_hash.0),"revision":item.revision,"recompile":recompile,"execution":execution(item.lineage, item.plan_hash, |hash| space.executable_bytes(hash))?}));
         }
         for item in space
             .instances(actor)

@@ -23,7 +23,7 @@ use commonfabric_core_store::{
         self, Error, Row, SourceFiles, SourceInstall, SourcePlan, Store, StoredSourceBundle, Writer,
     },
     events::{Admission, AdmittedEvent, EventTarget},
-    history::{self, Branch, BranchEvent, MergeReport, RecoveryReport, UndoReport},
+    history::{self, Branch, BranchEvent, HOST, MergeReport, RecoveryReport, UndoReport},
     instances::{Binding, Instance, Labeled, Source, mint_instance},
     log::{self, EventOutcome, LoggedArgument, RefusalReason},
     schema::{
@@ -303,6 +303,16 @@ impl Administration {
 
     pub(super) fn current(&self, lineage: LineageId) -> Option<Saved> {
         self.versions.get(&lineage)?.last()?.1
+    }
+
+    /// Whether an editor who read `revision` knows the source that runs. What
+    /// the host has installed since then has the same source (LIFE-90).
+    fn holds_revision(&self, lineage: LineageId, revision: u64) -> bool {
+        let versions = self.versions.get(&lineage).into_iter().flatten();
+        let mut newest_first = versions.rev().filter_map(|(_, saved)| *saved);
+        newest_first
+            .find(|saved| saved.actor != HOST || saved.revision <= revision)
+            .is_some_and(|saved| saved.revision == revision)
     }
 
     pub(super) fn running(&self) -> impl Iterator<Item = Saved> + '_ {
@@ -1586,6 +1596,9 @@ impl SpaceInstance {
         let matches = match request.condition {
             SaveCondition::None => true,
             SaveCondition::Absent => previous.is_none(),
+            SaveCondition::Revision(expected) if branch.is_none() && host.is_none() => {
+                self.admin.holds_revision(lineage, expected)
+            }
             SaveCondition::Revision(expected) => present_revision == Some(expected),
         };
         if !matches {

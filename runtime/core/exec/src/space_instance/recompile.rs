@@ -8,6 +8,8 @@ use commonfabric_core_store::{
     schema::Value,
 };
 
+use commonfabric_core_verify::upgrade::UpgradeRejection;
+
 use super::{ReasonClass, admin::*, projection};
 use crate::outbox::native::is_response_input;
 
@@ -37,8 +39,27 @@ pub struct Recompile {
     pub starts: u64,
     /// When the last compile was started.
     pub time_ms: i64,
-    /// Why the bundle gives no plan that the space takes.
+    /// Why the bundle gives no plan that the space takes, where another try
+    /// under this name ends the same way.
     pub refused: Option<String>,
+}
+
+/// Why a space does not take the plan that its server compiled again.
+#[derive(Debug)]
+pub struct Declined {
+    pub reason: String,
+    /// The rest of the space decides this too, for example the plan at the
+    /// other end of a binding. A later try can end differently.
+    pub for_now: bool,
+}
+
+impl From<String> for Declined {
+    fn from(reason: String) -> Self {
+        Self {
+            reason,
+            for_now: false,
+        }
+    }
 }
 
 impl super::SpaceInstance {
@@ -75,8 +96,8 @@ impl super::SpaceInstance {
         }))
     }
 
-    /// Whether this space's host has replaced the plan of `running` before. An
-    /// owner has gone back to it since then.
+    /// Whether this space's host has replaced the plan of `running` before. The
+    /// space has gone back to it since then.
     pub fn replaced_by_host(&self, running: &Saved) -> bool {
         self.replacements().any(|(old, new)| {
             new.actor == HOST && new.lineage == running.lineage && old == running.plan_hash
@@ -107,8 +128,7 @@ impl super::SpaceInstance {
     /// Installs the plan that this server compiled from the bundle that
     /// `running` was installed with. The host acts for no principal here, and
     /// the installation is evidence of no gesture (LIFE-90). The caller has
-    /// checked that the compiler is a later one. The inner error says why the
-    /// space does not take the plan.
+    /// checked that the compiler is a later one.
     ///
     /// Temporary: LIFE-90 permits a looser label and a looser integrity floor
     /// here. The comparison still refuses both, because it cannot tell yet
@@ -119,7 +139,7 @@ impl super::SpaceInstance {
         event: &[u8; 32],
         now_ms: i64,
         compiled: CompiledSave<'_>,
-    ) -> Result<Result<Saved, String>, AdminError> {
+    ) -> Result<Result<Saved, Declined>, AdminError> {
         let saved = self.save_as(
             HOST,
             SaveRequest {
@@ -143,13 +163,20 @@ impl super::SpaceInstance {
         match saved {
             Ok(SaveResult::Saved(saved)) => Ok(Ok(saved)),
             Ok(_) => Err(INVALID.into()),
-            Err(AdminError::Save(reason)) => Ok(Err(format!("The upgrade is refused: {reason:?}"))),
-            Err(AdminError::Refused(reason)) => Ok(Err(match reason {
+            Err(AdminError::Save(reason)) => Ok(Err(Declined {
+                for_now: matches!(
+                    reason,
+                    SaveRefusal::TooLarge
+                        | SaveRefusal::Upgrade(UpgradeRejection::ConsumerContractBroken(_))
+                ),
+                reason: format!("The upgrade is refused: {reason:?}"),
+            })),
+            Err(AdminError::Refused(reason)) => Ok(Err(Declined::from(match reason {
                 ReasonClass::Unavailable => {
                     "The old plan cannot be compared with the new one".into()
                 }
                 _ => format!("The installation is refused: {reason:?}"),
-            })),
+            }))),
             Err(error) => Err(error),
         }
     }

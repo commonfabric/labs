@@ -2,7 +2,7 @@
 
 use super::*;
 use commonfabric_core_exec::space_instance::{
-    CompiledSave, SaveCondition, SaveRequest, SaveResult,
+    CompiledSave, Recompile, SaveCondition, SaveRequest, SaveResult,
 };
 use commonfabric_core_exec::{
     follow_upgrade_statement,
@@ -111,10 +111,18 @@ pub fn recompiled(file: &str) -> Result<(), Box<dyn std::error::Error>> {
         return Err("The first version was not saved".into());
     };
     let second = compiled(&new, "2", Some((first.bundle_id, &lock)));
-    space
+    let second = space
         .install_recompiled(first, &[2; 32], 12, second)
-        .map_err(|e| format!("{e:?}"))?;
-    Ok(())
+        .map_err(|e| format!("{e:?}"))?
+        .map_err(|declined| declined.reason)?;
+    let last = Recompile {
+        plan: second.plan_hash,
+        build: "3".into(),
+        starts: 1,
+        time_ms: 13,
+        refused: Some("main.ts does not compile".into()),
+    };
+    Ok(space.record_recompile(lineage, &last)?)
 }
 
 pub fn create(

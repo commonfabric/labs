@@ -343,8 +343,7 @@ impl<'a> PlanSchema<'a> {
     /// Checks a retained predecessor against its durable identity. All schema,
     /// binding and flow checks run. The checks of its pages are left out, so
     /// that a stricter one does not keep a space from replacing the plan
-    /// (LIFE-98).
-    /// No execution artifacts escape this path.
+    /// (LIFE-98). No execution artifacts escape this path.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn stored(plan: &'a ExecutablePlan, expected: PlanHash) -> Admission<Self> {
         with_imports(plan, |imports| {

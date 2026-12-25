@@ -11,38 +11,59 @@ use crate::{
 };
 use commonfabric_core_compiler::{CompileRequest, CompiledPlan, VERSION, is_older};
 use commonfabric_core_exec::space_instance::{Recompile, Saved};
+use tokio::sync::OnceCell;
 
 /// Raise this when a try that failed can succeed with the same compiler
 /// version, for example after a change of what an install accepts.
 const RULES: u32 = 1;
 
 /// A compile can end without an answer, because the server is overloaded or
-/// the source stops the compiler. It starts again after a short wait. After
-/// this many starts, a day has to pass before each further one.
-const STARTS: u64 = 3;
-const RETRY: Duration = Duration::from_secs(30);
-const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+/// the source stops the compiler. These are the times until the next start
+/// after the first one, the second one and each further one.
+const WAITS: [Duration; 3] = [
+    Duration::from_secs(60),
+    Duration::from_secs(10 * 60),
+    Duration::from_secs(24 * 60 * 60),
+];
+
+/// What the bundle of a plan gives, or why it gives no plan.
+type Compiled = Result<(CompileRequest, Box<CompiledPlan>), String>;
+
+/// The answers of this server's compiler, by plan and bundle. Spaces that run
+/// one release share them.
+pub(super) type Answers = Mutex<Cache<(Hash, Hash), Arc<OnceCell<Compiled>>, 8>>;
+
+/// Why there is no answer from the compiler.
+enum Stopped {
+    /// The space is parked, or no compile is due for it.
+    Gone,
+    /// The gate refused the space and may admit it later.
+    Refused,
+    Unanswered(Recompile),
+    Failed(Box<dyn std::error::Error + Send + Sync>),
+}
 
 /// Names what decides how a try ends.
 fn build() -> String {
     format!("{VERSION}.{RULES}")
 }
 
-/// Starts to replace each running plan that was found refused or outdated since
-/// the last call.
+/// Starts to replace each running plan that was found refused or outdated, or
+/// that links one, since the last call.
 pub(in crate::directory) fn start(dir: &Arc<Shared>, live: &mut Live) {
     // The plans stay in their list until the server can compile.
     let Some(rt) = dir.following.runtime.get() else {
         return;
     };
-    let found = live.application.plans.take_unreplaced();
+    let plans = &live.application.plans;
+    let found = plans.take_unreplaced();
     let running = live.core.running_with_source();
-    let running = running.filter(|r| found.contains(&r.plan_hash));
+    let running = running.filter(|r| plans.reaches(r.plan_hash, &found));
     for running in running.collect::<Vec<_>>() {
         match wanted(rt, live, &running) {
-            Ok(false) => {}
-            Ok(true) => {
-                let job = run(dir.clone(), live.core.space_id(), running);
+            Ok(None) => {}
+            Ok(Some(wait)) => {
+                let job = run(dir.clone(), live.core.space_id(), running, wait);
                 dir.tasks.spawn_on(job, &rt.handle);
             }
             Err(error) => log_error("Reading the source of a plan failed", error),
@@ -50,15 +71,16 @@ pub(in crate::directory) fn start(dir: &Arc<Shared>, live: &mut Live) {
     }
 }
 
-/// Returns true if this server may compile the source of `running` again and
-/// does not know yet that it gives no plan the space can run.
-fn wanted(rt: &Runtime, live: &Live, running: &Saved) -> HostResult<bool> {
+/// Returns the time until this server can compile the source of `running`
+/// again. Returns nothing where it may not, or where it knows that this gives
+/// no plan the space can run.
+fn wanted(rt: &Runtime, live: &Live, running: &Saved) -> HostResult<Option<Duration>> {
     let Some(pool) = rt.compiler.pool() else {
-        return Ok(false);
+        return Ok(None);
     };
     let source = live.core.installed_source(running.plan_hash)?;
     let Some(source) = source.filter(|s| Some(s.bundle_hash) == running.bundle_id) else {
-        return Ok(false);
+        return Ok(None);
     };
     let refused = live.application.plans.refusal(running.plan_hash).is_some();
     if !is_older(&source.compiler_version, &VERSION.to_string()) {
@@ -66,12 +88,17 @@ fn wanted(rt: &Runtime, live: &Live, running: &Saved) -> HostResult<bool> {
             let plan = format!("Plan {} stays refused", hex(&running.plan_hash.0));
             log_error(&plan, "it is not known to come from an older compiler");
         }
-        return Ok(false);
+        return Ok(None);
     }
-    // An owner can go back to an outdated plan, because it still runs.
-    Ok((refused || !live.core.replaced_by_host(running))
-        && due(&last(live, running)?)
-        && (pool.is_isolated() || !compare::from_peer(rt, live, running.lineage)?))
+    // A space can go back to an outdated plan, because it still runs. A
+    // restored one first installs the releases that it lacks.
+    if !refused && live.core.replaced_by_host(running)
+        || stage::lacks_releases(live, running.lineage)?
+        || !pool.is_isolated() && compare::from_peer(rt, live, running.lineage)?
+    {
+        return Ok(None);
+    }
+    Ok(wait(&last(live, running)?))
 }
 
 /// Returns the last try of this build, or one that has not started.
@@ -87,10 +114,19 @@ fn last(live: &Live, running: &Saved) -> HostResult<Recompile> {
     }))
 }
 
-/// Whether another compile can start now.
-fn due(last: &Recompile) -> bool {
-    let wait = if last.starts < STARTS { 0 } else { DAY_MS };
-    last.refused.is_none() && last.time_ms.saturating_add(wait) <= now() as i64
+/// The time until the next start after `last`. Returns nothing where none
+/// follows, or where the space tries again only after it has opened anew.
+fn wait(last: &Recompile) -> Option<Duration> {
+    if last.refused.is_some() {
+        return None;
+    }
+    let Some(starts) = last.starts.checked_sub(1) else {
+        return Some(Duration::ZERO);
+    };
+    let wait = WAITS[(starts as usize).min(WAITS.len() - 1)];
+    let next = last.time_ms.saturating_add(wait.as_millis() as i64);
+    let left = Duration::from_millis(next.saturating_sub(now() as i64).max(0) as u64);
+    (left <= WAITS[1]).then_some(left)
 }
 
 /// Runs `work` in the space's turn if the space is awake and the lineage still
@@ -103,78 +139,77 @@ async fn in_turn<T: Send + 'static>(
 ) -> HostResult<Option<T>> {
     dir.tasks
         .spawn_blocking(move || {
-            let live = turn.slot.live.as_mut();
-            let live = live.filter(|l| l.core.running(running.lineage) == Some(running));
-            let result = live.map_or(Ok(None), |live| work(live));
-            if let Err(error) = &result {
-                turn.slot.fence(&**error);
+            let live = turn.slot.live.as_ref();
+            let current = live.and_then(|live| live.core.running(running.lineage));
+            let mut result = None;
+            if current == Some(running) {
+                turn.slot.update(|mut live| {
+                    result = work(&mut live)?;
+                    Ok(live)
+                })?;
             }
-            result
+            Ok(result)
         })
         .await?
 }
 
-async fn run(dir: Arc<Shared>, space: SpaceId, running: Saved) {
-    // A space with a lease does not go to sleep.
-    let _lease = dir.lease(space);
+async fn run(dir: Arc<Shared>, space: SpaceId, running: Saved, wait: Duration) {
     let stop = dir.stop.clone();
-    if let Some(Err(error)) = stop
-        .run_until_cancelled(replace(&dir, space, running))
-        .await
-    {
+    let work = replace(&dir, space, running, wait);
+    if let Some(Err(error)) = stop.run_until_cancelled(work).await {
         log_error("Compiling an installed plan again failed", error);
     }
 }
 
-async fn replace(dir: &Arc<Shared>, space: SpaceId, running: Saved) -> HostResult<()> {
-    let rt = dir.following.runtime();
-    let compiled = loop {
-        let permit = rt.compiler.turn().await?;
-        let Ok(turn) = dir.turn(space).await else {
-            // Other spaces can compile until the gate admits this one.
-            drop(permit);
-            match dir.turn_once_admitted(space).await {
-                Some(_) => continue,
-                None => return Ok(()),
+async fn replace(
+    dir: &Arc<Shared>,
+    space: SpaceId,
+    running: Saved,
+    mut left: Duration,
+) -> HostResult<()> {
+    let bundle = running.bundle_id.ok_or("Missing bundle")?;
+    let key = (running.plan_hash.0, bundle);
+    let answer = {
+        let mut answers = dir.following.answers.lock().unwrap();
+        match answers.get(&key) {
+            Some(answer) => answer.clone(),
+            None => {
+                let answer = Arc::<OnceCell<_>>::default();
+                answers.insert(key, answer.clone());
+                answer
             }
-        };
-        let begun = in_turn(dir, turn, running, move |live| begin(live, &running));
-        let Some((request, before)) = begun.await? else {
-            return Ok(());
-        };
-        let compiled = compile(rt, request).await;
-        drop(permit);
-        match compiled {
-            Ok(compiled) => break compiled,
-            Err(CompileError::Busy { retry_after_ms }) => {
-                // The compile did not start.
-                let Some(turn) = dir.turn_once_admitted(space).await else {
-                    return Ok(());
-                };
-                let undo = in_turn(dir, turn, running, move |live| {
-                    live.core.record_recompile(running.lineage, &before)?;
-                    Ok(Some(()))
-                });
-                undo.await?;
-                let wait = Duration::from_millis(retry_after_ms);
-                tokio::time::sleep(wait.max(Duration::from_secs(1))).await;
-            }
-            Err(CompileError::Forbidden | CompileError::InvalidRequest) => {
-                break Err("The compiler does not accept the stored source".into());
-            }
-            Err(CompileError::SizeLimit) => {
-                break Err("The source is too large to compile".into());
-            }
-            Err(
-                CompileError::Timeout | CompileError::MemoryLimit | CompileError::CompilerFailed,
-            ) => tokio::time::sleep(RETRY).await,
         }
     };
+    let compiled = loop {
+        if !answer.initialized() {
+            // The space can go to sleep meanwhile. Then its next opening
+            // starts from here.
+            tokio::time::sleep(left).await;
+        }
+        let asked = answer.get_or_try_init(|| ask(dir, space, running));
+        match asked.await {
+            Ok(compiled) => break compiled.clone(),
+            Err(Stopped::Gone) => return Ok(()),
+            Err(Stopped::Refused) => {
+                if dir.turn_once_admitted(space).await.is_none() {
+                    return Ok(());
+                }
+                left = Duration::ZERO;
+            }
+            Err(Stopped::Unanswered(last)) => match wait(&last) {
+                Some(wait) => left = wait,
+                None => return Ok(()),
+            },
+            Err(Stopped::Failed(error)) => return Err(error),
+        }
+    };
+    let _lease = dir.lease(space);
     let Some(turn) = dir.turn_once_admitted(space).await else {
         return Ok(());
     };
+    let shared = dir.clone();
     let installed = in_turn(dir, turn, running, move |live| {
-        finish(live, running, compiled)
+        finish(&shared, live, running, compiled)
     });
     if installed.await?.is_some() {
         let shared = dir.clone();
@@ -185,43 +220,90 @@ async fn replace(dir: &Arc<Shared>, space: SpaceId, running: Saved) -> HostResul
     Ok(())
 }
 
-/// Counts a start. Returns what to compile and the entry from before, or
-/// nothing where no compile is due.
+/// Compiles the bundle of `running` for `space`, which counts the start.
+async fn ask(dir: &Arc<Shared>, space: SpaceId, running: Saved) -> Result<Compiled, Stopped> {
+    let rt = dir.following.runtime();
+    let permit = rt.compiler.turn().await;
+    let _permit = permit.map_err(|error| Stopped::Failed(error.into()))?;
+    // A space with a lease does not go to sleep.
+    let _lease = dir.lease(space);
+    let turn = dir.turn(space).await.map_err(|_| Stopped::Refused)?;
+    let begun = in_turn(dir, turn, running, move |live| begin(live, &running));
+    let begun = begun.await.map_err(Stopped::Failed)?;
+    let (request, entry) = begun.ok_or(Stopped::Gone)?;
+    compile(rt, request).await.ok_or(Stopped::Unanswered(entry))
+}
+
+/// Counts a start. Returns what to compile and the new entry, or nothing where
+/// no compile is due.
 fn begin(live: &mut Live, running: &Saved) -> HostResult<Option<(CompileRequest, Recompile)>> {
-    let before = last(live, running)?;
-    if !due(&before) {
+    let mut entry = last(live, running)?;
+    if wait(&entry) != Some(Duration::ZERO) {
         return Ok(None);
     }
     let source = live.core.installed_source(running.plan_hash)?;
     let source = source.ok_or("Missing source of a running plan")?;
     let request = stored_request(&source).ok();
-    let mut entry = before.clone();
     entry.time_ms = now() as i64;
     match request {
         Some(_) => entry.starts += 1,
-        None => entry.refused = Some("The stored source has no lock".into()),
+        None => entry.refused = Some("The stored source is damaged or has no lock".into()),
     }
     live.core.record_recompile(running.lineage, &entry)?;
-    Ok(request.map(|request| (request, before)))
+    Ok(request.map(|request| (request, entry)))
 }
 
-type Compiled = Result<(CompileRequest, Box<CompiledPlan>), String>;
-
-async fn compile(rt: &Runtime, request: CompileRequest) -> Result<Compiled, CompileError> {
-    let pool = rt.compiler.pool().ok_or(CompileError::Forbidden)?;
+/// Returns nothing where the compiler ended without an answer.
+async fn compile(rt: &Runtime, request: CompileRequest) -> Option<Compiled> {
     let server = PrincipalId(rt.key.did().digest());
-    let frame = request.encode().map_err(|_| CompileError::InvalidRequest)?;
-    let compiled = pool.submit_with(server, &frame, false, |request, response| {
-        Ok(emitted(&request, response).map(|plan| (request, plan)))
-    })?;
-    compiled.await.map_err(|_| CompileError::CompilerFailed)?
+    let refused = |reason: &str| Some(Err(reason.into()));
+    let Ok(frame) = request.encode() else {
+        return refused("The stored source is not a valid request");
+    };
+    loop {
+        let pool = rt.compiler.pool()?;
+        let answer = pool.submit_with(server, &frame, false, |request, response| {
+            Ok(emitted(&request, response).map(|plan| (request, plan)))
+        });
+        drop(pool);
+        let answer = match answer {
+            Ok(answer) => answer.await.unwrap_or(Err(CompileError::CompilerFailed)),
+            Err(error) => Err(error),
+        };
+        match answer {
+            Ok(compiled) => return Some(compiled),
+            Err(CompileError::Busy { retry_after_ms }) => {
+                // The compile did not start.
+                let wait = Duration::from_millis(retry_after_ms);
+                tokio::time::sleep(wait.max(Duration::from_secs(1))).await;
+            }
+            Err(CompileError::Forbidden | CompileError::InvalidRequest) => {
+                return refused("The compiler does not accept the stored source");
+            }
+            Err(CompileError::SizeLimit) => return refused("The source is too large to compile"),
+            Err(
+                CompileError::Timeout | CompileError::MemoryLimit | CompileError::CompilerFailed,
+            ) => return None,
+        }
+    }
 }
 
 /// Installs the new plan, or records why there is none.
-fn finish(live: &mut Live, running: Saved, compiled: Compiled) -> HostResult<Option<()>> {
+fn finish(
+    dir: &Shared,
+    live: &mut Live,
+    running: Saved,
+    compiled: Compiled,
+) -> HostResult<Option<()>> {
     let installed = match compiled {
-        Ok((request, plan)) => live.install_recompiled(running, request, plan)?,
-        Err(reason) => Err(reason),
+        Ok((request, plan)) => {
+            if let Err(error) = stage::retain_recompiled(dir, live, running.lineage, &plan) {
+                log_error("Keeping a plan for a restore failed", error);
+                return Ok(None);
+            }
+            live.install_recompiled(running, request, plan)?
+        }
+        Err(reason) => Err(reason.into()),
     };
     let plan = format!("Plan {}", hex(&running.plan_hash.0));
     match installed {
@@ -230,16 +312,22 @@ fn finish(live: &mut Live, running: Saved, compiled: Compiled) -> HostResult<Opt
             live.publication_changed(true)?;
             Ok(Some(()))
         }
-        Err(reason) => {
+        Err(declined) => {
             // The reason can quote the source, so only the space keeps it.
             log_error(
                 &plan,
                 "stays as it is: its source gives no plan to replace it",
             );
-            let mut entry = last(live, &running)?;
-            entry.refused = Some(reason);
-            live.core.record_recompile(running.lineage, &entry)?;
+            if !declined.for_now {
+                let mut entry = last(live, &running)?;
+                entry.refused = Some(declined.reason);
+                live.core.record_recompile(running.lineage, &entry)?;
+            }
             Ok(None)
         }
     }
 }
+
+#[cfg(test)]
+#[path = "recompile/tests.rs"]
+mod tests;

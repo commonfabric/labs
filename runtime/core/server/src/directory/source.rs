@@ -21,7 +21,8 @@ use commonfabric_core_compiler::{
     CompileRequest, CompileResponse, CompiledPlan, Diagnostic, LockMode, PlanLock, Severity,
 };
 use commonfabric_core_exec::space_instance::{
-    self as core, AdminError, CompiledSave, SaveCondition, SaveRefusal, SaveRequest, Saved,
+    self as core, AdminError, CompiledSave, Declined, SaveCondition, SaveRefusal, SaveRequest,
+    Saved,
 };
 use commonfabric_core_ir::{
     bundle::content_hash,
@@ -260,33 +261,13 @@ impl Reply<'_> {
     }
 
     fn refusal(&mut self, reason: SaveRefusal) -> Option<Vec<u8>> {
-        match reason {
-            SaveRefusal::Condition { present_revision } => self.options.revision = present_revision,
-            SaveRefusal::Upgrade(error) => return self.diagnostic("upgrade", format!("{error:?}")),
-            SaveRefusal::MigrationRequired => {
-                return self.diagnostic(
-                    "migration-required",
-                    "The schema change requires a migration",
-                );
-            }
-            SaveRefusal::TooLarge => {
-                return self.classified(
-                    reason.class(),
-                    "commit-pages",
-                    "The save is larger than one commit can hold",
-                );
-            }
-            SaveRefusal::Compile => {
-                return self.diagnostic("compile", "The source could not be compiled");
-            }
-            SaveRefusal::Claim { .. } => {
-                return self.diagnostic(
-                    "claim",
-                    "The expected plan hash differs from the compiled plan",
-                );
-            }
+        if let SaveRefusal::Condition { present_revision } = reason {
+            self.options.revision = present_revision;
         }
-        self.failure(reason.class(), SaveResult::Refused)
+        match diagnosis(reason) {
+            Some((rule, message)) => self.classified(reason.class(), rule, message),
+            None => self.failure(reason.class(), SaveResult::Refused),
+        }
     }
 
     fn accepted(
@@ -1221,14 +1202,15 @@ impl Prepared {
 
     /// Hands the declarations to `install` for a version that follows `current`
     /// and extends the lock of `request`. `stored` holds the files of a bundle
-    /// that the space already has.
+    /// that the space already has. Fails where the lock, the files or the
+    /// declarations do not fit together.
     fn save<T>(
         mut self,
         request: CompileRequest,
         stored: Option<SourceFiles>,
         current: Option<Saved>,
-        install: impl FnOnce(&[u8; 32], CompiledSave<'_>) -> T,
-    ) -> HostResult<T> {
+        install: impl FnOnce(CompiledSave<'_>) -> T,
+    ) -> Result<T, &'static str> {
         let previous = request
             .lock
             .as_ref()
@@ -1236,7 +1218,7 @@ impl Prepared {
             .transpose()
             .map_err(|_| "Invalid system lock")?;
         let mut imports = std::mem::take(&mut self.installed);
-        let plans = self.plans()?;
+        let plans = self.plans().map_err(|_| "Invalid declaration")?;
         let lock = self
             .lock
             .upgrade_snapshot()
@@ -1258,8 +1240,6 @@ impl Prepared {
                     .into_bytes(),
             },
         };
-        let mut event = [0; 32];
-        getrandom::fill(&mut event).map_err(|_| "Missing event randomness")?;
         let compiled = CompiledSave {
             plans: &plans,
             files: &files,
@@ -1271,9 +1251,7 @@ impl Prepared {
             consumers: &[],
             diagnostics: vec![],
         };
-        Ok(with_plan_imports(&mut imports, || {
-            install(&event, compiled)
-        }))
+        Ok(with_plan_imports(&mut imports, || install(compiled)))
     }
 
     fn plans(&self) -> HostResult<Vec<SourcePlan<'_>>> {
@@ -1298,6 +1276,13 @@ impl Prepared {
 
         Ok(plans)
     }
+}
+
+/// Identifies an installation that no client has sent.
+fn host_event() -> HostResult<[u8; 32]> {
+    let mut event = [0; 32];
+    getrandom::fill(&mut event).map_err(|_| "Missing event randomness")?;
+    Ok(event)
 }
 
 pub(super) struct Prior {
@@ -1454,6 +1439,8 @@ pub(super) fn replay(
 
 impl Live {
     /// Resolves the bundled plan against IDs reserved by earlier releases.
+    /// Fails with a `SystemRefusal` where the pattern does not compile over the
+    /// installed lock.
     pub(super) fn compile_system(
         &self,
         pattern: &super::system::Pattern,
@@ -1463,29 +1450,33 @@ impl Live {
         request.lock = self
             .core
             .lineage_lock(lineage)?
-            .map(|bytes| -> HostResult<_> {
-                PlanLock::parse(std::str::from_utf8(&bytes)?)
-                    .map_err(|_| "Invalid system lock".into())
+            .map(|bytes| {
+                PlanLock::parse(&String::from_utf8_lossy(&bytes))
+                    .map_err(|e| SystemRefusal::compile(format!("Invalid system lock: {e:?}")))
             })
             .transpose()?;
         let compiled = if let Some(lock) = &request.lock {
             request.lock_mode = LockMode::Update;
             request.edits = pattern.edits_for(lock);
-            match checked_response(commonfabric_core_compiler::compile_in_process(&request)) {
+            let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                commonfabric_core_compiler::compile_in_process(&request)
+            }))
+            .map_err(|_| SystemRefusal::compile("The compiler failed"))?;
+            match checked_response(response) {
                 CompileResponse::Analyzed {
                     executable: Some(compiled),
                     ..
                 } => compiled,
                 CompileResponse::Rejected(diagnostics) => {
                     let detail = report(&diagnostics);
-                    return Err(
-                        format!("Cannot extend the deployment's system lock: {detail}").into(),
-                    );
+                    let detail = format!("Cannot extend the deployment's system lock: {detail}");
+                    return Err(SystemRefusal::compile(detail).into());
                 }
                 CompileResponse::Analyzed {
                     executable: None, ..
                 } => {
-                    return Err("Cannot extend the deployment's system lock: no executable".into());
+                    let detail = "Cannot extend the deployment's system lock: no executable";
+                    return Err(SystemRefusal::compile(detail).into());
                 }
             }
         } else {
@@ -1495,7 +1486,8 @@ impl Live {
     }
 
     /// Installs a bundled compile through the same owner, lock and revision
-    /// checks as a signed save.
+    /// checks as a signed save. Fails with a `SystemRefusal` where these refuse
+    /// it, and with another error where the storage fails.
     pub(super) fn save_system(
         &mut self,
         session: core::Session,
@@ -1504,23 +1496,32 @@ impl Live {
         compiled: Box<CompiledPlan>,
     ) -> HostResult<()> {
         let current = self.core.running(lineage);
-        let prepared = Prepared::new(&request, compiled)?;
+        let prepared = Prepared::new(&request, compiled).map_err(SystemRefusal::compile)?;
         let hash = PlanHash(prepared.hash);
-        let result = prepared.save(request, None, current, |event, compiled| {
-            let request = SaveRequest {
-                client_event_id: event,
-                condition: current.map_or(SaveCondition::Absent, |v| {
-                    SaveCondition::Revision(v.revision)
-                }),
-                check: false,
-                branch: None,
-                now_ms: now() as i64,
-                expected_plan_hash: Some(hash),
-            };
-            self.core.save(session, request, || Ok(compiled))
-        })?;
+        let event = host_event()?;
+        let result = prepared
+            .save(request, None, current, |compiled| {
+                let request = SaveRequest {
+                    client_event_id: &event,
+                    condition: current.map_or(SaveCondition::Absent, |v| {
+                        SaveCondition::Revision(v.revision)
+                    }),
+                    check: false,
+                    branch: None,
+                    now_ms: now() as i64,
+                    expected_plan_hash: Some(hash),
+                };
+                self.core.save(session, request, || Ok(compiled))
+            })
+            .map_err(SystemRefusal::compile)?;
         match result {
             Ok(core::SaveResult::Saved(_)) => Ok(()),
+            Err(AdminError::Save(reason)) => Err(SystemRefusal::save(reason).into()),
+            Err(AdminError::Refused(class)) => Err(SystemRefusal::class(class).into()),
+            Err(AdminError::Store(binding::Error::WalBudgetExceeded)) => {
+                Err(SystemRefusal::save(SaveRefusal::TooLarge).into())
+            }
+            // Only a save on a branch returns the errors of its history.
             other => Err(format!("System save failed: {other:?}").into()),
         }
     }
@@ -1532,29 +1533,35 @@ impl Live {
         running: Saved,
         request: CompileRequest,
         compiled: Box<CompiledPlan>,
-    ) -> HostResult<Result<Saved, String>> {
+    ) -> HostResult<Result<Saved, Declined>> {
+        let declined = |reason: &str| Ok(Err(Declined::from(reason.to_owned())));
         let prepared = match Prepared::new(&request, compiled) {
             Ok(prepared) => prepared,
-            Err(error) => return Ok(Err(error.to_string())),
+            Err(error) => return declined(&error.to_string()),
         };
         let installed = self
             .core
             .installed_source(running.plan_hash)?
             .ok_or("Missing source of a running plan")?;
         if !commonfabric_core_compiler::is_older(&installed.compiler_version, &prepared.version) {
-            return Ok(Err("The plan is not from an older compiler".into()));
+            return declined("The plan is not from an older compiler");
         }
         if prepared.hash == running.plan_hash.0 {
-            return Ok(Err("This compiler gives the same plan".into()));
+            return declined("This compiler gives the same plan");
         }
         // The lock can be formatted otherwise than this server writes it.
         let files = installed.files;
-        let result = prepared.save(request, files, Some(running), |event, compiled| {
+        let event = host_event()?;
+        let result = prepared.save(request, files, Some(running), |compiled| {
             self.core
-                .install_recompiled(running, event, now() as i64, compiled)
-        })?;
-        let result =
-            result.map_err(|error| format!("Installing a recompiled plan failed: {error:?}"))?;
+                .install_recompiled(running, &event, now() as i64, compiled)
+        });
+        let result = match result {
+            Ok(result) => {
+                result.map_err(|error| format!("Installing a recompiled plan failed: {error:?}"))?
+            }
+            Err(reason) => return declined(reason),
+        };
         if result.is_ok() {
             let store = self.core.store();
             let last = store
@@ -1598,3 +1605,151 @@ fn report(errors: &[Diagnostic]) -> String {
     });
     lines.collect::<Vec<_>>().join("; ")
 }
+
+/// The rule that refused a save, with a message for its author. A condition on
+/// the revision has neither.
+fn diagnosis(reason: SaveRefusal) -> Option<(&'static str, String)> {
+    let (rule, message) = match reason {
+        SaveRefusal::Condition { .. } => return None,
+        SaveRefusal::Upgrade(error) => return Some(("upgrade", format!("{error:?}"))),
+        SaveRefusal::MigrationRequired => (
+            "migration-required",
+            "The schema change requires a migration",
+        ),
+        SaveRefusal::TooLarge => (
+            "commit-pages",
+            "The save is larger than one commit can hold",
+        ),
+        SaveRefusal::Compile => ("compile", "The source could not be compiled"),
+        SaveRefusal::Claim { .. } => (
+            "claim",
+            "The expected plan hash differs from the compiled plan",
+        ),
+    };
+    Some((rule, message.into()))
+}
+
+/// `/health` returns the same rules for the server's own patterns.
+#[test]
+fn a_refused_save_reports_its_class_and_rule() {
+    use commonfabric_core_verify::upgrade::UpgradeRejection;
+    let rejected = |rule: &'static str, message: &'static str| Some((rule, message));
+    for (reason, class, revision, expected) in [
+        (
+            SaveRefusal::Condition {
+                present_revision: Some(4),
+            },
+            "guard",
+            Some(4),
+            None,
+        ),
+        (
+            SaveRefusal::Upgrade(UpgradeRejection::InvalidLock),
+            "invalid",
+            None,
+            rejected("upgrade", "InvalidLock"),
+        ),
+        (
+            SaveRefusal::MigrationRequired,
+            "invalid",
+            None,
+            rejected(
+                "migration-required",
+                "The schema change requires a migration",
+            ),
+        ),
+        (
+            SaveRefusal::TooLarge,
+            "budget",
+            None,
+            rejected(
+                "commit-pages",
+                "The save is larger than one commit can hold",
+            ),
+        ),
+        (
+            SaveRefusal::Compile,
+            "invalid",
+            None,
+            rejected("compile", "The source could not be compiled"),
+        ),
+        (
+            SaveRefusal::Claim {
+                actual: PlanHash([1; 32]),
+            },
+            "invalid",
+            None,
+            rejected(
+                "claim",
+                "The expected plan hash differs from the compiled plan",
+            ),
+        ),
+    ] {
+        let mut reply = Reply {
+            entry: "main.tsx",
+            id: 1,
+            options: Options::default(),
+            generation: 1,
+        };
+        let bytes = reply.refusal(reason).unwrap();
+        let (message, options) = SourceMessage::decode_with(&bytes).unwrap();
+        let SourceMessage::SavePatternResult { result, .. } = message else {
+            panic!("{message:?}")
+        };
+        assert_eq!(options.revision, revision);
+        assert_eq!(options.report.unwrap().refusal.as_deref(), Some(class));
+        match (result, expected) {
+            (SaveResult::Refused, None) => {}
+            (SaveResult::Rejected { diagnostics }, Some(expected)) => {
+                let [only] = &diagnostics[..] else {
+                    panic!("{diagnostics:?}")
+                };
+                assert_eq!((only.rule.as_str(), only.message.as_str()), expected);
+            }
+            (result, _) => panic!("{result:?}"),
+        }
+    }
+}
+
+/// Why a bundled pattern does not replace its installed version. That version
+/// and its rows are unchanged.
+#[derive(Debug)]
+pub(super) struct SystemRefusal {
+    /// The rule that a signed save of the pattern would report, or the class of
+    /// a refusal without one. It names no part of the pattern.
+    pub rule: &'static str,
+
+    detail: String,
+}
+
+impl SystemRefusal {
+    fn compile(detail: impl std::fmt::Display) -> Self {
+        Self {
+            rule: "compile",
+            detail: detail.to_string(),
+        }
+    }
+
+    fn save(reason: SaveRefusal) -> Self {
+        let class = reason.class();
+        diagnosis(reason).map_or_else(
+            || Self::class(class),
+            |(rule, detail)| Self { rule, detail },
+        )
+    }
+
+    fn class(class: ReasonClass) -> Self {
+        Self {
+            rule: class.name(),
+            detail: "The save was refused".into(),
+        }
+    }
+}
+
+impl std::fmt::Display for SystemRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "[{}] {}", self.rule, self.detail)
+    }
+}
+
+impl std::error::Error for SystemRefusal {}

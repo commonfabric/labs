@@ -206,4 +206,4 @@ async fn compile(rt: &Runtime, source: &StoredSourceBundle, plan: PlanHash) -> O
 
 #[cfg(test)]
 #[path = "compare/tests.rs"]
-mod tests;
+pub(super) mod tests;

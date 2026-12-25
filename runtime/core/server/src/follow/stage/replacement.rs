@@ -160,7 +160,7 @@ pub(super) fn install(
             )
             .sign(deployment)
             .map_err(|_| guard())?;
-            replay::retain(dir, new, proof.digest(), &payload).map_err(|_| guard())?;
+            replay::retain(dir, new.follow_id, proof.digest(), &payload).map_err(|_| guard())?;
             let digest = signed.digest().map_err(|_| guard())?;
             tx.writer.advance_with_admission(
                 deployment.did(),
