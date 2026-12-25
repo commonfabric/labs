@@ -841,6 +841,10 @@ For independent approval, set `require_plan_endorsement` to `true` in
 hex hash in `endorsed_plans` or approve individual bindings below. A server
 with this flag set and neither kind of approval refuses the action.
 
+A server with a later compiler does not replace a plan that these settings
+name, because the new plan has another hash. If the server refuses the plan,
+save the pattern again and list the new plan's hash.
+
 To endorse a single binding, add a `reviewed_actions` entry with
 `"kind": "template"`. Set `verb` to the handler ID and name the exact plan
 hash, template hash, and action node. An omitted `kind` or `"kind": "verb"`

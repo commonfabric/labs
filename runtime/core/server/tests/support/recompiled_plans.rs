@@ -18,7 +18,7 @@ use commonfabric_core_store::{
     binding::{SourceFiles, SourcePlan, Store},
     history::HOST,
 };
-use commonfabric_core_verify::UNDECLARED;
+use commonfabric_core_verify::{REFUSED, UNDECLARED};
 
 fn retitle(plan: &mut ExecutablePlan, from: &str, to: &str) {
     let before = plan.clone();
@@ -487,6 +487,39 @@ async fn a_source_that_no_longer_compiles_changes_nothing() {
     desk.withheld(&app).await;
     let reason = ended(&desk, &app).await.refused.unwrap();
     assert!(reason.starts_with("main.tsx:1:"), "{reason}");
+    desk.withheld(&app).await;
+    desk.works(&root, 0).await;
+    desk.server.stop().await;
+}
+
+#[tokio::test]
+async fn a_plan_that_a_setting_names_by_its_hash_stays() {
+    let source = PAGE.replace("NAME", "neighbor z");
+    let (mut desk, root) = Desk::rooted(&PAGE.replace("NAME", "root z")).await;
+    let app = desk.install(&source).await;
+    let source = source.replace("neighbor z", "neighbor z, second");
+    let app = save_with_older_compiler(&mut desk, app, &source).await;
+
+    // The operator asks for a press before anybody adds a row to this page.
+    let settings = json!({"reviewed_actions": [{
+        "plan": hex::encode(app.plan.0),
+        "verb": app.lock.exports.active["verb:entry#Page.add"],
+        "template": hex::encode([2; 32]),
+        "action": "Add",
+        "purpose": "add a row",
+        "inputs": {},
+    }]});
+    REFUSED.lock().unwrap().insert(app.plan);
+    let configure = |dir: &Path| {
+        // A test server with settings has its files in another folder.
+        fs::rename(dir.join("directory"), dir.join("spaces")).unwrap();
+        std::os::unix::fs::symlink("spaces", dir.join("directory")).unwrap();
+        fs::write(dir.join("creation.json"), settings.to_string()).unwrap();
+    };
+    let mut desk = desk.restart_after(configure).await;
+    desk.withheld(&app).await;
+    let reason = ended(&desk, &app).await.refused.unwrap();
+    assert!(reason.contains("names the plan by its hash"), "{reason}");
     desk.withheld(&app).await;
     desk.works(&root, 0).await;
     desk.server.stop().await;

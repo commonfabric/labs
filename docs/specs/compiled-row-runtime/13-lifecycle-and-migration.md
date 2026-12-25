@@ -358,9 +358,24 @@ source with the plan.
   A followed lineage stays followed, and the next release replaces the
   server's plan as it would replace the release's own (LIFE-90). A space that
   was restored from a backup first gets the releases that it lacks
-  (FOLLOW-46). One case is not built. The replacement map of a deprecated
-  lineage names the release's plan (FOLLOW-57), and until LABEL-126 is built it
-  does not cover the plan that the server made from the same source.
+  (FOLLOW-46). A retraction does not stop a release that a space runs
+  (FOLLOW-6), so the server also compiles the bundle of a retracted one.
+
+  Until LABEL-126 is built, what names the old plan by its hash does not cover
+  the plan that the server made from the same source. Two such cases matter
+  here:
+
+  - A setting of the operator (CLIENT-70) and the server's own rules for agent
+    proposals (EFFECT-54) can apply to a plan by its hash, or to one that it
+    links. The server then keeps the old plan, refused or outdated, unless a
+    setting or such a rule names the new plan too.
+  - The replacement map of a deprecated lineage names the release's plan
+    (FOLLOW-57). A space whose plan the server has replaced does not take the
+    lineage that the map names.
+
+  Writer lists and stored values lose nothing. A writer list names handlers of
+  its own plan by their numbers, which the lock keeps. The evidence that a
+  value carries never names a plan or a handler.
 
   The space records for the lineage which compiler version tried, and why the
   try gave no plan. If the source does not compile, or the space does not take
@@ -1164,7 +1179,8 @@ an outcome, a retry key, and a place in the batch log
   stays, and a save on the revision before the server's version is accepted.
   A page that reads a response
   through an input opens before and after its plan is replaced, and an owner
-  who goes back to the old plan keeps it. A plan of an older compiler that is
+  who goes back to the old plan keeps it. A plan that a setting of the operator
+  names by its hash is not replaced. A plan of an older compiler that is
   neither refused nor outdated is not compiled, and the space records nothing
   for it.
 - **T-LIFE-12. No reader of the Cell runtime.** A search of the engine's

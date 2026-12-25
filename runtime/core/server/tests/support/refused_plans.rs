@@ -132,8 +132,14 @@ impl Desk {
     }
 
     pub async fn restart(self) -> Self {
+        self.restart_after(|_| ()).await
+    }
+
+    /// Restarts the server after `change` of its files.
+    pub async fn restart_after(self, change: impl FnOnce(&Path)) -> Self {
         drop(self.owner);
         self.server.stop().await;
+        change(self.dir.path());
         let server = Server::start(self.dir.path(), 99).await;
         let owner = server.connect(1).await;
         Self {

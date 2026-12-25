@@ -27,6 +27,10 @@ const WAITS: [Duration; 3] = [
     Duration::from_secs(24 * 60 * 60),
 ];
 
+/// A rule about proposals or a setting of the operator would no longer apply
+/// after the replacement, until LABEL-126 is built.
+const NAMED: &str = "This server names the plan by its hash, and the new plan has another one";
+
 /// What the bundle of a plan gives, or why it gives no plan.
 type Compiled = Result<(CompileRequest, Box<CompiledPlan>), String>;
 
@@ -317,7 +321,12 @@ fn finish(
     if !counted && count(live, &running)?.is_none() {
         return Ok(None);
     }
+    let names = dir.policy.named_plans();
+    let named = live.application.plans.reaches(running.plan_hash, &names);
     let installed = match compiled {
+        Ok((_, plan)) if named && !names.contains(&PlanHash(plan.plan_hash)) => {
+            Err(NAMED.to_owned().into())
+        }
         Ok((request, plan)) => {
             if let Err(error) = stage::retain_recompiled(dir, live, running.lineage, &plan) {
                 log_error("Keeping a plan for a restore failed", error);

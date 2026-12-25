@@ -515,6 +515,7 @@ async fn startup_recognizes_every_release_of_the_proposals() {
     publish(&dir, &key).unwrap();
     for (pattern, delegate) in earlier.iter().chain([&*PROPOSALS]).zip(delegates) {
         let hash = pattern.hash();
+        assert!(policy.named_plans().contains(&hash));
         let release = policy.supplied.proposals(hash).unwrap();
         assert_eq!(release.propose, Some(pattern.verb("propose")));
         assert!(!policy.reviews(hash, VerbId(pattern.verb("propose"))));
@@ -532,6 +533,7 @@ async fn startup_recognizes_every_release_of_the_proposals() {
     }
     for plan in [other.hash(), HOME_ROOT.hash()] {
         assert!(!policy.supplied.contains(plan));
+        assert!(!policy.named_plans().contains(&plan));
     }
 }
 
