@@ -384,3 +384,18 @@ fn a_collection_that_something_else_holds_is_not_copied() {
     assert_eq!(cells.len(), 1);
     assert!(Aligned::default().values(&copy, &result));
 }
+
+/// A page can make another long text for each row, which only the kept calls
+/// still hold.
+#[test]
+fn the_arguments_of_kept_calls_count_towards_the_limit_once() {
+    let public = LabelDictionary::new().public();
+    let datum = |value| Datum::new(value, public.clone());
+    let totals = Totals::default();
+    let text = datum(Value::Text("x".repeat(100_000).as_str().into()));
+    assert!(totals.hold(std::slice::from_ref(&text)) >= 100_000);
+    assert_eq!(totals.hold(std::slice::from_ref(&text)), 0);
+    let list = datum(Value::Array(vec![text.clone(), text]));
+    let bytes = totals.hold(std::slice::from_ref(&list));
+    assert!((1..100_000).contains(&bytes), "{bytes}");
+}

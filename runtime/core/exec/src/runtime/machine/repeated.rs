@@ -31,10 +31,11 @@ const MAX_TEXT: usize = 4096;
 /// How many calls are kept that differ only in labels.
 const MAX_LABELS: usize = 8;
 
-/// A limit for the allocations of the kept calls of one paint.
+/// A limit for what the kept calls of one paint hold. The call that reaches it
+/// is the last one that is kept.
 const MAX_KEPT_BYTES: usize = 64 * 1024 * 1024;
 
-/// What an entry costs besides the allocations of its call.
+/// What an entry costs besides its arguments and the allocations of its call.
 const ENTRY_BYTES: usize = 1024;
 
 /// The calls that one paint of one session has computed. An evaluator with this
@@ -60,9 +61,29 @@ pub struct CallCounts {
 #[derive(Default)]
 struct Totals {
     bytes: Cell<usize>,
+    /// The values in the arguments of the kept calls. They stay allocated as
+    /// long as the store, so no other value gets one of these addresses.
+    held: RefCell<HashSet<*const Value>>,
     counts: Cell<CallCounts>,
     /// Set while a repeated call is computed only to compare it.
     checking: Cell<bool>,
+}
+
+impl Totals {
+    /// Gives the size of the arguments of a call that is now kept. A value that
+    /// several of them hold counts once.
+    fn hold(&self, args: &[Datum]) -> usize {
+        let mut held = self.held.borrow_mut();
+        let mut pending: Vec<_> = args.iter().collect();
+        let mut bytes = 0_usize;
+        while let Some(datum) = pending.pop() {
+            if held.insert(Rc::as_ptr(&datum.value)) {
+                bytes = bytes.saturating_add(datum.value.allocation_bytes());
+                pending.extend(datum.children());
+            }
+        }
+        bytes
+    }
 }
 
 impl RepeatedCalls {
@@ -109,11 +130,11 @@ impl Calls {
     }
 
     fn keep(&self, known: &mut Function, hash: u64, kept: Kept) {
-        let bytes = self.totals.bytes.get() + ENTRY_BYTES + kept.outcome.allocated;
         let entries = known.kept.entry(hash).or_default();
         if entries.len() < MAX_LABELS {
+            let bytes = self.totals.hold(&kept.args) + ENTRY_BYTES + kept.outcome.allocated;
+            self.totals.bytes.set(self.totals.bytes.get() + bytes);
             entries.push(Rc::new(kept));
-            self.totals.bytes.set(bytes);
         }
     }
 }
