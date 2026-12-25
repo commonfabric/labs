@@ -461,7 +461,7 @@ impl TextPass {
 pub(crate) struct TextMerges {
     scheduled: bool,
     foreground: TextWork,
-    pub(crate) pending: BTreeMap<u32, (crate::search::Index, MergeStep)>,
+    pending: BTreeMap<u32, (crate::search::Index, MergeStep)>,
     next: u32,
 }
 
@@ -1441,6 +1441,11 @@ impl Store {
     pub fn schedule_text_maintenance(&mut self) {
         self.text_merges.scheduled = true;
         self.text_merges.foreground = TextWork::Pressure;
+    }
+
+    /// Whether the maintenance queue still works on this index.
+    pub(crate) fn text_maintenance_holds(&self, id: u32) -> bool {
+        self.text_merges.pending.contains_key(&id)
     }
 
     /// Whether a writer turn can advance index maintenance.

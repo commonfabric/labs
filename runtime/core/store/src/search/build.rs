@@ -278,7 +278,7 @@ impl Store {
         if !reset {
             self.write(|w| w.start_text_reset(Index { id, fields: 1 }))?;
         }
-        if self.text_merges.pending.contains_key(&id) {
+        if self.text_maintenance_holds(id) {
             return Ok(false);
         }
         self.finish_text_reset(id)?;
