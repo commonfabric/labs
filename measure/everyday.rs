@@ -1,6 +1,6 @@
 //! Everyday reads and writes of one relation, by the order of its identifiers.
 //! usage: everyday DIR ROWS random|timed|mixed
-use std::{collections::BTreeMap, fs::File, os::fd::AsRawFd, path::Path, time::Instant};
+use std::{collections::BTreeMap, path::Path, time::Instant};
 use commonfabric_core_ir::{identity::*, plan::*};
 use commonfabric_core_store::{binding::{Row, RowLabels, Store, Window}, image::Cursor, schema::{Index, RelationKey, Value}};
 
@@ -25,14 +25,6 @@ fn plan() -> ExecutablePlan {
         rules: BTreeMap::new(), effects: BTreeMap::new(), templates: BTreeMap::new(), sub_plans: BTreeMap::new(), policies: BTreeMap::new(), labels: BTreeMap::new(), interface: Default::default(),
     }
 }
-fn cpu() -> f64 { let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 }; unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut t) }; t.tv_sec as f64 * 1e3 + t.tv_nsec as f64 / 1e6 }
-/// Takes the pages of the file out of the system's cache.
-fn drop_cache(path: &Path) { for s in ["", "-wal"] { let p = format!("{}{s}", path.display()); if let Ok(f) = File::open(p) { f.sync_all().unwrap(); let len = f.metadata().unwrap().len() as usize; if len > 0 { unsafe { let at = libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, f.as_raw_fd(), 0); assert!(at != libc::MAP_FAILED); assert_eq!(libc::msync(at, len, libc::MS_INVALIDATE), 0); libc::munmap(at, len); } } } } }
-/// The bytes that this process wrote to files (ri_logical_writes), and read from the disk.
-fn usage() -> [u64; 40] { unsafe extern "C" { fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut [u64; 40]) -> i32; } let mut u = [0; 40]; assert_eq!(0, unsafe { proc_pid_rusage(std::process::id() as i32, 4, &mut u) }); u }
-fn written() -> u64 { usage()[WRITES] }
-const WRITES: usize = 29;
-
 struct Bench { store: Option<Store>, path: std::path::PathBuf, ids: Vec<[u8; 32]>, rng: Rng, seq: u64, mode: String, secret: SpaceIdentity, n: u64, body: String }
 impl Bench {
     fn id(&mut self) -> [u8; 32] {
@@ -53,17 +45,18 @@ impl Bench {
             visibility: BTreeMap::from([(Index::Owner, 0), (Index::Declared(1), 0), (Index::Declared(3), 0)]) }
     }
     fn s(&mut self) -> &mut Store { self.store.as_mut().unwrap() }
+    /// Prints the pages that an operation reads after the store has opened: mean, median, most.
     fn time(&mut self, name: &str, samples: usize, cold: bool, mut op: impl FnMut(&mut Bench) -> usize) {
-        let (mut wall, mut proc, mut bytes, mut got) = (vec![], vec![], vec![], 0);
-        for i in 0..samples + if cold { 0 } else { samples / 5 } {
-            if cold { self.store.take().unwrap().park().unwrap(); drop_cache(&self.path); self.store = Some(Store::open(&self.path).unwrap()); self.s().read(|s| s.log_head()).unwrap(); }
-            let (b, c, t) = (written(), cpu(), Instant::now());
+        if !cold { for _ in 0..samples { op(self); } return }
+        let (mut pages, mut got) = (vec![], 0);
+        for _ in 0..samples {
+            self.store.take().unwrap().park().unwrap(); self.store = Some(Store::open(&self.path).unwrap()); self.s().read(|s| s.log_head()).unwrap();
+            self.s().take_work();
             got = op(self);
-            let w = t.elapsed().as_secs_f64() * 1e3; let c = cpu() - c;
-            if cold || i >= samples / 5 { wall.push(w); proc.push(c); bytes.push((written() - b) as f64) }
+            pages.push(self.s().take_work().pages_read);
         }
-        let q = |v: &mut Vec<f64>, p: f64| { v.sort_by(f64::total_cmp); v[((v.len() - 1) as f64 * p) as usize] };
-        println!("{}\t{}\t{name}{}\t{:.4}\t{:.4}\t{:.4}\t{:.0}\t{got}", self.mode, self.n, if cold { " cold" } else { "" }, q(&mut wall, 0.5), q(&mut wall, 0.95), proc.iter().sum::<f64>() / proc.len() as f64, q(&mut bytes, 0.5));
+        pages.sort(); let sum: u64 = pages.iter().sum();
+        println!("{}\t{}\t{name}\t{:.3}\t{}\t{}\t{got}", self.mode, self.n, sum as f64 / pages.len() as f64, pages[pages.len() / 2], pages[pages.len() - 1]);
     }
     fn empty_log(&mut self) { self.store.take().unwrap().park().unwrap(); self.store = Some(Store::open(&self.path).unwrap()); }
     fn get(&mut self, ids: &[[u8; 32]]) -> usize { self.s().read(|s| { let mut n = 0; for id in ids { n += s.get(RELATION, id)?.is_some() as usize } Ok(n) }).unwrap() }
@@ -71,7 +64,7 @@ impl Bench {
         self.s().read(|s| Ok(s.ordered_page(RELATION, Window { index, class: 0, prefix, reverse, limit }, after.as_ref())?.len())).unwrap() }
     fn reads(&mut self, when: &str) {
         for cold in [false, true] {
-            let k = if cold { 60 } else { 1000 };
+            let k = if cold { 400 } else { 1 };
             self.time(&format!("{when}row by id"), k, cold, |b| { let i = b.rng.below(b.ids.len() as u64) as usize; let id = b.ids[i]; b.get(&[id]) });
             self.time(&format!("{when}50 rows by id, spread"), k, cold, |b| { let ids: Vec<_> = (0..50).map(|_| { let i = b.rng.below(b.ids.len() as u64) as usize; b.ids[i] }).collect(); b.get(&ids) });
             self.time(&format!("{when}50 rows by id, neighbors"), k, cold, |b| { let i = b.rng.below(b.ids.len() as u64 - 50) as usize; let ids = b.ids[i..i + 50].to_vec(); b.get(&ids) });
@@ -79,7 +72,7 @@ impl Bench {
             self.time(&format!("{when}window of 50, middle"), k, cold, |b| { let at = 1_600_000_000 + b.rng.below(b.n) as i64 * 60; b.window(Index::Declared(1), &[], false, 50, Some(Cursor { values: vec![Some(Value::Int(at))], id: [0; 32] })) });
             self.time(&format!("{when}filter with 200 hits"), k, cold, |b| { let g = b.rng.below((b.n / 200).max(1)) as i64; b.window(Index::Declared(3), &[Some(Value::Int(g))], false, 200, None) });
         }
-        let k = if self.n > 10_000 { 5 } else { 60 };
+        let k = 2;
         for cold in [false, true] { self.time(&format!("{when}scan of all rows"), k, cold, |b| b.s().read(|s| s.scan_relation(RELATION)).unwrap().len()); }
     }
 }
