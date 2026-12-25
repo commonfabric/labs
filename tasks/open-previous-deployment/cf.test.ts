@@ -135,6 +135,15 @@ describe("cf", () => {
         await expect(session.request({ op: "read", address: "cf://a" }))
           .rejects.toThrow();
       });
+
+      it("fails when cf ends while the request is written", async () => {
+        const cf = await program("exec >&-; sleep 0.2");
+        await using session = new Session(cf, access);
+        // More than a pipe holds, so that the write ends only with cf.
+        const args = "x".repeat(1 << 20);
+        await expect(session.request({ op: "call", address: "cf://a", args }))
+          .rejects.toThrow("The cf session ended");
+      });
     });
   });
 });

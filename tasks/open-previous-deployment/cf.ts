@@ -181,14 +181,19 @@ export class Session implements AsyncDisposable {
     );
   }
 
-  async #open(
+  /**
+   * Sends a request and returns its number without waiting for the write. `cf`
+   * can end during the write and so fail the request, and the caller has to
+   * await the reply by then.
+   */
+  #open(
     request: Reply,
     waiting: { reply: (reply: Reply) => void; fail: (error: Error) => void },
-  ) {
+  ): number {
     if (this.#failure) throw this.#failure;
     const id = ++this.#id;
     this.#waiting.set(id, waiting);
-    await this.#send({ ...request, id });
+    this.#send({ ...request, id }).catch(waiting.fail);
     return id;
   }
 
@@ -199,7 +204,7 @@ export class Session implements AsyncDisposable {
   ask(request: Reply): Promise<Reply> {
     return patiently(async () => {
       const answer = Promise.withResolvers<Reply>();
-      const id = await this.#open(request, {
+      const id = this.#open(request, {
         reply: answer.resolve,
         fail: answer.reject,
       });
@@ -244,7 +249,7 @@ export class Session implements AsyncDisposable {
   ): Promise<void> {
     const met = Promise.withResolvers<void>();
     let last: Reply[] | undefined;
-    const id = await this.#open({ op: "follow", address, named: true }, {
+    const id = this.#open({ op: "follow", address, named: true }, {
       reply(reply) {
         if (reply.status !== "first" && reply.status !== "delta") {
           met.reject(new CfError(`follow ${address}`, refusal(reply)));
