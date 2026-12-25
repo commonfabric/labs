@@ -5024,3 +5024,39 @@ export default pattern((s: PatternState<State>) => ({
     assert_eq!(texts(app.view(1), "p"), shown);
     app.shutdown().await;
 }
+
+/// A trial and not a check: which reduced patterns change before the answer on
+/// the page of a root, which gets rows.
+#[tokio::test]
+async fn trial_presses_on_short_lists() {
+    let cases = [
+        ("r1", include_str!("gesture_delivery/short_lists/r1.tsx")),
+        ("r2", include_str!("gesture_delivery/short_lists/r2.tsx")),
+        ("r3", include_str!("gesture_delivery/short_lists/r3.tsx")),
+        ("r4", include_str!("gesture_delivery/short_lists/r4.tsx")),
+        ("r5", include_str!("gesture_delivery/short_lists/r5.tsx")),
+        ("r6", include_str!("gesture_delivery/short_lists/r6.tsx")),
+        ("r9", include_str!("gesture_delivery/short_lists/r9.tsx")),
+        ("r10", include_str!("gesture_delivery/short_lists/r10.tsx")),
+        ("r11", include_str!("gesture_delivery/short_lists/r11.tsx")),
+    ];
+    for (name, source) in cases {
+        let mut app = Harness::install(compile(source), &[1]).await;
+        if source.contains(">Fill<") {
+            app.fire(0, click("Fill")).await;
+        }
+        let before = format!("{:?}", app.view(0));
+        let pressed = app.submit(0, click("One"));
+        let predicted = format!("{:?}", pressed.predicted);
+        let sent = pressed.event.is_some();
+        app.settle(pressed).await;
+        let after = format!("{:?}", app.view(0));
+        println!(
+            "TRIAL {name}: sent {sent}, changes at all {}, at once {}, complete at once {}",
+            before != after,
+            before != predicted,
+            predicted == after
+        );
+        app.shutdown().await;
+    }
+}
