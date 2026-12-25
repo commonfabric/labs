@@ -7160,6 +7160,39 @@ fn captured_state_keeps_the_read_and_write_on_distinct_fields() {
 }
 
 #[test]
+fn an_arm_in_a_function_of_a_view_takes_only_the_values_that_it_uses() {
+    let (_, plan) = accepted(&request(
+        r#"
+        import {UI,pattern,type PatternState,type Default} from '@commonfabric/pattern-language';
+        type State={flag:Default<boolean,false>; shown:Default<string,"">; other:Default<string,"">};
+        function pick(flag:boolean,shown:string,other:string):string {
+            const long=other+"!";
+            const short=shown+"?";
+            return flag ? short : long;
+        }
+        export const App=pattern((s:PatternState<State>)=>({
+            [UI]:<p>{pick(s.flag,s.shown,s.other)}</p>
+        }));
+    "#,
+    ));
+    let arms: Vec<_> = plan
+        .functions
+        .iter()
+        .flat_map(|function| &function.body.instructions)
+        .filter_map(|instruction| match &instruction.operation {
+            Operation::If { yes, no, .. } => Some((yes, no)),
+            _ => None,
+        })
+        .collect();
+    let [(yes, no)] = arms.as_slice() else {
+        panic!("{arms:?}")
+    };
+    assert_eq!(yes.arguments.len(), 1);
+    assert_eq!(no.arguments.len(), 1);
+    assert_ne!(yes.arguments, no.arguments);
+}
+
+#[test]
 fn session_handlers_omit_every_kind_of_unused_input() {
     use commonfabric_core_ir::plan::{InputId, Prediction, TemplateNode};
     let src = r#"

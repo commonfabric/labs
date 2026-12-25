@@ -52,6 +52,7 @@ const PLAN_CHANGES: &[&str] = &[
     "A handler can `push` to a list that it takes from its state by name.",
     "A function can end with an assignment, and with a call that gives no value.",
     "An event arrow passes values that the event sends by their own names. [refused]",
+    "An arm or a loop in a function of a view takes only the values that it uses.",
 ];
 
 /// The compiler's version. A higher one is a later compiler.
