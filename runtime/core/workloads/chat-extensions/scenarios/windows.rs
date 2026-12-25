@@ -50,7 +50,7 @@ fn whisper(
     let mut dest = space.read(d, lunch, "Ada");
     let (handler, event) = dest
         .receive(source, d, delivery, &mut space.labels, |site, _, _| {
-            Some(site)
+            named(source, site)
         })
         .unwrap();
     dest.protect_occurrence(

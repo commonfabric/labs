@@ -28,7 +28,7 @@ impl Frame {
         entry: &commonfabric_core_exec::runtime::Staged,
         endpoints: &BTreeMap<Id, PlanHash>,
         labels: &LabelDictionary,
-        class: impl Fn(&Datum) -> HostResult<u32>,
+        mut class: impl FnMut(&Datum) -> HostResult<u32>,
     ) -> HostResult<Captured> {
         let Change::CreateInstance { target, instance } = &entry.change else {
             return Err("Expected creation".into());
