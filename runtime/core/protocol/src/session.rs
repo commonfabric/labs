@@ -14,6 +14,10 @@ pub use routing::Routing;
 /// The server accepts the first view address in field 15 of an engine open.
 pub const FIRST_VIEW: &str = "first-view";
 
+/// The server accepts, in field 17 of an engine open, the hashes of plans that
+/// the client kept. It leaves the bytes of those plans out of each `first`.
+pub const HELD_PLANS: &str = "held-plans";
+
 /// Requests one more challenge on an authenticated connection.
 pub const FURTHER: u8 = 30;
 

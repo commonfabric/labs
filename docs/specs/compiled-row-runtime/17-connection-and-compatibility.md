@@ -219,6 +219,20 @@ reads them only after it has sent `welcome`.
   2,048 UTF-8 bytes). This requests reads on the authenticated session.
   The address grants no authority and does not enter the signature or
   the session anchor.
+  When `challenge` offers `held-plans`, an engine client that lists it in
+  `understands` may name in tag 17 of `open` the hashes of plans that it
+  keeps ([REPLICA-59](30-client-replica.md#kept-plans)): 1 to 64 distinct
+  32-byte hashes in increasing byte order, one after another. An `open`
+  with any other value there is refused with `authentication`. Where the
+  offers in `welcome` include `held-plans`, each `first` of the session
+  names such a plan in its table of plans with an empty byte string in
+  place of the plan. The field asks for fewer bytes and does nothing else.
+  It grants no authority, and enters neither the signature nor the session
+  anchor. The server applies it to a finished message, after every
+  decision about access and labels, so that it changes no decision and no
+  other message. It does not say whether the server knows a hash that a
+  `first` does not name. A client ends the connection when a `first` names
+  a plan that it does not keep.
   When enrolling a device, the client may include the issuer's signed
   home-space genesis as a `create` message in tag 12. The issuer must be
   both the space identifier and its first owner. This requires one direct,
@@ -287,7 +301,8 @@ reads them only after it has sent `welcome`.
      matching its ID and kind. Without a matching presentation
      the sequence ends. The subscription starts with an empty cursor, a
      window of 65,536, no parameters, no held plans and no saved
-     positions.
+     positions. The plans that `open` names (CONN-8) are left out of the
+     response as out of any other `first`.
 - **CONN-10.** A nonce is used once. An `open` that names a nonce the
   server did not send on this connection, or that arrives after the time
   the deployment's configuration allows, is refused.
@@ -355,6 +370,7 @@ struct Open {
     core: Option<CoreSupport>, // plan formats and execution profiles
     client: Option<ClientInfo>, // name and build, for diagnosis
     first_view: Option<Address>, // first-view on an engine session
+    held_plans: Vec<Hash>, // held-plans on an engine session
 }
 
 struct Welcome {
@@ -518,7 +534,8 @@ struct Welcome {
   | An unsettled event and its bytes | It settles or is rejected ([CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event)) |
 
   An engine client keeps these in its replica, which
-  [Client replica](30-client-replica.md) specifies.
+  [Client replica](30-client-replica.md) specifies. A browser with no
+  replica keeps plans under REPLICA-59.
 
 ## Failure modes this design rules out
 
@@ -537,6 +554,7 @@ struct Welcome {
 | A client written in another language decodes rows with its own reading of the format | CONN-2 | T-CONN-1 | E-009 |
 | The description or a refusal tells a caller with no role which spaces a server holds | CONN-4, CONN-11 | T-CONN-12 | E-043 |
 | An event or batch signature signed in an earlier session is replayed on a new connection, or two sessions on one connection share a `session_anchor` or `micro` transport key | CONN-24, CONN-26 | T-CONN-16 | |
+| A client names the hash of a plan that it was never sent, and learns from the response whether the server has it | CONN-8 | T-CONN-17 | |
 
 ## Tests
 
@@ -679,6 +697,12 @@ struct Welcome {
   the second session and on the reconnected session, a `renew` keeps the
   first session's `session_anchor` and `session_slot` valid, and a `micro`
   frame authenticated with another session's `micro_mac_key` is refused.
+- **T-CONN-17. Held plans.** An `open` that names the plans of a view gets
+  its `first` with their hashes and no plan bytes, and with every other field
+  as a session that names none gets it. An `open` that names a hash the view
+  does not use gets the same bytes as one that names none. A person without
+  access gets the same refusal whether or not the hash is of a plan that the
+  server holds. A server that does not offer `held-plans` sends every plan.
 
 ## Interfaces to other modules
 

@@ -1,6 +1,11 @@
 /** Device credentials and the signing operations available to a row shell. */
 
-import { binaryRecords, recordBytes } from "@commonfabric/client/host";
+import {
+  binaryRecords,
+  forgetPlans,
+  KeptPlans,
+  recordBytes,
+} from "@commonfabric/client/host";
 import { isPlainObject } from "@commonfabric/js-values/types";
 import {
   type Bytes,
@@ -213,6 +218,14 @@ export interface DeviceRequest {
   ): Promise<DeviceIdentity>;
 }
 
+/** Returns the delegation in a stored device record, or nothing in any other. */
+function storedLink(record: unknown) {
+  if (!isPlainObject(record)) return;
+  const { chain } = record;
+  if (!Array.isArray(chain) || !recordBytes(chain[0])) return;
+  return decodeDelegation(chain[0]);
+}
+
 /** Verified `IDENT-11` control statement and optional `IDENT-24` read grant. */
 export interface PersonaSession {
   /** Persona principal DID named as issuer of the control statement. */
@@ -366,10 +379,9 @@ export class DeviceIdentity {
     }
     // Of two renewals in flight, the one that expires later is kept.
     const did = this.#key.did;
-    const earlier = ({ chain }: Record<string, unknown>) => {
-      if (!Array.isArray(chain) || !recordBytes(chain[0])) return false;
-      const saved = decodeDelegation(chain[0]);
-      return saved.delegate === did && saved.expires !== undefined &&
+    const earlier = (record: unknown) => {
+      const saved = storedLink(record);
+      return saved?.delegate === did && saved.expires !== undefined &&
         saved.expires < expires;
     };
     if (this.#storage) {
@@ -451,6 +463,22 @@ export class DeviceIdentity {
           further: false,
         },
       }));
+    });
+  }
+
+  /**
+   * Starts to read the plans that this device kept for the pages of `space`.
+   * They are all removed with the link, with its replacement by another device
+   * key, and when `restore()` finds that it has expired.
+   *
+   * @returns The plans, or `undefined` for a device that is not stored.
+   */
+  keptPlans(space: string): KeptPlans | undefined {
+    if (!this.#storage) return;
+    const { server, principal, did } = this;
+    return new KeptPlans(this.#storage, { server, principal, space }, {
+      key: storageKey,
+      holds: (record) => storedLink(record)?.delegate === did,
     });
   }
 
@@ -744,11 +772,11 @@ export class DeviceIdentity {
             now,
             storage,
           );
-          await binaryRecords(storage).write(storageKey, {
+          await forgetPlans(storage, [[storageKey, {
             principal,
             deviceSeed: seed,
             chain: [copy],
-          });
+          }]]);
           storage.removeItem(storageKey);
           return device;
         } finally {
@@ -813,11 +841,11 @@ export class DeviceIdentity {
         }
       }
       await record("record-delegation", statement.slice());
-      await binaryRecords(storage).write(storageKey, {
+      await forgetPlans(storage, [[storageKey, {
         principal: link.issuer,
         deviceSeed: seed,
         chain: [statement],
-      });
+      }]]);
       storage.removeItem(storageKey);
       return device;
     } finally {
@@ -825,10 +853,13 @@ export class DeviceIdentity {
     }
   }
 
-  /** Forgets both copies so a future restore cannot recreate the link. */
+  /**
+   * Forgets both copies so a future restore cannot recreate the link, and
+   * every plan that the device kept.
+   */
   static async unlink(storage: StoragePort) {
     storage.removeItem(storageKey);
-    await binaryRecords(storage).write(storageKey, undefined);
+    await forgetPlans(storage, [[storageKey, undefined]]);
   }
 
   /**
@@ -839,7 +870,8 @@ export class DeviceIdentity {
    * @returns The device, or `undefined` where no link is saved, the saved
    *   link has expired or is for another server than `server`, or its
    *   statement is not one a server takes. The last is forgotten, so the host
-   *   starts again with a new key.
+   *   starts again with a new key. The plans that an expired link kept are
+   *   removed.
    */
   static async restore(
     storage: StoragePort,
@@ -879,6 +911,7 @@ export class DeviceIdentity {
       }
       if (link.expires !== undefined && link.expires <= now()) {
         if (text !== null) storage.removeItem(storageKey);
+        await forgetPlans(storage);
         return;
       }
       if (server !== undefined && link.server !== server) return;

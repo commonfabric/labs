@@ -55,6 +55,10 @@ export async function connectDevice(
   firstView?: string,
 ) {
   const { identity, base } = deployment;
+  // The read runs while the connection opens, and `open` does not wait for it.
+  const space = spaceDigest(did);
+  const kept = device.keptPlans(space);
+  let heldPlans: Bytes[] = [];
   const { socket, homeRoot, profileRoot } = await deviceChannel(deployment);
   socket.binaryType = "arraybuffer";
   const ready = Promise.withResolvers<Welcome>();
@@ -80,6 +84,13 @@ export async function connectDevice(
       if (message.kind === "closing" || message.kind === "refused") {
         ending = true;
         socket.close();
+        if (
+          message.reason === "authority" || message.reason === "authentication"
+        ) {
+          kept?.forget().catch((error) =>
+            console.warn("Cannot remove the kept plans", error)
+          );
+        }
         end(message).then(
           () =>
             ready.reject(new Error("Session ended (" + message.reason + ")")),
@@ -89,6 +100,9 @@ export async function connectDevice(
       }
       if (message.kind === "challenge" && !proof) {
         if (!message.offers.includes("first-view")) firstView = undefined;
+        if (kept && message.offers.includes("held-plans")) {
+          heldPlans = kept.hashes();
+        }
         serverTime = message.time;
         started = performance.now();
         proof = device.open(
@@ -96,13 +110,20 @@ export async function connectDevice(
           identity,
           message,
           browserSupport,
-          firstView ? ["base", "presence", "first-view"] : ["base", "presence"],
+          [
+            "base",
+            "presence",
+            ...(firstView ? ["first-view" as const] : []),
+            ...(heldPlans.length ? ["held-plans" as const] : []),
+          ],
           homeRoot,
         );
         const { message: open } = proof;
         socket.send(
           encodeControl(
-            open.clientKind === "engine" ? { ...open, firstView } : open,
+            open.clientKind === "engine"
+              ? { ...open, firstView, heldPlans }
+              : open,
           ),
         );
         return;
@@ -133,7 +154,7 @@ export async function connectDevice(
     }
   });
   const welcome = await ready.promise;
-  const engine = new EngineSession(socket);
+  const engine = new EngineSession(socket, kept);
   if (firstView && welcome.offers?.includes("first-view")) {
     engine.prepareFirstView(firstView);
   }
@@ -152,6 +173,17 @@ export async function connectDevice(
     engine,
     welcome,
     nextRequest,
+
+    /**
+     * Keeps the plans of a page for the next one, if the page is of the space
+     * that this connection opened for. A failure only costs time then.
+     */
+    keepPlans(of: string, plans: Bytes) {
+      if (!kept || of !== space) return;
+      kept.keep(plans).catch((error) =>
+        console.warn("Cannot keep the plans", error)
+      );
+    },
   };
 }
 

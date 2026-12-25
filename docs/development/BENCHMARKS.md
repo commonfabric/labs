@@ -151,7 +151,9 @@ list with the steps that fill it with data.
 - "Finished" is the drawing of the last change. A press can show one style at
   once and the rest with the server's answer, so compare both.
 - "Answer" is the server's first message after the press.
-- The line "first" is the first opening after the server started.
+- The line "first" is the first opening after the server started. The browser
+  keeps the plans of that opening, and the other openings do not receive them
+  again.
 
 `--output` also writes counts that are the same on a slow or busy machine: the
 bytes on the socket, the rows that the server read, its transactions and syncs,
