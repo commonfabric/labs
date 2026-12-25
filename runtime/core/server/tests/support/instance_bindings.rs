@@ -9651,17 +9651,15 @@ type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"O
 type State = {
     secret:Confidential<Default<string,"">,Owner>;
     notes:MaxConfidentiality<Default<{text:string}[],[]>,Owner>;
-    drafts:MaxConfidentiality<Default<{text:string}[],[]>,Owner>;
 };
 const keep = handler<{text:string},State>(({text},s)=>{s.secret=text;});
-const add = handler<{text:string},State>(({text},s)=>{
-    s.notes.push({text}); s.notes.push({text:s.secret});
-    if (s.secret!=="") {s.drafts.push({text:"hidden"});}
-});
+const add = handler<{text:string},State>(({text},s)=>{s.notes.push({text});});
+const tell = handler<{text:string},State>((_,s)=>{s.notes.push({text:s.secret});});
+const hide = handler<{text:string},State>(({text},s)=>{if (s.secret!=="") {s.notes.push({text});}});
 export const Page = pattern((s:PatternState<State>)=>({
-    keep:keep(s), add:add(s), [UI]:<div>
+    keep:keep(s), add:add(s), tell:tell(s), hide:hide(s), [UI]:<div>
+        <p>{isUnavailable(s.secret) ? "withheld" : s.secret}</p>
         <ul>{s.notes.map(note=><li>{isUnavailable(note.text) ? "withheld" : note.text}</li>)}</ul>
-        <ol>{s.drafts.map(draft=><li>{draft.text}</li>)}</ol>
     </div>
 }));
 "#;
@@ -9678,17 +9676,18 @@ async fn a_limited_session_reads_the_rows_of_a_page_that_its_limit_admits() {
     let space = space_for_root(&mut owner).await;
     let grant = SpaceVerb::Grant(person(2), Role::Reader);
     commit(&mut owner, space, 10, grant).await;
-    let both = SOME_PRIVATE_ROWS.replace("OWNER", &did(&id(1)));
-    let drafts = "<ol>{s.drafts.map(draft=><li>{draft.text}</li>)}</ol>";
-    let notes = both.replace(drafts, "");
+    let source = SOME_PRIVATE_ROWS.replace("OWNER", &did(&id(1)));
+    let page = pattern(&mut owner, space, &source, 11).await;
     let mut wrong = vec![];
-    for (n, source, all, less) in [
-        (11, notes, "public secret", "public"),
-        (21, both, "public secret hidden", "refused"),
+    for (n, last, all, less) in [
+        (20, None, "public secret", "public"),
+        (30, Some("tell"), "public secret", "public"),
+        (40, Some("hide"), "public secret hidden", "refused"),
     ] {
-        let page = pattern(&mut owner, space, &source, n).await;
-        let app = instance(&mut owner, space, &page, n + 1, &[]).await;
-        for (n, verb, text) in [(n + 2, "keep", "secret"), (n + 3, "add", "public")] {
+        let app = instance(&mut owner, space, &page, n, &[]).await;
+        let first = [("keep", "secret"), ("add", "public")];
+        let steps = first.into_iter().chain(last.map(|verb| (verb, "hidden")));
+        for (n, (verb, text)) in (n + 1..).zip(steps) {
             let text = vec![("text", Argument::Text(text.into()))];
             super::part_lookups::call(&mut owner, app, verb, n, text).await;
         }
@@ -9696,7 +9695,8 @@ async fn a_limited_session_reads_the_rows_of_a_page_that_its_limit_admits() {
         for (name, private, mut program) in programs(&server).await {
             let shown = match open_view(&mut program, view.clone()).await {
                 ServerMessage::First(first) => {
-                    let sent = [first.rows, first.dictionaries.identifiers].concat();
+                    let names = first.dictionaries.identifiers;
+                    let sent = [first.rows, first.support_rows, names].concat();
                     let mut texts = vec!["public", "secret", "hidden"];
                     texts.retain(|part| contains_value(&sent, text(part)));
                     texts.join(" ")
