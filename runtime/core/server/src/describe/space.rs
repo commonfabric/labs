@@ -78,6 +78,7 @@ impl Resolver<'_> {
         describe_path(
             store,
             request,
+            &self.path_reader(),
             |member, names| {
                 let id = Id::from_bytes(member.instance);
                 let instance = store.read(|s| s.instance(id)).ok()??;
@@ -103,9 +104,11 @@ impl Resolver<'_> {
 
     /// The fixed row query takes one binary identifier through the normal
     /// parameter codec. Its scope comes only from this session's identifiers.
+    /// `runs` says whether the server runs a plan of this space.
     pub fn read_row(
         &self,
         store: &Store,
+        runs: impl Fn(PlanHash) -> bool,
         ids: &SessionIds,
         request: &SubscribeMessage,
         options: &ReadOptions,
@@ -130,7 +133,9 @@ impl Resolver<'_> {
         )?;
         // Direct row requests bypass the view evaluator. Require the same
         // verified installation before returning any data to the session.
-        crate::http::PlanAssets::from_store(store, row.plan_hash).ok()?;
+        if !runs(row.plan_hash) {
+            return None;
+        }
         if let Some(fields) = &options.projection {
             let Type::Record(schema) = &row.ty else {
                 return None;

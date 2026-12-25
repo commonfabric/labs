@@ -910,7 +910,13 @@ ends.
   exports added after the wrapper was compiled. The input type states the
   minimum the body can use. An explicit output type must be satisfied by
   that minimum and the local fields. A local declaration takes precedence
-  in either source order, even if the caller cannot use it.
+  in either source order, even if the caller cannot use it. Whoever may not
+  read the input gets none of its exports through the wrapper. They can still
+  bind the wrapper. The members that the input type declares then count as its
+  exports, wherever the input leads. Pages and handlers get each value with
+  the label of the input as well ([DATA-12](05-data-model.md)). A handler
+  cannot send to a verb through an input that not everyone may read, because
+  what the receiver stores would tell where the input leads.
 
   Only the result spread delegates. Spread inside a data expression copies
   its statically known fields. A pattern that names individual fields in
@@ -988,7 +994,11 @@ ends.
   apart a value that is pending, refused, or in error (LANG-92). An offer
   that is empty reads as `undefined` where `T` includes it. That is not
   the same as an offer that cannot be read, so a view offers to make a
-  profile only where the person's home says there is none.
+  profile only where the person's home says there is none. The rest of the
+  view does not need the wish and is shown. An event whose handler uses
+  the wish is refused with a message that names it (VIEW-84), except that
+  an optional wish whose offer the caller may not read is `undefined` there
+  (DATA-93).
 - **LANG-115.** The name in a wish is a name that root patterns export.
   It has no meaning to the compiler, the core, or a host (SERVER-6), and
   this specification fixes none. Which names the root pattern of a home
@@ -1361,9 +1371,15 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   an effect's does (LANG-65): pending, then the verb's result, or an error
   that holds a refusal's reason, and a refused event is not sent again. The
   error carries the label of what the refusal depends on (LABEL-32), as the
-  result carries that of what the verb returned. A row of a list that cannot
-  be evaluated does not hold back the events of the other rows where each
-  callback reads only its own row
+  result carries that of what the verb returned. If the verb returned nothing,
+  a call that names a type for its result has neither a result nor an error,
+  and `pending` is false. A call that names no type reads `true` once its event
+  ran. That `true` carries only the label of what decided that the handler ran
+  to its end. If the result type of the verb includes a boolean, such a call
+  reads the boolean that the verb returned, no result if the verb returned
+  nothing, and `true` for any other value, with the label of what the verb
+  returned. A row of a list that cannot be evaluated does not hold back
+  the events of the other rows where each callback reads only its own row
   ([VIEW-110](07-queries-views-and-rules.md#rules)). An event that reads a
   session-scope or a presence field is a compile error (CLIENT-56). So is
   `once` in a handler, which sends a verb an event by calling it (LANG-41).
@@ -1867,6 +1883,20 @@ declarations. Compiling a pattern requires no TypeScript type check.
     `Object.assign(row, { a: row.b, b: row.a })` exchanges two fields. LANG-19
     says what an absent entry does. With a record literal as its target it gives
     a new record.
+- **LANG-156.** A function on a text costs what it reads.
+  - `length`, a read by index, `at`, `charAt`, `charCodeAt` and `codePointAt`
+    cost the same at every position of a text of any length. In a text with
+    characters outside ASCII they cost a little more.
+  - `slice`, `substring`, `startsWith` and `endsWith` cost in proportion to the
+    length of the part that they copy or compare. `indexOf`, `lastIndexOf` and
+    `includes` cost in proportion to the distance from the position where they
+    start to the match, or to the end of the text. A loop that finds each line
+    of a text with `text.indexOf("\n", start)` therefore reads the text once. A
+    search for half of a surrogate pair reads the whole text.
+  - `+`, `concat` and a template literal copy all their parts. A loop that
+    appends to a text copies the text in each pass. An array with one `join`
+    after the loop copies it once.
+  - Every other function reads the whole text.
 - **LANG-141.** `JSON.parse(text)` takes its type from the declaration that
   receives the result, as in `const page: Page = JSON.parse(text)`, or from
   `as`. The type is built from booleans, numbers, strings, `null`, literals of

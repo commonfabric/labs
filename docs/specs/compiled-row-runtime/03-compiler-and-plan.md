@@ -211,6 +211,11 @@ with it.
   Such a call has no result for a constant to hold. Two calls with the same name
   need a function each, declared in the handler.
 
+  All calls of `push` that add to one list in a handler are one site, named by
+  the handler and the list. The site numbers the rows that an event adds
+  (DATA-17), so a list can have a `push` in both branches of an `if`. Another
+  `push` changes neither the entry in the lock nor a row that exists.
+
   A lock can also number these sites by their order. Such a lock says
   which entry a site continues only together with the source that it was made
   from. A server has that source and gives the entries their names when it
@@ -843,9 +848,9 @@ know about a plan without reading its body.
 
 - **PLAN-51.** The interface lists each exported output with its row type
   and its label derivation, each exported query with its parameters, each
-  verb with its event type, its result type, its declared effects, and the
-  requirements a caller has to meet, and each minimum interface the plan
-  provides.
+  verb with its event type, the names of its arguments, its result type, its
+  declared effects, and the requirements a caller has to meet, and each
+  minimum interface the plan provides.
 - **PLAN-103.** A row type records the scope of each field, and `presence` is
   one of the four. For a presence field the plan states the type of its value,
   its declared label, and its default. Each handler lists the presence fields
