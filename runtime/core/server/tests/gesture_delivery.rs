@@ -5617,78 +5617,65 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
   <b>{s.presses}</b>
   <ul>{searchText(s.links.filter((l) => FILTER), "boat", { fields: (l) => [l.note] }).slice(0, 20).map((hit) => <li>{hit.row.note}</li>)}</ul>
 </main> }));"#;
-    println!("| filter | rows | open ms | press that adds a row ms | other press ms | hits |");
-    println!("| --- | ---: | ---: | ---: | ---: | ---: |");
+    println!(
+        "| filter | state | rows | open ms | press that adds a row ms (slowest) | other press ms | hits |"
+    );
+    println!("| --- | --- | ---: | ---: | ---: | ---: | ---: |");
+    let median = |times: &mut Vec<f64>| {
+        times.sort_by(f64::total_cmp);
+        times[times.len() / 2]
+    };
     for filter in ["l.stop !== undefined", r#"l.note !== """#] {
-        let mut app = Harness::install(compile(&source.replace("FILTER", filter)), &[1]).await;
-        app.fire(0, click("Add")).await;
-        let mut presses = 0;
-        for rows in [1_000, 10_000, 100_000] {
-            while presses < rows / 1_000 {
+        for rows in [1_000, 5_000, 10_000, 100_000] {
+            let mut app = Harness::install(compile(&source.replace("FILTER", filter)), &[1]).await;
+            app.fire(0, click("Add")).await;
+            for _ in 0..rows / 1_000 {
                 let done = app.fire(0, click("Link")).await;
                 assert!(
                     matches!(done.outcome, Some(Outcome::Committed { .. })),
                     "{:?}",
                     done.outcome
                 );
-                presses += 1;
             }
-            let mut opened = Vec::new();
-            for _ in 0..5 {
-                let began = std::time::Instant::now();
-                app.reload(0).await;
-                opened.push(began.elapsed().as_secs_f64() * 1000.0);
-            }
-            let mut pressed = [Vec::new(), Vec::new()];
-            for (button, times) in ["One", "Other"].into_iter().zip(&mut pressed) {
+            for (state, remove) in [
+                ("all rows there", None),
+                ("a row without references removed", Some("Drop spare")),
+                ("a referred row removed", Some("Drop linked")),
+            ] {
+                if let Some(remove) = remove {
+                    if remove == "Drop linked" && ON_MAIN {
+                        break;
+                    }
+                    app.fire(0, click("Spare")).await;
+                    app.fire(0, click(remove)).await;
+                }
+                let mut opened = Vec::new();
                 for _ in 0..5 {
                     let began = std::time::Instant::now();
-                    app.fire(0, click(button)).await;
-                    times.push(began.elapsed().as_secs_f64() * 1000.0);
+                    app.reload(0).await;
+                    opened.push(began.elapsed().as_secs_f64() * 1000.0);
                 }
+                let presses = if rows == 10_000 { 100 } else { 5 };
+                let mut pressed = [Vec::new(), Vec::new()];
+                for (button, times) in ["One", "Other"].into_iter().zip(&mut pressed) {
+                    for _ in 0..presses {
+                        let began = std::time::Instant::now();
+                        app.fire(0, click(button)).await;
+                        times.push(began.elapsed().as_secs_f64() * 1000.0);
+                    }
+                }
+                let [one, other] = &mut pressed;
+                println!(
+                    "| `{filter}` | {state} | {rows} | {:.1} | {:.1} ({:.1}) | {:.1} | {} |",
+                    median(&mut opened),
+                    median(one),
+                    one[one.len() - 1],
+                    median(other),
+                    app.view(0).all("li").count()
+                );
             }
-            let [one, other] = &mut pressed;
-            let median = |times: &mut Vec<f64>| {
-                times.sort_by(f64::total_cmp);
-                times[2]
-            };
-            println!(
-                "| `{filter}` | {rows} | {:.1} | {:.1} | {:.1} | {} |",
-                median(&mut opened),
-                median(one),
-                median(other),
-                app.view(0).all("li").count()
-            );
+            app.shutdown().await;
         }
-        app.shutdown().await;
-        // Presses that add a row to 10,000 rows, after a row that nobody refers
-        // to is removed, and then after one that all refer to.
-        let mut app = Harness::install(compile(&source.replace("FILTER", filter)), &[1]).await;
-        app.fire(0, click("Add")).await;
-        for _ in 0..10 {
-            app.fire(0, click("Link")).await;
-        }
-        for (button, refused_on_main) in [("Drop spare", false), ("Drop linked", true)] {
-            if refused_on_main && ON_MAIN {
-                break;
-            }
-            app.fire(0, click("Spare")).await;
-            app.fire(0, click(button)).await;
-            let mut times = Vec::new();
-            for _ in 0..100 {
-                let began = std::time::Instant::now();
-                app.fire(0, click("One")).await;
-                times.push(began.elapsed().as_secs_f64() * 1000.0);
-            }
-            times.sort_by(f64::total_cmp);
-            println!(
-                "| `{filter}`, after {button} | 10000 | | {:.1} (slowest of 100: {:.1}) | | {} |",
-                times[50],
-                times[99],
-                app.view(0).all("li").count()
-            );
-        }
-        app.shutdown().await;
     }
 }
 
