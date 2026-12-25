@@ -3209,9 +3209,11 @@ impl Shared {
         }
         let directory = self.clone();
         self.tasks.spawn(async move {
+            let queued = std::time::Instant::now();
             for predecessor in prior {
                 predecessor.cancelled().await;
             }
+            let queued = queued.elapsed();
             let round = std::time::Instant::now();
             let cut = pending.first().map(|item| item.cut);
             // A space the gate refuses defers the wave rather than failing
@@ -3546,6 +3548,9 @@ impl Shared {
                 // The wave had every participant reserved. They are free now for
                 // as long, before the next round of events (VIEW-112).
                 let delay = std::time::Duration::from_millis(due).max(round);
+                println!(
+                    "TRACE wave queued {queued:?} took {round:?} due {due} ms, next in {delay:?}"
+                );
                 tokio::select! {
                     _ = directory.stop.cancelled() => (),
                     _ = directory.next_round(delay) => {
@@ -16050,7 +16055,9 @@ export const Pages=pattern((s:PatternState<State>)=>{
     /// a list in the other one send an event for each row.
     #[tokio::test]
     async fn measure_events_after_a_change_in_another_space() -> HostResult<()> {
-        println!("| rows | all sent after ms | longest wait for the list's space ms | for the changed space ms | median wait ms | reads |");
+        println!(
+            "| rows | all sent after ms | longest wait for the list's space ms | for the changed space ms | median wait ms | reads |"
+        );
         println!("| ---: | ---: | ---: | ---: | ---: | ---: |");
         for rows in [80, 320, 640] {
             measure_events(rows).await?;
@@ -16132,7 +16139,11 @@ export const Listener=pattern((s:PatternState<State>)=>{
             waits[0].push(asked.elapsed());
             turn.slot.wake(shared, listener.id)?;
             let store = turn.slot.live.as_ref().unwrap().core.store();
-            if store.read(|s| s.scan_relation(listener.relation("note")))?.len() == rows {
+            if store
+                .read(|s| s.scan_relation(listener.relation("note")))?
+                .len()
+                == rows
+            {
                 break;
             }
             assert!(began.elapsed() < Duration::from_secs(600));

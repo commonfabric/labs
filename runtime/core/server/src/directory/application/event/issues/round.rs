@@ -23,6 +23,18 @@ pub(super) struct Round {
     sending: Duration,
     /// The rules that have sent an event, each with its instance.
     served: BTreeSet<([u8; 32], RuleId)>,
+    tries: u32,
+}
+
+impl Drop for Round {
+    fn drop(&mut self) {
+        println!(
+            "TRACE round {:?} sending {:?} tries {}",
+            self.began.elapsed(),
+            self.sending,
+            self.tries
+        );
+    }
 }
 
 impl Round {
@@ -38,6 +50,7 @@ impl Round {
             limit,
             sending: Duration::ZERO,
             served: BTreeSet::new(),
+            tries: 0,
         }
     }
 
@@ -46,6 +59,7 @@ impl Round {
     pub(super) fn tried(&mut self, rule: ([u8; 32], RuleId), began: Instant, sent: bool) {
         if sent {
             self.served.insert(rule);
+            self.tries += 1;
         }
         self.sending += began.elapsed();
     }
