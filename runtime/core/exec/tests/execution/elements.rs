@@ -247,8 +247,8 @@ fn a_sort_whose_comparison_captures_a_value_moves_elements_with_their_authors() 
         right,
     };
     let mut body = PureBody::new(vec![number; 3]);
-    let last = body.add(number, subtract(ValueId(1), ValueId(2)));
-    let order = body.add(number, subtract(last, ValueId(0)));
+    let difference = body.add(number, subtract(ValueId(0), ValueId(1)));
+    let order = body.add(number, subtract(difference, ValueId(2)));
     let compare = body.finish(&mut plan, number, order);
     let mut body = PureBody::new(vec![list, number]);
     let start = body.constant(number, start);
@@ -279,10 +279,7 @@ fn a_sort_whose_comparison_captures_a_value_moves_elements_with_their_authors() 
     let Value::Array(found) = &*found.value else {
         panic!("Expected a list")
     };
-    assert_eq!(found.len(), numbers.len());
-    for number in &numbers {
-        assert!(found.contains(number), "{number:?}");
-    }
+    assert_eq!(*found, [2, 0, 4, 3, 1].map(|i| numbers[i].clone()));
 }
 
 #[test]

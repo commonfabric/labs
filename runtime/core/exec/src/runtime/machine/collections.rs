@@ -494,9 +494,9 @@ impl Machine<'_, '_, '_> {
                     _ => {
                         vm.charge(1)?;
                         let mut args = vm.spare_slots.pop().unwrap_or_default();
-                        args.extend_from_slice(captures);
                         args.push(Slot::of(a.clone()));
                         args.push(Slot::of(b.clone()));
+                        args.extend_from_slice(captures);
                         let result = vm.nested_call(compare, args, calls, None)?;
                         vm.operand(&result.label)?;
                         vm.branch_on()?;
