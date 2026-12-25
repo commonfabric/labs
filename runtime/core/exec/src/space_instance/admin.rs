@@ -2606,6 +2606,20 @@ impl SpaceInstance {
             .or_else(|| self.admin.removed.get(&id).map(|life| life.start))
     }
 
+    /// The last batch that bound an input of this instance again after the
+    /// instance was created.
+    pub fn last_rebinding(&self, id: Id) -> Option<u64> {
+        let inputs = (id, InputId(0))..=(id, InputId(u32::MAX));
+        let versions = self
+            .admin
+            .binders
+            .range(inputs)
+            .map(|(_, versions)| versions);
+        // An input keeps every binding it ever had, the latest last.
+        let latest = versions.filter_map(|versions| versions.last());
+        latest.map(|&(batch, _)| batch).max()
+    }
+
     /// Restores the scalar and instance bindings visible at a retained branch base.
     /// Missing prior evidence fails closed instead of substituting main.
     pub fn bindings_at(
