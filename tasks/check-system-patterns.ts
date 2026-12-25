@@ -134,10 +134,10 @@ async function main() {
     return;
   }
   const other = await changed(await compilerSources(REPO_ROOT));
+  const refused: Parameters<typeof fault>[0] = [];
   await withBaseTree(base, async (tree) => {
     const after = await compilerPath();
     const before = other ? await baseCompiler(base, tree) : after;
-    const refused = [];
     for (const refusal of await update(before, join(tree, SYSTEM))) {
       const directories = [tree, REPO_ROOT].map((root) =>
         join(root, SYSTEM, refusal.pattern.toLowerCase())
@@ -145,9 +145,12 @@ async function main() {
       const differences = await urgentDifferences(directories, [before, after]);
       refused.push({ refusal, differences });
     }
-    if (refused.length > 0) throw new Error(fault(refused, name));
-    console.log(`A server that runs the patterns of ${name} updates them.`);
   });
+  if (refused.length > 0) {
+    console.error(fault(refused, name));
+    Deno.exit(1);
+  }
+  console.log(`A server that runs the patterns of ${name} updates them.`);
 }
 
 if (import.meta.main) await main();
