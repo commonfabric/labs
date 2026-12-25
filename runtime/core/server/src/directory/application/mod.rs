@@ -3,8 +3,10 @@
 
 mod compose;
 pub use compose::Child;
-pub(in crate::directory) use compose::{Attempt, Blocked};
-pub(crate) use compose::{Program, Trail, passed_on, unavailable_instance};
+pub(in crate::directory) use compose::{Attempt, Blocked, Ended};
+pub(crate) use compose::{
+    Program, Trail, passed_on, unavailable_instance, unavailable_member, unavailable_members,
+};
 pub use inputs::attach;
 mod context;
 mod demand;
@@ -51,7 +53,7 @@ use commonfabric_core_ir::{
     identity::{Id, SpaceIdentity},
     plan::*,
 };
-use commonfabric_core_kernel::LabelDictionary;
+use commonfabric_core_kernel::{FactoredLabel, LabelDictionary};
 use commonfabric_core_store::events::{AdmissionConfig, IngressReservations, ReadAdmission};
 use commonfabric_core_store::{
     binding::Store,
@@ -148,8 +150,6 @@ pub(super) struct Worker {
     /// The edges the current read did not complete, because of `held` or
     /// because the provider failed. Its result cannot answer another read.
     pub cuts: RefCell<std::collections::BTreeSet<super::SpaceId>>,
-    /// The number of edges on the longest path the current read followed.
-    pub height: std::cell::Cell<usize>,
     /// How often `project_with()` ran since the work log last took the number.
     pub projections: std::cell::Cell<u64>,
     pub homes: crate::exec_core::roots::Homes,
@@ -493,7 +493,6 @@ impl Worker {
             held: Default::default(),
             remote: Default::default(),
             cuts: Default::default(),
-            height: Default::default(),
             projections: Default::default(),
             homes: Default::default(),
             identity: Arc::new(store.space_identity()?),
@@ -1650,6 +1649,17 @@ impl Execution<'_> {
             }
             rows = visible;
         }
+        let person = delegated
+            .map(|person| crate::describe::clearance_at(person, &store, time))
+            .zip(peer);
+        let admits = |label: &FactoredLabel| {
+            clearance.allows(label)
+                || person.as_ref().is_some_and(|(person, peer)| {
+                    person.allows(label)
+                        && bindings::portable(label)
+                            .is_some_and(|l| peer.verified.admits_read_label(&l))
+                })
+        };
         let mut references = inputs::References::new();
         for (&input, binding) in &bindings {
             if let Source::Reference(edge) = &binding.source {
@@ -1673,21 +1683,13 @@ impl Execution<'_> {
                         })
                     })
                     .ok()??;
-                // The session reads with its own access or with that of the
-                // person it reads for (IDENT-24), as it reads a row.
-                let readable = |clearance: &commonfabric_core_kernel::Clearance| {
-                    reference.readable(&did(&actor.0), clearance, policy.time)
-                };
-                if !readable(&clearance)
-                    && !delegated
-                        .is_some_and(|p| readable(&crate::describe::clearance_at(p, &store, time)))
-                {
+                if !reference.readable(&did(&actor.0), admits, policy.time) {
                     return None;
                 }
                 dependencies.insert(edge.instance);
                 references.insert(input, reference);
             } else {
-                inputs::readable(binding, &store, &clearance)?;
+                inputs::readable(binding, &store, admits)?;
             }
         }
         let uses_roles = !configured && inputs::uses_roles(plan);
