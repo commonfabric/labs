@@ -7,20 +7,25 @@ use commonfabric_core_protocol::{
     source::{LockMode, SaveResult, SourceMessage, SourceResult},
 };
 
-/// An earlier save that got no answer here. See [`Client::unanswered_save`].
-pub struct Unanswered {
+/// A save that this client sent before. See [`Client::earlier_saves`].
+pub struct EarlierSave {
     pub event_id: Id,
 
     /// Whether the server can no longer be asked what became of it.
     pub expired: bool,
+
+    /// The answer in the journal.
+    pub receipt: Option<Json>,
 }
 
 /// An editor guards the lineage revision even for comment-only changes.
+#[derive(Clone, Copy)]
 pub enum Condition {
     First,
     Revision(u64),
 }
 
+#[derive(Clone)]
 pub struct Save {
     pub bundle: SourceBundle,
     pub condition: Condition,
@@ -58,16 +63,22 @@ impl Client {
             .transpose()
     }
 
-    /// Finds an earlier save that is the same as `save` and that this client got
-    /// no answer for. Unless it is expired, [`Client::replay`] gives its result,
-    /// where a new event would meet the revision that it raised (LIFE-66). A
-    /// save that names no revision has none, because the same source can be
-    /// installed twice on purpose.
-    pub fn unanswered_save(&self, address: &Address, save: &Save) -> Result<Option<Unanswered>> {
+    /// The journaled saves that are the same as `save`, oldest first, or only
+    /// those without an answer. Unless one is expired, [`Client::replay`] gives
+    /// its result, where a new event is refused for the revision that it raised
+    /// (LIFE-66). A save that names no revision has none, because the same source
+    /// can be installed twice on purpose.
+    pub fn earlier_saves(
+        &self,
+        address: &Address,
+        save: &Save,
+        unanswered: bool,
+    ) -> Result<Vec<EarlierSave>> {
         if save.check || !matches!(save.condition, Condition::Revision(_)) {
-            return Ok(None);
+            return Ok(vec![]);
         }
-        self.pending_save(address, &self.save_request(address, save, save.event_id)?)
+        let request = self.save_request(address, save, save.event_id)?;
+        self.same_saves(address, &request, unanswered)
     }
 
     pub async fn send_save(&mut self, address: &Address, save: Save) -> Result<Json> {

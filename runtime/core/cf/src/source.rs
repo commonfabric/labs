@@ -123,25 +123,49 @@ pub async fn save(client: &mut Client, address: &Address, mut save: Save) -> Res
     Ok(reply)
 }
 
-/// Returns the result of the same save if this client sent one before and got
-/// no answer. Otherwise sends `save`. If the server can no longer say what became
-/// of the earlier one, the reply names it as `unanswered`.
+/// Returns the result of the same save if this client sent one before that the
+/// server committed. Otherwise sends `save`. If that is refused for its revision
+/// and nobody can say what became of an earlier one, the reply names the earlier
+/// one as `unanswered`.
 pub async fn save_again(client: &mut Client, address: &Address, save: Save) -> Result<Json> {
-    let Some(earlier) = client.unanswered_save(address, &save)? else {
-        return self::save(client, address, save).await;
-    };
-    if !earlier.expired {
-        let reply = client.replay(earlier.event_id).await?;
-        if reply["status"] != "unknowable" {
-            check_lock(&reply)?;
+    for earlier in client.earlier_saves(address, &save, true)? {
+        if !earlier.expired
+            && let Some(reply) = ask_again(client, earlier.event_id).await?
+        {
             return Ok(reply);
         }
     }
-    // The revision that the new save names refuses it if the earlier one, or
-    // another person's, was installed.
-    let mut reply = self::save(client, address, save).await?;
-    reply["unanswered"] = json!(hex::encode(earlier.event_id));
+    let mut reply = self::save(client, address, save.clone()).await?;
+    if reply["class"] != "guard" || !reply["revision"].is_u64() {
+        return Ok(reply);
+    }
+    // `cf outcome` and `cf replay` store the answer and leave the lock as it was.
+    let mut unknown = None;
+    for earlier in client.earlier_saves(address, &save, false)?.iter().rev() {
+        let status = earlier.receipt.as_ref().map(|receipt| &receipt["status"]);
+        if status.is_none_or(|status| status == "unknowable" || status == "undisclosed") {
+            unknown = unknown.or(Some(earlier.event_id));
+        } else if status.is_some_and(|status| status == "committed")
+            && !earlier.expired
+            && let Some(reply) = ask_again(client, earlier.event_id).await?
+        {
+            return Ok(reply);
+        }
+    }
+    if let Some(id) = unknown {
+        reply["unanswered"] = json!(hex::encode(id));
+    }
     Ok(reply)
+}
+
+/// The result of an earlier save, unless it installed nothing or the server no
+/// longer says what became of it. The server checks one that it never got as a
+/// new save.
+async fn ask_again(client: &mut Client, id: [u8; 32]) -> Result<Option<Json>> {
+    let reply = client.replay(id).await?;
+    check_lock(&reply)?;
+    let settled = ["refused", "unknowable", "undisclosed"].map(|status| reply["status"] == status);
+    Ok((!settled.contains(&true)).then_some(reply))
 }
 
 fn check_lock(reply: &Json) -> Result<()> {

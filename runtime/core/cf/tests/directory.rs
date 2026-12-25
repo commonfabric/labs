@@ -634,12 +634,20 @@ fn a_save_that_got_no_answer_is_sent_again_and_gives_its_result() {
     );
     assert_eq!(field(&s.ok(&["lineages", &space]), "3"), 2);
 
-    // With the answer known, the same command is a save of its own.
+    // `cf outcome` stores the answer and leaves the lock as it was.
+    fs::remove_file(&receipt).unwrap();
     forget_files();
-    assert_eq!(s.run(1, &save, 26)["revision"], 2);
+    let id = saved["client_event_id"].as_str().unwrap();
+    assert_eq!(s.ok(&["outcome", id])["status"], "committed");
+    assert_eq!(s.ok(&save)["client_event_id"], id);
+    assert_eq!(
+        fs::read_to_string(dir.join("lock")).unwrap(),
+        saved["lock"].as_str().unwrap()
+    );
 
     // Other source, another caller's event and another person do not get it.
     fs::remove_file(&receipt).unwrap();
+    forget_files();
     let id = "77".repeat(32);
     let named = [&["--event-id", &id], &save[..]].concat();
     assert_eq!(s.run(1, &named, 26)["revision"], 2);
@@ -730,12 +738,52 @@ fn a_save_whose_answer_is_too_old_to_ask_for_is_a_new_one_and_says_so() {
     bytes[time..time + 8].copy_from_slice(&1_u64.to_le_bytes());
     fs::write(&entry, bytes).unwrap();
 
-    let refused = s.run(1, &save, 26);
-    assert_ne!(refused["client_event_id"], id);
-    assert_eq!(refused["unanswered"], id);
-    let message = refused["message"].as_str().unwrap();
-    assert!(message.contains("got no answer"), "{message}");
+    // It says so each time.
+    for _ in 0..2 {
+        let refused = s.run(1, &save, 26);
+        assert_ne!(refused["client_event_id"], id);
+        assert_eq!(refused["unanswered"], id);
+        let message = refused["message"].as_str().unwrap();
+        assert!(message.contains("got no answer"), "{message}");
+    }
     assert_eq!(field(&s.ok(&["lineages", &space]), "3"), 2);
+}
+
+/// The server keeps a refusal over the revision, but not the revision that it
+/// had then.
+#[test]
+fn a_save_without_an_answer_that_was_refused_for_its_revision_gives_the_new_one() {
+    let s = Server::start();
+    let (space, _) = release_fixture(&s);
+    let dir = s.dir.path();
+    let path = dir.join("main.tsx");
+    let original = fs::read_to_string(&path).unwrap();
+    fs::copy(dir.join("lock"), dir.join("theirs")).unwrap();
+    let save = |comment: &str, lock: &str, exit| {
+        fs::write(&path, format!("{original}\n// {comment}\n")).unwrap();
+        let args = [
+            "save",
+            &space,
+            "main.tsx",
+            "--revision",
+            "1",
+            "--lock",
+            lock,
+        ];
+        s.run(1, &args, exit)
+    };
+    assert_eq!(save("Theirs.", "theirs", 0)["revision"], 2);
+    let refused = save("Mine.", "lock", 26);
+    let id = refused["client_event_id"].as_str().unwrap();
+    let receipt = dir.join("journal").join(id).with_extension("receipt");
+    fs::remove_file(receipt).unwrap();
+    let again = save("Mine.", "lock", 26);
+    assert_eq!(again["revision"], 2);
+    assert_eq!(again["unanswered"], Value::Null);
+    assert_eq!(
+        again["message"],
+        "Revision mismatch. The installed source is unchanged."
+    );
 }
 
 /// Writes `main.tsx` in a working copy. `body` changes the handler and leaves

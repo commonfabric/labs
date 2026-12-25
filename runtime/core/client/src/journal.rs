@@ -24,7 +24,7 @@ use tempfile::NamedTempFile;
 
 use crate::retry::{BusyKind, Outage, busy_after, retry_after};
 use crate::session::Key;
-use crate::source::Unanswered;
+use crate::source::EarlierSave;
 use crate::{
     Address, Client, ClientError, ClientResult, Entity, Id, Json, Label, Result, at, fixed, json,
     now, parse_lenient, space, usage, values,
@@ -649,24 +649,21 @@ impl Client {
         }
     }
 
-    /// Finds a journaled save without a receipt that is `request` under another
-    /// event. Of several that the server still answers, returns the oldest,
-    /// because the others met the revision that it raised.
-    pub(crate) fn pending_save(
+    /// The journaled saves that are `request` under another event, oldest first.
+    pub(crate) fn same_saves(
         &self,
         address: &Address,
         request: &(SourceMessage, Options),
-    ) -> Result<Option<Unanswered>> {
-        let expired = |entry: &Entry| now().saturating_sub(entry.timestamp) >= self.retry_window_ms;
-        let rank = |entry: &Entry| (expired(entry), entry.timestamp);
-        let mut found: Option<Entry> = None;
-        for id in self.journal.ids(true)? {
+        pending_only: bool,
+    ) -> Result<Vec<EarlierSave>> {
+        let mut found = Vec::new();
+        for id in self.journal.ids(pending_only)? {
             // Another process can clear an entry, and a damaged one is no save.
             let Ok(entry) = self.entry(id) else { continue };
-            if entry.verb != "save"
+            if id.as_slice() == request.1.client_event_id.as_deref().unwrap_or_default()
+                || entry.verb != "save"
                 || entry.target != address.to_string()
                 || entry.branch != self.branch
-                || found.as_ref().is_some_and(|f| rank(f) <= rank(&entry))
             {
                 continue;
             }
@@ -687,13 +684,16 @@ impl Client {
                 .client_event_id
                 .clone_from(&request.1.client_event_id);
             if (&message, &options) == (&request.0, &request.1) {
-                found = Some(entry);
+                let earlier = EarlierSave {
+                    event_id: id,
+                    expired: now().saturating_sub(entry.timestamp) >= self.retry_window_ms,
+                    receipt: self.journal.receipt(&entry)?,
+                };
+                found.push((entry.timestamp, earlier));
             }
         }
-        Ok(found.map(|entry| Unanswered {
-            event_id: entry.client_event_id,
-            expired: expired(&entry),
-        }))
+        found.sort_by_key(|(timestamp, _)| *timestamp);
+        Ok(found.into_iter().map(|(_, earlier)| earlier).collect())
     }
 
     /// Returns the original creation time and arguments for recovery on
