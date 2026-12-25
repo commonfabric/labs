@@ -322,4 +322,19 @@ mod tests {
         assert_eq!(dictionary.can_access_id(&part, &private), Ok(false));
         assert_eq!(page.requiring(&floor(concept)), part);
     }
+
+    #[test]
+    fn readers_differ_by_what_is_known_about_a_space_and_not_by_the_time() {
+        let alice = [Atom::User("did:key:alice".into())];
+        let at = |now| Clearance::new(&make_principal(now, &alice), &[], MemoPosition::default());
+        let space = [1; 32];
+        let reader = |now| at(now).with_spaces([(space, Membership::Reader)]);
+        let closed = |now| at(now).with_spaces([(space, Membership::NotReader)]);
+        assert!(reader(30).same_except_time(&reader(31)));
+        assert!(closed(30).same_except_time(&closed(31)));
+        for other in [at(30), reader(30)] {
+            assert!(!closed(30).same_requirements(&other));
+        }
+        assert!(!at(30).same_requirements(&reader(30)));
+    }
 }
