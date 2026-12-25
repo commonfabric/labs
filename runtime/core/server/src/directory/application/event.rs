@@ -1270,7 +1270,15 @@ impl Live {
                     {
                         Err(ReasonClass::Unavailable)
                     }
-                    Err(class @ (ReasonClass::Invalid | ReasonClass::NotFound)) => Err(class),
+                    // Such a refusal can depend on what the handler read, or on the
+                    // instance that it sent the event to. A session whose bound hides
+                    // the space is not told the reason (IDENT-17): the refusal is
+                    // recorded, and its outcome is then undisclosed.
+                    Err(class @ (ReasonClass::Invalid | ReasonClass::NotFound))
+                        if peer.direct_read(&self).is_some() =>
+                    {
+                        Err(class)
+                    }
                     Err(class) => Ok((
                         EventOverlay::new(invocation(
                             self.generation,
@@ -2352,8 +2360,10 @@ fn verb_access(
     if !crate::directory::follow::permits(core, &peer.verified, plan, verb) {
         // Only a session that can read learns which verbs there are (DATA-61).
         let reads = core.is_none_or(|core| {
+            let members = commonfabric_core_exec::roles::SpaceRoles::new(core.store().members());
             core.role(peer.session.principal)
                 .is_some_and(|role| role.min(peer.verified.cap()).can_read())
+                && peer.verified.admits_space(&members)
         });
         return Err(if reads {
             ReasonClass::SCOPE
