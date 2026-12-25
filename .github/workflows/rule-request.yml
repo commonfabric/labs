@@ -17,12 +17,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [unit tests, clippy]
+        check: [removal]
     steps:
       - name: 📥 Check out the commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: d5cd104f76d0a1413dca16ac377be830032aa865
+          ref: 62ce58c20b359c3303fe94d2d929f07c71df17f5
           fetch-depth: 0
           persist-credentials: false
       - name: ♻️ Restore the runtime's Rust dependencies
@@ -56,6 +56,10 @@ jobs:
               perl -0pi -e 's/let \(key, value\) = self\.entry\(frame, key, \*value\)\?;/let key = self.arg(frame, key)?; let value = self.added(|vm| vm.arg(frame, *value))?;/' exec/src/runtime/machine/collections.rs
               git diff | grep "^[+-]"
               cargo test --locked -p commonfabric-core-exec --test execution -- a_value_that_can_still_arrive ;;
+            "removal")
+              for n in 1 2 3 4 5; do t --lib -- the_files_of_a_space_go a_rule_that_fails_ends || bad=1; done
+              t --test directory_scale -- moved_files damaged_journal flat_directory || bad=1
+              test -z "$bad" ;;
             "diag") t --lib -- diag_ ;;
             "clippy") cargo clippy --locked -p commonfabric-core-server --all-targets -- -D warnings ;;
           esac
