@@ -6210,6 +6210,25 @@ pub(super) async fn upgrade(
     save_next(owner, target, source, lock, options).await.0
 }
 
+/// Saves a pattern's second version, whose list `Page.{list}` has no `field` any more.
+async fn save_without(
+    owner: &mut Socket,
+    target: Space,
+    source: &str,
+    lock: &PlanLock,
+    [list, field]: [&str; 2],
+) {
+    let relation = lock.relations.active[&format!("entry#Page.{list}")];
+    let mut options = options(30, Condition::ExpectedRevision(1));
+    options.edits.push(LockEdit {
+        section: format!("fields/{relation}"),
+        name: field.into(),
+        rename_to: None,
+    });
+    let (saved, _) = save_next(owner, target, source, lock, options).await;
+    assert!(matches!(saved, SaveResult::Accepted { .. }), "{saved:?}");
+}
+
 /// Saves the next version of a pattern, with the changes to its lock that `options` confirm.
 async fn save_next(
     owner: &mut Socket,
@@ -9261,8 +9280,8 @@ export const Page = pattern((s:PatternState<State>)=>({
         front.call(front.note, "add", args, 21).await;
         shows(front.open(2).await, "first item");
         let mut owner = front.server.connect(1).await;
-        let saved = upgrade(&mut owner, front.spaces[1], &later, &front.card, 30, 1).await;
-        assert!(matches!(saved, SaveResult::Accepted { .. }), "{saved:?}");
+        let removed = ["items", "former"];
+        save_without(&mut owner, front.spaces[1], &later, &front.card, removed).await;
         drop(owner);
         shows(front.open(2).await, "first calm item plain");
         for page in front.restarted(dir.path(), [1, 2]).await {
@@ -9319,8 +9338,7 @@ async fn a_page_shows_a_card_on_an_earlier_version_after_a_save_changed_its_line
             };
             check(front.open(2).await, ["first", "turns 0"]);
             let later = listing(r#"; color:Default<string,"red">"#, "");
-            let saved = upgrade(&mut owner, place, &later, &front.card, 30, 1).await;
-            assert!(matches!(saved, SaveResult::Accepted { .. }), "{saved:?}");
+            save_without(&mut owner, place, &later, &front.card, ["lines", "note"]).await;
             check(front.open(2).await, ["first", "turns 0"]);
             invoke_unit(&mut owner, card, "add", 61).await;
             invoke_unit(&mut owner, card, "change", 62).await;
