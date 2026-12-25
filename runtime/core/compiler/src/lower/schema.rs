@@ -1009,8 +1009,8 @@ impl Lower<'_, '_> {
         error.rule = "PLAN-50".into();
         error.message = format!(
             "{} may not write `{field}`. Only {allowed} may write this field, which another \
-             pattern passes here. Take a verb of that pattern as an input, and call it: from \
-             this handler without arguments, or from the view.",
+             pattern passes here. Take a verb of that pattern as an input, and call it from \
+             the view.",
             name(&id)
         );
         Some(error)

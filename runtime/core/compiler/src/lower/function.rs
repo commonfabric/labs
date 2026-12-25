@@ -1268,7 +1268,8 @@ impl<'a> Lower<'a, '_> {
             branch: f.branch.clone(),
             earlier: f.earlier.clone(),
             ceiling,
-            writers: policies.authorized_writers,
+            // A write to a field answers to the field's own policy.
+            writers: policies.authorized_writers.filter(|_| def.is_none()),
             dynamic: policies.authorized_writers.is_some(),
         }
     }
