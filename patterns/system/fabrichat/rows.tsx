@@ -128,12 +128,17 @@ export interface Conversation extends Chat {
 
 /** Shared rows, personal selections and session editors. */
 export interface Chat {
+  /** Name from the latest rename. Empty until an owner confirms the first. */
   title: TrustedActionWrite<
-    Default<string, "Design studio">,
+    Default<string, "">,
     typeof retitle,
     "RenameRoom",
     "FabriChat"
   >;
+
+  /** Name that the room is created with. The page shows it until a rename. */
+  firstTitle: Default<string, "Design studio">;
+
   direct: Default<string, "group">;
   uploads: PerUser<Default<PendingFile[], []>>;
   files: Default<SharedFile[], []>;
