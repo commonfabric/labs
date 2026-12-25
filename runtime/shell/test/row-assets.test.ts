@@ -1337,6 +1337,10 @@ it("shows an updated FabriChat room on a page that is open", () =>
       const room = join(system, "fabrichat", "main.tsx");
       const lock = join(dir, "room.lock");
       await copy(systemPatterns, system);
+      // The room looks up the profile of the person who has it open.
+      const home = await cli("home", "setup", entry);
+      await open(home.instance);
+      await createHomeProfile(page, "Ada");
       const { address } = await cli("create");
       const save = (...args: string[]) =>
         cli("save", address, room, "--root", system, "--lock", lock, ...args);
