@@ -2168,6 +2168,66 @@ fn an_administrative_row_write_unpublishes_the_text_indexes_of_its_collection() 
     }
 }
 
+/// SEARCH-17. An index that is being built takes the entries of the changed
+/// rows from the build, which has to read all rows again.
+#[test]
+fn an_administrative_row_write_starts_a_build_over_its_collection_again() {
+    for (changed, reads) in [
+        (R.relation, vec![1, 2, 1, 2, 3]),
+        (RelationId(2), vec![1, 2]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = searched(&dir.path().join("history"));
+        let plan = s.read(|s| s.published_text_sites(&R.lineage.0)).unwrap();
+        let mut definition = R.lineage.0.to_vec();
+        definition.extend(
+            plan.iter()
+                .find(|(_, id)| **id == DIRECTORY_TEXT)
+                .unwrap()
+                .0,
+        );
+        let site = search::Index {
+            id: DIRECTORY_TEXT,
+            fields: 1,
+        };
+        s.clear_text_site(site.id).unwrap();
+        s.build_text_index(site, &definition, R).unwrap();
+        let mut read = vec![];
+        let mut step = |s: &mut Store| {
+            let build = s.next_text_build().unwrap();
+            s.advance_text_build(build, |_, row| {
+                read.push(row.id[0]);
+                Ok(())
+            })
+            .unwrap()
+        };
+        // The numbers, their end, and the entries.
+        for _ in 0..3 {
+            assert!(!step(&mut s));
+        }
+        let key = RelationKey {
+            relation: changed,
+            ..R
+        };
+        let options = BatchOptions {
+            write_plane: Some(Box::new(move |w, _| w.upsert(key, &row(3, 3)))),
+            ..Default::default()
+        };
+        let mut overlay = Some(writes(vec![], &[]));
+        Sequencer::open(&mut s, BatchLimits::default())
+            .unwrap()
+            .submit(
+                vec![event(3)],
+                &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(overlay.take().unwrap()),
+                options,
+            )
+            .unwrap();
+        while !step(&mut s) {}
+        assert_eq!(read, reads, "{changed:?}");
+        assert!(published_text(&s, R.lineage).contains(&DIRECTORY_TEXT));
+    }
+}
+
 #[test]
 fn an_index_of_an_unknown_plan_stays_published_until_a_row_changes() {
     let dir = tempfile::tempdir().unwrap();

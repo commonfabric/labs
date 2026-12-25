@@ -2253,8 +2253,15 @@ pub(crate) mod tests {
             ExecSpaceCore::ensure_directory_text(store, &plan, hash, checked).unwrap()
         };
         let id = |n: u32| arrived(n, &[]).id;
-        for restart in [None, Some(3), Some(20)] {
-            let path = dir.path().join(format!("{restart:?}"));
+        // A second restart comes while the storage of the first build is erased.
+        for (restart, mut again) in [
+            (None, false),
+            (Some(3), false),
+            (Some(20), false),
+            (Some(20), true),
+        ] {
+            let case = format!("{restart:?} {again}");
+            let path = dir.path().join(&case);
             let mut store = unindexed(&path, &plan, ROWS);
             let indexes = store.indexes(relation).unwrap();
             let checked = &mut Checked::default();
@@ -2265,7 +2272,11 @@ pub(crate) mod tests {
                 assert!(store.text_maintenance_pending());
                 let done = ExecSpaceCore::advance_text_build(&mut store, checked).unwrap();
                 steps += 1;
-                if restart == Some(steps) {
+                let clearing = store
+                    .text_builds()
+                    .any(|b| format!("{b:?}").contains("Clear"));
+                if restart == Some(steps) || again && clearing {
+                    again &= !clearing;
                     drop(store);
                     store = Store::open(&path).unwrap();
                     assert!(store.text_builds().next().is_none());
@@ -2306,10 +2317,11 @@ pub(crate) mod tests {
                     break;
                 }
             }
+            assert!(!again, "the storage was erased at once");
             assert!(store.text_builds().next().is_none());
             let built = contents(&path);
             live.retain(|&n| shared(n));
-            assert_eq!(built[0].len(), live.len(), "{restart:?}");
+            assert_eq!(built[0].len(), live.len(), "{case}");
 
             // The numbers follow the identifiers of the rows that were there
             // at the start, and then the arrival of the others.
@@ -2320,14 +2332,14 @@ pub(crate) mod tests {
             let mut expected: Vec<_> = live.range(..ROWS).map(|&n| id(n)).collect();
             expected.sort();
             expected.extend(live.range(ROWS..).map(|&n| id(n)));
-            assert!(numbered == expected, "{restart:?}");
+            assert!(numbered == expected, "{case}");
 
             // The same index, built from the rows at once.
             let mut site = sites.sites[&plan.header.lineage][&QUERY].clone();
             store.clear_text_site(site.index.id).unwrap();
             let definition = Layout::Directory.definition(plan.header.lineage, hash, QUERY);
             build_directory_site(&mut store, relation, &mut site, &definition).unwrap();
-            assert!(contents(&path) == built, "{restart:?}");
+            assert!(contents(&path) == built, "{case}");
         }
     }
 
