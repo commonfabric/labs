@@ -5248,8 +5248,10 @@ interface State"#,
 #[tokio::test]
 async fn a_blank_control_receives_no_command_with_its_private_text() {
     for scope in ["PerSession", "PerUser"] {
-        for handler in ["undefined", "rename(s)"] {
-            let form = format!("{scope} {handler}");
+        // The server computes the rows of a page with an answer.
+        let answer = r#"<b>{generateText({ prompt: "" }).result ?? "idle"}</b>"#;
+        for (handler, answer) in [("undefined", ""), ("rename(s)", ""), ("rename(s)", answer)] {
+            let form = format!("{scope} {handler} {answer}");
             let source = PRIVATE_DRAFT
                 .replace(
                     "import { type",
@@ -5270,13 +5272,18 @@ export default"#,
                     &format!("oncf-input={{s.away ? {handler} : edit(s)}}"),
                 )
                 .replace("VALUE", "s.draft")
-                .replace("ANSWER", "<button onClick={flip(s)}>Flip</button>");
+                .replace(
+                    "ANSWER",
+                    &format!("<button onClick={{flip(s)}}>Flip</button>{answer}"),
+                );
             let mut app = Harness::install(compile(&source), &[1, 2]).await;
             app.fire(0, edit("Milk")).await;
             assert_eq!(app.view(0).one("cf-input").value, "Milk", "{form}");
             app.commands_hold(0, "Milk");
             let flipped = app.submit(0, click("Flip"));
-            assert_eq!(flipped.predicted.one("cf-input").value, "", "{form}");
+            if answer.is_empty() {
+                assert_eq!(flipped.predicted.one("cf-input").value, "", "{form}");
+            }
             app.settle(flipped).await;
             app.fire(1, click("Next")).await;
             app.reconnect(0).await;

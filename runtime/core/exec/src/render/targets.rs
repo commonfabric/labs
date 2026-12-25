@@ -11,7 +11,9 @@ pub(crate) fn bound_text(
 ) -> bool {
     let world = evaluator.world;
     let Some((key, field)) = world.inputs.get(&editor.input) else {
-        return false;
+        // A page whose rows the server computes has no input. The server made
+        // this check when it packed the value (`views::pack_output`).
+        return evaluator.delivered.is_some();
     };
     let Some(relation) = evaluator.plan().relations.get(&key.relation) else {
         return false;
