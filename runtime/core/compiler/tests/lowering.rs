@@ -6451,12 +6451,12 @@ export default pattern((s:PatternState<State>)=>{
     accepted(&request(
         &source.replace("message:e.message", "message:s.title"),
     ));
-    assert!(matches!(
-        parity(&request(
-            &source.replace("message:e.message", "message:s.saved")
-        )),
-        CompileResponse::Rejected(_)
-    ));
+    let undisclosed = source.replace("message:e.message", "message:s.saved");
+    assert!(
+        refused(&request(&undisclosed), "LANG-122")
+            .message
+            .contains("does not disclose")
+    );
 }
 
 #[test]

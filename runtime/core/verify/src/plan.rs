@@ -197,6 +197,7 @@ rejections! {
     InvalidLabelParameter(ParameterId),
     InvalidBinding,
     InvalidEventBinding,
+    UndisclosedArgument,
     DuplicateReviewedTemplate,
     InvalidBoundHandler(HandlerId),
     EventLookups,
