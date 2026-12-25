@@ -122,7 +122,7 @@ export const Proposals = pattern((state: PatternState<Inbox>, { viewer }) => {
     expire: expire(state),
     [UI]: (
       <section>
-        <h2>Agent proposals</h2>
+        <h2>Proposals of agents</h2>
         {proposals.map((r) => <p>{r.summary} · {r.status}</p>)}
       </section>
     ),
