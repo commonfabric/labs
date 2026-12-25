@@ -3014,6 +3014,47 @@ impl Effects {
                 .as_ref()
                 .map(|(id, plan)| (*id, plan.hash))
         };
+        println!(
+            "EFFECTS removed {} labels {} columns {} child {} edits {} patterns {} flags {} call {} destination {}",
+            self.removed_owners == other.removed_owners,
+            self.staged_labels == other.staged_labels,
+            self.session_columns == other.session_columns,
+            self.child == other.child,
+            self.edits == other.edits,
+            self.patterns == other.patterns,
+            self.flags == other.flags,
+            self.call == other.call,
+            destination(self) == destination(other)
+        );
+        if self.staged_labels != other.staged_labels {
+            println!(
+                "EFFECTS labels {:?} OTHER {:?}",
+                self.staged_labels, other.staged_labels
+            );
+        }
+        if let (Some(a), Some(b)) = (&self.child, &other.child) {
+            println!(
+                "EFFECTS child label {} plan {} instance {} bindings {} rows {} paths {}",
+                a.label == b.label,
+                a.plan == b.plan,
+                a.instance == b.instance,
+                a.bindings == b.bindings,
+                a.rows == b.rows,
+                a.paths == b.paths
+            );
+            println!("EFFECTS child labels {} {}", a.label, b.label);
+        }
+        for (a, b) in self.edits.iter().zip(&other.edits) {
+            println!(
+                "EFFECTS edit field {} staged {} class {} {}",
+                a.0 == b.0,
+                a.1 == b.1,
+                a.2,
+                b.2
+            );
+            println!("EFFECTS selected {:?}", a.1);
+            println!("EFFECTS whole {:?}", b.1);
+        }
         self.removed_owners == other.removed_owners
             && self.staged_labels == other.staged_labels
             && self.session_columns == other.session_columns
