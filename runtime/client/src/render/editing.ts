@@ -177,8 +177,9 @@ export class PendingEdits {
   settled(node: DomNode): boolean {
     if (!this.#entered.has(node)) return false;
     const control = this.#controls.get(node);
+    if (!control?.edits) return true;
     // A control does not report a text that the person has restored.
-    if (!control?.edits || this.#isGiven(node, control)) return true;
+    if (this.#isGiven(node, control)) return !control.open.size;
     return this.#entered.get(node)?.id !== undefined && !control.open.size;
   }
 
@@ -209,7 +210,9 @@ export class PendingEdits {
     reported: boolean,
   ): void {
     const edits = reportsEntry(element, eventType);
-    if (!edits && !submitsText(element, eventType)) return;
+    // A press that submits its own field discloses what the text replaces, so
+    // the field has to show each value.
+    if (!edits && !(reported && submitsText(element, eventType))) return;
     const control: Control = this.#controls.get(element) ?? {
       edits: false,
       edited: 0,
@@ -260,12 +263,14 @@ export class PendingEdits {
   /**
    * Whether a `change` tells only what the core gave the control. A browser
    * sends one when the core wrote the text after an edit and the person then
-   * leaves the field.
+   * leaves the field. A person's later edit counts, even if it restores the
+   * text.
    */
   repeats(element: DomElement, eventType: string): boolean {
     const control = this.#controls.get(element);
-    return !!control && isTyped(element) && isChange(eventType) &&
-      control.typed === undefined && this.#isGiven(element, control);
+    return !!control && !control.buffered && isTyped(element) &&
+      isChange(eventType) && control.typed === undefined &&
+      this.#isGiven(element, control);
   }
 
   /** Whether a control shows the text that the core gave it. */
@@ -354,18 +359,15 @@ export class PendingEdits {
    * the report of the text. After it, the core's own result for `event` does
    * not wait when the person has not typed since that gesture. A control whose
    * text only a press submits has to show what that press replaces, so there
-   * a new value from the server does not wait for the text.
-   *
-   * @param waiting Whether an earlier value for the control waits already.
+   * no value waits for the text.
    */
-  holds(node: DomNode, waiting: boolean, event?: RenderEvent): boolean {
+  holds(node: DomNode, event?: RenderEvent): boolean {
     const control = this.#controls.get(node);
     if (!control) return false;
     if (control.buffered && control.kept) return true;
     const gesture = event && this.#gestures.get(event);
     if (gesture && gesture.order >= control.edited) return false;
-    return control.open.size > 0 ||
-      (control.buffered && (waiting || gesture !== undefined));
+    return control.open.size > 0;
   }
 
   /** Records that a value replaced the text of a control. */

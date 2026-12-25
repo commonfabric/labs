@@ -476,6 +476,51 @@ describe("events", () => {
         ]);
       });
 
+      it("reports the shown text if the person entered it again", () => {
+        const { renderer, host, inner, events } = textField(tag, "cf-change");
+        const show = (value: string, gesture?: RenderEvent) =>
+          expect(renderer.apply([setHole(1, 0, value)], gesture)).toEqual([]);
+        const type = (...values: string[]) => {
+          for (const value of values) {
+            inner.value = value;
+            host.dispatch(new Event("input"));
+          }
+          host.dispatch(
+            new CustomEvent("cf-change", { detail: { value: inner.value } }),
+          );
+        };
+        type("Bread");
+        show("Bread", events[0]);
+        // The handler of a button clears the field only on the server.
+        type("", "Bread");
+        expect(events.map((event) => event.payload?.value)).toEqual([
+          "Bread",
+          "Bread",
+        ]);
+      });
+
+      it("shows later values after the person restored the text", () => {
+        const { renderer, host, inner, events } = textField(tag, "cf-change");
+        const show = (value: string, gesture?: RenderEvent) =>
+          expect(renderer.apply([setHole(1, 0, value)], gesture)).toEqual([]);
+        const type = (...values: string[]) => {
+          for (const value of values) {
+            inner.value = value;
+            host.dispatch(new Event("input"));
+          }
+          host.dispatch(
+            new CustomEvent("cf-change", { detail: { value: inner.value } }),
+          );
+        };
+        type("Bread");
+        show("Bread", events[0]);
+        type("Breads", "Bread");
+        for (const value of ["theirs", "theirs too"]) {
+          show(value);
+          expect(inner.value).toBe(value);
+        }
+      });
+
       it("keeps a buffered edit when another property changes", () => {
         const { renderer, host, inner, events } = textField(tag, "cf-change", [
           "value",

@@ -208,17 +208,21 @@ function ownText(reported: boolean, submits = "cf-submit") {
   );
   expect(renderer.apply([mount(1, 1), setHole(1, 0, "Old title")])).toEqual([]);
   const [field] = root.elements("cf-input");
-  const editor = { value: "New title" };
+  const editor = { value: "" };
   Object.assign(field, { shadowRoot: { querySelector: () => editor } });
-  const input = new Event("input");
-  input.composedPath = () => [new EventTarget()];
-  field.dispatch(input);
+  const enter = (text: string) => {
+    editor.value = text;
+    const input = new Event("input");
+    input.composedPath = () => [new EventTarget()];
+    field.dispatch(input);
+  };
+  enter("New title");
   const press = () => {
     field.dispatch(new Event("focusin"));
     if (!target) throw new Error("The control has no target");
     return target;
   };
-  return { target: press(), editor, press, renderer };
+  return { target: press(), field, editor, enter, press, renderer };
 }
 
 const fields = [
@@ -316,10 +320,25 @@ describe("ReviewTarget", () => {
       });
 
       it(`shows another person's value at once before \`${submits}\``, () => {
-        const { press, editor, renderer } = ownText(false, submits);
+        const { press, field, editor, enter, renderer } = ownText(
+          false,
+          submits,
+        );
         expect(renderer.apply([setHole(1, 0, "Their title")])).toEqual([]);
         expect(editor.value).toBe("Their title");
         expect(press().disclosed).toEqual({ 0: "Their title" });
+        // The result of another button does not wait either.
+        const button = {
+          instance: 1,
+          bindingIndex: 9,
+          eventType: "click",
+          handles: {},
+        };
+        renderer.pendingEdits.capture(button, field);
+        enter("New title");
+        renderer.apply([setHole(1, 0, "Suggested")], button);
+        expect(editor.value).toBe("Suggested");
+        expect(press().disclosed).toEqual({ 0: "Suggested" });
       });
 
       it(`discloses the text of \`${submits}\` if a handler receives the edits too`, () => {

@@ -1320,9 +1320,8 @@ export class Renderer {
 
   /** Returns whether a value could replace text that only the page knows. */
   #isOlder(writer: HoleWriter, gesture?: RenderEvent): boolean {
-    const waiting = this.#deferredWrites.has(writer);
     return writer.editingValue &&
-      this.#pendingEdits.holds(writer.node, waiting, gesture);
+      this.#pendingEdits.holds(writer.node, gesture);
   }
 
   /** Returns whether a write would replace text that a person composes. */
