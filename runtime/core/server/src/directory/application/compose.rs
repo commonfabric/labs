@@ -2,6 +2,7 @@
 //! provider runs with the caller's session and its own policies and inputs.
 
 use super::*;
+use crate::exec_core::mounts::Traced as _;
 use crate::{
     exec_core::composition::{
         Declaration, Exported, Frame, MemberSelection, Unreadable, transfer_export,
@@ -1405,48 +1406,49 @@ impl Live {
             Some((live, address)) => (live, address.instance, Some(address)),
             None => (self, handle, None),
         };
-        let role = peer.access(live)?;
+        let role = peer.access(live).tr()?;
         if !role.can_read() {
             if external.is_some() && peer.verified.live(now()).is_ok() {
                 host.world
                     .project_sender(handle, &did(&peer.session.principal.0), labels)
+                    .tr()
                     .ok()?;
             }
-            return None;
+            return None.tr();
         }
         // SPACE-10 is implicit only inside the source. Guard availability
         // before checking the instance, including absent optional exports.
         let mut audience = if external.is_some() {
             let readers = super::super::views::members_label(live);
             if readers.confidentiality.iter().any(Vec::is_empty) {
-                return None;
+                return None.tr();
             }
-            let audience = labels.intern(readers).ok()?;
+            let audience = labels.intern(readers).tr().ok()?;
             *known = audience.clone();
             audience
         } else {
             labels.public()
         };
         let branch = trail.branch.filter(|_| external.is_none());
-        let target = live.instance_plan(peer, *id.as_bytes(), branch)?;
+        let target = live.instance_plan(peer, *id.as_bytes(), branch).tr()?;
         // The handle may not tell of a protected instance. The label of its
         // existence is this space's, and another space does not take it over.
         if target.existence != Default::default() {
             if external.is_some() {
-                return None;
+                return None.tr();
             }
-            audience = labels.intern(target.existence.clone()).ok()?;
+            audience = labels.intern(target.existence.clone()).tr().ok()?;
             *known = audience.clone();
         }
-        let provider = Program::load(live, &target)?;
+        let provider = Program::load(live, &target).tr()?;
         let pd = provider.declaration();
         if target.plan.interface.delegate.is_none() && !reader.accepts_slot(interface, &pd.plan) {
-            return None;
+            return None.tr();
         }
         let trail = if external.is_some() {
-            trail.leave(*id.as_bytes())?
+            trail.leave(*id.as_bytes()).tr()?
         } else {
-            trail.enter(*id.as_bytes())?
+            trail.enter(*id.as_bytes()).tr()?
         };
         let mut cacheable = true;
         let mut exports = PreparedExports::default();
@@ -1470,15 +1472,17 @@ impl Live {
         let mut nested = if let Some(address) = external {
             let mut execution = live.execution();
             execution.capture = Some(Capture::Provider);
-            let current = execution.project_with(
-                peer.session.principal,
-                Some(peer),
-                *id.as_bytes(),
-                &target,
-                true,
-                &mut LabelDictionary::new(),
-                None,
-            )?;
+            let current = execution
+                .project_with(
+                    peer.session.principal,
+                    Some(peer),
+                    *id.as_bytes(),
+                    &target,
+                    true,
+                    &mut LabelDictionary::new(),
+                    None,
+                )
+                .tr()?;
             // Isolate this composition's reads from the provider's own events.
             let previous = live.application.observed.take();
             let cuts = live.application.cuts.take();
@@ -1498,9 +1502,11 @@ impl Live {
             self.application.rise(exports.height);
             exports.sources = live.application.observed.replace(previous);
             if self.blocked_by(address.space, &attempt) {
-                return None;
+                return None.tr();
             }
-            exports.record_sources(&self.application, address.space)?;
+            exports
+                .record_sources(&self.application, address.space)
+                .tr()?;
             let Some(projection) = projection else {
                 return Some(Err("Provider composition failed".into()));
             };
@@ -1508,9 +1514,10 @@ impl Live {
         } else {
             let labels = &mut LabelDictionary::new();
             live.execution()
-                .composed(peer, &target, true, labels, &trail)?
+                .composed(peer, &target, true, labels, &trail)
+                .tr()?
         };
-        let frame = nested.frame(target.hash)?;
+        let frame = nested.frame(target.hash).tr()?;
         let members = if external.is_some() && reader.reads_space_members() {
             Some(
                 commonfabric_core_exec::runtime::MemberSnapshot::project(
@@ -1518,6 +1525,7 @@ impl Live {
                     &did(&peer.session.principal.0),
                     labels,
                 )
+                .tr()
                 .ok()?,
             )
         } else {
@@ -1541,17 +1549,19 @@ impl Live {
             role,
         };
         if spread && external.is_none() {
-            let result = live.project_inherited(
-                peer,
-                reader,
-                *id.as_bytes(),
-                (&frame, &mut nested.labels, &mut nested.dependencies),
-                site(),
-                &mut host.world,
-                &host.session,
-                labels,
-                &trail,
-            )?;
+            let result = live
+                .project_inherited(
+                    peer,
+                    reader,
+                    *id.as_bytes(),
+                    (&frame, &mut nested.labels, &mut nested.dependencies),
+                    site(),
+                    &mut host.world,
+                    &host.session,
+                    labels,
+                    &trail,
+                )
+                .tr()?;
             match result {
                 Ok(expiry) => nested.provider_expiry.include(expiry),
                 Err(error) => return Some(Err(error)),
@@ -1586,9 +1596,11 @@ impl Live {
                 .sources
                 .extend(live.application.observed.replace(previous));
             if self.blocked_by(live.core.space_id(), &attempt) {
-                return None;
+                return None.tr();
             }
-            exports.record_sources(&self.application, live.core.space_id())?;
+            exports
+                .record_sources(&self.application, live.core.space_id())
+                .tr()?;
             match result? {
                 Ok(expiry) => nested.provider_expiry.include(expiry),
                 Err(error) => return Some(Err(error)),
@@ -1605,14 +1617,16 @@ impl Live {
                 &mut host.world,
                 &host.session,
                 |name, ty, shape, labels| {
-                    let export = frame.export_member(
-                        &pd,
-                        &identity,
-                        &mut nested.labels,
-                        name,
-                        shape,
-                        &mut counters,
-                    )?;
+                    let export = frame
+                        .export_member(
+                            &pd,
+                            &identity,
+                            &mut nested.labels,
+                            name,
+                            shape,
+                            &mut counters,
+                        )
+                        .tr()?;
                     let export = match transfer_export(export, &nested.labels, labels, &audience)? {
                         Ok(export) => export,
                         // The cache holds values. It has no reason labels.
@@ -1648,15 +1662,16 @@ impl Live {
             && let Some(head) = self
                 .application
                 .directory
-                .upgrade()?
+                .upgrade()
+                .tr()?
                 .heads
                 .get(address.space)
             && head.root.positions().space_position == nested.positions.space
         {
             let rows = nested.provider_rows.take().unwrap_or_default();
-            let classes = nested.portable_classes(&rows)?;
+            let classes = nested.portable_classes(&rows).tr()?;
             let entries = if reader.reads_space_members() {
-                let mut current = live.core.store().members().snapshot()?;
+                let mut current = live.core.store().members().snapshot().tr()?;
                 current.sort_unstable_by_key(|entry| entry.member.changed_at);
                 Some(current.into_iter().map(Into::into).collect())
             } else {
@@ -1973,6 +1988,7 @@ impl Live {
                 .reader
                 .borrow_mut()
                 .read(|s| s.external_instance(id))
+                .tr()
                 .ok()?
                 .or_else(|| {
                     self.application.homes.external(
@@ -2028,7 +2044,8 @@ impl Live {
         mut current: Projection,
         trail: &Trail,
     ) -> Option<Projection> {
-        self.compose_handles(peer, installed, skip, &mut current, trail)?;
+        self.compose_handles(peer, installed, skip, &mut current, trail)
+            .tr()?;
         Some(current)
     }
 
@@ -2066,6 +2083,7 @@ impl Live {
                         edges.push((key.clone(), field, interface));
                     },
                 )
+                .tr()
                 .ok()?;
             }
         }
@@ -2080,10 +2098,10 @@ impl Live {
         if targets.is_empty() && !has_wishes {
             return Some(());
         }
-        let program = Program::load(self, installed)?;
+        let program = Program::load(self, installed).tr()?;
         let d = program.declaration();
         let person = self.path_reader(peer, None);
-        let mut host = current.frame(installed.hash)?;
+        let mut host = current.frame(installed.hash).tr()?;
         let mut wished = Handles::new();
         if has_wishes {
             let bindings = BTreeMap::new();
@@ -2098,21 +2116,25 @@ impl Live {
             );
             let unbound = |id: &InputId| !host.world.inputs.contains_key(id);
             let supplied = &current.home_inputs;
-            wished_handles(&eval, supplied, &mut current.labels, unbound, &mut wished).ok()?;
+            wished_handles(&eval, supplied, &mut current.labels, unbound, &mut wished)
+                .tr()
+                .ok()?;
         }
         if targets.is_empty() && wished.is_empty() {
             current.world = host.world;
             return Some(());
         }
-        let expiry = self.project_wished(
-            peer,
-            &mut host,
-            &d.plan,
-            wished,
-            &mut current.labels,
-            &mut current.dependencies,
-            trail,
-        )?;
+        let expiry = self
+            .project_wished(
+                peer,
+                &mut host,
+                &d.plan,
+                wished,
+                &mut current.labels,
+                &mut current.dependencies,
+                trail,
+            )
+            .tr()?;
         current.provider_expiry.include(expiry);
         let mut counters = Default::default();
         let mut providers = BTreeMap::new();
@@ -2124,7 +2146,10 @@ impl Live {
             for edge in edges {
                 let (row, field, _) = &edge;
                 let clearance = host.session.clearance();
-                if readable_field(&host.world, row, *field, clearance, &mut current.labels).ok()? {
+                if readable_field(&host.world, row, *field, clearance, &mut current.labels)
+                    .tr()
+                    .ok()?
+                {
                     followed.push(edge);
                 }
             }
@@ -2137,6 +2162,7 @@ impl Live {
                 .reader
                 .borrow_mut()
                 .read(|s| s.external_instance(id))
+                .tr()
                 .ok()?;
             if let Some(address) = external {
                 current.dependencies.insert(address.space);
@@ -2167,6 +2193,7 @@ impl Live {
                     current.home_inputs.extend(
                         program
                             .external_arguments(id, interface, &mut current.labels, &mut host.world)
+                            .tr()
                             .ok()?,
                     );
                 }
@@ -2179,13 +2206,14 @@ impl Live {
                     unavailable_instance(&mut host.world, &d.plan, id, interface, public, reason);
                     program
                         .external_arguments(id, interface, &mut current.labels, &mut host.world)
+                        .tr()
                         .ok()?;
                 }
                 continue;
             };
             // A handle whose label does not tell of a protected instance can name
             // it too, so what is read of it carries the label of its existence.
-            let existence = current.labels.intern(target.existence.clone()).ok()?;
+            let existence = current.labels.intern(target.existence.clone()).tr().ok()?;
             if installed.plan.reads_membership() {
                 // instance_plan checks live access. Same-space handles display
                 // the session's role and use its member snapshot at render time.
@@ -2211,7 +2239,7 @@ impl Live {
             }) {
                 continue;
             }
-            let provider = Program::load(self, &target)?;
+            let provider = Program::load(self, &target).tr()?;
             let pd = provider.declaration();
             let mut execution = self.execution();
             execution.render_positions = current.historical.as_ref().map(|render| render.positions);
@@ -2225,16 +2253,17 @@ impl Live {
                     unavailable_instance(&mut host.world, &d.plan, id, interface, known, reason);
                     program
                         .external_arguments(id, interface, &mut current.labels, &mut host.world)
+                        .tr()
                         .ok()?;
                 }
                 continue;
             };
-            let frame = nested.frame(target.hash)?;
+            let frame = nested.frame(target.hash).tr()?;
             current.labels = nested.labels;
             current.provider_expiry.include(nested.provider_expiry);
             current.dependencies.extend(nested.dependencies);
             'edges: for (row, field, interface) in edges {
-                let contract = d.plan.interface.requires.get(&interface)?;
+                let contract = d.plan.interface.requires.get(&interface).tr()?;
                 let input = host.world.inputs.iter().find_map(|(i, (k, f))| {
                     (*k == row && *f == field)
                         .then(|| program.input_name(*i))
@@ -2243,7 +2272,7 @@ impl Live {
                 let input = match input {
                     Some(name) => {
                         let mark = host.world.stored_label(&row, field, &mut current.labels);
-                        Some((name, mark.ok()??))
+                        Some((name, mark.tr().ok()??))
                     }
                     None => None,
                 };
@@ -2261,6 +2290,7 @@ impl Live {
                         }
                         let passed = self
                             .member_owner(peer, &person, *id.as_bytes(), branch, &required.name)
+                            .tr()
                             .ok()?;
                         if let Some((owner, installed)) = passed.owner {
                             groups
@@ -2276,11 +2306,12 @@ impl Live {
                     for (&export, required) in &contract.outputs {
                         let passed = self
                             .member_owner(peer, &person, *id.as_bytes(), branch, &required.name)
+                            .tr()
                             .ok()?;
                         let Some((owner, installed)) = passed.owner else {
                             let slot = (id, interface, Some(export));
                             let labels = &mut current.labels;
-                            let audience = passed_on(labels, &existence, passed.label).ok()?;
+                            let audience = passed_on(labels, &existence, passed.label).tr().ok()?;
                             host.world.member_values.remove(&slot);
                             host.world.member_unavailable.insert(
                                 slot,
@@ -2303,18 +2334,22 @@ impl Live {
                     };
                     let passed = self
                         .member_owner(peer, &person, *id.as_bytes(), branch, &view)
+                        .tr()
                         .ok()?;
                     let available = passed.owner.map(|(owner, installed)| {
                         current.dependencies.insert(owner);
                         crate::http::web_view(&installed.plan).is_some()
                     });
-                    let audience = passed_on(&mut current.labels, &existence, passed.label).ok()?;
+                    let audience = passed_on(&mut current.labels, &existence, passed.label)
+                        .tr()
+                        .ok()?;
                     Frame::project_view(&mut host.world, id, interface, &audience, available);
                     for (owner, (installed, path, fields)) in groups {
                         current.dependencies.insert(owner);
-                        let audience =
-                            passed_on(&mut current.labels, &existence, path.clone()).ok()?;
-                        let selected = Program::load(self, &installed)?;
+                        let audience = passed_on(&mut current.labels, &existence, path.clone())
+                            .tr()
+                            .ok()?;
+                        let selected = Program::load(self, &installed).tr()?;
                         let declaration = selected.declaration();
                         let extra;
                         let owner_frame = if owner == *id.as_bytes() {
@@ -2332,10 +2367,11 @@ impl Live {
                                 let labels = &mut current.labels;
                                 program
                                     .external_arguments(id, interface, labels, world)
+                                    .tr()
                                     .ok()?;
                                 continue 'edges;
                             };
-                            extra = projection.frame(installed.hash)?;
+                            extra = projection.frame(installed.hash).tr()?;
                             current.labels = projection.labels;
                             current.provider_expiry.include(projection.provider_expiry);
                             current.dependencies.extend(projection.dependencies);
@@ -2353,8 +2389,9 @@ impl Live {
                                 else {
                                     continue;
                                 };
-                                let key =
-                                    String::from_utf16(&output.name.current.to_utf16()).ok()?;
+                                let key = String::from_utf16(&output.name.current.to_utf16())
+                                    .tr()
+                                    .ok()?;
                                 let shape = d
                                     .plan
                                     .field_result(&contract.outputs[&export], &declaration.plan);
@@ -2367,11 +2404,12 @@ impl Live {
                                         shape.as_ref(),
                                         &mut counters,
                                     )
+                                    .tr()
                                     .ok()?
                                 {
                                     value.occurrence = id;
                                     let label = &mut value.datum.label;
-                                    *label = current.labels.observe(label, &audience).ok()?;
+                                    *label = current.labels.observe(label, &audience).tr().ok()?;
                                     exports.insert((id, interface, export), value);
                                 }
                             }
@@ -2385,7 +2423,7 @@ impl Live {
                                     interface,
                                     audience: existence.clone(),
                                     path,
-                                    role: peer.access(self)?,
+                                    role: peer.access(self).tr()?,
                                 },
                                 &declaration,
                                 || selected.query_plan(None),
@@ -2395,6 +2433,7 @@ impl Live {
                                 &mut host.world,
                                 &host.session,
                             )
+                            .tr()
                             .ok()?;
                         providers.insert(Id::from_bytes(owner), selected);
                     }
@@ -2410,11 +2449,13 @@ impl Live {
                                     &mut current.labels,
                                     &mut host.world,
                                 )
+                                .tr()
                                 .ok()?,
                         );
                     }
                     if current.historical.is_some() && installed.plan.reads_membership() {
-                        host.world.instance_roles.get_mut(&id)?.1 = current.policy.viewer_role?;
+                        host.world.instance_roles.get_mut(&id).tr()?.1 =
+                            current.policy.viewer_role?;
                     }
                     continue;
                 }
@@ -2432,7 +2473,7 @@ impl Live {
                         interface,
                         audience: existence.clone(),
                         path: Label::default(),
-                        role: peer.access(self)?,
+                        role: peer.access(self).tr()?,
                     };
                     frame
                         .project_reference(
@@ -2446,11 +2487,13 @@ impl Live {
                             &mut host.world,
                             &host.session,
                         )
+                        .tr()
                         .ok()?;
                     // project_reference installs the role it checked for access.
                     // Only the audit projection needs the earlier display role.
                     if current.historical.is_some() && installed.plan.reads_membership() {
-                        host.world.instance_roles.get_mut(&id)?.1 = current.policy.viewer_role?;
+                        host.world.instance_roles.get_mut(&id).tr()?.1 =
+                            current.policy.viewer_role?;
                     }
                     continue;
                 }
@@ -2476,6 +2519,7 @@ impl Live {
                                 &mut host.world,
                                 &host.session,
                             )
+                            .tr()
                             .ok()?,
                     );
                     continue;
@@ -2498,7 +2542,7 @@ impl Live {
                     ),
                 );
                 for (&export, required) in &contract.outputs {
-                    let Some(name) = pd.projection_name(&d.plan, required).ok()? else {
+                    let Some(name) = pd.projection_name(&d.plan, required).tr().ok()? else {
                         let slot = (id, interface, Some(export));
                         host.world.member_values.insert(
                             slot,
@@ -2517,11 +2561,12 @@ impl Live {
                             shape.as_ref(),
                             &mut counters,
                         )
+                        .tr()
                         .ok()?;
                     let mut value = match export_value {
                         Ok(value) => value,
                         Err(Unreadable::Refused(reason)) => {
-                            let reason = current.labels.join_ids(&existence, &reason).ok()?;
+                            let reason = current.labels.join_ids(&existence, &reason).tr().ok()?;
                             host.world.member_unavailable.insert(
                                 (id, interface, Some(export)),
                                 commonfabric_core_exec::Datum::new(Value::Bool(true), reason),
@@ -2529,7 +2574,7 @@ impl Live {
                             continue;
                         }
                         Err(Unreadable::Syncing(label)) => {
-                            let label = current.labels.join_ids(&existence, &label).ok()?;
+                            let label = current.labels.join_ids(&existence, &label).tr().ok()?;
                             let reason = Value::Reason(UnavailableReason::Syncing);
                             host.world.member_unavailable.insert(
                                 (id, interface, Some(export)),
@@ -2545,7 +2590,7 @@ impl Live {
                         }
                     };
                     let label = &mut value.datum.label;
-                    *label = current.labels.observe(label, &existence).ok()?;
+                    *label = current.labels.observe(label, &existence).tr().ok()?;
                     match host.project(&d, &row, field, &pd, &value, &mut current.labels) {
                         Ok(true) => {
                             exports.insert((id, interface, export), value);
@@ -2574,7 +2619,7 @@ impl Live {
                 continue;
             }
             let (via, interface, field) =
-                commonfabric_core_exec::eval::composition::listing_export(&d.plan, query)?;
+                commonfabric_core_exec::eval::composition::listing_export(&d.plan, query).tr()?;
             let mut audit = |q: QueryId, key: &commonfabric_core_exec::RowKey, source| {
                 current.omissions.insert((q, key.clone()), source);
                 Ok(())
@@ -2586,14 +2631,17 @@ impl Live {
             host.listing(&d, query, via, &mut current.labels, &mut options, |id| {
                 let value = exports
                     .get(&(id, interface, field))
-                    .ok_or("Missing listing export")?;
+                    .ok_or("Missing listing export")
+                    .tr()?;
                 Ok((
                     declarations
                         .get(&value.instance)
-                        .ok_or("Unknown provider")?,
+                        .ok_or("Unknown provider")
+                        .tr()?,
                     value,
                 ))
             })
+            .tr()
             .ok()?;
         }
         current.home_inputs.extend(host.bound_arguments().clone());

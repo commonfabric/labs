@@ -1,6 +1,7 @@
 //! The reserved instance uses the ordinary structural description, row
 //! projection and edit order. The member list is readable at reader clearance.
 
+use crate::exec_core::mounts::Traced as _;
 use commonfabric_core_abi::{
     describe::{Callable, Described, Export, ExportKind, Field, Type},
     resolve::{Kind, Resolved},
@@ -561,16 +562,22 @@ impl Live {
         id: Id,
         branch: Option<u64>,
     ) -> Option<(commonfabric_core_store::instances::Instance, Label)> {
-        peer.read_access(self)?;
+        peer.read_access(self).tr()?;
         let direct = peer.access(self).is_some();
         let mut reader = self.reader.borrow_mut();
-        let row = reader.read(|s| s.instance(id)).ok()??;
-        let existence = if let Some(class) = reader.read(|s| s.instance_label(id)).ok()? {
+        let row = reader.read(|s| s.instance(id)).tr().ok()??;
+        let existence = if let Some(class) = reader.read(|s| s.instance_label(id)).tr().ok()? {
             let labels = reader
                 .read(|s| Ok(commonfabric_core_store::labels::LabelStore::load(s)))
+                .tr()
                 .ok()?
+                .tr()
                 .ok()?;
-            let l = labels.dictionary().resolve(labels.label(class)?).ok()?;
+            let l = labels
+                .dictionary()
+                .resolve(labels.label(class).tr()?)
+                .tr()
+                .ok()?;
             let label = commonfabric_core_kernel::Label {
                 confidentiality: l.confidentiality().to_vec(),
                 integrity: l.integrity().to_vec(),
@@ -578,7 +585,7 @@ impl Live {
             if !l.exchange_units().is_empty()
                 || !self.admits(peer, direct, &label, l, &labels, branch)
             {
-                return None;
+                return None.tr();
             }
             label
         } else {
@@ -694,14 +701,14 @@ impl Live {
         branch: Option<u64>,
         asset: impl FnOnce(PlanHash) -> Option<&'a std::sync::Arc<PlanAsset>>,
     ) -> Option<InstancePlan> {
-        let found = self.located(peer, id, branch)?.ok()?;
+        let found = self.located(peer, id, branch).tr()?.tr().ok()?;
         let plan = if let Some(asset) = asset(found.hash) {
             if found.hash != asset.verified().hash() || asset.bytes != found.bytes {
-                return None;
+                return None.tr();
             }
             asset.clone()
         } else {
-            found.plan(self).ok()??
+            found.plan(self).tr().ok()??
         };
         let Located {
             row,
@@ -713,7 +720,7 @@ impl Live {
             ..
         } = found;
         if plan.header.lineage != row.lineage {
-            return None;
+            return None.tr();
         }
         if branch.is_none() || linked {
             lock = self.core.lineage_lock(row.lineage).ok().flatten();
@@ -741,9 +748,9 @@ impl Live {
         use commonfabric_core_exec::space_instance::AdminError;
         let id = Id::from_bytes(id);
         let (row, existence) = if branch.is_some() {
-            self.readable_instance(peer, id, branch)?
+            self.readable_instance(peer, id, branch).tr()?
         } else {
-            self.visible_instance(peer, id, None)?
+            self.visible_instance(peer, id, None).tr()?
         };
         let mut hash = row.plan;
         let mut lock = None;
@@ -751,26 +758,28 @@ impl Live {
         let mut linked = false;
         let mut snapshot = None;
         if let Some(branch) = branch {
-            let view = self.private_branch(peer, branch)?;
+            let view = self.private_branch(peer, branch).tr()?;
             let image = match super::branch::Image::load(self, view) {
                 Ok(image) => image,
                 Err(AdminError::Refused(ReasonClass::Unavailable)) => return Some(Err(row)),
                 Err(_) => return None,
             };
             if !image.holds(self, &view, id) {
-                return None;
+                return None.tr();
             }
             let endpoint = self.reader.borrow_mut().read(|s| s.binding_endpoint(id));
-            (_, linked) = endpoint.ok()??;
+            (_, linked) = endpoint.tr().ok()??;
             if !linked {
-                let v = image.version(row.lineage)?;
+                let v = image.version(row.lineage).tr()?;
                 hash = PlanHash(v.hash);
                 bytes = v.executable.clone();
                 lock = v.lock.clone();
             }
             snapshot = Some((view, image));
         }
-        let bytes = bytes.or_else(|| self.core.executable_bytes(hash).ok().flatten())?;
+        let bytes = bytes
+            .or_else(|| self.core.executable_bytes(hash).ok().flatten())
+            .tr()?;
         Some(Ok(Located {
             row,
             existence,

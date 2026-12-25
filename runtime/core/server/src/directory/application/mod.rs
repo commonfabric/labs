@@ -20,6 +20,7 @@ pub(super) use member::Members;
 mod root;
 mod subscription;
 use crate::exec_core::cursor;
+use crate::exec_core::mounts::Traced as _;
 pub(crate) use cursor::prediction_windows;
 
 mod bindings;
@@ -861,16 +862,17 @@ impl Execution<'_> {
         let plan = &installed.plan;
         let delegated = peer.filter(|_| installed.branch.is_none()).and_then(|p| {
             let core = self.core?;
-            let person = p.verified.reader(&core.space_id())?;
-            core.role(person)?.can_read().then_some(person)
+            let person = p.verified.reader(&core.space_id()).tr()?;
+            core.role(person).tr()?.can_read().then_some(person)
         });
         let principal = actor.0;
-        let partition = u32::from_le_bytes(principal[..4].try_into().ok()?).max(1);
+        let partition = u32::from_le_bytes(principal[..4].try_into().tr().ok()?).max(1);
         let mut reader = self.reader.borrow_mut();
         let (store, head) = reader
-            .read(|s| Ok((LabelStore::load(s), s.image_positions()?)))
+            .read(|s| Ok((LabelStore::load(s), s.image_positions().tr()?)))
+            .tr()
             .ok()?;
-        let mut store = store.ok()?;
+        let mut store = store.tr().ok()?;
         let mut rows = vec![];
         // One time decides which rows have expired, at the load and after it.
         let time = reader.snapshot_time().unwrap_or_else(|| now() / 1000);
@@ -880,7 +882,8 @@ impl Execution<'_> {
             && installed.branch.is_none()
             && let Some(core) = self.core
         {
-            Some(Ui::load(core.store(), plan, installed.hash, instance)?).filter(Ui::configured)
+            Some(Ui::load(core.store(), plan, installed.hash, instance).tr()?)
+                .filter(Ui::configured)
         } else {
             None
         };
@@ -889,6 +892,7 @@ impl Execution<'_> {
         let other_owners = if configured {
             reader
                 .read(|s| s.instance_owners(plan.header.lineage))
+                .tr()
                 .ok()?
                 .into_iter()
                 .filter(|&id| id != instance)
@@ -938,11 +942,13 @@ impl Execution<'_> {
                         positions.space,
                         positions.user.map(|u| (partition, u)),
                         &relations,
-                    )?;
+                    )
+                    .tr()?;
                     Ok(Box::new(HistoricalRender { positions, state }))
                 })
             })
             .transpose()
+            .tr()
             .ok()?;
         // Only the independent load oracle and historical replay read a full
         // relation from the snapshot. Live reads share the sequenced root.
@@ -963,7 +969,8 @@ impl Execution<'_> {
             }
             let scan = || {
                 Ok(snapshot
-                    .scan_relation(key)?
+                    .scan_relation(key)
+                    .tr()?
                     .into_iter()
                     .map(Into::into)
                     .collect::<Vec<commonfabric_core_store::image::Row>>())
@@ -977,19 +984,21 @@ impl Execution<'_> {
                 })
                 .map_err(|_| {
                     commonfabric_core_store::binding::Error::Format("Cannot load directory image")
-                })?;
+                })
+                .tr()?;
             // Account cold relation hydration on the request's read work (TGT-5).
             snapshot.add_work(work);
-            let source =
-                root.relation(key)
-                    .ok_or(commonfabric_core_store::binding::Error::Format(
-                        "Missing directory relation",
-                    ))?;
+            let source = root
+                .relation(key)
+                .ok_or(commonfabric_core_store::binding::Error::Format(
+                    "Missing directory relation",
+                ))
+                .tr()?;
             if cursor::check_loads() {
                 // Live reads also establish the sequenced image for the next
                 // commit. Check the portable fields and labels against SQLite
                 // without projecting index metadata into the reader's world.
-                let whole = scan()?;
+                let whole = scan().tr()?;
                 assert_eq!(source.slots().count(), whole.len(), "Directory row count");
                 for mut row in whole {
                     let slot = source.slot(&row.id).expect("Missing directory row");
@@ -1082,6 +1091,7 @@ impl Execution<'_> {
                         &relations,
                     )
                 })
+                .tr()
                 .ok()?;
             for (key, rows) in &mut base {
                 rows.retain(|_, row| owns(key.relation, row.owner));
@@ -1089,18 +1099,20 @@ impl Execution<'_> {
             let core = self.core?;
             let branch =
                 commonfabric_core_store::history::Branch::open(core.store(), actor, view.branch_id)
+                    .tr()
                     .ok()?;
             if installed.ui.is_some() {
                 context::public_base(&branch, core.store(), plan, &mut base, |k, r| {
                     collect(k, r.into())
-                })?;
+                })
+                .tr()?;
             }
             let mut keys = base
                 .iter()
                 .flat_map(|(&key, rows)| rows.keys().map(move |&id| (key, id)))
                 .collect::<std::collections::BTreeSet<_>>();
             if installed.ui.is_some() {
-                contextual = context::resolve(&branch, actor, installed, &store, base)?;
+                contextual = context::resolve(&branch, actor, installed, &store, base).tr()?;
                 for (&(key, _), row) in &contextual {
                     collect(key, row.clone().into());
                 }
@@ -1120,14 +1132,15 @@ impl Execution<'_> {
                 keys.retain(|(key, _)| !context::contextual(plan, key.relation));
             }
             let clearance = crate::describe::clearance_at(actor, &store, time);
-            let mut reader = branch.reader(core.store(), actor, &clearance).ok()?;
+            let mut reader = branch.reader(core.store(), actor, &clearance).tr().ok()?;
             for (key, id) in keys {
-                if let Some(row) = reader.get(key, &id).ok()? {
+                if let Some(row) = reader.get(key, &id).tr().ok()? {
                     collect(key, row.clone().into());
                 }
             }
             let bindings = core
                 .bindings_at(actor, Id::from_bytes(instance), view.base_batch)
+                .tr()
                 .ok()?;
             if configured && inputs::member_input(plan).is_some() {
                 member_branch = Some(branch);
@@ -1148,21 +1161,22 @@ impl Execution<'_> {
                 }
                 // A lineage-wide index cannot page past a sibling's rows.
                 if !other_owners.is_empty() {
-                    return None;
+                    return None.tr();
                 }
                 let mut load = cursor::loaded(
                     plan,
                     installed.lock.as_deref(),
                     named,
                     ui.and_then(|u| u.inputs.as_deref()),
-                )?;
+                )
+                .tr()?;
                 // A grant for another space can acquire a Home fallback
                 // after loading. Keep the row labels for that clearance check.
                 if (!load.seeks.is_empty() || load.search.is_some())
                     && delegated.is_none()
                     && granted
                 {
-                    return None;
+                    return None.tr();
                 }
                 if !cursor::bounded(granted, || cursor::admits_every_class(&store, peer)) {
                     // Keep every other relation subject to the projection's
@@ -1170,7 +1184,7 @@ impl Execution<'_> {
                     if configured
                         || load.windows.is_empty() && load.search.is_none() && load.seeks.is_empty()
                     {
-                        return None;
+                        return None.tr();
                     }
                     load.scanned
                         .extend(plan.relations.keys().copied().filter(|r| {
@@ -1181,171 +1195,178 @@ impl Execution<'_> {
                 }
                 Some(load)
             });
-            let bindings = reader
-                .read(|snapshot| {
-                    let id = Id::from_bytes(instance);
-                    let mut bindings = if let Some(child) = snapshot.instance(id)? {
-                        let bindings = snapshot.authenticated_bindings(child)?;
-                        if let Some(live) = self.live {
-                            live.with_space_engine(|engine| {
-                                engine.track_directory_instance(child, &bindings);
-                                Ok(())
-                            })
-                            .map_err(|_| {
-                                commonfabric_core_store::binding::Error::Format(
-                                    "Missing space engine",
-                                )
-                            })?;
-                        }
-                        bindings
-                    } else {
-                        snapshot.bindings(id)?
-                    };
-                    let relations = snapshot.relations();
-                    for (&relation, def) in &plan.relations {
-                        if def.scope == Scope::PerSession {
-                            continue;
-                        }
-                        let key = RelationKey {
-                            lineage: plan.header.lineage,
-                            relation,
+            let bindings =
+                reader
+                    .read(|snapshot| {
+                        let id = Id::from_bytes(instance);
+                        let mut bindings = if let Some(child) = snapshot.instance(id)? {
+                            let bindings = snapshot.authenticated_bindings(child).tr()?;
+                            if let Some(live) = self.live {
+                                live.with_space_engine(|engine| {
+                                    engine.track_directory_instance(child, &bindings);
+                                    Ok(())
+                                })
+                                .map_err(|_| {
+                                    commonfabric_core_store::binding::Error::Format(
+                                        "Missing space engine",
+                                    )
+                                })
+                                .tr()?;
+                            }
+                            bindings
+                        } else {
+                            snapshot.bindings(id).tr()?
                         };
-                        // A release can introduce a relation before it has any rows.
-                        if !relations.contains(&key)
-                            && self.core.is_some_and(|core| {
+                        let relations = snapshot.relations();
+                        for (&relation, def) in &plan.relations {
+                            if def.scope == Scope::PerSession {
+                                continue;
+                            }
+                            let key = RelationKey {
+                                lineage: plan.header.lineage,
+                                relation,
+                            };
+                            // A release can introduce a relation before it has any rows.
+                            if !relations.contains(&key) && self.core.is_some_and(|core| {
                                 commonfabric_core_exec::space_instance::following::release_bytes(
                                     core.store(),
                                     installed.hash,
                                 )
                                 .is_ok_and(|r| r.is_some())
-                            })
-                        {
-                            continue;
-                        }
-                        let collection = inputs::collection_owner(
-                            snapshot,
-                            plan,
-                            relation,
-                            &mut bindings,
-                            Some(&store),
-                            |source| self.core.is_some_and(|c| c.live_instance(source)),
-                        )?;
-                        if let Some(id) = collection {
-                            dependencies.insert(id);
-                            borrowed.insert(relation);
-                        }
-                        // The bundled queue verbs select exactly one request by ID.
-                        if let Some(request) = &self.request {
-                            if request.row.relation == relation
-                                && collection.is_none()
-                                && let Some(row) = snapshot.get(key, request.row.id.as_bytes())?
-                            {
-                                collect(key, row.into());
+                            }) {
+                                continue;
                             }
-                            continue;
-                        }
-                        // A collection bound from another instance is
-                        // loaded for every request.
-                        if let Some(loaded) = &loaded
-                            && !loaded.scan(relation, collection.is_some())
-                        {
-                            if let Some((query, r)) = loaded.search
-                                && r == relation
-                            {
-                                if let Some(site) = ExecSpaceCore::directory_site(
-                                    snapshot,
-                                    plan,
-                                    installed.hash,
-                                    query,
-                                )? && snapshot
-                                    .next_expiry(key, i64::MIN)?
-                                    .is_none_or(|end| end >= time as i64)
+                            let collection = inputs::collection_owner(
+                                snapshot,
+                                plan,
+                                relation,
+                                &mut bindings,
+                                Some(&store),
+                                |source| self.core.is_some_and(|c| c.live_instance(source)),
+                            )
+                            .tr()?;
+                            if let Some(id) = collection {
+                                dependencies.insert(id);
+                                borrowed.insert(relation);
+                            }
+                            // The bundled queue verbs select exactly one request by ID.
+                            if let Some(request) = &self.request {
+                                if request.row.relation == relation
+                                    && collection.is_none()
+                                    && let Some(row) =
+                                        snapshot.get(key, request.row.id.as_bytes()).tr()?
                                 {
-                                    if site.scan_only {
+                                    collect(key, row.into());
+                                }
+                                continue;
+                            }
+                            // A collection bound from another instance is
+                            // loaded for every request.
+                            if let Some(loaded) = &loaded
+                                && !loaded.scan(relation, collection.is_some())
+                            {
+                                if let Some((query, r)) = loaded.search
+                                    && r == relation
+                                {
+                                    if let Some(site) = ExecSpaceCore::directory_site(
+                                        snapshot,
+                                        plan,
+                                        installed.hash,
+                                        query,
+                                    )? && snapshot
+                                        .next_expiry(key, i64::MIN)
+                                        .tr()?
+                                        .is_none_or(|end| end >= time as i64)
+                                    {
+                                        if site.scan_only {
+                                            for row in relation_rows(snapshot, key)? {
+                                                collect(key, row);
+                                            }
+                                        }
+                                        pending_search = Some((query, site));
+                                    } else {
+                                        // An unpublished site or uncollected expiry cannot
+                                        // supply the live statistics for this snapshot.
                                         for row in relation_rows(snapshot, key)? {
                                             collect(key, row);
                                         }
                                     }
-                                    pending_search = Some((query, site));
-                                } else {
-                                    // An unpublished site or uncollected expiry cannot
-                                    // supply the live statistics for this snapshot.
-                                    for row in relation_rows(snapshot, key)? {
-                                        collect(key, row);
-                                    }
+                                    continue;
                                 }
-                                continue;
-                            }
-                            if loaded.seeks.iter().any(|(r, _)| *r == relation) {
-                                for &(r, index) in &loaded.seeks {
-                                    if r == relation {
-                                        let classes = snapshot.projection_classes(
+                                if loaded.seeks.iter().any(|(r, _)| *r == relation) {
+                                    for &(r, index) in &loaded.seeks {
+                                        if r == relation {
+                                            let classes = snapshot.projection_classes(
                                             key,
                                             commonfabric_core_store::schema::Index::Declared(
                                                 index.0,
                                             ),
                                             time as i64,
                                             &instance,
-                                        )?;
-                                        seeks.insert((r, index), classes);
+                                        ).tr()?;
+                                            seeks.insert((r, index), classes);
+                                        }
                                     }
-                                }
-                                let position =
-                                    snapshot.seek_append_position(key, &instance, time as i64)?;
-                                append_positions.insert(relation, position);
-                                continue;
-                            }
-                            // A window reads the rows at the start of its
-                            // index, where those answer as the relation does.
-                            let window = loaded.windows.get(&relation);
-                            let Some(window) = window else {
-                                if !loaded.appends.contains(&relation) {
-                                    continue;
-                                }
-                                // An event that only appends reads the first
-                                // free position. Rows that have no position,
-                                // or that expire, are loaded to find it.
-                                let owner = owner(instance, principal, def.scope);
-                                let kept = self.core.and_then(|core| {
-                                    let sequencing = &self.application.sequencing;
-                                    sequencing.position(core.store(), key, owner)
-                                });
-                                let partition = if def.scope == Scope::PerSpace {
-                                    0
-                                } else {
-                                    partition
-                                };
-                                let position = match kept {
-                                    Some(position) => Some(position),
-                                    None => snapshot.append_position(key, &owner, partition)?,
-                                };
-                                if let Some(position) = position {
+                                    let position = snapshot
+                                        .seek_append_position(key, &instance, time as i64)
+                                        .tr()?;
                                     append_positions.insert(relation, position);
                                     continue;
                                 }
-                                for row in relation_rows(snapshot, key)? {
-                                    collect(key, row);
-                                }
-                                continue;
-                            };
-                            // The equality input can belong to a later
-                            // singleton. Resolve it after binding all inputs.
-                            pending_windows.push((key, window.clone()));
-                            continue;
-                        }
-                        for mut row in relation_rows(snapshot, key)? {
-                            if let Some(source) = collection {
-                                if row.owner != source {
+                                // A window reads the rows at the start of its
+                                // index, where those answer as the relation does.
+                                let window = loaded.windows.get(&relation);
+                                let Some(window) = window else {
+                                    if !loaded.appends.contains(&relation) {
+                                        continue;
+                                    }
+                                    // An event that only appends reads the first
+                                    // free position. Rows that have no position,
+                                    // or that expire, are loaded to find it.
+                                    let owner = owner(instance, principal, def.scope);
+                                    let kept = self.core.and_then(|core| {
+                                        let sequencing = &self.application.sequencing;
+                                        sequencing.position(core.store(), key, owner)
+                                    });
+                                    let partition = if def.scope == Scope::PerSpace {
+                                        0
+                                    } else {
+                                        partition
+                                    };
+                                    let position = match kept {
+                                        Some(position) => Some(position),
+                                        None => {
+                                            snapshot.append_position(key, &owner, partition).tr()?
+                                        }
+                                    };
+                                    if let Some(position) = position {
+                                        append_positions.insert(relation, position);
+                                        continue;
+                                    }
+                                    for row in relation_rows(snapshot, key)? {
+                                        collect(key, row);
+                                    }
                                     continue;
-                                }
-                                row.owner = instance;
+                                };
+                                // The equality input can belong to a later
+                                // singleton. Resolve it after binding all inputs.
+                                pending_windows.push((key, window.clone()));
+                                continue;
                             }
-                            collect(key, row);
+                            for mut row in relation_rows(snapshot, key)? {
+                                if let Some(source) = collection {
+                                    if row.owner != source {
+                                        continue;
+                                    }
+                                    row.owner = instance;
+                                }
+                                collect(key, row);
+                            }
                         }
-                    }
-                    Ok(bindings)
-                })
-                .ok()?;
+                        Ok(bindings)
+                    })
+                    .tr()
+                    .ok()?;
             (
                 bindings,
                 Positions {
@@ -1377,15 +1398,20 @@ impl Execution<'_> {
                 .as_ref()
                 .and_then(|r| r.state.prior_members.as_ref());
             if let Some(members) = prior {
-                let role = members.me(actor)?.role;
+                let role = members.me(actor).tr()?.role;
                 if !role.can_read() {
-                    return None;
+                    return None.tr();
                 }
                 policy.viewer_role = Some(role);
             }
             let members = prior.unwrap_or(self.core?.store().members());
             if plan.reads_space_members() {
-                policy.space_members = members.snapshot()?.into_iter().map(Into::into).collect();
+                policy.space_members = members
+                    .snapshot()
+                    .tr()?
+                    .into_iter()
+                    .map(Into::into)
+                    .collect();
             } else {
                 // Keep the authorized relation local until a selected child needs it.
                 mount_members = Some(members.clone());
@@ -1401,7 +1427,8 @@ impl Execution<'_> {
             for row in rows {
                 let class = store
                     .dictionary()
-                    .resolve(store.label(row.row.labels.existence)?)
+                    .resolve(store.label(row.row.labels.existence).tr()?)
+                    .tr()
                     .ok()?;
                 if !plan.relations[&row.relation].allow_skip
                     || clearance.allows(class)
@@ -1426,7 +1453,7 @@ impl Execution<'_> {
                 let live = self.live?;
                 let peer = peer?;
                 if peer.session.acts_for || !peer.verified.unrestricted() {
-                    return None;
+                    return None.tr();
                 }
                 let reference = if let Some((view, image)) = &installed.branch {
                     // The branch has its own rows, plans and instances.
@@ -1436,12 +1463,13 @@ impl Execution<'_> {
                         actor,
                         view.branch_id,
                     )
+                    .tr()
                     .ok()?;
                     let plan = |snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
                                 source: &commonfabric_core_store::instances::Instance| {
-                        let linked = snapshot.binding_endpoint(source.id)?;
+                        let linked = snapshot.binding_endpoint(source.id).tr()?;
                         let (hash, bytes) = if linked.is_some_and(|(_, linked)| linked) {
-                            (source.plan, snapshot.plan_bytes(source.plan)?)
+                            (source.plan, snapshot.plan_bytes(source.plan).tr()?)
                         } else if let Some(current) = image.executable(live, source.lineage) {
                             current
                         } else {
@@ -1455,13 +1483,13 @@ impl Execution<'_> {
                         Ok(row.ok().flatten())
                     };
                     let held = |id| image.holds(live, view, id);
-                    core.store().reader().ok()?.read(|snapshot| {
+                    core.store().reader().tr().ok()?.read(|snapshot| {
                         inputs::reference_to(snapshot, &mut store, binding, plan, held, row)
                     })
                 } else {
                     reader.read(|snapshot| {
                         let plan = |hash| {
-                            let bytes = snapshot.plan_bytes(hash)?;
+                            let bytes = snapshot.plan_bytes(hash).tr()?;
                             let plans = &self.application.plans;
                             Ok(bytes.and_then(|b| plans.declared_in_snapshot(hash, &b)))
                         };
@@ -1470,6 +1498,7 @@ impl Execution<'_> {
                         })
                     })
                 }
+                .tr()
                 .ok()??;
                 // The session reads with its own access or with that of the
                 // person it reads for (IDENT-24), as it reads a row.
@@ -1480,17 +1509,17 @@ impl Execution<'_> {
                     && !delegated
                         .is_some_and(|p| readable(&crate::describe::clearance_at(p, &store, time)))
                 {
-                    return None;
+                    return None.tr();
                 }
                 dependencies.insert(edge.instance);
                 references.insert(input, reference);
             } else {
-                inputs::readable(binding, &store, &clearance)?;
+                inputs::readable(binding, &store, &clearance).tr()?;
             }
         }
         let uses_roles = !configured && inputs::uses_roles(plan);
         let roles = if uses_roles {
-            inputs::roles_with_references(plan, &bindings, &references, Some(&store))?
+            inputs::roles_with_references(plan, &bindings, &references, Some(&store)).tr()?
         } else {
             BTreeMap::new()
         };
@@ -1503,14 +1532,16 @@ impl Execution<'_> {
             // The provider cache takes portable labels before the snapshot drops.
             let principal = did(&actor.0);
             for definition in plan.policies.values() {
-                let shape = crate::exec_core::audience(definition, &principal, &roles).ok()?;
-                store.stage_class(&shape.try_into().ok()?).ok()?;
+                let shape = crate::exec_core::audience(definition, &principal, &roles)
+                    .tr()
+                    .ok()?;
+                store.stage_class(&shape.try_into().tr().ok()?).tr().ok()?;
             }
         }
         if uses_roles {
-            inputs::bind_roster(plan, &roles, &mut policy, &store, actor)?;
+            inputs::bind_roster(plan, &roles, &mut policy, &store, actor).tr()?;
         } else if let Some(ui) = ui {
-            ui.bind(plan, &mut policy, &store, actor)?;
+            ui.bind(plan, &mut policy, &store, actor).tr()?;
         } else if inputs::uses_principal(plan)
             || plan.policies.values().any(|p| {
                 p.authorized_writers.is_some()
@@ -1524,7 +1555,8 @@ impl Execution<'_> {
                 edits: Default::default(),
                 returned: Default::default(),
             }
-            .bind(plan, &mut policy, &store, actor)?;
+            .bind(plan, &mut policy, &store, actor)
+            .tr()?;
         }
         if !configured || (!bindings.is_empty() && policy.inputs.is_empty()) {
             bind_resolved_inputs(
@@ -1535,7 +1567,8 @@ impl Execution<'_> {
                 &references,
                 &mut rows,
                 &labels.public(),
-            )?;
+            )
+            .tr()?;
         }
         if configured {
             let held = |key: RelationKey, id: &[u8; 32]| {
@@ -1554,7 +1587,7 @@ impl Execution<'_> {
                     let rows = render.state.rows.get(&key);
                     return Ok(rows.is_some_and(|rows| rows.contains_key(id)));
                 }
-                Ok(reader.read(|s| Ok(s.get(key, id)?.is_some()))?)
+                Ok(reader.read(|s| Ok(s.get(key, id).tr()?.is_some())).tr()?)
             };
             let missing = crate::exec_core::missing_singletons(
                 &self.application.identity,
@@ -1565,13 +1598,15 @@ impl Execution<'_> {
                 &store,
                 held,
             )
+            .tr()
             .ok()?;
             rows.extend(missing);
         }
         let external_fields = references
             .keys()
             .map(|id| policy.inputs.get(id).cloned())
-            .collect::<Option<std::collections::BTreeSet<_>>>()?;
+            .collect::<Option<std::collections::BTreeSet<_>>>()
+            .tr()?;
         if !seeks.is_empty() || pending_search.is_some() {
             let peer = peer?;
             let viewer = cursor::Viewer {
@@ -1593,9 +1628,10 @@ impl Execution<'_> {
                 };
                 if !reader
                     .read(|s| viewer.projection_admitted(s, key, &instance))
+                    .tr()
                     .ok()?
                 {
-                    return None;
+                    return None.tr();
                 }
             }
         }
@@ -1617,13 +1653,12 @@ impl Execution<'_> {
                 .read(|snapshot| {
                     if configured {
                         if let Some(prefix) = prefix
-                            && let Some(found) = self.application.pages.borrow().public_page(
-                                snapshot,
-                                key,
-                                &window,
-                                time as i64,
-                                &prefix,
-                            )?
+                            && let Some(found) = self
+                                .application
+                                .pages
+                                .borrow()
+                                .public_page(snapshot, key, &window, time as i64, &prefix)
+                                .tr()?
                         {
                             return Ok(Some(found.into_iter().map(Into::into).collect()));
                         }
@@ -1646,7 +1681,8 @@ impl Execution<'_> {
                             time as i64,
                             &instance,
                             &prefix,
-                        )?
+                        )
+                        .tr()?
                     {
                         if let Some(first) = &window.first {
                             for id in snapshot.projection_classes(
@@ -1664,14 +1700,16 @@ impl Execution<'_> {
                     // The owner index carries exactly that label. Let the
                     // evaluator observe a withheld membership without
                     // decoding any row from the withheld class.
-                    if let Some(class) =
-                        viewer.withheld_membership(snapshot, key, &instance, time as i64)?
+                    if let Some(class) = viewer
+                        .withheld_membership(snapshot, key, &instance, time as i64)
+                        .tr()?
                     {
                         withheld_membership.push((relation, class));
                         return Ok(Some(vec![]));
                     }
                     relation_rows(snapshot, key).map(Some)
                 })
+                .tr()
                 .ok()??;
             rows.extend(
                 selected
@@ -1681,15 +1719,18 @@ impl Execution<'_> {
             );
         }
         if configured || installed.branch.is_some() {
-            crate::exec_core::columns::defaults(plan, &mut rows).ok()?;
+            crate::exec_core::columns::defaults(plan, &mut rows)
+                .tr()
+                .ok()?;
         } else if !plan.interface.field_scopes.is_empty() {
             reader
                 .read(|s| crate::exec_core::columns::flags(s, plan, &principal, &mut rows))
+                .tr()
                 .ok()?;
             // The merge of a branch has no live space. It reads the defaults of
             // the fields that belong to a session.
             if let (Some(peer), Some(core)) = (peer, self.core) {
-                let flags = peer.columns.lock().ok()?;
+                let flags = peer.columns.lock().tr().ok()?;
                 for row in &mut rows {
                     for (field, scope) in &plan.interface.field_scopes {
                         if *scope == Scope::PerSession
@@ -1726,15 +1767,18 @@ impl Execution<'_> {
         } else {
             vec![]
         };
-        labels.advance_positions(store.position()).ok()?;
+        labels.advance_positions(store.position()).tr().ok()?;
         let mut classes = BTreeMap::new();
         for &id in policy
             .bindings
             .values()
             .chain(withheld_membership.iter().map(|(_, id)| id))
         {
-            let shape = cursor::resolved_class(&store, id)?;
-            classes.insert(id, labels.intern(bindings::portable(shape)?).ok()?);
+            let shape = cursor::resolved_class(&store, id).tr()?;
+            classes.insert(
+                id,
+                labels.intern(bindings::portable(shape).tr()?).tr().ok()?,
+            );
         }
         let mut handles = Vec::new();
         let mut pins = BTreeMap::new();
@@ -1781,9 +1825,9 @@ impl Execution<'_> {
                 .chain([&row.labels.existence, &row.labels.derived])
             {
                 if let std::collections::btree_map::Entry::Vacant(slot) = classes.entry(id) {
-                    let shape = cursor::resolved_class(&store, id)?;
+                    let shape = cursor::resolved_class(&store, id).tr()?;
                     if !shape.exchange_units().is_empty() {
-                        return None;
+                        return None.tr();
                     }
                     let label = commonfabric_core_kernel::Label {
                         confidentiality: shape.confidentiality().to_vec(),
@@ -1792,16 +1836,16 @@ impl Execution<'_> {
                     if id == 0 && label != Default::default()
                         || peer.is_some_and(|p| !p.verified.admits_label(&label))
                     {
-                        return None;
+                        return None.tr();
                     }
-                    slot.insert(labels.intern(label).ok()?);
+                    slot.insert(labels.intern(label).tr().ok()?);
                 }
             }
         }
         let patterns = if let Some(live) = self.live
             && installed.branch.is_none()
         {
-            pattern::extract(live.core.store(), &live.application.plans, plan, &mut rows)?
+            pattern::extract(live.core.store(), &live.application.plans, plan, &mut rows).tr()?
         } else {
             vec![]
         };
@@ -1854,13 +1898,15 @@ impl Execution<'_> {
                 if let Some(site) = reader
                     .read(|snapshot| {
                         if snapshot
-                            .next_expiry(key, i64::MIN)?
+                            .next_expiry(key, i64::MIN)
+                            .tr()?
                             .is_some_and(|end| end < time as i64)
                         {
                             return Ok(None);
                         }
                         ExecSpaceCore::directory_site(snapshot, plan, installed.hash, query)
                     })
+                    .tr()
                     .ok()?
                 {
                     mounted.sites.insert(query, site.for_owners(owners));
@@ -1883,12 +1929,15 @@ impl Execution<'_> {
                 Capture::Window => {}
                 Capture::Provider => provider_rows = Some(rows.clone()),
                 Capture::Preview => {
-                    let directory = self.application.directory.upgrade()?;
-                    preview_rows = Some(subscription::PreviewRows::capture(
-                        &rows,
-                        &policy,
-                        &directory.preview_bytes,
-                    )?);
+                    let directory = self.application.directory.upgrade().tr()?;
+                    preview_rows = Some(
+                        subscription::PreviewRows::capture(
+                            &rows,
+                            &policy,
+                            &directory.preview_bytes,
+                        )
+                        .tr()?,
+                    );
                 }
             }
         }
@@ -1936,21 +1985,26 @@ impl Execution<'_> {
                 BTreeMap::new(),
             )
         } else {
-            let mut world = client::materialize(&policy, plan, rows, labels, &classes).ok()?;
-            inputs::apply_references(plan, &references, &did(&actor.0), &mut world, labels)?;
+            let mut world = client::materialize(&policy, plan, rows, labels, &classes)
+                .tr()
+                .ok()?;
+            inputs::apply_references(plan, &references, &did(&actor.0), &mut world, labels).tr()?;
             world.issue_instance = Some(Id::from_bytes(instance));
             for (relation, id) in grouped_labels {
                 let value = labels
-                    .intern(bindings::portable(cursor::resolved_class(&store, id)?)?)
+                    .intern(bindings::portable(cursor::resolved_class(&store, id).tr()?).tr()?)
+                    .tr()
                     .ok()?;
                 let joined = labels
-                    .join_ids(world.existence.get(&relation)?, &value)
+                    .join_ids(world.existence.get(&relation).tr()?, &value)
+                    .tr()
                     .ok()?;
                 world.existence.insert(relation, joined);
             }
             for (relation, class) in withheld_membership {
                 let label = labels
-                    .join_ids(world.existence.get(&relation)?, &classes[&class])
+                    .join_ids(world.existence.get(&relation).tr()?, &classes[&class])
+                    .tr()
                     .ok()?;
                 world.existence.insert(relation, label);
             }
@@ -1958,9 +2012,10 @@ impl Execution<'_> {
             world.append_positions = append_positions.into_iter().collect();
             let mut origins = BTreeMap::new();
             for item in patterns {
-                item.restore(self.live?, &mut world, &mut origins, &store, labels)?;
+                item.restore(self.live?, &mut world, &mut origins, &store, labels)
+                    .tr()?;
             }
-            inputs::attach(plan, &policy, &mut world)?;
+            inputs::attach(plan, &policy, &mut world).tr()?;
             if installed.branch.is_none() {
                 use commonfabric_core_store::sequencer::text;
                 for ((row, column), history) in &mut world.text {
@@ -1972,22 +2027,26 @@ impl Execution<'_> {
                         row: *row.id.as_bytes(),
                         field: column.0,
                     };
-                    history.floor = reader.read(|s| text::floor(s, field)).ok()?;
+                    history.floor = reader.read(|s| text::floor(s, field)).tr().ok()?;
                     history.edits = reader
                         .read(|s| text::since(s, field, history.floor))
+                        .tr()
                         .ok()?
+                        .tr()
                         .ok()?
                         .into_iter()
                         .map(|e| e.edit)
                         .collect();
                 }
             }
-            crate::exec_core::composition::Frame::prepare(plan, &mut world, labels).ok()?;
+            crate::exec_core::composition::Frame::prepare(plan, &mut world, labels)
+                .tr()
+                .ok()?;
             if let Some(id) = self.core.map(|c| c.space_id()) {
                 world.wishes.reset(id);
             }
             if plan.rules.keys().any(|&id| plan.reply(id).is_some()) {
-                let (caller, _) = policy.session(&session, 0, labels).ok()?;
+                let (caller, _) = policy.session(&session, 0, labels).tr().ok()?;
                 let host = std::rc::Rc::new(Requests::new(
                     &installed.plan.verified(),
                     &policy,
@@ -2034,7 +2093,7 @@ impl Execution<'_> {
                 }
             }
             let home_inputs = if fallback.needs_binding() {
-                let (caller, _) = policy.session(&session, 0, labels).ok()?;
+                let (caller, _) = policy.session(&session, 0, labels).tr().ok()?;
                 fallback
                     .bind(
                         &installed.plan.verified(),
@@ -2043,6 +2102,7 @@ impl Execution<'_> {
                         &self.application.identity,
                         labels,
                     )
+                    .tr()
                     .ok()?
             } else {
                 BTreeMap::new()
@@ -2106,7 +2166,7 @@ impl Execution<'_> {
                         && auth.cap().can_read()
                 });
                 let admitted = |shape: &commonfabric_core_kernel::FactoredLabel| {
-                    let label = bindings::portable(shape)?;
+                    let label = bindings::portable(shape).tr()?;
                     let own = direct && clearance.allows(shape) && auth.admits_label(&label);
                     let via_person = delegated == Some(person)
                         && permitted.allows(shape)
@@ -2114,10 +2174,10 @@ impl Execution<'_> {
                     (own || via_person).then_some(())
                 };
                 for value in classes.values() {
-                    admitted(labels.resolve(value).ok()?)?;
+                    admitted(labels.resolve(value).tr().ok()?).tr()?;
                 }
                 for reference in references.values() {
-                    admitted(&reference.label(&did(&actor.0))?)?;
+                    admitted(&reference.label(&did(&actor.0)).tr()?).tr()?;
                 }
                 let fact = commonfabric_core_kernel::Atom::User(did(&person.0));
                 policy.access.facts.push(fact.clone());
