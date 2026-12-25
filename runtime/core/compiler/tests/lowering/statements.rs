@@ -508,7 +508,7 @@ fn a_handler_can_open_a_row_from_several_places() {
 #[track_caller]
 fn opened(plan: &ExecutablePlan, name: &str) -> (TypeDef, bool) {
     let verb = plan.interface.verbs.values();
-    let verb = verb.into_iter().find(|v| v.name.current.as_str() == name);
+    let verb = verb.into_iter().find(|v| v.name.current == name.into());
     let handler = verb.unwrap().handler;
     assert!(plan.interface.opened_handlers.contains(&handler));
     match &plan.types[plan.handlers[&handler].result.0 as usize] {
@@ -586,9 +586,7 @@ function shown(room: Room): Room { return room; }
     verify_plan(&plan).unwrap();
     assert!(opened(&plan, "add").1);
     let first = plan.interface.verbs.values();
-    let first = first
-        .into_iter()
-        .find(|v| v.name.current.as_str() == "first");
+    let first = first.into_iter().find(|v| v.name.current == "first".into());
     let first = first.unwrap().handler;
     assert!(!plan.interface.opened_handlers.contains(&first));
     let TypeDef::Optional { value } = plan.types[plan.handlers[&first].result.0 as usize] else {
