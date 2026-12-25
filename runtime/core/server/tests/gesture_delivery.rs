@@ -663,7 +663,7 @@ export default pattern((s: PatternState<State>) => ({
         let result = app.fire(0, click("Add")).await;
         assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
         app.reload(1).await;
-        for (viewer, shown, presses) in [(0, "ninety", 11), (1, "Not shown to you", 1)] {
+        for (viewer, shown, used) in [(0, "ninety", 10), (1, "Not shown to you", 0)] {
             let view = app.view(viewer);
             assert_eq!(view.one("h2").text, "Pear", "{takes}");
             assert_eq!(view.one("h4").text, format!("Memo: {shown}"), "{takes}");
@@ -671,16 +671,13 @@ export default pattern((s: PatternState<State>) => ({
             // Nobody vouches for this text.
             assert!(texts(view, "h6").is_empty(), "{takes} {viewer}");
 
-            let used = app.fire(viewer, click("Use")).await.outcome;
-            let refused = matches!(used, Some(Outcome::Refused { .. }));
-            assert_eq!(refused, viewer == 1, "{takes} {used:?}");
-            let skipped = app.fire(viewer, click("Skip")).await.outcome;
-            assert!(
-                matches!(skipped, Some(Outcome::Committed { .. })),
-                "{takes} {skipped:?}"
-            );
-            let count = format!("{presses} presses");
-            assert_eq!(app.view(viewer).one("i").text, count, "{takes}");
+            // A press that changes only the session can stay in the browser. The
+            // server then reports no outcome, so the count shows whether it ran.
+            for (press, presses) in [("Use", used), ("Skip", used + 1)] {
+                app.fire(viewer, click(press)).await;
+                let count = format!("{presses} presses");
+                assert_eq!(app.view(viewer).one("i").text, count, "{takes} {press}");
+            }
         }
         assert!(app.receives(1, "ninety").await);
         assert!(!app.receives(2, "ninety").await);
