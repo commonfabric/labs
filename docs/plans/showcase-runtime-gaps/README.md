@@ -838,6 +838,7 @@ Run on `main` at `eaf2a5ecd3` with a server and people made for this. The browse
 | labs#11113 | A reader presses a button that calls another space | **Works** at `f034f2df12`. The person may only read the page's space. The count of the board went from 0 to 1 |
 | labs#11115 | A new instance with a changed field closes the space | **Works** at `f034f2df12`. The event is refused with `unavailable`, the log names the pattern, an open page stays, and the next event is saved |
 | labs#11199 | An address that a person typed opens as a link | **Works** at `e9e0837d5d` ([`retests/typed-link`](cases/retests/typed-link)) from `cf-input` and `<input>`, in a field and in a row, in a private and in a shared space, and for a second person in a shared one. **Not from `cf-message-input`**, because the verifier's list of text controls lacks it. labs#11212 adds it: run this again after that |
+| labs#11023 | A picture from a person's profile on a page in another space | **Works** at `e9e0837d5d` ([`retests/profile-picture`](cases/retests/profile-picture)). The person and a second one both see it. The server must allow files: without `max_file_bytes` in its creation policy, an upload is refused with "Upload is not permitted" |
 
 All finished showcases also compile at `0c0cebf9be`, and all 21 entries at `e9e0837d5d`.
 
