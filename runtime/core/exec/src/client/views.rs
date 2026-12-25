@@ -107,7 +107,8 @@ pub struct Mount {
     pub instance: Id,
     pub plan: PlanHash,
     pub view: ViewId,
-    /// Shared with the paint that showed them, which skips an unchanged part.
+    /// A message that names a part as unchanged keeps this allocation, and a
+    /// paint skips a part that still has it.
     pub changes: Arc<Changes>,
 }
 

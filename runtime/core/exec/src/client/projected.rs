@@ -732,7 +732,7 @@ impl Windows {
                 && scalar.is_none()
                 && let Some(pos) = old_entry
                 && old[pos].view == m.view
-                && old[pos].changes == m.changes
+                && Arc::ptr_eq(&old[pos].changes, &m.changes)
             {
                 let entry = old.swap_remove(pos);
                 owner_images.insert(index as u32 + 1, entry.delivered.clone());
