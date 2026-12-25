@@ -1352,6 +1352,19 @@ impl<'a> Lower<'a, '_> {
             Some(Binding::EventField(name)) if f.events.contains_key(&name) => f.events[&name].1,
             _ => return Ok(None),
         };
+        // The checker can know that a row is present although its declaration
+        // allows `undefined`.
+        let ty = match self.plan.types[ty.0 as usize] {
+            TypeDef::Optional { value }
+                if self
+                    .graph
+                    .checked(&f.file, target.get_inner_expression().span())?
+                    .excludes_absence() =>
+            {
+                value
+            }
+            _ => ty,
+        };
         let relation = self.state[source].relation;
         let rel = &self.plan.relations[&relation];
         if !matches!(self.plan.types[ty.0 as usize],TypeDef::Reference{kind:RefKind::RowRef{row_type}} if row_type==rel.row_type)
@@ -1365,7 +1378,8 @@ impl<'a> Lower<'a, '_> {
             rel.policies.existence,
             rel.policies.write_ceiling != rel.policies.declared_floor,
         );
-        let mut probe = self.expr(f, target)?;
+        let probe = self.expr(f, target)?;
+        let mut probe = self.present_or(f, probe, None)?;
         probe.trace.insert(membership);
         f.branch.extend(probe.trace.iter().cloned());
         let found = f.push(

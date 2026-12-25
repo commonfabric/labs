@@ -2650,6 +2650,37 @@ fn identity_probes_preserve_additional_predicates() {
 }
 
 #[test]
+fn a_reference_that_a_test_found_present_is_looked_up_by_itself() {
+    let src = r#"
+        import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+        interface Item {name:string}
+        interface State {items:Item[]; chosen?:Item; present:boolean}
+        const check=handler<{reset:boolean},State>(({reset},s)=>{
+            const chosen=s.chosen;
+            s.present=CALL;
+            if(reset) s.chosen=undefined;
+        });
+        export const List=pattern((s:PatternState<State>)=>({check:check(s),present:s.present}));
+    "#;
+    for (call, point) in [
+        ("chosen!==undefined && s.items.includes(chosen)", true),
+        ("chosen===undefined || !s.items.includes(chosen)", true),
+        (
+            "chosen!==undefined && s.items.some(item=>item===chosen)",
+            true,
+        ),
+        // The value can be absent, so no row has to be looked up.
+        ("s.items.some(item=>item===chosen)", false),
+    ] {
+        let (_, plan) = accepted(&request(&src.replace("CALL", call)));
+        // A test and its value lie in blocks of their own.
+        let code = format!("{:?}", plan.functions);
+        assert_eq!(code.contains("RowResolve"), point, "{call}");
+        assert_eq!(code.contains("RowScan"), !point, "{call}");
+    }
+}
+
+#[test]
 fn a_guarded_selection_cannot_narrow_a_second_use_of_the_collection() {
     use commonfabric_core_ir::plan::Operator;
     let src = r#"
