@@ -71,6 +71,13 @@ jobs:
           cache-bin: "false"
           save-if: "false"
 
+      - name: 🏗️ Prepare what the group names
+        if: ${{ matrix.group.before }}
+        timeout-minutes: 40
+        env:
+          BEFORE: ${{ matrix.group.before }}
+        run: bash -eo pipefail -c "$BEFORE"
+
       - name: 🧪 Run the test files
         id: files
         env:
@@ -101,6 +108,8 @@ jobs:
           FAILED_TESTS: ${{ runner.temp }}/failed.json
           SCRIPT: ${{ matrix.group.script }}
           SCRIPT_RESULT: ${{ steps.script.outcome }}
+          # Main builds its own module.
+          CF_TEST_BROWSER_WASM: ""
         run: |
           git checkout --quiet --force --detach origin/main
           git log -1 --oneline

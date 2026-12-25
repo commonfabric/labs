@@ -1,0 +1,63 @@
+# Builds the browser module of one commit on Linux and on a Mac as
+# compiled-row-publish.yml does, and compares the files. Nothing is published.
+# This file is on a branch of its own and is not for main.
+name: Browser module on GitHub
+
+on:
+  push:
+    branches: [claude/checks-on-github]
+    paths: [.github/checks-on-github/module.env]
+
+permissions:
+  contents: read
+
+jobs:
+  module:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 80
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+    env:
+      # The Mac's job in compiled-row-publish.yml sets it. Linux ignores it.
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+    steps:
+      - name: 📥 Check out the checks
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 🗺️ Read the commits
+        id: list
+        run: |
+          grep -E '^(COMMIT|BASE)=[0-9a-f]{40}$' .github/checks-on-github/module.env >> "$GITHUB_OUTPUT"
+          cp -R .github/checks-on-github "$RUNNER_TEMP/checks"
+
+      - name: 📥 Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.list.outputs.COMMIT }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 🔧 Set up Deno
+        timeout-minutes: 10
+        uses: ./.github/actions/deno-setup
+        with:
+          cache: "false"
+
+      - name: 🔧 Install the workspace toolchain and browser build tools
+        timeout-minutes: 10
+        working-directory: runtime/core
+        run: |
+          rustup show
+          npm ci --ignore-scripts --prefix "$GITHUB_WORKSPACE/.github/row-binaryen"
+          echo "$GITHUB_WORKSPACE/.github/row-binaryen/node_modules/.bin" >> "$GITHUB_PATH"
+
+      - name: 🧪 Build the module and keep its names
+        timeout-minutes: 60
+        env:
+          BASE: ${{ steps.list.outputs.BASE }}
+        run: bash "$RUNNER_TEMP/checks/module.sh"
