@@ -617,13 +617,7 @@ impl<'a> Lower<'a, '_> {
     }
 
     /// Reads a member that the value itself holds.
-    pub(super) fn held_member(
-        &mut self,
-        f: &mut Frame,
-        v: Value,
-        name: &str,
-        span: Span,
-    ) -> Result<Value> {
+    fn held_member(&mut self, f: &mut Frame, v: Value, name: &str, span: Span) -> Result<Value> {
         if name == "length"
             && let Some(groups) = self.matches.get(&v.ty)
         {

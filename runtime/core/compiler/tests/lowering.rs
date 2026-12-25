@@ -2520,14 +2520,13 @@ fn a_handler_reads_the_members_of_an_instance_when_it_runs() {
         ("add", vec!["count"]),
         ("both", vec!["count", "note"]),
         ("helped", vec!["count"]),
-        // A question about an instance in the state reads the member first.
-        ("ask", vec!["note"]),
-        ("waits", vec!["note"]),
-        ("asked", vec!["count"]),
-        ("filtered", vec!["count"]),
-        ("second", vec!["count"]),
-        ("either", vec!["note"]),
-        // The instances of the rows are no state field.
+        // A question about a member does not read it.
+        ("ask", vec![]),
+        ("waits", vec![]),
+        ("asked", vec![]),
+        ("filtered", vec![]),
+        ("second", vec![]),
+        ("either", vec![]),
         ("each", vec![]),
         ("seen", vec![]),
     ] {
