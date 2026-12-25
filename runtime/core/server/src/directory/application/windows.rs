@@ -66,7 +66,6 @@ impl Windows {
         display: &Clearance,
         image: &views::Image,
         labels: &mut LabelDictionary,
-        audience: views::LinkAudience,
         roster: &mounts::Roster,
     ) -> Option<()> {
         let mut host = DirectoryWindows {
@@ -74,9 +73,7 @@ impl Windows {
             peer,
             windows: self,
         };
-        mounts::collect(
-            &mut host, eval, request, display, image, labels, audience, roster,
-        )
+        mounts::collect(&mut host, eval, request, display, image, labels, roster)
     }
 }
 struct DirectoryWindows<'a> {
@@ -274,22 +271,9 @@ impl mounts::Source for DirectoryWindows<'_> {
     fn membership(&mut self) {
         self.windows.reads_membership = true;
     }
-    fn release(
-        &mut self,
-        plan: &ExecutablePlan,
-        audience: views::LinkAudience,
-        image: &mut views::Image,
-    ) {
-        views::release_links(
-            plan,
-            audience,
-            image,
-            |id| {
-                self.live
-                    .link_address(self.peer, id, &mut self.windows.dependencies)
-            },
-            outside_url,
-        );
+    fn release(&mut self, plan: &ExecutablePlan, image: &mut views::Image) {
+        self.live
+            .release_links(self.peer, plan, image, &mut self.windows.dependencies);
     }
     fn deliver(
         &mut self,
@@ -347,7 +331,7 @@ fn review_roots(plan: &ExecutablePlan, delivered: Option<ViewId>) -> impl Iterat
 }
 
 /// Returns the unique window and all views that can select its template.
-pub(crate) fn review_path(
+fn review_path(
     plan: &ExecutablePlan,
     root: ViewId,
     target: TemplateId,
