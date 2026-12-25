@@ -102,7 +102,9 @@ export class InputTimingController implements ReactiveController {
   flush(): void {
     const callback = this.pendingCallback;
     this.cancel();
-    callback?.();
+    if (!callback) return;
+    this.lastCallTime = Date.now();
+    callback();
   }
 
   /**

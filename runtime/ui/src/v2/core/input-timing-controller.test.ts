@@ -190,10 +190,17 @@ describe("InputTimingController — throttle", () => {
 
     ctrl.schedule(() => calls.push("first"));
     ctrl.schedule(() => calls.push("second"));
+    time.tick(80);
     ctrl.onBlur();
     expect(calls).toEqual(["first", "second"]);
-    time.tick(200);
+    // The next call waits for its turn after this one.
+    time.tick(80);
+    ctrl.schedule(() => calls.push("third"));
     expect(calls).toEqual(["first", "second"]);
+    time.tick(20);
+    expect(calls).toEqual(["first", "second", "third"]);
+    time.tick(200);
+    expect(calls).toEqual(["first", "second", "third"]);
   });
 
   it("leading:false suppresses leading edge", () => {
