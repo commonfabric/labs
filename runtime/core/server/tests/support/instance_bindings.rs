@@ -108,8 +108,8 @@ pub(super) async fn instance(
     (target.0, id.as_slice().try_into().unwrap())
 }
 
-/// Makes an instance the root of its space. The queue of the space draws the
-/// pages of its root, also if they show instances.
+/// Makes the root of a space that `save_first` created with one. The queue of
+/// the space draws the pages of its root, also if they show instances.
 pub(super) async fn root_instance(
     owner: &mut Socket,
     target: Space,

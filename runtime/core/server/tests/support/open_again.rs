@@ -1,7 +1,7 @@
 //! A page that asks for its view again while the view is open.
 
 use super::{
-    instance_bindings::{instance, open_view, pattern, root_instance, save_next},
+    instance_bindings::{instance, open_view, root_instance, save_next},
     part_lookups::call,
     *,
 };
@@ -53,8 +53,9 @@ const CARDS: &str = "{s.cards.map(row=><section>{row.card}</section>)}";
 /// Opens the page of the root, and then of another instance. The queue of the
 /// space draws the first, and also the second unless the page shows instances.
 async fn two_pages(server: &Server, shown: &str) -> (Socket, Space, PlanLock, Vec<Page>) {
-    let (mut owner, space) = setup(server).await;
-    let lock = pattern(&mut owner, space, &page("one", shown), 1).await;
+    let source = page("one", shown);
+    let modules = [("main.tsx", source.as_str())];
+    let (mut owner, lock, space) = save_first(server, 1, 1, "main.tsx", &modules, true).await;
     let view = lock.views.active["entry#Page.[UI]"];
     let mut pages = vec![];
     for name in ["root", "another instance"] {
