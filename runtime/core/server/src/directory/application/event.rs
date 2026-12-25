@@ -2825,30 +2825,34 @@ impl Execution<'_> {
                         && let Some(directory) = self.application.directory.upgrade()
                         && directory.elsewhere(target.space)
                     {
-                        let projected = live.project_argument(
-                            &directory,
-                            peer,
-                            &mut host,
-                            &verified,
-                            (id, interface),
-                            target,
-                            &mut labels,
-                        );
-                        match projected {
-                            Err(class) if wished => {
-                                // The server of the space can answer later.
-                                if class == ReasonClass::Unavailable {
-                                    host.world.withheld.instance(id, target.space);
-                                }
-                                absent(&mut host.world, labels.public());
-                            }
-                            projected => projected?,
+                        let mut project = || {
+                            live.project_argument(
+                                &directory,
+                                peer,
+                                &mut host,
+                                &verified,
+                                (id, interface),
+                                target,
+                                &mut labels,
+                            )
+                        };
+                        if !wished {
+                            project()?;
+                            continue;
+                        }
+                        // The server of the space can answer later.
+                        let (projected, later) = live.application.without_waiting(project);
+                        if let Some(space) = later {
+                            host.world.withheld.instance(id, space);
+                        }
+                        if later.is_some() || projected.is_err() {
+                            absent(&mut host.world, labels.public());
                         }
                         continue;
                     }
                     let mut audience = labels.public();
-                    let projected = live
-                        .project_handle(
+                    let mut project = || {
+                        live.project_handle(
                             peer,
                             &mut host,
                             &verified,
@@ -2858,6 +2862,16 @@ impl Execution<'_> {
                             // An event can name the instance that it is sent to.
                             &Trail::outside(),
                         )
+                    };
+                    let (projected, later) = if wished {
+                        live.application.without_waiting(project)
+                    } else {
+                        (project(), None)
+                    };
+                    if let Some(space) = later {
+                        host.world.withheld.instance(id, space);
+                    }
+                    let projected = projected
                         // An argument does not say that its instance is protected.
                         // A handler could store it where others can read it.
                         .filter(|_| target.is_some() || wished || labels.is_public(&audience))

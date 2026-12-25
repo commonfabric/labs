@@ -615,11 +615,13 @@ fn resolve_external_map(
         let Some(space) = own else {
             return Ok(out);
         };
-        for instance in handles {
-            if !out.contains_key(&instance) && s.instance(instance)?.is_some() {
-                let target = ExternalInstance { space, instance };
-                out.insert(target.handle(), target);
-            }
+        let rest: Vec<_> = handles
+            .into_iter()
+            .filter(|handle| !out.contains_key(handle))
+            .collect();
+        for instance in s.held_instances(&rest)? {
+            let target = ExternalInstance { space, instance };
+            out.insert(target.handle(), target);
         }
         Ok(out)
     })?;
