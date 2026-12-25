@@ -173,10 +173,8 @@ async fn role_rosters_limit_the_same_view_independently() -> HostResult<()> {
     exercise(PRIVATE, false).await
 }
 
-// The directory never draws a value whose label is a module policy, because it
-// refuses to create the instance that would hold the value.
 #[tokio::test]
-async fn a_page_with_a_module_policy_cannot_be_created() -> HostResult<()> {
+async fn a_module_policy_admits_a_reader_of_the_space_to_the_page() -> HostResult<()> {
     exercise(RELEASED, false).await
 }
 
@@ -326,13 +324,6 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
                 &mut |_| Ok(false),
             )
             .await?;
-        if source == RELEASED {
-            assert_eq!(app["status"], "refused", "{app}");
-            assert_eq!(app["class"], "invalid", "{app}");
-            drop(client);
-            stop.cancel();
-            return server.await?;
-        }
         assert_eq!(app["status"], "committed", "{app}");
         let target = parse_lenient(app["instance"].as_str().unwrap(), None)?;
         let Some(Entity::Row(instance)) = target.entity() else {
@@ -395,8 +386,10 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
             assert!(contains(&first.rows, ["first-title", "second-title"][i]));
             assert!(!contains(&first.rows, ["second-title", "first-title"][i]));
             assert!(!contains(&first.rows, "restricted"));
-            if source == PRIVATE {
+            if [PRIVATE, RELEASED].contains(&source) {
                 assert!(first_drawing::redacts(&first.rows, key(1).did().as_str()));
+            }
+            if source == PRIVATE {
                 assert!(first_drawing::withholds_an_address(&first.rows));
             }
         }
@@ -515,7 +508,7 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
         };
         assert!(frame.deltas.iter().any(|d| contains(&d.delta, "called")));
     }
-    if source != PRIVATE && source != ROSTER {
+    if ![PRIVATE, RELEASED, ROSTER].contains(&source) {
         let event = ClientMessage::Event(EventMessage {
             space: space.to_vec(),
             instance: instances[1].to_vec(),
