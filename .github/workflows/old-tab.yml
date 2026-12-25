@@ -18,7 +18,7 @@ jobs:
       - name: 📥 Check out the branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: 68bc6d73b61798027431ad5e578c58e18175dd91
+          ref: 1bbe19f90c43a046f51185883376abd15a2ec76e
           fetch-depth: 0
           persist-credentials: false
       - name: ♻️ Restore the runtime's Rust dependencies
@@ -32,12 +32,12 @@ jobs:
         uses: ./.github/actions/deno-setup
       - name: 🧪 Record
         working-directory: runtime/core
-        run: cargo test --locked -p commonfabric-core-server --lib -- probe_an_open_page --nocapture > "$RUNNER_TEMP/log" 2>&1 || { tail -c 6000 "$RUNNER_TEMP/log"; exit 1; }
+        run: cargo test --locked -p commonfabric-core-server --lib -- probe_an_open_page --nocapture > "$RUNNER_TEMP/log" 2>&1 || { tail -c 6000 "$RUNNER_TEMP/log"; exit 1; }; grep -a "^PROBE" "$RUNNER_TEMP/log"
       - name: 🧪 Replay on the core of the branch
         working-directory: runtime/core
         run: MESSAGES="$RUNNER_TEMP/log" cargo test --locked -p commonfabric-core-abi --test old_tab -- --nocapture | grep -a "REPLAY\|test result"
       - name: 🧪 Replay on the core of main
         run: |
-          git fetch -q origin 48018b796208cc60c091b9ce87e3a6dbc66073f1 && git checkout -q 48018b796208cc60c091b9ce87e3a6dbc66073f1
+          git fetch -q origin e7bf7556a04287ae9cf47560cf9dfb3f29316800 && git checkout -q e7bf7556a04287ae9cf47560cf9dfb3f29316800
           cd runtime/core
           MESSAGES="$RUNNER_TEMP/log" cargo test --locked -p commonfabric-core-abi --test old_tab -- --nocapture | grep -a "REPLAY\|test result"
