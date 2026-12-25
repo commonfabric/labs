@@ -164,6 +164,7 @@ pub(super) mod tests {
                 root.path(),
                 CreationPolicy {
                     default: Some(2),
+                    invitation_lifetime_ms: 86_400_000,
                     ..Default::default()
                 },
             )?;

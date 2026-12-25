@@ -236,19 +236,23 @@ mod tests {
         Request::View(ClientMessage::Event(message), Default::default())
     }
 
-    /// The parameters of the view that lists the releases of a pattern.
-    fn lineage() -> Vec<u8> {
+    /// The parameters of a view that takes one identifier.
+    fn parameters(id: &[u8]) -> Vec<u8> {
         let mut bytes = 1u32.to_le_bytes().to_vec();
         bytes.push(5);
-        bytes.extend(32u32.to_le_bytes());
-        bytes.extend([4; 32]);
+        bytes.extend((id.len() as u32).to_le_bytes());
+        bytes.extend(id);
         bytes
+    }
+
+    fn redeem(space: SpaceId, instance: SpaceId) -> Request {
+        let arguments = invitation_arguments(SpaceVerb::Redeem(INVITATION, None)).unwrap();
+        event(space, instance, SpaceVerbId::Redeem as u32, arguments)
     }
 
     /// The requests that a person can send to a space without knowing more than
     /// its identifiers.
     fn requests(space: SpaceId, instance: SpaceId) -> Vec<(&'static str, Request)> {
-        let unknown = || invitation_arguments(SpaceVerb::Redeem(INVITATION, None)).unwrap();
         vec![
             ("describe", describe(space, instance)),
             (
@@ -277,10 +281,14 @@ mod tests {
                 }),
             ),
             ("subscribe", subscribe(space, &instance, 1, vec![])),
-            ("releases", subscribe(space, &instance, 16, lineage())),
-            ("preview", subscribe(space, &[], 5, unknown())),
+            (
+                "releases",
+                subscribe(space, &instance, 16, parameters(&[4; 32])),
+            ),
+            ("preview", subscribe(space, &[], 5, parameters(&INVITATION))),
             ("bad preview", subscribe(space, &[], 5, vec![1; 3])),
             ("event", event(space, instance, 1, vec![])),
+            ("redemption", redeem(space, instance)),
             (
                 "bad redemption",
                 event(space, instance, SpaceVerbId::Redeem as u32, vec![1; 3]),
@@ -445,11 +453,9 @@ mod tests {
         let (directory, id, instance) = (&space.directory, space.id, space.instance);
         let (_lease, guest, _output) = session(AuthorityCase::Direct, 5)?;
         assert_eq!(directory.park_idle(std::time::Duration::ZERO)?, 1);
-        let arguments = || invitation_arguments(SpaceVerb::Redeem(INVITATION, None)).unwrap();
-        let redeem = SpaceVerbId::Redeem as u32;
         let uses = [
-            ("preview", subscribe(id, &[], 5, arguments())),
-            ("redemption", event(id, instance, redeem, arguments())),
+            ("preview", subscribe(id, &[], 5, parameters(&INVITATION))),
+            ("redemption", redeem(id, instance)),
             ("releases", subscribe(id, &instance, 16, vec![])),
             ("address of releases", resolve(id, "~space/releases")),
         ];
@@ -509,7 +515,6 @@ mod tests {
         let sent = space.send(&invite).await?;
         assert!(matches!(sent, Outcome::Committed { .. }), "{sent:?}");
         let (directory, id, instance) = (&space.directory, space.id, space.instance);
-        let arguments = || invitation_arguments(SpaceVerb::Redeem(INVITATION, None)).unwrap();
 
         // The server keeps the queue of a space that parks within a second of
         // its last event. Admission then reads the invitation before the wake.
@@ -523,7 +528,7 @@ mod tests {
             } else {
                 shared.ingress.lock().unwrap().remove(&id);
             }
-            let mut preview = subscribe(id, &[], 5, arguments());
+            let mut preview = subscribe(id, &[], 5, parameters(&INVITATION));
             let admission = shared.admit(&guest.1, &mut preview, true).unwrap();
             let turn = shared.turn(id).await?;
             shared.dispatch(
@@ -539,8 +544,7 @@ mod tests {
         }
 
         assert_eq!(directory.park_idle(std::time::Duration::ZERO)?, 1);
-        let redeem = event(id, instance, SpaceVerbId::Redeem as u32, arguments());
-        answer(directory, &mut guest, id, redeem).await?;
+        answer(directory, &mut guest, id, redeem(id, instance)).await?;
         let reply = answer(directory, &mut guest, id, describe(id, instance)).await?;
         assert!(commonfabric_core_abi::describe::Described::decode(&reply).is_some());
         Ok(())
