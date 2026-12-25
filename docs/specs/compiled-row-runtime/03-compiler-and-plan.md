@@ -848,9 +848,9 @@ know about a plan without reading its body.
 
 - **PLAN-51.** The interface lists each exported output with its row type
   and its label derivation, each exported query with its parameters, each
-  verb with its event type, its result type, its declared effects, and the
-  requirements a caller has to meet, and each minimum interface the plan
-  provides.
+  verb with its event type, the names of its arguments, its result type, its
+  declared effects, and the requirements a caller has to meet, and each
+  minimum interface the plan provides.
 - **PLAN-103.** A row type records the scope of each field, and `presence` is
   one of the four. For a presence field the plan states the type of its value,
   its declared label, and its default. Each handler lists the presence fields
