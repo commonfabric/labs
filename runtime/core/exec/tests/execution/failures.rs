@@ -481,7 +481,7 @@ const joined = (left: string, right: string): string => {
 export const Reader = pattern((s: PatternState<{ left: Note; right: Note }>) => ({
   both: s.left.title + s.right.title,
   called: joined(s.left.title, s.right.title),
-  mapped: new Map([[s.left.title, s.right.title]]).get("title") ?? "",
+  mapped: new Map<string, string>([[s.left.title, s.right.title]]).get("title") ?? "",
   written: JSON.stringify({ left: s.left.title, right: s.right.title }),
 }));
 "#,
