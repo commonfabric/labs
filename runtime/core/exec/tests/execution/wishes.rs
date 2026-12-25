@@ -284,6 +284,82 @@ fn t_data_24_space_wish_tracks_root_and_binding_and_distinguishes_empty() {
     assert_eq!(*result.value, Value::Int(9));
 }
 
+// LABEL-98. A value that a root passes on can be missing because of a value with a
+// label, so what the reader finds in its place has that label. An event does not go
+// on without a value that is on its way or could not be computed.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_missing_value_that_a_root_passes_on_has_the_label_of_its_path() {
+    use commonfabric_core_exec::wish::Supplied;
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "Bob", 2);
+    let identity = SpaceIdentity::new(&[7; 32]);
+    let private = Label {
+        confidentiality: vec![vec![Atom::User("Bob".into())]],
+        ..Default::default()
+    };
+    let private = labels.intern(private).unwrap();
+    let mut data = world(&labels);
+    data.wishes.reset([7; 32]);
+    let mut plan = reader(WishSource::Space, INT);
+    plan.inputs.get_mut(&ID).unwrap().ty = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Optional { value: INT });
+    let plan = verify_plan(&plan).unwrap();
+    let error = Value::Reason(UnavailableReason::Error);
+    let syncing = Value::Reason(UnavailableReason::Syncing);
+    for (reason, shown) in [
+        (Unavailable::Withheld, None),
+        (Unavailable::Export, None),
+        (Unavailable::Syncing, Some(syncing.clone())),
+        (Unavailable::Away([8; 32]), Some(syncing)),
+        (Unavailable::Error, Some(error)),
+    ] {
+        let supplied = Supplied::without(reason, private.clone());
+        data.wishes
+            .pass_on(WishSource::Space, "count".into(), supplied);
+        let none = BTreeMap::new();
+        let roles = BTreeMap::new();
+        let eval = Evaluator::new(&plan, &data, &viewer, &identity, &none, &roles);
+        let read = eval.wish(ID, &mut labels);
+        match shown {
+            Some(_) => assert_eq!(read.unwrap_err(), reason),
+            None => {
+                let read = read.unwrap();
+                assert_eq!((&*read.value, &read.label), (&Value::Undefined, &private));
+            }
+        }
+        let read = eval.looked_up(ID, true, &mut labels);
+        let shown = shown.unwrap_or(Value::Undefined);
+        assert_eq!(
+            (&*read.value, &read.label),
+            (&shown, &private),
+            "{reason:?}"
+        );
+    }
+}
+
+// LANG-114. A wish follows a renamed output, as a reference does.
+#[test]
+fn a_wish_finds_an_output_by_its_former_name() {
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "Bob", 2);
+    let identity = SpaceIdentity::new(&[7; 32]);
+    let mut root = Arc::try_unwrap(source("total", Some((7, Label::default()))))
+        .ok()
+        .unwrap();
+    let output = root.plan.interface.outputs.get_mut(&VIEW).unwrap();
+    output.name.former.insert("count".into());
+    let mut data = world(&labels);
+    data.wishes.reset([7; 32]);
+    data.wishes.designate([7; 32], Arc::new(root));
+    let plan = reader(WishSource::Space, INT);
+    let plan = verify_plan(&plan).unwrap();
+    let none = BTreeMap::new();
+    let roles = BTreeMap::new();
+    let eval = Evaluator::new(&plan, &data, &viewer, &identity, &none, &roles);
+    assert_eq!(*eval.wish(ID, &mut labels).unwrap().value, Value::Int(7));
+}
+
 #[test]
 fn t_label_33_a_home_cannot_speak_for_a_different_principal() {
     let mut labels = LabelDictionary::new();
