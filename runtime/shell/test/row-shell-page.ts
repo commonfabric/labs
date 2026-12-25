@@ -175,14 +175,19 @@ const boot = bootRowShell({
         BigInt(Date.now() + 120000),
         (verb, bytes) => globalThis.recordLink(verb, bytes.toBase64()),
       );
-      await using connection = await authenticate(device);
-      const target = await redeem(
-        connection.socket,
-        spaceOf(request.address),
-        request,
-      );
-      // Exercise the new member's access while the directory still owns the space.
-      await resolveRoot(connection.socket, target);
+      // The oldest supported WebKit lacks `await using`.
+      const connection = await authenticate(device);
+      try {
+        const target = await redeem(
+          connection.socket,
+          spaceOf(request.address),
+          request,
+        );
+        // Exercise the new member's access while the directory still owns the space.
+        await resolveRoot(connection.socket, target);
+      } finally {
+        await connection[Symbol.asyncDispose]();
+      }
     } catch (error) {
       console.error(error);
       throw error;

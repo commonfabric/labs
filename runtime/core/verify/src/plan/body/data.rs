@@ -782,11 +782,50 @@ impl InstructionCheck<'_, '_, '_> {
             let value = self.field_value(entry.value, field)?;
             origins |= value.provenance.origins;
         }
-        require(
-            !complete || supplied == self.schema().required_fields(ty),
-            OperandType,
-        )?;
+        if complete && supplied != self.schema().required_fields(ty) {
+            self.defaults_fill(ty, entries)?;
+        }
         Ok(origins)
+    }
+
+    /// Whether a checked record of a new row leaves out a required field.
+    pub(super) fn partial(&self, ty: TypeId, entries: &[RecordEntry]) -> bool {
+        let Ok(TypeDef::Row { fields }) = self.schema().ty(ty) else {
+            return false;
+        };
+        let supplied = entries.iter().filter(|entry| {
+            fields
+                .get(&FieldId(entry.field))
+                .is_some_and(|field| !field.optional)
+        });
+        supplied.count() != self.schema().required_fields(ty)
+    }
+
+    /// Requires a default for each field that the record of a new row leaves
+    /// out, in every relation that can hold the row (LANG-19).
+    fn defaults_fill(&self, ty: TypeId, entries: &[RecordEntry]) -> Check {
+        let TypeDef::Row { fields } = self.schema().ty(ty)? else {
+            return Err(OperandType);
+        };
+        let relations = self.schema().relations_for(ty)?;
+        require(!relations.is_empty(), OperandType)?;
+        for &id in relations {
+            let relation = self.schema().relation(id)?;
+            self.schema()
+                .charge(scan_work(fields.len() * entries.len()))?;
+            for (id, field) in fields.iter() {
+                require(
+                    field.optional
+                        || entries.iter().any(|entry| entry.field == id.0)
+                        || relation
+                            .fields
+                            .get(id)
+                            .is_some_and(|field| field.default.is_some()),
+                    OperandType,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     fn array(&self, id: ValueId) -> Check<(&Value, TypeId)> {
