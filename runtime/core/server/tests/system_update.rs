@@ -1,6 +1,7 @@
 //! FOLLOW-3. Updates the server's own patterns from other versions of them, as
 //! the first start after a release does.
 
+#![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 
 use std::{collections::BTreeMap, env, fs, path::Path, time::Duration};
