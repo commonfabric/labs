@@ -41,7 +41,7 @@ jobs:
           case "$CHECK" in
             "new tests") t --lib -- asks_a_model an_answer_starts_an_agent ;;
             "unit tests") t --lib ;;
-            "agent chain") cargo test --locked -p cf-harness --test worker -- an_agent_works_on_its_own_results --nocapture ;;
+            "agent chain") cargo test --locked -p harness-binary --test worker -- an_agent_works_on_its_own_results --nocapture ;;
             "places") t --test places ;;
             "engine") cargo test --locked -p commonfabric-core-exec && cargo clippy --locked -p commonfabric-core-exec --all-targets -- -D warnings ;;
             "engine lint") cargo clippy --locked -p commonfabric-core-exec --all-targets -- -D warnings ;;
