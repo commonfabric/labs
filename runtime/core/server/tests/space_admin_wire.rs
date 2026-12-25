@@ -1131,9 +1131,11 @@ export const List = pattern((s:PatternState<State>)=>({
     // The space has no `everyone` entry, so a public bound is sent none of it.
     assert!(Described::decode(&exchange(&mut limited, describe.clone()).await).is_none());
     assert_hidden(&mut limited, app, export("count").id).await;
-    assert!(!matches!(
-        invoke(&mut limited, call(6, "edit")).await.outcomes[0].kind,
-        Outcome::Committed { .. }
+    // It does not learn either that the act needs another role.
+    assert!(matches!(
+        &invoke(&mut limited, call(6, "edit")).await.outcomes[0].kind,
+        Outcome::Refused { reason } | Outcome::Rejected { reason }
+            if reason.class() == ReasonClass::NotFound
     ));
     // A bound that names the owner is sent the interface, under its own role.
     let scope = Scope {
