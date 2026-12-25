@@ -318,7 +318,17 @@ transport carries unchanged.
   left in its session fields: the identifier of the event, a plan hash, and a
   list of values. A value is a u32 relation, a u32 field, the state and value of
   a view field, a list of label blobs, and a list of row references, each with
-  its u32 relation. A zero-length blob leaves rows unchanged. To confirm a
+  its u32 relation. Tag 5 carries a blob with the changes that the event made in
+  the lists of the tab: the same identifier and plan hash, and a list of lists
+  with ascending relations. Each is a u32 relation, a byte that is 1 if the tab
+  may not learn the changes, and its steps in order. A step is a byte and the
+  32-byte identifier of a row. After 0, which removes the row, nothing follows.
+  After 1 the row stays in its place. After 2 it is new and the last one, and
+  the 32-byte site and the u64 number of its creation follow. After 3 it goes
+  behind the row whose identifier follows. Then 1, 2 and 3 have a list of u32
+  field numbers, each with a value as in tag 4. The server sends tag 5 only to a
+  session that names `tab-list-changes`. A zero-length blob leaves rows
+  unchanged. To confirm a
   window change, the correlated delta appends an optional 32-byte cursor and a
   u32 count after the edit list, including an explicit zero edit count when the
   rows are unchanged.

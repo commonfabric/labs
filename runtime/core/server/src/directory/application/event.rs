@@ -1554,13 +1554,13 @@ impl Live {
                                     .install(&peer.columns, flags);
                                 session_changed = true;
                             }
-                            if let Some(values) = ui.and_then(|ui| ui.returned.take())
+                            if let Some(changes) = ui.and_then(|ui| ui.returned.take())
                                 && self.application.receipts.always_shown(&store, message)?
                             {
                                 returned = Some(commonfabric_core_exec::client::SessionResult {
                                     event: message.client_event_id.clone(),
                                     plan: installed.hash,
-                                    values,
+                                    changes,
                                 });
                             }
                             if let Some(engine) = &mut self.engine
@@ -3360,14 +3360,14 @@ impl Execution<'_> {
             let disclosed = matches!(disposition, Disposition::Committed { .. });
             *ui.returned.borrow_mut() = disclosed
                 .then(|| {
-                    client::session_values(
+                    client::tab_changes(
                         plan,
                         handler,
                         &world,
                         &run,
-                        policy.instance,
-                        policy.partition,
-                        &labels,
+                        (policy.instance, policy.partition),
+                        &mut labels,
+                        peer.is_some_and(|peer| peer.verified.tab_list_changes),
                     )
                 })
                 .flatten();

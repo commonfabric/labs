@@ -19,7 +19,7 @@ use std::{
 };
 
 use commonfabric_core_abi::session::{
-    ClientKind, Closing, Control, Limits, Nonce, Open, RELEASE_SESSION, Refused,
+    ClientKind, Closing, Control, Limits, Nonce, Open, RELEASE_SESSION, Refused, TAB_LIST_CHANGES,
 };
 
 use commonfabric_core_identity::{PublicKey, Revocation, SigningKey, verify_cose};
@@ -103,7 +103,12 @@ impl Requirements {
         unsupported.retain(|name| {
             !matches!(
                 name.as_str(),
-                "d52" | "live-edits" | "restore-gap" | "mount-reuse" | RELEASE_SESSION
+                "d52"
+                    | "live-edits"
+                    | "restore-gap"
+                    | "mount-reuse"
+                    | RELEASE_SESSION
+                    | TAB_LIST_CHANGES
             )
         });
         if !unsupported.is_empty() {
@@ -487,6 +492,7 @@ impl Deployment {
         let restore_gap = supports("restore-gap");
         let mount_reuse = supports("mount-reuse");
         let release_session = supports(RELEASE_SESSION);
+        let tab_list_changes = supports(TAB_LIST_CHANGES);
         let mut requirements = Requirements {
             understands: m.understands,
             requires: m.requires,
@@ -553,7 +559,7 @@ impl Deployment {
                 .features
                 .offers
                 .iter()
-                .filter(|f| *f != FEATURE && *f != RELEASE_SESSION)
+                .filter(|f| *f != FEATURE && *f != RELEASE_SESSION && *f != TAB_LIST_CHANGES)
                 .cloned()
                 .collect(),
             principal: acting,
@@ -584,6 +590,7 @@ impl Deployment {
             live_edits,
             restore_gap,
             mount_reuse,
+            tab_list_changes,
             release_session,
             interaction,
             presence,
@@ -777,6 +784,7 @@ impl Deployment {
             live_edits: false,
             restore_gap: false,
             mount_reuse: false,
+            tab_list_changes: false,
             release_session: false,
             interaction,
             presence: None,
@@ -804,6 +812,7 @@ pub(crate) struct Lease {
     pub live_edits: bool,
     pub restore_gap: bool,
     pub mount_reuse: bool,
+    pub tab_list_changes: bool,
     pub release_session: bool,
     pub interaction: commonfabric_core_protocol::interaction::Session,
     pub presence: Option<PresenceLimits>,

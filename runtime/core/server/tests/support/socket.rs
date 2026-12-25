@@ -198,7 +198,11 @@ pub(super) async fn open_with_reader(
     kind: ClientKind,
     reads_for: Option<&[u8]>,
 ) -> (Socket, [u8; 32]) {
-    open_with_features(url, signer, kind, reads_for, vec!["base".into()]).await
+    let mut understands = vec!["base".into()];
+    if matches!(kind, ClientKind::Engine(_)) {
+        understands.push(commonfabric_core_protocol::session::TAB_LIST_CHANGES.into());
+    }
+    open_with_features(url, signer, kind, reads_for, understands).await
 }
 
 pub(super) async fn open_with_features(
@@ -331,7 +335,19 @@ pub(super) async fn connect_view(
     paint: bool,
     view: u32,
 ) -> (Socket, FirstMessage) {
-    let (socket, token) = open_engine(format!("ws://{addr}/ws"), signer).await;
+    let opened = open_engine(format!("ws://{addr}/ws"), signer).await;
+    view_in(opened, addr, n, hash, paint, view).await
+}
+
+/// Opens a view in a session that is already open.
+pub(super) async fn view_in(
+    (socket, token): (Socket, [u8; 32]),
+    addr: SocketAddr,
+    n: u8,
+    hash: PlanHash,
+    paint: bool,
+    view: u32,
+) -> (Socket, FirstMessage) {
     let instance = lookup(
         addr,
         &format!("/spaces/{}", hex(&[n; 32])),

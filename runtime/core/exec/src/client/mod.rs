@@ -37,7 +37,9 @@ pub use image::{
     ConfirmedRow, RowEdit, decode_field, encode_field, encode_result, materialize, session_key,
     storage_columns, update_rows, valid_input,
 };
-pub use session::{SessionResult, session_values};
+pub use session::{
+    ListChange, ListChanges, ListPlace, ListStep, SessionResult, TabChanges, tab_changes,
+};
 pub use tab_lists::{TabLists, TabValues};
 pub use waiting::Wait;
 
@@ -940,7 +942,14 @@ impl BrowserCore {
         let mut returned = PlanMap::new();
         for mut delta in frame.deltas {
             for result in std::mem::take(&mut delta.session) {
-                returned.insert(result.event.clone(), result);
+                // The fields and the lists of one event arrive apart.
+                match returned.get_mut(&result.event) {
+                    None => _ = returned.insert(result.event.clone(), result),
+                    Some(known) if known.plan == result.plan => {
+                        known.changes.join(result.changes)?;
+                    }
+                    Some(_) => return Err(Refusal::InvalidInput),
+                }
             }
             let Some(snapshot) = self.snapshots.get(&delta.subscription) else {
                 return Err(Refusal::Missing);
@@ -1065,12 +1074,11 @@ impl BrowserCore {
                     } else {
                         None
                     };
-                    let allocations = replay
-                        .as_ref()
-                        .map_or(&self.pending[index].allocations, |run| {
-                            &run.observations.allocations
-                        });
-                    for (&id, made) in allocations {
+                    let allocations = match &replay {
+                        Some(run) => run.observations.allocations.clone(),
+                        None => self.pending[index].allocations.clone(),
+                    };
+                    for (&id, made) in &allocations {
                         if let Some(&new) = mapped.get(&(made.site, made.ordinal)) {
                             rekeys.insert(id, new);
                         }
@@ -1086,7 +1094,7 @@ impl BrowserCore {
                             None if unresolved => vec![],
                             None => event.edits.clone(),
                         };
-                        self.replace_session(index, result, &mut edits);
+                        self.replace_session(index, result, &allocations, &mut edits);
                         recovered.insert(settlement.id.clone(), edits);
                     } else if let Some(edits) = replay {
                         recovered.insert(settlement.id.clone(), edits);
@@ -2571,7 +2579,14 @@ impl BrowserCore {
 
     /// Puts the session values of the server's run in the place of those that
     /// this browser computed.
-    fn replace_session(&mut self, index: usize, result: &SessionResult, edits: &mut Vec<Staged>) {
+    /// `allocations` has the rows that this browser's run created.
+    fn replace_session(
+        &mut self,
+        index: usize,
+        result: &SessionResult,
+        allocations: &PlanTable<Id, Creation>,
+        edits: &mut Vec<Staged>,
+    ) {
         let event = &self.pending[index];
         let policy = &self.snapshots[&event.subscription].policy;
         let plan = self.plans[&event.plan].verified();
@@ -2583,10 +2598,12 @@ impl BrowserCore {
         } else {
             slots::child_owner(policy, event.plan, Id::from_bytes(instance))
         };
-        let Ok(values) = result.restore(&plan, owner, policy.partition, &mut self.labels) else {
+        let own = result.own_rows(allocations);
+        let Ok(values) = result.restore(&plan, owner, policy.partition, &own, &mut self.labels)
+        else {
             return;
         };
-        edits.retain(|edit| !SessionResult::replaces(&plan, edit, owner, policy.partition));
+        edits.retain(|edit| !result.replaces(&plan, edit, owner, policy.partition));
         edits.extend(values);
     }
 

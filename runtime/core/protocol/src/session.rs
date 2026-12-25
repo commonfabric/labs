@@ -37,6 +37,10 @@ impl Further {
 pub const RELEASE: u8 = 44;
 pub const RELEASE_SESSION: &str = "release-session";
 
+/// The feature name for the lists of a tab: an answer to an event states what
+/// the run changed in them (CLIENT-143).
+pub const TAB_LIST_CHANGES: &str = "tab-list-changes";
+
 /// Encodes a release with just its session route.
 pub fn release(session: u32) -> Option<Vec<u8>> {
     Routing {

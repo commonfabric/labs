@@ -169,6 +169,7 @@ pub struct Verified {
     pub(crate) live_edits: bool,
     pub(crate) restore_gap: bool,
     pub(crate) mount_reuse: bool,
+    pub(crate) tab_list_changes: bool,
     /// Bytes the transport appends after the directory encodes a description.
     pub(crate) description_suffix_bytes: usize,
     pub(crate) validity: u64,
@@ -288,6 +289,7 @@ pub(crate) fn direct(
         live_edits: false,
         restore_gap: false,
         mount_reuse: false,
+        tab_list_changes: false,
         description_suffix_bytes: 0,
         validity: 0,
         interaction: None,
@@ -476,6 +478,7 @@ pub(crate) fn verify_delegated(
         live_edits: false,
         restore_gap: false,
         mount_reuse: false,
+        tab_list_changes: false,
         description_suffix_bytes: 0,
         validity: 0,
         interaction: None,

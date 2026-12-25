@@ -891,6 +891,7 @@ export const understoodFeatures = [
   "presence",
   "release-session",
   "mount-reuse",
+  "tab-list-changes",
   "first-view",
   "d52",
   compactEvidence,

@@ -106,7 +106,7 @@ impl Page {
         let labels = LabelDictionary::new();
         let mut frame = settled(self.sequence, event.id.clone(), Outcome::Committed);
         let text = Value::Text("Milk".into());
-        let typed = (event.session_values.iter())
+        let typed = (event.session_values.fields.iter())
             .find(|(_, value)| *value.value == text)
             .map(|(slot, _)| slot.clone());
         let (key, field) = typed.unwrap_or_else(Self::title);
@@ -121,7 +121,10 @@ impl Page {
             session: vec![SessionResult {
                 event: event.id,
                 plan: event.plan,
-                values: vec![(slot, packed)],
+                changes: TabChanges {
+                    fields: Some(vec![(slot, packed)]),
+                    lists: None,
+                },
             }],
             window: None,
             subscription: 1,
@@ -139,13 +142,13 @@ impl Page {
     /// The field that holds the typed text, as an event states it.
     fn title() -> (RowKey, FieldId) {
         let event = Self::open().press(USE, 0).event.unwrap();
-        event.session_values.into_keys().next().unwrap()
+        event.session_values.fields.into_keys().next().unwrap()
     }
 }
 
 /// The texts of the tab that an event states.
 fn stated(event: &Event) -> Vec<Value> {
-    (event.session_values.values())
+    (event.session_values.fields.values())
         .map(|datum| (*datum.value).clone())
         .collect()
 }

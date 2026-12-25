@@ -654,6 +654,19 @@ impl Harness {
         app
     }
 
+    /// Opens each page again as a page that does not learn how its lists change.
+    #[allow(dead_code)]
+    pub async fn reopen_older(&mut self) {
+        for viewer in &mut self.viewers {
+            let url = format!("ws://{}/ws", self.addr);
+            let base = vec!["base".into()];
+            let opened = open_with_features(url, viewer.signer, browser(), None, base).await;
+            let (socket, first) =
+                view_in(opened, self.addr, SPACE, self.hash, false, self.root).await;
+            *viewer = Viewer::start(socket, first, viewer.signer);
+        }
+    }
+
     /// Saves an edit of the pattern, and opens each page again with its plan.
     #[allow(dead_code)]
     pub async fn edit(&mut self, source: &str, lock: PlanLock, revision: u64) {

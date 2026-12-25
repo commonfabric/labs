@@ -530,7 +530,10 @@ fn text_typed_after_a_press_replaces_what_the_press_left_in_the_tab() {
         let result = SessionResult {
             event: event.id.clone(),
             plan: event.plan,
-            values: vec![(slot, left)],
+            changes: TabChanges {
+                fields: Some(vec![(slot, left)]),
+                lists: None,
+            },
         };
         let mut frame = settled(2, event.id, Outcome::Committed);
         frame.deltas.push(delta(vec![result]));
@@ -762,7 +765,9 @@ fn a_session_value_is_returned_only_if_its_field_declares_its_label() {
             fuel_label: public.clone(),
             bound: None,
         };
-        let values = session_values(&plan, HANDLER, &world, &run, instance, 0, &labels);
+        let owner = (instance, 0);
+        let changes = tab_changes(&plan, HANDLER, &world, &run, owner, &mut labels, false);
+        let values = changes.and_then(|changes| changes.fields);
         assert_eq!(
             values.map(|values| values.len()),
             returned.then_some(1),

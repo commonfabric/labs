@@ -92,10 +92,10 @@ impl Edits {
         plan: PlanHash,
         event: &EventMessage,
     ) -> Self {
-        let returned = ui.returned.take().map(|values| client::SessionResult {
+        let returned = ui.returned.take().map(|changes| client::SessionResult {
             event: event.client_event_id.clone(),
             plan,
-            values,
+            changes,
         });
         Self {
             mounted: mounted.as_ref().map(Arc::downgrade),

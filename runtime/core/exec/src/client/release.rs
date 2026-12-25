@@ -583,7 +583,7 @@ impl Release<'_> {
             .advance_positions(self.policy.position)
             .map_err(|_| Refusal::Refused)?;
         let (viewer, display) = self.policy.session(self.session, 0, &dictionary)?;
-        for label in result.values.iter().flat_map(|(_, value)| &value.labels) {
+        for label in result.changes.labels() {
             let label = dictionary
                 .intern(label.clone())
                 .map_err(|_| Refusal::Refused)?;

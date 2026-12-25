@@ -370,8 +370,8 @@ impl Core {
                                     projected.push((subscription, views::read(read)?));
                                     continue;
                                 }
-                                4 => {
-                                    session.push(views::read_session(read)?);
+                                tag @ (4 | 5) => {
+                                    session.push(views::read_session(tag, read)?);
                                     continue;
                                 }
                                 0 => RowEdit::Put(Box::new(row(read)?)),

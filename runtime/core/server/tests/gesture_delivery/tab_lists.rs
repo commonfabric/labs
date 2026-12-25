@@ -181,11 +181,61 @@ async fn a_handler_that_stores_a_value_adds_a_line() {
     }
 }
 
-/// A page that the directory serves lacks the stored fields and the members, so
-/// its own run could make another line than the server's run made. It then makes
-/// none. The engine sends both.
+/// A page that the directory serves lacks the stored fields and the members. It
+/// takes the line from the answer.
 #[tokio::test]
-async fn a_page_keeps_no_line_that_depends_on_the_space() {
+async fn a_page_gets_a_line_that_depends_on_the_space() {
+    let act = "s.saved = s.lines.at(-1)?.text ?? \"no line\";";
+    for (line, made) in [
+        ("`${s.saved}!`", "!"),
+        ("`${members().length} people`", "1 people"),
+    ] {
+        for page in pages(LIST, act) {
+            let page = page.replace("\"both\"", line);
+            let app = press(&page, &["Both", "Act"]).await;
+            assert_eq!(texts(app.view(0), "p"), ["1", made], "{line}");
+            app.shutdown().await;
+        }
+    }
+}
+
+/// The page does not hold the stored fields that decide what happens to its
+/// lines. It does the same as the server, and a later press can name each line.
+#[tokio::test]
+async fn a_page_follows_what_the_server_did_to_its_lines() {
+    let edit = "if (s.count === 1) { \
+                  const [x, y, z] = [s.lines.at(0), s.lines.at(1), s.lines.at(2)]; \
+                  if (x !== undefined && y !== undefined && z !== undefined) { \
+                    x.text = `${s.count}`; s.lines.moveAfter(x, z); s.lines.remove(y); } \
+                } \
+                if (s.count > 1) { \
+                  const last = s.chosen; if (last !== undefined) s.lines.remove(last); \
+                } else { \
+                  const more = s.count === 0 ? [\"x\", \"y\", \"z\"] : [\"new\"]; \
+                  for (const text of more) s.lines.push({ text }); \
+                  s.chosen = s.lines.at(-1); s.count = s.count + 1; }";
+    let act = "let all = \"\"; for (const line of s.lines) all = `${all}/${line.text}`; \
+               s.saved = `${all} ${s.chosen?.text ?? \"none\"}`;";
+    for page in pages(LIST, act) {
+        let page = page.replace("s.count = 1;\n  s.lines.push({ text: \"both\" });", edit);
+        assert!(page.contains("moveAfter(x, z)"));
+        let mut app = press(&page, &["Both", "Act"]).await;
+        assert_eq!(texts(app.view(0), "p"), ["1", "/x/y/z z"]);
+        app.fire(0, click("Both")).await;
+        committed(&app.fire(0, click("Act")).await);
+        assert_eq!(texts(app.view(0), "p"), ["2", "/z/1/new new"]);
+        app.fire(0, click("Both")).await;
+        committed(&app.fire(0, click("Act")).await);
+        assert_eq!(texts(app.view(0), "p"), ["2", "/z/1 none"]);
+        app.shutdown().await;
+    }
+}
+
+/// An older page does not understand changes of its lists. Its own run could
+/// make another line than the server's run made if it lacks the stored fields or
+/// the members. It then makes none. The engine sends both.
+#[tokio::test]
+async fn an_older_page_keeps_no_line_that_depends_on_the_space() {
     let act = "s.saved = s.lines.at(-1)?.text ?? \"no line\";";
     for (line, engine) in [
         ("`${s.saved}!`", "!"),
@@ -193,7 +243,10 @@ async fn a_page_keeps_no_line_that_depends_on_the_space() {
     ] {
         for (page, kept) in pages(LIST, act).iter().zip([engine, "no line"]) {
             let page = page.replace("\"both\"", line);
-            let app = press(&page, &["Both", "Act"]).await;
+            let mut app = press(&page, &[]).await;
+            app.reopen_older().await;
+            app.fire(0, click("Both")).await;
+            committed(&app.fire(0, click("Act")).await);
             assert_eq!(texts(app.view(0), "p"), ["1", kept], "{line}");
             app.shutdown().await;
         }
