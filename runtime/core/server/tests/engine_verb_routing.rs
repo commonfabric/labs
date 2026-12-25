@@ -3001,6 +3001,50 @@ async fn a_button_reads_the_instance_that_its_page_holds() {
     assert_eq!(marks, [text.clone(), text]);
 }
 
+/// A tab can also keep a verb that it was given.
+#[tokio::test]
+async fn a_button_acts_beside_a_verb_that_its_page_keeps() {
+    use commonfabric_core_exec::Reference;
+    use commonfabric_core_ir::identity::Id;
+    let mut source = labeled_shelves();
+    for (from, to) in [
+        (
+            "  presses: PerSession<Default<number, 0>>;",
+            "  act?: PerSession<Verb<{ by: number }>>;\n  presses: PerSession<Default<number, 0>>;",
+        ),
+        (
+            "const forget =",
+            r#"const acts = handler<void, Pick<Board, "act" | "marks">>((_, s) => {
+  s.marks.push({ mark: s.act === undefined ? "None" : "Act" });
+});
+const forget ="#,
+        ),
+        (
+            "<button onClick={look(s)}>Look</button>",
+            "<button onClick={look(s)}>Look</button><button onClick={acts(s)}>Act</button>",
+        ),
+    ] {
+        assert_eq!(source.matches(from).count(), 1, "{from}");
+        source = source.replace(from, to);
+    }
+    let shelves = Shelves::new(&source).await;
+    let (addr, stop, task) = installed::serve(shelves.dir.path()).await;
+    let mut page = shelves.page(addr, 1).await;
+    let mut press = shelves.press(&page, "entry#acts", 1);
+    let act = Value::Reference(Reference::Handle(Id::from_bytes([9; 32])));
+    shelves.with_session(&mut press, 1, "act", act);
+    let outcome = settle(&mut page, &press).await;
+    drop(page);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    let marks = stored(shelves.dir.path(), &shelves.lock, "mark");
+    assert_eq!(
+        marks,
+        [commonfabric_core_store::schema::Value::text(&"Act".into())]
+    );
+}
+
 /// Only a read of the instance is refused, with the same answer whether the
 /// person may not read the instance, it was removed, or it never existed.
 #[tokio::test]
