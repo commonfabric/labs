@@ -585,12 +585,14 @@ fn pack_output(
                     .or_default()
                     .push((template_id, *key));
             }
-            let target = targets
-                .get_or_insert_with(|| render::hole_targets(&template.root))
-                .get(key)
-                .copied()
-                .unwrap_or_default();
-            if target.text_control(plan, hole) {
+            if matches!(hole.sink, SinkClass::ComponentProperty { .. })
+                && targets
+                    .get_or_insert_with(|| render::hole_targets(&template.root))
+                    .get(key)
+                    .copied()
+                    .unwrap_or_default()
+                    .text_control(plan, hole)
+            {
                 restricted
                     .entry(hole.field)
                     .or_default()
