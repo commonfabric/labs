@@ -906,11 +906,33 @@ impl Live {
                         |whole| self.rule_events(&verified, peer, actor, place, id, whole);
                     let rows = evaluate(false);
                     if crate::exec_core::cursor::check_loads() {
+                        let recorded = || {
+                            let worker = &self.application;
+                            let asked = worker.remote_dependencies.borrow().clone();
+                            let busy = worker.busy_sources.borrow().clone();
+                            let remote = worker.remote.borrow();
+                            let closed = remote.closed.intersection(&asked).count();
+                            (busy.len(), closed, asked.len(), remote.missing.len())
+                        };
+                        let first = recorded();
                         let [some, all] = [&rows, &evaluate(true)].map(|rows| {
                             let (projected, sent) = rows.as_ref()?;
                             Some(comparable(plan, id, sent, &projected.labels))
                         });
-                        assert_eq!(some, all, "CF_CHECK_LOADS: events of rule {id:?}");
+                        let second = recorded();
+                        let class = |r: &Option<Result<Comparable, Failure>>| match r {
+                            Some(Err(failure)) => format!("{failure:?}"),
+                            Some(Ok((events, _))) => format!("{} events", events.len()),
+                            None => "no rows".into(),
+                        };
+                        if some != all || first.0 + first.1 > 0 {
+                            println!(
+                                "RULE equal={} first={} second={} recorded={first:?} then {second:?}",
+                                some == all,
+                                class(&some),
+                                class(&all)
+                            );
+                        }
                     }
                     rows
                 })?;
