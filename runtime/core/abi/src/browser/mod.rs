@@ -1265,6 +1265,18 @@ type Places = BTreeMap<(SiteId, Place), Option<[u8; 32]>>;
 pub struct NewRows {
     events: BTreeMap<Vec<u8>, Places>,
     missed: std::cell::Cell<bool>,
+    /// The names in the bytes that are being decoded.
+    #[cfg(not(target_arch = "wasm32"))]
+    names: std::cell::RefCell<Vec<Name>>,
+}
+
+/// Where a name is in the bytes of an event, counted from their end.
+#[cfg(not(target_arch = "wasm32"))]
+struct Name {
+    /// The byte that says that a name follows.
+    tag: usize,
+    cause: std::ops::RangeInclusive<usize>,
+    row: [u8; 32],
 }
 
 impl NewRows {
@@ -1295,6 +1307,51 @@ impl NewRows {
     pub fn missed(&self) -> bool {
         self.missed.get()
     }
+
+    /// The arguments of an event with the identifier of each row in place of
+    /// its name. The bytes of the other values stay the same.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn in_arguments(
+        &self,
+        bytes: &[u8],
+        label: &commonfabric_core_kernel::TimedLabel,
+    ) -> Option<Vec<u8>> {
+        if bytes.is_empty() {
+            return Some(vec![]);
+        }
+        self.names.borrow_mut().clear();
+        Core::decode_arguments(bytes, label, self, true)?;
+        Some(self.identified(bytes))
+    }
+
+    /// The session values of an event, as [`Self::in_arguments`] returns its
+    /// arguments.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn in_session_values(
+        &self,
+        bytes: &[u8],
+        label: &commonfabric_core_kernel::TimedLabel,
+    ) -> Option<Vec<u8>> {
+        self.names.borrow_mut().clear();
+        Core::session_inputs(bytes, label, self)?;
+        Some(self.identified(bytes))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn identified(&self, bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut copied = 0;
+        for name in self.names.take() {
+            let tag = bytes.len() - name.tag;
+            out.extend_from_slice(&bytes[copied..tag]);
+            out.push(10);
+            out.extend_from_slice(&bytes[tag + 1..bytes.len() - name.cause.end()]);
+            out.extend_from_slice(&name.row);
+            copied = bytes.len() - name.cause.start();
+        }
+        out.extend_from_slice(&bytes[copied..]);
+        out
+    }
 }
 
 type SessionValues = BTreeMap<(commonfabric_core_exec::RowKey, FieldId), Datum>;
@@ -1304,13 +1361,26 @@ struct Inputs<'a>(Option<&'a NewRows>, bool);
 
 impl Inputs<'_> {
     fn row(&self, read: &mut Reader, tag: u8) -> Result<commonfabric_core_exec::RowKey> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let tag_at = read.remaining().len() + 1;
         let relation = RelationId(read.u32()?);
         let id = match tag {
             10 => read.fixed()?,
             20 => {
+                #[cfg(not(target_arch = "wasm32"))]
+                let start = read.remaining().len();
                 let cause = read_cause(read)?;
                 match self.0 {
-                    Some(created) => created.get(&cause).ok_or(Error::Arguments)?,
+                    Some(created) => {
+                        let row = created.get(&cause).ok_or(Error::Arguments)?;
+                        #[cfg(not(target_arch = "wasm32"))]
+                        created.names.borrow_mut().push(Name {
+                            tag: tag_at,
+                            cause: read.remaining().len()..=start,
+                            row,
+                        });
+                        row
+                    }
                     None => [0; 32],
                 }
             }

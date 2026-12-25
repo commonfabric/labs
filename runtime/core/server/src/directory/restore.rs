@@ -1773,15 +1773,7 @@ impl super::Directory {
         prior: &[u8],
     ) -> HostResult<bool> {
         let space = event.space.as_slice().try_into()?;
-        let target = commonfabric_core_store::events::EventTarget {
-            instance: event.instance.as_slice().try_into()?,
-            handler: event.handler,
-            owning_row: event
-                .owning_row
-                .as_deref()
-                .map(TryInto::try_into)
-                .transpose()?,
-        };
+        let target = event.event_target().ok_or("Invalid invocation site")?;
         // The lookup reads the space's files, even parked, so it holds the
         // gate's permit as a write would: a space the gate refuses is not
         // read, and one being evicted is not drained until it is done.

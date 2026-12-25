@@ -992,6 +992,24 @@ impl Live {
             .read(|s| table::waiting(s, cause))?)
     }
 
+    /// Whether an earlier event that `message` uses a row of waits for the
+    /// outcome of a call. Only an event that this session sent counts, so that
+    /// no other session learns of it.
+    pub(in crate::directory) fn names_waiting_call(
+        &self,
+        peer: &Peer,
+        message: &EventMessage,
+    ) -> bool {
+        let mut callers = self.application.calls.callers.values().flatten();
+        callers.any(|caller| {
+            caller.message.instance == message.instance
+                && message
+                    .dependencies
+                    .contains(&caller.message.client_event_id)
+                && caller.peer.upgrade().is_some_and(|p| p.id == peer.id)
+        })
+    }
+
     /// Adds the sender of a repeated event to the sessions that wait for the
     /// call it already made. Returns whether there is such a call.
     pub(super) fn await_call(&mut self, peer: &Peer, message: &EventMessage) -> HostResult<bool> {
@@ -1036,15 +1054,7 @@ impl Live {
         {
             return Ok((self, Some(rejected(ReasonClass::Unavailable))));
         }
-        let target = EventTarget {
-            instance: message.instance.as_slice().try_into()?,
-            handler: message.handler,
-            owning_row: message
-                .owning_row
-                .as_deref()
-                .map(TryInto::try_into)
-                .transpose()?,
-        };
+        let target = message.event_target().ok_or("Invalid invocation site")?;
         let (signer, signature) = signed
             .map(|proof| (proof.key.to_vec(), proof.signature))
             .unzip();

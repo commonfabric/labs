@@ -2,7 +2,10 @@
 
 use rusqlite::{Row, params, types::ValueRef};
 
-use crate::binding::{Error, ReadOnlyDb, Result, Snapshot, Writer};
+use crate::{
+    binding::{Database, Error, ReadOnlyDb, Result, Snapshot, Writer},
+    log::EventOutcome,
+};
 
 use super::{
     AdmittedEvent, BatchId, EventTarget, IngressId, InternalEvent, PendingInternal, PrincipalId,
@@ -11,7 +14,41 @@ use super::{
 const RETRY_LOOKUP: &str = "SELECT ingress, batch, outcome FROM events INDEXED BY events_retry
      WHERE principal = ?1 AND target = ?2 AND retry_key = ?3";
 
+/// Finds the events that a client gave one identifier at one instance. The
+/// index leaves only the events that have it.
+const NAMED: &str = "SELECT target, outcome FROM events INDEXED BY events_dependency
+     WHERE principal = ?1 AND retry_key = ?2 AND substr(target,1,32) = ?3 LIMIT 2";
+
+/// The outcomes of the events that `NAMED` finds, of which two are enough to
+/// see that the identifier is ambiguous.
+pub(crate) fn named(
+    db: &Database,
+    principal: &[u8; 32],
+    instance: &[u8; 32],
+    event: &[u8],
+) -> Result<Vec<(Vec<u8>, EventOutcome)>> {
+    let rows = db.query(NAMED, params![principal, event, instance], |r| {
+        Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
+    })?;
+    rows.into_iter()
+        .map(|(target, outcome)| Ok((target, EventOutcome::decode(&outcome)?)))
+        .collect()
+}
+
 impl Snapshot<'_> {
+    /// The target and the outcome of the event of `principal` at `instance`
+    /// that its client named `event`, or `None` if no event or more than one
+    /// has this name.
+    pub fn named_event(
+        &self,
+        principal: PrincipalId,
+        instance: &[u8; 32],
+        event: &[u8],
+    ) -> Result<Option<(Vec<u8>, EventOutcome)>> {
+        let mut found = named(self.db(), &principal.0, instance, event)?;
+        Ok(if found.len() == 1 { found.pop() } else { None })
+    }
+
     /// Both accepted and refused events satisfy ordering at this invocation site.
     pub fn predecessor_settled(
         &self,
@@ -244,7 +281,7 @@ fn decode_principal(row: &Row<'_>) -> Result<PrincipalId> {
 mod tests {
     use rusqlite::{Connection, Params, params};
 
-    use super::{PENDING, RETRY_LOOKUP};
+    use super::{NAMED, PENDING, RETRY_LOOKUP};
     use crate::schema::METADATA;
 
     fn query_plan(sql: &str, arguments: impl Params) -> Vec<String> {
@@ -262,6 +299,16 @@ mod tests {
         assert_eq!(
             query_plan(PENDING, []),
             ["SCAN events USING INDEX waiting_batch"]
+        );
+    }
+
+    /// A person's events grow with the age of the space.
+    #[test]
+    fn an_event_is_found_by_its_name_without_the_other_events_of_the_person() {
+        let plan = query_plan(NAMED, params![&[0u8; 32], &[0u8; 1], &[0u8; 32]]);
+        assert_eq!(
+            plan,
+            ["SEARCH events USING INDEX events_dependency (principal=? AND retry_key=?)"]
         );
     }
 

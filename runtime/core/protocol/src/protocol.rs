@@ -393,15 +393,16 @@ pub struct EventMessage {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl EventMessage {
-    /// Returns the fixed-size CALL-20 key for a concrete invocation site.
-    pub fn outcome_target(&self) -> Option<[u8; 32]> {
+    /// The invocation site, under which the space finds the event again when
+    /// it is repeated. An owning row that an earlier event creates has no
+    /// identifier when this event is sent, so its place takes the place of one.
+    pub fn event_target(&self) -> Option<commonfabric_core_store::schema::admin::EventTarget> {
         use commonfabric_core_ir::identity::{Cause, Derivation, IdentityKey, SpaceIdentity, mint};
         let instance = self.instance.as_slice().try_into().ok()?;
         let owning_row = match self.owning_row.as_deref() {
             None => None,
             Some(bytes) if bytes.len() == 32 => Some(bytes.try_into().ok()?),
             Some(bytes) => {
-                // Match the queue's pre-allocation identity for a provisional owner.
                 let cause = crate::payload::allocation_cause(bytes)?;
                 if !self.dependencies.contains(&cause.event) {
                     return None;
@@ -418,7 +419,17 @@ impl EventMessage {
                 )
             }
         };
-        Some(Self::target_for(instance, self.handler, owning_row))
+        Some(commonfabric_core_store::schema::admin::EventTarget {
+            instance,
+            handler: self.handler,
+            owning_row,
+        })
+    }
+
+    /// Returns the fixed-size CALL-20 key for a concrete invocation site.
+    pub fn outcome_target(&self) -> Option<[u8; 32]> {
+        let target = self.event_target()?;
+        Some(commonfabric_core_ir::bundle::content_hash(&target.encode()))
     }
 
     /// Computes the outcome key when the sender knows the invocation site

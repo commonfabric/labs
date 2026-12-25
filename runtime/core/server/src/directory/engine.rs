@@ -1566,6 +1566,11 @@ impl Live {
                     );
                 }
             }
+            for reply in &replies {
+                if matches!(reply.kind, crate::protocol::Outcome::Busy { .. }) {
+                    peer.postpone(id, &reply.client_event_id);
+                }
+            }
             let unread = engine.core.borrow().take_unread();
             if let Some(space) = unread {
                 let directory = self.application.directory.upgrade();

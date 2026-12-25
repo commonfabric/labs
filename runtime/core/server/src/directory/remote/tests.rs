@@ -15,7 +15,7 @@ use commonfabric_core_compiler::{
     CompileRequest, CompileResponse, CompiledPlan, LockMode, compile_in_process,
 };
 use commonfabric_core_exec::{Datum, Value};
-use commonfabric_core_ir::plan::{PlanHash, TypeDef, ViewId};
+use commonfabric_core_ir::plan::{HandlerId, PlanHash, TypeDef, ViewId};
 use commonfabric_core_kernel::Atom;
 use commonfabric_core_protocol::{
     argument::{Argument, encode_arguments},
@@ -27,6 +27,8 @@ use commonfabric_core_store::{
 };
 use futures_util::FutureExt;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+
+mod earlier;
 
 use super::*;
 use crate::{

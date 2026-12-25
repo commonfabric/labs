@@ -18,6 +18,7 @@ pub(crate) use engine::{HeadTable, WindowLease, WindowTargets, targets};
 pub(crate) mod diagnostics;
 mod dispatch;
 use diagnostics::{Failure, report};
+pub(crate) mod earlier;
 #[cfg(test)]
 #[allow(dead_code)]
 #[path = "../../tests/browser/fixture.rs"]
@@ -1151,18 +1152,17 @@ impl BrowserBindings {
             return decline(ReasonClass::Policy);
         }
         let message = &request.message;
-        let mut created = commonfabric_core_abi::NewRows::default();
-        for dependency in &message.dependencies {
-            let Some(EventOutcome::Invocation { receipt, .. }) =
-                overlay.predecessor(&actor.principal.0, &request.target.instance, dependency)?
-            else {
-                return decline(ReasonClass::Dependency);
-            };
-            let Disposition::Committed { minted, .. } = receipt.disposition else {
-                return decline(ReasonClass::Dependency);
-            };
-            created.insert(dependency, minted);
-        }
+        let created = earlier::created_rows(message, |event| {
+            let instance = &request.target.instance;
+            let outcome = overlay.predecessor(&actor.principal.0, instance, event)?;
+            Ok(match outcome {
+                Some(EventOutcome::Invocation { receipt, .. }) => Some(*receipt),
+                _ => None,
+            })
+        })?;
+        let Some(created) = created else {
+            return decline(ReasonClass::Dependency);
+        };
         let policy = self.policy(
             request.target.instance,
             plan,
@@ -1319,25 +1319,10 @@ impl BrowserBindings {
             &|_| true,
             None,
         )?;
-        // The sender has to look again before it acts on a row that the run of
-        // an earlier event did not create where the sender expected it.
-        let unnamed = |class| {
-            decline(if created.missed() {
-                ReasonClass::Evidence
-            } else {
-                class
-            })
-        };
-        let owner = if let Some(bytes) = &message.owning_row {
-            let owner = <[u8; 32]>::try_from(bytes.as_slice())
-                .ok()
-                .or_else(|| created.get(&commonfabric_core_abi::Core::allocation_cause(bytes)?));
-            let Some(owner) = owner else {
-                return unnamed(ReasonClass::NotFound);
-            };
-            Some(owner)
-        } else {
-            None
+        let unnamed = |class| decline(earlier::unnamed(&created, class));
+        let owner = match earlier::owning_row(message, &created) {
+            Ok(owner) => owner,
+            Err(class) => return decline(class),
         };
         let supplied = dictionary.intern(client::supplied_label(subject(actor.principal)))?;
         let argument = if let Some((event, source)) = &upload {

@@ -21,7 +21,7 @@ use crate::{
 
 pub(crate) use self::ingress::reserve_one;
 pub use self::ingress::{IngressBlock, IngressReservations, reserved_bound};
-pub(crate) use self::rows::find_retry;
+pub(crate) use self::rows::{find_retry, named};
 use self::rows::record_committed;
 pub use self::rows::{complete_internal, enqueue_internal, pending_internal};
 

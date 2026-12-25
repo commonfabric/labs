@@ -126,17 +126,12 @@ impl OverlayView<'_> {
                 && event.target.starts_with(instance)
                 && retry.as_deref() == Some(id)
         });
-        let durable = self.base.snapshot.db().query(
-            "SELECT outcome FROM events WHERE principal = ?1 AND retry_key = ?2
-                AND substr(target,1,32) = ?3 LIMIT 2",
-            rusqlite::params![principal, id, instance],
-            |r| r.get::<_, Vec<u8>>(0),
-        )?;
-        match (pending.next(), pending.next(), durable.as_slice()) {
-            (Some((event, _)), None, []) => Ok(Some(event.outcome.clone())),
-            (None, None, [bytes]) => Ok(Some(crate::log::EventOutcome::decode(bytes)?)),
-            _ => Ok(None),
-        }
+        let mut durable = crate::events::named(self.base.snapshot.db(), principal, instance, id)?;
+        Ok(match (pending.next(), pending.next(), durable.len()) {
+            (Some((event, _)), None, 0) => Some(event.outcome.clone()),
+            (None, None, 1) => durable.pop().map(|(_, outcome)| outcome),
+            _ => None,
+        })
     }
 
     /// Checks a pre-batch observation and rejects preceding batch mutations.

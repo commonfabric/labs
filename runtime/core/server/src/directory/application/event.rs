@@ -29,7 +29,7 @@ use commonfabric_core_exec::{
     runtime::{Change, Destination, Run, WritePolicy, apply_rows, setter_field},
     space_instance::{AdminError, PrincipalId, Role, SpaceInstance},
 };
-use commonfabric_core_ir::{identity::Id, plan::*};
+use commonfabric_core_ir::{bundle::content_hash, identity::Id, plan::*};
 use commonfabric_core_store::outbox::Outbox;
 use commonfabric_core_store::{
     binding::{self, Row, Store},
@@ -802,12 +802,15 @@ impl Live {
             && (!matches!(message.session_values.as_slice(), [] | [0, 0, 0, 0])
                 || message.owning_row.is_some())
             || message.session_values.len() > commonfabric_core_protocol::MAX_SESSION_VALUES
-            || message.owning_row.as_ref().is_some_and(|r| r.len() != 32)
-            || !message.dependencies.is_empty()
+            // A branch does not find an event by its client's name for it.
+            || branch.is_some() && !message.dependencies.is_empty()
             || message.client_event_id.len() < 16
         {
             return Ok((self, Some(rejected(ReasonClass::Invalid)), None));
         }
+        let Some(target) = message.event_target() else {
+            return Ok((self, Some(rejected(ReasonClass::Invalid)), None));
+        };
         let controls = ui.and_then(|_| {
             let id = branch.unwrap_or(0);
             self.application
@@ -848,11 +851,6 @@ impl Live {
                 )),
             ));
         }
-        let target = EventTarget {
-            instance,
-            handler: message.handler,
-            owning_row: message.owning_row.as_deref().map(|v| v.try_into().unwrap()),
-        };
         let lookup = |live: &Self, id| {
             live.core
                 .branch_receipt(actor, id, target, &message.client_event_id)
@@ -873,6 +871,14 @@ impl Live {
         if branch.is_none() && self.await_call(peer, message)? {
             return Ok((self, None, None));
         }
+        // The receipt, a waiting call and the signature belong to the event as
+        // the page sent it. The handler runs with the rows that it names.
+        let sent = message;
+        let named = match self.with_earlier_rows(peer, sent)? {
+            Ok(named) => named,
+            Err(class) => return self.settled(peer, sent, rejected(class)),
+        };
+        let message = &*named;
         let mut certificates = Vec::new();
         // Directory instances can receive an event before any subscription.
         if branch.is_none() {
@@ -934,7 +940,7 @@ impl Live {
             }
             self.core = resume(store)?;
         }
-        let edit = peer.verified.paired(message);
+        let edit = peer.verified.paired(sent);
         // A pair needs consecutive IDs and shares one retry cache until
         // settlement, including when only one ID remains in the block.
         if edit.is_some()
@@ -966,7 +972,7 @@ impl Live {
         let mut paired = None;
         let mut burst_entry = None;
         let mut resolved_pair = None;
-        let signature = peer.verified.signature_len(message);
+        let signature = peer.verified.signature_len(sent);
         if let Some(edit) = edit {
             if branch.is_some()
                 || edit.plan != Some(installed.hash.0)
@@ -1182,7 +1188,7 @@ impl Live {
                 // Merge admits the branch input under a 32-byte retry key.
                 // Reserve its space now so the event can settle on replay.
                 let limits = BatchLimits::default();
-                let signed = peer.verified.invocation_proof(message);
+                let signed = peer.verified.invocation_proof(sent);
                 let evidence = message.evidence.as_deref();
                 let queued_len = if branch.is_some() {
                     entry.queued_len_with_retry_key(&arguments, evidence, Some(&[0; 32]))
@@ -1308,15 +1314,8 @@ impl Live {
                     let admitted = (queued, admitted_at_ms);
                     let edits =
                         ui.map(|ui| calls::Edits::new(ui, controls, installed.hash, message));
-                    let (live, outcome) = self.make_call(
-                        peer,
-                        message,
-                        admitted,
-                        signed,
-                        (call, review),
-                        made,
-                        edits,
-                    )?;
+                    let (live, outcome) =
+                        self.make_call(peer, sent, admitted, signed, (call, review), made, edits)?;
                     return Ok((live, outcome, None));
                 }
                 // Each admission consumes one ingress. Both writers replenish
@@ -1437,7 +1436,7 @@ impl Live {
                         }
                         let caller = Some(Caller {
                             peer,
-                            message: Some(message),
+                            message: Some(sent),
                             generation: self.generation,
                             signed: signed.as_ref(),
                             replay: None,
@@ -1548,7 +1547,7 @@ impl Live {
                                 session_changed = true;
                             }
                             if let Some(values) = ui.and_then(|ui| ui.returned.take())
-                                && self.application.receipts.always_shown(&store, message)?
+                                && self.application.receipts.always_shown(&store, sent)?
                             {
                                 returned = Some(commonfabric_core_exec::client::SessionResult {
                                     event: message.client_event_id.clone(),
@@ -1574,7 +1573,7 @@ impl Live {
                                 session_changed = true;
                             }
                         }
-                        origin = peer.verified.delivery_origin(message, applied);
+                        origin = peer.verified.delivery_origin(sent, applied);
                         let mut combine = std::collections::BTreeSet::from([peer.id]);
                         if changed && self.engine.is_some() {
                             combine.extend(self.subscribers.keys().copied());
@@ -1630,7 +1629,7 @@ impl Live {
             mount.returned.push(result);
         }
         self.application
-            .filter_receipt(self.core.store(), peer, message, &mut outcome)?;
+            .filter_receipt(self.core.store(), peer, sent, &mut outcome)?;
         if opened {
             self.open_reply(peer, &mut outcome);
         }
@@ -1654,7 +1653,7 @@ impl Live {
             kind: outcome,
         };
         let replies = self
-            .paired_reply(peer, message)?
+            .paired_reply(peer, sent)?
             .into_iter()
             .chain([event])
             .map(|outcome| (peer, outcome));
@@ -1782,6 +1781,63 @@ impl Live {
         Ok(message)
     }
 
+    /// Returns `message` with the rows that earlier events of the same person
+    /// created in place of their names. The answer to an earlier event that did
+    /// not commit is the same as to one that this session may not know about,
+    /// or that the space never got.
+    fn with_earlier_rows<'a>(
+        &self,
+        peer: &Peer,
+        message: &'a EventMessage,
+    ) -> HostResult<Result<Cow<'a, EventMessage>, ReasonClass>> {
+        use crate::exec_core::earlier;
+        if message.dependencies.is_empty() {
+            return Ok(Ok(Cow::Borrowed(message)));
+        }
+        let store = self.core.store();
+        let instance = message.instance.as_slice().try_into()?;
+        let mut hidden = false;
+        let created = earlier::created_rows(message, |event| {
+            let found = store.read(|s| s.named_event(peer.session.principal, &instance, event))?;
+            let Some((target, EventOutcome::Invocation { mut receipt, .. })) = found else {
+                return Ok(None);
+            };
+            let rows = |receipt: &call::Outcome| match &receipt.disposition {
+                Disposition::Committed { minted, .. } => minted.len(),
+                _ => 0,
+            };
+            let recorded = rows(&receipt);
+            self.application.receipts.deliver_in(
+                store,
+                &peer.verified,
+                instance,
+                content_hash(&target),
+                &mut receipt,
+                Some(&self.application.plans),
+            )?;
+            hidden |= rows(&receipt) < recorded;
+            if let Disposition::Committed { minted, .. } = &receipt.disposition {
+                let mut ids = peer.ids.lock().unwrap();
+                for row in minted {
+                    ids.sent(self.core.space_id(), row.id);
+                }
+            }
+            Ok(Some(*receipt))
+        })?;
+        Ok(match created {
+            Some(created) => {
+                earlier::with_rows(message, &created)
+                    .map(Cow::Owned)
+                    .map_err(|class| match class {
+                        // Any other answer would say that the event committed.
+                        ReasonClass::Evidence if hidden => ReasonClass::Dependency,
+                        class => class,
+                    })
+            }
+            None => Err(ReasonClass::Dependency),
+        })
+    }
+
     /// Whether an earlier attempt of the event has an outcome, which every
     /// later attempt gets.
     pub(in crate::directory) fn settled_event(
@@ -1791,15 +1847,8 @@ impl Live {
         branch: Option<u64>,
     ) -> HostResult<bool> {
         let actor = peer.session.principal;
-        let row = m.owning_row.as_deref().map(<[u8; 32]>::try_from);
-        let (Ok(instance), Ok(owning_row)) = (m.instance.as_slice().try_into(), row.transpose())
-        else {
+        let Some(target) = m.event_target() else {
             return Ok(false);
-        };
-        let target = EventTarget {
-            instance,
-            handler: m.handler,
-            owning_row,
         };
         Ok(match branch {
             Some(id) => {

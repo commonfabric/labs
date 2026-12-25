@@ -149,6 +149,7 @@ pub(crate) struct Peer {
     resolved: Mutex<crate::resolve::SessionIds>,
     retries: Mutex<std::collections::BTreeSet<Retry>>,
     repeats: Mutex<BTreeMap<SpaceId, Repeat>>,
+    postponed: Mutex<Postponed>,
     pub(super) ids: Mutex<crate::resolve::SessionIds>,
     pub verified: Verified,
     pub(super) registry: crate::lifecycle::Sessions,
@@ -208,6 +209,32 @@ impl Repeat {
     const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 }
 
+/// The events of a session whose last answer was `busy`, oldest first. An event
+/// that uses a row of one of them waits as well. This lasts as long as the
+/// session does, because a page sends its events in their order after it has
+/// connected again.
+#[derive(Default)]
+struct Postponed(std::collections::VecDeque<(SpaceId, Vec<u8>)>);
+
+impl Postponed {
+    /// Forgets the oldest event past `limit`. Its client may have given it up.
+    fn add(&mut self, space: SpaceId, event: &[u8], limit: usize) {
+        self.remove(space, event);
+        self.0.push_back((space, event.to_vec()));
+        while self.0.len() > limit {
+            self.0.pop_front();
+        }
+    }
+
+    fn remove(&mut self, space: SpaceId, event: &[u8]) {
+        self.0.retain(|(at, id)| *at != space || id != event);
+    }
+
+    fn contains(&self, space: SpaceId, event: &[u8]) -> bool {
+        self.0.iter().any(|(at, id)| *at == space && id == event)
+    }
+}
+
 #[derive(Default)]
 struct Release {
     origin: DeliveryOrigin,
@@ -257,6 +284,7 @@ impl Peer {
                 resolved: Mutex::default(),
                 retries: Mutex::default(),
                 repeats: Mutex::default(),
+                postponed: Mutex::default(),
                 ids: Mutex::default(),
                 session,
                 verified,
@@ -543,6 +571,7 @@ impl Peer {
     /// `event` again, so that they keep their order (SERVER-21). An event that
     /// did not come from the queue does not return through it.
     fn await_repeat(&self, admission: &Admission, space: SpaceId, event: &[u8]) {
+        self.postpone(space, event);
         if admission.aside.is_none() {
             return;
         }
@@ -556,6 +585,28 @@ impl Peer {
                 until: now + Repeat::WAIT,
             },
         );
+    }
+
+    /// Records that `event` is answered with `busy`.
+    pub(super) fn postpone(&self, space: SpaceId, event: &[u8]) {
+        let limit = self.limits.max_busy_ids_per_session;
+        self.postponed.lock().unwrap().add(space, event, limit);
+    }
+
+    /// Records that the server handles `event` again, whose answer follows.
+    fn returned(&self, space: SpaceId, event: &EventMessage) {
+        let mut postponed = self.postponed.lock().unwrap();
+        postponed.remove(space, &event.client_event_id);
+    }
+
+    /// Whether this session was told to send an event again that `event` uses a
+    /// row of.
+    fn names_postponed(&self, space: SpaceId, event: &EventMessage) -> bool {
+        let postponed = self.postponed.lock().unwrap();
+        event
+            .dependencies
+            .iter()
+            .any(|id| postponed.contains(space, id))
     }
 
     /// Whether `event` has to wait for an earlier event of this session.
@@ -618,6 +669,9 @@ impl Peer {
                 },
                 _,
             ) => {
+                if let Some(space) = self.target(request) {
+                    self.postpone(space, client_event_id);
+                }
                 let mut f = frame();
                 f.outcomes.push(EventOutcome {
                     client_event_id: client_event_id.clone(),
@@ -2039,6 +2093,7 @@ impl Shared {
         } else {
             turn.slot.last_activity = std::time::Instant::now();
             for (item, verdict) in batch.into_iter().zip(verdicts) {
+                item.peer.returned(id, item.event());
                 let outcome = match verdict {
                     Ok(()) => Ok(()),
                     Err(refusal) => item.peer.refuse_permit(&item.request, refusal),
@@ -2463,6 +2518,9 @@ impl Shared {
         };
         let id = turn.id;
         let slot = &mut turn.slot;
+        if let Request::View(ClientMessage::Event(m), _) = &request {
+            peer.returned(id, m);
+        }
         if !peer.verified.covers(&id) {
             peer.refuse(&request);
             return Ok(());
@@ -4325,6 +4383,22 @@ impl Shared {
                 peer.send(ServerMessage::Frame(f).encode()?);
                 return Ok(());
             }
+            // The rows of an earlier event exist once it has an outcome. An
+            // event that has an outcome itself needs them no more.
+            if branch.is_none() && !m.dependencies.is_empty() {
+                let postponed = peer.names_postponed(id, m);
+                if (postponed || live.names_waiting_call(peer, m))
+                    && !live.settled_event(peer, m, branch)?
+                {
+                    // The session sends a postponed event again before this one,
+                    // so the later events wait for that one.
+                    if !postponed {
+                        peer.await_repeat(&admission, id, &m.client_event_id);
+                    }
+                    peer.defer(&request);
+                    return Ok(());
+                }
+            }
         }
         if let Request::View(
             ClientMessage::DesignateRoot {
@@ -5411,9 +5485,16 @@ impl Shared {
                         return Ok(());
                     }
                 }
+                // The other parts of an event are checked once each name in it
+                // stands for a row.
+                let known =
+                    |ids: &crate::resolve::SessionIds| match m.instance.as_slice().try_into() {
+                        Ok(instance) if !m.dependencies.is_empty() => ids.contains(id, instance),
+                        _ => ids.permits(m),
+                    };
                 if branch.is_none()
                     && m.plan.is_some()
-                    && !peer.ids.lock().unwrap().permits(m)
+                    && !known(&peer.ids.lock().unwrap())
                     && (live
                         .reader
                         .borrow_mut()
@@ -6408,6 +6489,7 @@ impl Shared {
                     return None;
                 };
                 q.charge(actor, peer.verified.cap(), now).map_err(|_| {
+                    peer.postpone(space, &m.client_event_id);
                     let mut f = frame();
                     f.outcomes.push(EventOutcome {
                         client_event_id: m.client_event_id.clone(),
@@ -6540,6 +6622,7 @@ pub(super) mod tests {
             case,
             AuthorityCase::Delegate
                 | AuthorityCase::DelegateWriter
+                | AuthorityCase::DelegatePublic
                 | AuthorityCase::DelegateVerbs(_)
                 | AuthorityCase::Revoked
         );
@@ -6553,9 +6636,12 @@ pub(super) mod tests {
         let (chain, scope) = if delegated {
             let start = crate::lifecycle::now() / 1000 * 1000;
             let scope = Scope {
-                reads: Some(vec![owner.did().clone()]),
+                reads: Some(match case {
+                    AuthorityCase::DelegatePublic => vec![],
+                    _ => vec![owner.did().clone()],
+                }),
                 verbs: match case {
-                    AuthorityCase::DelegateWriter => Covered::All,
+                    AuthorityCase::DelegateWriter | AuthorityCase::DelegatePublic => Covered::All,
                     AuthorityCase::DelegateVerbs(verbs) => {
                         let verbs = verbs.iter().map(|&(lineage, verb)| (lineage, verb.into()));
                         Covered::Only(verbs.collect())
@@ -19052,6 +19138,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         ReadsFor(u8, SpaceId),
         Delegate,
         DelegateWriter,
+        /// A delegate that writes, and reads only what is public.
+        DelegatePublic,
         /// A session that covers one verb.
         Verb([u8; 32], &'static str),
         /// A delegate that covers these verbs.

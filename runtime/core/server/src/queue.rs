@@ -29,7 +29,7 @@ use crate::{
     source::{PatternCommand, SaveError},
 };
 
-use admission::{AdmissionState, event_target, send_outcome};
+use admission::{AdmissionState, send_outcome};
 pub use admission::{AdmittedRequest, EventInput, EventPreparer};
 pub use worker::{BatchDelivery, CoreRead, FrameDelivery, SpaceCore, SpaceResources, ViewReply};
 
@@ -472,7 +472,7 @@ impl Queue {
         if event.space != self.id {
             return Ok(Some(rejected(ReasonClass::NotFound)));
         }
-        let Some(target) = event_target(&event) else {
+        let Some(target) = event.event_target() else {
             return Ok(Some(rejected(ReasonClass::Invalid)));
         };
         let admission = state.admission.as_mut().expect("active admission");
