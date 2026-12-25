@@ -539,7 +539,15 @@ ends.
   `break` in a `switch` leaves the `switch`. The parts `init` and `update`
   of a `for` can hold several steps with a comma between them. An
   assignment, `i++` included, is a statement and not a value, so
-  `a.at(i++)` is refused. A `switch` compares its value with `===` with
+  `a.at(i++)` is refused. It can be the whole body of an arrow function, as
+  in `(_, s) => s.open = true`. A function without a declared result that
+  ends with an assignment, with a call that changes stored data, with `set`
+  of a `Map`, or with `add` of a `Set` gives no value, and a caller that uses
+  its result is refused. This covers `return s.items.push(row)` in a handler,
+  which does not answer with the length. `delete` of a `Map` or a `Set`, and
+  a method of a local array such as `push`, give the value that JavaScript
+  gives. A callback whose result is used, as in `map`, returns
+  what JavaScript returns. A `switch` compares its value with `===` with
   each case in the order they are written, and `default` runs where none is
   equal. Cases without statements share those of the next case, and every
   other case but the last ends with `break`, `continue`, `return`, or
@@ -550,7 +558,10 @@ ends.
   `switch` depends on the values that decided it (LANG-80). This covers the
   rest of the pass, the passes after it, and the statements after the loop.
   A handler returns a value in the same places. Its result has the joined type
-  of all its ends, and an end without a value adds `undefined` to it.
+  of all its ends, and an end without a value adds `undefined` to it. Such an
+  end is `return;`, `return undefined`, the end of the body, or the call of a
+  function that gives no value, as in `if (s.open) return close(s);`. A handler
+  that gives a value elsewhere cannot return an assignment or a change itself.
 - **LANG-36.** A handler that holds a row writes a field by assignment
   through the row: `mine.mark = mark`, or `state.count += 1` for a pattern's
   own count. Assigning to a binding that was destructured from a row would

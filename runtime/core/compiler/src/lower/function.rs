@@ -87,6 +87,10 @@ impl Binding {
     }
 }
 
+const NO_VALUE: &str = "This function ends with a change and gives no value here. Return the \
+                        value in a statement after the change, as in \
+                        `(s) => { s.count = 3; return s.count; }`";
+
 #[derive(Clone)]
 pub(super) struct Frame {
     pub file: String,
@@ -1972,8 +1976,7 @@ impl<'a> Lower<'a, '_> {
                 ) {
                     return self.intrinsic(f, c);
                 }
-                self.call(f, c)?
-                    .ok_or_else(|| f.fail("expected a value from helper"))
+                self.call(f, c)?.ok_or_else(|| f.fail(NO_VALUE))
             }
             Expression::Identifier(id) => {
                 if let Some(key) = self.graph.target(&f.file, id)
@@ -3079,26 +3082,35 @@ impl<'a> Lower<'a, '_> {
         if body.expression
             && let [Statement::ExpressionStatement(st)] = body.body.statements.as_slice()
         {
-            if let Expression::CallExpression(c) = st.expression.get_inner_expression()
-                && self.graph.writes(&f.file, c)
-            {
-                self.action(f, &st.expression)?;
-                return Ok(None);
-            }
-            let v = if let Some(ty) = f.returns
-                && self.returns_null(ty, &st.expression)
-            {
-                self.expected(f, &st.expression, ty)?
-            } else {
-                self.expr(f, &st.expression)?
+            let e = &st.expression;
+            let v = match f.returns {
+                Some(ty) if self.returns_null(ty, e) || self.only_acts(f, e) => {
+                    Some(self.returned(f, e, ty)?)
+                }
+                Some(_) => Some(self.expr(f, e)?),
+                None if self.gives_nothing(f, e) => {
+                    self.run_returned(f, e)?;
+                    None
+                }
+                None => Some(self.expr(f, e)?),
             };
-            f.block.exit = Exit::Return { value: Some(v.id) };
-            return Ok(Some(v));
+            if let Some(v) = &v {
+                f.block.exit = Exit::Return { value: Some(v.id) };
+            }
+            return Ok(v);
         }
         match self.last_statements(f, &body.body.statements, true)? {
             Some(result) => Ok(result),
             None => self.end(f),
         }
+    }
+
+    /// Whether `e` acts and has no value here: a change, an event, or a call of
+    /// a function without a result.
+    fn only_acts(&self, f: &Frame, e: &Expression) -> bool {
+        self.graph.facts.only_changes(&f.file, e)
+            || matches!(e.get_inner_expression(), Expression::CallExpression(c)
+                if matches!(self.graph.checked(&f.file, c.span), Ok(Ty::Void | Ty::Undefined)))
     }
 
     /// Lowers statements of a function outside its branches. Gives the result
@@ -3162,11 +3174,19 @@ impl<'a> Lower<'a, '_> {
     /// Lowers the value of a `return` in a function that returns a `ty`.
     fn returned(&mut self, f: &mut Frame, e: &'a Expression<'a>, ty: TypeId) -> Result<Value> {
         let optional = matches!(self.plan.types[ty.0 as usize], TypeDef::Optional { .. });
+        // A function with a declared result gives what JavaScript gives, which
+        // is the new value. So a change is no end without a value here.
+        if self.graph.facts.only_changes(&f.file, e) {
+            return Err(self.plan_error(&f.file, e.span(), NO_VALUE));
+        }
         if (f.opens || optional && !self.undefined(f, e)) && self.gives_nothing(f, e) {
             self.run_returned(f, e)?;
             return Ok(f.push(ty, Operation::OptionalNone, Trace::new()));
         }
         if !f.opens {
+            if self.only_acts(f, e) {
+                return Err(self.plan_error(&f.file, e.span(), NO_VALUE));
+            }
             return self.expected(f, e, ty);
         }
         let value = self.expr(f, e)?;
@@ -3191,12 +3211,9 @@ impl<'a> Lower<'a, '_> {
         r.argument.as_ref().is_none_or(|e| self.gives_nothing(f, e))
     }
 
-    /// Whether an expression is `undefined`, or a call of a function that
-    /// returns nothing.
+    /// Whether an expression is `undefined`, or only acts.
     fn gives_nothing(&self, f: &Frame, e: &Expression) -> bool {
-        self.undefined(f, e)
-            || matches!(e.get_inner_expression(), Expression::CallExpression(call)
-                if matches!(self.graph.checked(&f.file, call.span), Ok(Ty::Void | Ty::Undefined)))
+        self.undefined(f, e) || self.only_acts(f, e)
     }
 
     /// Lowers what a `return` runs if it [`gives nothing`](Self::gives_nothing).
@@ -3205,6 +3222,7 @@ impl<'a> Lower<'a, '_> {
             return Ok(());
         }
         self.action(f, e)
+            .map_err(|error| self.locate(&f.file, e.span(), error))
     }
 
     /// Ends a function where it returns no value. The type checker has found
