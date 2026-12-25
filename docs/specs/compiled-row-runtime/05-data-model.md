@@ -180,7 +180,41 @@ A _reference_ is a value that names something. There are seven kinds:
 - **DATA-14.** Two references are equal when they name the same thing.
   Equality reads no row.
 - **DATA-15.** A reference whose target was removed reads as absent. It does
-  not fault, and it does not read as a row of defaults.
+  not fault, and it does not read as a row of defaults. An optional field
+  that holds such a reference is `undefined`, in a view and in a handler
+  that runs on the server. A field that is not optional has no absent
+  value, so what a view reads through it is unavailable in that place
+  (VIEW-79). That place is a whole list where the filter or the order of
+  the list reads through the field. A handler that reads through it is
+  refused (LANG-44). Everything that does not read through the reference
+  keeps its value, and the reference can be replaced and the row that holds
+  it removed. An event keeps the stored value and label of each field that it
+  does not write, whether or not it could read the field.
+
+  A browser cannot tell by itself which rows are gone. For the views that
+  it evaluates, the server names the rows that optional references in the
+  values of the page lead to and that this reader does not find, if the
+  session understands `removed-rows` (CONN-5). A handler that reads and
+  writes only `PerSession` fields sends nothing (CLIENT-52), so the server
+  learns of a reference that it copied from the next event that carries
+  it. Until then the tab still finds that reference.
+
+  Nothing in a reference says which collection held a row that is gone, so
+  a missing row can also be one that this reader may not know of. The field
+  reads as absent only if the label of the reference covers the label of
+  the collections of its type, since whoever reads the reference may then
+  know of the row. For a reference in a `PerSession` field, the clearance
+  of that session has to cover it instead. The field does not read as
+  absent if a role decides who may read such a collection, because the row
+  may have had other readers. Otherwise a read through the reference finds
+  nothing in that one place, under the label of those collections. Either
+  way, the outcome is the same for a row that exists and that this reader
+  may not know of. The label of the row itself decides whether the reader
+  may, together with the evidence that releases it. The list, the view and
+  an event that does not read through the reference are not affected
+  (VIEW-79). A search of a collection does not read through the reference.
+  It has no match for a row that is gone, and as a read of the whole
+  collection it fails while one of the rows is withheld (LABEL-39).
 - **DATA-16.** A reference into another space names the space and the
   target. Reading through it follows
   [Across spaces and servers](12-across-spaces-and-servers.md).
@@ -260,25 +294,33 @@ A relation is in one of three scopes, as
   everyone who may read the instance, also for a person who is let in while
   the server holds the space open. Reading them stores nothing.
   A shared row can have fields in the user or the session scope. The row stores
-  the declared default of such a field. A person or a session without a value of
-  its own reads the default, whatever the row holds, or an absent field if none
-  is declared. So when an update gives a shared field such a scope, nobody reads
-  its shared value any more. An assignment to such a field does not change the
-  shared row, even if the field is a `Text`. An anchor in such a field does not
-  move with the text (DATA-84). An input cannot be linked to such a field,
-  because a link gives every reader one value. For the same reason, an update is
-  refused if it gives such a scope to a linked field (LIFE-12). It is also
-  refused if it changes the scope of a field of a list that a handler passed to
-  an instance it created, because that instance reads the list as its own
-  pattern declares it. A read of the row by its address (READ-13) gives the
-  principal of the session their own value of a field in the user scope, and the
-  default of a field in the session scope. If the field has a declared default,
-  the value that a handler assigns to it, or gives it in a new row, is stored
-  for the person or the session that the handler runs for. A default that comes
-  with a new row is not stored again, unless it has evidence that the shared row
-  lacks. A handler that runs for no session cannot assign a session-scope field,
-  or give it another value than the default in a new row. On a branch, this
-  holds for fields in both scopes.
+  the declared default of such a field, or no value if there is none. A person
+  or a session without a value of its own reads the default, whatever the row
+  holds. If none is declared, an optional field is absent for them, and a
+  required one is unavailable (VIEW-79). The compiler lists a notice for a
+  required field without a default, except in a wished list, because its
+  provider stores the rows. When an update gives a shared field such a scope,
+  nobody reads its shared value any more. An assignment to such a field
+  does not change the shared row, even if the field is a `Text`. An anchor in such a field does not move with the text (DATA-84).
+  An input cannot be linked to such a field, because a link gives every reader
+  one value. For the same reason, an update is refused if it gives such a scope
+  to a linked field (LIFE-12). An instance that has such a link nevertheless
+  reads the declared default through it. It stays closed if the field has no
+  default, or if the type of the field requires evidence, which a default does
+  not have. An update is also refused if it changes the scope of a field of a
+  list that a handler passed to an instance it created, because that instance
+  reads the list as its own pattern declares it. A read of the row by its
+  address (READ-13) gives the principal of the session their own value of a
+  field in the user scope, and the default of a field in the session scope. The
+  value that a handler assigns to such a field, or gives it in a new row, is
+  stored for the person or the session that the handler runs for. A field with
+  `Presence` needs a declared default for this. The same holds for `undefined`,
+  which removes the value of an optional field: what is stored then keeps the
+  label of the assignment. A default that comes with a new row is not stored
+  again, unless it has evidence that the shared row lacks. A handler that runs
+  for no session cannot assign a session-scope field, or give it another value
+  than the default in a new row. On a branch, this holds for fields in both
+  scopes.
 - **DATA-24.** Session-scope rows are held by the client and are not written
   to the server's durable store.
 - **DATA-96.** A presence-scope relation has one partition per session, as a
@@ -349,7 +391,11 @@ that holds its plan's hash and its owner.
   source's lock records for it, and then by its type, by whether it may
   hold no value, and by whether a row-set read may skip withheld rows. An
   input or an export of a function type, such as a query or a verb, is
-  matched by the types of its parameters and of its result. A
+  matched by the types of its parameters and of its result. Where a
+  binding is a reference to a field or to a list of rows, the scope of
+  each field is compared too (DATA-26). A linked field has the scope of
+  its row, because a link gives every reader one value (DATA-23). The
+  fields of a list have the scopes that the reader's plan states. A
   source may export fields the reader does not ask for. The same holds
   for the fields of a record inside an exported value, at any depth. The
   reader receives the fields its type names and no others. The selection
@@ -884,7 +930,11 @@ they typed.
   existing row changes. Two issuers who state the same thing hold two rows,
   and neither can change or remove the other's.
 - **T-DATA-20. Removal.** An option is removed. Votes that referred to it
-  read their reference as absent. A new option with the same name has a new
+  read their reference as absent, and the list of votes, an open page and an
+  event that reads a vote keep the rest, also after a restart. A vote can get
+  another option, and it can be removed. A reader who may not know of the
+  option reads the same through a vote before and after the removal. A new
+  option with the same name has a new
   identifier, and no vote refers to it. A derived list of mentions changes
   when the text it is computed from is edited.
 - **T-DATA-23. Shared text.** Three clients each make a generated sequence of

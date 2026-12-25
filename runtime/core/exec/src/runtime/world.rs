@@ -542,9 +542,13 @@ pub struct World {
     pub policies: Versioned<PlanTable<PolicyId, TimedLabel>>,
     pub rows: SnapshotTable<Row>,
     pub tombstones: Versioned<RowTable<TimedLabel>>,
+    /// The image has only the rows that a host sent. A view then shows what it
+    /// reads from any other row as unavailable.
+    pub partial: bool,
     /// The rows that the host left out because the reader of this snapshot may
-    /// not see them. A listing omits such a row. A read of the row itself, or of
-    /// the whole collection, is refused.
+    /// not see them. A listing omits such a row. A read of the row through a
+    /// reference and a lookup of the row find nothing, as if the row were gone. A
+    /// read of the whole collection is refused.
     pub omitted: Versioned<RowTable<()>>,
     /// Declared existence labels of the relations.
     pub existence: Versioned<PlanTable<RelationId, TimedLabel>>,
@@ -840,6 +844,14 @@ impl World {
                 .map_err(|_| crate::Refusal::Refused)?;
         }
         Ok(Some(label))
+    }
+
+    /// The row that a reference leads to. A row that this reader may not know of
+    /// reads as one that is gone, also if the world has it (DATA-15).
+    #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
+    pub(crate) fn target(&self, key: &RowKey) -> Option<&Row> {
+        let row = self.rows.get(key)?;
+        (!self.tombstones.contains_key(key)).then_some(row)
     }
 
     /// Whether the host left out a row of this collection.

@@ -24,6 +24,15 @@ pub struct RowChange {
     pub after: Option<Row>,
 }
 
+impl RowChange {
+    /// Whether the row was made or removed, or got other readers or another
+    /// expiry. A change of its fields alone does none of that.
+    pub(super) fn reshapes(&self) -> bool {
+        let header = |row: &Row| (row.labels.existence, row.expiry);
+        self.before.as_ref().map(header) != self.after.as_ref().map(header)
+    }
+}
+
 /// Read access for derivation over the combined changes from accepted events.
 pub struct BatchView<'a> {
     pub(super) snapshot: &'a Snapshot<'a>,

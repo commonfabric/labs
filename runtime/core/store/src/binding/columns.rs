@@ -240,7 +240,7 @@ impl Snapshot<'_> {
                 && let Some(field) = schema.fields.get(&id)
             {
                 // A later save can have made the field optional.
-                if !field.accepts(&value) {
+                if !field.accepts(&value) || field.path.is_some() {
                     return Err(Error::Format("Invalid column introduction"));
                 }
                 added.insert(id, value);

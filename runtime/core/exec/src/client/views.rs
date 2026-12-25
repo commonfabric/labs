@@ -397,6 +397,22 @@ pub fn pack_window(
     pack_output(evaluator, display, id, output, labels)
 }
 
+/// Packs one column of a row. A row from before an update can lack a value that
+/// the plan requires. Only this column is then unavailable (VIEW-79).
+fn pack_column(
+    plan: &ExecutablePlan,
+    ty: &FieldType,
+    datum: &Datum,
+    labels: &LabelDictionary,
+) -> Result<Field, Refusal> {
+    if *datum.value != Value::Undefined || valid_input(plan, ty, datum) {
+        return Field::pack(plan, ty, datum, labels);
+    }
+    let reason = Value::Reason(UnavailableReason::Error);
+    let missing = Datum::new(reason, datum.label.clone());
+    Field::pack(plan, ty, &missing, labels)
+}
+
 fn withheld() -> Field {
     Field {
         wrapped: false,
@@ -680,8 +696,7 @@ fn pack_output(
                 } else {
                     datum
                 };
-                let field = Field::pack(plan, ty, datum, labels)?;
-                fields.insert(id, field);
+                fields.insert(id, pack_column(plan, ty, datum, labels)?);
             }
             Ok(Row {
                 id: row.id,
@@ -830,7 +845,7 @@ pub(super) fn support_row(
             return Err(Refusal::Refused);
         }
         let ty = &column.ty;
-        let mut value = crate::cfc::project_field(
+        let value = crate::cfc::project_field(
             evaluator.world,
             (key.relation, field),
             ty,
@@ -842,10 +857,7 @@ pub(super) fn support_row(
                 return Err(Refusal::Refused);
             }
         }
-        if crate::cfc::lost(plan, address, Some(&value)) {
-            value = Datum::new(Value::Reason(UnavailableReason::Error), value.label);
-        }
-        fields.insert(field.0, Field::pack(plan, ty, &value, labels)?);
+        fields.insert(field.0, pack_column(plan, ty, &value, labels)?);
     }
     Ok(Row {
         id: key.id,

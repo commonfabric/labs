@@ -2386,23 +2386,27 @@ impl Read<'_, '_> {
         if let Some(trace) = &mut self.counts.observations {
             trace.rows.insert(key.clone());
         }
-        if relation.is_some_and(|rel| rel != key.relation) {
-            return Err(Refusal::InvalidInput);
-        }
-        let label = cfc::row_membership(self.evaluator.world, key, self.labels)?;
+        // A row that this reader may not know of gives no match, under the label
+        // of a row that is gone (DATA-15).
+        let world = self.evaluator.world;
+        let relation = relation.unwrap_or(key.relation);
+        let label = cfc::membership_bound(world, relation, self.labels)?;
         self.observe(&label)?;
         if !self.evaluator.in_scope(key) {
             return Ok(None);
         }
-        if let Some(tombstone) = self.evaluator.world.tombstones.get(key) {
+        if let Some(tombstone) = world.tombstones.get(key) {
             self.observe(tombstone)?;
+            return Ok(None);
         }
-        self.evaluator
-            .world
-            .rows
-            .get(key)
-            .map(|row| self.scan_row(key, row, false))
-            .transpose()
+        let Some(row) = world.rows.get(key).filter(|_| relation == key.relation) else {
+            return Ok(None);
+        };
+        let reader = self.evaluator.session.clearance();
+        if self.labels.can_access_id(reader, &row.existence) != Ok(true) {
+            return Ok(None);
+        }
+        self.scan_row(key, row, false).map(Some)
     }
 
     fn argument(
