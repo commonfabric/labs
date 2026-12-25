@@ -18788,6 +18788,137 @@ export const Page=pattern((s:PatternState<State>)=>({
         Ok(())
     }
 
+    async fn diag_card(name: &str, saved: bool) -> HostResult<()> {
+        let page = |field: &str| {
+            r#"
+import {pattern,handler,type PatternState,type Default,type InstanceRef,type JSX,UI} from "@commonfabric/pattern-language";
+interface Bare {}
+interface Line {text:string FIELD}
+type CardInput={lines:Line[]};
+export const Card=pattern<CardInput,{n:number; [UI]:JSX.Element}>((s:PatternState<CardInput>)=>({
+    n:s.lines.length, [UI]:<p>card</p>
+}));
+type State={lines:Line[]; cards:Default<{piece:InstanceRef<Bare>}[],[]>};
+const make=handler<void,State>((_,s)=>{
+    const piece:InstanceRef<Bare>=Card({lines:[{text:"first"}]});
+    s.cards.push({piece});
+});
+const lend=handler<void,State>((_,s)=>{
+    const piece:InstanceRef<Bare>=Card({lines:s.lines});
+    s.cards.push({piece});
+});
+export const Page=pattern((s:PatternState<State>)=>({
+    make:make(s), lend:lend(s), [UI]:<p>page</p>
+}));"#
+                .replace("FIELD", field)
+        };
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let directory = open_watched(dir.path())?;
+        let shared = &directory.shared;
+        let reader = RuleSpace::install(&directory, &peer, MODEL_READER, |_| {}).await?;
+        let owner = RuleSpace::install_seeded(&directory, &peer, 9, &page(""), |_| {}).await?;
+        let mut turn = shared.turn(owner.id).await.unwrap();
+        owner.act(shared, &mut turn, (1, &peer), "make", None)?;
+        let live = turn.slot.live.as_mut().unwrap();
+        let instances = live.core.instances(peer.session.principal).unwrap();
+        let mut made = instances
+            .iter()
+            .map(|view| view.instance_id)
+            .filter(|id| *id.as_bytes() != owner.instance);
+        let card = made.next().unwrap();
+        assert_eq!(made.next(), None);
+        let field = r#"; color:Default<string,"red">"#;
+        let (request, compiled) = compile_after(&page(field), Some(owner.lock.clone()));
+        let later = compiled.plan_hash;
+        let fields = compiled.updated_lock.fields.values();
+        let mut tables = fields.filter(|table| table.active.contains_key("text"));
+        assert!(tables.next().unwrap().active.contains_key("color"));
+        assert!(tables.next().is_none());
+        let version = |live: &Live, id| live.core.store().read(|s| s.instance(id));
+        let earlier = version(live, card)?.unwrap().plan;
+        if saved {
+            live.save_system(peer.session, owner.plan.header.lineage, request, compiled)?;
+        }
+        let page = commonfabric_core_ir::identity::Id::from_bytes(owner.instance);
+        assert_eq!(version(live, page)?.unwrap().plan.0 == later, saved);
+        assert_eq!(version(live, card)?.unwrap().plan, earlier);
+        drop(turn);
+        directory.park_idle(std::time::Duration::ZERO)?;
+        owner.open_to_all(dir.path())?;
+
+        let asked = Arc::new(Mutex::new(vec![]));
+        let mut turn = shared.turn(reader.id).await.unwrap();
+        turn.slot.wake(shared, reader.id)?;
+        reader.connect_services(shared, &mut turn, &peer, &[(7, "model")], &asked)?;
+        let card = RuleSpace {
+            instance: *card.as_bytes(),
+            ..owner
+        };
+        reader.act(shared, &mut turn, (2, &peer), "connect", Some(&card))?;
+        drop(turn);
+        rules_have_run(shared).await?;
+        let first = (asked.lock().unwrap().clone(), reader.sent_as(dir.path())?);
+        let mut turn = shared.turn(reader.id).await.unwrap();
+        turn.slot.wake(shared, reader.id)?;
+        let live = turn.slot.live.as_mut().unwrap();
+        let app = &live.application;
+        let waits = format!(
+            "busy {} blocked {}",
+            app.busy_sources.borrow().len(),
+            app.blocked.borrow().len()
+        );
+        drop(turn);
+        Err(format!("DIAG {name}: {first:?} {waits}").into())
+    }
+
+    #[tokio::test]
+    async fn diag_card_plain() -> HostResult<()> {
+        diag_card("card without save", false).await
+    }
+
+    #[tokio::test]
+    async fn diag_card_saved() -> HostResult<()> {
+        diag_card("card with save", true).await
+    }
+
+    #[tokio::test]
+    async fn diag_board_with_value() -> HostResult<()> {
+        let name = "board with a value";
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let directory = open_watched(dir.path())?;
+        let shared = &directory.shared;
+        let reader = RuleSpace::install(&directory, &peer, MODEL_READER, |_| {}).await?;
+        let owner = RuleSpace::install_seeded(&directory, &peer, 9, BOARD, |_| {}).await?;
+        let mut turn = shared.turn(owner.id).await.unwrap();
+        owner.act(shared, &mut turn, (1, &peer), "add", None)?;
+        drop(turn);
+        directory.park_idle(std::time::Duration::ZERO)?;
+        owner.open_to_all(dir.path())?;
+        let asked = Arc::new(Mutex::new(vec![]));
+        let mut turn = shared.turn(reader.id).await.unwrap();
+        turn.slot.wake(shared, reader.id)?;
+        reader.connect_services(shared, &mut turn, &peer, &[(7, "model")], &asked)?;
+        reader.act(shared, &mut turn, (2, &peer), "connect", Some(&owner))?;
+        drop(turn);
+        rules_have_run(shared).await?;
+        let first = (asked.lock().unwrap().clone(), reader.sent_as(dir.path())?);
+        let mut turn = shared.turn(reader.id).await.unwrap();
+        turn.slot.wake(shared, reader.id)?;
+        let live = turn.slot.live.as_mut().unwrap();
+        let app = &live.application;
+        let waits = format!(
+            "busy {} blocked {}",
+            app.busy_sources.borrow().len(),
+            app.blocked.borrow().len()
+        );
+        drop(turn);
+        Err(format!("DIAG {name}: {first:?} {waits}").into())
+    }
+
     /// What runs the rules can still hold the connection of a session that has
     /// ended.
     #[tokio::test]
