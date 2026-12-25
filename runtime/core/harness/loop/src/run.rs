@@ -19,10 +19,10 @@ use harness_records::{
     EventLabels, Failure, FileRef, FinishInput, InputSummary, Label, LabelRole, LimitName,
     LoopClass, LoopTool, MessageSource, ModelAttempt, ModelCall, ModelMessage, Notice, NoticeBody,
     Owed, PromptEvidence, PromptRole, RESULT_SCHEMA_HEADING, RecordedPart, ReplacementMethod,
-    ResponseId, RunEnded, RunOutcome, RunStatus, SchemaPlace, SessionId, ShownOutcome, ShownView,
-    SnapshotProfile, Stamp, StatusChanged, Subject, TerminalReport, TerminalState, Timestamp,
-    ToolCallOutcome, ToolCallRaw, ToolCallRecord, TurnMessage, Usage, UsageRecord, UsageTotal,
-    Verdict,
+    ReportedSources, ResponseId, RunEnded, RunOutcome, RunStatus, SchemaPlace, SessionId,
+    ShownOutcome, ShownView, SnapshotProfile, Stamp, StatusChanged, Subject, TerminalReport,
+    TerminalState, Timestamp, ToolCallOutcome, ToolCallRaw, ToolCallRecord, TurnMessage, Usage,
+    UsageRecord, UsageTotal, Verdict,
     run::{ComparedLabel, ModelMessageRaw},
     usage::UsageSource,
 };
@@ -157,6 +157,7 @@ pub(crate) struct RunState {
     pub(crate) usage: Vec<UsageRecord>,
     pub(crate) children: Vec<ChildRecord>,
     pub(crate) resources: Vec<CallResource>,
+    pub(crate) sources: ReportedSources,
     /// The result the model submitted (AGENT-16).
     pub(crate) result: Option<Value>,
     /// How the model ended the turn.
@@ -321,6 +322,7 @@ impl RunState {
                 self.receipts.extend(record.receipts.iter().cloned());
                 let raw = outcome.raw.as_ref();
                 self.resources.extend(call_resources(outcome));
+                self.sources.add(outcome);
                 if record.outcome.disposition != Disposition::Ok {
                     return Ok(());
                 }
@@ -1772,11 +1774,13 @@ impl Run {
         Box::pin(self.close_started(restored)).await?;
         self.pending.append(&mut self.last_attempt);
         let mut resources = self.state.resources.clone();
+        let mut sources = self.state.sources.clone();
         let mut closed = 0;
         for event in &self.pending {
             if let EventBody::ToolCallOutcome(outcome) = &event.body {
                 closed += 1;
                 resources.extend(call_resources(outcome));
+                sources.add(outcome);
             }
         }
         let mut spent = self.state.usage.clone();
@@ -1851,6 +1855,7 @@ impl Run {
                 usage: usage::run(&spent, children),
                 children: self.state.children.clone(),
                 resources,
+                sources,
             };
             let ended = Box::new(RunEnded {
                 report: report.clone(),
