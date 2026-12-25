@@ -891,6 +891,7 @@ async fn model_rejects_invalid_json_malformed_events_and_reflected_tokens_withou
         "data: {}\n\n",
         json!({ "choices": [], "error": "Bearer host-only-token" })
     );
+    let ended = format!("{}event: error\ndata: [DONE]\n\n", part("some"));
     for (mime, body) in [
         ("application/json", "broken"),
         ("application/json", "[1,2]"),
@@ -905,6 +906,7 @@ async fn model_rejects_invalid_json_malformed_events_and_reflected_tokens_withou
         ("text/event-stream", "data: [DONE]\n\n"),
         ("text/event-stream", &error),
         ("text/event-stream", &split),
+        ("text/event-stream", &ended),
         ("application/x-ndjson", r#"{"choices":[]}"#),
     ] {
         let mut effect = Effect::commit(generate());

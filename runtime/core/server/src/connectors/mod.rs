@@ -631,9 +631,11 @@ impl OutboxDispatcher {
             return Ok(false);
         }
         // The page of a request that was never sent asks again.
-        let reason = match request.attempt {
-            0 => Failure::Canceled,
-            _ => Failure::Expired,
+        let of_page = request.repeatable && request.binding.owning_row.is_some();
+        let reason = if request.canceled || of_page && request.attempt == 0 {
+            Failure::Canceled
+        } else {
+            Failure::Expired
         };
         self.outbox.settle(request, OutboxResponse::Error(reason))?;
         Ok(true)
