@@ -3067,8 +3067,11 @@ impl Execution<'_> {
                     (slot, value)
                 });
                 let argument = Datum::new(Value::Record(values.collect()), owner.clone());
-                // That the handler ran shows the request, even if it reads no
-                // argument.
+                // That the handler ran shows that its requester asked for
+                // something in another space, even if it reads no argument. What
+                // decided a write has to fit the field (CFC §8.12.5). A field
+                // without declared readers also refuses the values, until change
+                // 2.5 of `docs/plans/runtime-layers/` keeps a value's label.
                 trigger = owner;
                 evaluator.trigger = Some(&trigger);
                 argument

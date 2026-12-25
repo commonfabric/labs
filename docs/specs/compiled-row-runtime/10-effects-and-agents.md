@@ -446,11 +446,12 @@ leaves from a handler's commit.
   notice is written. The request waits in its queue, and a verb that the home
   gets later does not learn of it. An event that the home does not take stays
   with the request. That happens for example while this build refuses the
-  home's plan, or where the pattern keeps the notices in a field that other
-  people may read, so that it does not admit their label (PLAN-87). The server
-  sends it again, with the request's latest status, when the space of the
-  request next delivers effects or is opened. A change of the home alone does
-  not send it.
+  home's plan, or where the pattern writes the notices to a field that does not
+  declare the requester as its only reader. Such a field admits neither the
+  notice nor the fact that a request was made in another space (PLAN-87). The
+  server sends the event again, with the request's latest status, when the
+  space of the request next delivers effects or is opened. A change of the
+  home alone does not send it.
 
 ### Streaming
 
