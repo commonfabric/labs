@@ -1825,7 +1825,15 @@ async fn name_a_row_of_the_page(page: &str, card: &str, export: &str) -> HostRes
     assert_eq!(again, given);
     let outcome = host.settle(&mut viewer, mark(&given, 3)).await?;
     assert_eq!(host.stored(&own).await?, ["first"], "{outcome:?}");
-    assert_eq!(rejected(outcome), ReasonClass::NotFound);
+    let reason = match outcome {
+        Outcome::Rejected { reason } => reason,
+        Outcome::Receipt(receipt) => match receipt.disposition {
+            Disposition::Refused { reason } => reason,
+            other => panic!("the event was not refused: {other:?}"),
+        },
+        other => panic!("the event was not refused: {other:?}"),
+    };
+    assert_eq!(reason.class(), ReasonClass::NotFound);
     let texts = host.subscribe(&mut host.connect(), "own").await?;
     assert_eq!(texts, ["first"]);
     assert_ne!(given, own);
