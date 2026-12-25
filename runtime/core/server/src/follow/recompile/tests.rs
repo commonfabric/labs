@@ -475,7 +475,7 @@ async fn a_space_with_a_recompiled_release_takes_the_replacement_pattern() {
     let statement = {
         let turn = host.shared.turn(source).await.ok().unwrap();
         let store = turn.slot.live.as_ref().unwrap().core.store();
-        let statements = store.list_release_statements(LineageId(id)).unwrap();
+        let statements = store.list_release_statements(id).unwrap();
         SignedStatement::decode_stored(&statements.last().unwrap().bytes).unwrap()
     };
     let apply = Apply::Replacement(statement.digest().unwrap());
