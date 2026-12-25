@@ -18,8 +18,8 @@ jobs:
       fail-fast: false
       matrix:
         check:
-          - { name: "test without the fix", kind: unit, ref: 34b5e8a30a7d77d6e78e33a4c157bddda3edf8b0 }
-          - { name: "test with the fix", kind: unit, ref: eb94b57ee1210fd0b6fa310aff5bc82f044f3172 }
+          - { name: "test without the fix", kind: unit, ref: 3d1f25e6abd4ce0adb2d167370c8efd75643d10d }
+          - { name: "test with the fix", kind: unit, ref: 91a0bb0e969868f2d6d5a1567ef38199d18baba7 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
