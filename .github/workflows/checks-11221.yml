@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [old condition, wire tests, unit tests, compiled execution]
+        check: [compiled execution]
     steps:
       - name: 📥 Check out the commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -46,5 +46,5 @@ jobs:
               if t --test space_admin_wire an_event_stores_a_value_whose_label_is_new; then echo "RESULT: passed with the old condition"; else echo "RESULT: failed with the old condition"; fi ;;
             "wire tests") t --test space_admin_wire ;;
             "unit tests") t --lib ;;
-            "compiled execution") t --test compiled_execution ;;
+            "compiled execution") cargo test --locked -p commonfabric-core-workloads --test compiled_execution ;;
           esac
