@@ -220,6 +220,14 @@ impl Field {
         self.shape == other.shape && self.collaborative == other.collaborative
     }
 
+    /// Whether each stored value of `earlier`, and its absence, is one of this
+    /// field too. An optional field stores a value as a required one does.
+    pub(crate) fn keeps_values(&self, earlier: &Self) -> bool {
+        self.shape.ty == earlier.shape.ty
+            && (self.shape.optional || !earlier.shape.optional)
+            && self.collaborative == earlier.collaborative
+    }
+
     pub(crate) fn accepts(&self, value: &Value) -> bool {
         self.shape.ty.accepts(value)
     }
@@ -452,9 +460,11 @@ impl Schema {
     }
 
     /// Validates the logical values and moves named paths into their own slots.
+    /// `labels` are the row's field labels.
     pub(crate) fn normalize_values(
         &self,
         fields: &mut std::borrow::Cow<'_, BTreeMap<u32, Value>>,
+        labels: &BTreeMap<u32, u32>,
     ) -> Result<(), &'static str> {
         let mut paths = self
             .fields
@@ -465,7 +475,7 @@ impl Schema {
             })
             .collect::<Vec<_>>();
         if paths.is_empty() {
-            return self.validate_values(fields);
+            return self.validate_values(fields, labels);
         }
 
         // Restore parent slots first so newly selected children can be moved
@@ -479,7 +489,7 @@ impl Schema {
                 restore_nested(fields.get_mut(&root).expect("present root"), path, value)?;
             }
         }
-        self.validate_values(fields)?;
+        self.validate_values(fields, labels)?;
         for (id, root, path) in paths.into_iter().rev() {
             if let Some(value) = fields
                 .get_mut(&root)
@@ -491,13 +501,23 @@ impl Schema {
         Ok(())
     }
 
-    fn validate_values(&self, fields: &BTreeMap<u32, Value>) -> Result<(), &'static str> {
-        self.invalid_value(fields)
+    fn validate_values(
+        &self,
+        fields: &BTreeMap<u32, Value>,
+        labels: &BTreeMap<u32, u32>,
+    ) -> Result<(), &'static str> {
+        self.invalid_value(fields, labels)
             .map_or(Ok(()), |(_, reason)| Err(reason))
     }
 
-    /// The first field whose value the table refuses.
-    fn invalid_value(&self, fields: &BTreeMap<u32, Value>) -> Option<(u32, &'static str)> {
+    /// The first field whose value the table refuses. A required field can have
+    /// a label without a value. Its value then comes from somewhere else, as
+    /// from a wish or from a field of another instance.
+    fn invalid_value(
+        &self,
+        fields: &BTreeMap<u32, Value>,
+        labels: &BTreeMap<u32, u32>,
+    ) -> Option<(u32, &'static str)> {
         self.fields.iter().find_map(|(&id, field)| {
             let value = fields.get(&id).or_else(|| {
                 let (root, path) = field.path.as_ref()?;
@@ -506,15 +526,17 @@ impl Schema {
             if value.is_some_and(|value| !field.accepts(value)) {
                 return Some((id, "Row value differs from its stored semantic type"));
             }
-            (value.is_none() && field.requires_top_level_value())
+            (value.is_none() && field.requires_top_level_value() && !labels.contains_key(&id))
                 .then_some((id, "Row is missing a required top-level field"))
         })
     }
 
     /// The field that keeps the table from holding the row, for a log line.
     pub(crate) fn unfit_field(&self, row: &crate::binding::Row) -> Option<u32> {
-        self.foreign_field(row)
-            .or_else(|| self.invalid_value(&row.fields).map(|(id, _)| id))
+        self.foreign_field(row).or_else(|| {
+            let invalid = self.invalid_value(&row.fields, &row.field_labels);
+            invalid.map(|(id, _)| id)
+        })
     }
 
     /// A field of the row whose value or label the table has no place for.

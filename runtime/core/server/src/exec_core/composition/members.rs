@@ -934,6 +934,7 @@ impl Frame {
     }
 
     /// Resolves a latest-N listing at the verified slice, after existence filtering.
+    /// `resolve` gives nothing for an instance whose value is unavailable.
     pub fn listing<'a>(
         &mut self,
         reader: &Declaration,
@@ -941,7 +942,7 @@ impl Frame {
         via: FieldId,
         labels: &mut LabelDictionary,
         options: &mut Listing<'_>,
-        mut resolve: impl FnMut(Id) -> HostResult<(&'a Declaration<'a>, &'a Projection)>,
+        mut resolve: impl FnMut(Id) -> HostResult<Option<(&'a Declaration<'a>, &'a Projection)>>,
     ) -> HostResult<()> {
         let plan = &reader.plan;
         let node = plan
@@ -990,7 +991,9 @@ impl Frame {
             let Value::Reference(Reference::Handle(id)) = *source.value else {
                 return Err("Expected member".into());
             };
-            let (provider, projected) = resolve(id)?;
+            let Some((provider, projected)) = resolve(id)? else {
+                continue;
+            };
             let readable = self.project(reader, &key, via, provider, projected, labels)?;
             let mut sufficient = true;
             // A row shows that its value failed. No other value has evidence.

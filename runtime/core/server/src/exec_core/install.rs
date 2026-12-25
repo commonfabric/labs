@@ -632,7 +632,7 @@ impl BrowserBindings {
                 Err(binding::Error::Format(_)) => (None, BTreeMap::new()),
                 Err(e) => return Err(e.into()),
             };
-            let lock = match locks.entry(lineage) {
+            let lock = match locks.entry(instance.plan) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     entry.insert(space.lineage_lock(lineage)?.map(Arc::<[u8]>::from))
@@ -701,9 +701,9 @@ impl BrowserBindings {
                 continue;
             };
             let lineage = asset.installed.verified().header.lineage;
-            let lock = match locks.get(&lineage) {
+            let lock = match locks.get(&hash) {
                 Some(lock) => lock.clone(),
-                None => space.lineage_lock(lineage)?.map(Into::into),
+                None => space.instance_lock(lineage, hash)?.map(Into::into),
             };
             if let Some(lock) = lock {
                 current.insert(hash, lock);
