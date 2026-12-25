@@ -1103,14 +1103,16 @@ fn calls_references(plan: &ExecutablePlan, handler: &HandlerDef) -> bool {
 /// CALL-8. Returns the installed plan where a browser event formed under an
 /// earlier plan may run in it. The handler the event names is its retry target
 /// (STORE-15), so the event runs that handler or none: both plans must export
-/// it as the same verb, with an equal argument contract.
+/// it as the same verb, and the installed one must take each sent argument,
+/// found by its name where both plans state names. Returns the arguments as
+/// well, under the numbers of the installed plan.
 pub(super) fn upgraded_plan(
     live: &Live,
     peer: &Peer,
     event: &crate::protocol::EventMessage,
     policy: &CreationPolicy,
     action: bool,
-) -> HostResult<Option<PlanHash>> {
+) -> HostResult<Option<(PlanHash, Vec<u8>)>> {
     let handler = HandlerId(event.handler);
     if !crate::exec_core::is_refresh(event)
         && let Some(previous) = event.plan
@@ -1128,12 +1130,13 @@ pub(super) fn upgraded_plan(
                 .plans
                 .declared(live.core.store(), PlanHash(previous), &bytes)
         && let Some(verb) = old.handlers.get(&handler).and_then(|h| h.exported_verb)
-        && crate::describe::same_call(&old, &current.plan, verb)
+        && let Some(arguments) =
+            crate::describe::moved_arguments(&old, &current.plan, verb, &event.arguments)
         && current.plan.interface.verbs[&verb].handler == handler
         && !policy.requires_review(current.hash, &current.plan, handler)
         && !current.plan.interface.opened_handlers.contains(&handler)
     {
-        return Ok(Some(current.hash));
+        return Ok(Some((current.hash, arguments)));
     }
     Ok(None)
 }
