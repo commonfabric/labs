@@ -156,7 +156,7 @@ fn tighten(key: PolicyKey, current: &PolicyDef, proposed: &PolicyDef) -> Result<
 pub(super) enum Action<'a> {
     Inspect,
     Branch(PrincipalId),
-    Restore(Input, &'a binding::LaterColumns),
+    Restore(Input, &'a binding::LaterColumns<'a>),
 }
 
 /// One preflight over a stable main line. New class IDs are provisional
@@ -528,6 +528,14 @@ impl Policy {
             }
         };
         for &id in selected {
+            let at = Location {
+                field: Some(id),
+                ..location
+            };
+            // Another version can declare a column that the table has lost.
+            if matches!(action, Action::Restore(_, later) if !later.is_stored(id)) {
+                return Err(Error::WriteDenied(at));
+            }
             let label = match row.field_labels.get(&id) {
                 Some(&class) => self.class(class)?,
                 None => source.clone(),
@@ -543,16 +551,7 @@ impl Policy {
             let declaring = self.declarations.having(store, plan, relation, |def| {
                 def.fields.contains_key(&FieldId(id))
             })?;
-            let rule = self.check(
-                declaring,
-                Location {
-                    field: Some(id),
-                    ..location
-                },
-                integrity,
-                &data,
-                actor.is_some(),
-            )?;
+            let rule = self.check(declaring, at, integrity, &data, actor.is_some())?;
             if !row.fields.contains_key(&id) {
                 row.field_labels.remove(&id);
                 continue;
