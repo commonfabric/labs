@@ -21,6 +21,8 @@ mod gesture;
 mod missed_changes;
 #[path = "gesture_delivery/new_rows.rs"]
 mod new_rows;
+#[path = "gesture_delivery/reviewed_arguments.rs"]
+mod reviewed_arguments;
 
 use commonfabric_core_abi::event_arguments;
 use commonfabric_core_compiler::CompiledPlan;
@@ -3437,6 +3439,100 @@ async fn rows_over_the_rate_are_asked_for_when_the_next_interval_starts() {
     assert_eq!(answers_for_a_viewer(100).await, [64, 36, 1]);
 }
 
+/// Both pages are computed before either request is sent. The request that is
+/// sent second counts the first one.
+#[tokio::test]
+async fn the_requests_of_all_viewers_count_toward_the_rate() {
+    use commonfabric_core_abi::Core;
+    use commonfabric_core_ir::plan::{HandlerId, PlanHash};
+    use commonfabric_core_server::protocol::ServerMessage;
+    use commonfabric_core_store::{binding::Store, schema::Value};
+    use futures_util::SinkExt;
+    use std::collections::BTreeSet;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let source = r#"
+import {generateText,handler,pattern,UI,type Default,type PatternState,type PerUser} from "@commonfabric/pattern-language";
+type State = {people: Default<number, 0>; ready: Default<boolean, false>; name: PerUser<Default<string, "">>};
+const step = handler<void, State>((_, s) => {
+  if (s.name === "") {
+    s.people = s.people + 1;
+    s.name = `person ${s.people}`;
+  } else {
+    s.ready = true;
+  }
+});
+export default pattern((s: PatternState<State>) => {
+  const reply = generateText({prompt: s.ready ? s.name : "", maxRequests: 1});
+  return {
+    step: step(s),
+    [UI]: <div>
+      <button onClick={step(s)}>Step</button>
+      <p>{reply.pending ? "pending" : reply.error ?? reply.result ?? "idle"}</p>
+    </div>
+  };
+});
+"#;
+    let compiled = compile(source);
+    let dir = tempfile::tempdir().unwrap();
+    install_source(dir.path(), source, &compiled);
+    installed::writer(dir.path(), 7, 2);
+    let models = json!({"model":{"default":"small","allowed":["small"]}});
+    let server = serve_requests(dir.path(), &compiled, "model", models).await;
+    let prompts = Default::default();
+    let service = tokio::spawn(answer_prompts(server.service, prompts, Default::default()));
+    let hash = PlanHash(compiled.plan_hash);
+    let lock = &compiled.updated_lock;
+    let ui = lock.views.active[&format!("{}.[UI]", compiled.root)];
+    let mut browsers = vec![];
+    for signer in [1, 2] {
+        let address = server.ready.address;
+        let (browser, _) = socket::connect_view(address, 7, hash, signer, false, ui).await;
+        browsers.push(browser);
+    }
+    // Each person takes a name, and then the first one lets both pages ask.
+    for (click, person) in [(1, 0), (2, 1), (3, 0)] {
+        let browser = &mut browsers[person];
+        let mut event = socket::browser_event(browser, 7, hash, &[click; 32]);
+        event.handler = HandlerId(lock.handlers.active["entry#step"]);
+        event.arguments.clear();
+        let event = Message::Binary(Core::encode_event(&event).unwrap().into());
+        browser.send(event).await.unwrap();
+        loop {
+            let ServerMessage::Frame(frame) = socket::receive(browser).await else {
+                panic!("Expected an update")
+            };
+            if !frame.outcomes.is_empty() {
+                break;
+            }
+        }
+    }
+    for (browser, answer) in browsers.iter_mut().zip(["<person 1>", "<person 2>"]) {
+        loop {
+            let ServerMessage::Frame(frame) = socket::receive(browser).await else {
+                panic!("Expected an update")
+            };
+            if frame.deltas.iter().any(|d| has_text(&d.delta, answer)) {
+                break;
+            }
+        }
+    }
+    drop(browsers);
+    server.ready.stop.send(()).unwrap();
+    server.task.await.unwrap().unwrap();
+    service.abort();
+    let store = Store::open(installed::path(dir.path(), 7)).unwrap();
+    let mut rows = store.reader().unwrap();
+    let requests = rows
+        .read(|s| s.scan_relation(server.site.relation))
+        .unwrap();
+    let seconds = requests.iter().map(|row| match row.fields[&6] {
+        Value::Int(start) => start / 1000,
+        _ => panic!("missing start"),
+    });
+    assert_eq!(seconds.collect::<BTreeSet<_>>().len(), 2);
+}
+
 /// Shows an answer for each of `count` rows, then adds one row. Nothing but
 /// the clock and the answers can cause a request after each click.
 async fn answers_for_a_viewer(count: usize) -> Vec<usize> {
@@ -5024,5 +5120,138 @@ export default pattern((s: PatternState<State>) => ({
     let shown = texts(app.view(0), "p");
     app.reload(1).await;
     assert_eq!(texts(app.view(1), "p"), shown);
+    app.shutdown().await;
+}
+
+/// A handler sets a field of the tab and then reads it. The press takes the
+/// value to the server that the field had before. The second page of the pair
+/// is served by the directory, which gives the browser no stored field.
+#[tokio::test]
+async fn a_handler_that_sets_a_field_of_the_tab_and_reads_it_counts_once() {
+    let source = r#"
+import { type Default, generateText, handler, pattern, type PatternState, type PerSession, UI } from "@commonfabric/pattern-language";
+interface Entry { step: number; shown: boolean; title: string }
+interface State {
+  entries: Default<Entry[], []>;
+  total: Default<number, 0>;
+  step: PerSession<Default<number, 0>>;
+  shown: PerSession<Default<boolean, false>>;
+  title?: PerSession<string>;
+}
+const next = handler<void, State>((_, s) => {
+  s.step = s.step + 1;
+  s.shown = !s.shown;
+  s.title = `${s.title ?? ""}x`;
+  s.total = s.total + s.step;
+  s.entries.push({ step: s.step, shown: s.shown, title: s.title ?? "" });
+});
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <button onClick={next(s)}>Next</button><i>{s.step}</i><b>{s.total}</b>
+  {s.entries.map((entry) => <p>{entry.step} {entry.shown ? "on" : "off"} {entry.title}</p>)}ANSWER
+</main> }));"#;
+    let answer = r#"<em>{generateText({ prompt: "" }).result ?? "idle"}</em>"#;
+    for (page, answer) in [("engine", ""), ("directory", answer)] {
+        let plan = compile(&source.replace("ANSWER", answer));
+        let mut app = Harness::install(plan, &[1, 2]).await;
+        for press in 1..=2 {
+            let answer = app.fire(0, click("Next")).await.outcome;
+            assert!(
+                matches!(answer, Some(Outcome::Committed { .. })),
+                "{page}: {answer:?}"
+            );
+            assert_eq!(app.view(0).one("i").text, press.to_string(), "{page}");
+        }
+        // The other person sees what the space has stored.
+        assert_eq!(app.view(1).one("b").text, "3", "{page}");
+        let entries = texts(app.view(1), "p");
+        assert_eq!(entries, ["1 on x", "2 off xx"], "{page}");
+        app.shutdown().await;
+    }
+}
+
+/// A field of the tab names a row that another person has removed. The handler
+/// replaces it before it reads it, so the press must not name the removed row.
+/// The handler reads no field of the row, so the page can run it.
+#[tokio::test]
+async fn a_press_replaces_a_field_of_the_tab_that_names_a_removed_row() {
+    let source = r#"
+import { type Default, handler, pattern, type PatternState, type PerSession, UI } from "@commonfabric/pattern-language";
+interface Row { name: string }
+interface State {
+  rows: Default<Row[], []>;
+  notes: Default<{ text: string }[], []>;
+  chosen?: PerSession<Row>;
+}
+const add = handler<void, State>((_, s) => {
+  s.rows.push({ name: s.rows.length === 0 ? "a" : "b" });
+});
+const choose = handler<{ row: Row }, State>(({ row }, s) => {
+  s.chosen = row;
+  s.notes.push({ text: s.chosen === undefined ? "none" : "one" });
+});
+const remove = handler<{ row: Row }, State>(({ row }, s) => { s.rows.remove(row); });
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <button onClick={add(s)}>Add</button>
+  {s.rows.map((row) => <div>
+    <button onClick={() => choose(s)({ row })}>Choose</button>
+    <button onClick={() => remove(s)({ row })}>Remove</button>
+  </div>)}
+  {s.notes.map((note) => <p>{note.text}</p>)}
+</main> }));"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    app.fire(1, click("Add")).await;
+    app.fire(1, click("Add")).await;
+    for (viewer, press) in [(0, "Choose"), (1, "Remove"), (0, "Choose")] {
+        let answer = app.fire(viewer, click(press).nth(0)).await.outcome;
+        assert!(
+            matches!(answer, Some(Outcome::Committed { .. })),
+            "{press}: {answer:?}"
+        );
+    }
+    assert_eq!(texts(app.view(1), "p"), ["one", "one"]);
+    app.shutdown().await;
+}
+
+/// The press sets one field and only reads the other. A field that had no value
+/// before the press has none on the server either.
+#[tokio::test]
+async fn a_press_states_each_field_of_the_tab_as_it_was_before_the_handler() {
+    let source = r#"
+import { type Default, handler, pattern, type PatternState, type PerSession, UI } from "@commonfabric/pattern-language";
+interface State {
+  notes: Default<{ text: string }[], []>;
+  kept: PerSession<Default<number, 7>>;
+  changed: PerSession<Default<number, 1>>;
+  first?: PerSession<string>;
+}
+const note = handler<void, State>((_, s) => {
+  const before = s.first ?? "missing";
+  s.changed = s.changed * 2;
+  s.first = "set";
+  s.notes.push({ text: `${s.kept} ${s.changed} ${before} ${s.first ?? ""}` });
+});
+const begin = handler<void, State>((_, s) => {
+  const missing = s.first === undefined;
+  if (missing) s.first = "begun";
+  s.notes.push({ text: `${missing ? "new" : "old"} ${s.first ?? ""}` });
+});
+const set = handler<void, State>((_, s) => {
+  s.first = "other";
+  s.notes.push({ text: s.first === "other" ? "own" : "found" });
+});
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <button onClick={note(s)}>Note</button><button onClick={begin(s)}>Begin</button>
+  <button onClick={set(s)}>Set</button>{s.notes.map((note) => <p>{note.text}</p>)}
+</main> }));"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    let notes = |app: &Harness| texts(app.view(1), "p");
+    app.fire(0, click("Note")).await;
+    app.fire(0, click("Note")).await;
+    assert_eq!(notes(&app), ["7 2 missing set", "7 4 set set"]);
+    app.reload(0).await;
+    app.fire(0, click("Begin")).await;
+    app.fire(0, click("Begin")).await;
+    app.fire(0, click("Set")).await;
+    assert_eq!(notes(&app)[2..], ["new begun", "old begun", "own"]);
     app.shutdown().await;
 }

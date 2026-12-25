@@ -1,5 +1,6 @@
 /** Main-thread connection to a dedicated browser-core worker. */
 
+import { readCoreReply } from "../protocol/binary.ts";
 import type { Bytes } from "../protocol/mod.ts";
 import type { CoreBridge } from "./core-bridge.ts";
 import type {
@@ -21,6 +22,9 @@ export interface WorkerCore {
 
   /** Total bytes in transferred buffers in both directions. */
   readonly transferred: number;
+
+  /** Whether the worker has failed or was closed, so that every call rejects. */
+  readonly failed: boolean;
 
   /** Terminates the worker and rejects its outstanding calls. */
   close(): void;
@@ -128,6 +132,9 @@ export function openWorkerCore(
     get transferred() {
       return transferred;
     },
+    get failed() {
+      return failure !== undefined;
+    },
     core: {
       canPrepare() {
         return !failure && canPrepare;
@@ -141,7 +148,10 @@ export function openWorkerCore(
           bytes: bytes.slice(),
           nowMs,
         });
-        if (!result.tick) throw new Error("Missing worker tick");
+        if (!result.tick) {
+          readCoreReply(result.bytes);
+          throw new Error("Missing worker tick");
+        }
         return [result.bytes, result.tick];
       },
       submit: (bytes, nowMs, mode, dispatched) =>

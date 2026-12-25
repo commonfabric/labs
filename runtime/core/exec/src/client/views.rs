@@ -191,7 +191,7 @@ impl Field {
         datum: &Datum,
         labels: &LabelDictionary,
     ) -> Result<Self, Refusal> {
-        // The projection carries only a site ID. Bound inputs stay in the
+        // The projection carries only a number. Bound inputs stay in the
         // originating world and never become caller-controlled arguments.
         let inner = match &*datum.value {
             Value::Some(v) => v,
@@ -807,7 +807,7 @@ pub(super) fn support_row(
             return Err(Refusal::Refused);
         }
         let ty = &column.ty;
-        let value = crate::cfc::project_field(
+        let mut value = crate::cfc::project_field(
             evaluator.world,
             (key.relation, field),
             ty,
@@ -818,6 +818,9 @@ pub(super) fn support_row(
             if !crate::cfc::readable(&value, c, labels).map_err(|_| Refusal::Refused)? {
                 return Err(Refusal::Refused);
             }
+        }
+        if crate::cfc::lost(plan, address, Some(&value)) {
+            value = Datum::new(Value::Reason(UnavailableReason::Error), value.label);
         }
         fields.insert(field.0, Field::pack(plan, ty, &value, labels)?);
     }
