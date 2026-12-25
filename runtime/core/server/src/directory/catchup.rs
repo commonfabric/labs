@@ -1739,7 +1739,9 @@ mod tests {
                             for i in 0..CHUNK as u8 {
                                 let mut row =
                                     engine.row(128 - batch * CHUNK as u8 + i, batch.into());
-                                row.occurrence = Some(vec![i; 48 * 1024]);
+                                // A row and two indexes hold it, so the
+                                // rows of a batch take most of the budget.
+                                row.occurrence = Some(vec![i; 32 * 1024]);
                                 edit.upserts.push((relation, row));
                             }
                         }
