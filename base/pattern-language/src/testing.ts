@@ -171,7 +171,10 @@ interface Actor extends Principal {
   /** Activates a visible control through its binding. */
   presses(target: Selector): Step;
 
-  /** Requires the control to be absent for this principal. */
+  /**
+   * Requires the control to be absent for this principal. It fails if a pattern
+   * that the page applies has the control, because a test does not draw it.
+   */
   lacks(target: Selector): Step;
 }
 

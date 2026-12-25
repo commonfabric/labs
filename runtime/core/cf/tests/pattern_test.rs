@@ -981,6 +981,58 @@ fn sends_the_selected_sessions_draft_and_reads_current_projected_rows() {
     );
 }
 
+/// The test draws the page without its parts, so it cannot say that a control of
+/// a part is absent.
+#[test]
+fn a_control_inside_a_part_is_neither_found_nor_absent() {
+    let app = r#"import {pattern,handler,UI,type PatternState,type Default,type Verb} from "@commonfabric/pattern-language";
+type State={n:Default<number,0>};
+const add=handler<{by:number},State>(({by},s)=>{s.n=s.n+by;});
+const Inner=pattern((s:PatternState<{add:Verb<{by:number}>}>)=>({[UI]:<p><cf-button aria-label="Deep" onClick={()=>s.add({by:1})}>+</cf-button></p>}));
+const Card=pattern((s:PatternState<{label:string;add:Verb<{by:number}>}>)=>({[UI]:<div><button onClick={()=>s.add({by:1})}>Add</button><button onClick={()=>s.add({by:1})}>{s.label}</button><Inner add={s.add}/></div>}));
+export default pattern((s:PatternState<State>)=>({n:s.n,add:add(s),[UI]:<div><button onClick={()=>add(s)({by:1})}>Here</button>{s.n < 1 ? <Card label="More" add={add(s)}/> : null}</div>}));"#;
+    let hint = "`cf test` does not draw the parts of a page";
+    for (steps, message) in [
+        (
+            r#"ada.presses(button("Here")),ada.lacks(button("Add"))"#,
+            None,
+        ),
+        (r#"ada.lacks(button("Other"))"#, None),
+        (
+            r#"ada.lacks(button("Add"))"#,
+            Some("the part `Card` has one"),
+        ),
+        (
+            r#"ada.lacks(button("Deep"))"#,
+            Some("the part `Inner` has one"),
+        ),
+        (
+            r#"ada.sees(button("Add").count,0)"#,
+            Some("the part `Card` has one"),
+        ),
+        (
+            r#"ada.presses(button("Add"))"#,
+            Some("the part `Card` has one"),
+        ),
+        (
+            r#"ada.presses(button("More"))"#,
+            Some("which can have it: Card, Inner"),
+        ),
+    ] {
+        let test = format!(
+            r#"import {{button,test}} from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const parts=test("parts",t=>{{const ada=t.owner("Ada");App({{}});return [{steps}];}});"#
+        );
+        let dir = scenario(app, &test);
+        let failure = run(dir.path(), &["main.test.ts"], i32::from(message.is_some()));
+        if let Some(message) = message {
+            assert!(failure.contains(message), "{steps}: {failure}");
+            assert!(failure.contains(hint), "{steps}: {failure}");
+        }
+    }
+}
+
 #[test]
 fn rejects_inaccessible_ambiguous_or_missing_properties_and_consumed_drafts() {
     for (step, detail) in [

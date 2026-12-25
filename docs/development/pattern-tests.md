@@ -80,6 +80,11 @@ export const vote = test("a writer votes for the first flavor", (t) => {
 });
 ```
 
+A test draws the view of the pattern, but not the patterns that the view applies
+as elements, such as `<Card />`. It cannot press a control inside such a part.
+`lacks` and an expected `count` of zero fail if a part has the control, and the
+message names the part. Test the control in a test of the part itself.
+
 Each test has its own space and generated keys. Declare the founding
 `t.owner(name)` first. Add principals with `t.writer(name)`, `t.reader(name)`,
 `t.sender(name)`, or `t.stranger(name)`. A stranger has no membership.
