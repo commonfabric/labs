@@ -2136,6 +2136,35 @@ pub(crate) mod tests {
         assert_eq!(stored.len(), 1024);
     }
 
+    /// The text of a row and not the number of rows reaches the bound here.
+    #[test]
+    fn a_few_long_texts_are_indexed_in_smaller_transactions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let plan = search_plan();
+        let relation = key(&plan, REL);
+        let mut store = unindexed(&path, &plan, 0);
+        let indexes = store.indexes(relation).unwrap();
+        for n in 0..12_u8 {
+            // Each word is new to the index.
+            let words = (0..30_000).map(|word| format!("w{n:02}{word:05}"));
+            let value = words.collect::<Vec<_>>().join(" ");
+            let mut row = empty([n; 32], [0; 32], 0, &indexes);
+            row.fields
+                .insert(KEY.0, Stored::text(&Text::from(value.as_str())));
+            store.write(|w| w.upsert(relation, &row)).unwrap();
+        }
+        let before = store.wal_budget_rollbacks();
+        let hash = executable_hash(&plan).unwrap();
+        let sites =
+            ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash, &mut Checked::default())
+                .unwrap();
+        assert!((1..=4).contains(&(store.wal_budget_rollbacks() - before)));
+        assert!(!sites.sites[&plan.header.lineage][&QUERY].scan_only);
+        assert_eq!(entries(&path)[1].len(), 12);
+        assert!(store.wal_bytes().unwrap() <= store.wal_bound_bytes());
+    }
+
     #[test]
     fn interrupted_large_text_backfill_recovers_within_the_wal_bound() {
         let dir = tempfile::tempdir().unwrap();
