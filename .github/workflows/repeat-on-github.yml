@@ -1,0 +1,50 @@
+# Repeats one measurement of a commit with the script in
+# .github/checks-on-github/measure/repeat.sh, to find rounds that do not end.
+# This file is on a branch of its own and is not for main.
+name: Repeat on GitHub
+
+on:
+  push:
+    branches: [claude/checks-on-github]
+    paths: [.github/checks-on-github/measure/repeat.env]
+
+permissions:
+  contents: read
+
+jobs:
+  repeat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: 📥 Check out the script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 📥 Check out the commit
+        run: |
+          # shellcheck disable=SC1091
+          . .github/checks-on-github/measure/repeat.env
+          git fetch --quiet origin "$COMMIT"
+          git worktree add --quiet --detach "$RUNNER_TEMP/commit" "$COMMIT"
+          if [ -n "${PATCH:-}" ]; then
+            git -C "$RUNNER_TEMP/commit" apply "$PWD/.github/checks-on-github/measure/$PATCH"
+          fi
+          git -C "$RUNNER_TEMP/commit" log -1 --format='%h %s'
+          { echo "PROBE_CASE=$CASE"; echo "LIMIT=$LIMIT"; echo "MINUTES=$MINUTES"; } >> "$GITHUB_ENV"
+
+      - name: 🔧 Install the toolchain
+        timeout-minutes: 10
+        working-directory: runtime/core
+        run: rustup show
+
+      - name: ⏱️ Repeat the measurement
+        run: bash .github/checks-on-github/measure/repeat.sh "$RUNNER_TEMP/commit" "$RUNNER_TEMP/out"
+
+      - name: 📤 Keep the logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: rounds
+          path: ${{ runner.temp }}/out

@@ -1,0 +1,192 @@
+--- a/runtime/core/server/src/directory/routing.rs
++++ b/runtime/core/server/src/directory/routing.rs
+@@ -16059,6 +16059,189 @@
+         created: u64,
+     }
+ 
++    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++    async fn probe_waiting_time() -> HostResult<()> {
++        use std::time::{Duration, Instant};
++        const HEAD: &str = r#"
++import {pattern,handler,once,agent,UI,type PatternState,type Default,type InstanceRef} from "@commonfabric/pattern-language";
++type Board=InstanceRef<{n:number}>;
++interface State {board?:Board; saved:Default<{n:number}[],[]>}
++const connect=handler<{board:Board},State>(({board},s)=>{s.board=board;});
++const save=handler<{n:number},State>(({n},s)=>{s.saved.push({n});});
++export const Watcher=pattern((s:PatternState<State>)=>{
++ const {board}=s;
++ const send=save(s);
++ const n=board===undefined?0:board.n;
++ return {connect:connect(s),send,"#;
++        const ONCE: &str = "saved:once(send,n>0?{n}:undefined,`${n}`).pending";
++        const AGENT: &str = "asked:agent<string>(n>0?{prompt:\"Look\",key:`${n}`}:undefined).pending";
++        const PAGE: &str = ",[UI]:<p>{`${n}`}</p>";
++        const PROBE_BOARD: &str = r#"
++import {pattern,handler,type PatternState,type Default} from "@commonfabric/pattern-language";
++interface State {n:Default<number,0>}
++const add=handler<void,State>((_,s)=>{s.n+=1;});
++export const Board=pattern((s:PatternState<State>)=>({n:s.n,add:add(s)}));"#;
++        fn call(
++            shared: &Arc<Shared>,
++            turn: &mut Turn,
++            space: &RuleSpace,
++            (n, peer): (u8, &Arc<Peer>),
++            name: &str,
++            to: Option<&RuleSpace>,
++        ) -> HostResult<()> {
++            turn.slot.wake(shared, space.id)?;
++            let argument = to.map(|to| {
++                peer.ids.lock().unwrap().sent(to.id, to.instance);
++                commonfabric_core_protocol::argument::Argument::ExternalInstance {
++                    space: to.id,
++                    instance: to.instance,
++                }
++            });
++            space.submit_with(shared, turn, (n, peer), name, argument)?;
++            shared.finish_sources(turn.slot.live.as_mut().unwrap())?;
++            shared.invalidate_from(space.id, Some(RuleCause::session(peer)))
++        }
++        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
++        let (_lease, peer, _output) = connect(&host);
++        let only = std::env::var("PROBE_CASE").unwrap_or_default();
++        for (case, rule, page) in [
++            ("rules", ONCE, ""),
++            ("rules+pages", ONCE, PAGE),
++            ("agents", AGENT, ""),
++            ("agents+pages", AGENT, PAGE),
++        ] {
++            if !only.is_empty() && only != case {
++                continue;
++            }
++            let code = format!("{HEAD}{rule}{page}}};\n}});");
++            for count in [0u8, 1, 10, 100] {
++                if count == 0 && case != "rules" {
++                    continue;
++                }
++                let dir = tempfile::tempdir()?;
++                let policy = super::super::CreationPolicy {
++                    default: Some(1000),
++                    ..Default::default()
++                };
++                let directory = super::super::Directory::open(dir.path(), policy)?;
++                let shared = &directory.shared;
++                let board =
++                    RuleSpace::install_seeded(&directory, &peer, 9, PROBE_BOARD, |_| {}).await?;
++                let mut watchers = vec![];
++                let mut readers = vec![];
++                for n in 0..count {
++                    let space =
++                        RuleSpace::install_seeded(&directory, &peer, 20 + n, &code, |_| {}).await?;
++                    let mut turn = shared.turn(space.id).await.unwrap();
++                    call(shared, &mut turn, &space, (1, &peer), "connect", Some(&board))?;
++                    if !page.is_empty() {
++                        let (lease, reader, mut output) = connect(&host);
++                        let mut views = space.plan.views.iter();
++                        let (view, _) = views.find(|(_, v)| v.template.is_some()).unwrap();
++                        let (instance, view) = (space.instance, view.0);
++                        subscribe_preview(
++                            shared, &mut turn, &reader, &mut output, instance, view, 1,
++                        )?;
++                        shared.finish_sources(turn.slot.live.as_mut().unwrap())?;
++                        readers.push((lease, reader, output));
++                    }
++                    drop(turn);
++                    watchers.push(space);
++                }
++                let mut frames = 0;
++                let (mut commit, mut next, mut other) = (vec![], vec![], vec![]);
++                let (mut longest, mut all) = (vec![], vec![]);
++                for n in 0..12 {
++                    let mut turn = shared.turn(board.id).await.unwrap();
++                    let start = Instant::now();
++                    call(shared, &mut turn, &board, (10 + n, &peer), "add", None)?;
++                    drop(turn);
++                    commit.push(start.elapsed());
++                    let start = Instant::now();
++                    // The spaces ask for their turns when the wave starts.
++                    tokio::time::sleep(Duration::from_millis(1)).await;
++                    let writer = |space: SpaceId| async move {
++                        let start = Instant::now();
++                        drop(shared.turn(space).await.unwrap());
++                        start.elapsed()
++                    };
++                    let watching = watchers.get(watchers.len() / 2).map_or([1; 32], |w| w.id);
++                    let watching = async {
++                        match watchers.is_empty() {
++                            true => Duration::ZERO,
++                            false => writer(watching).await,
++                        }
++                    };
++                    let (a, b) = tokio::join!(writer(board.id), watching);
++                    next.push(a);
++                    other.push(b);
++                    let mut most = a;
++                    let mut said = false;
++                    while !shared.catalog.pending_rules(None)?.is_empty() {
++                        most = most.max(writer(board.id).await);
++                        if !said && start.elapsed() > Duration::from_secs(30) {
++                            said = true;
++                            let waves = shared.waves.lock().unwrap();
++                            println!(
++                                "STUCK {case} {count} act {n}: epoch {}, {} reserved spaces, {} owned, {} stalled",
++                                waves.epoch,
++                                waves.reserved.len(),
++                                waves.owned.len(),
++                                waves.stalled.len(),
++                            );
++                            for item in shared.catalog.pending_rules(None)? {
++                                println!(
++                                    "STUCK rule {} of space {:02x?} for position {}, depth {}, owned {}, stalled {}, space reserved {}, generation {}",
++                                    item.id,
++                                    &item.consumer[..3],
++                                    item.cut.position,
++                                    item.depth,
++                                    waves.owned.contains(&item.id),
++                                    waves.stalled.contains_key(&item.id),
++                                    waves.reserved.contains_key(&item.consumer),
++                                    item.cut.generation,
++                                );
++                            }
++                        }
++                        tokio::time::sleep(Duration::from_millis(1)).await;
++                    }
++                    longest.push(most);
++                    all.push(start.elapsed());
++                    for (_, _, output) in &mut readers {
++                        while output.try_recv().is_ok() {
++                            frames += 1;
++                        }
++                    }
++                }
++                let sent: Vec<_> = watchers
++                    .iter()
++                    .map(|w| {
++                        let key = w.key(w.plan.rules.keys().next().unwrap().0);
++                        let file = super::super::sharded_path(&dir.path().join("data"), w.id);
++                        let file = file.join("space.sqlite");
++                        let rows = commonfabric_core_store::binding::ParkedRead::open(file).unwrap();
++                        rows.snapshot().scan_relation(key).unwrap().len()
++                    })
++                    .collect();
++                // The first act also loads the spaces, so it does not count.
++                let line = |times: &[Duration]| {
++                    let ms = times[1..].iter().map(|t| format!("{:.2}", t.as_secs_f64() * 1000.0));
++                    ms.collect::<Vec<_>>().join(" ")
++                };
++                println!(
++                    "PROBE {case} {count} | commit {} | next {} | longest {} | watching {} | all {} | sent {:?} frames {frames}",
++                    line(&commit),
++                    line(&next),
++                    line(&longest),
++                    line(&other),
++                    line(&all),
++                    sent.iter().min().zip(sent.iter().max()),
++                );
++            }
++        }
++        Ok(())
++    }
++
+     type CompiledRules = (
+         commonfabric_core_compiler::CompileRequest,
+         Box<commonfabric_core_compiler::CompiledPlan>,
