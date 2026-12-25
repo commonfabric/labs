@@ -634,6 +634,16 @@ impl Worker {
         panic!("the worker never reported {text:?}, only {said:#?}");
     }
 
+    /// The plan of the queue's instance. A `replaced` one changes once it was
+    /// described.
+    fn plan(&self) -> PlanHash {
+        if self.replaced && self.described {
+            PlanHash([5; 32])
+        } else {
+            PLAN
+        }
+    }
+
     fn next(&mut self) -> ClientMessage {
         loop {
             let bytes = self.ws.read().unwrap().into_data();
@@ -645,11 +655,7 @@ impl Worker {
                     result: Resolved::Found {
                         kind: resolve::Kind::Instance {
                             lineage: LineageId(INSTANCE),
-                            plan: if self.replaced && self.described {
-                                PlanHash([5; 32])
-                            } else {
-                                PLAN
-                            },
+                            plan: self.plan(),
                         },
                         space: key(1).did().digest(),
                         entity: if r.address.ends_with("/~space") {
@@ -663,13 +669,14 @@ impl Worker {
                 .encode()
                 .unwrap()
             } else if let Some(d) = Describe::decode(&bytes) {
+                let plan = self.plan();
                 self.described |= d.instance == INSTANCE;
                 let description = Described {
                     origins: None,
                     seq,
                     request_id: d.request_id,
                     lineage: LineageId(INSTANCE),
-                    plan_hash: PLAN,
+                    plan_hash: plan,
                     system: false,
                     exports: exports(),
                     existence: Some(ObservationLabel {
