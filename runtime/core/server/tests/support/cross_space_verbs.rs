@@ -1663,26 +1663,19 @@ async fn a_called_verb_gets_the_index_of_its_search() {
     }
     let marked = spaces.direct("mark", vec![]).await;
     assert_eq!(refused(&marked), None, "{marked:?}");
-    spaces
-        .restart(|spaces| {
-            let sites: Vec<u32> = {
-                let db = spaces.database(spaces.board);
-                let mut sites = db.prepare("SELECT idx FROM directory_text_sites").unwrap();
-                let sites = sites.query_map([], |r| r.get(0)).unwrap();
-                sites.collect::<Result<_, _>>().unwrap()
-            };
-            assert!(!sites.is_empty());
-            let file = spaces.file(spaces.board);
-            let mut store = commonfabric_core_store::binding::Store::open(file).unwrap();
-            for site in sites {
-                store.clear_text_site(site).unwrap();
-            }
-        })
-        .await;
+    // Nobody has searched in the called space, so it has no index yet.
+    let ready = |spaces: &Spaces| {
+        let db = spaces.database(spaces.board);
+        let count = "SELECT COUNT(*) FROM search_formats WHERE ready=1";
+        db.query_row(count, [], |row| row.get::<_, u32>(0))
+            .unwrap_or(0)
+    };
+    assert_eq!(ready(&spaces), 0);
     for n in [1.0, 2.0] {
         let called = spaces.verb("addOne", []).await;
         assert_eq!(refused(&called), None, "{called:?}");
         spaces.count(n).await;
+        assert_eq!(ready(&spaces), 1);
     }
     spaces.stop().await;
 }
