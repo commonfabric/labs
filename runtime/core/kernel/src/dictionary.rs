@@ -131,7 +131,29 @@ pub struct LabelDictionary {
     access: DictionaryMap<(LabelId, Arc<AccessRequirements>), bool>,
     /// The labels that a computation used, while [`Self::traced`] runs it.
     #[cfg(not(target_arch = "wasm32"))]
-    trace: Option<Vec<TimedLabel>>,
+    trace: Option<Trace>,
+}
+
+/// Labels in the order of their first use.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct Trace {
+    labels: Vec<TimedLabel>,
+    /// The classes of those that have no deadline.
+    classes: DictionaryMap<LabelId, ()>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Trace {
+    fn note(&mut self, label: &TimedLabel) {
+        let known = match &label.resolved {
+            None => self.classes.insert(label.class_id, ()).is_some(),
+            Some(_) => self.labels.contains(label),
+        };
+        if !known {
+            self.labels.push(label.clone());
+        }
+    }
 }
 
 impl Default for LabelDictionary {
@@ -183,12 +205,12 @@ impl LabelDictionary {
         clearance: &Clearance,
         compute: impl FnOnce(&mut Self) -> T,
     ) -> Result<(T, TimedLabel), KernelFault> {
-        let outer = self.trace.replace(vec![]);
+        let outer = self.trace.replace(Trace::default());
         let result = compute(self);
         let used = std::mem::replace(&mut self.trace, outer).unwrap_or_default();
         let mut met = crate::Label::default();
         let mut units = vec![];
-        for label in &used {
+        for label in &used.labels {
             self.note(label);
             let label = self.resolve(label)?.clone();
             // The integrity of a label can release a clause of that label.
@@ -238,10 +260,8 @@ impl LabelDictionary {
     /// Records a label that a computation uses.
     fn note(&mut self, _label: &TimedLabel) {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(trace) = &mut self.trace
-            && !trace.contains(_label)
-        {
-            trace.push(_label.clone());
+        if let Some(trace) = &mut self.trace {
+            trace.note(_label);
         }
     }
 
