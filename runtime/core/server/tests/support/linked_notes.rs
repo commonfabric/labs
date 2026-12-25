@@ -156,9 +156,9 @@ export const Page = pattern(({shelf}:PatternState<{shelf:InstanceRef<{LIST:Item[
 "#;
     const PAGE: &str = r#"
 import {pattern,UI,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
-type Reader = InstanceRef<{shown:string}>;
-export const Page = pattern(({left,right}:PatternState<{left:Reader;right:Reader}>)=>({
-    [UI]:<div><p>{left.shown}</p><p>{right.shown}</p></div>
+type Entry = {reader:InstanceRef<{shown:string}>};
+export const Page = pattern(({entries}:PatternState<{entries:Entry[]}>)=>({
+    [UI]:<div>{entries.map(e=><p>{e.reader.shown}</p>)}</div>
 }));
 "#;
     // The counter belongs to the process.
@@ -188,11 +188,12 @@ export const Page = pattern(({left,right}:PatternState<{left:Reader;right:Reader
         readers.push(instance(&mut owner, space, &lock, n + 1, &shelf).await);
     }
     let page = pattern(&mut owner, space, PAGE, 10).await;
-    let readers = [
-        ("left", Value::Ref(readers[0].1)),
-        ("right", Value::Ref(readers[1].1)),
-    ];
-    let app = instance(&mut owner, space, &page, 11, &readers).await;
+    // The engine follows a reference in an input by itself. Those in a list are
+    // composed for each read.
+    let field = page.fields[&page.relations.active["entry#Page.entries"]].active["reader"];
+    let entry = |reader: &Space| Some(Value::Record([(field, Value::Ref(reader.1))].into()));
+    let entries = Value::Array(readers.iter().map(entry).collect());
+    let app = instance(&mut owner, space, &page, 11, &[("entries", entries)]).await;
     let (rows, composed) = open(&server, app, &page).await;
     for shown in ["first list: first apple", "second list: second pear"] {
         assert_value(&rows, text(shown));
