@@ -159,7 +159,7 @@
     },
     {
       "name": "Event",
-      "revision": 6
+      "revision": 7
     },
     {
       "name": "SentEvent",
@@ -175,7 +175,7 @@
     },
     {
       "name": "TerminalReport",
-      "revision": 2
+      "revision": 3
     },
     {
       "name": "Failure",
@@ -219,7 +219,7 @@
     },
     {
       "name": "ToolOutcome",
-      "revision": 5
+      "revision": 6
     },
     {
       "name": "Health",
