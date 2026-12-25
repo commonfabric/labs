@@ -323,9 +323,10 @@ for what.
 works when the pattern is embedded, called, or used from another space or
 server. That includes several calls in one handler, several new instances from
 one event, a call together with a write, a call from a rule, a reference or a
-file as an argument, and a verb that has effects. Embedding is a reference in the template, and the templates are
-combined. Each person sees what they may read, and the author does not have to
-know where the other instance is.
+file as an argument, and a verb that has effects. Embedding is a reference in
+the template, and the templates are combined. Each person sees what they may
+read, and the author does not have to know where the other instance is.
+
 
 An operation has one implementation. If the runtime chooses between two by a
 property of the program or the session, the two differ somewhere, and a person
