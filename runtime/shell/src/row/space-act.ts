@@ -865,6 +865,7 @@ async function driveChange(
         if ((await target.me())?.membershipId !== change.membership) {
           throw new Error("Membership changed");
         }
+        await refuseDismissed(home, [runId]);
         await leave(target, home, change.membership, event);
       } else {
         const [proof] = proofs;
@@ -905,16 +906,84 @@ async function tellLeave(send: () => Promise<unknown>) {
   }
 }
 
+/** The step of a leave that the person has dismissed, on any page. */
+const dismissal = "dismissed";
+
+/** Stops a leave that the person has dismissed on another page meanwhile. */
+async function refuseDismissed(home: PersonalDirectory, runs: string[]) {
+  for (const run of runs) {
+    if ((await home.receipts(run)).has(dismissal)) {
+      throw new Error("This leave was dismissed");
+    }
+  }
+}
+
+/** The membership that a leave gives up. */
+type Given = Pick<Leave, "did" | "membership">;
+
+/** Asks a space for the person's entry, which is absent once they have left. */
+async function askSpace(
+  connect: Connect,
+  home: PersonalDirectory,
+  did: string,
+) {
+  const { driver } = await connect(did);
+  const space = await driver.resolve(`cf://${location.host}/${did}/~space`);
+  if (space.kind !== "found" && space.kind !== "notFound") {
+    throw new Error("Space unavailable");
+  }
+  const instance = space.kind === "found" ? space.entity : "";
+  const target = membershipTarget(
+    driver,
+    home.principal,
+    location.host,
+    did,
+    instance,
+  );
+  return { instance, target, entry: instance ? await target.me() : undefined };
+}
+
 /** Returns every interrupted action that gives up this same membership. */
-async function sameLeaves(home: PersonalDirectory, change: Leave) {
+async function sameLeaves(home: PersonalDirectory, change: Given) {
   const acts = [];
   for (const { runId, proposal } of await home.pendingSpaceActs()) {
     const leave = storedProposal(proposal);
     if (isLeave(leave) && leaveKey(leave) === leaveKey(change)) {
-      acts.push({ leave, run: await spaceRun(home, runId) });
+      acts.push({ leave, runId, run: await spaceRun(home, runId) });
     }
   }
   return acts;
+}
+
+const isDismissed = (acts: Awaited<ReturnType<typeof sameLeaves>>) =>
+  acts.some(({ run }) => run.receipts.has(dismissal));
+
+/**
+ * Ends a leave that the person dismisses. An action of a control records this
+ * first, so that no page carries the leave out while this one goes on, and the
+ * next page finishes the dismissal if this one goes away.
+ */
+async function dismissLeave(
+  connect: Connect,
+  home: PersonalDirectory,
+  given: Given,
+) {
+  const { did, membership: membershipId } = given;
+  const acts = await sameLeaves(home, given);
+  for (const { run } of acts) {
+    await run.once(dismissal, () => Promise.resolve());
+  }
+  const [begun] = await leaveRuns(home, { did, membershipId });
+  let instance = begun?.instance ?? "";
+  let entry: Parameters<typeof endLeave>[2] = { membershipId };
+  try {
+    // The space can have carried the leave out before the page heard of it.
+    ({ instance, entry } = await askSpace(connect, home, did));
+  } catch {
+    // Without an answer the person counts as a member.
+  }
+  await endLeave(home, { did, membershipId, instance }, entry);
+  for (const { run } of acts) await run.complete();
 }
 
 /**
@@ -930,21 +999,13 @@ async function finishLeave(
   pressed: boolean,
 ): Promise<{ rest: Promise<void> } | undefined> {
   const { did, membership } = change;
-  const { driver } = await connect(did);
-  const space = await driver.resolve(`cf://${location.host}/${did}/~space`);
-  if (space.kind !== "found" && space.kind !== "notFound") {
-    throw new Error("Space unavailable");
-  }
-  const instance = space.kind === "found" ? space.entity : "";
-  const target = membershipTarget(
-    driver,
-    home.principal,
-    location.host,
-    did,
-    instance,
-  );
-  const leaving = { did, instance, membershipId: membership };
   const acts = await sameLeaves(home, change);
+  if (!pressed && isDismissed(acts)) {
+    return { rest: dismissLeave(connect, home, change) };
+  }
+  const space = await askSpace(connect, home, did);
+  const { instance, target } = space;
+  const leaving = { did, instance, membershipId: membership };
   const first = acts.find(({ run }) => run.receipts.has("callback")) ?? acts[0];
   const inside = !!first && localSpace(first.leave.origin.address) === did;
   /** Tells the control that began the leave, once for all its attempts. */
@@ -955,7 +1016,7 @@ async function finishLeave(
         async (event) => await (await callback(connect, first.leave))(event),
       )
     );
-  let entry = instance ? await target.me() : undefined;
+  let { entry } = space;
   // A later membership is not the one that the person gave up.
   if (entry?.membershipId === membership) {
     const [run] = await leaveRuns(home, leaving);
@@ -967,14 +1028,16 @@ async function finishLeave(
     let event = run ? stepId(run, "leave") : first?.run.id("leave");
     for (let again = pressed; entry?.membershipId === membership;) {
       if (!event) throw new Error("Leave unconfirmed");
+      await refuseDismissed(home, acts.map(({ runId }) => runId));
       const outcome = await target.send(spaceVerbs.leave, fields(), event);
       entry = await target.me();
       if (entry?.membershipId !== membership) break;
       // The space keeps a refusal under its event, and may admit another now.
-      const next = again && outcome.kind === "refused"
-        ? await beginLeave(home, leaving)
-        : undefined;
-      if (!next) throw new Error("Leave unconfirmed (" + outcome.kind + ")");
+      if (!again || outcome.kind !== "refused") {
+        throw new Error("Leave unconfirmed (" + outcome.kind + ")");
+      }
+      const next = await beginLeave(home, leaving) ??
+        { id: crypto.getRandomValues(new Uint8Array(32)).toHex() };
       event = stepId(next, "leave");
       again = false;
     }
@@ -1016,8 +1079,7 @@ function isLeave(change?: Room | Change): change is Leave {
 }
 
 /** Names the membership that a Leave or a run of Home gives up. */
-const leaveKey = ({ did, membership }: Pick<Leave, "did" | "membership">) =>
-  did + " " + membership;
+const leaveKey = ({ did, membership }: Given) => did + " " + membership;
 
 const interrupted = {
   create: "Creating a space",
@@ -1066,6 +1128,9 @@ async function showLeave(
   } catch {
     // The person can try again or dismiss it.
   }
+  // Another page can have finished or dismissed it in the meantime.
+  const open = await sameLeaves(home, change);
+  if (!open.length || isDismissed(open)) return;
   showNotice(
     parent,
     `${interrupted.leave} was interrupted · ${change.did}`,
@@ -1073,18 +1138,7 @@ async function showLeave(
     async () => {
       await (await finishLeave(connect, home, change, true))?.rest;
     },
-    async () => {
-      const { did, membership: membershipId, origin } = change;
-      const [run] = await leaveRuns(home, { did, membershipId });
-      await endLeave(
-        home,
-        { did, membershipId, instance: run?.instance ?? origin.instance },
-        { membershipId },
-      );
-      for (const { run } of await sameLeaves(home, change)) {
-        await run.complete();
-      }
-    },
+    () => dismissLeave(connect, home, change),
   );
 }
 
@@ -1140,8 +1194,11 @@ export async function resumeInterrupted(
     }
     const key = leaveKey(change);
     if (known.has(key)) continue;
-    // A page without notices resumes Home's own run below.
-    if (!showActs) continue;
+    if (!showActs) {
+      // Home's own run goes on below, unless the person has dismissed it.
+      if (isDismissed(await sameLeaves(home, change))) known.add(key);
+      continue;
+    }
     known.add(key);
     const answered = Promise.withResolvers<void>();
     shown.push(
@@ -1175,7 +1232,8 @@ export async function resumeInterrupted(
       if (key) {
         known.add(key);
         action(line, "Dismiss", async () => {
-          await endLeave(home, run, { membershipId: run.membershipId });
+          const { did, membershipId: membership } = run;
+          await dismissLeave(connect, home, { did, membership });
           line.remove();
         });
       }

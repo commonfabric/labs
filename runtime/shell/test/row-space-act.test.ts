@@ -60,6 +60,10 @@ function interruptedLeave() {
     hasVerb: false,
     /** The step of Home at which the page goes away. */
     stopsAt: "",
+    /** Whether the page goes away before the answer to a leave arrives. */
+    losesAnswer: false,
+    /** Runs while the verb that a control names for its result is at work. */
+    onTold: undefined as (() => Promise<unknown>) | undefined,
     spaces: [
       { did, name: "Orders", membershipId: membership, role: "writer" },
     ],
@@ -118,8 +122,9 @@ function interruptedLeave() {
       }],
     }),
     event: (handler: number, _args: unknown, id: string) => ({ handler, id }),
-    invoke({ handler, id }: { handler: number; id: string }) {
-      return once(id, () => {
+    async invoke({ handler, id }: { handler: number; id: string }) {
+      if (handler === told) await state.onTold?.();
+      return await once(id, () => {
         if (handler === told) {
           state.log.push(state.entry ? "told as a member" : "told too late");
           return committed;
@@ -128,6 +133,7 @@ function interruptedLeave() {
         if (state.refuses) return { kind: "refused" };
         state.log.push("left");
         state.entry = undefined;
+        if (state.losesAnswer) state.reachable = false;
         return committed;
       });
     },
@@ -192,14 +198,16 @@ function interruptedLeave() {
     leave: (_did: string, _instance: string, id: string, event?: string) =>
       begin("leave", id, event),
     join: () => begin("join", state.spaces[0]?.membershipId ?? ""),
-    remove: (run: Runs[number], id: string) =>
-      once(id, () => {
+    remove: (run: Runs[number], id: string) => {
+      stop("remove");
+      return once(id, () => {
         state.spaces = state.spaces.filter((space) =>
           space.membershipId !== run.membershipId
         );
         end(run);
         return committed;
-      }),
+      });
+    },
     record: (
       run: Runs[number],
       { membershipId, role }: { membershipId: string; role: string },
@@ -288,8 +296,12 @@ function interruptedLeave() {
       return messages.children.map((notice) => notice.textContent);
     },
 
+    /** The page that was opened last. */
+    page: () => messages,
+
     /** Presses a button of the only notice, and returns how many remain. */
-    async press(label: string) {
+    async press(label: string, page = messages) {
+      const messages = page;
       expect(messages.children).toHaveLength(1);
       const { children } = messages.children[0]!;
       const button = children.findIndex((c) => c.textContent === label);
@@ -428,8 +440,7 @@ describe("resumeInterrupted()", () => {
 
       state.stopsAt = "";
       state.reachable = true;
-      expect(await page.open()).toEqual([notice]);
-      await page.press("Dismiss");
+      expect(await page.open()).toEqual([]);
       expect(state.log).toEqual([]);
       expect(state).toMatchObject({
         entry: membership,
@@ -461,6 +472,75 @@ describe("resumeInterrupted()", () => {
       });
     });
   }
+
+  it("does not carry out a leave that another page dismisses meanwhile", async () => {
+    using page = interruptedLeave();
+    const { state } = page;
+    await page.begin();
+    state.reachable = false;
+    expect(await page.open()).toEqual([notice]);
+    const other = page.page();
+
+    state.reachable = true;
+    state.hasVerb = true;
+    state.onTold = () => page.press("Dismiss", other);
+    expect(await page.open()).toEqual([]);
+
+    expect(state.log).toEqual(["told as a member"]);
+    expect(state).toMatchObject({ spaces: listed, runs: [], acts: [] });
+  });
+
+  for (const controlled of [true, false]) {
+    it(`lists no space that the person has left before they dismiss ${controlled ? "the action" : "the run of Home"}`, async () => {
+      using page = interruptedLeave();
+      const { state } = page;
+      if (!controlled) state.acts = [];
+      await page.begin();
+      state.losesAnswer = true;
+      expect(await page.open()).toHaveLength(1);
+      expect(state.log).toEqual(["left"]);
+
+      state.reachable = true;
+      expect(await page.press("Dismiss")).toBe(0);
+
+      expect(state).toMatchObject({ spaces: [], runs: [], acts: [] });
+    });
+  }
+
+  for (const showActs of [true, false]) {
+    it(`never leaves after a dismissal that stopped before Home ended the run, in a page that shows ${showActs ? "" : "no "}actions`, async () => {
+      using page = interruptedLeave();
+      const { state } = page;
+      await page.begin();
+      await page.begin("second attempt");
+      state.reachable = false;
+      await page.open();
+      state.stopsAt = "remove";
+      await expect(page.press("Dismiss")).rejects.toThrow();
+
+      state.stopsAt = "";
+      state.reachable = true;
+      expect(await page.open(showActs)).toEqual([]);
+      expect(state.log).toEqual([]);
+      expect(await page.open()).toEqual([]);
+      expect(state.log).toEqual([]);
+      expect(state).toMatchObject({ spaces: listed, runs: [], acts: [] });
+    });
+  }
+
+  it("finishes a refused Leave of a space that Home does not list", async () => {
+    using page = interruptedLeave();
+    const { state } = page;
+    state.spaces = [];
+    state.refuses = true;
+    expect(await page.open()).toEqual([notice]);
+    await expect(page.press("Finish leaving")).rejects.toThrow();
+
+    state.refuses = false;
+    await page.press("Finish leaving");
+    expect(state.log).toEqual(["left"]);
+    expect(state.acts).toEqual([]);
+  });
 
   it("finishes a Leave that the space refused before", async () => {
     using page = interruptedLeave();
