@@ -151,7 +151,7 @@ async fn a_followed_plan_is_replaced_and_comes_back_after_a_restore() {
         let applied = host.client.apply(&address, id, apply, [n + 2; 32]);
         committed(applied.await.unwrap());
         let verb = at(&address, Entity::SpaceInstance, vec!["instantiate".into()]);
-        let args = json!({"lineage": lineage, "bindings": {}, "root": false, "initial": "5b5d"});
+        let args = json!({"lineage": lineage, "bindings": {}, "root": false});
         let (verb, event) = (verb.unwrap(), [n + 3; 32]);
         let mut confirm = |_: &Value| Ok(false);
         let made = host.client.call(&verb, args, event, &mut confirm);
