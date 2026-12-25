@@ -1791,10 +1791,11 @@ describe("D52 session-bound interactions", () => {
     expect(verify(event, binding, publicKey, space)).toBe(true);
     const delivery = {
       expected: review,
-      renderedAtMs: 10n,
-      validityMs: binding.welcome.renderValidityMs,
+      renderedAtMs: 5n,
+      validUntilMs: 10n + binding.welcome.renderValidityMs,
       actsFor: false,
     };
+    expect(checkDelivery(delivery, review, 4n, current)).toBe("invalid");
     expect(checkDelivery(delivery, review, 110n, current)).toBe("valid");
     expect(checkDelivery(delivery, review, 111n, current)).toBe("stale-render");
     expect(checkDelivery(delivery, { ...review, renderSeq: 6n }, 110n, current))
