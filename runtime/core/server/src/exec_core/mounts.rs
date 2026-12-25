@@ -190,6 +190,10 @@ impl SharedParts {
 
 struct SharedPart {
     found: Found,
+    /// The contexts that also have instances which `found` lacks, by those
+    /// instances. Each row copies its context, so no context has the instances of
+    /// other rows.
+    with_instances: BTreeMap<Handles, Found>,
     /// The parts of this part.
     parts: SharedParts,
 }
@@ -540,6 +544,7 @@ fn mount(
                             ..Default::default()
                         },
                         found,
+                        with_instances: BTreeMap::new(),
                     };
                     let kept = contexts.get();
                     if !matches!(part.found, Found::Context(_)) {
@@ -568,35 +573,40 @@ fn mount(
             let Some(instances) = instances else {
                 return Some(());
             };
-            let mut once = None;
-            if !instances.is_empty() {
-                let kept = matches!(part.found, Found::Context(_));
-                let mut world = match &part.found {
-                    Found::Context(context) => World::clone(context),
-                    Found::Nothing | Found::Failed => {
-                        let mut world = captured_world(eval.world, &Default::default());
-                        own.enter(&mut world);
-                        world
+            let once;
+            let found = if instances.is_empty() {
+                &part.found
+            } else {
+                match part.with_instances.entry(instances) {
+                    Entry::Occupied(entry) => &*entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        let mut world = match &part.found {
+                            Found::Context(context) => World::clone(context),
+                            Found::Nothing | Found::Failed => {
+                                let mut world = captured_world(eval.world, &Default::default());
+                                own.enter(&mut world);
+                                world
+                            }
+                        };
+                        let (open, trail) = (BTreeSet::new(), trail.aside());
+                        let wanted = entry.key();
+                        let read =
+                            source.look_up(&child, &open, wanted, eval, &mut world, labels, &trail);
+                        if read.is_none() {
+                            return Some(());
+                        }
+                        let found = Found::Context(world.into());
+                        let contexts = &part.parts.contexts;
+                        if contexts.get() < SharedParts::MAX_CONTEXTS {
+                            contexts.set(contexts.get() + 1);
+                            &*entry.insert(found)
+                        } else {
+                            once = found;
+                            &once
+                        }
                     }
-                };
-                let (open, trail) = (BTreeSet::new(), trail.aside());
-                let read =
-                    source.look_up(&child, &open, &instances, eval, &mut world, labels, &trail);
-                if read.is_none() {
-                    return Some(());
                 }
-                let found = Found::Context(world.into());
-                let contexts = &part.parts.contexts;
-                if kept {
-                    part.found = found;
-                } else if contexts.get() < SharedParts::MAX_CONTEXTS {
-                    contexts.set(contexts.get() + 1);
-                    part.found = found;
-                } else {
-                    once = Some(found);
-                }
-            }
-            let found = once.as_ref().unwrap_or(&part.found);
+            };
             looks_up = !matches!(found, Found::Nothing);
             let captured = (values, relations);
             let world = application(eval, (found, own), &child, row.id, captured, labels);
