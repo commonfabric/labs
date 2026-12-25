@@ -53,6 +53,36 @@ describe("fileReaders()", () => {
     }
   });
 
+  it("finds a file named after other text that holds quotes", async () => {
+    const file = "runtime/client/vectors/frames.json";
+    const read = 'Deno.readTextFile("../vectors/frames.json")';
+    for (
+      const before of [
+        "/** Uses `frames()` and `more here. */",
+        "const a = `x/${b ? `y` : 'z'}`;",
+        "say(\"one\\n\", 'two\\'');",
+        "const quote = /[`\"']/;",
+      ]
+    ) {
+      expect(await names(`${before}\n${read}`, file)).toBe(true);
+    }
+    expect(await names(`// ${read}\n/* ${read} */`, file)).toBe(false);
+  });
+
+  it("finds a file named in parts, after a directory that is no literal", async () => {
+    const file = "runtime/client/vectors/frames.json";
+    for (
+      const source of [
+        "`${ROOT}/runtime/client/vectors/frames.json`",
+        "`${import.meta.dirname}/../vectors/frames.json`",
+        'ROOT + "/runtime/client/vectors/frames.json"',
+        'path.join(import.meta.dirname!, "..", "..", "client/vectors/frames.json")',
+      ]
+    ) {
+      expect(await names(source, file)).toBe(true);
+    }
+  });
+
   it("finds every file below a directory that is named", async () => {
     const file = "runtime/client/vectors/deep/frames.json";
     expect(
@@ -65,6 +95,16 @@ describe("fileReaders()", () => {
       .toBe(true);
     expect(await names("new URL(`../vectors/${name}`, import.meta.url)", file))
       .toBe(true);
+  });
+
+  it("finds no file below a directory that a module not for tests names", async () => {
+    const file = "runtime/client/vectors/frames.json";
+    const module = "runtime/client/src/list.ts";
+    expect(await names('new URL("../vectors/", import.meta.url)', file, module))
+      .toBe(false);
+    expect(
+      await names('path.join("..", "vectors", "frames.json")', file, module),
+    ).toBe(true);
   });
 
   it("finds nothing below a directory that is too wide to say what is read", async () => {

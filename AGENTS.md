@@ -209,8 +209,9 @@ Before committing, squashing, or otherwise getting a branch ready to be reviewed
 or landed: Execute repo-wide `deno fmt --check`, `deno lint` and
 `deno task check`, and run all relevant tests. A pull request's continuous
 integration runs only part of the suite. `deno task test-gap` runs, within a
-ten-minute budget, the tests the change reaches through its imports or its Rust
-crates that the pull request will not run; prefer it to choosing tests by hand
+ten-minute budget, the tests the change reaches through its imports, its data
+files or its Rust crates that the pull request will not run; prefer it to
+choosing tests by hand
 (`docs/development/TESTING.md`, "Running what a pull request leaves out"). Its
 last line says how many of them it did not run. The type check is its own step:
 a package's `test` task runs its tests, and whatever those happen to type-check
