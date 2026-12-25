@@ -11,9 +11,11 @@ use commonfabric_core_kernel::TimedLabel;
 
 const ACTOR: &str = "alice";
 
-const SOURCE: &str = r#"import {handler, pattern, type Confidential, type CurrentPrincipal,
+const SOURCE: &str = r#"import {handler, pattern, type AnyOf, type Confidential, type CurrentPrincipal,
   type Default, type PatternState, type PerUser, type Text} from "@commonfabric/pattern-language";
 type Own = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal}];
+type Pair = readonly [AnyOf<readonly [Own[0],
+  {type: "https://commonfabric.org/cfc/atom/User"; subject: "alice"}]>];
 type Team = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: "team"}];
 interface Entry { size: number; done: Default<boolean, false>; hint?: Confidential<number, Own> }
 type State = {
@@ -23,6 +25,7 @@ type State = {
   team: Confidential<number, Team>;
   mine: PerUser<Confidential<number, Own>>;
   list: Confidential<Default<Entry[], []>, Own>;
+  pair: Confidential<Default<Entry[], []>, Pair>;
   shared: Default<Entry[], []>;
 };
 const run = handler<{value: number}, State>(({value}, s) => { BODY });
@@ -65,7 +68,7 @@ fn run(body: &str, earlier: Label) -> Option<Stored> {
     run_with_rows(body, earlier, None)
 }
 
-/// Runs `body` where `list` and `shared` each hold a row with the label `row`.
+/// Runs `body` where each list holds a row with the label `row`.
 fn run_with_rows(body: &str, earlier: Label, row: Option<Label>) -> Option<Stored> {
     let compiled = compile_pattern(&SOURCE.replace("BODY", body));
     let plan = decode_executable(&compiled.plan_bytes).unwrap();
@@ -281,7 +284,8 @@ fn a_later_write_into_a_row_keeps_the_readers_of_the_row() {
         let stored = run_with_rows(body, Label::default(), Some(row.clone()));
         stored.map(|stored| stored.fields)
     };
-    let body = "for (const item of s.list) { item.size = value; item.hint = value; }";
+    // Bob added the row, and Alice may read it as the second reader.
+    let body = "for (const item of s.pair) { item.size = value; item.hint = value; }";
     let fields = write(body, &both).unwrap();
     assert_eq!(fields["size"], both.confidentiality);
     let mut hint = fields["hint"].clone();
@@ -290,9 +294,13 @@ fn a_later_write_into_a_row_keeps_the_readers_of_the_row() {
     expected.sort();
     assert_eq!(hint, expected);
 
-    // A row that was stored before rows kept readers names nobody.
-    let fields = write(body, &Label::default()).unwrap();
-    assert_eq!(fields["size"], only(ACTOR));
+    // A row that was stored before rows kept readers names nobody, or people
+    // who come from the data that it was made from.
+    let body = "for (const item of s.list) { item.size = value; item.hint = value; }";
+    for row in [Label::default(), both.clone()] {
+        let fields = write(body, &row).unwrap();
+        assert_eq!(fields["size"], only(ACTOR));
+    }
     // Whoever may not know the row cannot write into it.
     assert_eq!(write(body, &user("bob")), None);
 

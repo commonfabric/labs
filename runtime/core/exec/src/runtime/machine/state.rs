@@ -7,8 +7,10 @@ use commonfabric_core_ir::{
     plan::*,
 };
 use commonfabric_core_kernel::{
-    FactoredLabel, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, TimedLabel,
-    decisions::authorize_write, integrity_satisfies_floor, ref_writes::Writer,
+    Atom, FactoredLabel, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, TimedLabel,
+    decisions::{authorize_write, is_more_restrictive_cnf},
+    integrity_satisfies_floor,
+    ref_writes::Writer,
 };
 use commonfabric_core_store::schema::projection::{Creation, Place};
 
@@ -1268,7 +1270,7 @@ impl Machine<'_, '_, '_> {
     /// (LABEL-130). Admission comes first, so they do not limit the event's
     /// other writes. A value in a `row` that is there already gets the readers
     /// that the row got when it was added. A row from before its place kept
-    /// readers names nobody, so the value gets those of its writer.
+    /// readers has none of them, so the value gets those of its writer.
     // RULING-PENDING(LABEL-130)
     // SPEC-PENDING https://github.com/commonfabric/specs/pull/173
     fn keep_readers(
@@ -1282,10 +1284,8 @@ impl Machine<'_, '_, '_> {
             return Ok(());
         }
         let mut owned = None;
-        if let Some(row) = row.filter(|_| self.plan.keeps_readers(relation, None))
-            && !Self::resolve(self.labels, row)?
-                .confidentiality()
-                .is_empty()
+        if let Some(row) = row
+            && self.row_keeps_readers(relation, row)?
         {
             *label = self.labels.declare(label, row)?;
             owned = field;
@@ -1298,14 +1298,41 @@ impl Machine<'_, '_, '_> {
             Some(field) => self.plan.field_readers(relation, field, writer),
             None => self.plan.stored_readers(relation, field, writer),
         };
-        let confidentiality = crate::cfc::resolve_readers(&readers, "", &PlanTable::new())
-            .map_err(|_| Failure::policy_unavailable())?;
         let readers = self.labels.intern(Label {
-            confidentiality,
+            confidentiality: Self::bound_readers(&readers)?,
             ..Default::default()
         })?;
         *label = self.labels.declare(label, &readers)?;
         Ok(())
+    }
+
+    /// Whether the label of a row that is there already holds what its
+    /// collection declares, for one of the people whom the label names. The
+    /// label of an older row can also name people, but only because of the
+    /// data that the row was made from.
+    fn row_keeps_readers(&self, relation: RelationId, row: &TimedLabel) -> Step<bool> {
+        if !self.plan.keeps_readers(relation, None) {
+            return Ok(false);
+        }
+        let clauses = Self::resolve(self.labels, row)?.confidentiality();
+        for atom in clauses.iter().flatten() {
+            let (Atom::User(name) | Atom::DisplayableToUser(name) | Atom::Service(name)) = atom
+            else {
+                continue;
+            };
+            let declared = self
+                .plan
+                .stored_readers(relation, None, &Text::from(name.as_str()));
+            if is_more_restrictive_cnf(&Self::bound_readers(&declared)?, clauses) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn bound_readers(readers: &Confidentiality) -> Step<Vec<Vec<Atom>>> {
+        crate::cfc::resolve_readers(readers, "", &PlanTable::new())
+            .map_err(|_| Failure::policy_unavailable())
     }
 
     // Marks text that the event's sender supplied and this write copies. The

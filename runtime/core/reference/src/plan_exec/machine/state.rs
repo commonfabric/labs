@@ -820,6 +820,8 @@ impl Machine<'_, '_, '_> {
     /// (LABEL-130). Admission comes first, so they do not limit the event's
     /// other writes. A `row` that is there already keeps the readers that it
     /// got when it was added, unless it is from before its place kept readers.
+    /// Its label then does not hold what the collection declares, whoever is
+    /// taken as the person who added it.
     fn keep_readers(
         &mut self,
         relation: RelationId,
@@ -831,11 +833,27 @@ impl Machine<'_, '_, '_> {
             return Ok(label);
         }
         let mut owned = None;
-        if let Some(row) = row.filter(|_| self.plan.keeps_readers(relation, None))
-            && !self.labels.resolve(row)?.confidentiality().is_empty()
-        {
-            label = self.labels.declare(&label, row)?;
-            owned = field;
+        if let Some(row) = row.filter(|_| self.plan.keeps_readers(relation, None)) {
+            let clauses = self.labels.resolve(row)?.confidentiality().to_vec();
+            let names = clauses.iter().flatten().filter_map(|atom| match atom {
+                Atom::User(name) | Atom::Service(name) | Atom::DisplayableToUser(name) => {
+                    Some(Text::from(name.as_str()))
+                }
+                _ => None,
+            });
+            for name in names {
+                let declared = self.plan.stored_readers(relation, None, &name);
+                let declared = Self::bound_readers(&declared)?;
+                let holds = declared.iter().all(|clause| {
+                    let mut stored = clauses.iter();
+                    stored.any(|other| other.iter().all(|atom| clause.contains(atom)))
+                });
+                if holds {
+                    label = self.labels.declare(&label, row)?;
+                    owned = field;
+                    break;
+                }
+            }
         }
         let writer = self.person()?;
         let Value::Principal(writer) = &*writer.value else {
@@ -845,6 +863,14 @@ impl Machine<'_, '_, '_> {
             Some(field) => self.plan.field_readers(relation, field, writer),
             None => self.plan.stored_readers(relation, field, writer),
         };
+        let readers = self.labels.intern(Label {
+            confidentiality: Self::bound_readers(&readers)?,
+            ..Default::default()
+        })?;
+        Ok(self.labels.declare(&label, &readers)?)
+    }
+
+    fn bound_readers(readers: &Confidentiality) -> Step<Vec<Vec<Atom>>> {
         let mut confidentiality = vec![];
         for clause in &readers.clauses {
             let atoms = clause.alternatives.iter().map(|atom| {
@@ -862,11 +888,7 @@ impl Machine<'_, '_, '_> {
             });
             confidentiality.push(atoms.collect::<Result<Vec<_>, _>>()?);
         }
-        let readers = self.labels.intern(Label {
-            confidentiality,
-            ..Default::default()
-        })?;
-        Ok(self.labels.declare(&label, &readers)?)
+        Ok(confidentiality)
     }
 
     pub(super) fn storable(value: &Datum) -> Step<()> {
