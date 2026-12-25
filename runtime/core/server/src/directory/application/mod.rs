@@ -174,6 +174,8 @@ struct Sequencing {
     /// commits. It is the same as `append_position()` gives, so a run that
     /// loads the list writes the same rows (STORE-32).
     positions: BTreeMap<(RelationKey, [u8; 32]), u64>,
+    /// The last batch of the store for which `positions` are right.
+    positions_at: (u64, u64),
     /// The plans of recent commits that index rows by functions of them.
     checked: crate::exec_core::Checked,
     /// The plans of the instances that the space could not hold. The log
@@ -187,8 +189,6 @@ type Place = ([u8; 32], Option<u64>);
 /// What a commit does with the place of a row.
 enum RowWrite {
     Placed(Place),
-    /// Only the row's text changes.
-    Edited,
     Removed,
 }
 
@@ -210,11 +210,6 @@ impl Written {
         let gone = overlay.deletes.iter();
         self.rows.extend(gone.map(|&row| (row, RowWrite::Removed)));
     }
-
-    /// Notes a row whose text a commit edits. The row keeps its position.
-    fn edit(&mut self, row: RowKey) {
-        self.rows.entry(row).or_insert(RowWrite::Edited);
-    }
 }
 
 /// The stored position of a row in its owner's list.
@@ -227,6 +222,26 @@ impl Sequencing {
     /// How many positions are kept. One takes about 100 bytes.
     const POSITIONS: usize = 4096;
 
+    /// Claims an epoch of the store unless the last claim still holds, and
+    /// forgets the positions if somebody else has written since.
+    fn claim(
+        &mut self,
+        store: &mut Store,
+        limits: commonfabric_core_store::sequencer::BatchLimits,
+    ) -> commonfabric_core_store::binding::Result<
+        &mut commonfabric_core_store::sequencer::SequencerState,
+    > {
+        use commonfabric_core_store::sequencer::SequencerState;
+        let state = match self.state.take() {
+            Some(state) if state.holds(store)? => state,
+            _ => SequencerState::open(store, limits)?,
+        };
+        if state.last_batch() != self.positions_at {
+            self.positions.clear();
+        }
+        Ok(self.state.insert(state))
+    }
+
     /// Keeps the positions that `append_position()` would still give after a
     /// commit. `changed` are the rows that it changed, and `appended` the
     /// positions after the rows that it appended.
@@ -236,6 +251,9 @@ impl Sequencing {
         written: &Written,
         appended: &[((RelationKey, [u8; 32]), u64)],
     ) {
+        if let Some(state) = &self.state {
+            self.positions_at = state.last_batch();
+        }
         let mut unknown = std::collections::BTreeSet::new();
         for row in changed {
             match written.rows.get(row) {
@@ -251,9 +269,9 @@ impl Sequencing {
                         }
                     }
                 }
-                Some(RowWrite::Edited) => {}
                 Some(RowWrite::Removed) if written.left.contains_key(row) => {}
-                // The commit changed more rows than the event wrote.
+                // The commit changed a row that the event did not write, or
+                // one whose former place is not known.
                 _ => {
                     unknown.insert(row.0);
                 }
@@ -283,11 +301,11 @@ impl Sequencing {
         }
     }
 
-    /// The position an earlier commit left, if the store is as it left it.
+    /// The position that an earlier commit left, if nobody has written since.
     fn position(&self, store: &Store, relation: RelationKey, owner: [u8; 32]) -> Option<u64> {
         let position = *self.positions.get(&(relation, owner))?;
-        let held = self.state.as_ref()?.holds(store).unwrap_or(false);
-        held.then_some(position)
+        let last = commonfabric_core_store::sequencer::last_batch(store).ok()?;
+        (last == self.positions_at).then_some(position)
     }
 
     /// The time of an event that is admitted now. It counts whole seconds, and
@@ -364,9 +382,8 @@ impl Worker {
             // still owns the latest ingress block.
             if let Some(queue) = queue
                 && queue.paused().sequencing().holds(store)?
-                && state.take_newer_epoch(queue.paused().sequencing())
             {
-                self.sequencing.positions.clear();
+                state.take_newer_epoch(queue.paused().sequencing());
             }
             if !state.holds(store)? {
                 return Ok(None);
@@ -2677,9 +2694,6 @@ fn a_kept_position_is_the_first_free_one_after_the_list() {
     // An edit leaves the position, and so does a removal before the last row.
     let edit = written(&[(1, ann.1, Some(6))], &[]);
     assert_eq!(commit(edit, &[], &[]), (Some(7), Some(4)));
-    let mut text = Written::default();
-    text.edit(row(1));
-    assert_eq!(commit(text, &[], &[]), (Some(7), Some(4)));
     let middle = written(&[], &[(3, ann.1, Some(2))]);
     assert_eq!(commit(middle, &[], &[]), (Some(7), Some(4)));
     // A row that moves after the others takes the last place.
@@ -2694,7 +2708,7 @@ fn a_kept_position_is_the_first_free_one_after_the_list() {
     );
     let first = written(&[(1, ann.1, Some(6)), (2, ben.1, Some(3))], &[]);
     assert_eq!(commit(first, &[], &both), (Some(7), Some(4)));
-    // A new row in the place of the last one keeps the position.
+    // A new row in the event that removes the last one is the last row then.
     let swap = written(&[(4, ben.1, Some(4))], &[(2, ben.1, Some(3))]);
     assert_eq!(commit(swap, &[], &[]), (Some(7), Some(5)));
     // A commit in another list changes neither.

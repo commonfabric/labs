@@ -4,7 +4,7 @@ use super::*;
 use commonfabric_core_store::{binding::Store, schema::Value as Stored};
 
 const LIST: &str = r#"
-import {pattern,handler,type PatternState,type Default,type Principal} from '@commonfabric/pattern-language';
+import {pattern,handler,UI,type PatternState,type Default,type Principal} from '@commonfabric/pattern-language';
 type Item = {title:string; marks:number};
 type State = {owner:Principal; next:Default<number,0>; items:Default<Item[],[]>};
 const add = handler<{},State>((_,s)=>{
@@ -28,6 +28,7 @@ const turn = handler<{},State>((_,s)=>{
 });
 export const List = pattern((s:PatternState<State>)=>({
   items:s.items.map((row)=>row.title), add:add(s), mark:mark(s), drop:drop(s), turn:turn(s),
+  [UI]:<main>{s.next}{s.items.map((row)=><p>{row.title}</p>)}</main>,
 }));
 "#;
 
@@ -87,7 +88,7 @@ async fn an_added_row_comes_last_after_changes_removals_and_restarts() {
     let target = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
     let app = Inbox::install_source(&mut owner, target, LIST).await;
     let (mut n, mut next) = (20, 0);
-    let mut expected: Vec<String> = vec![];
+    let mut expected: Vec<(u64, String)> = vec![];
     let mut item = || {
         next += 1;
         format!("item {}", next - 1)
@@ -104,7 +105,16 @@ async fn an_added_row_comes_last_after_changes_removals_and_restarts() {
             })
             .collect()
     };
-    for round in 0..3 {
+    let after = |rows: &[(u64, String)]| rows.last().map_or(0, |row| row.0 + 1);
+    for round in 0..4 {
+        // A page that is open takes part in the commits of its space.
+        let mut page = None;
+        if round % 2 == 1 {
+            let browser = socket::authenticate_url(format!("ws://{}/ws", server.1), 1).await;
+            let (space, instance) = (app.app.0.to_vec(), app.app.1.to_vec());
+            let view = app.export("[UI]");
+            page = Some(socket::subscription(browser, space, instance, false, view).await);
+        }
         // The server can write the line of an event after its answer, but
         // before it answers the next request to the space.
         rows(&mut owner, app.app, app.export("items"), None).await;
@@ -117,24 +127,32 @@ async fn an_added_row_comes_last_after_changes_removals_and_restarts() {
             let sent = invoke(&mut owner, app.call(n, verb)).await;
             assert_eq!(result(&sent), &Value::Unit, "{verb}");
             match verb {
-                "add" => expected.push(item()),
+                "add" => expected.push((after(&expected), item())),
                 "drop" => drop(expected.pop()),
                 "turn" => {
                     let last = expected.len().checked_sub(1);
-                    expected.push(item());
+                    expected.push((after(&expected), item()));
+                    expected.push((after(&expected), item()));
                     last.map(|last| expected.remove(last));
-                    expected.push(item());
                 }
                 _ => {}
             }
         }
         rows(&mut owner, app.app, app.export("items"), None).await;
-        let [_, _, _, after, again, ..] = events(&log)[before..] else {
+        let text = fs::read_to_string(&log).unwrap();
+        for line in text
+            .lines()
+            .filter(|l| l.contains("\"event\""))
+            .skip(before)
+        {
+            println!("ROUND {round} {line}");
+        }
+        let [_, _, _, changed, again, ..] = events(&log)[before..] else {
             panic!("missing lines")
         };
         // The check of every narrowed read also loads the list, which grows.
         if std::env::var_os("CF_CHECK_LOADS").is_none() {
-            assert_eq!(after, again, "round {round}");
+            assert_eq!(changed, again, "round {round}");
         }
 
         // Two sessions add at the same time.
@@ -145,20 +163,21 @@ async fn an_added_row_comes_last_after_changes_removals_and_restarts() {
             invoke(&mut other, app.call(n, "add")),
         );
         assert_eq!((result(&one), result(&two)), (&Value::Unit, &Value::Unit));
-        expected.extend([item(), item()]);
+        for _ in 0..2 {
+            expected.push((after(&expected), item()));
+        }
+        drop(page);
 
         // A read gives the first 20 rows.
-        let first = &expected[..expected.len().min(20)];
+        let shown_first: Vec<_> = expected.iter().take(20).map(|row| row.1.clone()).collect();
         let shown = rows(&mut owner, app.app, app.export("items"), None).await;
-        assert_eq!(titles(&shown), first);
+        assert_eq!(titles(&shown), shown_first);
         drop(server);
         let stored = stored(dir.path(), target.0);
-        assert!(stored.is_sorted_by(|a, b| a.0 < b.0), "{stored:?}");
-        let stored: Vec<_> = stored.into_iter().map(|(_, title)| title).collect();
         assert_eq!(stored, expected);
         server = Binary::launch(dir.path(), serde_json::json!({}));
         owner = server.socket(1).await;
         let shown = rows(&mut owner, app.app, app.export("items"), None).await;
-        assert_eq!(titles(&shown), first);
+        assert_eq!(titles(&shown), shown_first);
     }
 }

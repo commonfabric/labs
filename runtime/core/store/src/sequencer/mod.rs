@@ -467,6 +467,12 @@ impl SequencerState {
         &self.durable
     }
 
+    /// The generation of the store and the number of its last batch, as this
+    /// state knows them.
+    pub fn last_batch(&self) -> (u64, u64) {
+        (self.durable.generation, self.durable.batch)
+    }
+
     /// Moves the newer claim between two turns of the same space writer.
     /// Keep each turn's input limits. The next commit still checks the
     /// epoch and durable head against the store (STORE-27).
@@ -487,6 +493,12 @@ impl SequencerState {
     pub fn holds(&self, store: &Store) -> Result<bool> {
         Ok(!self.needs_reopen && commit::holds_head(store.db(), self.epoch, &self.durable)?)
     }
+}
+
+/// The generation of the store and the number of its last batch. Every commit
+/// of events raises the number, whoever writes it.
+pub fn last_batch(store: &Store) -> Result<(u64, u64)> {
+    commit::last_batch(store.db())
 }
 
 impl<'a> Sequencer<'a> {

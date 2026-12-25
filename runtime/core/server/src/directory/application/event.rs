@@ -643,18 +643,13 @@ impl Live {
         }
         let (mut store, resume) = self.core.pause_rows()?;
         let sequencing = &mut self.application.sequencing;
-        let state = match sequencing.state.take() {
-            Some(state) if state.holds(&store)? => state,
-            _ => {
-                sequencing.positions.clear();
-                SequencerState::open(&mut store, BatchLimits::default())?
-            }
-        };
+        sequencing.claim(&mut store, BatchLimits::default())?;
+        let state = sequencing.state.as_mut().expect("claimed state");
         let mut written = super::Written::default();
         for overlay in &overlays {
             written.add(overlay);
         }
-        let mut seq = Sequencer::resume(&mut store, sequencing.state.insert(state));
+        let mut seq = Sequencer::resume(&mut store, state);
         let coarse_time_ms = time.max(seq.coarse_time_ms());
         if calls[..events.len()]
             .iter()
@@ -1512,18 +1507,14 @@ impl Live {
                         // Opening a browser can advance the writer epoch
                         // after the setter warmed its directory session.
                         // Reuse that claim for one atomic edit and review.
-                        if native
-                            && let Some(queue) = &mut self.engine
-                            && self
-                                .application
+                        if native && let Some(queue) = &mut self.engine {
+                            self.application
                                 .sequencing
                                 .state
                                 .get_or_insert_with(|| {
                                     SequencerState::unclaimed(BatchLimits::default())
                                 })
-                                .take_newer_epoch(queue.paused().sequencing())
-                        {
-                            self.application.sequencing.positions.clear();
+                                .take_newer_epoch(queue.paused().sequencing());
                         }
                         let mut engine = if native {
                             Some(
@@ -5467,14 +5458,8 @@ fn commit_batch(
     // The writer claims an epoch when it first commits to the space and
     // again once another sequencer has written to it. In between it resumes
     // the claim, which every transaction still verifies (STORE-27).
-    let state = match sequencing.state.take() {
-        Some(state) if state.holds(store)? => state,
-        _ => {
-            sequencing.positions.clear();
-            SequencerState::open(store, limits)?
-        }
-    };
-    let mut sequencer = Sequencer::resume(store, sequencing.state.insert(state));
+    let state = sequencing.claim(store, limits)?;
+    let mut sequencer = Sequencer::resume(store, state);
     let time = time.max(sequencer.coarse_time_ms());
     let mut written = super::Written::default();
     if let Some((_, edit)) = &paired {
@@ -5482,9 +5467,6 @@ fn commit_batch(
     }
     written.add(&overlay);
     written.left.extend(&effects.left);
-    for (field, ..) in &effects.edits {
-        written.edit((field.relation, field.row));
-    }
     let mut prepared = Some((overlay, requests));
     let check = OutboxCheck {
         sinks: registry.specs(),
