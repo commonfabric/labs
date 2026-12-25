@@ -975,18 +975,20 @@ pub(crate) fn bind_roster(
     Some(())
 }
 
-/// The readers that the owner of a list declares for it. An instance that was
-/// given the list can run an earlier version, so its own plan can lack a rule that
-/// the owner's plan has now.
+/// The readers that the plan of a relation's owner declares, where the plan that
+/// reads the relation does not. That plan can be an earlier version: an instance
+/// keeps its version and can have a list of another one, and a branch keeps the
+/// versions that it was made with.
 #[derive(Default)]
-pub(crate) struct LentReaders {
+pub(crate) struct OwnerReaders {
     rows: Option<Label>,
     fields: BTreeMap<FieldId, Label>,
 }
 
-impl LentReaders {
-    /// Resolves the rules of `plan`, which the owner runs, for one reader. Gives
-    /// nothing if a rule cannot be resolved.
+impl OwnerReaders {
+    /// Resolves the rules of `plan`, which the owner runs, for one reader. Leaves
+    /// out those that the plan `reads` has as well. Gives nothing if a rule cannot
+    /// be resolved.
     pub fn resolve(
         snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
         owner: &Instance,
@@ -994,8 +996,9 @@ impl LentReaders {
         reader: &str,
         labels: &LabelStore,
         plan: &ExecutablePlan,
+        reads: &ExecutablePlan,
     ) -> commonfabric_core_store::binding::Result<Option<Self>> {
-        // The owner's plan no longer has the list, so it declares nothing.
+        // The owner's plan no longer has the relation, so it declares nothing.
         let Some(def) = plan.relations.get(&relation) else {
             return Ok(Some(Self::default()));
         };
@@ -1010,22 +1013,34 @@ impl LentReaders {
             }
             Some(label)
         };
-        let row = &def.policies;
-        let rows = [row.existence, row.write_ceiling].into_iter().flatten();
-        let rows: Option<Vec<_>> = rows.map(|id| plan.policies.get(&id).cloned()).collect();
+        let row_rules = |plan: &ExecutablePlan| {
+            let row = &plan.relations.get(&relation)?.policies;
+            let rules = [row.existence, row.write_ceiling].into_iter().flatten();
+            rules
+                .map(|id| plan.policies.get(&id).cloned())
+                .collect::<Option<Vec<_>>>()
+        };
+        let restricts = |label: &Label| !label.confidentiality.is_empty();
         Ok((|| {
-            let restricts = |label: &Label| !label.confidentiality.is_empty();
             let mut fields = BTreeMap::new();
             for &field in def.fields.keys() {
-                let label = readers(reader_rules(plan, &FieldUse { relation, field })?)?;
+                let column = FieldUse { relation, field };
+                let rules = reader_rules(plan, &column)?;
+                if reader_rules(reads, &column).as_ref() == Some(&rules) {
+                    continue;
+                }
+                let label = readers(rules)?;
                 if restricts(&label) {
                     fields.insert(field, label);
                 }
             }
-            Some(Self {
-                rows: Some(readers(rows?)?).filter(restricts),
-                fields,
-            })
+            let rules = row_rules(plan)?;
+            let rows = if row_rules(reads).as_ref() == Some(&rules) {
+                None
+            } else {
+                Some(readers(rules)?).filter(restricts)
+            };
+            Some(Self { rows, fields })
         })())
     }
 
@@ -1051,7 +1066,7 @@ impl LentReaders {
             world.existence.insert(relation, joined);
         }
         for (&field, readers) in &self.fields {
-            // The earlier version can lack a field that the owner's plan has.
+            // The plan of `world` can lack a field that the owner's plan has.
             let Some(declared) = world.field_labels.get(&(relation, field)) else {
                 continue;
             };

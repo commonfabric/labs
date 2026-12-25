@@ -481,6 +481,10 @@ anything in this section.
   installed plan. So the versions of one pattern that a space keeps for
   different instances do not affect each other or another pattern. An instance
   that keeps its plan when its lineage is saved runs that plan on a branch too.
+  Any other instance has on a branch the version with which the branch was made
+  or that was saved on it. A read there also adds the labels that the plan of
+  the instance on the main line declares, so a stricter label closes the rows
+  of a branch made before the save.
   Where the instance's own plan does not decode, the installed plan's
   declarations apply. A column that only another version has keeps the
   declarations of that version.
