@@ -3460,6 +3460,54 @@ async fn spaces_opened_together_stay_reserved_until_their_last_read() {
     drop(held);
 }
 
+/// Opening a cold projection takes the turns of the projections in its chain. A
+/// view that reads several spaces of one chain must not hold one of those turns
+/// while it still has to open another space of the chain.
+#[tokio::test]
+async fn a_view_reads_the_spaces_of_a_cold_chain_in_any_order() -> HostResult<()> {
+    use std::time::Duration;
+    // Each chain lists positions in `spaces`, from the source to the end. The
+    // view reads the first two of `spaces`, and `chain` can pass through the
+    // third, which the view does not read.
+    let chains: [&[usize]; 4] = [&[0, 1], &[1, 0], &[0, 2, 1], &[1, 2, 0]];
+    for chain in chains {
+        let root = tempfile::tempdir()?;
+        let (directory, [target, mut spaces @ ..]) = some_spaces(root.path(), [1, 2, 3, 4, 5, 6]);
+        spaces.sort_unstable();
+        let [first, last, _, plain @ ..] = spaces;
+        let shared = &directory.shared;
+        directory.park_idle(Duration::ZERO)?;
+        directory.bind_test_input(spaces[chain[0]])?;
+        for link in chain.windows(2) {
+            directory.bind_test_projection(spaces[link[1]], spaces[link[0]])?;
+        }
+        // Without a helper the spaces open one at a time, in ascending order.
+        let helpers = shared.openers.available_permits() as u32;
+        let _helpers = shared.openers.try_acquire_many(helpers)?;
+        let mut turn = shared.turn(target).await.unwrap();
+        turn.slot.wake(shared, target)?;
+        for order in [[last, first], [first, last]] {
+            directory.park_idle(Duration::ZERO)?;
+            let live = turn.slot.live.as_ref().unwrap();
+            let reads = order.into_iter().chain(plain).map(|space| (space, 1));
+            let mut opened = live.open_together(reads.collect());
+            let together: Vec<_> = opened.reads.keys().copied().collect();
+            for space in order {
+                let read = live.source(space);
+                assert!(
+                    read.is_some_and(|source| source.slot.live.is_some()),
+                    "chain {chain:?}, last space first: {}",
+                    order[0] == last
+                );
+                opened.finish(space);
+            }
+            // The spaces outside the chain still open together.
+            assert_eq!(together, plain);
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn spaces_open_without_a_helper() {
     let root = tempfile::tempdir().unwrap();
