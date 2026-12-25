@@ -28,6 +28,8 @@ long as the deployment accepts, which is 30 days unless `acts_for_ms` in
 Fabric provider to `~/.cf/agent-provider.json` and prints that path. Copy the
 JSON object into the `providers` list of a
 [harness profile](../../runtime/core/harness/cf-harness/README.md#a-fabric-provider).
+The home is private to you, so the provider opens there only when the profile's
+`ceiling` names you, and the gateway's `service` label has to admit that ceiling.
 The object names the agent's key and link by path. Keep the personal key out
 of the agent's environment. Run the command again to renew the link; the
 provider entry stays valid while the port and the deployment are the same.
