@@ -871,6 +871,10 @@ impl Harness {
             };
             assert_eq!(receipt.client_event_id, event.client_event_id);
             outcome = Some(receipt.kind.clone());
+            let text: String = format!("{frame:?}").chars().take(6000).collect();
+            eprintln!("FRAME {text}");
+            let shows: Vec<_> = viewer.view.all("p").map(|e| &e.text).collect();
+            eprintln!("SHOWS {shows:?}");
             for (index, peer) in self.viewers.iter_mut().enumerate() {
                 if index != submission.actor && peer.connected {
                     broadcasts += peer.sync().await;
