@@ -13,13 +13,16 @@ use super::{
 use commonfabric_core_client::{Address, Client, Entity, Read, at, parse_lenient};
 use commonfabric_core_identity::{Delegation, Kind, Scope};
 use commonfabric_core_ir::plan::executable_hash;
-use commonfabric_core_kernel::{CommandCapture, IntegrityAtom, Label};
+use commonfabric_core_kernel::{Atom, CommandCapture, IntegrityAtom, Label};
 use commonfabric_core_protocol::{
     interaction::{Failure, Reason},
     protocol::ServerMessage,
 };
 use commonfabric_core_server::{directory::CreationPolicy, protocol::Outcome};
-use commonfabric_core_store::members::{Role, Subject};
+use commonfabric_core_store::{
+    binding::Store,
+    members::{Role, Subject},
+};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value as Json, json};
 use tokio::time::timeout;
@@ -89,6 +92,9 @@ struct Case {
     together: bool,
     /// Whether the server stops and starts between the press and the run.
     restarted: bool,
+    /// Whether only the two people who can write can read the space. The
+    /// harness then reads for the person.
+    private: bool,
 }
 
 impl Case {
@@ -104,6 +110,7 @@ impl Case {
             other: false,
             together: false,
             restarted: false,
+            private: false,
         }
     }
 }
@@ -139,6 +146,20 @@ async fn a_press_on_a_button_with_fixed_words_lets_the_run_change_a_row() {
     assert_eq!(command.subject, key(1).did().as_str());
     assert_eq!(ran.baked, "rye", "{ran:?}");
     assert!(ran.asked[0].contains(GIVEN), "{ran:?}");
+}
+
+/// The label of the space's readers does not take the command from the text.
+#[tokio::test]
+async fn a_press_in_a_private_space_lets_the_run_change_a_row() {
+    let ran = run(Case {
+        private: true,
+        ..Case::new(&[])
+    })
+    .await;
+    let command = ran.command.as_ref().unwrap();
+    assert_eq!(command.subject, key(1).did().as_str());
+    assert!(ran.asked[0].contains(GIVEN), "{ran:?}");
+    assert_eq!(ran.baked, "rye", "{ran:?}");
 }
 
 /// Another person wrote the text that the control shows. The press makes it the
@@ -308,7 +329,7 @@ async fn a_request_that_waits_for_its_rule_keeps_the_command() {
         ),
         ("return {", "return {\n    answers,"),
     ]);
-    let bench = Bench::start(&source).await;
+    let bench = Bench::start(&source, false).await;
     let outcome = bench.press(1, &[], None).await;
     assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
     let bench = bench.restart().await;
@@ -543,14 +564,10 @@ async fn take_a_wish_from(n: u8, connected: bool) {
     std::fs::create_dir(root.join("public")).unwrap();
     let (wishes, wishes_lineage) = install_pattern(root, n, "Wishes", WISHES);
     let (shop, shop_lineage) = install_pattern(root, 10, "Shop", SHOP);
-    // Everybody can read the wishes. Where the shop is in another space, it
-    // stores what the run bakes for fewer people.
-    let file = installed::path(root, n);
-    let mut store = commonfabric_core_store::binding::Store::open(file).unwrap();
-    store
-        .set_member(Subject::Everyone, Some(Role::Reader))
-        .unwrap();
-    store.park().unwrap();
+    everyone_reads(root, 10);
+    if n != 10 {
+        everyone_reads(root, n);
+    }
     let queue = install_queue(root);
     home(root);
     let serving = serve_work(root, &shop, queue, &[], CreationPolicy::default()).await;
@@ -655,6 +672,15 @@ async fn finish(owner: &mut Client, run: &Address, world: &World, count: usize) 
     assert!(ended, "asked {asked} of {count} times: {last}");
 }
 
+/// Lets everybody read the space `n`, which no server has open.
+fn everyone_reads(root: &std::path::Path, n: u8) {
+    let mut store = Store::open(installed::path(root, n)).unwrap();
+    store
+        .set_member(Subject::Everyone, Some(Role::Reader))
+        .unwrap();
+    store.park().unwrap();
+}
+
 /// A server with one installed bakery, its request queue, and the Homes of
 /// the two people who can write.
 struct Bench {
@@ -667,11 +693,16 @@ struct Bench {
 }
 
 impl Bench {
-    async fn start(source: &str) -> Self {
+    /// Everybody can read the space unless it is `private`, so a harness that
+    /// reads only public values finds the requests.
+    async fn start(source: &str, private: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::create_dir(root.join("public")).unwrap();
         let (plan, lineage) = install_work(root, source);
+        if !private {
+            everyone_reads(root, 10);
+        }
         let queue = install_queue(root);
         home(root);
         let serving = serve_work(root, &plan, queue, &[], CreationPolicy::default()).await;
@@ -761,7 +792,7 @@ impl Bench {
 }
 
 async fn run(case: Case) -> Ran {
-    let mut bench = Bench::start(&case.source).await;
+    let mut bench = Bench::start(&case.source, case.private).await;
     if let Some(author) = case.author {
         let mut writer = connect(bench.dir.path(), bench.serving.addr, author, author, &[]).await;
         let draft = json!({"text": case.shown[0]});
@@ -777,7 +808,16 @@ async fn run(case: Case) -> Ran {
     let run = bench.view("run");
     let pending = bench.owner.read(&run, Read::default()).await.unwrap();
     assert_eq!(fields(&pending)["1"], true, "{pending}");
-    let mut worker = connect(bench.dir.path(), bench.serving.addr, 2, 1, &[]).await;
+    // What the harness may read, as people and as a label.
+    let readers: &[u8] = if case.private { &[1] } else { &[] };
+    let ceiling = Label {
+        confidentiality: readers
+            .iter()
+            .map(|&n| vec![Atom::User(key(n).did().to_string())])
+            .collect(),
+        ..Label::default()
+    };
+    let mut worker = connect(bench.dir.path(), bench.serving.addr, 2, 1, readers).await;
     let queued = worker.read(&bench.requests, Read::default()).await.unwrap();
     let (text, label) = prompts(&queued)[0][1].clone();
     let command = command(&label);
@@ -799,7 +839,7 @@ async fn run(case: Case) -> Ran {
             .iter_mut()
             .for_each(|step| *step = held(step.take()));
     }
-    let mut world = World::new(steps, json!({"ceiling": Label::default()}));
+    let mut world = World::new(steps, json!({"ceiling": ceiling}));
     let instance = bench.open(1).await.socket.instance;
     let app = at(&bench.requests, Entity::Row(instance), vec![]).unwrap();
     let base = bench.owner.home_address().unwrap();
