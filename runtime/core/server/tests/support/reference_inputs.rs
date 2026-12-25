@@ -7,17 +7,19 @@ use super::{
 };
 
 /// Applies each part that it was sent without its input, and again with it. It
-/// does the same with a part that it names.
+/// does the same with parts that it names.
 const PAGE: &str = r#"
-import {pattern,handler,UI,type JSX,type PatternState,type PatternRef,type Default,type Wish} from "@commonfabric/pattern-language";
-type Kind = PatternRef<{text?:string},{[UI]:JSX.Element}>;
+import {pattern,handler,UI,type JSX,type PatternState,type PatternRef,type Default,type Wish,type InstanceRef} from "@commonfabric/pattern-language";
+type Given = {text?:string;item?:InstanceRef<{title:string}>};
+type Kind = PatternRef<Given,{[UI]:JSX.Element}>;
 type State = {kinds:Default<{kind:Kind}[],[]>};
-const Named = pattern((s:PatternState<{text?:string}>)=>({[UI]:<p><b>named</b>{s.text ?? "unset"}</p>}));
+const Named = pattern((s:PatternState<Given>)=>({[UI]:<p><b>named</b>{s.text ?? "unset"}<i>{s.item?.title ?? "vacant"}</i></p>}));
+const Filled = pattern((s:PatternState<Given>)=>({[UI]:<p><b>named</b>{s.text ?? "unset"}<i>{s.item?.title ?? "vacant"}</i></p>}));
 const Title = pattern((s:PatternState<{title?:Wish<string,"home","title">}>)=>({[UI]:<i>{s.title ?? "no title"}</i>}));
 const add = handler<{kind:Kind},State>(({kind},s)=>{s.kinds.push({kind});});
 export const Page = pattern((s:PatternState<State>)=>({
     add:add(s),
-    [UI]:<main><h1>page</h1><Named/><Named text="set"/>{s.kinds.map(row=><section><row.kind/><row.kind text="given"/></section>)}</main>
+    [UI]:<main><h1>page</h1><Named/><Filled text="set" item={undefined}/>{s.kinds.map(row=>{const Bare=row.kind;const Given=row.kind;return <section><Bare/><Given text="given" item={undefined}/></section>;})}</main>
 }));
 "#;
 
@@ -25,9 +27,9 @@ export const Page = pattern((s:PatternState<State>)=>({
 /// the part.
 const SENDER: &str = r#"
 import {pattern,handler,UI,type JSX,type PatternState,type PatternRef,type InstanceRef,type Verb} from "@commonfabric/pattern-language";
-type Given = {GIVEN};
+type Given = {GIVEN;item?:InstanceRef<{title:string}>};
 type Kind = PatternRef<Given,{[UI]:JSX.Element}>;
-export const Part = pattern((s:PatternState<Given>)=>({[UI]:<p><b>part</b>{s.text ?? "none"}</p>}));
+export const Part = pattern((s:PatternState<Given>)=>({[UI]:<p><b>part</b>{s.text ?? "none"}<i>{s.item?.title ?? "nothing"}</i></p>}));
 type State = {page:InstanceRef<{add:Verb<{kind:Kind}>}>};
 const send = handler<void,State>((_,s)=>{s.page.add({kind:Part.bind({})});});
 export const Page = pattern((s:PatternState<State>)=>({send:send(s)}));
@@ -55,10 +57,12 @@ async fn a_part_is_shown_without_an_optional_input() {
     }
     for (title, app, page) in pages {
         let (_, render) = Tab::open(&server, "Page", app, &page).await;
-        let texts = ["named", "unset", "set", "part", "none", "given"];
+        let texts = [
+            "named", "unset", "set", "vacant", "part", "none", "given", "nothing",
+        ];
         let shown = texts.map(|text| times(&render, text));
         // "unset" contains "set".
-        assert_eq!(shown, [2, 1, 2, 2, 1, 1], "{title:?}");
+        assert_eq!(shown, [2, 1, 2, 2, 2, 1, 1, 2], "{title:?}");
         assert_eq!(times(&render, "no title"), usize::from(!title.is_empty()));
     }
 }

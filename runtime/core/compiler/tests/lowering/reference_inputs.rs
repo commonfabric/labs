@@ -9,7 +9,7 @@ use commonfabric_core_ir::plan::{Binding, InputId, PlanTable};
 /// the inputs `own`.
 fn page(given: &str, own: &str, attributes: &str) -> CompileRequest {
     request(&format!(
-        r#"import {{ type Default, handler, pattern, type PatternRef, type PatternState, UI }} from "@commonfabric/pattern-language";
+        r#"import {{ type Default, handler, type InstanceRef, pattern, type PatternRef, type PatternState, UI }} from "@commonfabric/pattern-language";
 interface Item {{ text: string }}
 type Kind = PatternRef<{{ {given} }}, {{ title: string }}>;
 type State = {{ title: Default<string, "">; kinds: Default<{{ kind: Kind }}[], []> }};
@@ -41,6 +41,8 @@ fn a_page_can_leave_out_an_optional_input_of_a_reference() {
     for (given, attributes, count) in [
         ("text?: string", "", 0),
         ("item?: Item", "", 0),
+        ("item?: InstanceRef<Item>", "", 0),
+        ("item?: InstanceRef<Item>", "item={undefined}", 1),
         ("text?: string; more?: string", "text={s.title}", 1),
         ("text?: string", "text={undefined}", 1),
     ] {
