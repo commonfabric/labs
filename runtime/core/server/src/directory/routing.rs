@@ -16916,6 +16916,104 @@ export const Pages=pattern((s:PatternState<State>)=>{
         created: u64,
     }
 
+    /// Measures how long a space is in use while the runs of an ended session read as
+    /// errors, and how long another person waits who presses a button meanwhile.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn probe_waiting_runs() -> HostResult<()> {
+        use commonfabric_core_store::members::Subject;
+        use std::time::{Duration, Instant};
+        let total: u64 = std::env::var("PROBE_RUNS").map_or(1000, |n| n.parse().unwrap());
+        let old: u64 = std::env::var("PROBE_OLD").map_or(0, |n| n.parse().unwrap());
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, first, _out_a) = connect(&host);
+        let id = SigningKey::from_seed(&[3; 32]).did().digest();
+        let (lease, limited, _out_b) = connect_as(&host, AuthorityCase::Within(id), 5);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let shared = &directory.shared;
+        let code = r#"
+import {pattern,handler,agent,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>; pressed:Default<{at:number}[],[]>}
+const one=handler<void,State>((_,s)=>{s.tasks.push({text:"a"});});
+const press=handler<void,State>((_,s)=>{s.pressed.push({at:1});});
+export const Tasks=pattern((s:PatternState<State>)=>({
+ one:one(s),press:press(s),
+ tasks:s.tasks.map(task=>({pending:agent<string>({prompt:task.text}).pending})),
+}));"#;
+        let personal = commonfabric_core_exec::firing::personal;
+        let space = RuleSpace::install(&directory, &first, code, |_| {}).await?;
+        let member = Subject::Principal(limited.session.principal);
+        space.admit(dir.path(), &[(member, Role::Writer)])?;
+        let mut rules = space.plan.rules.iter();
+        let (run, rule) = rules.find(|(_, rule)| personal(&rule.principal)).unwrap();
+        println!("PROBE budget {:?}", rule.budget);
+        let runs = space.key(run.0);
+        let count = |turn: &Turn| -> HostResult<usize> {
+            let store = turn.slot.live.as_ref().unwrap().core.store();
+            Ok(store.read(|s| s.scan_relation(runs))?.len().saturating_sub(old as usize))
+        };
+        let press = |n: u8| {
+            let (space, shared, first) = (&space, &shared, &first);
+            async move {
+                let start = Instant::now();
+                let mut turn = shared.turn(id).await.unwrap();
+                let waited = start.elapsed();
+                turn.slot.wake(shared, id)?;
+                space.submit(shared, &mut turn, n, first, "press")?;
+                shared.finish_sources(turn.slot.live.as_mut().unwrap())?;
+                let done = count(&turn)?;
+                drop(turn);
+                HostResult::Ok((waited, start.elapsed(), done))
+            }
+        };
+        let mut turn = shared.turn(id).await.unwrap();
+        turn.slot.wake(shared, id)?;
+        space.submit(shared, &mut turn, 1, &limited, "one")?;
+        space.copies(shared, &mut turn, space.relation("text"), 0..total - 2, true)?;
+        if old > 0 {
+            space.copies(shared, &mut turn, runs, 1_000_000..1_000_000 + old, true)?;
+            // The older events do not use the allowance of what follows.
+            tokio::time::sleep(Duration::from_millis(1_500)).await;
+        }
+        let start = Instant::now();
+        space.submit(shared, &mut turn, 2, &limited, "one")?;
+        shared.finish_sources(turn.slot.live.as_mut().unwrap())?;
+        println!("PROBE the act: {:?}, {} runs started", start.elapsed(), count(&turn)?);
+        drop(turn);
+        drop(lease);
+        let ended = Instant::now();
+        let mut presses = vec![];
+        let mut n = 10u8;
+        let last = loop {
+            let (waited, all, done) = press(n).await?;
+            presses.push((waited, all));
+            println!("PROBE at {:?}: waited {waited:?}, answered {all:?}, {done} runs ended", ended.elapsed());
+            if done as u64 >= total {
+                break ended.elapsed();
+            }
+            n = n.checked_add(1).unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        let mut quiet = vec![];
+        for m in 0..9 {
+            quiet.push(press(240 + m).await?.1);
+        }
+        quiet.sort();
+        let line = |mut times: Vec<Duration>| {
+            times.sort();
+            (times[times.len() / 2], times[times.len() - 1])
+        };
+        println!("PROBE all {total} runs ended after {last:?}");
+        println!("PROBE wait for the space (median, longest): {:?}", line(presses.iter().map(|p| p.0).collect()));
+        println!("PROBE answer (median, longest): {:?}", line(presses.iter().map(|p| p.1).collect()));
+        println!("PROBE answer when nothing waits (median, longest): {:?}", line(quiet));
+        Ok(())
+    }
+
     type CompiledRules = (
         commonfabric_core_compiler::CompileRequest,
         Box<commonfabric_core_compiler::CompiledPlan>,

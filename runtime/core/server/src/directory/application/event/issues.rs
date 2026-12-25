@@ -414,6 +414,7 @@ impl Live {
                 && (admitted || runs(&installed.plan, false, |_| true))
             {
                 let deferred;
+                let probe = std::time::Instant::now();
                 (self, fired, deferred) = self.evaluate_issues(
                     (scan.writer.began(peer), admitted.then_some((actor, peer))),
                     (target.instance, &installed),
@@ -421,6 +422,7 @@ impl Live {
                     (Some(&mut scan), None),
                     settings,
                 )?;
+                println!("PROBE evaluation of a step {:?}", probe.elapsed());
                 changed |= fired;
                 if !scan.unseen.is_empty() {
                     restore::settle_withdrawn(self.core.store().path(), batch, &scan.unseen)?;
@@ -805,6 +807,13 @@ impl Live {
         replaced: impl Fn(&EventTarget) -> bool,
         settings: &CreationPolicy,
     ) -> HostResult<(Self, Refusals)> {
+        struct Timed(std::time::Instant);
+        impl Drop for Timed {
+            fn drop(&mut self) {
+                println!("PROBE all refusals of a step {:?}", self.0.elapsed());
+            }
+        }
+        let _timed = Timed(std::time::Instant::now());
         let mut refusals = Refusals::default();
         let change = change.map(|cut| {
             let numbers = [cut.generation, cut.position].map(u64::to_le_bytes);
@@ -861,7 +870,12 @@ impl Live {
                 let allowance = Allowance::at(&rule.budget, self.issue_time()?);
                 let usage = match used.entry((target.instance, refused.call.rule)) {
                     Entry::Occupied(usage) => usage.into_mut(),
-                    Entry::Vacant(slot) => slot.insert(self.usage(refused, &target, allowance)?),
+                    Entry::Vacant(slot) => {
+                        let began = std::time::Instant::now();
+                        let usage = self.usage(refused, &target, allowance)?;
+                        println!("PROBE usage {:?}", began.elapsed());
+                        slot.insert(usage)
+                    }
                 };
                 let label = refused.call.label()?.class_shape();
                 let class = LabelStore::open(self.core.store())?.find_class(&label);
@@ -1401,7 +1415,9 @@ impl Live {
                 let allowance = Allowance::at(&rule.budget, time);
                 // VIEW-69 charges independent intervals for each trigger
                 // class. Refused events consume the same allowance.
+                let probe = std::time::Instant::now();
                 let mut usage = allowance.usage(id, &projected.world, &projected.labels)?;
+                println!("PROBE usage in an evaluation {:?}, {} rows", probe.elapsed(), projected.world.rows.len());
                 let personal = firing::personal(&rule.principal);
                 let partition = match scope {
                     Scope::PerSpace => 0,
