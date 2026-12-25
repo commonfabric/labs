@@ -61,6 +61,8 @@ pub(crate) struct Subscription {
     pub positions: Positions,
     pub(in crate::directory) unchanged: bool,
     pub(in crate::directory) deferred: bool,
+    /// Whether the last delivery has a gap for a value that can still arrive.
+    syncing: bool,
     pub(in crate::directory) upstream: BTreeSet<[u8; 32]>,
     pub(in crate::directory) mounted_membership: bool,
     /// The end of the period that the last release's inputs hold for.
@@ -305,6 +307,7 @@ impl Subscription {
             positions: Positions::default(),
             unchanged: false,
             deferred: false,
+            syncing: false,
             upstream: Default::default(),
             mounted_membership: false,
             expiry: Default::default(),
@@ -333,14 +336,17 @@ impl Subscription {
             .filter(|p| p.hash == self.hash)
     }
 
-    // Keep the previous delivery until the directory holds all source turns.
+    // Keep the previous delivery until the directory holds all source turns,
+    // and while the next one would replace a value by a gap (CLIENT-25).
     fn defer(
         &mut self,
         live: &Live,
         delta: bool,
         dependencies: &std::collections::BTreeSet<[u8; 32]>,
+        syncing: bool,
     ) -> bool {
-        self.deferred = delta && !dependencies.is_disjoint(&live.application.busy_sources.borrow());
+        let busy = live.application.busy_sources.borrow();
+        self.deferred = delta && (syncing && !self.syncing || !dependencies.is_disjoint(&busy));
         if self.deferred {
             self.dependencies.extend(dependencies);
         }
@@ -628,7 +634,12 @@ impl Subscription {
             principal: did(&peer.session.principal.0),
             id: peer.id.to_vec(),
         };
-        if self.defer(live, delta, &dependencies) {
+        let syncing = rendered.as_ref().is_some_and(Rendered::syncing);
+        // A page that opens its view again still shows the values that it has.
+        if !delta && demand.resumed && syncing {
+            return None;
+        }
+        if self.defer(live, delta, &dependencies, syncing) {
             let policy = current.take()?;
             let release = Release {
                 plan: &verified,
@@ -663,6 +674,7 @@ impl Subscription {
             self.missing_requests = std::mem::take(&mut rendered.missing_requests);
         }
         self.mounted_membership = rendered.mounted_membership;
+        self.syncing = syncing;
         // A provider may have no subscribers of its own. Keep its upstream
         // cuts on this demand so a leaf commit reaches the final reader.
         self.upstream.clear();

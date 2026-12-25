@@ -404,6 +404,16 @@ pub(crate) struct Rendered {
     pub providers: BTreeMap<[u8; 32], PlanHash>,
 }
 
+impl Rendered {
+    /// Whether the page or a part of it has a gap for a value that can still
+    /// arrive.
+    pub fn syncing(&self) -> bool {
+        let own = self.image.values().any(views::Output::syncing);
+        let mut parts = self.policy.mounts.iter().flatten();
+        own || parts.any(|part| views::syncing(part.changes.values().flatten()))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ReadFailure {
     pub cause: commonfabric_core_exec::Refusal,

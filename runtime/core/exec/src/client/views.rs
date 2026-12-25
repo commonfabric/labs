@@ -32,12 +32,31 @@ impl Output {
             ..Default::default()
         })
     }
+
+    /// Whether the list, or a value in it, has a gap because it can still
+    /// arrive (VIEW-79).
+    pub fn syncing(&self) -> bool {
+        let waits = Some(UnavailableReason::Syncing);
+        let mut rows = self.rows.iter().chain(self.support.values());
+        self.reason == waits
+            || rows.any(|row| row.fields.values().any(|field| field.reason == waits))
+    }
 }
 
 /// Whether a list of the image shows a reason. Only a page that understands
 /// `list-reason` can draw one (CONN-5).
 pub fn has_reason(image: &Image) -> bool {
     image.values().any(|output| output.reason.is_some())
+}
+
+/// [`Output::syncing`] for the edits of a complete delivery.
+pub fn syncing<'a>(changes: impl IntoIterator<Item = &'a Edit>) -> bool {
+    let waits = Some(UnavailableReason::Syncing);
+    changes.into_iter().any(|edit| match edit {
+        Edit::Reason(reason) => *reason == waits,
+        Edit::Update { fields, .. } => fields.values().flatten().any(|f| f.reason == waits),
+        _ => false,
+    })
 }
 
 /// Zero is the subscription window. Positive ordinals identify distinct
