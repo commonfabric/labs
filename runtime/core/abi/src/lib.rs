@@ -204,13 +204,17 @@ pub fn decode_projection(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use commonfabric_core_ir::plan::{self as ir, ProfileHash};
 
     use super::*;
 
-    fn install_frame(language_version: u32, execution_profile: ProfileHash) -> Vec<u8> {
-        let plan = ir::ExecutablePlan {
+    /// Returns a plan that declares nothing.
+    pub(crate) fn plan(
+        language_version: u32,
+        execution_profile: ProfileHash,
+    ) -> ir::ExecutablePlan {
+        ir::ExecutablePlan {
             header: ir::Header {
                 format_version: 1,
                 language_version,
@@ -232,8 +236,11 @@ mod tests {
             policies: Default::default(),
             labels: Default::default(),
             interface: Default::default(),
-        };
-        encode_install(&plan)
+        }
+    }
+
+    fn install_frame(language_version: u32, execution_profile: ProfileHash) -> Vec<u8> {
+        encode_install(&plan(language_version, execution_profile))
     }
 
     fn encode_install(plan: &ir::ExecutablePlan) -> Vec<u8> {

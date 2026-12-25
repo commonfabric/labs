@@ -131,7 +131,9 @@ the responses of external services, and the checkpoint `restore/ab/cd/<id>`,
 which counts the entries. Back up and move both, with the files that SQLite
 keeps beside the entries, such as `<id>.entries-wal`. Each leaf uses the full
 64-character lowercase hexadecimal ID. Readers also accept flat entries directly
-under each tree. A deleted space keeps its registration tombstone and, in the
+under each tree. The server moves the database directory of a deleted space to
+`data/.tmp-<id>` before it removes the files, and a start removes what a stop
+left there. A deleted space keeps its registration tombstone and, in the
 checkpoint, the revocations that it signed.
 
 The entries keep the response of an external service for some time after its
@@ -325,10 +327,12 @@ the rows loaded for a rule with a full load of the instance. The server panics
 if the two evaluations disagree on rows, labels, positions, dependencies,
 bounds, or the events of the rule. It also evaluates each rule that a commit
 skips because nothing that its query reads has changed, and panics if that rule
-has an event to send. The comparison deliberately scans relations and disables
-page reuse. Leave it unset when measuring indexed read costs. It does not apply
-to projections over already resident inputs. The server reads the setting once
-at startup. It has no field in the configuration file.
+has an event to send. It also computes each open page that a commit leaves out
+because nothing that the page shows has changed, and panics if the page differs
+from what the browser has. The comparison deliberately scans relations and
+disables page reuse. Leave it unset when measuring indexed read costs. It does
+not apply to projections over already resident inputs. The server reads the
+setting once at startup. It has no field in the configuration file.
 
 For a reverse proxy, terminate TLS at the proxy and set `CF_AUTHORITY` to the
 authority used in the signed exchange. For a loopback development proxy an exact
