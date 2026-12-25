@@ -160,6 +160,12 @@ the final version once #11176 and #11200 have merged." (#11176 is closed, becaus
   declares authorship or writers is now refused on a branch with
   `Unsupported(Branch)`. That merge was not read. Its CI had just started. It also
   waits for the joined "servers" job.
+- **#11443** (1be403274e) and **#11321** (673b053748): the session "Fixes: pages
+  that fail without a reason" took `main` (7894844834) in. #11443 had no conflict.
+  #11321 had conflicts with #11208 and #11454 in four files, and its session says
+  that it kept both sides. The merges were not read, and CI had not compiled them.
+  They need one shared complete run with Clippy, which nobody has ordered. #11443
+  goes before #11165.
 - **#11510**: the stop still happens if a space is free at the first computation
   and busy at the second.
 - **#11166**, **#11270**, **#11144**, **#11204**, **#11192**: wait for a new head
