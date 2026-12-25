@@ -208,7 +208,7 @@ impl Live {
         // RULING-PENDING(IDENT-26) Check visibility before ownership
         // and refuse a write down even for the creator or an owner.
         let floor = peer.verified.write_bound();
-        if matches!(m.handler, 10 | 11 | 28) {
+        if matches!(m.handler, 10 | 11) {
             let (_, target) = self
                 .visible_instance(peer, Id::from_bytes(fixed(first)?), None)
                 .ok_or(ReasonClass::NotFound)?;
