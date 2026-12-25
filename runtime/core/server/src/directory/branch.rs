@@ -103,8 +103,8 @@ impl Image {
     }
 
     /// Whether the branch has this top-level instance.
-    pub fn holds(&self, live: &Live, branch: &BranchView, id: Id) -> bool {
-        !self.removed.contains(id.as_bytes()) && live.core.instance_at(id, branch.base_batch)
+    pub fn holds(&self, core: &SpaceInstance, branch: &BranchView, id: Id) -> bool {
+        !self.removed.contains(id.as_bytes()) && core.instance_at(id, branch.base_batch)
     }
 
     pub fn version(&self, lineage: LineageId) -> Option<&Version> {

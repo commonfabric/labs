@@ -514,7 +514,11 @@ anything in this section.
   to declared policy made on a branch stays on the branch until a merge.
 - **LIFE-23.** A merge replays the branch's events on the main line through
   the ordinary commit path, in order. Each may be refused, and the merge
-  reports each outcome. Row states are never merged. A branch takes no
+  reports each outcome. Row states are never merged. An event runs as a press
+  on the main line does. It reads the rows that the page reads there, the
+  members of the space, the creator of the instance, and a file while its
+  upload is valid. A field that belongs to a session has its default, because
+  the session that merges is not the one that pressed. A branch takes no
   evidence of a reviewed press, so a verb that needs one (CLIENT-70) is refused
   on the branch and again at the merge.
 - **LIFE-24.** A recovery is an input authorized by the space's owner. It

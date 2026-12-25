@@ -3040,7 +3040,7 @@ impl SpaceInstance {
             {
                 return Err(ReasonClass::NotFound.into());
             }
-            Replay::Event(&mut self.store, event)
+            Replay::Event(self, event)
         };
         execute(replay)
     }
@@ -3270,7 +3270,7 @@ impl From<&EventOutcome> for MergeVerdict {
 
 /// The host re-admits the original input. Overlay rows and effects stay private.
 pub enum Replay<'a> {
-    Event(&'a mut Store, &'a BranchEvent),
+    Event(&'a mut SpaceInstance, &'a BranchEvent),
     Apply(&'a mut SpaceInstance, &'a BranchEvent),
     Save(Box<ReplaySave<'a>>),
 }

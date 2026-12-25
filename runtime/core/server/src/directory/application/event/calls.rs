@@ -1264,7 +1264,7 @@ impl Live {
         };
         if let Some(peer) = session {
             let plan = provider.plan.executable();
-            if !follow::permits(Some(&self.core), &peer.verified, plan, verb) {
+            if !follow::permits(&self.core, &peer.verified, plan, verb) {
                 return Ok((self, Delivered::refused(ReasonClass::NotFound)));
             }
             if peer.verified.live(now()).is_err() {

@@ -208,7 +208,7 @@ fn verify(
 pub(crate) fn admit(
     datum: &mut Datum,
     (actor, author): (PrincipalId, Option<&IntegrityAtom>),
-    store: Option<&Store>,
+    store: &Store,
     labels: &mut LabelDictionary,
 ) -> Option<()> {
     let mut child = |d: &mut Datum| admit(d, (actor, author), store, labels);
@@ -222,7 +222,7 @@ pub(crate) fn admit(
         Value::Some(d) | Value::Union { payload: d, .. } => child(d),
         Value::Upload(input) => {
             let (mut file, code) = *input.clone();
-            file.upload = Some(Box::new(verify(store?, actor, &file, &code, now())?));
+            file.upload = Some(Box::new(verify(store, actor, &file, &code, now())?));
             let mut label = Label {
                 confidentiality: labels
                     .resolve(&datum.label)

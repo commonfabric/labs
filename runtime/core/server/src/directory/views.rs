@@ -487,7 +487,7 @@ impl InstancePlan {
         for export in &mut description.exports {
             if export.callable.is_some()
                 && (!super::follow::permits(
-                    Some(core),
+                    core,
                     &peer.verified,
                     &self.plan,
                     commonfabric_core_ir::plan::VerbId(export.id),
@@ -775,7 +775,7 @@ impl Live {
                 Err(AdminError::Refused(ReasonClass::Unavailable)) => return Some(Err(row)),
                 Err(_) => return None,
             };
-            if !image.holds(self, &view, id) {
+            if !image.holds(&self.core, &view, id) {
                 return None;
             }
             let endpoint = self.reader.borrow_mut().read(|s| s.binding_endpoint(id));

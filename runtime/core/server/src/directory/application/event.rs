@@ -1910,7 +1910,7 @@ impl Live {
         {
             return self.authorize_mount(peer, m, branch, instance, installed);
         }
-        let (handler, required) = verb_access(peer, m.handler, &installed.plan, Some(&self.core))?;
+        let (handler, required) = verb_access(peer, m.handler, &installed.plan, &self.core)?;
         Some((instance, installed, handler, required))
     }
 
@@ -1949,7 +1949,7 @@ impl Live {
         let exported = plan
             .handlers
             .get(&handler)
-            .and_then(|def| verb_access(peer, def.exported_verb?.0, plan, Some(&self.core)))
+            .and_then(|def| verb_access(peer, def.exported_verb?.0, plan, &self.core))
             .filter(|&(target, _)| target == handler);
         let declared = match exported {
             Some((_, role)) => role,
@@ -2203,10 +2203,8 @@ impl ExecSpaceCore {
                     live.authorize_mount(peer, message, None, instance, installed)
                 }
             }
-            Invocation::Export(verb) => {
-                verb_access(peer, verb.0, &installed.plan, Some(&live.core))
-                    .map(|(handler, required)| (instance, installed, handler, required))
-            }
+            Invocation::Export(verb) => verb_access(peer, verb.0, &installed.plan, &live.core)
+                .map(|(handler, required)| (instance, installed, handler, required)),
         };
         let Some(target) = target else {
             return live.settled(peer, message, refusal);
@@ -2313,7 +2311,7 @@ fn verb_access(
     peer: &Peer,
     handler: u32,
     plan: &ExecutablePlan,
-    core: Option<&SpaceInstance>,
+    core: &SpaceInstance,
 ) -> Option<(HandlerId, Role)> {
     let verb = VerbId(handler);
     let export = plan.interface.verbs.get(&verb)?;
@@ -2400,7 +2398,7 @@ impl Execution<'_> {
         let verified = if !plan.sub_plans.is_empty() {
             assets = self
                 .application
-                .assets(self.store, installed.hash)
+                .assets(self.core.store(), installed.hash)
                 .map_err(|_| ReasonClass::Invalid)?;
             assets
                 .root(installed.hash)
@@ -2621,7 +2619,7 @@ impl Execution<'_> {
         let binding = |id: EffectId| {
             registry
                 .binding(installed.hash, id, &plan.effects[&id].sink)
-                .or_else(|| crate::directory::follow::sink(self.core?, registry, plan, id))
+                .or_else(|| crate::directory::follow::sink(self.core, registry, plan, id))
         };
         for (&id, effect) in &plan.effects {
             if let Some((sink, _)) = binding(id)
@@ -2643,9 +2641,10 @@ impl Execution<'_> {
             }
         }
         let (mut caller, display) = policy.session(&session, 0, &labels)?;
-        if let Some(creator) = self.core.and_then(|core| {
-            core.instance_creator(commonfabric_core_ir::identity::Id::from_bytes(instance))
-        }) {
+        if let Some(creator) = self
+            .core
+            .instance_creator(commonfabric_core_ir::identity::Id::from_bytes(instance))
+        {
             caller.bind_owner(did(&creator.0).as_str().into());
         }
         if let Input::Issue(Some(peer), ..) = input {
@@ -3169,7 +3168,7 @@ impl Execution<'_> {
                 crate::directory::files::admit(
                     &mut argument,
                     (actor, author.as_ref()),
-                    self.core.map(|c| c.store()),
+                    self.core.store(),
                     &mut labels,
                 )
                 .ok_or(ReasonClass::Invalid)?;
@@ -3319,7 +3318,7 @@ impl Execution<'_> {
                                     plan: &ExecutablePlan,
                                     display: &commonfabric_core_kernel::Clearance,
                                     labels: &mut _| {
-            run.refuse_foreign_files(&self.core?.space_id(), plan, display, labels)
+            run.refuse_foreign_files(&self.core.space_id(), plan, display, labels)
         };
         if let Some(disposition) = refuse_foreign_files(&run, plan, &display, &mut labels) {
             return declined(disposition);
@@ -3548,15 +3547,12 @@ impl Execution<'_> {
             world = frame.world;
             // The receiver owns the rows that its verb creates, whichever kind
             // of instance sent the call.
-            let configured = match self.core {
-                Some(core) => crate::exec_core::install::is_configured(
-                    core.store(),
-                    forwarded.plan.header.lineage,
-                    id,
-                )
-                .map_err(|_| ReasonClass::Unavailable)?,
-                None => false,
-            };
+            let configured = crate::exec_core::install::is_configured(
+                self.core.store(),
+                forwarded.plan.header.lineage,
+                id,
+            )
+            .map_err(|_| ReasonClass::Unavailable)?;
             (
                 id,
                 &*forwarded,
@@ -3593,13 +3589,12 @@ impl Execution<'_> {
             }
         }
         if !basis.is_empty()
-            && let Some(core) = self.core
             && let Some(host) = self.application.directory.upgrade()
         {
             for (&space, cut) in &basis {
                 if let Some(fence) = host
                     .federation
-                    .fence(core.space_id(), actor.0, space)
+                    .fence(self.core.space_id(), actor.0, space)
                     .map_err(|_| ReasonClass::Unavailable)?
                 {
                     if !fence.check().is_some_and(|confirmed| confirmed == *cut) {
@@ -3617,10 +3612,8 @@ impl Execution<'_> {
             .map(|e| labels.resolve(&e.label))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| ReasonClass::Policy)?;
-        // The core merge callback admits only current writers. Senders
-        // can enter through the ordinary space writer alone.
-        if let Some(core) = self.core {
-            core.check_sender_commit(actor, Some(required), writes, |owner, label| {
+        self.core
+            .check_sender_commit(actor, Some(required), writes, |owner, label| {
                 client::BrowserPolicy {
                     access: Default::default(),
                     ..policy.clone()
@@ -3635,7 +3628,6 @@ impl Execution<'_> {
                 )
                 .is_ok_and(|(_, display)| display.allows(label))
             })?;
-        }
         let staged_labels = std::cell::RefCell::new(Vec::new());
         // Numbers a label, also one that the space has not stored before, for
         // example because the value comes from another space. A client states no
@@ -3729,7 +3721,7 @@ impl Execution<'_> {
                                 crate::connectors::agent_bytes(
                                     payload,
                                     &labels,
-                                    self.core.ok_or(ReasonClass::Invalid)?.space_id(),
+                                    self.core.space_id(),
                                     matches!(
                                         plan.rules[&rule].principal,
                                         RulePrincipal::Writer { ceiling: None, .. }
@@ -4070,16 +4062,17 @@ impl Execution<'_> {
                             Scope::PerUser if installed.branch.is_none() => {
                                 effects.flag(plan, &k, &column, value)
                             }
-                            // The merge of a branch has no live space.
+                            // The session that merges a branch is not the
+                            // one that pressed.
                             Scope::PerSession
                                 if installed.branch.is_none()
-                                    && self.core.is_some()
+                                    && self.live.is_some()
                                     && matches!(input, Input::Verb(..))
                                     && peer.is_some() =>
                             {
                                 effects.session_columns.insert(
                                     (
-                                        self.core.ok_or(ReasonClass::Policy)?.space_id(),
+                                        self.core.space_id(),
                                         instance,
                                         installed.hash,
                                         id,
@@ -5456,14 +5449,13 @@ impl super::Worker {
     /// interrupted merge can resume without repeating a committed prefix.
     pub(in crate::directory) fn replay(
         &mut self,
-        store: &mut Store,
+        core: &mut SpaceInstance,
         peer: &Peer,
         event: &BranchEvent,
         branch: u64,
         generation: u64,
         settings: &CreationPolicy,
     ) -> Result<EventOutcome, AdminError> {
-        use commonfabric_core_exec::space_instance::role;
         let invalid = binding::Error::Format("Invalid branch application input");
         let Some((&instance, verb)) = event.target.split_first_chunk::<32>() else {
             return Err(ReasonClass::Invalid.into());
@@ -5477,7 +5469,9 @@ impl super::Worker {
         if matches!(receipt.disposition, Disposition::PlanChanged) {
             return Ok(event.outcome.clone());
         }
-        let signed = store.read(|s| commonfabric_core_store::signers::for_event(s, event))?;
+        let signed = core
+            .store()
+            .read(|s| commonfabric_core_store::signers::for_event(s, event))?;
         // A legacy invocation envelope identifies the space and session slot.
         // Only the authenticated signer record identifies the device (IDENT-4).
         let signing_key = signed
@@ -5488,14 +5482,15 @@ impl super::Worker {
         let id = commonfabric_core_ir::identity::Id::from_bytes(instance);
         let claims = self.delegate_labels(actor, event.provenance.as_ref());
         if !claims.is_empty() {
+            let store = core.row_writer()?;
             LabelStore::open(store)
                 .and_then(|mut labels| labels.intern_labels(store, &claims))
                 .map_err(|_| binding::Error::Format("Cannot record a delegate's label"))?;
         }
-        let reader = std::cell::RefCell::new(store.reader()?);
+        let reader = std::cell::RefCell::new(core.store().reader()?);
         let mut installed = match delayed(
             &mut reader.borrow_mut(),
-            store,
+            core.store(),
             &self.plans,
             id,
             actor,
@@ -5527,27 +5522,29 @@ impl super::Worker {
                 return Err(ReasonClass::Policy.into());
             }
             installed.ui = Some(
-                Ui::load(store, &installed.plan, installed.hash, instance)
+                Ui::load(core.store(), &installed.plan, installed.hash, instance)
                     .ok_or(ReasonClass::NotFound)?,
             );
             (handler, Role::Owner)
         } else {
-            verb_access(peer, verb, &installed.plan, None).ok_or(ReasonClass::Policy)?
+            verb_access(peer, verb, &installed.plan, core).ok_or(ReasonClass::Policy)?
         };
-        if !role(store.members(), actor, false).is_some_and(|r| r.can_write() && r >= required)
+        if !core
+            .role(actor)
+            .is_some_and(|r| r.can_write() && r >= required)
             || !peer.active()
             || peer.verified.live(now()).is_err()
         {
             return Err(ReasonClass::Policy.into());
         }
-        let time = self.sequencing.event_time(store)?;
+        let time = self.sequencing.event_time(core.store())?;
         let key = crate::directory::branch::merge_key(branch, event);
         let target = EventTarget {
             instance,
             handler: verb,
             owning_row,
         };
-        self.replenish(store)
+        self.replenish(core.row_writer()?)
             .map_err(|_| binding::Error::Format("Cannot reserve replay ingress"))?;
         let entry = match self
             .admission
@@ -5594,8 +5591,7 @@ impl super::Worker {
             capture: None,
             request: None,
             live: None,
-            core: None,
-            store,
+            core,
             reader: &reader,
             application: self,
             generation,
@@ -5637,6 +5633,7 @@ impl super::Worker {
                     Effects::default(),
                 )
             });
+        let store = core.row_writer()?;
         let report = commit(
             store,
             &mut self.sequencing,

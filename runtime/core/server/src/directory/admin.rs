@@ -508,10 +508,10 @@ impl Live {
                         Replay::Save(save) => {
                             super::source::replay(save, compiled, peer, &mut previous)
                         }
-                        Replay::Event(store, e) => {
+                        Replay::Event(core, e) => {
                             let policy = &directory.policy;
                             self.application
-                                .replay(store, peer, e, id, self.generation, policy)
+                                .replay(core, peer, e, id, self.generation, policy)
                         }
                     },
                 );
