@@ -84,7 +84,7 @@ const mark = handler<void,State>((_,s)=>{
 });
 const hit = handler<void,State>((_,s)=>{s.hits = s.hits + 1;});
 export const Page = pattern((s:PatternState<State>)=>({
-    add:add(s), one:one(s), mark:mark(s), hit:hit(s),
+    add:add(s), one:one(s), mark:mark(s), hit:hit(s), count:s.messages.length,
     [UI]:<div>
         <button onClick={one(s)}>Add</button><button onClick={hit(s)}>Hit</button>
         <p>{s.hits}</p>{s.messages.toSorted((a,b)=>b.at-a.at).slice(0,50).map(m=><p>{m.subject} {m.read?"read":"new"}</p>)}
