@@ -2625,6 +2625,134 @@ export const Page = pattern((s:PatternState<{open:Default<string,"shared-1">}>)=
     server.stop().await;
 }
 
+/// A page that waits for a text, and opens again if the server ends its session.
+struct Follower {
+    name: String,
+    browser: bool,
+    request: Vec<u8>,
+    tab: Socket,
+}
+
+impl Follower {
+    async fn new(server: &Server, name: &str, browser: bool, (app, view): (Space, u32)) -> Self {
+        Self {
+            name: format!("{name}, browser {browser}"),
+            browser,
+            request: subscription(app.0, app.1, view),
+            tab: server.connect(1).await,
+        }
+    }
+
+    async fn connect(&mut self, server: &Server) {
+        self.tab = if self.browser {
+            socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await
+        } else {
+            server.connect(1).await
+        };
+    }
+
+    async fn opens(&mut self, server: &Server, text: &str) {
+        self.connect(server).await;
+        let first = open_view(&mut self.tab, self.request.clone()).await;
+        assert!(carries(&first, text), "{}: {first:?}", self.name);
+    }
+
+    async fn follows(&mut self, server: &Server, text: &str) {
+        let limit = std::time::Duration::from_secs(8);
+        let received = tokio::time::timeout(limit, receive(&mut self.tab)).await;
+        let bytes = received.unwrap_or_else(|_| panic!("{} waits for {text}", self.name));
+        let Ok(frame) = ServerMessage::decode(&bytes) else {
+            let ended = Control::decode(&bytes);
+            let closing = matches!(ended, Some(Control::Closing { .. }));
+            assert!(closing, "{}: {ended:?}", self.name);
+            return self.opens(server, text).await;
+        };
+        assert!(carries(&frame, text), "{}: {frame:?}", self.name);
+    }
+}
+
+/// An open page finds the main page that its space gets later, and notices when this is
+/// removed. So does a page of another space that shows an instance of this one. A space
+/// has one main page in its life, so no other instance takes its place.
+#[tokio::test]
+async fn an_open_read_follows_the_only_main_page_of_a_space() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = serde_json::json!({"creators": {(did(&id(1))): 3}});
+    std::fs::write(dir.path().join("creation.json"), policy.to_string()).unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let near = space_for_root(&mut owner).await;
+    let far = (id(11), create(&mut owner, &genesis(11, 1, 8)).await);
+    let source = r#"
+import {pattern,type PatternState,type Wish,UI} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{open?:Wish<string,"space","open">}>)=>({
+    open:"open "+(s.open ?? "absent"), [UI]:<p>{"open "+(s.open ?? "absent")}</p>
+}));
+"#;
+    let card = pattern(&mut owner, near, source, 11).await;
+    let from = instance(&mut owner, near, &card, 12, &[]).await;
+    let source = r#"
+import {isUnavailable,pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{card:InstanceRef<{open:string}>}>)=>({
+    [UI]:<p>{isUnavailable(s.card.open) ? "withheld" : s.card.open}</p>
+}));
+"#;
+    let page = pattern(&mut owner, far, source, 13).await;
+    let place = [("card", address(&server, from))];
+    let app = instance(&mut owner, far, &page, 14, &place).await;
+    let source = r#"
+import {pattern,type Default,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{open:Default<string,"nothing">}>)=>({open:s.open}));
+"#;
+    let main = save_as(&mut owner, near, source, 15, true).await;
+    let first = [("open", text("shared-1"))];
+    let first = instance(&mut owner, near, &main, 16, &first).await;
+    let second = [("open", text("shared-2"))];
+    let second = instance(&mut owner, near, &main, 17, &second).await;
+
+    let mut followers = vec![];
+    for (name, app, page) in [("near", from, &card), ("another space", app, &page)] {
+        for browser in [false, true] {
+            let view = (app, page.views.active["entry#Page.[UI]"]);
+            followers.push(Follower::new(&server, name, browser, view).await);
+        }
+    }
+    for follower in &mut followers {
+        follower.opens(&server, "open absent").await;
+    }
+    designate(&mut owner, first).await;
+    for follower in &mut followers {
+        follower.follows(&server, "open shared-1").await;
+    }
+
+    let again = ClientMessage::DesignateRoot {
+        space: second.0.to_vec(),
+        instance: Some(second.1.to_vec()),
+        client_event_id: vec![6; 32],
+    };
+    let reply = exchange(&mut owner, again.encode().unwrap()).await;
+    let named = FrameMessage::decode_batch(&reply).is_ok_and(|(frame, _)| {
+        matches!(
+            frame.outcomes[..],
+            [EventOutcome {
+                kind: Outcome::Committed { .. },
+                ..
+            }]
+        )
+    });
+    assert!(!named, "The space got a second main page");
+    for follower in &mut followers {
+        follower.opens(&server, "open shared-1").await;
+    }
+
+    let remove = event(near, 18, SpaceVerbId::Remove, one(first.1), None);
+    result(&invoke_when_free(&mut owner, remove).await);
+    for follower in &mut followers {
+        follower.follows(&server, "open absent").await;
+    }
+    server.stop().await;
+}
+
 /// A main page whose private text is a field of another instance.
 const LINKS_A_TEXT: &str = r#"
 import {pattern,type Default,type PatternState,type Text} from "@commonfabric/pattern-language";
@@ -2824,6 +2952,78 @@ async fn a_withheld_text_of_the_main_page_is_absent_for_a_handler_and_a_rule() {
             texts.write(&mut owner, text).await;
         }
     }
+    server.stop().await;
+}
+
+/// The main page offers a text of the first person if a flag of the second one says so.
+/// A handler of the second person learns from the absence of the text what the flag says,
+/// so it cannot store for everybody whether the text is there. It can store that it
+/// lacks a text that no flag decides about.
+#[tokio::test]
+async fn a_handler_does_not_store_for_everybody_what_only_its_caller_may_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let space = space_for_root(&mut owner).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Writer);
+    commit(&mut owner, space, 10, grant).await;
+    let source = r#"
+import {handler,pattern,type Confidential,type Default,type PatternState} from "@commonfabric/pattern-language";
+type Person<T extends string> = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:T}];
+type State = {
+    text:Confidential<Default<string,"secret">,Person<"OWNER">>;
+    flag:Confidential<Default<boolean,false>,Person<"MEMBER">>;
+};
+const choose = handler<{},State>((_,s)=>{s.flag=true;});
+export const Page = pattern((s:PatternState<State>)=>({
+    choose:choose(s), text:s.text, passed:s.flag ? s.text : "x", computed:s.flag ? s.text+"!" : "x"
+}));
+"#
+    .replace("OWNER", &did(&id(1)))
+    .replace("MEMBER", &did(&id(2)));
+    let lock = save_as(&mut owner, space, &source, 11, true).await;
+    let root = instance(&mut owner, space, &lock, 12, &[]).await;
+    designate(&mut owner, root).await;
+    let source = r#"
+import {handler,pattern,type Default,type PatternState,UI,type Wish} from "@commonfabric/pattern-language";
+type State = {
+    text?:Wish<string,"space","text">;
+    passed?:Wish<string,"space","passed">;
+    computed?:Wish<string,"space","computed">;
+    told:Default<string,"nothing">;
+};
+const tell = (text:string|undefined)=>text===undefined ? "absent" : "there";
+const alone = handler<{},State>((_,s)=>{s.told="alone "+tell(s.text);});
+const passed = handler<{},State>((_,s)=>{s.told="passed "+tell(s.passed);});
+const computed = handler<{},State>((_,s)=>{s.told="computed "+tell(s.computed);});
+export const Page = pattern((s:PatternState<State>)=>({
+    alone:alone(s), passed:passed(s), computed:computed(s), [UI]:<p>{s.told}</p>
+}));
+"#;
+    let page = pattern(&mut owner, space, source, 13).await;
+    let app = instance(&mut owner, space, &page, 14, &[]).await;
+    let mut member = server.connect(2).await;
+    let mut told = vec![];
+    for (chosen, n) in [(false, 20), (true, 30)] {
+        if chosen {
+            invoke_unit(&mut member, root, "choose", n).await;
+        }
+        for (n, verb) in (n + 1..).zip(["passed", "computed", "alone"]) {
+            let call = unit_event(&mut member, app, verb, n).await;
+            let reply = invoke_when_free(&mut member, call).await;
+            let stored = matches!(reply.outcomes[0].kind, Outcome::Committed { .. });
+            told.push((chosen, verb, stored));
+        }
+    }
+    let expected = [false, true].map(|chosen| {
+        [
+            (chosen, "passed", false),
+            (chosen, "computed", false),
+            (chosen, "alone", true),
+        ]
+    });
+    assert_eq!(told, expected.concat());
+    shows(open(&server, 1, app, &page).await, "alone absent");
     server.stop().await;
 }
 
