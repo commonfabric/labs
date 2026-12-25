@@ -11707,6 +11707,48 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
     }
 
     #[test]
+    fn a_page_with_many_editors_of_one_text_gets_each_change_in_one_message() -> HostResult<()> {
+        let source = conditional_editor("<cf-code-editor $value={s.a}/>", "Private", true);
+        with_editor_page(&source, |shared, turn, [(owner, inbox), _], page| {
+            let root = crate::http::root_view(&page.plan.plan).unwrap().0;
+            open_view(shared, turn, owner, inbox, page.instance, root, 1)?;
+            let mut editor = placed_editors(turn.id, &page, 1)[0].clone();
+            const EDITORS: u32 = 1000;
+            for mount in 0..EDITORS {
+                editor.at.as_mut().unwrap().mount = mount;
+                ask_editor(shared, turn, owner, inbox, &editor, Action::Snapshot)?;
+            }
+            for id in [54, 55] {
+                let event = crate::protocol::EventMessage {
+                    space: turn.id.to_vec(),
+                    instance: page.instance.to_vec(),
+                    handler: page.verb,
+                    plan: Some(page.plan.hash.0),
+                    session_values: vec![],
+                    ..setter_message(id, &format!("text {id}"))
+                };
+                shared.serve(
+                    &mut turn.slot,
+                    owner,
+                    Request::View(ClientMessage::Event(event), Default::default()),
+                    Default::default(),
+                    Default::default(),
+                    Default::default(),
+                    &mut false,
+                )?;
+                let packets = std::iter::from_fn(|| inbox.try_recv().ok());
+                let messages: Vec<_> = packets.filter_map(|p| Delivery::decode(&p.0)).collect();
+                let [message] = &messages[..] else {
+                    panic!("{} messages", messages.len());
+                };
+                let mounts = message.iter().map(|d| d.editor.at.as_ref().unwrap().mount);
+                assert!(mounts.collect::<BTreeSet<_>>().into_iter().eq(0..EDITORS));
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
     fn an_address_that_no_part_of_the_page_has_is_unknown() -> HostResult<()> {
         let page = conditional_editor("<cf-code-editor $value={s.a}/>", "Private", true);
         with_editor_page(&page, |shared, turn, [(owner, inbox), _], page| {
