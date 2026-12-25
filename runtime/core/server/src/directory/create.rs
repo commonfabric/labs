@@ -1275,10 +1275,11 @@ impl Directory {
                 return Err("Invalid directory layout".into());
             }
         }
+        let catalog = Catalog::open(&root, records || data)?;
+        // The next start tries again. The other spaces do not wait for it.
         if let Err(error) = remove_moved(&root) {
             crate::auth::log_error("Cannot remove the files of a deleted space", error);
         }
-        let catalog = Catalog::open(&root, records || data)?;
         let worlds = super::engine::WorldPool::new(workers)?;
         let homes = crate::exec_core::roots::Homes::default();
         let cold = Mutex::new(super::catchup::Mounted::new()?);
