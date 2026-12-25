@@ -143,17 +143,17 @@ ms of the 250 ms median cold-open target for other bytes and work that cannot
 overlap the transfer.
 
 CI checks the production browser module's ABI and reports raw and compressed
-sizes for both Cargo's output and the final build. This standalone check
-enforces [a separate Wasm build ceiling](wasm-size-ceiling.txt) on the final
-build. Use Binaryen 132 on `PATH` to reproduce the optimization step.
+sizes for both Cargo's output, without the names of its functions, and the final
+build. This standalone check enforces
+[a separate Wasm build ceiling](wasm-size-ceiling.txt) on the final build. Use
+Binaryen 132 on `PATH` to reproduce the optimization step.
 
 ```sh
 bash wasm/build-browser.sh target/row-browser.wasm
-./check-wasm-size.sh --browser-abi target/browser/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
 ./check-wasm-size.sh --enforce --browser-abi target/row-browser.wasm
 ```
 
-The final build has no code that writes the text of a panic, because a module
+The final build traps at a panic without writing its text, because a module
 without imports cannot show it. When the core stops, the error's cause in the
 browser's console holds a stack such as `wasm-function[1234]:0x5a3c1`. To find
 the place:
@@ -161,7 +161,9 @@ the place:
 1. Check out the commit that made the module and run `build-browser.sh` with
    Binaryen on `PATH`. The build gives the same bytes (CORE-18).
 2. Find the line of `1234` in `target/row-browser.wasm.names`, which names each
-   function by its number. `rustfilt` makes the name readable.
+   function by its number. `rustfilt` makes the name readable. Equal functions
+   share one of their names, and code that Binaryen or the layout step put
+   together has none. The next line of the stack then tells more.
 3. Repeat the steps that led to the panic in a native test, which prints its
    text and its place in the source.
 

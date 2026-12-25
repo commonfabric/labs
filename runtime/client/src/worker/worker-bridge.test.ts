@@ -1,17 +1,20 @@
 /** Checks what the page learns about a browser core that stopped. */
 
 import {
+  assert,
   assertEquals,
   assertInstanceOf,
-  assertMatch,
   assertRejects,
 } from "@std/assert";
 import { it } from "@commonfabric/test-support/test";
 
 import { openWorkerCore } from "./worker-bridge.ts";
 
-/** A core whose `alloc` returns 8. Its other two functions trap. */
-function stoppingCore(): Uint8Array<ArrayBuffer> {
+/**
+ * A core of three functions. `alloc` returns 8, `dealloc` traps, and every
+ * other entry runs `body`.
+ */
+function stoppingCore(body: number[]): Uint8Array<ArrayBuffer> {
   const text = (value: string) => [
     value.length,
     ...new TextEncoder().encode(value),
@@ -39,28 +42,33 @@ function stoppingCore(): Uint8Array<ArrayBuffer> {
       3,
       ...[4, 0, 0x41, 8, 0x0b],
       ...[3, 0, 0, 0x0b],
-      ...[4, 0, 1, 0, 0x0b],
+      ...[body.length + 2, 0, ...body, 0x0b],
     ]),
   ]);
 }
 
-/** The address of the `unreachable` in the function that `tick` calls. */
-const TICK = "0x" + (stoppingCore().length - 2).toString(16);
-
 it("tells the place at which the browser core stopped", async () => {
-  const worker = openWorkerCore(stoppingCore());
-  try {
-    const error = await assertRejects(
-      async () => await worker.core.tick(1),
-      Error,
-      "Browser core worker failed",
-    );
-    assertInstanceOf(error.cause, Error);
-    // Not the address of `dealloc`, which would trap as well.
-    const [, first] = (error.cause.stack ?? "").split("\n");
-    assertMatch(first, new RegExp(`:wasm-function\\[\\d+\\]:${TICK}\\)?$`));
-    assertEquals(worker.failed, true);
-  } finally {
-    worker.close();
+  // No operation and `unreachable`, or a call of itself without an end.
+  for (const body of [[1, 0], [0x10, 2]]) {
+    const module = stoppingCore(body);
+    const worker = openWorkerCore(module.slice());
+    try {
+      const error = await assertRejects(
+        async () => await worker.core.tick(1),
+        Error,
+        "Browser core worker failed",
+      );
+      assertInstanceOf(error.cause, Error);
+      const [, first] = (error.cause.stack ?? "").split("\n");
+      // Deno prints 0 for the number of every function, unlike the browsers.
+      const [, address] = /:wasm-function\[\d+\]:0x([0-9a-f]+)\)?$/
+        .exec(first) ?? [];
+      // The code of `tick` is the end of the module. It has a byte before
+      // `body` and one after it.
+      assert(parseInt(address, 16) >= module.length - body.length - 2, first);
+      assertEquals(worker.failed, true);
+    } finally {
+      worker.close();
+    }
   }
 });

@@ -1,9 +1,10 @@
-"""Removes the texts of panics from the published browser module.
+"""Lets a panic trap at once in the published browser module.
 
 The module has no imports, so nobody can read the text of a panic. A caller
 learns only that the module stopped, and in which functions. Here each function
 that starts a panic becomes the trap that ends it, and the places in the source
-leave the data. The optimizer then removes the code that wrote the texts.
+leave the data. The optimizer then removes most of the code that wrote the
+texts. The fixed parts of the texts stay in the data.
 """
 
 import re
@@ -30,6 +31,8 @@ PANIC = re.compile(
     r"|_5alloc5alloc18handle_alloc_error"
     r"|_5alloc7raw_vec(12handle_error|17capacity_overflow)"
     r"|_7___rustc17rust_begin_unwind"
+    # The tables of these methods stay, but only a panic uses them.
+    r"|_3std9panicking13panic_handlerNt.*Payload.*"
     r")$"
 )
 
@@ -86,7 +89,9 @@ def without_locations(section):
         for base, start, size in segments:
             if base <= address and address + length <= base + size:
                 name = slice(start + address - base, start + address - base + length)
-                if re.fullmatch(rb"[\w./-]+\.rs", section[name]):
+                # Rust ends the file name of a location with a zero byte.
+                ended = slice(name.start, name.stop + 1)
+                if re.fullmatch(rb"[\w./-]+\.rs\0", section[ended]):
                     return name
 
     files = set()

@@ -66,7 +66,9 @@ chmod +x cf
 ```
 
 The archive also includes `SHA256SUMS`. The independently pinned digest above
-checks the downloaded binary against the version the consumer selected.
+checks the downloaded binary against the version the consumer selected. The file
+`commonfabric_core_wasm.wasm.names` names the functions of the browser module,
+for [the stack of a stopped module](../../runtime/core/README.md#core-17-browser-startup-budget).
 
 ## Reaching the bastion
 

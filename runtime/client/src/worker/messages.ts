@@ -39,6 +39,6 @@ export type WorkerReply =
   | WorkerResult
   | {
     readonly failed: true;
-    /** The core's trap. Its stack names functions by number, without data. */
+    /** What stopped the core. Its stack has the numbers of the functions. */
     readonly trap?: Error;
   };

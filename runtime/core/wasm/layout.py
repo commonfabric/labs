@@ -439,7 +439,7 @@ if __name__ == "__main__":
     source = Path(sys.argv[1]).read_bytes()
     known = function_names(source)
     source = without_names(source)
-    names = [known.get(i, "") for i in range(len(unpack(source)[1]))]
+    names = [known.get(i, "merged code") for i in range(len(unpack(source)[1]))]
     # The module without names is a candidate too, so it can stay as it is.
     if sys.argv[3:] != ["--strip"]:
         source = reorder(deduplicate(outline(source, names), names), layout, names)

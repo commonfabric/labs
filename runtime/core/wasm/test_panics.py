@@ -18,6 +18,8 @@ PANICS = [
     CORE + "6option13unwrap_failed",
     "_RNvNtNtCszmZzrkA6DC_4core9panicking11panic_const23panic_const_div_by_zero",
     "_RNvNtCsjGPLWqvjYkG_5alloc5alloc18handle_alloc_error",
+    "_RNvXs1_NvNtCsdbbrUESbhuj_3std9panicking13panic_handlerNtB5_16StaticStrPayload"
+    "NtNtCsjGPLWqvjYkG_5alloc9panicking12PanicPayload3get",
     "_RNvCs6dWlJzLIJ2Z_7___rustc17rust_begin_unwind",
 ]
 # Each contains the path of a panic, but does other work.
@@ -54,7 +56,7 @@ def location(address, name, line=12, column=5):
 
 class PanicsTest(unittest.TestCase):
     name = b"exec/src/client/mod.rs"
-    data = location(ADDRESS + 16, name) + name
+    data = location(ADDRESS + 16, name) + name + b"\0"
 
     def test_replaces_only_the_functions_that_start_a_panic(self):
         names = OTHERS + PANICS
@@ -75,23 +77,26 @@ class PanicsTest(unittest.TestCase):
             panics.stop_at_panics(module(PANICS, self.data, b"other"))
 
     def test_clears_only_locations_and_their_file_names(self):
+        # No zero byte follows this name, so it belongs to the program.
         text = b"see mod.rs"
+        table = text[4:]
         kept = [
             text,
-            bytes(2),
+            b"!!",
             # A text alone, and a text that is not the name of a file.
             struct.pack("<2I", ADDRESS, len(text)),
             location(ADDRESS, text),
+            location(ADDRESS + 4, table),
             # Two texts beside each other, the first of them a file name.
             struct.pack("<4I", ADDRESS + 4, 6, ADDRESS, len(text)),
         ]
         before = b"".join(kept)
         start = ADDRESS + len(before)
         places = location(start + 32, self.name) + location(start + 32, self.name, 7)
-        data = before + places + self.name + b"end"
+        data = before + places + self.name + b"\0end"
         result = panics.stop_at_panics(module(PANICS, data))
         cleared = bytes(len(places) + len(self.name))
-        expected = module(PANICS, before + cleared + b"end")
+        expected = module(PANICS, before + cleared + b"\0end")
         self.assertEqual(
             dict(layout.framed_sections(result))[11],
             dict(layout.framed_sections(expected))[11],

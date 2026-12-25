@@ -9,6 +9,7 @@ fi
 
 # The browser suites use the module published by row-assets in this job.
 # Each fixture owns its copy, including tests that replace browser assets.
+rm -f "$1.names"
 if [[ -n ${CF_TEST_BROWSER_WASM:-} ]]; then
   cp "$CF_TEST_BROWSER_WASM" "$1"
   exit 0
@@ -20,8 +21,12 @@ target="${CARGO_TARGET_DIR:-$core/target}/browser"
 # The steps after Cargo need the names of the functions. Without their tools,
 # Cargo removes the names.
 strip=symbols
-if command -v wasm-opt >/dev/null 2>&1 && command -v python3 >/dev/null; then
-  strip=debuginfo
+if command -v wasm-opt >/dev/null 2>&1; then
+  if command -v python3 >/dev/null; then
+    strip=debuginfo
+  else
+    echo "build-browser: no optimization without python3" >&2
+  fi
 fi
 (
   cd "$core"
@@ -47,6 +52,12 @@ fi
 input="$target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm"
 scratch=$(mktemp -d "$1.XXXXXXXX")
 trap 'rm -rf "$scratch"' EXIT
+named=
+if [[ $strip == debuginfo ]]; then
+  named=$input
+  input="$scratch/cargo.wasm"
+  python3 "$core/wasm/layout.py" "$named" "$input" --strip
+fi
 output="$scratch/browser.wasm"
 size=$(gzip -n -9 -c <"$input" | wc -c)
 printf 'Browser Wasm (raw, gzip): Cargo (%d, %d)\n' "$(wc -c <"$input")" "$size"
@@ -63,10 +74,9 @@ select_smaller() {
   fi
 }
 
-named=
-if [[ $strip == debuginfo ]]; then
+if [[ -n $named ]]; then
   # Nobody can read the text of a panic in a module without imports.
-  python3 "$core/wasm/panics.py" "$input" "$scratch/panics.wasm"
+  python3 "$core/wasm/panics.py" "$named" "$scratch/panics.wasm"
   # Keep merged functions on the browser's existing instruction set.
   # With all features enabled Binaryen can introduce typed call_ref.
   # Inline only tiny wrappers before merging common bodies, then remove
@@ -102,7 +112,6 @@ fi
 
 # The error of a stopped module names its functions by number. This file has a
 # line with the name of each.
-rm -f "$1.names"
 if [[ -f $input.names ]]; then
   mv "$input.names" "$1.names"
 fi

@@ -164,11 +164,13 @@ browser (D1). Both builds are held to one result for one input.
   a committed build, a published build whose hash is committed, or a
   build made in continuous integration and embedded with the browser
   files in the server binary (D43).
-  The served build has no code that writes the text of a panic. The error that the page
-  reports for a stopped core has the stack of the trap as its cause, and
-  the build writes the names of the functions in that stack to a file.
 - **CORE-19.** The two builds make the same observations on one recorded
   sequence of calls ([The four tests](#the-four-tests)).
+
+A panic in the served build traps at once, without writing its text. The error
+that the page reports for a stopped core has this trap as its cause, with a
+stack that numbers the functions. The build writes the names of the functions
+to a file that no page loads.
 
 ### The entry points
 
