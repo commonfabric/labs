@@ -87,11 +87,12 @@ count.
 ### 0. A sign without work by the author
 
 If a press has no answer after 150 ms and the page shows no result, the pressed
-control pulses and gets `aria-busy`. The sign ends when every press of the
-control has its answer or its refusal, or when the view ends. While the server is
+control pulses and gets `aria-busy`. The sign ends when the page changes for the
+press, or with the answer, a refusal or the end of the view. While the server is
 busy or the connection is lost, an open press keeps it. A control that asks for
-a separate confirmation gets the sign only after that. The full rules are in the
-[client specification](../specs/compiled-row-runtime/09-client-and-rendering.md).
+a separate confirmation gets the sign only after that. The [client
+specification](../specs/compiled-row-runtime/09-client-and-rendering.md) has the
+full rules under "The sign on a pressed control".
 
 ### 1. Send the rows of a short list
 
