@@ -203,6 +203,8 @@ describe("protocol", () => {
     for (const fields of [[...eight, "8"], [""], ["ü".repeat(65)]]) {
       expect(() => write(fields)).toThrow(RangeError);
     }
+    // Without a name, the notice itself says that something was lost.
+    expect(() => write([], false)).toThrow(TypeError);
 
     // The bytes before the content end with its tag and its length.
     const base = encodeMessage({ ...frame, outcomes: [reply(["a"])] });

@@ -4284,7 +4284,8 @@ impl Execution<'_> {
             };
             // A caller learns of a dropped value only if this event wrote it
             // and the caller may read it (CALL-31). The delivery of the outcome
-            // checks the row and adds the name.
+            // checks the row and adds the name. It does not have the label, so a
+            // value with a time limit is not reported: the time can pass before.
             if let Input::Verb(peer, ..) = input {
                 let wrote = |field| {
                     run.changes.iter().any(|entry| match &entry.change {
@@ -4294,10 +4295,13 @@ impl Execution<'_> {
                     })
                 };
                 let reads = |label| {
+                    use commonfabric_core_kernel::Atom;
                     let time = event.admitted_at_seconds();
                     let clearance = crate::describe::clearance_at(actor, &classes, time);
                     labels.resolve(label).is_ok_and(|shape| {
+                        let mut atoms = shape.confidentiality().iter().flatten();
                         shape.exchange_units().is_empty()
+                            && !atoms.any(|atom| matches!(atom, Atom::Expires(_) | Atom::Ttl(_)))
                             && clearance.allows(shape)
                             && peer
                                 .verified

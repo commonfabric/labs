@@ -249,7 +249,10 @@ function readNotKept(bytes: Bytes): NotKept {
 }
 
 function writeNotKept({ fields, others }: NotKept): Bytes {
-  if (!fields.length) return new Uint8Array();
+  if (!fields.length) {
+    if (!others) throw new TypeError("Missing name of a dropped value");
+    return new Uint8Array();
+  }
   if (fields.length > maxLostNames) {
     throw new RangeError("Too many names of dropped values");
   }

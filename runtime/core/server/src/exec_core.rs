@@ -5349,8 +5349,12 @@ fn check_delivery(
                         })
                 })
         });
-    let mut visible = |id: &[u8; 32]| -> HostResult<bool> {
+    // An ID alone stands for the row that has it, in whichever relation.
+    let mut visible_in = |id: &[u8; 32], relation: Option<RelationKey>| -> HostResult<bool> {
         for key in snapshot.relations() {
+            if relation.is_some_and(|relation| relation != key) {
+                continue;
+            }
             let Some(row) = snapshot.get(key, id)? else {
                 continue;
             };
@@ -5399,13 +5403,20 @@ fn check_delivery(
             row,
         } = &lost
             && !kept.contains(&(*plan, *relation, *field))
-            && visible(row)?
+            && visible_in(
+                row,
+                Some(RelationKey {
+                    lineage: installed.lineage,
+                    relation: RelationId(*relation),
+                }),
+            )?
         {
             kept.insert((*plan, *relation, *field));
             not_kept.push(lost);
         }
     }
     receipt.not_kept = not_kept;
+    let mut visible = |id: &[u8; 32]| visible_in(id, None);
     match &mut receipt.disposition {
         Disposition::Committed { minted, result, .. } => {
             let mut keep = Vec::new();

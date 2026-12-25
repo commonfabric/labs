@@ -416,7 +416,9 @@ event settles when its batch is durable. The request leaves afterward
   event commits without that value. The reply to it then carries tag 4. The
   sender gets the tag only where the event itself wrote the value, the
   value is not the default that the instance reads there, and the sender
-  may read the value's label and the row. A person with the role `sender`
+  may read the value's label and the row. A value whose label has a time
+  limit is not reported, because the time can pass before the reply is
+  delivered. A person with the role `sender`
   may read a row only if its label names them (SHARE-15). A reply that is
   not `committed` has no such tag, and no other session is told. Where a
   handler calls a verb of such an instance, the call can lose a value too.
