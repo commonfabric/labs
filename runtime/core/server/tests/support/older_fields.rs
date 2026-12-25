@@ -62,7 +62,7 @@ pub(super) struct Older {
     dir: tempfile::TempDir,
     pub server: Server,
     pub owner: Socket,
-    target: Space,
+    pub target: Space,
     pub lock: PlanLock,
     revision: u64,
     pub page: Space,
@@ -132,10 +132,22 @@ impl Older {
     }
 
     pub async fn shows(&mut self, view: &str, value: Value) {
+        self.shows_on(None, view, value).await;
+    }
+
+    pub async fn shows_on(&mut self, branch: Option<u64>, view: &str, value: Value) {
         let view = self.lock.views.active[&format!("entry#Card.{view}")];
-        let rows = super::rows(&mut self.owner, self.card, view, None).await;
+        let rows = super::rows(&mut self.owner, self.card, view, branch).await;
         let shown = contains_value(&rows, value.clone());
         assert!(shown, "no {value:?} in {}", String::from_utf8_lossy(&rows));
+    }
+
+    pub async fn call_on(&mut self, branch: u64, verb: &str, nonce: u8) {
+        let event = unit_event(&mut self.owner, self.card, verb, nonce).await;
+        let event = ClientMessage::Event(event).encode_scoped(Some(branch));
+        let reply = exchange(&mut self.owner, event.unwrap()).await;
+        let (reply, _) = FrameMessage::decode_batch(&reply).unwrap();
+        assert_eq!(result(&reply), &Value::Unit);
     }
 
     pub async fn restart(self) -> Self {

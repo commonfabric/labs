@@ -2,7 +2,7 @@
 //! changed the indexes of a list. All instances keep that list in one table,
 //! and the table has the indexes of the installed plan.
 
-use super::instance_bindings::open_view;
+use super::instance_bindings::{fork_now, open_view};
 use super::older_fields::{Older, text};
 use super::*;
 use commonfabric_core_ir::{
@@ -324,12 +324,16 @@ impl Tab {
     /// Follows the view until it shows these texts.
     async fn until(&mut self, texts: &[&str]) {
         while self.lists.texts() != texts {
-            let bytes = receive(&mut self.socket).await;
-            let (frame, ended) = FrameMessage::decode_batch(&bytes).unwrap();
-            assert!(ended.is_empty(), "{:?}", self.lists.texts());
-            for delta in &frame.deltas {
-                self.lists.apply(&delta.delta, true);
-            }
+            self.follow().await;
+        }
+    }
+
+    async fn follow(&mut self) {
+        let bytes = receive(&mut self.socket).await;
+        let (frame, ended) = FrameMessage::decode_batch(&bytes).unwrap();
+        assert!(ended.is_empty(), "{:?}", self.lists.texts());
+        for delta in &frame.deltas {
+            self.lists.apply(&delta.delta, true);
         }
     }
 }
@@ -470,4 +474,78 @@ async fn an_older_instance_finds_a_line_that_another_call_adds() {
     }
     let (rows, _) = older.stop().await.stored("entry#Page.lines");
     assert_eq!(rows.len(), 1);
+}
+
+/// A branch from after the save has the card with its earlier plan too.
+#[tokio::test]
+async fn an_older_instance_writes_on_a_branch() {
+    for form in FORMS {
+        let mut older = Older::new(&listed(FORMS[0])).await;
+        older.call("fill", 70).await;
+        if form != FORMS[0] {
+            older.save(listed(form)).await;
+        }
+        let branch = fork_now(&mut older.owner, older.target, 80).await;
+        older.call_on(branch, "add", 71).await;
+        older.call_on(branch, "raise", 72).await;
+        older.shows_on(Some(branch), "best", text("five")).await;
+        let count = Value::number(6.0);
+        older.shows_on(Some(branch), "count", count).await;
+        older.shows("count", Value::number(5.0)).await;
+        older.server.stop().await;
+    }
+}
+
+/// The first line of each group, of which the server keeps the order as long
+/// as a tab shows it.
+const FIRST: &str = "[...new Set(s.lines.map(line=>line.group))].map(group=>s.lines.filter(line=>line.group === group).toSorted(high)[0]).toSorted(high).slice(0,5).map(line=>({text:line.text}))";
+
+const GROUPED: &str = r#"
+import {handler,pattern,type Default,type InstanceRef,type JSX,type PatternState,type Verb,UI} from "@commonfabric/pattern-language";
+interface Bare {}
+interface Line {text:string; group:string; rank:number}
+interface Shown { fill:Verb<void>; add:Verb<void>; other:Verb<void>; firsts:{text:string}[]; [UI]:JSX.Element }
+type CardInput = {lines:Line[]};
+const high = (a:Line,b:Line)=>b.rank-a.rank;
+const fill = handler<void,CardInput>((_,s)=>{
+    for (const text of ["one","two"]) {
+        s.lines.push({text, group:text === "one" ? "a" : "b", rank:text === "one" ? 1 : 2});
+    }
+});
+const add = handler<void,CardInput>((_,s)=>{ s.lines.push({text:"three", group:"a", rank:3}); });
+const other = handler<void,CardInput>((_,s)=>{ s.lines.push({text:"four", group:"b", rank:4}); });
+export const Card = pattern<CardInput,Shown>((s:PatternState<CardInput>)=>({
+    fill:fill(s), add:add(s), other:other(s), firsts:FIRST, [UI]: <p>card</p>
+}));
+type State = {lines:Line[]; cards:Default<{piece:InstanceRef<Bare>}[],[]>};
+const keep = handler<void,State>((_,s)=>{
+    const piece:InstanceRef<Bare> = Card({lines:[]});
+    s.cards.push({piece});
+});
+const lend = handler<void,State>((_,s)=>{
+    const piece:InstanceRef<Bare> = Card({lines:s.lines});
+    s.cards.push({piece});
+});
+export const Page = pattern((s:PatternState<State>)=>({
+    keep:keep(s), lend:lend(s), firsts:FIRST, [UI]: <main>page</main>
+}));
+"#;
+
+/// A tab stays open while a save removes the index and another one brings it
+/// back. The changes from between the two are not in the log of the index.
+#[tokio::test]
+async fn an_open_view_is_right_after_its_index_comes_back() {
+    let indexed = GROUPED.replace("FIRST", FIRST);
+    let mut older = Older::new(&indexed).await;
+    older.call("fill", 70).await;
+    let mut tab = Tab::open(&older, "firsts").await;
+    tab.until(&["two", "one"]).await;
+    older
+        .save(GROUPED.replace("FIRST", "s.lines.map(line=>({text:line.text}))"))
+        .await;
+    older.call("add", 71).await;
+    older.save(indexed).await;
+    older.call("other", 72).await;
+    tab.until(&["four", "three"]).await;
+    older.server.stop().await;
 }
