@@ -864,6 +864,43 @@ fn a_page_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
     Ok(())
 }
 
+/// An answer about a named row must not tell a reader that a row exists whose
+/// label hides it from them.
+#[test]
+fn a_reader_knows_of_a_row_only_if_its_label_allows_it() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let (core, mut store, mut labels, actor, _) = prepared_plan(dir.path(), &fixture());
+    let own = Atom::User(did(&actor.principal.0));
+    let other = Atom::User(did(&[7; 32]));
+    // Each inner list names people of whom one is enough.
+    let readers = [
+        vec![vec![own.clone()]],
+        vec![vec![other.clone()]],
+        vec![vec![own.clone(), other.clone()]],
+        vec![vec![own], vec![other]],
+    ];
+    let stored = readers.map(|confidentiality| Label {
+        confidentiality,
+        ..Default::default()
+    });
+    let classes = labels.intern_labels(&mut store, &stored)?;
+    let policy = BrowserPolicy {
+        position: labels.position(),
+        time: 5,
+        ..Default::default()
+    };
+    let session = BrowserSession {
+        principal: did(&actor.principal.0),
+        id: vec![],
+    };
+    let knows = core.bindings.knows(actor, &session, &policy, &labels)?;
+    assert!(knows(0), "a public row");
+    let known: Vec<_> = classes.iter().map(|&class| knows(class)).collect();
+    assert_eq!(known, [true, false, true, false]);
+    assert!(!knows(u32::MAX), "a label that the store does not have");
+    Ok(())
+}
+
 #[test]
 fn refused_first_image_rolls_back_new_and_replacement_registrations() -> HostResult<()> {
     let dir = tempfile::tempdir()?;
