@@ -230,6 +230,34 @@ describe("CFCollapsible", () => {
       }
     });
 
+    for (const state of ['disabled tabindex="-1"', "hidden"]) {
+      it(`keeps its Tab stop beside a component that is ${state}`, async () => {
+        const { trigger } = await mountText();
+        const inside = document.createElement("div");
+        inside.innerHTML = `<div ${state}></div>`;
+        const button = document.createElement("button");
+        button.disabled = state !== "hidden";
+        inside.children[0]!.attachShadow({ mode: "open" }).append(button);
+        trigger.append(inside);
+        await settle();
+        expect(trigger.tabIndex).toBe(0);
+      });
+    }
+
+    it("leaves the role of a control that leaves the slot", async () => {
+      const { element, trigger } = await mountText();
+      const control = document.createElement("div");
+      control.setAttribute("role", "link");
+      control.slot = "trigger";
+      trigger.replaceWith(control);
+      const slot = part(element, 'slot[name="trigger"]');
+      slot.dispatchEvent(new Event("slotchange"));
+      expect(control.getAttribute("role")).toBe("button");
+      control.removeAttribute("slot");
+      slot.dispatchEvent(new Event("slotchange"));
+      expect(control.getAttribute("role")).toBe("link");
+    });
+
     it("adds no Tab stop to a component whose own control is disabled", async () => {
       const element = new CFCollapsible();
       const trigger = document.createElement("div");

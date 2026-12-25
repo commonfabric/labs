@@ -4,15 +4,15 @@ import { classMap } from "lit/directives/class-map.js";
 import { BaseElement } from "../../core/base-element.ts";
 import { collapsibleStyles } from "./styles.ts";
 
-/** What takes the focus by itself, unless it is out of the Tab order. */
+/** What can take the focus by itself. */
 const focusable = "a[href],button,input,select,textarea,summary,[tabindex]";
 
 /** What this element sets on a trigger while it is in the slot. */
-const marks = ["role", "aria-controls", "aria-disabled", "aria-expanded"];
+const marks = ["aria-controls", "aria-disabled", "aria-expanded"];
 
 /**
- * Returns whether a person can use a control below `root`, also in components.
- * Adds each shadow root on the way to `roots`.
+ * Returns whether a person can reach a control below `root` with Tab, also in
+ * components. Adds each shadow root on the way to `roots`.
  */
 function hasControl(root: Element | ShadowRoot, roots: Set<Node>): boolean {
   let found = false;
@@ -22,12 +22,11 @@ function hasControl(root: Element | ShadowRoot, roots: Set<Node>): boolean {
     found = hasControl(shadow, roots);
   }
   for (const element of root.querySelectorAll("*")) {
-    found ||= element.matches(focusable) && !element.matches(":disabled") &&
-      !element.closest("[hidden]");
-    if (element.shadowRoot && hasControl(element.shadowRoot, roots)) {
-      found = true;
-    }
+    const inner = !!element.shadowRoot && hasControl(element.shadowRoot, roots);
     if (element.shadowRoot) roots.add(element.shadowRoot);
+    const own = element.matches(focusable) && !element.matches(":disabled") &&
+      !element.matches('[tabindex^="-"]');
+    found ||= (inner || own) && !element.closest("[hidden]");
   }
   return found;
 }
@@ -65,8 +64,8 @@ export class CFCollapsible extends BaseElement {
   private _triggerSlot: HTMLSlotElement | null = null;
   private _triggerWrapperEl: HTMLElement | null = null;
 
-  /** The triggers that have the attributes of a trigger. */
-  readonly #marked = new Set<HTMLElement>();
+  /** The triggers with the attributes of a trigger, and their own roles. */
+  readonly #marked = new Map<HTMLElement, string | null>();
 
   /** The triggers that take the focus only because this element lets them. */
   readonly #tabStops = new Set<HTMLElement>();
@@ -158,6 +157,9 @@ export class CFCollapsible extends BaseElement {
 
   private setupTriggerHandlers(): void {
     for (const element of this.#triggerElements()) {
+      if (!this.#marked.has(element)) {
+        this.#marked.set(element, element.getAttribute("role"));
+      }
       element.setAttribute("role", "button");
       element.setAttribute("aria-controls", "collapsible-content");
     }
@@ -173,7 +175,6 @@ export class CFCollapsible extends BaseElement {
     const triggers = this.#triggerElements();
     const roots = new Set<Node>(triggers);
     for (const trigger of triggers) {
-      this.#marked.add(trigger);
       const own = !this.#tabStops.has(trigger) && trigger.matches(focusable);
       // A component whose own control is disabled is a disabled control.
       const component = !!trigger.shadowRoot?.querySelector(focusable);
@@ -181,11 +182,13 @@ export class CFCollapsible extends BaseElement {
         this.#removeTabStop(trigger);
       } else this.#tabStops.add(trigger);
     }
-    for (const trigger of this.#marked) {
+    for (const [trigger, role] of this.#marked) {
       if (triggers.includes(trigger)) continue;
       this.#marked.delete(trigger);
       this.#removeTabStop(trigger);
       for (const name of marks) trigger.removeAttribute(name);
+      if (role === null) trigger.removeAttribute("role");
+      else trigger.setAttribute("role", role);
       trigger.style.cursor = "";
     }
     this.updateTriggerAttributes();
