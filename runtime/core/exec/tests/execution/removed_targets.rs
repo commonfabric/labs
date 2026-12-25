@@ -53,35 +53,32 @@ impl Links {
         Self::compile(readers, None)
     }
 
-    /// Compiles the pattern for two lists of tasks, each with its readers.
+    /// Compiles the pattern for two lists, each with its readers. Their rows have
+    /// one shape, so a reference to a task can name a row of either list.
     fn with_lists(readers: &str, others: &str) -> Self {
         Self::compile(readers, Some(others))
     }
 
     fn compile(readers: &str, others: Option<&str>) -> Self {
-        let list = |readers| match readers {
-            EVERYBODY => "Default<Task[], []>".to_owned(),
-            readers => format!("Confidential<Default<Task[], []>, {readers}>"),
+        let list = |row, readers| match readers {
+            EVERYBODY => format!("Default<{row}[], []>"),
+            readers => format!("Confidential<Default<{row}[], []>, {readers}>"),
         };
-        let tasks = list(readers);
-        // With two lists of tasks, a reference has no list to search. A search of
-        // a list that only Alice may read is no output for everybody.
-        let found = match (readers, others) {
-            (ALICE, _) | (_, Some(_)) => "",
+        let tasks = list("Task", readers);
+        // A search of a list that only Alice may read is no output for everybody.
+        let found = match readers {
+            ALICE => "",
             _ => {
                 r#"found: s.links.map((l) => ({ text: l.note, title: s.tasks.find((t) => t === l.task)?.title ?? "none" })),"#
             }
         };
-        let tested = match others {
-            Some(_) => "",
-            None => {
-                "tested: s.links.map((l) => ({ text: l.note, unread: isUnavailable(l.task.title) })),"
-            }
-        };
-        let others = others.map_or(String::new(), |others| format!("others: {};", list(others)));
+        let others = others.map_or(String::new(), |others| {
+            format!("others: {};", list("Other", others))
+        });
         let compiled = compile_pattern(&format!(
             r#"import {{type Confidential, type CurrentPrincipal, type Default, isUnavailable, pattern, type PatternState}} from "@commonfabric/pattern-language";
 interface Task {{ title: string }}
+interface Other {{ title: string }}
 interface Link {{ note: string; task: Task; also?: Task }}
 interface State {{
   tasks: {tasks};
@@ -92,7 +89,7 @@ export const Links = pattern((s: PatternState<State>) => ({{
   notes: s.links.map((l) => ({{ text: l.note }})),
   also: s.links.map((l) => ({{ text: l.note, title: l.also?.title ?? "none" }})),
   titles: s.links.map((l) => ({{ text: l.note, title: l.task.title }})),
-  {tested}
+  tested: s.links.map((l) => ({{ text: l.note, unread: isUnavailable(l.task.title) }})),
   {found}
 }}));"#
         ));
@@ -363,7 +360,7 @@ fn a_reader_finds_a_row_that_evidence_releases() {
     assert_eq!(also, [text("note"), text("none")]);
 }
 
-/// Two lists have rows of one type. A reader gets the same, under the same
+/// Two lists have rows of one shape. A reader gets the same, under the same
 /// label, before and after a row of either list is gone that the reader may not
 /// know of.
 #[test]
