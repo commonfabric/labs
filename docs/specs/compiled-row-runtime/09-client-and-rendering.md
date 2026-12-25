@@ -886,8 +886,9 @@ server's durable store (DATA-24).
 - **CLIENT-53.** A handler that reads session-scope rows and writes rows of
   another scope runs on the client as a prediction and on the server for the
   commit. The plan lists the session-scope fields the handler reads, and the
-  `event` message carries their values. On the server they are inputs of the
-  event, with the label of a value the acting principal supplied.
+  `event` message carries the values that they had before the handler ran. On
+  the server they are inputs of the event, with the label of a value the acting
+  principal supplied.
 - **CLIENT-138.** With the feature `event-provenance` (CONN-5), an `event`
   states where the control was and where its values are from. The place is the
   subscription, the template with its nested patterns and its row, the number of
