@@ -1138,8 +1138,9 @@ impl Execution<'_> {
                 keys.retain(|(key, _)| !context::contextual(plan, key.relation));
             }
             let clearance = crate::describe::clearance_at(actor, &store, time);
+            let mut reader = branch.reader(core.store(), actor, &clearance).ok()?;
             for (key, id) in keys {
-                if let Some(row) = branch.get(core.store(), actor, &clearance, key, &id).ok()? {
+                if let Some(row) = reader.get(key, &id).ok()? {
                     collect(key, row.clone().into());
                 }
             }
