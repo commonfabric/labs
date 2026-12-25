@@ -16,6 +16,12 @@ import { installGlobals } from "./browser-globals.ts";
 const owner = new Uint8Array(32).fill(1);
 const principal = didFromDigest(owner);
 
+/** One page as the server sends it: the place of each row, and its fields. */
+function page(rows: ReturnType<typeof row>[], hasMore = false) {
+  const places = rows.map(({ id }, at) => ({ kind: "place", id, at }));
+  return { hasMore, edits: [...places, ...rows] };
+}
+
 function row(id: number, values: Record<string, ResultValue>) {
   return {
     kind: "update",
@@ -77,14 +83,12 @@ async function review(
       }),
       read(view: number, { window }: { window: { cursor: Bytes } }) {
         if (view === 3) {
-          return {
-            edits: [
-              row(1, {
-                subject: { kind: "bytes", value: owner },
-                role: { kind: "enum", value: role },
-              }),
-            ],
-          };
+          return page([
+            row(1, {
+              subject: { kind: "bytes", value: owner },
+              role: { kind: "enum", value: role },
+            }),
+          ]);
         }
         if (view === 6) return { edits: [] };
         if (view !== 42) throw new Error("Unexpected view");
@@ -100,11 +104,10 @@ async function review(
           if (window.cursor.toHex() !== "04".repeat(32)) {
             throw new Error("Wrong cursor");
           }
-          return { edits: [row(5, { issuer, lineage: lineage(5) })] };
+          return page([row(5, { issuer, lineage: lineage(5) })]);
         }
-        return {
-          hasMore: true,
-          edits: [
+        return page(
+          [
             row(1, {
               issuer,
               lineage: lineage(1),
@@ -122,9 +125,9 @@ async function review(
               holds: { kind: "bool", value: false },
             }),
             row(4, { issuer, sourceSpace: lineage(7), publisher: lineage(8) }),
-            { kind: "place", id: "04".repeat(32), at: 3 },
           ],
-        };
+          true,
+        );
       },
     };
     await membersPanel(
