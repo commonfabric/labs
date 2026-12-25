@@ -501,8 +501,6 @@ impl Live {
         {
             return Ok((self, vec![], false));
         }
-        self.core
-            .retain_outcomes(now() as i64, settings.clock_lead_ms.unwrap_or(60_000))?;
         // A first write by a new principal may need to install private
         // label classes before it can join this space's ordinary batches.
         let classes = LabelStore::open(self.core.store())?;
