@@ -622,3 +622,23 @@ fn a_handler_can_return_the_call_of_a_function_without_a_result() {
         );
     }
 }
+
+/// Moving work to a later event takes `once`, and the error says so.
+#[test]
+fn a_handler_that_calls_a_handler_of_its_pattern_is_told_what_to_write() {
+    let source = |body: &str| {
+        request(&format!(
+            "import {{ handler, pattern, type Default, type PatternState }} from '@commonfabric/pattern-language';
+type State = {{ count: Default<number, 0> }};
+const add = handler<{{ by: number }}, State>(({{ by }}, s) => {{ s.count += by; }});
+const twice = handler<void, State>((_, s) => {{ {body} }});
+export default pattern((s: PatternState<State>) => ({{ count: s.count, add: add(s), twice: twice(s) }}));"
+        ))
+    };
+    accepted(&source("s.count += 2;"));
+    let error = refused(&source("add(s)({ by: 1 });"), "LANG-41");
+    assert_eq!(error.line, 4);
+    for way in ["to a function", "`once`"] {
+        assert!(error.message.contains(way), "{error:?}");
+    }
+}
