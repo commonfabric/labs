@@ -1824,6 +1824,7 @@ fn search_map_with_external_reads_requires_full_evaluation() {
         let view = ViewId(plan.updated_lock.views.active[&format!("entry#List.{name}")]);
         let query = &executable.queries[&executable.views[&view].query];
         assert!(Site::windowed(&executable, query).is_none(), "{query:?}");
+        assert!(Site::of_hits(&executable, query).is_none(), "{query:?}");
     }
     // Isolate each effect on an otherwise eligible trailing Map. A captured
     // binding can also lower to a Project with explicit arguments.
@@ -1837,6 +1838,7 @@ fn search_map_with_external_reads_requires_full_evaluation() {
     let input = *executable.inputs.keys().next().unwrap();
     executable.functions[i].effects.reads.inputs.insert(input);
     assert!(Site::windowed(&executable, query).is_none());
+    assert!(Site::of_hits(&executable, query).is_none());
     executable.functions[i].effects.reads.inputs.clear();
     executable.functions[i]
         .effects
@@ -1846,7 +1848,21 @@ fn search_map_with_external_reads_requires_full_evaluation() {
             relation: site.relation,
             field: site.columns()[0],
         });
+    // A field of the hit's own row needs no other row, but one of another list
+    // does.
     assert!(Site::windowed(&executable, query).is_none());
+    assert!(Site::of_hits(&executable, query).is_some());
+    let mut other = site.relation;
+    other.0 += 1;
+    executable.functions[i]
+        .effects
+        .reads
+        .fields
+        .insert(FieldUse {
+            relation: other,
+            field: site.columns()[0],
+        });
+    assert!(Site::of_hits(&executable, query).is_none());
 }
 
 #[tokio::test]

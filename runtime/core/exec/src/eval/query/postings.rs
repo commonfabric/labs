@@ -76,6 +76,22 @@ impl Site {
     /// A directory view can load just the winning rows if later operators
     /// cannot inspect other rows or change which hits belong to the page.
     pub fn windowed(plan: &ExecutablePlan, query: &QueryDef) -> Option<Self> {
+        Self::of_hits(plan, query).filter(|_| {
+            let mut nodes = query.nodes.iter().skip(2);
+            nodes.all(|node| match &node.operator {
+                Operator::Map { function, .. } => {
+                    let reads = &plan.functions[function.0 as usize].effects.reads;
+                    reads.fields.is_empty()
+                }
+                _ => true,
+            })
+        })
+    }
+
+    /// The search of a query that needs the rows of its hits and no others. It
+    /// can read the fields of these rows. A row with `plain_columns` refers to no
+    /// other row, so a function that takes only a hit cannot reach one.
+    pub fn of_hits(plan: &ExecutablePlan, query: &QueryDef) -> Option<Self> {
         Self::new(plan, query, 0).filter(|site| {
             crate::eval::indexed::plain_columns(plan, &plan.relations[&site.relation])
                 && matches!(
@@ -98,7 +114,7 @@ impl Site {
                             reads.queries.is_empty()
                                 && reads.relations.is_empty()
                                 && reads.inputs.is_empty()
-                                && reads.fields.is_empty()
+                                && reads.fields.iter().all(|f| f.relation == site.relation)
                         }
                         Operator::Apply { .. } => counts(plan, query),
                         _ => false,

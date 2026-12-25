@@ -910,7 +910,7 @@ impl Read<'_> {
                             && (projection.loaded.contains(&relation)
                                 || projection.activated.contains(&relation)
                                 || demand.deferred.contains_key(view)
-                                    && Site::windowed(plan, &plan.queries[&id]).is_some()
+                                    && Site::of_hits(plan, &plan.queries[&id]).is_some()
                                     && !holds_expired(relation)?)
                         {
                             sites.insert(id, site.for_owners([directory.instance].into()));
