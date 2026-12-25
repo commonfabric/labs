@@ -1,0 +1,1 @@
+A new row can leave out a field that has both a default and a write condition, and the runtime fills it in.
