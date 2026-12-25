@@ -1,35 +1,51 @@
-# Runs the test files in .github/checks-on-github/files.env of one commit. This
-# file is on a branch of its own and is not for main.
+# Runs the test files in .github/checks-on-github/files.json of one commit, one
+# job for each group. This file is on a branch of its own and is not for main.
 name: Test files on GitHub
 
 on:
   push:
     branches: [claude/checks-on-github]
-    paths: [.github/checks-on-github/files.env]
+    paths: [.github/checks-on-github/files.json]
 
 permissions:
   contents: read
 
 jobs:
-  test:
+  list:
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 5
+    outputs:
+      list: ${{ steps.list.outputs.list }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: list
+        run: echo "list=$(jq -c . .github/checks-on-github/files.json)" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: list
+    name: "#${{ fromJSON(needs.list.outputs.list).pull }}: ${{ matrix.group.name }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        group: ${{ fromJSON(needs.list.outputs.list).groups }}
     steps:
       - name: 📥 Check out the checks
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: 🗺️ Read the list
-        id: list
-        run: |
-          grep -E '^(PULL|FILES)=' .github/checks-on-github/files.env >> "$GITHUB_OUTPUT"
-          cp -R .github/checks-on-github "$RUNNER_TEMP/checks"
+      - name: 🗺️ Keep the scripts
+        run: cp -R .github/checks-on-github "$RUNNER_TEMP/checks"
 
       - name: 📥 Check out the pull request
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/pull/${{ steps.list.outputs.PULL }}/head
+          ref: refs/pull/${{ fromJSON(needs.list.outputs.list).pull }}/head
           fetch-depth: 0
           persist-credentials: false
 
@@ -56,10 +72,45 @@ jobs:
           save-if: "false"
 
       - name: 🧪 Run the test files
+        id: files
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          FILES: ${{ steps.list.outputs.FILES }}
+          FILES: ${{ matrix.group.files }}
+          FAILED_TESTS: ${{ runner.temp }}/failed.json
         run: |
           git log -1 --oneline
           exec deno run -A --no-check --unstable-lazy-dynamic-imports \
             --config deno.jsonc "$RUNNER_TEMP/checks/tests.ts" files origin/main "$FILES"
+
+      - name: 🧪 Run the script
+        id: script
+        if: ${{ !cancelled() && matrix.group.script }}
+        timeout-minutes: 25
+        env:
+          SCRIPT: ${{ matrix.group.script }}
+        run: |
+          git log -1 --oneline
+          (cd runtime/core && cargo build --locked --bins)
+          deno run -A "$SCRIPT" && echo "== $SCRIPT passed"
+
+      # A failure that main has too is no failure of the pull request.
+      - name: 🧪 Run what failed on main
+        if: ${{ !cancelled() && (steps.files.outcome == 'failure' || steps.script.outcome == 'failure') }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          FAILED_TESTS: ${{ runner.temp }}/failed.json
+          SCRIPT: ${{ matrix.group.script }}
+          SCRIPT_RESULT: ${{ steps.script.outcome }}
+        run: |
+          git checkout --quiet --force --detach origin/main
+          git log -1 --oneline
+          code=0
+          if [ -f "$FAILED_TESTS" ]; then
+            deno run -A --no-check --unstable-lazy-dynamic-imports \
+              --config deno.jsonc "$RUNNER_TEMP/checks/tests.ts" again origin/main "$FAILED_TESTS" || code=1
+          fi
+          if [ "$SCRIPT_RESULT" = failure ]; then
+            (cd runtime/core && cargo build --locked --bins)
+            if deno run -A "$SCRIPT"; then echo "== on main $SCRIPT passed"; else echo "== on main $SCRIPT failed"; code=1; fi
+          fi
+          exit "$code"
