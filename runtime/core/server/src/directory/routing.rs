@@ -1833,7 +1833,7 @@ impl Shared {
             replies,
             changed,
             None,
-            Publication::Application(instance, None, DeliveryOrigin::Other),
+            Publication::Application(instance, None, DeliveryOrigin::Other, None),
         );
         let sources = self.finish_sources(live);
         release.and(sources)
@@ -5525,7 +5525,15 @@ pub(super) enum Publication {
     Private,
     Rebind(SpaceId),
     Removed(SpaceId),
-    Application(SpaceId, Option<SpaceId>, DeliveryOrigin),
+    /// The instance of an event, the other instance that it wrote, and the
+    /// person who owns each row that changed, if they all have one owner. No
+    /// page of another person can have such a row.
+    Application(
+        SpaceId,
+        Option<SpaceId>,
+        DeliveryOrigin,
+        Option<PrincipalId>,
+    ),
     Session(SpaceId, DeliveryOrigin),
 }
 
@@ -5621,7 +5629,7 @@ impl Live {
             None,
             true,
             None,
-            Publication::Application(instance, None, DeliveryOrigin::Other),
+            Publication::Application(instance, None, DeliveryOrigin::Other, None),
         )
     }
 
@@ -5727,7 +5735,7 @@ impl Live {
         let mut author_result = Ok(());
         let mut release = Release {
             origin: match publication {
-                Publication::Application(_, _, origin) | Publication::Session(_, origin)
+                Publication::Application(_, _, origin, _) | Publication::Session(_, origin)
                     if branch.is_none() =>
                 {
                     origin
@@ -5793,6 +5801,21 @@ impl Live {
                     if branch.is_some() && branch != demand.branch {
                         return true;
                     }
+                    // Nothing that the page can have changed. One that waits
+                    // for a source or lacks something is computed all the same.
+                    let spared = matches!(
+                        (&demand.application, &publication),
+                        (Some(read), Publication::Application(_, _, _, Some(person)))
+                            if *person != peer.session.principal
+                                && demand.branch.is_none()
+                                && !read.deferred
+                                && read.limit.is_none()
+                                && read.overlay.is_none()
+                                && !read.expiry.passed((crate::lifecycle::now() / 1000) as i64)
+                    );
+                    if spared && !crate::exec_core::cursor::check_loads() {
+                        return true;
+                    }
                     // A membership or plan change can end an application read
                     // without changing any of its rows.
                     match (&demand.application, &publication) {
@@ -5807,7 +5830,7 @@ impl Live {
                         (_, Publication::Home(_)) => return true,
                         (Some(read), Publication::Clock(now)) if read.expiry.passed(*now) => {}
                         (_, Publication::Clock(_)) => return true,
-                        (Some(read), Publication::Application(instance, destination, _)) => {
+                        (Some(read), Publication::Application(instance, destination, _, _)) => {
                             // A delegated write can affect both the caller's
                             // instance and its destination in one batch.
                             let affected = |id: &SpaceId| {
@@ -5894,7 +5917,7 @@ impl Live {
                             &mut tables,
                             true,
                             Some(&mut fanout),
-                            background,
+                            background.filter(|_| !spared),
                         );
                         if result.is_some() {
                             self.queue_missing_requests(&peer, sub, &read);
@@ -5914,10 +5937,15 @@ impl Live {
                     if let Some(delta) = released {
                         // Do not announce writes that changed no visible row.
                         // Of a request, not even the sender may know them.
-                        if (outcome.is_none() || demand.view == 18)
-                            && demand.suppress_unchanged(self, &peer, sub)
-                        {
-                            return true;
+                        if outcome.is_none() || demand.view == 18 {
+                            let same = demand.suppress_unchanged(self, &peer, sub);
+                            assert!(
+                                same || !spared,
+                                "CF_CHECK_LOADS: another person's rows changed a page"
+                            );
+                            if same {
+                                return true;
+                            }
                         }
                         let deltas = if demand.application.as_ref().is_some_and(|r| r.is_browser())
                         {

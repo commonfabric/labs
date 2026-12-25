@@ -1,0 +1,185 @@
+//! What a press on something personal costs the open pages of other people. The
+//! pages are not the main page of their space.
+
+use super::{
+    instance_bindings::{address, instance, open_view, pattern},
+    part_lookups::{paint, paints},
+    *,
+};
+use commonfabric_core_abi::Core;
+use commonfabric_core_compiler::PlanLock;
+use commonfabric_core_server::directory::measurement::{OBSERVER, Observation};
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+/// A poll, of which each page shows all votes. Each person also has a number
+/// and a list of their own.
+const POLL: &str = r#"
+import {pattern,handler,UI,type Default,type PatternState,type PerUser} from "@commonfabric/pattern-language";
+type State = {
+    votes:Default<{text:string}[],[]>;
+    mine:PerUser<Default<number,0>>; own:PerUser<Default<{text:string}[],[]>>;
+};
+const vote = handler<void,State>((_,s)=>{s.votes.push({text:"yes"});});
+const count = handler<void,State>((_,s)=>{s.mine += 1;});
+const keep = handler<void,State>((_,s)=>{s.own.push({text:"kept"});});
+const both = handler<void,State>((_,s)=>{s.mine += 1; s.votes.push({text:"no"});});
+export const Page = pattern((s:PatternState<State>)=>({
+    vote:vote(s), count:count(s), keep:keep(s), both:both(s), shown:`mine ${s.mine}`,
+    [UI]:<main><b>{`${s.votes.length} votes`}</b><i>{`mine ${s.mine}`}</i>
+        <i>{`own ${s.own.length}`}</i></main>
+}));
+"#;
+
+/// Shows what another instance offers to the person who looks at the page.
+const READER: &str = r#"
+import {pattern,isUnavailable,UI,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{poll:InstanceRef<{shown:string}>}>)=>({
+    [UI]:<b>{isUnavailable(s.poll.shown)?"gone":`reads ${s.poll.shown}`}</b>
+}));
+"#;
+
+/// The pages that the server computed for a change.
+static COMPUTED: AtomicUsize = AtomicUsize::new(0);
+
+struct Tab {
+    person: u8,
+    socket: Socket,
+    core: Core,
+    painted: Vec<u8>,
+}
+
+impl Tab {
+    async fn open(server: &Server, person: u8, app: Space, lock: &PlanLock) -> Self {
+        let mut socket = server.connect(person).await;
+        let request = subscription(app.0, app.1, lock.views.active["entry#Page.[UI]"]);
+        let first = open_view(&mut socket, request).await;
+        assert!(matches!(first, ServerMessage::First(_)), "{first:?}");
+        let mut core = Core::default();
+        let painted = paint(&mut core, &first.encode().unwrap());
+        Self {
+            person,
+            socket,
+            core,
+            painted,
+        }
+    }
+
+    /// Waits until the page has painted a text, and forgets what it painted.
+    async fn shows(&mut self, text: &str) {
+        while !paints(&self.painted, text) {
+            let limit = std::time::Duration::from_secs(20);
+            let message = match timeout(limit, self.socket.next()).await {
+                Ok(Some(Ok(Message::Binary(message)))) => message,
+                Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => continue,
+                other => {
+                    let painted = self.painted.iter().copied().filter(|b| *b != 0);
+                    let painted = painted.collect::<Vec<_>>();
+                    let painted = painted.escape_ascii();
+                    panic!(
+                        "{other:?} before person {} saw {text:?}: {painted}",
+                        self.person
+                    )
+                }
+            };
+            self.painted.extend(paint(&mut self.core, &message));
+        }
+        self.painted.clear();
+    }
+}
+
+/// A space with the poll, where people 1, 3, 4 and 5 may write.
+async fn poll(server: &Server) -> (Socket, Space, Space, PlanLock) {
+    let (mut owner, space) = setup(server).await;
+    for member in 3..=5 {
+        let grant = SpaceVerb::Grant(person(member), Role::Writer);
+        commit(&mut owner, space, 100 + member, grant).await;
+    }
+    let lock = pattern(&mut owner, space, POLL, 1).await;
+    let app = instance(&mut owner, space, &lock, 2, &[]).await;
+    (owner, space, app, lock)
+}
+
+#[tokio::test]
+async fn a_personal_press_computes_only_the_pages_of_that_person() {
+    // The counter belongs to the process.
+    if !plan_loads::alone() {
+        return;
+    }
+    let set = OBSERVER.set(|event| {
+        if let Observation::Refresh(_) = event {
+            COMPUTED.fetch_add(1, SeqCst);
+        }
+    });
+    assert!(set.is_ok());
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, _, app, lock) = poll(&server).await;
+    let mut tabs = vec![];
+    // The person who presses has two tabs open.
+    for person in [1, 1, 3, 4, 5] {
+        let mut tab = Tab::open(&server, person, app, &lock).await;
+        tab.shows("0 votes").await;
+        tabs.push(tab);
+    }
+    let mut event = 10;
+    for (votes, verb, label) in [(1, "count", "mine"), (2, "keep", "own")] {
+        let before = COMPUTED.load(SeqCst);
+        for n in 1..=3 {
+            event += 1;
+            invoke_unit(&mut owner, app, verb, event).await;
+            for tab in &mut tabs[..2] {
+                tab.shows(&format!("{label} {n}")).await;
+            }
+        }
+        event += 1;
+        invoke_unit(&mut owner, app, "vote", event).await;
+        for tab in &mut tabs {
+            tab.shows(&format!("{votes} votes")).await;
+        }
+        let computed = COMPUTED.load(SeqCst) - before;
+        // With `CF_CHECK_LOADS`, the server computes each page and compares it.
+        if std::env::var_os("CF_CHECK_LOADS").is_none() {
+            assert!(computed <= 3 * 2 + 5, "{verb}: {computed} pages");
+        }
+    }
+    // One press changes something personal and something that all may see.
+    invoke_unit(&mut owner, app, "both", 50).await;
+    for tab in &mut tabs {
+        tab.shows("3 votes").await;
+    }
+    // A press of somebody else, who has a number of their own.
+    let mut other = server.connect(3).await;
+    invoke_unit(&mut other, app, "count", 51).await;
+    tabs[2].shows("mine 1").await;
+    Tab::open(&server, 1, app, &lock)
+        .await
+        .shows("mine 4")
+        .await;
+    server.stop().await;
+}
+
+/// A page can show what another instance offers, which is a value of the person
+/// who looks at the page.
+#[tokio::test]
+async fn a_personal_press_reaches_a_page_that_reads_the_instance() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space, app, _) = poll(&server).await;
+    let lock = pattern(&mut owner, space, READER, 3).await;
+    let there = [("poll", address(&server, app))];
+    let reader = instance(&mut owner, space, &lock, 4, &there).await;
+    let mut tabs = vec![];
+    for person in [1, 3] {
+        let mut tab = Tab::open(&server, person, reader, &lock).await;
+        tab.shows("reads mine 0").await;
+        tabs.push(tab);
+    }
+    for n in 1..=2 {
+        invoke_unit(&mut owner, app, "count", 10 + n).await;
+        tabs[0].shows(&format!("reads mine {n}")).await;
+    }
+    let mut other = server.connect(3).await;
+    invoke_unit(&mut other, app, "count", 20).await;
+    tabs[1].shows("reads mine 1").await;
+    server.stop().await;
+}
