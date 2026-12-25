@@ -430,19 +430,21 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
 | The host meets an error it does not name | It is reported, with its request identifier, and the request fails. It is not caught and ignored. |
 
 - **SERVER-36.** A fault in one space changes nothing for another space. A
-  session keeps its connection and its other spaces. A page that shows a value
-  of a fenced space shows the rest of itself, and that value reads as syncing
-  until the space reopens. A client sends an event again later if its handler
-  reads such a value, or if its argument names an instance there: it gets
-  `busy` with the delay of SERVER-65. The other events run, in the order of
-  SERVER-21. The same holds for what a pattern wishes for from a fenced home
-  (LANG-114). A subscription to a view that can show nothing without that home
-  gets `busy` too, and the client subscribes again later. An event that already
-  has an outcome gets it at once. An event of a `once` call waits for a home
-  that it reads, also while the server parks its space or restarts (VIEW-95). A
-  call from another space whose verb reads the home of the person who made it
-  waits, and continues when that home has reopened. All of this is for a home on
-  the same server.
+  session that asks for a fenced space keeps its connection and its other
+  spaces. If a space fails while a connection has a subscription there, that
+  connection closes, and the client connects again and gets its other spaces
+  back (SERVER-65). A page that shows a value of a fenced space shows the rest
+  of itself, and that value reads as syncing until the space reopens. A client
+  sends an event again later if its handler reads such a value, or if its
+  argument names an instance there: it gets `busy` with the delay of SERVER-65.
+  The other events run, in the order of SERVER-21. The same holds for what a
+  pattern wishes for from a fenced home (LANG-114). A subscription to a view
+  that can show nothing without that home gets `busy` too, and the client
+  subscribes again later. An event that already has an outcome gets it at once.
+  An event of a `once` call waits for a home that it reads, also while the
+  server parks its space or restarts (VIEW-95). A call from another space whose
+  verb reads the home of the person who made it waits, and continues when that
+  home has reopened. All of this is for a home on the same server.
 - **SERVER-64.** A fenced space reopens only through the recovery checks that
   a start of the server runs. If they fail, the space stays fenced. The first
   attempt comes 250 milliseconds after the failure. Each further failure

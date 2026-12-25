@@ -1627,9 +1627,10 @@ export default pattern((s:PatternState<State>)=>({
 }));
 "#;
 
-/// Signs once when a friend in another space has a name. Only the person may
-/// read the list, because what is signed follows from the name, and the friend's
-/// space has its own readers.
+/// Signs once when a friend in another space has a name. What is signed follows
+/// from the name, which only the readers of the friend's space may read. So the
+/// list declares its reader. A list without readers would refuse the event with
+/// `policy`, also while the Home is open.
 const FOLLOW: &str = r#"
 import {pattern, handler, once, type PatternState, type Default, type InstanceRef,
     type Wish, type PerUser, type MaxConfidentiality, type CurrentPrincipal}
