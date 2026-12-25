@@ -350,16 +350,18 @@ leaves from a handler's commit.
   identifier minted from the marker (DATA-17), so the event is admitted once
   however often the firing is delivered (VIEW-65). The key is the instance, the
   call site, the owning row, the user in the user scope, and the author's key.
-  It holds no digest of the event and no label class: the event is computed
-  once, by the firing's handler, as the firing's acting principal. A marker is
-  owned by the instance or the row its call belongs to (DATA-77). It is removed
-  with its owner and returns with it on an undo or a recovery, and nothing else
-  removes one, so no retention makes a key send twice. A marker whose key names
-  a user is in that user's partition. A firing is held to the budget and the
-  hop limit of every rule (VIEW-69, VIEW-70). A firing past the hop limit is
-  refused, and so is one that its refusal causes, until no call has an event
-  left to send. Each firing carries the label of what triggered it (VIEW-68),
-  so the verb's handler writes only where that label may flow.
+  A value of a literal union counts in the author's key as its text, and not as
+  its place in the union, so an update that adds a text to the union changes no
+  key. The key holds no digest of the event and no label class: the event is
+  computed once, by the firing's handler, as the firing's acting principal. A
+  marker is owned by the instance or the row its call belongs to (DATA-77). It
+  is removed with its owner and returns with it on an undo or a recovery, and
+  nothing else removes one, so no retention makes a key send twice. A marker
+  whose key names a user is in that user's partition. A firing is held to the
+  budget and the hop limit of every rule (VIEW-69, VIEW-70). A firing past the
+  hop limit is refused, and so is one that its refusal causes, until no call
+  has an event left to send. Each firing carries the label of what triggered
+  it (VIEW-68), so the verb's handler writes only where that label may flow.
 - **EFFECT-62.** An `agent` call ([LANG-137](02-pattern-language.md)) compiles
   to an event issued once, sent to a handler the compiler emits, and to a
   response relation as a generation has. That handler enqueues one request to

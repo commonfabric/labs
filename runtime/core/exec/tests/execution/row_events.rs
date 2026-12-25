@@ -103,6 +103,38 @@ fn a_row_the_writer_may_not_read_stops_only_its_own_event() {
     assert_eq!(failures(&sent), [(2, Failure::Clearance)]);
 }
 
+/// A key can be one of a set of fixed texts, also in a record. An update of the
+/// pattern can add a text, and the texts before it keep their keys, so no event
+/// is sent a second time.
+#[test]
+fn a_key_of_a_fixed_text_stays_the_same_when_another_text_is_added() {
+    let markers = |key: &str| {
+        let mut tasks = Tasks::new(&format!(
+            "{{ send, list: s.tasks.map((t) => once(send, {{ note: t.text }}, {key}).pending) }}"
+        ));
+        for (row, text) in [(1, "a"), (2, "b")] {
+            tasks.insert(row, PUBLIC, text, None);
+        }
+        let events = send(&mut tasks).unwrap().events.into_iter();
+        events
+            .map(|event| (event.owner, event.marker))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let before = r#"(t.text === "a" ? "open" : "sent")"#;
+    let after = r#"(t.text === "a" ? "open" : t.text === "z" ? "later" : "sent")"#;
+    assert_eq!(markers(before).len(), 2);
+    assert_eq!(markers(before), markers(after));
+    // The same text has the same key where its type is `string`.
+    let text = r#"`${t.text === "a" ? "open" : "sent"}`"#;
+    assert_eq!(markers(before), markers(text));
+    let record = |key: &str| markers(&format!("{{ of: t, state: {key} }}"));
+    assert_eq!(record(before), record(after));
+    let swapped = markers(r#"(t.text === "a" ? "sent" : "open")"#);
+    for (row, marker) in markers(before) {
+        assert_ne!(swapped[&row], marker);
+    }
+}
+
 #[test]
 fn a_fault_in_one_row_stops_only_its_own_event() {
     let mut tasks = with_secret(FAILS, "z");

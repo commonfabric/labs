@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 
 use crate::runtime::QueryOrder;
 use commonfabric_core_ir::identity::IdentityKey;
-use commonfabric_core_ir::plan::Direction;
+use commonfabric_core_ir::plan::{Direction, ExecutablePlan, TypeDef, TypeId};
 use commonfabric_core_oplib::Fuel;
 
 use crate::{Reference, Refusal, Value};
@@ -43,6 +43,25 @@ impl<'a> Key<'a> {
             Value::Reference(Reference::Handle(id)) => IdentityKey::Identifier(*id),
             _ => return Err(Refusal::InvalidInput),
         }))
+    }
+
+    /// An author's key (EFFECT-61). A text of a set of fixed texts counts as the
+    /// text. The value holds only its place in the set, which another text can
+    /// change.
+    pub fn of_author(plan: &ExecutablePlan, ty: TypeId, value: &'a Value) -> Result<Self, Refusal> {
+        match (value, plan.types.get(ty.0 as usize)) {
+            (Value::Enum(tag), Some(TypeDef::Enum { cases })) => {
+                let text = cases.get(tag).ok_or(Refusal::InvalidInput)?;
+                Ok(Self::Text(text.to_utf16(), false))
+            }
+            (Value::Record(fields), Some(TypeDef::Record { fields: types })) => {
+                Ok(Self::Tuple(try_map(fields.iter(), |(field, part)| {
+                    let ty = types.get(field).ok_or(Refusal::InvalidInput)?.ty;
+                    Self::of_author(plan, ty, &part.value)
+                })?))
+            }
+            _ => Self::new(value),
+        }
     }
 
     pub fn with<R>(&self, mut call: impl FnMut(IdentityKey<'_>) -> R) -> R {

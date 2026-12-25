@@ -1,6 +1,6 @@
 //! Evaluation of the plan instruction table.
 
-use crate::try_map;
+use crate::{eval::order::Key, try_map};
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_kernel::PrincipalClaim;
 use commonfabric_core_oplib::{profile::BootstrapLibraryOp, search, vector};
@@ -1291,7 +1291,11 @@ impl Machine<'_, '_, '_> {
             } => {
                 use commonfabric_core_ir::identity::Id;
                 let event = self.frozen_arg(frame, *event)?;
+                let ty = frame.block.value_type(*key);
+                let ty = ty.ok_or_else(Failure::invalid_plan)?;
                 let key = self.frozen_arg(frame, *key)?;
+                let key = Key::of_author(self.plan, ty, &key.value)
+                    .map_err(|_| Failure::invalid_value())?;
                 let owner = if let Some(slot) = owner {
                     let row = self.arg(frame, *slot)?;
                     let Value::Reference(Reference::Row(key)) = &*row.value else {
@@ -1313,9 +1317,8 @@ impl Machine<'_, '_, '_> {
                     site,
                     owner,
                     (scope == Scope::PerUser).then(|| self.environment.session.principal_key()),
-                    &key.value,
-                )
-                .map_err(|_| Failure::invalid_value())?;
+                    &key,
+                );
                 let row = crate::RowKey {
                     relation: RelationId(rule.0),
                     id: marker,
