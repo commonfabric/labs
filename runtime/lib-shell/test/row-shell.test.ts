@@ -1391,13 +1391,21 @@ describe("Compiled-row shell", () => {
       session: RowSession,
       core = old,
       error: unknown = unreadable,
-      open = true,
+      readyState: number | null = WebSocket.OPEN,
     ) {
       const done: string[] = [];
-      await session.errors(core, () => open, () => {
-        done.push("update");
-        return Promise.resolve();
-      }, (error) => done.push(String(error)))(error);
+      const connection = {
+        socket: { readyState } as unknown as WebSocket,
+        update() {
+          done.push("update");
+          return Promise.resolve();
+        },
+      };
+      await session.errors(
+        core,
+        () => readyState === null ? undefined : connection,
+        (error) => done.push(String(error)),
+      )(error);
       return done;
     }
 
@@ -1429,15 +1437,24 @@ describe("Compiled-row shell", () => {
       ]);
     });
 
-    it("does nothing for a page that has closed", async () => {
-      const { original } = run(disk());
-      expect(await handled(original, old, unreadable, false)).toEqual([]);
-      // The page that follows it can still load the build.
-      expect(await handled(original)).toEqual(["update"]);
-      sessionStorage.clear();
-      expect(await handled(run(disk(), true).original, old, unreadable, false))
-        .toEqual([]);
-    });
+    for (
+      const [state, connection] of [
+        ["has closed", null],
+        ["reconnects", WebSocket.CLOSED],
+      ] as const
+    ) {
+      it(`does nothing for a page that ${state}`, async () => {
+        const { original } = run(disk());
+        expect(await handled(original, old, unreadable, connection))
+          .toEqual([]);
+        // The page that follows it can still load the build.
+        expect(await handled(original)).toEqual(["update"]);
+        sessionStorage.clear();
+        const { original: unverified } = run(disk(), true);
+        expect(await handled(unverified, old, unreadable, connection))
+          .toEqual([]);
+      });
+    }
 
     it("reports every other error as it is", async () => {
       const { original } = run(disk());

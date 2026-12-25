@@ -451,30 +451,37 @@ export class RowSession {
   /**
    * Handles the errors of a page that runs the browser core at `core`. A server
    * can send a plan that only a newer core can read. The page then loads the
-   * newest build with `update` (CONN-21). `report` gets every other error, and
-   * a message if no build can help. A page that is no longer `open` gets neither
-   * the build nor the message.
+   * newest build with the `update` of its connection (CONN-21). `report` gets
+   * every other error, and a message if no build can help. A page that has closed
+   * or lost its connection gets neither the build nor the message. A lost page is
+   * drawn again on its next connection, and then asks again.
    */
   errors(
     core: string,
-    open: () => boolean,
-    update: () => Promise<void>,
+    connection: () =>
+      | { socket: WebSocket; update: () => Promise<void> }
+      | undefined,
     report: (error: unknown) => void,
   ) {
+    const open = () => {
+      const current = connection();
+      if (current?.socket.readyState === WebSocket.OPEN) return current;
+    };
     return async (error: unknown) => {
       if (!(error instanceof Error && error.cause === "invalid_plan")) {
         return report(error);
       }
       try {
         const build = await this.#newerBuild(core);
-        if (!open()) return;
+        const current = open();
+        if (!current) return;
         if (!build) return report(new Error(UNREADABLE));
         // A plan that no build can read must not reload the page forever.
         sessionStorage.setItem(
           this.#tried,
           [...this.#builds(), build].join(" "),
         );
-        await update();
+        await current.update();
       } catch (cause) {
         if (open()) report(new Error(UNREADABLE, { cause }));
       }

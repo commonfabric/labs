@@ -350,8 +350,7 @@ export async function mountPattern(
       },
       onError: session.errors(
         assets.wasm,
-        () => !closed,
-        () => current.update(),
+        () => closed ? undefined : current,
         report,
       ),
       onRenderIssues: (issues) =>
