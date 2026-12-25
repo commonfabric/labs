@@ -22,7 +22,7 @@ fn cause(principal: u8, event: &[u8]) -> Cause<'_> {
 
 fn insert(store: &mut Store, cause: Cause<'_>, destination: [u8; 32]) -> u64 {
     store
-        .write(|w| calls::insert(w, cause, &destination, cause.event, None))
+        .write(|w| calls::insert(w, cause, &destination, cause.event, None, None))
         .unwrap()
 }
 
@@ -72,6 +72,7 @@ fn a_call_waits_across_a_restart_until_it_is_removed() {
             sequence: first,
             destination: NEAR,
             record: b"a".into(),
+            limits: None,
         }),
         "the older call is first"
     );
@@ -126,7 +127,7 @@ fn a_damaged_table_is_an_error_and_not_an_empty_queue() {
         assert!(store.read(|s| calls::waiting(s, cause(1, b"a"))).is_err());
         assert!(store.read(|s| calls::next(s, &NEAR, person)).is_err());
         assert!(store.read(calls::causes).is_err());
-        let inserted = store.write(|w| calls::insert(w, cause(1, b"a"), &NEAR, b"a", None));
+        let inserted = store.write(|w| calls::insert(w, cause(1, b"a"), &NEAR, b"a", None, None));
         assert!(inserted.is_err());
     }
 }
@@ -163,7 +164,7 @@ fn a_review_causes_one_call_until_that_is_refused() {
     let review = [7; 32];
     let reviewed = |store: &Store| store.read(|s| calls::reviewed(s, &review)).unwrap();
     let make = |store: &mut Store, event: &[u8]| {
-        store.write(|w| calls::insert(w, cause(1, event), &NEAR, event, Some(&review)))
+        store.write(|w| calls::insert(w, cause(1, event), &NEAR, event, Some(&review), None))
     };
     assert!(!reviewed(&store));
     let refused = make(&mut store, b"a").unwrap();

@@ -106,13 +106,14 @@ impl AgentPayload {
     }
 }
 
-/// Only a host constructs this envelope, from the admitted typed event. A press
-/// counts only for the run that it started, and the request does not say which
-/// press that is. So the evidence of a press stays here (LABEL-129).
+/// Only a host constructs this envelope, from the admitted typed event. A text
+/// is a command only for a chain that one of its own `presses` began. For a
+/// later chain it is background (LABEL-129).
 pub fn agent_bytes(
     payload: &commonfabric_core_exec::Datum,
     labels: &LabelDictionary,
     space: [u8; 32],
+    presses: &[String],
     unbounded: bool,
 ) -> Option<Vec<u8>> {
     use commonfabric_core_exec::{Datum, Reference, Value as V};
@@ -153,7 +154,10 @@ pub fn agent_bytes(
                     confidentiality: label.join(trigger).confidentiality().to_vec(),
                     integrity: {
                         let mut claims = label.integrity().to_vec();
-                        claims.retain(|claim| !matches!(claim, IntegrityAtom::PromptSlotBound(_)));
+                        claims.retain(|claim| match claim {
+                            IntegrityAtom::PromptSlotBound(c) => presses.contains(&c.event_id),
+                            _ => true,
+                        });
                         claims
                     },
                 },
@@ -798,12 +802,12 @@ mod tests {
             payload(vec![], labels.public()),
             payload(vec![text("Summarize")], trigger),
         ] {
-            assert!(agent_bytes(&request, &labels, [1; 32], true).is_none());
+            assert!(agent_bytes(&request, &labels, [1; 32], &[], true).is_none());
         }
     }
 
     #[test]
-    fn the_evidence_of_a_press_does_not_reach_a_harness() {
+    fn the_evidence_of_a_press_reaches_only_a_run_that_it_began() {
         use commonfabric_core_kernel::{CommandCapture, FactoredLabel};
 
         let mut labels = LabelDictionary::new();
@@ -820,7 +824,7 @@ mod tests {
         }));
         let label = Label {
             confidentiality: vec![],
-            integrity: vec![author.clone(), press],
+            integrity: vec![author.clone(), press.clone()],
         };
         let label = labels
             .intern(FactoredLabel::new(label, vec![]).unwrap())
@@ -840,9 +844,19 @@ mod tests {
             ]
             .into(),
         ));
-        let bytes = agent_bytes(&payload, &labels, [1; 32], true).unwrap();
-        let task = AgentPayload::decode(&bytes).unwrap();
-        assert_eq!(task.parts[0].1.integrity, [author]);
+        let claims = |presses: &[&str]| {
+            let presses: Vec<_> = presses.iter().map(|press| press.to_string()).collect();
+            let bytes = agent_bytes(&payload, &labels, [1; 32], &presses, true).unwrap();
+            let mut task = AgentPayload::decode(&bytes).unwrap();
+            task.parts.remove(0).1.integrity
+        };
+        assert_eq!(claims(&[]), std::slice::from_ref(&author));
+        assert_eq!(claims(&["e2"]), std::slice::from_ref(&author));
+        let began = claims(&["e2", "e1"]);
+        assert!(
+            began.contains(&author) && began.contains(&press),
+            "{began:?}"
+        );
     }
 
     #[test]
@@ -867,7 +881,7 @@ mod tests {
             .into(),
         ));
         let space = [1; 32];
-        let bytes = agent_bytes(&payload, &labels, space, true).unwrap();
+        let bytes = agent_bytes(&payload, &labels, space, &[], true).unwrap();
         let task = AgentPayload::decode(&bytes).unwrap();
         assert_eq!(
             task.inputs["task"],

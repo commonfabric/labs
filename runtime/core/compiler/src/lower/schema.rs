@@ -915,6 +915,68 @@ impl Lower<'_, '_> {
         Ok(id)
     }
 
+    /// Records the fields among `columns` in which a press gives a command, if
+    /// `f` declares this. A stored field has one label (LABEL-90), so only a
+    /// field that is a text can keep the claim about it.
+    fn declare_commands(
+        &mut self,
+        path: &str,
+        f: &Field,
+        columns: impl IntoIterator<Item = (FieldUse, TypeId)>,
+    ) -> Result<()> {
+        let writers = match attribute(f, "WriteAuthorizedBy") {
+            Some(Ty::Tuple(items)) => items.as_slice(),
+            Some(writer) => std::slice::from_ref(writer),
+            None => return Ok(()),
+        };
+        let mut controls = Vec::new();
+        for writer in writers {
+            let (key, contract) = match writer {
+                Ty::Writer(key) => (
+                    key,
+                    attribute(f, "pairedContract").or(attribute(f, "uiContract")),
+                ),
+                Ty::ReviewedWriter(key, contract) => (key, Some(contract.as_ref())),
+                _ => continue,
+            };
+            let Some(contract) = contract.filter(|contract| contract.gives_command()) else {
+                continue;
+            };
+            let action = write_condition("uiContract", contract);
+            if let Some(contract) = action.and_then(|action| action.ui_contract())
+                && let Some(handler) = self.writer_handler(key)
+            {
+                controls.push(CommandControl::new(handler, &contract));
+            }
+        }
+        if controls.is_empty() {
+            return Ok(());
+        }
+        let columns: Set<_> = columns
+            .into_iter()
+            .filter(|&(_, ty)| self.plan.is_text(ty))
+            .map(|(column, _)| column)
+            .collect();
+        if columns.is_empty() {
+            return Err(policy_error(&format!(
+                "`CommandByAction` on {path} needs a text, or a list whose rows have a text field"
+            )));
+        }
+        for control in controls {
+            let declared = self.plan.interface.commands.entry(control).or_default();
+            declared.extend(columns.iter().cloned());
+        }
+        Ok(())
+    }
+
+    fn writer_handler(&self, key: &Key) -> Option<HandlerId> {
+        let Some(Expression::CallExpression(call)) = self.graph.initializer(key) else {
+            return None;
+        };
+        let handler = self.handlers.get(&(key.0.clone(), call.span.start));
+        handler.copied()
+    }
+
     /// Resolves each writer by lexical binding into one clause of alternatives.
     fn writer(
         &mut self,
@@ -937,13 +999,7 @@ impl Lower<'_, '_> {
                 Ty::ReviewedWriter(key, contract) => (key, Some(contract)),
                 _ => return Err(fail()),
             };
-            let Some(Expression::CallExpression(call)) = self.graph.initializer(key) else {
-                return Err(fail());
-            };
-            let handler = self
-                .handlers
-                .get(&(key.0.clone(), call.span.start))
-                .ok_or_else(fail)?;
+            let handler = self.writer_handler(key).ok_or_else(fail)?;
             let mut parameters = vec![AtomParameter::Int {
                 value: i64::from(handler.0),
             }];
@@ -951,7 +1007,7 @@ impl Lower<'_, '_> {
                 let action = write_condition("uiContract", contract)
                     .ok_or_else(|| policy_error(&format!("invalid UI contract on {path}")))?;
                 parameters.extend(action.parameters);
-                self.plan.interface.reviewed_writers.insert(*handler);
+                self.plan.interface.reviewed_writers.insert(handler);
                 atom_kind::REVIEWED_HANDLER
             } else {
                 atom_kind::HANDLER
@@ -1484,6 +1540,7 @@ impl Lower<'_, '_> {
                 let write_ceiling = self
                     .write_conditions(&path, policy.as_ref().unwrap_or(f), write_ceiling.or(floor))?
                     .or(write_ceiling);
+                self.declare_commands(&path, f, [(FieldUse { relation, field }, ty)])?;
                 let floor = self.claims(&path, f, floor);
                 let requirement = self.requirement(&path, f)?;
                 fields.insert(
@@ -1527,6 +1584,10 @@ impl Lower<'_, '_> {
                 policies.declared_floor = self.policy(&path, &f, "Confidential")?;
                 policies.existence = policies.declared_floor;
                 policies.authorized_writers = self.write_conditions(&row.path, &f, None)?;
+                let columns = fields.iter();
+                let columns =
+                    columns.map(|(&field, def)| (FieldUse { relation, field }, def.ty.ty));
+                self.declare_commands(&row.path, &f, columns)?;
                 policies.write_ceiling = self
                     .policy(&row.path, &f, "MaxConfidentiality")?
                     .or(policies.declared_floor);

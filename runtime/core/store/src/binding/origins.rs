@@ -3,6 +3,9 @@
 use super::{Result, Store};
 use crate::events::{EventTarget, PrincipalId};
 
+/// How many batches of a chain the search for its presses reads.
+const CHAIN_BATCHES: u32 = 1_000;
+
 impl Store {
     /// A rule firing changes the pending event's batch when it settles. Preserve
     /// its source before that update, then bind the retries to the outbox request
@@ -18,7 +21,8 @@ impl Store {
                 'deferred_issue_scans','finish_deferred_scan','issue_writers',
                 'queued_issues','issue_cause','consume_queued_issue',
                 'issue_sources','issue_source','consume_issue_source',
-                'request_causes'))=16
+                'request_causes','scan_limits','finish_limited_scan',
+                'cause_limits','cause_person'))=20
         AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN
             ('remember_issue_scan','remember_deferred_issue_source','remember_issue_source',
              'issue_scans','consume_issue_writer'))
@@ -104,14 +108,72 @@ impl Store {
             .pop())
     }
 
+    /// The limits, and their name, of the event which asked for this scan.
+    pub fn scan_limits(&self, ingress: u64) -> Result<Option<([u8; 32], Vec<u8>)>> {
+        let limits = "SELECT name,limits FROM scan_limits WHERE ingress=?";
+        let row = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, r.get(1)?));
+        Ok(self.db.query(limits, [ingress], row)?.pop())
+    }
+
+    /// The limits that [`Self::request_causes`] calls `name`.
+    pub fn cause_limits(&self, name: &[u8; 32]) -> Result<Option<Vec<u8>>> {
+        let limits = "SELECT limits FROM cause_limits WHERE name=?";
+        Ok(self.db.query(limits, [name], |r| r.get(0))?.pop())
+    }
+
+    /// The requests that [`Self::request_causes`] knows.
+    pub fn awaited_requests(&self) -> Result<std::collections::BTreeSet<[u8; 32]>> {
+        let requests = "SELECT DISTINCT request FROM request_causes";
+        let requests = self.db.query(requests, [], |r| r.get(0))?;
+        Ok(requests.into_iter().collect())
+    }
+
     /// The people whose chains wait for the answer to a request, in the order in
-    /// which they came to it. `request` is the identifier of the stored response,
+    /// which they came to it. A person whose session had limits is named by these
+    /// limits. `request` is the identifier of the stored response,
     /// or the random seed of the event of a call that made the request.
     pub fn request_causes(&self, request: &[u8; 32]) -> Result<Vec<PrincipalId>> {
         self.db.query(
             "SELECT person FROM request_causes WHERE request=? ORDER BY rowid",
             [request],
             |r| r.get(0).map(PrincipalId),
+        )
+    }
+
+    /// The presses that began the chain of `batch`, whose change the rules of
+    /// this space follow. The answer to a request begins a chain of its own, so
+    /// the search does not go past it. The retention removes the event of a
+    /// press no later than that of the answers which followed it.
+    pub fn chain_presses(&self, batch: u64) -> Result<Vec<u64>> {
+        // The first press and the first request create their tables.
+        let tables: Vec<String> = self.db.query(
+            "SELECT name FROM sqlite_schema WHERE type='table'
+             AND name IN ('reviewed_origins','outbox_responses')",
+            [],
+            |r| r.get(0),
+        )?;
+        let has = |name: &str| tables.iter().any(|table| table == name);
+        if !has("reviewed_origins") {
+            return Ok(vec![]);
+        }
+        let answered = if has("outbox_responses") {
+            "EXISTS(SELECT 1 FROM events e JOIN outbox_responses r USING(ingress)
+               WHERE e.batch=c.batch AND e.outcome IS NOT NULL)"
+        } else {
+            "0"
+        };
+        self.db.query(
+            &format!(
+                "WITH RECURSIVE chain(batch) AS (
+                   VALUES(?) UNION
+                   SELECT s.source FROM chain c JOIN rule_sources s USING(batch)
+                   WHERE NOT {answered} LIMIT {CHAIN_BATCHES})
+                 SELECT ingress FROM chain JOIN events e USING(batch)
+                 JOIN reviewed_origins USING(ingress)
+                 WHERE e.outcome IS NOT NULL ORDER BY ingress"
+            ),
+            [batch as i64],
+            |r| r.get(0),
         )
     }
 
@@ -276,6 +338,13 @@ const ORIGINS: &str = "
       CREATE TABLE IF NOT EXISTS issue_sources(target BLOB PRIMARY KEY,source INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS issue_source ON issue_sources(source);
       CREATE TABLE IF NOT EXISTS request_causes(request BLOB, person BLOB, PRIMARY KEY(request, person));
+      CREATE INDEX IF NOT EXISTS cause_person ON request_causes(person);
+      CREATE TABLE IF NOT EXISTS scan_limits(
+        ingress INTEGER PRIMARY KEY, name BLOB NOT NULL, limits BLOB NOT NULL);
+      CREATE TABLE IF NOT EXISTS cause_limits(name BLOB PRIMARY KEY, limits BLOB NOT NULL) WITHOUT ROWID;
+      CREATE TRIGGER IF NOT EXISTS finish_limited_scan AFTER UPDATE OF outcome ON events
+      WHEN OLD.outcome IS NULL AND NEW.outcome IS NOT NULL AND OLD.retry_key IS NULL
+      BEGIN DELETE FROM scan_limits WHERE ingress=NEW.ingress; END;
       CREATE TRIGGER IF NOT EXISTS consume_issue_source AFTER INSERT ON events
       WHEN length(NEW.target)=68 AND substr(NEW.target,37)=NEW.retry_key
       BEGIN
@@ -318,6 +387,102 @@ mod tests {
             .unwrap();
         assert_eq!(store.request_causes(&[7; 32]).unwrap(), people);
         assert_eq!(store.request_causes(&[8; 32]).unwrap(), []);
+    }
+
+    /// Batch 10 has a press and another event. Its rules commit batch 11, whose
+    /// rules follow the same press. Batch 12 comes from a later event.
+    #[test]
+    fn a_chain_keeps_its_press_after_a_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("space");
+        let mut store = Store::open(&file).unwrap();
+        store.install_origins().unwrap();
+        assert_eq!(store.chain_presses(10).unwrap(), [0u64; 0]);
+        let sent = |db: &crate::binding::Database, ingress: u8, batch: u64| {
+            let row = params![ingress, [1u8; 32], [ingress; 68], [ingress; 32], batch];
+            db.execute("INSERT INTO events VALUES(?,?,?,?,?,x'00')", row)
+        };
+        let scan = |db: &crate::binding::Database, ingress: u8, batch: u64| {
+            let row = params![ingress, [1u8; 32], [ingress; 68], batch];
+            db.execute("INSERT INTO events VALUES(?,?,?,NULL,?,NULL)", row)
+        };
+        store
+            .transact(|db, _| {
+                sent(db, 1, 10)?;
+                sent(db, 2, 10)?;
+                scan(db, 3, 10)
+            })
+            .unwrap();
+        store.write(|w| w.record_reviewed_origin(1)).unwrap();
+        store
+            .transact(|db, _| {
+                db.execute(
+                    "UPDATE events SET batch=11,outcome=x'00' WHERE ingress=3",
+                    [],
+                )?;
+                scan(db, 4, 11)?;
+                sent(db, 5, 12)?;
+                scan(db, 6, 12)
+            })
+            .unwrap();
+        store.park().unwrap();
+        let store = Store::open(file).unwrap();
+        let presses = [10, 11, 12].map(|batch| store.chain_presses(batch).unwrap());
+        assert_eq!(presses, [vec![1], vec![1], vec![]]);
+    }
+
+    /// The event of batch 20 is a press that makes a request. Batch 21 has the
+    /// event of its answer, whose rules commit batch 22. Batch 23 is a scan of
+    /// batch 20, as a control.
+    #[test]
+    fn the_answer_to_a_request_ends_the_chain_of_a_press() {
+        use crate::{events::EventAdmission, outbox::Outbox};
+        let mut store = Store::open_in_memory().unwrap();
+        store.install_origins().unwrap();
+        let admission = EventAdmission::open(store, Default::default(), 0, |_| Ok(())).unwrap();
+        let mut store = Outbox::open(admission).unwrap().into_store();
+        store
+            .transact(|db, _| {
+                let press = params![[1u8; 32], [1u8; 68], [1u8; 32]];
+                db.execute("INSERT INTO events VALUES(1,?,?,?,20,x'00')", press)?;
+                for ingress in [2, 3] {
+                    let waiting = params![ingress, [1u8; 32], [2u8; 68]];
+                    db.execute("INSERT INTO events VALUES(?,?,?,NULL,20,NULL)", waiting)?;
+                }
+                let answer = params![[7u8; 32]];
+                db.execute("INSERT INTO outbox_responses VALUES(?,2,x'00',0)", answer)?;
+                let settle = "UPDATE events SET batch=?,outcome=x'00' WHERE ingress=?";
+                db.execute(settle, [21, 2])?;
+                let scan = params![[1u8; 32], [3u8; 68]];
+                db.execute("INSERT INTO events VALUES(4,?,?,NULL,21,NULL)", scan)?;
+                db.execute(settle, [22, 4])?;
+                db.execute(settle, [23, 3])
+            })
+            .unwrap();
+        store.write(|w| w.record_reviewed_origin(1)).unwrap();
+        let presses = [20, 21, 22, 23].map(|batch| store.chain_presses(batch).unwrap());
+        assert_eq!(presses, [vec![1], vec![], vec![], vec![1]]);
+    }
+
+    /// Batch 1 has a press, and each later batch follows from the one before.
+    #[test]
+    fn a_press_ends_after_the_limit_of_a_chain() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.install_origins().unwrap();
+        store
+            .transact(|db, _| {
+                let press = params![[1u8; 32], [1u8; 68], [1u8; 32]];
+                db.execute("INSERT INTO events VALUES(1,?,?,?,1,x'00')", press)?;
+                db.batch(
+                    "WITH RECURSIVE n(batch) AS (VALUES(2) UNION ALL
+                       SELECT batch+1 FROM n WHERE batch<1001)
+                     INSERT INTO rule_sources(batch,source) SELECT batch,batch-1 FROM n",
+                )
+            })
+            .unwrap();
+        store.write(|w| w.record_reviewed_origin(1)).unwrap();
+        let presses = [1000, 1001].map(|batch| store.chain_presses(batch).unwrap());
+        assert_eq!(presses, [vec![1], vec![]]);
     }
 
     #[test]

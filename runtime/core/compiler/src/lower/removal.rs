@@ -163,7 +163,7 @@ impl Lower<'_, '_> {
     }
 
     /// Finds the relation of a row, or of a row that can be absent.
-    fn row_relation(&self, ty: TypeId) -> Option<RelationId> {
+    pub(super) fn row_relation(&self, ty: TypeId) -> Option<RelationId> {
         let ty = match self.plan.types[ty.0 as usize] {
             TypeDef::Optional { value } => value,
             _ => ty,

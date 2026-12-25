@@ -42,7 +42,8 @@ impl Settled {
     }
 }
 
-/// A rule of an instance, and the person whose rows or identity it reads.
+/// A rule of an instance, and the person whose rows or identity it reads. A
+/// session with limits is named by these limits.
 pub(in crate::directory) type RuleKey = ([u8; 32], RuleId, Option<PrincipalId>);
 
 /// The relations that each batch changed, for the batches that a scan has
@@ -195,6 +196,7 @@ impl Live {
         let Some((relations, personal)) = relations(plan, rule, projected) else {
             return Ok(());
         };
+        let personal = personal || names_limits(&actor.0);
         let time = projected.policy.time as i64;
         let expiry = self.reader.borrow_mut().read(|s| {
             let mut first: Option<i64> = None;

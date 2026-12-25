@@ -26,6 +26,8 @@ pub struct PendingCall {
     pub destination: [u8; 32],
     /// The host's encoding of everything delivery needs.
     pub record: Vec<u8>,
+    /// The limits that the session which made the call had, with their name.
+    pub limits: Option<([u8; 32], Vec<u8>)>,
 }
 
 const TABLE: &str = "CREATE TABLE IF NOT EXISTS outgoing_calls(
@@ -39,19 +41,26 @@ const TABLE: &str = "CREATE TABLE IF NOT EXISTS outgoing_calls(
 const REVIEWS: &str = "CREATE TABLE IF NOT EXISTS outgoing_reviews(
     review BLOB PRIMARY KEY, sequence INTEGER NOT NULL) WITHOUT ROWID";
 
+/// The limits with which calls run. An older server does not know the
+/// table. It can leave a row behind, which no other call can take for its own.
+const LIMITS: &str = "CREATE TABLE IF NOT EXISTS outgoing_limits(
+    sequence INTEGER PRIMARY KEY, name BLOB NOT NULL, limits BLOB NOT NULL)";
+
 fn exists(db: &Database, table: &str) -> Result<bool> {
     let found = "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?";
     Ok(!db.query(found, [table], |_| Ok(()))?.is_empty())
 }
 
 /// Records a call and returns its sequence. `review` identifies the reviewed
-/// press that its event used, which can cause one call only.
+/// press that its event used, which can cause one call only. `limits` is what
+/// the session that made it may do, with a name, if its person may do more.
 pub fn insert(
     writer: &Writer<'_>,
     cause: Cause<'_>,
     destination: &[u8; 32],
     record: &[u8],
     review: Option<&[u8; 32]>,
+    limits: Option<(&[u8; 32], &[u8])>,
 ) -> Result<u64> {
     writer.write_op(|db| {
         db.batch(TABLE)?;
@@ -67,6 +76,13 @@ pub fn insert(
             ],
         )?;
         let sequence = find(db, cause)?.ok_or(Error::Format("Missing recorded call"))?;
+        if let Some((name, limits)) = limits {
+            db.batch(LIMITS)?;
+            db.execute(
+                "INSERT INTO outgoing_limits(sequence, name, limits) VALUES (?, ?, ?)",
+                rusqlite::params![sequence, name.as_slice(), limits],
+            )?;
+        }
         if let Some(review) = review {
             db.batch(REVIEWS)?;
             db.execute(
@@ -84,6 +100,9 @@ pub fn remove(writer: &Writer<'_>, sequence: u64, unknown: bool) -> Result<()> {
     writer.write_op(|db| {
         if exists(db, "outgoing_calls")? {
             db.execute("DELETE FROM outgoing_calls WHERE sequence=?", [sequence])?;
+        }
+        if exists(db, "outgoing_limits")? {
+            db.execute("DELETE FROM outgoing_limits WHERE sequence=?", [sequence])?;
         }
         if !unknown && exists(db, "outgoing_reviews")? {
             db.execute("DELETE FROM outgoing_reviews WHERE sequence=?", [sequence])?;
@@ -177,7 +196,7 @@ pub fn next(
     if !exists(db, "outgoing_calls")? {
         return Ok(None);
     }
-    Ok(db
+    let mut call = db
         .query(
             "SELECT sequence, destination, record FROM outgoing_calls
              WHERE destination=? AND principal=? ORDER BY sequence LIMIT 1",
@@ -187,8 +206,17 @@ pub fn next(
                     sequence: r.get(0)?,
                     destination: r.get(1)?,
                     record: r.get(2)?,
+                    limits: None,
                 })
             },
         )?
-        .pop())
+        .pop();
+    if let Some(call) = &mut call
+        && exists(db, "outgoing_limits")?
+    {
+        let limits = "SELECT name, limits FROM outgoing_limits WHERE sequence=?";
+        let row = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, r.get(1)?));
+        call.limits = db.query(limits, [call.sequence], row)?.pop();
+    }
+    Ok(call)
 }

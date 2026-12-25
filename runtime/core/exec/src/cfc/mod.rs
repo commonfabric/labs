@@ -45,6 +45,8 @@ pub struct Session {
     review: Option<Rc<ReviewTarget>>,
     #[cfg(not(target_arch = "wasm32"))]
     template_review: Option<(ir::PlanHash, ir::HandlerId, u64, Rc<ir::UiContract>)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    command: Option<Rc<GivenCommand>>,
     clearance: Clearance,
     partition: Vec<u8>,
     trust_context: Vec<u8>,
@@ -71,6 +73,8 @@ impl Session {
             review: None,
             #[cfg(not(target_arch = "wasm32"))]
             template_review: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            command: None,
             clearance,
             partition,
             trust_context,
@@ -794,7 +798,7 @@ pub fn resolve(
 #[cfg(not(target_arch = "wasm32"))]
 mod review;
 #[cfg(not(target_arch = "wasm32"))]
-pub use review::{ReviewTarget, TemplateTarget, disclosure_text, hex as review_hex};
+pub use review::{GivenCommand, ReviewTarget, TemplateTarget, disclosure_text, hex as review_hex};
 
 mod diagnostics;
 pub use diagnostics::{Cause, SinkKind, diagnose};

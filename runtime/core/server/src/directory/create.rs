@@ -238,6 +238,8 @@ pub(super) struct ReadLane {
 }
 
 type Readers = Arc<Mutex<Option<ReadLane>>>;
+/// Presses, each with the generation and position of the change it began.
+type Presses = BTreeSet<((u64, u64), String)>;
 
 pub(crate) struct SpaceSlot {
     readers: Readers,
@@ -951,6 +953,12 @@ pub(crate) struct Shared {
     pub(crate) remote: Arc<dyn super::remote::RemoteView>,
     /// Signals each new answer to the events that wait for one.
     pub(super) arrivals: tokio::sync::watch::Sender<()>,
+    /// Names each space that is created here, whose files come to this server, or
+    /// that this server recovers.
+    pub(super) arrived: tokio::sync::broadcast::Sender<SpaceId>,
+    /// The scans that wait for word about a session, by space and ingress.
+    pub(super) undecided_scans:
+        Mutex<BTreeMap<(SpaceId, u64), tokio_util::sync::CancellationToken>>,
     /// The host's runtime. The directory can open before it starts.
     pub(super) runtime: std::sync::OnceLock<tokio::runtime::Handle>,
     /// The recovery of each space that a gated directory defers until the
@@ -959,6 +967,11 @@ pub(crate) struct Shared {
     pub(super) file_deadlines: Mutex<BTreeMap<SpaceId, u64>>,
     #[cfg(test)]
     pub(super) collected: tokio::sync::Notify,
+    /// What tells whether a delegation was revoked, for work that goes on without
+    /// its session. Without this, nobody can say.
+    pub(super) delegations: Mutex<Option<crate::lifecycle::chain::Policy>>,
+    /// The timers for events that a read caused, with the sessions that wait.
+    pub(super) held_reads: Mutex<BTreeMap<super::routing::HeldRead, std::sync::Weak<super::Peer>>>,
     pub(super) homes: crate::exec_core::roots::Homes,
     pub(super) heads: Arc<crate::exec_core::HeadTable>,
     pub(super) cold: Mutex<super::catchup::Mounted>,
@@ -997,6 +1010,9 @@ pub(crate) struct Shared {
     /// since. Empty at a start, for the files can have changed before it.
     revocations_read: Mutex<BTreeSet<SpaceId>>,
     pub(super) published: Mutex<BTreeMap<SpaceId, (u64, u64)>>,
+    /// The presses that began the changes of a space that its readers have not
+    /// been told of yet, by the position of the change.
+    pub(super) pressed: Mutex<BTreeMap<SpaceId, Presses>>,
     /// The chain of rules that runs in each space (VIEW-70).
     pub(super) chains: Mutex<BTreeMap<SpaceId, super::routing::Chain>>,
     pub(super) watchers: Mutex<super::routing::Watchers>,
@@ -1343,11 +1359,16 @@ impl Directory {
             gate,
             remote,
             arrivals: Default::default(),
+            arrived: tokio::sync::broadcast::channel(16).0,
+            undecided_scans: Default::default(),
             runtime: Default::default(),
             recovering: Default::default(),
             file_deadlines: Default::default(),
             #[cfg(test)]
             collected: Default::default(),
+            // No delegation is revoked in a test that does not say otherwise.
+            delegations: Mutex::new(cfg!(test).then(crate::lifecycle::chain::Policy::local)),
+            held_reads: Default::default(),
             heads: homes.heads.clone(),
             homes,
             cold,
@@ -1368,6 +1389,7 @@ impl Directory {
             federation: Default::default(),
             waves: Default::default(),
             published: Default::default(),
+            pressed: Default::default(),
             chains: Default::default(),
             watchers: Default::default(),
             followed: Default::default(),
@@ -1452,6 +1474,7 @@ impl Directory {
             Arc::downgrade(&self.shared),
             sessions,
         )?;
+        *self.shared.delegations.lock().unwrap() = Some(policy.clone());
         Ok(())
     }
 
@@ -1895,6 +1918,10 @@ impl SpaceSlot {
                     .read(commonfabric_core_store::events::pending_internal)?
                     .is_empty();
             application.sweep_journal(&dispatcher, policy);
+            // The next opening tries again.
+            if let Err(error) = super::restore::forget_unused_causes(dispatcher.outbox()) {
+                crate::auth::log_error("Cannot delete records of answered requests", error);
+            }
             store = dispatcher.into_store();
         }
         application.restore_calls(&mut reader)?;
@@ -2713,6 +2740,8 @@ impl Shared {
         let result = self.create_in_turn(actor, g, &mut turn, reviews)?;
         if matches!(result, CreateResult::Created { .. }) {
             turn.finish_permit()?;
+            // Without a receiver, nobody waits for a space.
+            let _ = self.arrived.send(g.space_id);
         }
         Ok(result)
     }
@@ -2946,6 +2975,7 @@ impl Shared {
         if let Some(resident) = self.registry.lock().unwrap().slots.get_mut(&id) {
             resident.fenced = false;
         }
+        let _ = self.arrived.send(id);
         self.invalidate_from(id, None)?;
         self.resume_stalled()?;
         Ok(pending)
@@ -2967,6 +2997,7 @@ impl Shared {
             }
             shared.resume_stalled()?;
         }
+        let _ = self.arrived.send(id);
         let mut recovering = self.recovering.lock().unwrap();
         if deliver {
             recovering.insert(id, Recovery::Deliver);
@@ -3118,6 +3149,7 @@ impl Shared {
             self.space_roots.write().unwrap().insert(id, root);
         }
         self.clear_departed(id);
+        let _ = self.arrived.send(id);
         Ok(())
     }
 

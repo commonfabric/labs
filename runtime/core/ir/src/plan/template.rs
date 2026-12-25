@@ -200,16 +200,89 @@ tagged! {
     }
 }
 
+/// The components that show the words of their children and add none.
+const SHOWS_CHILDREN: &[&str] = &[
+    "cf-badge",
+    "cf-button",
+    "cf-heading",
+    "cf-hstack",
+    "cf-text",
+    "cf-vstack",
+];
+
+/// Whether a template fixes every word that the component shows.
+fn shows_children(component: &Text) -> bool {
+    let mut names = SHOWS_CHILDREN.iter();
+    names.any(|name| component.index_key() == name.as_bytes())
+}
+
 /// A reviewed event with the attributes of its control and of the nearest
 /// surface around it in the same template.
 #[derive(Clone, Copy)]
 pub struct ReviewedSite<'a> {
     pub event: &'a EventBinding,
+    /// The control, where it is a component and not an HTML element.
+    component: Option<&'a Text>,
     control: &'a PlanTable<Text, Attribute>,
+    children: &'a [TemplateNode],
     surface: Option<&'a PlanTable<Text, Attribute>>,
 }
 
 impl ReviewedSite<'_> {
+    /// The whole text that the control shows, with each disclosed value in its
+    /// place. There is none if the control shows words beside something that the
+    /// template or the press does not state. A control without words has the
+    /// name of its action instead.
+    pub fn words(
+        &self,
+        constants: &[Constant],
+        disclosed: &dyn Fn(HoleId) -> Option<String>,
+    ) -> Option<String> {
+        let mut text = String::new();
+        let mut worded = false;
+        let mut whole = self.component.is_none_or(shows_children);
+        // A component shows the content of a slot only if it has this slot.
+        let placed =
+            |attributes: &PlanTable<Text, Attribute>| attributes.contains_key(&Text::from("slot"));
+        let mut pending: Vec<_> = self.children.iter().rev().collect();
+        while let Some(node) = pending.pop() {
+            match node {
+                TemplateNode::Text { value } => {
+                    let part = String::from_utf16_lossy(&value.to_utf16());
+                    worded |= !part.trim().is_empty();
+                    text.push_str(&part);
+                }
+                TemplateNode::Hole { hole } => match disclosed(*hole) {
+                    Some(value) => text.push_str(&value),
+                    None => whole = false,
+                },
+                TemplateNode::Fragment { children } => pending.extend(children.iter().rev()),
+                TemplateNode::Element {
+                    attributes,
+                    children,
+                    ..
+                } => {
+                    whole &= !placed(attributes);
+                    pending.extend(children.iter().rev());
+                }
+                TemplateNode::Component {
+                    component,
+                    properties,
+                    children,
+                    ..
+                } => {
+                    whole &= shows_children(component) && !placed(properties);
+                    pending.extend(children.iter().rev());
+                }
+                _ => whole = false,
+            }
+        }
+        if !worded {
+            return self.contract(constants).map(|contract| contract.action);
+        }
+        whole.then(|| text.trim().to_owned())
+    }
+
     /// Resolves the declaration on the control and its surface. The signed
     /// plan fixes the values of the constant IDs.
     pub fn contract(&self, constants: &[Constant]) -> Option<UiContract> {
@@ -261,6 +334,17 @@ impl TemplateDef {
         Some((site.event, site.contract(constants)?))
     }
 
+    /// Returns the whole text of a reviewed control. See [`ReviewedSite::words`].
+    pub fn reviewed_words(
+        &self,
+        node: u32,
+        constants: &[Constant],
+        disclosed: &dyn Fn(HoleId) -> Option<String>,
+    ) -> Option<String> {
+        self.reviewed_site(&mut |id, _| id == node)?
+            .words(constants, disclosed)
+    }
+
     /// Lists the reviewed events by node. A valid template numbers each one
     /// differently.
     pub fn reviewed_sites(&self) -> PlanTable<u32, ReviewedSite<'_>> {
@@ -295,10 +379,16 @@ impl TemplateDef {
                     if control.contains_key(&Text::from("data-ui-pattern")) {
                         surface = Some(control);
                     }
+                    let component = match item {
+                        TemplateNode::Component { component, .. } => Some(component),
+                        _ => None,
+                    };
                     for event in events.values() {
                         let site = ReviewedSite {
                             event,
+                            component,
                             control,
+                            children,
                             surface,
                         };
                         if let EventBindingTarget::Reviewed { node, .. } = event.target

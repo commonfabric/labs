@@ -5370,24 +5370,6 @@ export default pattern((s:PatternState<State>)=>({title:s.title}));"#;
     }
 }
 
-/// A plan lists the texts in which a press gives a command only once every
-/// server can read such a plan (LABEL-129).
-#[test]
-fn no_plan_lists_the_commands_of_a_press_yet() {
-    let src = r#"
-    import {handler,pattern,type PatternState,type NAME} from '@commonfabric/pattern-language';
-    const save=handler<void,{title:string}>((_,s)=>{s.title="ok"});
-    type State={title:NAME<string,typeof save,"Save","Surface">};
-    export const App=pattern((s:PatternState<State>)=>({save:save(s)}));"#;
-    let (_, plan) = accepted(&request(&src.replace("NAME", "TrustedActionWrite")));
-    assert!(plan.interface.commands.is_empty());
-    let declared = check_types(&request(&src.replace("NAME", "CommandByAction")));
-    assert!(
-        matches!(declared, CompileResponse::Rejected(_)),
-        "{declared:?}"
-    );
-}
-
 #[test]
 fn trusted_aliases_preserve_action_surface_writer_and_every_required_claim() {
     let src = r#"

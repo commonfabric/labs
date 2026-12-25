@@ -58,9 +58,10 @@ use commonfabric_core_store::{
     instances::{Binding, Source},
     labels::LabelStore,
     schema::RelationKey,
+    sequencer::SpacePositions,
 };
 use commonfabric_core_verify::VerifiedPlan;
-pub(super) use event::{RuleKey, RuleRetry, Setter};
+pub(super) use event::{ISSUE_SCANS, RuleKey, RuleRetry, Setter};
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -183,6 +184,8 @@ struct Sequencing {
     /// The plans of the instances that the space could not hold. The log
     /// names each once.
     misfits: std::collections::BTreeSet<PlanHash>,
+    /// The scans that the next commit asks for, with their limits.
+    scan_limits: Vec<(u64, std::sync::Arc<crate::lifecycle::chain::SessionLimits>)>,
 }
 
 impl Sequencing {
@@ -210,6 +213,21 @@ impl Worker {
         self.pages.get_mut().page.lock().expect("index page").take();
         self.changed = None;
     }
+
+    /// Notes the presses that began the change at `at`, for the rules of other
+    /// spaces that read this one. If the server stops before it has queued the
+    /// change for them, their runs get the text as background.
+    fn pressed(&self, at: &SpacePositions, presses: &[String]) {
+        if !presses.is_empty()
+            && let Some(directory) = self.directory.upgrade()
+        {
+            let mut pressed = directory.pressed.lock().expect("presses");
+            let known = pressed.entry(self.space_id).or_default();
+            let at = (at.generation, at.space_position);
+            known.extend(presses.iter().map(|press| (at, press.clone())));
+        }
+    }
+
     pub(super) fn directory_mount(
         &self,
         peer: &super::Peer,

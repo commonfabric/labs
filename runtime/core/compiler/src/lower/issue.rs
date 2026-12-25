@@ -503,6 +503,7 @@ impl<'a> Lower<'a, '_> {
                 v.trace,
             )
         };
+        self.explain_command(f, e);
         let tools = if let Some(e) = opts.get("tools") {
             self.expected(f, e, strings)?
         } else {
@@ -567,6 +568,76 @@ impl<'a> Lower<'a, '_> {
                 .collect(),
         });
         Ok(self.value_record(f, ty, &values))
+    }
+
+    /// Says how the press that writes a part of a prompt gives the run a
+    /// command, where the field does not declare it (LABEL-129).
+    fn explain_command(&mut self, f: &Frame, prompt: &Expression) {
+        let parts: Vec<_> = match prompt.get_inner_expression() {
+            Expression::ArrayExpression(array) => {
+                let parts = array.elements.iter();
+                parts.filter_map(|part| part.as_expression()).collect()
+            }
+            part => vec![part],
+        };
+        for part in parts {
+            let Some((name, column)) = self.field_of(f, part) else {
+                continue;
+            };
+            for action in self.silent_controls(&column) {
+                let message = format!(
+                    "After a press on `{action}` the run gets `{name}` as background and not as a \
+                     command. If this press tells the agent to act, declare `{name}` with \
+                     `CommandByAction` in place of `TrustedActionWrite`"
+                );
+                self.notice(&f.file, part.span(), "LABEL-129", &message);
+            }
+        }
+    }
+
+    /// The stored field that `part` reads. Only a part that is the field itself
+    /// can hold the command of a press.
+    fn field_of(&self, f: &Frame, part: &Expression) -> Option<(String, FieldUse)> {
+        let part = part.get_inner_expression();
+        let (relation, field, name) = match (self.binding(f, part), part) {
+            (Some(Binding::Field(name)), _) => {
+                let slot = self.state.get(&name)?;
+                (slot.relation, slot.field?, name)
+            }
+            // A local constant that is another name for the field.
+            (Some(Binding::Local(value)), _) => {
+                let mut fields = self.state.iter();
+                let (name, slot) = fields.find(|(name, _)| {
+                    let read = f.slots.get(name.as_str());
+                    read.is_some_and(|read| read.id == value.id)
+                })?;
+                (slot.relation, slot.field?, name.clone())
+            }
+            (_, Expression::StaticMemberExpression(member)) => {
+                let Some(Binding::Local(row)) = self.binding(f, &member.object) else {
+                    return None;
+                };
+                let relation = self.row_relation(row.ty)?;
+                let name = member.property.name.to_string();
+                let field = *self.lock.fields[&relation.0].active.get(&name)?;
+                (relation, FieldId(field), name)
+            }
+            _ => return None,
+        };
+        Some((name, FieldUse { relation, field }))
+    }
+
+    /// The controls whose presses write a stored field and give no command.
+    fn silent_controls(&self, column: &FieldUse) -> Vec<String> {
+        let interface = &self.plan.interface;
+        let gives = |contract: &UiContract| {
+            let mut handlers = interface.commands.keys().map(|control| control.handler);
+            handlers.any(|id| interface.commands_in(&CommandControl::new(id, contract), column))
+        };
+        let policies = self.plan.writer_policies(column);
+        let controls = policies.flat_map(|id| self.plan.policies[&id].actions());
+        let silent = controls.filter(|contract| !gives(contract));
+        silent.map(|contract| contract.action).collect()
     }
 
     #[allow(clippy::too_many_arguments)]

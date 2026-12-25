@@ -348,6 +348,17 @@ impl Writer<'_> {
         })
     }
 
+    /// Records the limits with which the scan `ingress` runs.
+    pub fn record_scan_limits(&self, ingress: u64, name: &[u8; 32], limits: &[u8]) -> Result<()> {
+        self.write_op(|db| {
+            db.execute(
+                "INSERT OR REPLACE INTO scan_limits VALUES(?,?,?)",
+                params![ingress as i64, name, limits],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Attaches IDENT-16 provenance in a batch plane writer, including
     /// ordinary pattern events. The event's principal identifies the issuer.
     pub fn record_provenance(&self, ingress: u64, proof: &Provenance) -> Result<()> {

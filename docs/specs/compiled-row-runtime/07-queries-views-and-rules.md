@@ -782,32 +782,62 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   starts every `agent` call that is due in the instance for one person, also a
   call that somebody else's event made due and that has not started. Where
   several people's chains wait for one answer, that person is the first of them
-  who may write. The answer to a request that only a view reads begins a chain
-  of its own, for the principal of the request. A harness takes a run, and
-  records its result, in a session of the person whom the run works for and with
-  verbs that need the role `writer`. A chain that was begun by someone who may
-  not write to the space therefore sends no event of an `agent` call in it. The
-  next evaluation that a person who may write causes sends it for that person.
-  The record that fixes the principal (LABEL-99) is the record of the
+  who may write. If this person waits for the answer in several sessions, one
+  without limits counts before one with limits. The answer to a request that
+  only a view reads begins a chain of its own, for the principal of the request.
+  If the viewer is that person and their session has limits, the chain has them
+  too. A merge (LIFE-23) makes the requests of the branch's events anew, within
+  the limits of the session that merges. If a delegate wrote such an event, or
+  somebody else did than the person whose limited session merges, the answer
+  makes nothing due for its author, because the branch does not record these
+  limits. The next act of somebody who may write makes it due. A harness takes a
+  run, and records its result, in a session of the person whom the run works for
+  and with verbs that need the role `writer`. A chain that was begun by someone
+  who may not write to the space therefore sends no event of an `agent` call in
+  it. The next evaluation that a person who may write causes sends it for that
+  person. The record that fixes the principal (LABEL-99) is the record of the
   instance's creation, or the causing event's own record, beside which the
   firing is written (VIEW-65), so no party chooses it afterwards. The check of
-  VIEW-67 is made for that principal when the firing runs. A person whose
-  access ended between the write and the firing causes a refusal, which is
-  recorded. Where the instance's creator may no longer write to the space or
-  read the instance, an event that would run as the creator is refused at the
-  next evaluation that a person who may write causes and in which the trigger
-  has the event for that person. The call then reads as the error
-  `creator-lost-access`, labeled with the trigger. The error tells whoever
-  reads the call that its creator has lost access. It needs no label for that,
-  because everyone who reads the space may read its member list (SPACE-16). As
-  after every refusal, that key sends nothing more, and events under other keys
-  are sent once the creator has access. An event that runs as the creator does
-  not depend on the act that caused it: where it was held (VIEW-69) and its
-  retry does not send it, or a newer change in another space replaced the one
-  that caused it, the next evaluation of the instance sends it. Where the
-  causing event of a person's firing came from a session with an `acts-for`
-  link, the firing is bound by that chain as the event was (IDENT-14) and
-  records the same delegate (IDENT-16).
+  VIEW-67 is made for that principal when the firing runs. A person whose access
+  ended between the write and the firing causes a refusal, which is recorded. An
+  event of an `agent` call that the budget held back (VIEW-69) then reads as an
+  error: `role` where the person may no longer write to the space, `policy`
+  where they may no longer read the instance, and `session` where they still
+  have access and only an `acts-for` link of the session that caused it has
+  expired or was revoked (IDENT-20), or its limits are not known. The error has
+  the label of the event, so it tells this to those who may see the event. An
+  event of a user-scope call is not refused then. The next act or read of the
+  same person sends it, but not while an open session whose read caused it waits
+  to send it. A page that reads the call meanwhile evaluates it again when the
+  budget renews, so it sends the event if the other session has ended by then.
+  Where the instance's creator may no longer write to the space or read the
+  instance, an event that would run as the creator is refused at the next
+  evaluation that a person who may write causes and in which the trigger has the
+  event for that person. The call then reads as the error `creator-lost-access`,
+  labeled with the trigger. The error tells whoever reads the call that its
+  creator has lost access. It needs no label for that, because everyone who
+  reads the space may read its member list (SPACE-16). As after every refusal,
+  that key sends nothing more, and events under other keys are sent once the
+  creator has access. An event that runs as the creator does not depend on the
+  act that caused it: where it was held (VIEW-69) and its retry does not send
+  it, or a newer change in another space replaced the one that caused it, the
+  next evaluation of the instance sends it. Where the causing event of a
+  person's firing came from a session with an `acts-for` link, the firing is
+  bound by that chain as the event was (IDENT-14) and records the same delegate
+  (IDENT-16). The same holds for what the answer to a request makes due, where
+  an event of such a session made the request or a rule made it because of that
+  event. A session that covers only some spaces, roles, verbs or reads counts as
+  one with an `acts-for` link here. The events of a branch are an exception: the
+  branch records the delegate of an event and no other limits, so what a merge
+  of them makes due has the limits of a delegate only. The linked device of a
+  person does not, because it may do as much as they do (IDENT-10). The server
+  stores the limits of the session, and which delegations it had, but no key and
+  no signature. They hold for a retry, after the session has ended, and after a
+  restart, until an `acts-for` link of its chain has expired or was revoked.
+  While the server cannot tell whether one was revoked, the firing waits, and
+  the events that run as the creator do not. The person's own access is checked
+  when the firing runs. A server that cannot read the stored limits sends
+  nothing for that session.
 - **VIEW-75.** A rule's handler is a handler. It reads through indexes and
   the memory image as any handler does, and every row it writes or removes
   passes the commit check, the write admission, and the fuel bound that an
@@ -823,8 +853,10 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   cannot use up the budget of public ones. The budget is checked before the
   handler runs. A firing over budget is held until the budget allows it, and
   its handler does not run meanwhile. Every run is charged, including one
-  that faults or is refused. A held firing is recorded and is visible to
-  whoever installed the rule.
+  that faults or is refused. The refusal of a held firing is charged as a run
+  too, and waits for the budget in the same way. An evaluation charges the
+  firings that are due before the refusals. A held firing is recorded and is
+  visible to whoever installed the rule.
 - **VIEW-95.** Where the trigger query of an issue (VIEW-90) is refused, or its
   rows cannot be loaded, the rule fires nothing.
   The operator's instrumentation receives the space, the plan, the rule, and
@@ -845,13 +877,14 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   write causes sends what is due, for that person (VIEW-90). So where the later
   change is by somebody who may not write in the space of the rule, the event
   waits for the next change by a person who may. An event of a person that the
-  budget still holds back (VIEW-69) is refused then. A rule that still has to
-  read the changed space waits too while that space is sealed for a move. If
-  that space leaves the server, the next evaluation with another cause sends
-  what is due. Any other space that is sealed, or that has left the server, is
-  unavailable to the rule, which runs without it: a trigger query that reads
-  that space sends nothing yet, and the event of a handler that reads it fails
-  and is not sent again.
+  budget still holds back (VIEW-69) is not sent any more. It is refused as the
+  budget allows, and its call then reads as the error `unavailable`. A rule that
+  still has to read the changed space waits too while that space is sealed for a
+  move. If that space leaves the server, the next evaluation with another cause
+  sends what is due. Any other space that is sealed, or that has left the
+  server, is unavailable to the rule, which runs without it: a trigger query
+  that reads that space sends nothing yet, and the event of a handler that reads
+  it fails and is not sent again.
   The bound a query passes can depend on rows that a person may not read, so
   anyone else learns of the failure only as LABEL-34 allows.
   A row that fails on its own (VIEW-110) is reported in the same way, without
