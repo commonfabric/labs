@@ -460,9 +460,7 @@ pub(super) async fn subscription_with(
         let start = 40 + units * 2 + 40;
         ids[start..start + 32].try_into().unwrap()
     };
-    if let ClientMessage::Subscribe(request) = request
-        && !request.instance.is_empty()
-    {
+    if !request.instance.is_empty() {
         assert_eq!(socket.instance.as_slice(), request.instance);
     }
     (socket, first)
