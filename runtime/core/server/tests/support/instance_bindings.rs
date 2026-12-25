@@ -8745,8 +8745,8 @@ fn protect(dir: &Path, instance: Space) {
 
 // LABEL-38. An event can name an instance that lacks a value which its handler reads.
 // Only a person who may know of the instance is told so. Anybody else gets the answer
-// for an instance that does not exist. SIDE-326: a person who may know of the instance
-// gets that answer too, because no argument can name an instance with a label.
+// for an instance that does not exist. SIDE-326: today a person who may know of the
+// instance gets that answer too, because no argument can name an instance with a label.
 #[tokio::test]
 async fn an_event_does_not_tell_that_a_protected_instance_exists() {
     use super::part_lookups::send;
