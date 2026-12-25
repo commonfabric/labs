@@ -4019,8 +4019,12 @@ impl Execution<'_> {
             }) {
                 return Err(ReasonClass::NotFound);
             }
+            let former = previous
+                .as_ref()
+                .map(|row| (row.owner, super::position(row)));
             let Some(row) = world.rows.get(&k) else {
-                if previous.is_some() {
+                if let Some(former) = former {
+                    effects.left.insert((relation, id), former);
                     if def.scope == Scope::PerSpace
                         && plan.interface.field_scopes.iter().any(|(column, scope)| {
                             column.relation == k.relation && *scope == Scope::PerUser
@@ -4057,6 +4061,11 @@ impl Execution<'_> {
                 .row_order
                 .get(&k)
                 .map(|(i, _)| i.to_be_bytes().to_vec());
+            if let Some(former) = former
+                && former.1 != super::position(&stored)
+            {
+                effects.left.insert((relation, id), former);
+            }
             // The store takes a row without a required value only if it has a
             // label for it. The value then comes from a wish or from a field of
             // another instance, or it came from there when the row was written.
@@ -5343,10 +5352,11 @@ fn commit_batch(
     let mut sequencer = Sequencer::resume(store, sequencing.state.insert(state));
     let time = time.max(sequencer.coarse_time_ms());
     let mut written = super::Written::default();
-    written.add(&overlay);
     if let Some((_, edit)) = &paired {
         written.add(edit);
     }
+    written.add(&overlay);
+    written.left.extend(&effects.left);
     for (field, ..) in &effects.edits {
         written.edit((field.relation, field.row));
     }

@@ -2987,6 +2987,8 @@ pub(super) struct Effects {
     /// The first free position of each relation the event appended to and
     /// did not load, by the owner of its rows.
     pub positions: Vec<((RelationKey, [u8; 32]), u64)>,
+    /// The former places of the stored rows that the event removes or moves.
+    pub left: BTreeMap<RowKey, super::Place>,
     flags: Vec<(LineageId, SiteId, Id, Labeled)>,
 }
 
