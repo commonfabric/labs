@@ -24,7 +24,7 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 22 | An embedded view stays inside its own area | SHOW-39 | session of #10891 | | ☐ | | | ☐ | ☐ | open again: goes away when `{ref}` in JSX draws an instance in the same tree, which that session builds next. The confirmation of `25cb7e1188` was for a version that does not merge |
 | 4 | Shapes and colors in a drawing follow data |  | Showcase builder | `claude/showcase-drawing` | ✅ | #10995 | `1ce6a62552` | ✅ | ✅ | merged as `e12c58f59d` (head `a7ddd3ce00`, `main` taken in twice without a conflict); the Two Sleeves chart has 23% of the elements and is not slower |
 | 5 | Turn, move and scale |  | Showcase builder | `claude/showcase-transform` | ✅ | #11167 | `e875f4cdd0` | ✅ | ☐ | works in Chrome at `8fc755ffa5`; the new commit changes only two sentences of the guide. A message that a pattern can cover is item 50, because it can be covered without `transform` too. The crank with one drawing follows |
-| 6 | An event arrow can use what the event sends |  | Showcase builder | `claude/showcase-event-arrow` | ✅ | #11259 | `ffffd9a0c0` | ☐ | ☐ | handed over: checked in Chrome at `8ddcf6bec8`; the new commit refuses a whole selection in an arrow, and its checks run; merges after item 5 |
+| 6 | An event arrow can use what the event sends |  | Showcase builder | `claude/showcase-event-arrow` | ✅ | #11259 | `ffffd9a0c0` | ✅ | ☐ | works in Chrome at `ffffd9a0c0`. Before it merges: the new sentence of CLIENT-30 about the label of a row value does not describe the server (item 51), and LANG-122 is reported at 1:1 instead of at the control. Merges after item 5 |
 | 7 | Where a press or a drop happened |  | Showcase builder | `claude/showcase-event-place` | ☐ | #11291 | | ☐ | ☐ | building: every point of the Confirm list passes in Chrome at `f2838fdbc5`; `main` merged since, CI runs again |
 | 33 | A drop says which row was dropped, and where |  | Showcase builder | `claude/showcase-drop-row` | ☐ | #11300 | | ☐ | ☐ | building: every point of the Confirm list passes in Chrome at `f2838fdbc5`, with Line 4 on one zone; `main` merged since, CI runs again |
 | – | A message field has a name for a screen reader | SHOW-52 | Showcase builder | `claude/message-field-name` | ✅ | #11302 | `ff47c6680d` | ✅ | ✅ | merged as `ecdc203f2a` |
@@ -49,11 +49,15 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 43 | A finished view is checked once |  |  | | ☐ | | | ☐ | ☐ | not started; CFC code |
 | 44 | A first opening does not open spaces one after another |  | Showcase confirmer | `claude/open-spaces-together` | ☐ | #11366 | | ☐ | ☐ | building: a draft, in CI; a case with a space that needs another space of the same page is being repaired |
 | 45 | The shell asks once for what it needs after the content |  |  | | ☐ | | | ☐ | ☐ | not started |
-| 46 | A handler bound directly to `oncf-selection-change` gets the selection, or is refused |  | Showcase builder | | ☐ | | | ☐ | ☐ | not started; specified below; after the current list |
+| 46 | A handler bound directly to `oncf-selection-change` gets the selection, or is refused |  | Showcase builder | | ☐ | | | ☐ | ☐ | not started; tried in Chrome: every selection is refused; after the current list |
 | 47 | A child may read a field that only one handler writes |  | Showcase builder | | ☐ | | | ☐ | ☐ | not started; specified below; after the current list |
 | 48 | A child with a handler may take an object written in place |  | Showcase builder | | ☐ | | | ☐ | ☐ | not started; specified below; after item 47 |
 | 49 | The evaluator spends less on labels and memory |  | Showcase confirmer | `claude/evaluator-label-joins` | ☐ | #11363 | | ☐ | ☐ | building: a draft, in CI; the same code computes views on the server and in the browser |
 | 50 | A pattern cannot cover the message of its own refused press | | | | ☐ | | | ☐ | ☐ | not started; small, in `lib-shell` |
+| 51 | A value from a row does not get the authorship of the person who presses | | | | ☐ | | | ☐ | ☐ | not started; security; the rule needs an answer first |
+| 52 | The answer to a press does not wait for the pages of others | | | | ☐ | | | ☐ | ☐ | not started; latency with several people |
+| 53 | A visitor who may not create spaces can sign in, or learns why not | | | | ☐ | | | ☐ | ☐ | not started |
+| 54 | `cf-link-preview` exists in the web shell | | | | ☐ | | | ☐ | ☐ | not started; the Remove button of Bookmarks cannot be reached with the mouse |
 
 Items 34 to 45 make pages open within 300 ms and presses show at once. Their measurements, causes and specs are in
 [latency.md](latency.md).
@@ -877,8 +881,9 @@ SHOW-28, 29, 33 and 52 are small and have no item yet. SHOW-35 has an owner, see
 ### 46. A handler bound directly to `oncf-selection-change` gets the selection, or is refused
 
 **Fault.** An arrow takes single fields of the selection, such as `e.detail.to` (item 6). A handler that is bound without an
-arrow gets nothing, because the browser does not send `detail` as a whole. Found by reading the code on `main`; not yet tried
-in a browser.
+arrow gets nothing, because the browser does not send `detail` as a whole. Tried in Chrome at `ffffd9a0c0`: the policy refuses
+every selection when it runs, and the compiler says nothing. A message of item 6 even advises "or bind the handler without an
+arrow", which is wrong for this event.
 
 **Build.** One of these, whichever is smaller:
 - The handler gets the fields that an arrow can take.
@@ -936,3 +941,63 @@ announced as before. It takes no space in the pattern's layout.
 - [ ] After a press on the large square, "Not today" can be read, and a press on the message does not press the square.
 - [ ] The same holds with `transform:scale(50)` in the square's style once item 5 has merged.
 - [ ] The message goes away as it does today.
+
+### 51. A value from a row does not get the authorship of the person who presses
+
+Test pattern: [`cases/51-shared-text-in-a-press`](cases/51-shared-text-in-a-press).
+
+**Fault.** `onClick={() => st({ text: s.shared })}` sends a text that somebody else wrote, or a constant of the pattern. The
+handler sees it as authored by the person who pressed. The server gives all arguments of an event one label,
+`AuthoredBy` the sender (`runtime/core/server/src/exec_core.rs`, `supplied_label`). So `main` does it with a plain arrow too; item 6
+only makes more such arrows possible.
+
+**Why it matters.** A policy that accepts only what a person wrote accepts text that the person only saw. Another person can
+write that text.
+
+**Question first.** What does a press say about a value that it carries? Proposal: the value keeps the label it has in its row,
+and the press adds nothing to it. A text that the person typed in the same gesture is authored by the person, as today. The
+answer goes through the specification (`docs/development/cfc-spec-correspondence.md`).
+
+**Confirm.**
+- [ ] One person shares a text. Another presses "Copy shared". The log does not say "authored by the sender".
+- [ ] The same for "Copy constant".
+- [ ] A typed text is still authored by the person who typed it.
+
+### 52. The answer to a press does not wait for the pages of others
+
+**Files:** `Live::release_frames` in `runtime/core/server/src/directory/routing.rs`.
+
+**Fault.** After a press the server computes the pages of all visitors, and only then sends the person their answer. In the
+page benchmark (labs#11368) a vote in Lunch Poll takes the server 197 ms alone and 441 ms with ten visitors on a busy Mac, and reads
+308 or 1,728 rows. The answer arrives at about the same time as the last visitor's change.
+
+**Build.** The outcome and the author's own changes go out first, and then the others are computed. What is sent stays consistent:
+nobody sees a change before the server has stored it. labs#11331 reduces the work for pages that a press does not concern; this
+item concerns the order.
+
+**Confirm.**
+- [ ] "answer ms" of the vote with ten visitors is close to the value without visitors, in a run on GitHub.
+- [ ] "visitors ms" is not worse than before.
+
+### 53. A visitor who may not create spaces can sign in, or learns why not
+
+**Fault.** Signing in through the web shell creates the person's Home. On a server where the person may not create spaces this
+fails, and the shell gives no reason. Found with the visitors of labs#11368.
+
+**Build.** The person can open the pages that they may read, without a Home. If that is not possible, the shell says that this
+server does not let them create a space and whom to ask.
+
+**Confirm.**
+- [ ] A person without the right to create spaces opens a page that is shared with them and presses a control in it.
+- [ ] Opening Home shows the reason.
+
+### 54. `cf-link-preview` exists in the web shell
+
+**Fault.** `runtime/client/src/render/sinks.ts` names `cf-link-preview`, but nothing in `runtime/ui` implements it. In Bookmarks the
+Remove button therefore cannot be reached with the mouse. Seen in Chrome at `ffffd9a0c0`. See labs#11212 before starting: it changes
+how Bookmarks opens.
+
+**Build.** The element shows the title and the address of the link, or the compiler refuses an element that has no implementation.
+
+**Confirm.**
+- [ ] In Bookmarks a person adds a link, sees it, and removes it with the mouse.
