@@ -23,8 +23,6 @@ pub use source::{LeasePolicy, Stage, Subscription};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Failure {
     Refusal,
-    /// Refused because of this limit.
-    Limit(&'static str),
     Unavailable(Missing),
 }
 
@@ -220,7 +218,7 @@ pub fn encode_reply(reply: Outcome<RemoteStageResponse>) -> Outcome<Vec<u8>> {
     use Missing::*;
     let code = match reply {
         Ok(image) => return image.encode(),
-        Err(Refusal | Limit(_)) => 0,
+        Err(Refusal) => 0,
         Err(Unavailable(reason)) => match reason {
             Binding => 1,
             Lease => 3,

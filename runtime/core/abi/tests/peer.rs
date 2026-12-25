@@ -8,7 +8,8 @@ use commonfabric_core_ir::{
     bundle::content_hash,
     plan::{PlanHash, RelationId, UnavailableReason},
 };
-use commonfabric_core_kernel::{Atom, CommandCapture, IntegrityAtom, Label};
+use commonfabric_core_kernel::{Atom, CommandCapture, IntegrityAtom, Label, UnknownAtom};
+use commonfabric_core_protocol::{payload::evidence, wire::Writer};
 use commonfabric_core_store::schema::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -354,6 +355,52 @@ fn t_xspace_18_an_image_stays_within_its_budget() {
     oversized.extend((fields.len() as u32).to_le_bytes());
     oversized.extend(fields);
     assert!(Framed::<Reply>::decode(&oversized).is_err());
+}
+
+#[test]
+fn a_label_beyond_a_limit_withholds_only_its_own_value() {
+    let unknown = |n: usize| {
+        let atom = UnknownAtom::new(format!("{n:02}"), vec![7; 510]).unwrap();
+        vec![Atom::Unknown(Box::new(atom))]
+    };
+    let atoms = |count| Label {
+        confidentiality: (0..count).map(unknown).collect(),
+        integrity: vec![],
+    };
+    let priced = |label: Label| {
+        let mut image = image();
+        image.fields.get_mut("price").unwrap().labels = vec![label];
+        Reply::Image(Box::new(image))
+    };
+    let read = |bytes: &[u8]| Framed::<Reply>::decode(bytes).unwrap().message;
+
+    // 32 atoms have 16 KiB. A label can also be too long without such atoms.
+    let largest = priced(atoms(32));
+    let bytes = Framed::from(largest.clone()).encode().unwrap();
+    assert_eq!(read(&bytes), largest);
+    for label in [atoms(33), readers(&["n".repeat(70_000).as_str()])] {
+        let bytes = Framed::from(priced(label)).encode().unwrap();
+        assert_eq!(read(&bytes), priced(beyond_limit()));
+    }
+
+    // A source without the limit writes one byte more into an atom.
+    let mut longer = Framed::from(priced(atoms(1))).encode().unwrap();
+    let find = |part: &[u8]| {
+        let mut windows = longer.windows(part.len());
+        windows.position(|window| window == part).unwrap()
+    };
+    let mut label = Writer::payload();
+    evidence::encode(&mut label, &atoms(1)).unwrap();
+    let content = [&510u32.to_le_bytes()[..], &[7; 510]].concat();
+    let name = [&5u32.to_le_bytes()[..], b"price"].concat();
+    // The lengths of the content, the label, the tagged field and the message.
+    let lengths = [find(&content), find(&label.finish()), find(&name) - 8, 6];
+    for at in lengths {
+        let length = u32::from_le_bytes(longer[at..at + 4].try_into().unwrap()) + 1;
+        longer[at..at + 4].copy_from_slice(&length.to_le_bytes());
+    }
+    longer.insert(lengths[0] + 4, 7);
+    assert_eq!(read(&longer), priced(beyond_limit()));
 }
 
 #[test]

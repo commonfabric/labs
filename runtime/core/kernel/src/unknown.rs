@@ -3,7 +3,7 @@
 #[cfg(any(feature = "serde", test, not(target_arch = "wasm32")))]
 use serde::{Deserialize, Serialize};
 
-use crate::{Atom, FactoredLabel, IntegrityAtom};
+use crate::{Atom, IntegrityAtom, Label};
 
 /// The most bytes that the name and the content of one unknown atom have together.
 pub const UNKNOWN_ATOM_BYTES: usize = 512;
@@ -60,20 +60,15 @@ impl UnknownAtom {
     }
 }
 
-impl FactoredLabel {
-    /// How many bytes the unknown atoms in all parts of the label have together.
+impl Label {
+    /// How many bytes the unknown atoms of the label have together.
     pub fn unknown_bytes(&self) -> usize {
-        let certified = self.integrity().iter().filter_map(|atom| match atom {
+        let certified = self.integrity.iter().filter_map(|atom| match atom {
             IntegrityAtom::PolicyCertified { enforcer, .. } => enforcer.as_ref(),
             _ => None,
         });
-        self.exchange_units()
-            .iter()
-            .flat_map(|unit| unit.components())
-            .chain([self.confidentiality()])
-            .flatten()
-            .flatten()
-            .chain(certified)
+        let atoms = self.confidentiality.iter().flatten().chain(certified);
+        atoms
             .map(|atom| match atom {
                 Atom::Unknown(atom) => atom.bytes(),
                 _ => 0,
@@ -85,7 +80,7 @@ impl FactoredLabel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ExchangeUnit, Label};
+    use crate::FactoredLabel;
 
     #[test]
     fn an_atom_has_at_most_512_bytes() {
@@ -103,25 +98,18 @@ mod tests {
     }
 
     #[test]
-    fn every_part_of_a_label_counts() {
+    fn readers_and_certifiers_count() {
         let atom = |name: &str| {
             Atom::Unknown(Box::new(UnknownAtom::new(name.into(), vec![1, 2]).unwrap()))
         };
-        let plain = Label {
+        let label = Label {
             confidentiality: vec![vec![Atom::User("ada".into()), atom("a")]],
             integrity: vec![IntegrityAtom::PolicyCertified {
                 policy_id: "p".into(),
                 enforcer: Some(atom("b")),
             }],
         };
-        let unit = ExchangeUnit::new(
-            vec![vec![atom("c")]],
-            vec![vec![atom("d")]],
-            vec![vec![atom("e")]],
-        )
-        .unwrap();
-        let label = FactoredLabel::new(plain, vec![unit]).unwrap();
-        assert_eq!(label.unknown_bytes(), 5 * 3);
+        assert_eq!(label.unknown_bytes(), 2 * 3);
     }
 
     #[test]

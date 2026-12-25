@@ -156,9 +156,12 @@ carried in the plan and stored in the `policies` table.
   A server reads an atom that a later version added as one that admits
   nobody. It stores it and sends it on unchanged, so that the later version
   finds it again. A version that adds an atom gives it a name and bytes for
-  this purpose, at most 512 bytes together. A label that another server sends
-  has at most 16 KiB of such atoms. A server refuses a message beyond either
-  limit and names the limit. A page or an agent gets a commitment in its place (CLIENT-89).
+  this purpose, at most 512 bytes together. A label that another server
+  sends has at most 16 KiB of such atoms. In a read across servers, a label
+  beyond either limit, or one of more than 64 KiB, is replaced by a label
+  that admits nobody. Only the value that has it is withheld, and the log of
+  the reading server names the limits. A page or an agent gets a commitment
+  in its place (CLIENT-89).
 - **LABEL-11.** Authorship, the principal a row represents, and the
   principal authorized to write it are three separate declarations and stay
   separate through to the check.
