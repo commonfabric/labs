@@ -265,11 +265,18 @@ of its changes are saved.
 
 The first instance of a pattern gives the space the tables for all its later
 instances. If you then add, change or remove a field in the created pattern, an
-event that creates an instance is refused with `unavailable`. The same happens
-when its view starts to need another index, for example for the first five rows
-of a list in another order. The server's log names the pattern or the list whose
-fields or indexes changed. Creation works again when you save the earlier
-version. A new list is no problem, because it gets a table of its own.
+event that creates an instance is refused with `unavailable`. The instances that
+exist keep their version of the pattern and go on working. A row that one of
+them adds has the default of each field that its version lacks. What a person
+enters there for a field that you removed is not kept. Two things can fail in
+them. They cannot add a row if a field that their version lacks has no default,
+or one whose readers depend on the person. A value that they show from a field
+that you removed is not available if that field had no such default. Creation is
+also refused when its view starts to need another index, for example for the
+first five rows of a list in another order. The server's log names the pattern
+or the list whose fields or indexes changed. Creation works again when you save
+the earlier version. A new list is no problem, because it gets a table of its
+own.
 
 ```tsx
 // Shown as a compiled pattern.
@@ -380,20 +387,26 @@ server. Export a single array value for a reader there.
 Match record fields by name. A provider can export more fields than the reader
 uses in a record, also inside a list, an optional value, a value that can be
 `null` or the values of a map. It can add a field later without a change to its
-readers. A reader stops working when the provider removes or renames a field the
-reader declares, or changes its type. The lock has an entry for the exported
-value and none for the fields inside it, so `--rename` cannot name such a field.
-`cf check` and `cf save` refuse such an update when a reader in the same space
-was bound with `instantiate` or `cf bind`. They do not see a reader in another
-space, or one whose reference a handler stored. A read there returns `not-found`
-once the field is gone, or `undefined` when the reader declares the exported
-value as optional. Tuples and the members of a tagged union are matched whole,
-so adding a field to one member stops its readers in the same way. A wish also
-matches whole records. Keep the order and the tags of a union's members when you
-change it: a reader tells the members apart by their order. No check finds a new
-tag, or a swap of members whose fields have the same types. When a field of an
-exported record cannot be computed, a reader on the same server still gets the
-other fields. A reader on another server gets no part of the record.
+readers. A reader stops working when the provider removes or renames a field
+the reader declares, or changes its type. The lock has an entry for the
+exported value and none for the fields inside it, so `--rename` cannot name
+such a field. `cf check` and `cf save` refuse such an update when a reader in
+the same space was bound with `instantiate` or `cf bind`. They do not see a
+reader in another space, or one whose reference a handler stored. Once the
+field is gone, that reader gets none of the provider's fields and queries until
+the provider has the field again. What shows them stays empty, and the rest of
+the page stays. Only a list whose filter, order or number of rows needs one of
+them makes the whole page unavailable. Use `isUnavailable` to show something
+else in either place. A handler that reads one of them is refused, and the
+message names the field or query. When the reader declares the exported value as
+optional, it reads `undefined` instead.
+Tuples and the members of a tagged union are matched whole, so adding a field
+to one member stops its readers in the same way. A wish also matches whole
+records. Keep the order and the tags of a union's members when you change it: a
+reader tells the members apart by their order. No check finds a new tag, or a
+swap of members whose fields have the same types. When a field of an exported
+record cannot be computed, a reader on the same server still gets the other
+fields. A reader on another server gets no part of the record.
 
 To publish records from a stored collection, select their
 fields, for example with `state.items.map(item => ({ title: item.title }))`.
@@ -425,6 +438,9 @@ when the reader has no access to it or the provider fails. For example,
 `isUnavailable(state.board.title) ? "No access" : state.board.title` keeps the
 rest of the page. Without the test, the whole page is unavailable to a reader
 who has no access. If the provider failed, only what shows the title is empty.
+The same holds for the result of a query, and
+`isUnavailable(state.board.detail(page))` tells when the provider failed to
+supply it. A rule does not run on a value that is missing.
 
 The provider can be in a space on another server, whose value takes a moment to
 arrive. `isSyncing(state.board.title)` is true while the value is loading and
