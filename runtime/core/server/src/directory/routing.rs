@@ -12832,6 +12832,66 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
         Ok(())
     }
 
+    /// Prints who gets a private value, for each way to write its label.
+    #[test]
+    fn caret_probe() -> HostResult<()> {
+        let own = r#"readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]"#;
+        for (name, text, fill, listed) in [
+            ("text", "Private", "s.a=value;", false),
+            ("list", r#"Default<Text,"">"#, "s.items.push({name:value});", true),
+        ] {
+            for alias in [true, false] {
+                let mut source = guarded_editor(text, fill);
+                if !alias {
+                    source = source.replace(",Mine>", &format!(",{own}>"));
+                }
+                for granted in [false, true] {
+                    for first in [false, true] {
+                        let done = with_editor_readers(
+                            &source,
+                            granted,
+                            |shared, turn, [(owner, inbox), (other, others)], page| {
+                                let view = crate::http::root_view(&page.plan.plan).unwrap().0;
+                                let editor = first_editor(&page);
+                                let mut seen = vec![];
+                                if first {
+                                    let shown =
+                                        open_view(shared, turn, other, others, page.instance, view, 1)?;
+                                    seen.push(bytes_have_text(&shown, "a private value"));
+                                }
+                                open_view(shared, turn, owner, inbox, page.instance, view, 1)?;
+                                fill_editor(shared, turn, owner, inbox, &page, 1, "a private value")?;
+                                while let Ok(packet) = others.try_recv() {
+                                    seen.push(bytes_have_text(&packet.0, "a private value"));
+                                }
+                                if !first {
+                                    let shown =
+                                        open_view(shared, turn, other, others, page.instance, view, 1)?;
+                                    seen.push(bytes_have_text(&shown, "a private value"));
+                                }
+                                let answer =
+                                    ask_editor(shared, turn, other, others, editor, Action::Snapshot)?;
+                                let own =
+                                    ask_editor(shared, turn, owner, inbox, editor, Action::Snapshot)?;
+                                eprintln!(
+                                    "PROBE {name} alias {alias} granted {granted} open first {first}: page shows it {seen:?}, editor {answer:?}, owner's editor {own:?}"
+                                );
+                                Ok(())
+                            },
+                        );
+                        if let Err(error) = done {
+                            eprintln!("PROBE {name} alias {alias} granted {granted} open first {first}: {error}");
+                        }
+                    }
+                }
+                if listed {
+                    continue;
+                }
+            }
+        }
+        panic!("printed")
+    }
+
     #[test]
     fn a_reader_who_may_not_see_a_text_learns_nothing_of_the_carets_in_it() -> HostResult<()> {
         let source = guarded_editor("Private", "s.a=value;");

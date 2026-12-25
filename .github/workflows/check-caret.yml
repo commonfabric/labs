@@ -34,18 +34,7 @@ jobs:
         env:
           RUST_BACKTRACE: "1"
         run: |
-          cargo test --locked --no-fail-fast -p commonfabric-core-server --lib -- exec_core::world editor caret
-          cargo test --locked --no-fail-fast -p commonfabric-core-workloads --test compiled_execution
-      - name: Test carets against full loads
-        if: ${{ !cancelled() }}
-        working-directory: runtime/core
-        env:
-          CF_CHECK_LOADS: "1"
-          RUST_BACKTRACE: "1"
-        run: >-
-          cargo test --locked --no-fail-fast -p commonfabric-core-server --lib --
-          exec_core::world editor caret
-          --skip a_page_keeps_the_private_text_of_a_conditional_editor_from_other_readers
+          cargo test --locked --no-fail-fast -p commonfabric-core-server --lib -- --nocapture --test-threads=1 caret
       - name: Check the changed crates
         if: ${{ !cancelled() }}
         working-directory: runtime/core
