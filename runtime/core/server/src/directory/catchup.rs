@@ -1127,6 +1127,21 @@ mod tests {
             self.bind_cold_projection(id, inputs, engine)?;
             Ok(SOURCE)
         }
+
+        /// Binds `id` as a cold projection of the space `source` that takes no
+        /// rows from it.
+        pub(in crate::directory) fn bind_test_projection(
+            &self,
+            id: SpaceId,
+            source: SpaceId,
+        ) -> HostResult<()> {
+            let temp = tempfile::tempdir()?;
+            let ([_, hub], engine) = setup(temp.path());
+            let mut inputs = hub.inputs;
+            inputs[0].source.0 = source;
+            inputs[0].ranges.clear();
+            self.bind_cold_projection(id, inputs, engine)
+        }
     }
 
     fn setup(root: &std::path::Path) -> ([Node; 2], Projection) {

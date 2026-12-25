@@ -1,0 +1,1 @@
+A parameter can have a default, and a record argument can leave out optional fields.

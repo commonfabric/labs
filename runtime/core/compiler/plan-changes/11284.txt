@@ -1,0 +1,1 @@
+A page shows an instance that can be absent or `null`, a list of texts, and each arm of a condition with its own kind of value.

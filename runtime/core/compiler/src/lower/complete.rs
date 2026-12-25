@@ -136,7 +136,7 @@ impl<'a> Lower<'a, '_> {
                 .map_err(|error| self.locate(&f.file, e.span(), error))
                 .map(Some);
         }
-        let mut given = self.scalar(&self.graph.checked(&f.file, e.span())?.clone())?;
+        let mut given = self.made(&self.graph.checked(&f.file, e.span())?.clone())?;
         if let Expression::ObjectExpression(literal) = e {
             given = self.row_fields(f, literal, given);
         }
@@ -343,7 +343,7 @@ impl<'a> Lower<'a, '_> {
 
     /// Says what to write if one of two different records lacks a field of the
     /// other.
-    pub(super) fn unlike(&self, a: TypeId, b: TypeId) -> String {
+    pub(super) fn lacks_field(&self, a: TypeId, b: TypeId) -> String {
         if !self.other_record(a, b) {
             return String::new();
         }

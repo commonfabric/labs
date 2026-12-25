@@ -110,7 +110,8 @@ impl<'a> Lower<'a, '_> {
         Err(Error::error(
             "",
             "PLAN-14",
-            "expected a stored row reference",
+            "expected a stored row, and this is a copy of one. A field holds the row itself if \
+             its type is an `interface` that only one list uses",
         ))
     }
 
@@ -383,7 +384,7 @@ impl<'a> Lower<'a, '_> {
             "Incompatible values. Expected `{}`, but received `{}`.{}",
             self.type_name(ty),
             self.type_name(v.ty),
-            self.unlike(v.ty, ty)
+            self.lacks_field(v.ty, ty)
         )))
     }
 

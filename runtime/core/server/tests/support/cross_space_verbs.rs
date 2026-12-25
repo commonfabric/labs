@@ -447,7 +447,7 @@ async fn answer(socket: &mut Socket, event: EventMessage) -> (FrameMessage, Outc
 
 /// Reads a view once. A call or a rule can hold the space for a moment, and the
 /// server then says when to ask again.
-async fn read_rows(socket: &mut Socket, instance: Space, view: u32) -> Vec<u8> {
+pub(super) async fn read_rows(socket: &mut Socket, instance: Space, view: u32) -> Vec<u8> {
     match answered(socket, instance, view).await {
         ServerMessage::First(first) => first.rows,
         other => panic!("{other:?}"),

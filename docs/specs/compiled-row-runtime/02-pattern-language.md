@@ -806,12 +806,24 @@ ends.
   the existing `cf-*` components and their two-way bindings, such as `$value`. A JSX expression is a _view
   value_, typed `JSX.Element`. A view value is held in a `const`,
   returned by a helper, chosen by a conditional expression, and placed as
-  a child of an element. A conditional child may pair an inline JSX
-  view with the literal `null` in either arm. Selecting `null` renders no
-  children and binds no event handlers for that arm. A child whose value is
-  `null` or absent shows no text. No field, input,
-  event, or output has a view type, and `[UI]` is a key of an object
-  literal and of no written type.
+  a child of an element. The two sides of a conditional child, and of `??`,
+  `||` and `&&` in a child, can be of different kinds, such as an element and
+  a text. The child shows the side that is chosen. The left side of `??` and
+  `||` cannot be a list of elements or instances, because it is there without
+  rows too, and `??` cannot have a left side that can be `null` before a side of
+  another kind, because `null` stays (LANG-96). If the sides of `&&` are of
+  different kinds, the child shows the right side or nothing, so it shows
+  nothing for a count of 0 before a text. Sides of one kind give one value, as
+  in JavaScript, so `count && total` can show 0. What the callback of a `map`
+  in a child returns for a row follows these rules too. For `null` a child
+  shows nothing and binds no event handlers. A child whose value is `null` or
+  absent shows no text, and a boolean shows as `true` or `false`. A list of
+  texts, numbers, or booleans shows them one after the other, and an element
+  that is absent or `null` adds nothing. Any other value that is no view and no
+  text, such as a row, a record, a `Map`, or bytes, is refused as a child,
+  because a page would show nothing for it. No field, input, event, or output
+  has a view type, and `[UI]` is a key of an object literal and of no written
+  type.
 - **LANG-53.** A list is `collection.map((row) => ...)`. Its elements are
   keyed by row identity. An author writes no key.
 - **LANG-54.** An element named by an imported pattern is a sub-pattern. Its
@@ -828,7 +840,13 @@ ends.
   reference takes, or as an arrow function whose body is one call of a
   verb reference, as `() => cast({ option, color })`. The call's arguments
   are expressions over the row, the view's values, and the arrow's
-  parameter, which is the component's event. The attribute's value may
+  parameter, which is the component's event, as
+  `(e) => rename({ row, name: e.value })`. The parameter has the type of
+  what this event of this element sends, and an event that sends nothing
+  takes an arrow without a parameter. An argument holds a value of the
+  event unchanged, and the host supplies it as it does for a handler bound
+  directly (CLIENT-30). An argument that computes with one is a compile
+  error, because the handler can compute the same. The attribute's value may
   also be a conditional expression each of whose branches is one of
   these forms or `undefined`, as `canMove ? move : undefined`. Where the
   value is `undefined`, as it also is for an optional input typed
@@ -980,9 +998,12 @@ ends.
   (CLIENT-41). A member that cannot be drawn leaves the rest of the page as
   it is, and a short text stands in its place. The form holds inside an item
   of the reader's own sub-pattern, beside the reader's own elements, as in a
-  chat message that frames a body of a kind the chat does not name. The
-  spelling is a placeholder that [the language survey](#the-language-survey)
-  settles.
+  chat message that frames a body of a kind the chat does not name. A
+  reference that is absent or `null` has nothing in its place. In a
+  conditional, one arm can be a reference and the other an element or a
+  reference with another interface, and an element can follow a reference after
+  `??` (LANG-96) or `||`. The spelling is a placeholder that
+  [the language survey](#the-language-survey) settles.
 - **LANG-85.** An interface can export a field typed `Writable<T>` and a
   verb. A reader writes such a field with `set`, and sends such a verb an
   event, through any member. The reader's plan declares the write and the
@@ -1058,7 +1079,7 @@ interface Chooser { label: string }
 
 interface Input {
   taster?: Wish<Mine, "home", "taster">;
-  chooser: Wish<Chooser, "home", "tasterChooser">;
+  chooser: Wish<InstanceRef<Chooser>, "home", "tasterChooser">;
 }
 
 export default pattern((state: PatternState<Input>) => ({
@@ -1114,9 +1135,13 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   (DATA-73). Binding makes no instance and runs nothing.
 - **LANG-88.** A handler makes an instance by calling a pattern reference
   with its remaining inputs, as it calls a pattern it names (LANG-41,
-  LANG-58). Each call makes a new instance. The result is a reference to
-  the instance, typed by `Output`, and it is a member like any other of a
-  collection typed by that interface (LANG-62).
+  LANG-58). Each call makes a new instance. One event can make several,
+  also in a loop, and all of them are saved with it or none is. The bounds
+  of [CALL-29](20-invocation-and-outcomes.md) limit how many, as they limit
+  the rows that an event writes, and the refusal states the bound. The
+  result of a call is a reference to the instance, typed by `Output`, and
+  it is a member like any other of a collection typed by that interface
+  (LANG-62).
 - **LANG-89.** In a view, a pattern reference is applied as an element.
   The element is named by the path that reads the reference, as
   `<state.editor text={draft} />` for an input and

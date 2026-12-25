@@ -323,7 +323,7 @@ replica.
   | --- | --- | --- |
   | A `frame` with the hold's changes, which may be none | The positions are within the history the store keeps, and REPLICA-21 allows it | Applies it in one transaction. The hold is `current` |
   | A `first` | The positions are below the history floor or the change floor (STORE-64, STORE-67), the generation differs (CONN-16), the plan changed in a way REPLICA-47 names, or REPLICA-21 requires it | Replaces the hold's rows with the `first` in one transaction, and runs its pending events again (CLIENT-45) |
-  | `refusal` | The reader may not read the view (LABEL-33), or a bound was reached (READ-20) | For a bound, takes a smaller extent. Otherwise removes the hold and its rows (REPLICA-40) |
+  | `refusal` | The reader may not read the view (LABEL-33), a bound was reached (READ-20), or the row that the window begins after is gone (READ-21) | For a bound, takes a smaller extent. For a window that begins after a row, asks for the first window. Otherwise removes the hold and its rows (REPLICA-40) |
   | `busy` | The space is over its memory budget, or a space that the view reads is in use or cannot be read at the moment (CLIENT-25) | Keeps the hold dormant and in the state `stored`, and asks again after the stated time |
 
 - **REPLICA-17.** The server does at most the smaller of two amounts of

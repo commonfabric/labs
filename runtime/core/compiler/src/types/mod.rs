@@ -304,8 +304,21 @@ impl Ty {
     pub(crate) fn string_enum(&self) -> bool {
         matches!(self, Self::Union(items) if items.iter().all(|item| matches!(item, Self::Literal(_))))
     }
+    /// Whether a page can show this value in one place: elements, or an instance
+    /// that can be absent or `null`.
+    pub(crate) fn placed(&self) -> bool {
+        matches!(self, Self::View) || self.shows_instance()
+    }
+    /// Whether this is an instance, or nothing in its place.
+    pub(crate) fn shows_instance(&self) -> bool {
+        matches!(self.present(), Self::Instance(_))
+    }
     pub(crate) fn nullable_view(&self) -> bool {
         matches!(self, Self::Nullable(t) if **t == Self::View)
+    }
+    /// Whether this is a list of elements or of instances.
+    pub(crate) fn placed_list(&self) -> bool {
+        matches!(self.present(), Self::Array(item, _) if item.placed() || item.nullable_view())
     }
     pub(crate) fn printable(&self) -> bool {
         match self {
@@ -805,10 +818,15 @@ pub(crate) struct Facts<'a> {
     /// The type of each variable and parameter, by the position of its name.
     pub bindings: Map<(String, u32), Ty>,
     pub calls: Map<(String, u32, u32), CheckedCall<'a>>,
+    /// Arguments in an event arrow that hold a value of the event, by their
+    /// place, with the name under which the host sends the value.
+    pub event_values: Map<(String, u32, u32), String>,
     /// Calls and properties that `dates.ts` answers, by their place.
     pub dates: Map<(String, u32, u32), DateUse<'a>>,
     pub public_boundary: bool,
     pub regions: Map<(String, u32), usize>,
+    /// Calls of `map` that a page shows and that give instances.
+    pub shown: Set<(String, u32, u32)>,
     pub applications: Map<(String, u32), Key>,
     pub slots: Map<(String, u32), (Key, Option<String>)>,
     pub bound_contracts: Map<(String, u32), (Ty, Ty)>,
@@ -889,7 +907,8 @@ impl<'a> Facts<'a> {
                 .extract_if(names.clone(), |_, _| true)
                 .collect(),
             calls: self.calls.extract_if(sites.clone(), |_, _| true).collect(),
-            dates: self.dates.extract_if(sites, |_, _| true).collect(),
+            dates: self.dates.extract_if(sites.clone(), |_, _| true).collect(),
+            shown: self.shown.extract_if(sites, |_| true).collect(),
             issue_attributes: self
                 .issue_attributes
                 .extract_if(names.clone(), |_, _| true)
@@ -906,12 +925,14 @@ impl<'a> Facts<'a> {
                 + body.bindings.len()
                 + body.calls.len()
                 + body.dates.len()
+                + body.shown.len()
                 + body.issue_attributes.len()
                 + body.writes.len());
         self.expressions.extend(body.expressions);
         self.bindings.extend(body.bindings);
         self.calls.extend(body.calls);
         self.dates.extend(body.dates);
+        self.shown.extend(body.shown);
         self.issue_attributes.extend(body.issue_attributes);
         self.writes.extend(body.writes);
         work
@@ -1017,6 +1038,15 @@ struct Checker<'a, 'b> {
     session_reads: usize,
     session_bindings: Set<Key>,
     session_guard: bool,
+    /// The expression that stands as a child of an element, just before it is
+    /// checked. A page can show another kind of value in each arm of it.
+    place: Option<Span>,
+    /// What the callback of each `map` that stands as a child returns. Each row
+    /// shows it as a child too.
+    placed_results: Set<(String, u32, u32)>,
+    /// The left side of a logical expression that stands as a child, just before
+    /// it is checked, and the operator.
+    left_side: Option<(Span, &'a str)>,
     /// The spread arguments of calls, by the position of the list.
     spreads: Set<(String, u32)>,
     /// The reads of the first row of a group that has one (only the group of
@@ -1074,6 +1104,9 @@ pub(crate) fn check<'a>(
         session_reads: 0,
         session_bindings: Set::new(),
         session_guard: false,
+        place: None,
+        placed_results: Set::new(),
+        left_side: None,
         spreads: Set::new(),
         first_rows: Set::new(),
         depth: 0,
@@ -1491,6 +1524,95 @@ impl<'a> Checker<'a, '_> {
         if a.wide() == b.wide() && !matches!(a, T::Literal(_)) {
             return Ok(a.wide());
         }
+        // One side can be absent, and the other `null`.
+        let (value, optional) = (
+            a.present(),
+            a != a.without_absence() || b != b.without_absence(),
+        );
+        let common = (value == b.present()).then(|| {
+            let value = match a.admits_null() || b.admits_null() {
+                true => T::Nullable(value.into()),
+                false => value,
+            };
+            if optional { value.optional() } else { value }
+        });
         self.union(vec![a, b], s)
+            .or_else(|error| common.ok_or(error))
+    }
+
+    /// Whether a value of one of these types is never one of the other type.
+    fn differ(&mut self, a: &Ty, b: &Ty) -> Result<bool> {
+        let (a, b) = (a.present().wide(), b.present().wide());
+        let text = |ty: &Ty| *ty == T::String || ty.string_enum();
+        Ok(!(text(&a) && text(&b)) && !self.assignable(&a, &b)? && !self.assignable(&b, &a)?)
+    }
+
+    /// The type of `a ?? b` and of `a || b`, whose sides are `sides`. A page
+    /// shows each side in a place of its own if the two are never the same kind
+    /// of value.
+    fn fallback(
+        &mut self,
+        child: bool,
+        sides: [(&'a Expression<'a>, Ty); 2],
+        s: Span,
+    ) -> Result<Ty> {
+        let [(_, a), (_, b)] = &sides;
+        if child && !matches!(b, T::Null | T::Undefined) && self.differ(a, b)? {
+            for (side, ty) in &sides {
+                self.showable(side, ty)?;
+            }
+            return Ok(T::View);
+        }
+        self.choice(child, sides, None, s)
+    }
+
+    /// The type of an expression that gives one of two values. They need no
+    /// common type if a page shows one of them in the place of the other.
+    fn choice(
+        &mut self,
+        child: bool,
+        [(first, a), (second, b)]: [(&'a Expression<'a>, Ty); 2],
+        declared: Option<&Ty>,
+        s: Span,
+    ) -> Result<Ty> {
+        // Instances with different interfaces stand in different places, also
+        // where a text field would tell their records apart.
+        if child
+            && declared.is_none()
+            && a.shows_instance()
+            && b.shows_instance()
+            && self.differ(&a, &b)?
+        {
+            return Ok(T::View);
+        }
+        if !(child && (a.placed_list() || b.placed_list())) {
+            let joined = self.join_of((a.clone(), &[first]), (b.clone(), &[second]), s);
+            match (joined, declared) {
+                // Two records can differ in a field that the declared type
+                // allows both to have, such as one that can be `null`.
+                (Err(_), Some(declared))
+                    if self.assignable(&a, declared)? && self.assignable(&b, declared)? =>
+                {
+                    return Ok(declared.clone());
+                }
+                (Err(_), _) if a.placed() && b.placed() => return Ok(T::View),
+                (Err(_), _) if [&a, &b].iter().all(|t| t.placed() || t.nullable_view()) => {
+                    return Ok(T::Nullable(T::View.into()));
+                }
+                (Err(error), _) if !child => return Err(error),
+                (Err(_), _) => {}
+                (Ok(ty), _) => {
+                    let partial = child && ty != T::View && ty.present() == T::View;
+                    return Ok(if partial && !ty.nullable_view() {
+                        T::View
+                    } else {
+                        ty
+                    });
+                }
+            }
+        }
+        self.showable(first, &a)?;
+        self.showable(second, &b)?;
+        Ok(T::View)
     }
 }

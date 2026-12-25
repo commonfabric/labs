@@ -2423,7 +2423,7 @@ impl<'a> Lower<'a, '_> {
                 let ty = if name == "filter" {
                     array.ty
                 } else {
-                    self.scalar(&self.graph.checked(&f.file, c.span)?.clone())?
+                    self.made(&self.graph.checked(&f.file, c.span)?.clone())?
                 };
                 f.push(ty, Operation::ArrayNew { elements: vec![] }, Trace::new())
             }
@@ -2613,6 +2613,30 @@ impl<'a> Lower<'a, '_> {
             f.refresh(&mut result);
         }
         Ok(result)
+    }
+
+    /// Puts the elements of a list one after the other, as a page shows them.
+    /// An element that is absent or `null` adds nothing.
+    pub(super) fn run_together(&mut self, f: &mut Frame, list: Value, item: &Ty) -> Result<Value> {
+        self.graph.budget.charge(&f.file, 64)?;
+        let string = self.ty(TypeDef::String);
+        let nothing = Literal::String { value: "".into() };
+        let between = self.literal(f, TypeDef::String, nothing.clone());
+        let empty = self.constant(string, nothing.clone());
+        let item = item.present();
+        let strings = self.map_values(f, list, string, |this, inner, mut v| {
+            if this.admits_null(v.ty) {
+                v = this.absent_if_null(inner, v)?;
+            }
+            let v = this.map_optional(inner, v, |this, inner, v| match &item {
+                Ty::Array(child, _) => this.run_together(inner, v, child),
+                Ty::Null => Ok(this.literal(inner, TypeDef::String, nothing.clone())),
+                _ => this.stringify(inner, v),
+            })?;
+            this.present_or(inner, v, Some(empty))
+        })?;
+        let values = vec![strings, between];
+        Ok(self.library(f, Op::ArrayJoin, TypeDef::String, values))
     }
 
     // Nested arrays and entry pairs use commas regardless of the outer
