@@ -164,8 +164,16 @@ export class EngineSession {
     this.#request = Math.max(this.#request, previous.#request);
   }
 
-  /** Allocates a fresh view, or restores the same view on a new lease. */
-  mount(restore?: number, settleDetached?: (outcome: EventOutcome) => void) {
+  /**
+   * Allocates a fresh view, or restores the same view on a new lease. `unsettled`
+   * are the events that the view sent on its earlier leases. Their outcomes go to
+   * it together with the changes that belong to them.
+   */
+  mount(
+    restore?: number,
+    settleDetached?: (outcome: EventOutcome) => void,
+    unsettled: Iterable<string> = [],
+  ) {
     const id = restore ?? this.#subscription;
     if (id < this.#subscription || id > lastMount) {
       throw new Error("Invalid engine subscription");
@@ -184,6 +192,7 @@ export class EngineSession {
         }
       },
     );
+    for (const event of unsettled) view.track(event);
     this.#views.set(id, view);
     return view;
   }

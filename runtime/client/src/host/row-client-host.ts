@@ -433,7 +433,11 @@ export class RowClientHost {
   /** Resolves when the server was asked for all views again, or cannot be. */
   #subscribed = Promise.withResolvers<void>();
 
-  /** Committed events whose outcome the page had to ask for. */
+  /**
+   * Committed events whose outcome the page had to ask for. One stays here until
+   * the core says that its values are unknown, which can come after the next
+   * connection, because a hidden page paints late.
+   */
   readonly #askedFor = new Set<string>();
   #awaitingRecoveryAnchor = false;
   readonly #reviews = new Map<
@@ -1570,7 +1574,6 @@ export class RowClientHost {
   /** Ends what the last recovery still waits for. */
   #startRecovery() {
     this.#recoveryEpoch++;
-    this.#askedFor.clear();
     this.#subscribed.resolve();
     this.#subscribed = Promise.withResolvers();
   }

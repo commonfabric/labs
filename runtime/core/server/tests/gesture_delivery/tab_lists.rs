@@ -336,6 +336,25 @@ async fn a_tab_gets_the_values_of_a_lost_answer() {
     }
 }
 
+/// The press changes only a list of the tab, and the values are gone.
+#[tokio::test]
+async fn a_tab_learns_that_a_change_of_its_list_is_gone() {
+    for page in pages(
+        LIST,
+        "s.lines.push({ text: `${s.count}` }); s.count = s.count + 1;",
+    ) {
+        let mut app = Harness::install(compile(&page), &[2, 1]).await;
+        let press = app.submit(1, click("Act"));
+        app.send_unheard(&press).await;
+        let offline = app.go_offline().await;
+        let mut app = app.restart(compile(&page), &[2]).await;
+        app.come_back(offline).await;
+        assert!(!app.ask(&press).await);
+        assert!(app.view(1).unreturned);
+        app.shutdown().await;
+    }
+}
+
 /// Another device of the same person asks for the event, and gets the outcome
 /// only.
 #[tokio::test]
@@ -377,29 +396,30 @@ async fn a_tab_learns_that_the_values_of_a_lost_answer_are_gone() {
     }
 }
 
-/// The new session of the page may read public data only. So it does not get the
-/// private text that the server still has for it.
+/// The page asks from a session that may read less, or that may learn less of
+/// the lists of its tab. It gets the values only with the rights of the press.
 #[tokio::test]
 async fn a_right_that_was_lost_withholds_the_values_of_a_lost_answer() {
-    let limited = Scope {
-        reads: Some(vec![]),
-        ..Scope::ALL
-    };
-    for page in pages(LIST, SAVE) {
-        let page = page.replace(
-            "note: PerSession<Default<string, \"none\">>",
-            "note: PerSession<Mine<Default<string, \"none\">>>",
-        );
-        for (scope, gets) in [(Scope::ALL, true), (limited.clone(), false)] {
+    let private = "s.count = s.count + 1; s.note = s.mine;";
+    let mine = "mine: PerUser<Mine<Default<string, \"1 saved\">>>; chosen?";
+    for (act, before, after, gets) in [
+        (private, reading(&[1]), reading(&[1]), true),
+        (private, reading(&[1]), reading(&[]), false),
+        (SAVE, Scope::ALL, Scope::ALL, true),
+        // The answer states places, which a session with limits does not learn.
+        (SAVE, Scope::ALL, reading(&[1]), false),
+    ] {
+        for page in pages(LIST, act) {
+            let page = page.replace("chosen?", mine);
             let mut app = Harness::install(compile(&page), &[1]).await;
-            app.delegate(0, Scope::ALL);
+            app.delegate(0, before.clone());
             app.reconnect(0).await;
             let press = app.submit(0, click("Act"));
-            app.delegate(0, scope);
+            app.delegate(0, after.clone());
             app.lose_reply(&press).await;
             app.ask(&press).await;
-            assert_eq!(app.view(0).unreturned, !gets);
-            assert_eq!(app.view(0).one("i").text == "1 saved", gets);
+            assert_eq!(app.view(0).unreturned, !gets, "{act}");
+            assert_eq!(app.view(0).one("i").text == "1 saved", gets, "{act}");
             app.shutdown().await;
         }
     }

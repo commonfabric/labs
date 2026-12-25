@@ -996,19 +996,21 @@ server's durable store (DATA-24).
 - **CLIENT-144.** A connection can end between the commit of an event and its
   answer. The server therefore keeps in memory for a while what CLIENT-54
   returns, with no copy in the store of the space (DATA-24). It gives this only
-  to the session that sent the event, when that session asks for the outcome of
-  the same event (CALL-18) and shows its instance. The values then come in a
-  frame together with the outcome, before the answer to the question, and the
-  client applies them as it does with the first answer. The server checks what
-  the session may read when it sends the values. A right that the person lost
-  meanwhile withholds them like any other value of CLIENT-54. The server keeps
-  the values for ten minutes at most, up to 1 MiB for each session and 16 MiB
-  for all sessions together, and drops the oldest ones first. A restart drops all
+  to a session with the signing key of the one that sent the event, when that
+  session asks for the outcome of the same event (CALL-18) and shows its
+  instance. The session must also learn as much of the lists of its tab as the
+  first one (CLIENT-143). The values then come in a frame together with the
+  outcome, before the answer to the question, and the client applies them as it
+  does with the first answer. The server checks what the session may read when it
+  sends the values. A right that the person lost meanwhile withholds them like
+  any other value of CLIENT-54. The server keeps the values for ten minutes at
+  most, up to 1 MiB for each signing key and 16 MiB in all, counted in the form
+  in which they are sent. It drops the oldest ones first, and a restart drops all
   of them. If a client had to ask for the outcome, gets it without the values, and
-  cannot tell itself what the event changed in the session-scope fields, it keeps
-  what they contain. It says that the action was saved and that the page did not
-  learn what it changed there, so that the person does not repeat the action. A
-  client asks only after it subscribed again.
+  cannot tell itself what the event changed in the tab, it keeps what the tab
+  contains. It says that the action was saved and that the page did not learn
+  what it changed there, so that the person does not repeat the action. A client
+  asks only after it subscribed again.
 - **CLIENT-55.** The last stage of a view, which reads session-scope rows, is
   evaluated by the core in the browser. A value that stage computes for a
   hole whose sink class is not plain display is checked by the kernel in the

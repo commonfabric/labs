@@ -390,6 +390,16 @@ impl Viewer {
     }
 }
 
+/// All rights of a person, but reading only what is public or belongs to these.
+#[allow(dead_code)]
+pub fn reading(people: &[u8]) -> commonfabric_core_identity::delegation::Scope {
+    use commonfabric_core_identity::delegation::Scope;
+    Scope {
+        reads: Some(people.iter().map(|&n| key(n).did().clone()).collect()),
+        ..Scope::ALL
+    }
+}
+
 /// A page whose device has no connection.
 #[allow(dead_code)]
 pub struct Offline(Viewer);

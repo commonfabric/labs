@@ -491,6 +491,38 @@ describe("EngineSession", () => {
     await home.close();
   });
 
+  it("gives a view on a new lease the outcomes of the events that it sent before", async () => {
+    for (const unsettled of [true, false]) {
+      const { home, engine, deliver } = directoryPair(true);
+      const clientEventId = "12".repeat(32);
+      const view = engine!.mount(
+        undefined,
+        undefined,
+        unsettled ? [clientEventId] : [],
+      );
+      const received: number[] = [];
+      view.listen((bytes) => {
+        const message = decodeServerMessage(bytes);
+        if (message.kind === "frame") received.push(message.outcomes.length);
+      });
+      deliver(encodeMessage({
+        kind: "frame",
+        seq: 1n,
+        plans: empty,
+        labels: empty,
+        identifiers: empty,
+        deltas: [{
+          subId: view.subId,
+          positions: { space: 1n, generation: 1n },
+          delta: empty,
+        }],
+        outcomes: [{ kind: "undisclosed", generation: 1n, clientEventId }],
+      }));
+      expect(received).toEqual([unsettled ? 1 : 0]);
+      await home.close();
+    }
+  });
+
   it("hands off a retry when its inline view closes before the receipt", async () => {
     const { home, engine, deliver } = directoryPair(true);
     const received: string[] = [];

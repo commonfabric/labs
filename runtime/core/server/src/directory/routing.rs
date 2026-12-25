@@ -5698,6 +5698,7 @@ impl Shared {
                     signer: peer.verified.signer().digest(),
                     space: id,
                     event: key,
+                    told: peer.verified.told(),
                 };
                 // The frame settles the event together with its values, and the
                 // page then passes over the plain answer (CLIENT-54).
@@ -5895,7 +5896,7 @@ impl Live {
         )
     }
 
-    fn release<'a>(
+    pub(super) fn release<'a>(
         &mut self,
         replies: impl IntoIterator<Item = (&'a Peer, EventOutcome)>,
         changed: bool,

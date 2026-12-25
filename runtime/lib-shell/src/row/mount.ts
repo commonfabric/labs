@@ -455,7 +455,7 @@ export async function mountPattern(
           throw new Error("Row session closed");
         }
         next.engine.continueAfter(current.engine);
-        view = next.engine.mount(sub.subId, settleDetached);
+        view = next.engine.mount(sub.subId, settleDetached, issued);
         guests.retire();
         current = next;
         live.connect(next.socket, view);

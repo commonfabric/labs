@@ -382,6 +382,8 @@ struct Pending {
     remote_reset: Option<(crate::RowKey, FieldId)>,
     /// The session fields that the handler can write.
     session_writes: PlanKeys<FieldUse>,
+    /// Whether the handler can change anything in the tab, also only its lists.
+    changes_tab: bool,
     /// Where the person pressed.
     control: waiting::Control,
     /// Whether this browser knows what the handler does to the tab. It ran the
@@ -1112,8 +1114,9 @@ impl BrowserCore {
                             None if unresolved => vec![],
                             None => event.edits.clone(),
                         };
-                        self.replace_session(index, result, &allocations, &mut edits);
-                        recovered.insert(settlement.id.clone(), edits);
+                        if self.replace_session(index, result, &allocations, &mut edits) {
+                            recovered.insert(settlement.id.clone(), edits);
+                        }
                     } else if let Some(edits) = replay {
                         recovered.insert(settlement.id.clone(), edits);
                     }
@@ -1185,7 +1188,8 @@ impl BrowserCore {
                     for overlay in &mut self.session_local {
                         overlay.doubt(&entry);
                     }
-                    if !entry.known && !entry.session_writes.is_empty() {
+                    let changes_tab = entry.changes_tab || !entry.session_writes.is_empty();
+                    if !entry.known && changes_tab {
                         let event = entry.id.clone();
                         self.staged.push(Change::Unreturned { event });
                     }
@@ -2106,6 +2110,9 @@ impl BrowserCore {
                     session_writes: own
                         .map(|id| session_writes(&verified, &verified.handlers[&id]))
                         .unwrap_or_default(),
+                    changes_tab: own.is_some_and(|id| {
+                        writes_session(&verified, &verified.handlers[&id], &world)
+                    }),
                     control,
                     known,
                     args,
@@ -2562,19 +2569,20 @@ impl BrowserCore {
 
     /// Puts the session values of the server's run in the place of those that
     /// this browser computed.
-    /// `allocations` has the rows that this browser's run created.
+    /// `allocations` has the rows that this browser's run created. Returns false
+    /// if the values do not fit the plan. The edits then stay as they are.
     fn replace_session(
         &mut self,
         index: usize,
         result: &SessionResult,
         allocations: &PlanTable<Id, Creation>,
         edits: &mut Vec<Staged>,
-    ) {
+    ) -> bool {
         let event = &self.pending[index];
         let policy = &self.snapshots[&event.subscription].policy;
         let plan = self.plans[&event.plan].verified();
         let Ok(instance) = event.instance.as_slice().try_into() else {
-            return;
+            return false;
         };
         let owner = if same_target(&self.snapshots[&event.subscription].request, event) {
             instance
@@ -2583,10 +2591,11 @@ impl BrowserCore {
         };
         let own = (owner, policy.partition);
         let Ok(values) = result.restore(&plan, own, allocations, edits, &mut self.labels) else {
-            return;
+            return false;
         };
         edits.retain(|edit| !result.replaces(&plan, edit, owner, policy.partition));
         edits.extend(values);
+        true
     }
 
     // A finalized session owns current row state, independent of pending capacity.

@@ -20,14 +20,17 @@ const SERVER_BYTES: usize = 16 * 1024 * 1024;
 /// Longer than a page needs to connect again after a short interruption.
 const AGE: Duration = Duration::from_secs(600);
 
-/// One event of one session. Only this session gets the values, and only by
-/// asking for this event.
+/// One event of one session. Only a session with the same key gets the values,
+/// and only by asking for this event.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) struct Asked {
     /// The key that signs for the session.
     pub signer: [u8; 32],
     pub space: [u8; 32],
     pub event: Retry,
+    /// What the values say of the lists of the tab. A session that may learn
+    /// less, or does not understand it, does not get them (CLIENT-143).
+    pub told: client::Told,
 }
 
 impl Asked {
@@ -41,6 +44,7 @@ impl Asked {
             signer: session.signer().digest(),
             space: event.space.as_slice().try_into().ok()?,
             event: Retry::from_message(actor, event)?,
+            told: session.told(),
         })
     }
 }
@@ -59,41 +63,50 @@ struct Entry {
     at: Instant,
 }
 
+/// The entries of one session.
+#[derive(Default)]
+struct Own {
+    /// Their numbers, the oldest first.
+    entries: VecDeque<u64>,
+    bytes: usize,
+}
+
 #[derive(Default)]
 struct Entries {
-    /// The entries of each session, the oldest first.
-    sessions: BTreeMap<[u8; 32], VecDeque<Entry>>,
+    /// All entries by their numbers, which count up.
+    entries: BTreeMap<u64, Entry>,
+    sessions: BTreeMap<[u8; 32], Own>,
     bytes: usize,
+    next: u64,
 }
 
 impl Entries {
     /// Removes the oldest entry of a session.
     fn drop_first(&mut self, signer: &[u8; 32]) {
-        let Some(entries) = self.sessions.get_mut(signer) else {
+        let Some(own) = self.sessions.get_mut(signer) else {
             return;
         };
-        if let Some(entry) = entries.pop_front() {
+        let first = own.entries.pop_front();
+        if let Some(entry) = first.and_then(|number| self.entries.remove(&number)) {
+            own.bytes -= entry.bytes;
             self.bytes -= entry.bytes;
         }
-        if entries.is_empty() {
+        if own.entries.is_empty() {
             self.sessions.remove(signer);
         }
     }
 
+    /// The oldest entry of the server is also the oldest one of its session.
     fn oldest(&self) -> Option<([u8; 32], Instant)> {
-        let first =
-            |(signer, entries): (&[u8; 32], &VecDeque<Entry>)| Some((*signer, entries.front()?.at));
-        (self.sessions.iter().filter_map(first)).min_by_key(|(_, at)| *at)
+        let (_, entry) = self.entries.first_key_value()?;
+        Some((entry.asked.signer, entry.at))
     }
 
     /// Removes entries, the oldest first, until the limits of the session and
     /// of the server admit `bytes` more.
-    fn make_room(&mut self, signer: &[u8; 32], bytes: usize, now: Instant) {
-        while let Some(entries) = self.sessions.get(signer)
-            && let Some(first) = entries.front()
-            && (now.duration_since(first.at) > AGE
-                || entries.iter().map(|entry| entry.bytes).sum::<usize>() + bytes > SESSION_BYTES)
-        {
+    fn make_room(&mut self, signer: &[u8; 32], bytes: usize) {
+        let full = |own: &Own| own.bytes + bytes > SESSION_BYTES;
+        while self.sessions.get(signer).is_some_and(full) {
             self.drop_first(signer);
         }
         while self.bytes + bytes > SERVER_BYTES
@@ -135,21 +148,27 @@ impl Answers {
             return;
         }
         let mut entries = self.0.lock().expect("kept answers");
-        entries.make_room(&asked.signer, bytes, now);
+        entries.make_room(&asked.signer, bytes);
+        let number = entries.next;
+        entries.next += 1;
         entries.bytes += bytes;
+        let own = entries.sessions.entry(asked.signer).or_default();
+        own.entries.push_back(number);
+        own.bytes += bytes;
         let entry = Entry {
             asked,
             kept,
             bytes,
             at: now,
         };
-        (entries.sessions.entry(asked.signer).or_default()).push_back(entry);
+        entries.entries.insert(number, entry);
     }
 
     fn find_at(&self, asked: &Asked, now: Instant) -> Option<Kept> {
         let entries = self.0.lock().expect("kept answers");
-        let mut session = entries.sessions.get(&asked.signer)?.iter().rev();
-        let entry = session.find(|entry| entry.asked == *asked)?;
+        let own = entries.sessions.get(&asked.signer)?.entries.iter().rev();
+        let entry = (own.filter_map(|number| entries.entries.get(number)))
+            .find(|entry| entry.asked == *asked)?;
         (now.duration_since(entry.at) <= AGE).then(|| entry.kept.clone())
     }
 
@@ -176,19 +195,20 @@ mod tests {
                 event: [event; 32],
                 target: [2; 32],
             },
+            told: client::Told::Places,
         }
     }
 
-    /// A text of `size` bytes.
+    /// A value of `size` bytes.
     fn kept(size: usize) -> Kept {
         let slot = FieldUse {
             relation: RelationId(1),
             field: FieldId(1),
         };
-        let text = client::views::Field {
+        let value = client::views::Field {
             wrapped: false,
             reason: None,
-            value: Some(Value::Text("x".repeat(size).into())),
+            value: Some(Stored::Bytes(vec![7; size])),
             labels: vec![],
             references: Default::default(),
         };
@@ -198,7 +218,7 @@ mod tests {
                 event: vec![9; 24],
                 plan: PlanHash([4; 32]),
                 changes: client::TabChanges {
-                    fields: Some(vec![(slot, text)]),
+                    fields: Some(vec![(slot, value)]),
                     ..Default::default()
                 },
             },
@@ -221,6 +241,9 @@ mod tests {
         let mut other_person = asked(1, 1);
         other_person.event.principal = [5; 32];
         assert!(!found(other_person));
+        let mut limited = asked(1, 1);
+        limited.told = client::Told::Rows;
+        assert!(!found(limited));
     }
 
     #[test]
