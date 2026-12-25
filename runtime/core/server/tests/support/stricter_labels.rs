@@ -143,7 +143,7 @@ struct Shelf {
 }
 
 /// Whether a message holds `text`, in either of its two encodings.
-fn holds(bytes: &[u8], text: &str) -> bool {
+pub(super) fn holds(bytes: &[u8], text: &str) -> bool {
     let units: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let holds = |text: &[u8]| bytes.windows(text.len()).any(|v| v == text);
     holds(&units) || holds(text.as_bytes())

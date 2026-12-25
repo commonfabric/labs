@@ -8,6 +8,7 @@ use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_ir::{identity::Id, plan::RelationId};
 use commonfabric_core_store::{
     binding::{Row, Store},
+    labels::LabelStore,
     schema::RelationKey,
 };
 use std::collections::BTreeMap;
@@ -41,6 +42,11 @@ const lend = handler<void,State>((_,s)=>{
 export const Page = pattern((s:PatternState<State>)=>({
     keep:keep(s), lend:lend(s), found:s.lines.map(line=>({text:line.text})), [UI]: <main>page</main>
 }));
+"#;
+
+/// What `change` does.
+const COUNTS: &str = r#"s.turns = s.turns + 1;
+    for (const line of s.lines) if (line.text === "first") line.rank = line.rank + 1;
 "#;
 
 /// The page with another field in each line, and `value` for it in new lines.
@@ -421,38 +427,94 @@ async fn an_older_instance_keeps_a_later_private_field_from_its_readers() {
             assert_eq!(row.field_labels[&secret], 0);
         }
     }
+}
 
-    // A card reads its own default after a save removed the field, under the
-    // rule that its own version declares.
-    // The compiler accepts such a field only in lines that a verb adds.
-    let source = |field: &str| {
-        page_with(field, "", "", "s.lines")
-            .replace("Card({lines:s.lines})", "Card({})")
-            .replace(
+/// Whether a person receives `text` from an output. A withheld value can close
+/// the output.
+async fn receives(server: &Server, person: u8, target: Space, view: u32, text: &str) -> bool {
+    let mut reader = server.connect(person).await;
+    match read(&mut reader, target, view, vec![], None).await {
+        ServerMessage::First(shown) => {
+            let mut parts = [&shown.rows, &shown.support_rows].into_iter();
+            parts.any(|bytes| super::stricter_labels::holds(bytes, text))
+        }
+        ServerMessage::Refusal(_) => false,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Its own version declares the rule of the field, also after a save removed
+/// the field. The rule holds in a list, in a search and in what a handler made
+/// of the value.
+#[tokio::test]
+async fn an_older_instance_keeps_its_own_private_default_from_its_readers() {
+    // A new instance cannot get lines that have such a field, so the card
+    // starts without any.
+    fn source(field: &str, value: &str) -> String {
+        let private = r#"Confidential<Default<string,"none">,Owner>"#;
+        let own = format!("; copied:{private}; plain:{private}");
+        let mut source = page_with(field, "", &own, "s.lines");
+        let outputs = format!(
+            r#"own:s.lines.map(line=>"own " + {value}).join(","),
+    hits:searchText(s.lines, "added", {{fields:line=>[line.text]}}).map(({{row:line}})=>"hit " + {value}), whole:s.lines,"#
+        );
+        let copies = format!(
+            r#"const line = s.lines.find(line => line.text === "added");
+    if (line !== undefined) s.copied = {value} + "!";
+"#
+        );
+        for (at, with) in [
+            ("{handler,", "{handler,searchText,"),
+            (
                 "CardInput = {lines:Line[];",
                 "CardInput = {lines:Default<Line[],[]>;",
-            )
-    };
+            ),
+            ("Card({lines:s.lines})", "Card({})"),
+            (
+                "whole:Line[];",
+                "own:Confidential<string,Owner>; hits:Confidential<string[],Owner>; whole:Line[];",
+            ),
+            ("whole:s.lines,", &outputs),
+            ("rank:5 });", r#"rank:5 }); s.plain = "public";"#),
+            (COUNTS, &copies),
+        ] {
+            assert!(source.contains(at), "{at}");
+            source = source.replace(at, with);
+        }
+        source
+    }
     let secret = r#"; secret:Confidential<Default<string,"hidden">,Owner>"#;
-    let mut card = Older::new(&source(secret)).await;
+    let mut card = Older::new(&source(secret, "line.secret")).await;
     card.call("add", 70).await;
     let grant = SpaceVerb::Grant(person(2), Role::Reader);
     commit(&mut card.owner, card.target, 240, grant).await;
-    let view = card.lock.views.active["entry#Card.whole"];
+    let outputs = [("own", "own hidden"), ("hits", "hit hidden")]
+        .map(|(name, text)| (card.lock.views.active[&format!("entry#Card.{name}")], text));
     for removed in [false, true] {
         if removed {
-            card.save(source("")).await;
+            card.save(source("", r#""-""#)).await;
         }
-        card.shows("whole", text("hidden")).await;
-        let mut reader = card.server.connect(2).await;
-        match read(&mut reader, card.card, view, vec![], None).await {
-            ServerMessage::First(shown) => {
-                let shown = contains_value(&shown.rows, text("hidden"));
-                assert!(!shown, "removed: {removed}");
+        for (view, text) in outputs {
+            for (person, shown) in [(1, true), (2, false)] {
+                let received = receives(&card.server, person, card.card, view, text).await;
+                assert_eq!(
+                    received, shown,
+                    "{text}, person {person}, removed: {removed}"
+                );
             }
-            ServerMessage::Refusal(_) => {}
-            other => panic!("{other:?}"),
         }
     }
-    card.stop().await;
+    card.call("change", 71).await;
+    let stopped = card.stop().await;
+    let (rows, fields) = stopped.stored("entry#Card/PerSpace");
+    let store = Store::open(stopped.space.join("space.sqlite")).unwrap();
+    let labels = LabelStore::open(&store).unwrap();
+    // The copy keeps the rule of its source. The other text has no rule but the
+    // one of its field, which no row stores.
+    for (name, value, open) in [("copied", "hidden!", false), ("plain", "public", true)] {
+        let field = fields[name];
+        assert_eq!(rows[0].fields[&field], text(value));
+        let label = labels.class_shape(rows[0].field_labels[&field]).unwrap();
+        assert_eq!(label.confidentiality().is_empty(), open, "{name}");
+    }
 }
