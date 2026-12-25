@@ -503,15 +503,7 @@ pub(crate) fn describe_plan(
             continue;
         }
         let required = verb_role(plan, v.handler);
-        let mut requirements = vec![
-            match required {
-                Role::Sender => "sender",
-                Role::Owner => "owner",
-                Role::Writer => "writer",
-                Role::Reader => "reader",
-            }
-            .into(),
-        ];
+        let mut requirements = vec![required.name().into()];
         if let Some(policy) = v.caller_requirements {
             requirements.push(format!("policy({})", policy.0));
         }
