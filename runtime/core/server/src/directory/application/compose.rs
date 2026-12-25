@@ -1111,8 +1111,9 @@ impl Live {
     }
 
     // A wrapper keeps its handle while each field is evaluated by the
-    // instance that declares it, with that instance's schema and labels. An
-    // error about such an instance has the label of the inputs that lead to it.
+    // instance that declares it, with that instance's schema and labels. If
+    // one of them cannot be read, `known` is the label of the inputs that lead
+    // to it, and the reason carries that label.
     #[allow(clippy::too_many_arguments)]
     fn project_inherited(
         &self,
@@ -1150,6 +1151,7 @@ impl Live {
                 continue;
             };
             if owner != instance && installed.existence != Default::default() {
+                *known = passed_on(labels, &site.audience, passed.label).ok()?;
                 return None;
             }
             owners
@@ -1174,6 +1176,7 @@ impl Live {
                 continue;
             };
             if owner != instance && installed.existence != Default::default() {
+                *known = passed_on(labels, &site.audience, passed.label).ok()?;
                 return None;
             }
             owners
@@ -1189,7 +1192,10 @@ impl Live {
             .instance_roles
             .insert(site.handle, (viewer, site.role, site.audience.clone()));
         let mut expiry = ProviderExpiry(None);
+        let mut all = site.audience.clone();
         for (owner, (installed, path, fields)) in owners {
+            *known = passed_on(labels, &site.audience, path.clone()).ok()?;
+            all = passed_on(labels, &all, path.clone()).ok()?;
             wrapper.2.insert(owner);
             let program = Program::load(self, &installed)?;
             let mut nested;
@@ -1215,7 +1221,7 @@ impl Live {
                     interface: site.interface,
                     role: site.role,
                     audience: site.audience.clone(),
-                    path: path.clone(),
+                    path,
                 },
                 &program.declaration(),
                 || program.query_plan(Some(&self.application.identity)),
@@ -1225,10 +1231,12 @@ impl Live {
                 world,
                 session,
             ) {
-                *known = passed_on(labels, &site.audience, path).ok()?;
                 return Some(Err(error));
             }
         }
+        // The caller finds out later whether a space that one of them reads was
+        // in use, and not which one it was.
+        *known = all;
         let name = ExportName {
             current: "[UI]".into(),
             former: Default::default(),
@@ -1518,6 +1526,9 @@ impl Live {
                 Ok(expiry) => nested.provider_expiry.include(expiry),
                 Err(error) => return Some(Err(error)),
             }
+            // Nothing else can fail here, and an event that names the instance
+            // may do so whatever its inputs are.
+            *known = audience.clone();
         } else if spread {
             let previous = live.application.observed.take();
             let cuts = live.application.cuts.take();

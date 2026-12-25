@@ -514,20 +514,21 @@ async fn a_read_only_field_recovers_after_the_provider_restores_it() {
 }
 
 fn bound_labels(first: &FirstMessage) -> Vec<Label> {
+    labels_of(first, "bound").unwrap()
+}
+
+/// The labels of the first text on a page that is `shown`.
+fn labels_of(first: &FirstMessage, shown: &str) -> Option<Vec<Label>> {
     use commonfabric_core_protocol::payload::{Edit, decode_projection};
     let projection = decode_projection(&first.rows, false).unwrap();
-    projection
-        .values()
-        .flatten()
-        .find_map(|edit| match edit {
-            Edit::Update { fields, .. } => fields
-                .values()
-                .flatten()
-                .find(|f| f.value == Some(text("bound")))
-                .map(|f| f.labels.clone()),
-            _ => None,
-        })
-        .unwrap()
+    projection.values().flatten().find_map(|edit| match edit {
+        Edit::Update { fields, .. } => fields
+            .values()
+            .flatten()
+            .find(|f| f.value == Some(text(shown)))
+            .map(|f| f.labels.clone()),
+        _ => None,
+    })
 }
 
 #[tokio::test]
@@ -8422,6 +8423,83 @@ async fn a_private_input_passes_on_its_fields_only_to_its_readers() {
         }
         server.stop().await;
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+// LABEL-32, DATA-12. A page tells the reader of a private input that the instance
+// behind it lacks a field, or is protected. That has the label of the input, as the
+// value of the field has.
+#[tokio::test]
+async fn a_missing_value_has_the_label_of_the_private_input_before_it() {
+    let provider = r#"
+import {pattern,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{title:string}>)=>({title:s.title, note:s.title}));
+"#;
+    let reader = r#"
+import {handler,isUnavailable,pattern,type Default,type InstanceRef,type PatternState,type Text,UI} from "@commonfabric/pattern-language";
+type Card = InstanceRef<{title:string;note:string}>;
+type State = {card?:Card;body:Default<Text,"">};
+const connect = handler<{card:Card},Pick<State,"card">>(({card},s)=>{s.card=card;});
+export const Page = pattern((s:PatternState<State>)=>({
+    connect:connect(s),
+    [UI]:<div>EDITOR<p>{s.card===undefined?"none":isUnavailable(s.card.note)?"gone":s.card.note}</p></div>
+}));
+"#;
+    let (dir, server, mut owner, [near, _, far]) = three_spaces().await;
+    let cards = pattern(&mut owner, near, provider, 1).await;
+    let card = instance(&mut owner, near, &cards, 2, &[("title", text("first"))]).await;
+    let lock = pattern(&mut owner, near, &wrapping("{title:string}", true), 3).await;
+    let named = [("card", Value::Ref(card.1))];
+    let wrapper = instance(&mut owner, near, &lock, 4, &named).await;
+    let mut pages = vec![];
+    let places = [(near, ""), (near, "EDIT"), (far, ""), (far, "EDIT")];
+    for (n, (space, editor)) in (5..).step_by(2).zip(places) {
+        let editor = editor.replace("EDIT", "<cf-code-editor $value={s.body}/>");
+        let page = pattern(&mut owner, space, &reader.replace("EDITOR", &editor), n).await;
+        let app = instance(&mut owner, space, &page, n + 1, &[]).await;
+        call_connect(&server, dir.path(), space, app, wrapper).await;
+        pages.push(((space == far, !editor.is_empty()), app, page));
+    }
+
+    let mut wrong = vec![];
+    let private = &alice().confidentiality[0];
+    let mut check = async |server: &Server, state: &str, shown: &str| {
+        for (place, app, page) in &pages {
+            // A space learns of a save in another one after a moment. The open
+            // page tells when it has.
+            let mut live = server.connect(1).await;
+            let view = page.views.active["entry#Page.[UI]"];
+            let labels = loop {
+                let request = subscription(app.0, app.1, view);
+                let reply = open_view(&mut live, request).await;
+                let ServerMessage::First(first) = reply else {
+                    panic!("{state}, {place:?}: {reply:?}")
+                };
+                if let Some(labels) = labels_of(&first, shown) {
+                    break labels;
+                }
+                socket::receive(&mut live).await;
+            };
+            let mut clauses = labels.iter().flat_map(|label| &label.confidentiality);
+            if !clauses.any(|clause| clause == private) {
+                wrong.push(format!("{state}, {place:?}: {labels:?}"));
+            }
+        }
+    };
+    check(&server, "present", "first").await;
+    let without = provider.replace(", note:s.title", "");
+    let updated = upgrade(&mut owner, near, &without, &cards, 20, 1).await;
+    assert!(
+        matches!(updated, SaveResult::Accepted { .. }),
+        "{updated:?}"
+    );
+    check(&server, "missing", "gone").await;
+    drop(owner);
+    server.stop().await;
+    protect(dir.path(), card);
+    let server = Server::start(dir.path(), 99).await;
+    check(&server, "protected", "gone").await;
+    server.stop().await;
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
