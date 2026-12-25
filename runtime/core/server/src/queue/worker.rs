@@ -79,6 +79,9 @@ pub struct BatchDelivery {
     pub disconnect: Vec<SessionId>,
     /// Checked empty replacements for refused subscriptions, keyed by the last request.
     pub refusals: Vec<(SessionId, FirstMessage)>,
+    /// Views to subscribe to again, with their last request: open ones that
+    /// reached a limit, and refused ones that may be below it now (CLIENT-25).
+    pub repeats: Vec<(SessionId, u32, u32)>,
     pub outcomes: Vec<Outcome>,
     pub frames: BTreeMap<SessionId, FrameDelivery>,
     pub streams: Vec<(SessionId, StreamMessage)>,
@@ -151,6 +154,12 @@ pub trait SpaceCore {
     /// Installs verified executables and initializes the core's durable state.
     fn open(&mut self, _store: &mut Store) -> HostResult<()> {
         Ok(())
+    }
+
+    /// The subscriptions of a session that were refused at a limit and that a
+    /// commit can bring back.
+    fn refused_views(&self, _id: SessionId) -> Vec<u32> {
+        vec![]
     }
 
     /// The checked empty window for a live subscription awaiting restoration.
@@ -771,6 +780,21 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                         },
                     )
                 } else {
+                    // Refused pages take the places that open views leave. The
+                    // one with the lowest number gives way to a new view.
+                    let mut refused = self.core.refused_views(acting.id);
+                    refused.retain(|&sub| sub != sub_id);
+                    let places = queue.limits.max_subscriptions_per_session;
+                    let spare = places.saturating_sub(active.len() + 1);
+                    let extra = refused.len().saturating_sub(spare);
+                    for sub in refused.into_iter().take(extra) {
+                        let read = CoreRead {
+                            worlds: &mut *read.worlds,
+                            sequencer: read.sequencer,
+                            labels: &mut *read.labels,
+                        };
+                        self.core.unsubscribe(read, acting, sub);
+                    }
                     let reply = self.core.subscribe(read, acting, message.clone())?;
                     match reply {
                         ViewReply::Delivery(mut first) if mode == super::ViewMode::Once => {
@@ -814,9 +838,11 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                             }
                         }
                         ViewReply::Refusal(reason) => {
-                            if replacement {
+                            let limited = matches!(reason, Refusal::Limit { .. });
+                            if replacement || limited {
                                 active.remove(&sub_id);
-                                session.unsubscribed(sub_id);
+                            }
+                            if replacement || mode == super::ViewMode::Once {
                                 self.core.unsubscribe(
                                     CoreRead {
                                         worlds: self.worlds,
@@ -826,6 +852,15 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                                     acting,
                                     sub_id,
                                 );
+                            }
+                            if replacement && limited {
+                                // The client did not ask, and knows only the
+                                // request that opened the view.
+                                session.repeat(sub_id, request_id);
+                                return Ok(());
+                            }
+                            if replacement || limited {
+                                session.unsubscribed(sub_id);
                             }
                             refusal(sub_id, request_id, reason)
                         }
@@ -863,14 +898,15 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                 }
             }
             ClientMessage::Unsubscribe(message) => {
-                if let Some((_, active)) = self.subscribed.sessions.get_mut(&acting.id)
-                    && active.remove(&message.sub_id)
-                {
-                    self.subscribed
-                        .editors
-                        .forget(acting.id, Some(message.sub_id));
-                    session.unsubscribed(message.sub_id);
-                    self.core.unsubscribe(read, acting, message.sub_id);
+                if let Some((_, active)) = self.subscribed.sessions.get_mut(&acting.id) {
+                    let sub = message.sub_id;
+                    if active.remove(&sub) {
+                        self.subscribed.editors.forget(acting.id, Some(sub));
+                        session.unsubscribed(sub);
+                        self.core.unsubscribe(read, acting, sub);
+                    } else if self.core.refused_views(acting.id).contains(&sub) {
+                        self.core.unsubscribe(read, acting, sub);
+                    }
                 }
                 return Ok(());
             }
@@ -950,7 +986,8 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
     fn release(&mut self, id: SessionId) {
         self.subscribed.editors.forget(id, None);
         if let Some((acting, active)) = self.subscribed.sessions.remove(&id) {
-            for sub_id in active {
+            let refused = self.core.refused_views(id);
+            for sub_id in active.into_iter().chain(refused) {
                 self.core.unsubscribe(
                     CoreRead {
                         worlds: self.worlds,
@@ -1048,6 +1085,7 @@ impl Subscriptions {
         let BatchDelivery {
             disconnect,
             refusals,
+            repeats,
             outcomes,
             frames,
             streams,
@@ -1168,6 +1206,17 @@ impl Subscriptions {
                 if let Some(session) = active.get(&id) {
                     session.unsubscribed(sub);
                 }
+            }
+        }
+        for (id, sub, request) in repeats {
+            if let Some((_, subscriptions)) = self.sessions.get_mut(&id)
+                && subscriptions.remove(&sub)
+            {
+                self.editors.forget(id, Some(sub));
+            }
+            if let Some(session) = active.get(&id) {
+                session.expect_reply();
+                session.repeat(sub, request);
             }
         }
         for (event, outcome) in events.iter().zip(&outcomes) {

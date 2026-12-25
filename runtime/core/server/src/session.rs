@@ -44,6 +44,10 @@ pub(crate) struct Session {
 
 struct Subscription {
     request: SubscribeMessage,
+
+    /// The request that opened the view, which later windows and
+    /// replacements do not change.
+    opened: u32,
     needs_resync: bool,
     sent: Option<Positions>,
 }
@@ -269,6 +273,7 @@ impl Session {
             .insert(
                 request.sub_id,
                 Subscription {
+                    opened: request.request_id,
                     request,
                     needs_resync: false,
                     sent: None,
@@ -282,6 +287,27 @@ impl Session {
             sub.request.window = message.window;
             sub.request.request_id = sub.request.request_id.max(message.request_id);
         }
+    }
+
+    /// Ends an open view, if `sub_id` is one, and tells the client to subscribe
+    /// again (CLIENT-25). `request_id` names the request of a view that is not
+    /// open. The message counts as a reply, so a caller that answers no request
+    /// calls `expect_reply` first.
+    pub fn repeat(&self, sub_id: u32, request_id: u32) {
+        let ended = self
+            .output
+            .lock()
+            .expect("session output lock")
+            .subscriptions
+            .remove(&sub_id);
+        self.send(ServerMessage::Refusal(crate::protocol::RefusalMessage {
+            seq: 0,
+            sub_id,
+            request_id: ended.map_or(request_id, |view| view.opened),
+            reason: crate::protocol::Refusal::Busy {
+                retry_after_ms: crate::exec_core::refused::RETRY_AFTER_MS,
+            },
+        }));
     }
 
     pub fn unsubscribed(&self, id: u32) {

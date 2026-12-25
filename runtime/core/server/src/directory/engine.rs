@@ -1446,6 +1446,7 @@ impl Live {
             ClientMessage::Subscribe(m) if !once => Some(m.sub_id),
             ClientMessage::Unsubscribe(m) => {
                 peer.subs.lock().unwrap().remove(&m.sub_id);
+                peer.refused.lock().unwrap().remove(&m.sub_id);
                 peer.rooms.lock().unwrap().retain(|e| e.sub_id != m.sub_id);
                 None
             }
@@ -1493,8 +1494,14 @@ impl Live {
         let engine = self.engine.as_mut().expect("active engine");
         if let Some(sub) = subscription {
             let session = engine.clients[&peer.id].session.acting.id;
+            let refused = engine.core.get_mut().refused_views(session);
+            let mut subs = peer.subs.lock().unwrap();
             if engine.paused().is_subscribed(session, sub) {
-                peer.subs.lock().unwrap().insert(sub, id.to_vec());
+                subs.insert(sub, id.to_vec());
+                peer.refused.lock().unwrap().remove(&sub);
+            } else if refused.contains(&sub) {
+                subs.remove(&sub);
+                peer.refused_at(id, sub);
             }
         }
         if let Some(sub) = one_shot {
@@ -2055,13 +2062,14 @@ impl Engine {
                 }
                 for first in ended {
                     client.session.unsubscribed(first.sub_id);
-                    self.queue.request(
-                        client.session.clone(),
-                        ClientMessage::Unsubscribe(crate::protocol::UnsubscribeMessage {
-                            sub_id: first.sub_id,
-                        }),
-                        0,
-                    )?;
+                    self.end(client, first.sub_id)?;
+                }
+                for &(session, sub_id, request_id) in &delivery.repeats {
+                    if session == id {
+                        client.session.expect_reply();
+                        client.session.repeat(sub_id, request_id);
+                        self.end(client, sub_id)?;
+                    }
                 }
             }
             let store = self.drain(
@@ -2074,6 +2082,13 @@ impl Engine {
             )?;
             Ok((self, store, state, frames))
         })
+    }
+
+    /// Removes a view from the queue after the core has ended it.
+    fn end(&self, client: &Client, sub_id: u32) -> HostResult<()> {
+        let message = crate::protocol::UnsubscribeMessage { sub_id };
+        let message = ClientMessage::Unsubscribe(message);
+        self.queue.request(client.session.clone(), message, 0)
     }
 
     fn pump(
@@ -2510,6 +2525,7 @@ impl Peer {
             .unwrap()
             .values()
             .filter_map(|space| SpaceId::try_from(space.as_slice()).ok())
+            .chain(self.refused.lock().unwrap().values().copied())
             .collect::<std::collections::BTreeSet<_>>();
         for space in spaces {
             let directory = shared.clone();

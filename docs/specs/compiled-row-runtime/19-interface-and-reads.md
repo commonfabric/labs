@@ -258,7 +258,9 @@ struct Export {
   be shown every row the evaluation was given receives a `refusal` that
   names the bound and states its value, with the names of
   [CALL-29](20-invocation-and-outcomes.md#what-an-outcome-holds). Any
-  other session receives the uniform refusal.
+  other session receives the uniform refusal. Only a session that was told
+  the bound hears that a later commit may have brought the view below it
+  (CLIENT-25), and only of a row that it may read.
 
 ## Failure modes this design rules out
 

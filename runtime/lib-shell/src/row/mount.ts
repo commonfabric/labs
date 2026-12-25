@@ -209,6 +209,9 @@ export async function mountPattern(
     };
     const notice = new RefusalNotice(root, document.createElement("p"));
     const refused = (reason: Reason) => notice.show(refusalMessage(reason));
+    // Stands in the place of a view that needs more than the server allows.
+    const limited = document.createElement("p");
+    limited.setAttribute("role", "status");
     const guests = guestSession(
       server.base,
       sub.space,
@@ -345,12 +348,24 @@ export async function mountPattern(
       onRenderIssues: (issues) =>
         console.warn("Pattern rendering issues", issues),
       onSubscriptionRefused(_, request, bound) {
+        const ended = request === "subscribe" && !closed;
+        if (ended && bound) {
+          // The host draws the view again once it is within the limit.
+          limited.textContent = viewRefusalMessage(bound);
+          root.prepend(limited);
+          return;
+        }
         report(new Error(viewRefusalMessage(bound)));
-        if (request === "subscribe" && !closed) withdraw();
+        if (ended) withdraw();
+      },
+      onLoadingChange(_, loading) {
+        // An answer has arrived. Another refusal shows the message again.
+        if (!loading) limited.remove();
       },
     });
     // The person may no longer read what the view shows.
     const withdraw = () => {
+      limited.remove();
       drawing.unmount(sub.subId);
       callbacks.onWithdrawn?.();
     };
@@ -375,6 +390,7 @@ export async function mountPattern(
         session.releaseBaseline(sub.space, sub.subId);
         session.releaseRecovered(forwardRecovered);
         notice.remove();
+        limited.remove();
         provider.remove();
         return closing;
       },

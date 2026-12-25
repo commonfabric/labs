@@ -433,7 +433,22 @@ states what a committed outcome and a refusal carry:
   moment. The client keeps what it shows, marks the view as loading, and
   asks again after the stated time. A `busy` that names the `subscribe` of
   an open view ends that view, for example because its space moves to
-  another server. The client then subscribes again in the same way.
+  another server, or because a commit made the view reach a bound that the
+  viewer may be told (READ-20). The client then subscribes again in the same
+  way. The other views of the session stay open.
+
+  A `subscribe` that is refused with a bound is not lost. The client removes
+  what the view showed, says which limit was reached, and keeps the
+  subscription. The server keeps it too, as one of the session's
+  subscriptions, until the session ends, the client sends `unsubscribe`, or
+  the person may no longer read the space. When a commit changes, adds, or
+  removes a row of the view's own pattern that this person may read
+  completely, the server sends one `busy` that names the refused
+  `subscribe`, and the client subscribes again after the stated time of one
+  second. The server evaluates a refused view for no other reason, so it is
+  evaluated at most once per such commit and once per second. Other changes,
+  such as one to an instance of another pattern or the passing of time, send
+  no `busy`.
 - **CLIENT-26.** After a `plan-changed` outcome the client subscribes again,
   naming the plans it holds, and the `first` message carries the new plan.
   Views whose template hash changed are mounted again. The client does not

@@ -125,9 +125,11 @@ export interface RowClientHostOptions {
   readonly onRenderIssues?: (issues: readonly RenderIssue[]) => void;
   readonly onLoadingChange?: (subId: number, loading: boolean) => void;
   /**
-   * The server refused a request of a subscription. After a refused
-   * `subscribe` it sends nothing more for it. `bound` is the limit that the
-   * read reached, where the server names one.
+   * The server refused a request of a subscription. `bound` is the limit that
+   * the read reached, where the server names one. A `subscribe` refused with a
+   * bound leaves the view empty and mounted, and the host subscribes again
+   * when the server says so. After any other refused `subscribe` the server
+   * sends nothing more for the subscription.
    */
   readonly onSubscriptionRefused?: (
     subId: number,
@@ -262,7 +264,10 @@ interface Subscription {
    */
   heldPlanHashes?: readonly string[];
 
-  /** The answered request that a server names when it ends the open view. */
+  /**
+   * The answered request that a server names when it ends the open view, or
+   * when a view that it refused at a limit may be within the limit again.
+   */
   opened?: number;
   render?: { seq: bigint; labels: ReviewLabels };
   request?: Request;
@@ -1129,19 +1134,42 @@ export class RowClientHost {
     this.#cancelEventRetry?.();
     this.#cancelEventRetry = undefined;
     this.#enqueue(() => {
-      const { core, codec } = this.#options;
       this.#send({ kind: "unsubscribe", subId });
       this.#finishBaseline(sub);
-      return this.#enter(
-        "unsubscribe",
-        () => core.unsubscribe({ kind: "subscription", subId }),
-        (payload) => {
-          this.#apply(codec.decodeChanges(payload));
-          this.#dirty = true;
-          return this.#resumeAfterBaseline(this.#recoveryEpoch);
-        },
-      );
+      return this.#clear(subId);
     });
+  }
+
+  /** Removes a view from the page and from the core. */
+  #clear(subId: number): void | Promise<void> {
+    const { core, codec } = this.#options;
+    return this.#enter(
+      "unsubscribe",
+      () => core.unsubscribe({ kind: "subscription", subId }),
+      (payload) => {
+        this.#apply(codec.decodeChanges(payload));
+        this.#dirty = true;
+        return this.#resumeAfterBaseline(this.#recoveryEpoch);
+      },
+    );
+  }
+
+  /**
+   * Keeps the subscription of a view that the server refused at a limit, and
+   * removes what the view shows. The server sends `busy` for `requestId` when
+   * the data may be within the limit again (CLIENT-25), and the next `first`
+   * draws the view anew.
+   */
+  #awaitWithinLimit(sub: Subscription, requestId: number): void {
+    const { subId } = sub.view;
+    sub.opened = requestId;
+    sub.positions = undefined;
+    sub.heldPlanHashes = undefined;
+    sub.render = undefined;
+    for (const [id, a] of this.#activations) {
+      if (a.subId === subId) this.#activations.delete(id);
+    }
+    this.#enqueue(() => this.#clear(subId));
   }
 
   /** Releases the session, rendered DOM, listeners, and scheduled work. */
@@ -2414,11 +2442,17 @@ export class RowClientHost {
         this.#finishBaseline(sub);
       }
       this.#setLoading(sub, false);
+      const bound = message.code === "budget" ? message.bound : undefined;
       this.#options.onSubscriptionRefused?.(
         message.subId,
         request.kind,
-        message.code === "budget" ? message.bound : undefined,
+        bound,
       );
+      // The embedder can have unmounted the view.
+      if (
+        bound && request.kind === "subscribe" &&
+        this.#subscriptions.get(message.subId) === sub
+      ) this.#awaitWithinLimit(sub, request.requestId);
       if (request.kind === "window" && request.window !== sub.window) {
         this.#syncWindow(sub);
       }

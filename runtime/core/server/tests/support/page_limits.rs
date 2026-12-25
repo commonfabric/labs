@@ -33,6 +33,22 @@ async fn answer(server: &Server, viewer: u8, app: Space, lock: &PlanLock) -> Ser
     open_view(&mut tab, subscription(app.0, app.1, view)).await
 }
 
+/// The root of a space and another instance of the same source. Person 1 owns
+/// the space, and person 2 reads it.
+async fn pages(owner: &mut Socket) -> [(Space, PlanLock); 2] {
+    let space = space_for_root(owner).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(owner, space, 10, grant).await;
+    let source = PAGE.replace("OWNER", &did(&id(1)));
+    let lock = PlanLock::new(hex::encode([42; 32])).unwrap();
+    let root_lock = save_with(owner, space, &source, 1, lock).await;
+    let root = instance(owner, space, &root_lock, 2, &[]).await;
+    designate(owner, root).await;
+    let lock = pattern(owner, space, &source, 3).await;
+    let other = instance(owner, space, &lock, 4, &[]).await;
+    [(root, root_lock), (other, lock)]
+}
+
 /// The first visit names the limit, for the root of a space and for any other
 /// instance. It names it only for a person who may see what the page was given.
 #[tokio::test]
@@ -40,17 +56,9 @@ async fn a_page_that_needs_too_much_names_the_limit_that_it_reached() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let mut owner = server.connect(1).await;
-    let space = space_for_root(&mut owner).await;
-    let grant = SpaceVerb::Grant(person(2), Role::Reader);
-    commit(&mut owner, space, 10, grant).await;
-    let source = PAGE.replace("OWNER", &did(&id(1)));
-    let lock = PlanLock::new(hex::encode([42; 32])).unwrap();
-    let root_lock = save_with(&mut owner, space, &source, 1, lock).await;
-    let root = instance(&mut owner, space, &root_lock, 2, &[]).await;
-    designate(&mut owner, root).await;
-    let lock = pattern(&mut owner, space, &source, 3).await;
-    let other = instance(&mut owner, space, &lock, 4, &[]).await;
-    for (n, (app, lock)) in [(root, &root_lock), (other, &lock)].into_iter().enumerate() {
+    let pages = pages(&mut owner).await;
+    for (n, (app, lock)) in pages.iter().enumerate() {
+        let app = *app;
         let nonce = 50 + 10 * n as u8;
         call(&mut owner, app, "resize", nonce, size(2e7)).await;
         for viewer in [1, 2] {
@@ -79,6 +87,175 @@ async fn a_page_that_needs_too_much_names_the_limit_that_it_reached() {
         call(&mut owner, app, "resize", nonce + 2, size(3.0)).await;
         let reply = answer(&server, 1, app, lock).await;
         assert!(matches!(reply, ServerMessage::First(_)), "{reply:?}");
+    }
+    server.stop().await;
+}
+
+/// One browser session with views of `pages`.
+struct Tab<'a> {
+    socket: Socket,
+    pages: &'a [(Space, PlanLock); 2],
+}
+
+impl Tab<'_> {
+    /// Subscribes to a page, and returns the next message about a view. A
+    /// message that the server sent before its answer is returned instead.
+    async fn open(&mut self, page: usize, sub_id: u32, request_id: u32) -> ServerMessage {
+        let ((space, instance), lock) = &self.pages[page];
+        let view = lock.views.active["entry#Page.[UI]"];
+        let request = ClientMessage::decode(&subscription(*space, *instance, view)).unwrap();
+        let ClientMessage::Subscribe(mut request) = request else {
+            panic!("{request:?}")
+        };
+        (request.sub_id, request.request_id) = (sub_id, request_id);
+        self.send(ClientMessage::Subscribe(request)).await;
+        self.reply().await
+    }
+
+    async fn send(&mut self, message: ClientMessage) {
+        let bytes = message.encode().unwrap();
+        self.socket
+            .send(Message::Binary(bytes.into()))
+            .await
+            .unwrap();
+    }
+
+    /// The next message that is no change of an open view.
+    async fn reply(&mut self) -> ServerMessage {
+        loop {
+            let message = socket::receive(&mut self.socket).await;
+            if !matches!(message, ServerMessage::Frame(_)) {
+                return message;
+            }
+        }
+    }
+
+    /// The next message asks the browser to subscribe again.
+    #[track_caller]
+    fn asks(message: ServerMessage, sub_id: u32, request_id: u32) {
+        let ServerMessage::Refusal(refusal) = message else {
+            panic!("{message:?}")
+        };
+        let reason = Refusal::Busy {
+            retry_after_ms: 1_000,
+        };
+        assert_eq!(
+            (refusal.sub_id, refusal.request_id, refusal.reason),
+            (sub_id, request_id, reason)
+        );
+    }
+}
+
+#[track_caller]
+fn limited(message: ServerMessage) {
+    let ServerMessage::Refusal(refusal) = message else {
+        panic!("{message:?}")
+    };
+    assert!(
+        matches!(refusal.reason, Refusal::Limit { .. }),
+        "{refusal:?}"
+    );
+}
+
+#[track_caller]
+fn opened(message: ServerMessage, sub_id: u32) {
+    let ServerMessage::First(first) = message else {
+        panic!("{message:?}")
+    };
+    assert_eq!(first.sub_id, sub_id);
+}
+
+/// A page that reaches a limit ends alone. The browser is asked to subscribe
+/// again when a row changes that its viewer may read, and only then.
+#[tokio::test]
+async fn an_open_page_opens_again_when_its_data_is_within_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let pages = pages(&mut owner).await;
+    let [(page, _), (other, _)] = pages;
+    let mut tabs = vec![];
+    for viewer in [1, 2] {
+        let url = format!("ws://{}/ws", server.addr);
+        let socket = socket::authenticate_url(url, viewer).await;
+        let mut tab = Tab {
+            socket,
+            pages: &pages,
+        };
+        opened(tab.open(0, 1, 11).await, 1);
+        opened(tab.open(1, 2, 12).await, 2);
+        tabs.push(tab);
+    }
+    let [first, second] = &mut tabs[..] else {
+        unreachable!()
+    };
+
+    call(&mut owner, page, "resize", 50, size(2e7)).await;
+    for tab in [&mut *first, &mut *second] {
+        Tab::asks(tab.reply().await, 1, 11);
+        limited(tab.open(0, 1, 13).await);
+    }
+
+    // Only the owner may read the text of the new row. Another subscribe
+    // shows that nothing was sent to the other person before its answer.
+    let text = vec![("text", Argument::Text("private".into()))];
+    call(&mut owner, page, "keep", 51, text).await;
+    Tab::asks(first.reply().await, 1, 13);
+    opened(second.open(1, 3, 14).await, 3);
+    limited(first.open(0, 1, 15).await);
+
+    // The other view of each session has stayed open.
+    call(&mut owner, other, "resize", 52, size(4.0)).await;
+    for tab in [&mut *first, &mut *second] {
+        let message = socket::receive(&mut tab.socket).await;
+        let ServerMessage::Frame(frame) = message else {
+            panic!("{message:?}")
+        };
+        assert!(frame.deltas.iter().any(|d| d.sub_id == 2), "{frame:?}");
+    }
+
+    call(&mut owner, page, "resize", 53, size(3.0)).await;
+    Tab::asks(first.reply().await, 1, 15);
+    opened(first.open(0, 1, 16).await, 1);
+    Tab::asks(second.reply().await, 1, 13);
+    opened(second.open(0, 1, 16).await, 1);
+    server.stop().await;
+}
+
+/// The server forgets a refused page that the browser no longer wants, and one
+/// whose viewer is not told the limit.
+#[tokio::test]
+async fn a_refused_page_that_nobody_waits_for_is_forgotten() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let pages = pages(&mut owner).await;
+    let (page, _) = pages[0];
+    let mut tabs = vec![];
+    for viewer in [1, 2] {
+        let url = format!("ws://{}/ws", server.addr);
+        let socket = socket::authenticate_url(url, viewer).await;
+        tabs.push(Tab {
+            socket,
+            pages: &pages,
+        });
+    }
+    let text = vec![("text", Argument::Text("private".into()))];
+    call(&mut owner, page, "keep", 50, text).await;
+    call(&mut owner, page, "resize", 51, size(2e7)).await;
+    limited(tabs[0].open(0, 1, 11).await);
+    let end = UnsubscribeMessage { sub_id: 1 };
+    tabs[0].send(ClientMessage::Unsubscribe(end)).await;
+    let reply = tabs[1].open(0, 1, 11).await;
+    let ServerMessage::Refusal(refusal) = reply else {
+        panic!("{reply:?}")
+    };
+    assert!(matches!(refusal.reason, Refusal::Refused), "{refusal:?}");
+    // An answer to the owner's session shows that it has unsubscribed.
+    opened(tabs[0].open(1, 2, 12).await, 2);
+    call(&mut owner, page, "resize", 52, size(3.0)).await;
+    for tab in &mut tabs {
+        opened(tab.open(1, 3, 13).await, 3);
     }
     server.stop().await;
 }
