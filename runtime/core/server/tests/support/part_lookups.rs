@@ -1,7 +1,7 @@
 //! A part of a page that looks up the viewer's name or profile by itself.
 
 use super::{
-    instance_bindings::{instance, open_view, pattern},
+    instance_bindings::{address, instance, open_view, pattern},
     *,
 };
 use commonfabric_core_compiler::PlanLock;
@@ -434,7 +434,7 @@ impl Tab {
     }
 }
 
-fn paints(render: &[u8], text: &str) -> bool {
+pub(super) fn paints(render: &[u8], text: &str) -> bool {
     times(render, text) > 0
 }
 
@@ -663,4 +663,73 @@ async fn a_part_keeps_a_field_beside_the_instances_that_the_page_shows() {
     call(&mut owner, board, "add", 90, note).await;
     let (_, first) = Tab::open(&server, "with a note", board, &lock).await;
     assert_eq!(shown(&first), ["Ada", "Kept"]);
+}
+
+/// The server composes the pages with an editor, and gives each instance that
+/// they show labels of its own.
+#[tokio::test]
+async fn every_instance_that_a_page_shows_reads_the_members_of_the_space() {
+    const TYPES: &str = r#"
+import {pattern,members,UI,type JSX,type PatternState,type InstanceRef,type Default,type Text} from "@commonfabric/pattern-language";
+type Shown = InstanceRef<{[UI]:JSX.Element}>;
+type Named = {name:Default<string,"">};
+const Count = pattern((s:PatternState<{name:string}>)=>({[UI]:<p>{`${s.name} ${members().length}`}</p>}));
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let mut shown = vec![];
+    for (n, content) in [
+        (1, "<p>{`${s.name} ${members().length}`}</p>"),
+        (4, "<Count name={s.name}/>"),
+    ] {
+        let source = format!(
+            "{TYPES}const Page = pattern((s:PatternState<Named>)=>({{[UI]:{content}}}));
+export default Page;"
+        );
+        let lock = pattern(&mut owner, space, &source, n).await;
+        for n in [n + 1, n + 2] {
+            let name = Value::text(&format!("shown {n}").as_str().into());
+            shown.push(instance(&mut owner, space, &lock, n, &[("name", name)]).await);
+        }
+    }
+
+    let editor = "<cf-code-editor $value={s.note}/>";
+    let all = "<i>{`all ${members().length}`}</i>";
+    let part = "<Count name=\"part\"/>";
+    let mut failed = vec![];
+    for (n, content) in [
+        String::new(),
+        all.into(),
+        part.into(),
+        editor.into(),
+        [editor, all].concat(),
+        [editor, part].concat(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let source = format!(
+            "{TYPES}type State = {{note:Default<Text,\"abc\">;a:Shown;b:Shown;c:Shown;d:Shown}};
+const Page = pattern((s:PatternState<State>)=>({{[UI]:<main>{content}{{s.a}}{{s.b}}{{s.c}}{{s.d}}</main>}}));
+export default Page;"
+        );
+        let n = 10 * (n as u8 + 1);
+        let lock = pattern(&mut owner, space, &source, n).await;
+        let bound: Vec<_> = ["a", "b", "c", "d"]
+            .into_iter()
+            .zip(&shown)
+            .map(|(name, &instance)| (name, address(&server, instance)))
+            .collect();
+        let app = instance(&mut owner, space, &lock, n + 1, &bound).await;
+        let (_, painted) = Tab::open(&server, "Page", app, &lock).await;
+        let texts = ["shown 2 1", "shown 3 1", "shown 5 1", "shown 6 1"];
+        let shows = texts.map(|text| paints(&painted, text));
+        let own = [(all, "all 1"), (part, "part 1")];
+        let own = own.map(|(source, text)| paints(&painted, text) == content.contains(source));
+        if shows != [true; 4] || own != [true; 2] {
+            failed.push((content, shows, own));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
 }
