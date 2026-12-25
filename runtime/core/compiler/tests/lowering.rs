@@ -13385,70 +13385,39 @@ type State = {{ mine?: Topic; must: Topic; reqs: Default<{{ topic: Topic }}[], [
 export default pattern((s: PatternState<State>) => {{ const near = s.mine; return {{ [UI]: <div>{{{shown}}}</div> }}; }});"#
         ))
     };
+    // The list of an instance that can be absent.
+    let item = ".map((x) => <li>{x.title}</li>)";
+    for shown in [
+        "s.mine !== undefined && <ul>{s.mine.itemsITEM}</ul>",
+        "s.mine && s.mine.itemsITEM",
+        "s.mine?.itemsITEM",
+        "(s.mine?.items ?? [])ITEM",
+        "(s.mine?.items || [])ITEM",
+        "(s.mine ? s.mine.items : [])ITEM",
+        "(s.mine === undefined ? [] : s.mine.items).filter((x) => x.title !== \"\")ITEM",
+        "(s.mine?.items ?? []).toSorted((a, b) => (a.title < b.title ? -1 : 1)).slice(0, 3)ITEM",
+        "[...(s.mine?.items ?? []), ...s.must.items]ITEM",
+        "(near?.items ?? [])ITEM",
+        "(s.mine?.pair ?? [])ITEM",
+        "(s.must.pair ?? [])ITEM",
+        "(s.must.items ?? [])ITEM",
+        "(s.mine?.tags ?? []).map((x) => <li>{x}</li>)",
+    ] {
+        let source = source("", &shown.replace("ITEM", item));
+        let compiled = parity(&source);
+        assert!(
+            !matches!(compiled, CompileResponse::Rejected(_)),
+            "{shown}: {compiled:?}"
+        );
+    }
     // The instance, its list, and what shows an item.
     let title = "(x) => <li>{x.title}</li>";
-    for (shown, instance, list, item) in [
-        (
-            "s.mine !== undefined && <ul>{s.mine.items.map((x) => <li>{x.title}</li>)}</ul>",
-            "s.mine",
-            "items",
-            title,
-        ),
-        (
-            "s.mine && s.mine.items.map((x) => <li>{x.title}</li>)",
-            "s.mine",
-            "items",
-            title,
-        ),
-        (
-            "(s.mine?.items ?? []).map((x) => <li>{x.title}</li>)",
-            "s.mine",
-            "items",
-            title,
-        ),
-        (
-            "(s.mine ? s.mine.items : []).map((x) => <li>{x.title}</li>)",
-            "s.mine",
-            "items",
-            title,
-        ),
-        (
-            "(s.mine === undefined ? [] : s.mine.items).filter((x) => x.title !== \"\").map((x) => <li>{x.title}</li>)",
-            "s.mine",
-            "items",
-            title,
-        ),
-        (
-            "(near?.items ?? []).map((x) => <li>{x.title}</li>)",
-            "near",
-            "items",
-            title,
-        ),
-        (
-            "(s.must.items ?? []).map((x) => <li>{x.title}</li>)",
-            "s.must",
-            "items",
-            title,
-        ),
-        (
-            "(s.must.pair ?? []).map((x) => <li>{x.title}</li>)",
-            "s.must",
-            "pair",
-            title,
-        ),
-        (
-            "(s.mine?.tags ?? []).map((x) => <li>{x}</li>)",
-            "s.mine",
-            "tags",
-            "(x) => <li>{x}</li>",
-        ),
-        (
-            "s.reqs.map((row) => <div>{row.topic.items.map((x) => <li>{x.title}</li>)}</div>)",
-            "row.topic",
-            "items",
-            title,
-        ),
-    ] {
+    for (shown, instance, list, item) in [(
+        "s.reqs.map((row) => <div>{row.topic.items.map((x) => <li>{x.title}</li>)}</div>)",
+        "row.topic",
+        "items",
+        title,
+    )] {
         let message = refused(&source("", shown), "PLAN-61").message;
         let named = format!("list `{list}` of the instance `{instance}` in this place");
         assert!(message.contains(&named), "{shown}: {message}");

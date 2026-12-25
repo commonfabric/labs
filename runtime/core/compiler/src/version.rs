@@ -51,6 +51,7 @@ const PLAN_CHANGES: &[&str] = &[
     "A plan states the names of the arguments of its verbs and of the verbs it calls.",
     "A page shows an instance that can be absent or `null`, and a list of texts.",
     "Each arm of a condition in a page shows its own kind of value.",
+    "A page shows a list of an instance that can be absent.",
 ];
 
 /// The compiler's version. A higher one is a later compiler.
