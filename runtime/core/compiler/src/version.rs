@@ -50,6 +50,7 @@ const PLAN_CHANGES: &[&str] = &[
     "A handler can add to one list in several places.",
     "A plan states the names of the arguments of its verbs and of the verbs it calls.",
     "A handler can `push` to a list that it takes from its state by name.",
+    "A function can end with an assignment, and with a call that gives no value.",
     "A handler can return a value from a branch or a loop, and end without one elsewhere.",
     "A handler can create an instance of a pattern without a view.",
     "A handler can create one pattern, or use one value library, in several places.",
