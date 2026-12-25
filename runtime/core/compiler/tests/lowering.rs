@@ -1183,6 +1183,37 @@ fn unknown_space_roles_cannot_become_public_labels() {
     }
 }
 
+/// The people of a role are a list of its instance. A part that gets only a copy
+/// of the list, or a pattern that reads it from another instance, cannot write it.
+#[test]
+fn a_list_can_be_written_only_where_its_field_is_lent() {
+    let part = r#"
+import {handler, pattern, UI, type PatternState, type Principal} from "@commonfabric/pattern-language";
+type PartState = {people: Principal[]};
+const take = handler<void, PartState>((_, s, {issuer}) => { s.people = [issuer]; });
+export const Part = pattern((s: PatternState<PartState>) => ({
+    [UI]: <button onClick={take(s)}>Take</button>
+}));
+export default pattern((s: PatternState<{bakers: Principal[]}>) => ({
+    [UI]: <div><Part people={LIST}/></div>
+}));
+"#;
+    for copy in ["[...s.bakers]", "s.bakers.filter(() => true)"] {
+        let source = part.replace("LIST", copy);
+        let message = "pass a field for child handler state";
+        refused_with(&request(&source), message, copy);
+    }
+    let other = r#"
+import {handler, pattern, UI, type InstanceRef, type PatternState, type Principal} from "@commonfabric/pattern-language";
+type State = {card: InstanceRef<{bakers: Principal[]}>};
+const take = handler<void, State>((_, s, {issuer}) => { s.card.bakers = [issuer]; });
+export default pattern((s: PatternState<State>) => ({
+    take: take(s), [UI]: <p>{s.card.bakers.length}</p>
+}));
+"#;
+    refused_with(&request(other), "field is not writable", "another instance");
+}
+
 #[test]
 fn errors_publish_no_artifact() {
     refused(&request("export const x = ;"), "parse");

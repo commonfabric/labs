@@ -6,7 +6,7 @@ use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_protocol::describe::Type;
 
 use super::{
-    cross_space_verbs::{described, holds},
+    cross_space_verbs::{described, holds, plan_changed},
     instance_bindings::{
         address, bind_input, fork_now, instance, open, open_view, owned_page, pattern,
         private_space, text,
@@ -442,6 +442,70 @@ async fn a_branch_has_the_people_that_its_own_list_has() {
             let found = gets(&server, who, app, &page, FIRST).await;
             assert_eq!(found, EVERYWHERE, "{who} after {verb}");
         }
+    }
+    server.stop().await;
+}
+
+/// Another pattern has a list and a handler with the same names, and knows the
+/// bakery.
+const OTHER: &str = r#"
+import {handler, pattern, UI, type InstanceRef, type PatternState, type Principal}
+    from "@commonfabric/pattern-language";
+type State = {bakers: Principal[]; card: InstanceRef<{size: string}>};
+const alone = handler<void, State>((_, s, {issuer}) => { s.bakers = [issuer]; });
+export const Page = pattern((s: PatternState<State>) => ({
+    alone: alone(s), many: s.bakers.length === 1 ? "one of its own" : "nobody",
+    [UI]: <p>{s.card.size}</p>
+}));
+"#;
+
+/// A member of the space cannot change the people of a role with a handler of
+/// another pattern, nor with a new binding.
+#[tokio::test]
+async fn another_pattern_does_not_change_the_people_of_a_role() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut ana, space) = setup(&server).await;
+    admit(&mut ana, space).await;
+    let page = pattern(&mut ana, space, BAKERY, 20).await;
+    let given = [("bakers", people(&[ANA, BEN]))];
+    let app = instance(&mut ana, space, &page, 21, &given).await;
+    invoke_unit(&mut ana, app, "first", 22).await;
+    let other = pattern(&mut ana, space, OTHER, 23).await;
+    let given = [("bakers", people(&[])), ("card", Value::Ref(app.1))];
+    let own = instance(&mut ana, space, &other, 24, &given).await;
+
+    // The handler changes the list of its own instance.
+    let mut carl = server.connect(CARL).await;
+    invoke_unit(&mut carl, own, "alone", 25).await;
+    let many = once(&mut carl, own, &other, "many").await;
+    assert!(holds(&many, "one of its own"));
+
+    // The same handler does not run on the bakery.
+    let mut taken = unit_event(&mut carl, own, "alone", 26).await;
+    taken.instance = app.1.to_vec();
+    let reply = invoke(&mut carl, taken).await;
+    let kind = &reply.outcomes[0].kind;
+    let refused = matches!(kind, Outcome::Refused { .. }) || plan_changed(kind);
+    assert!(refused, "{kind:?}");
+
+    let bakers = page.exports.active["input:entry#Page.bakers"];
+    let binding = [
+        (1, Value::Bytes(app.1.to_vec())),
+        (2, Value::Int(bakers.into())),
+        (3, people(&[CARL])),
+    ];
+    let binding = arguments(&binding.into()).unwrap();
+    let binding = event(app, 27, SpaceVerbId::Bind, binding, None);
+    let reply = invoke(&mut carl, binding).await;
+    let kind = &reply.outcomes[0].kind;
+    assert!(matches!(kind, Outcome::Refused { .. }), "{kind:?}");
+
+    let size = once(&mut ana, app, &page, "size").await;
+    assert!(holds(&size, "two bakers"));
+    for (who, expected) in [(ANA, EVERYWHERE), (BEN, EVERYWHERE), (CARL, NOWHERE)] {
+        let found = gets(&server, who, app, &page, FIRST).await;
+        assert_eq!(found, expected, "{who}");
     }
     server.stop().await;
 }
