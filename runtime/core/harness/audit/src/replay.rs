@@ -509,7 +509,7 @@ impl Records {
                     "AUD-1: report posture",
                 )?;
                 require(
-                    matches!(report.schema.revision, 3 | 4)
+                    matches!(report.schema.revision, 2..=4)
                         && active == Some((&report.turn, &report.run))
                         && report.session == event.session
                         && report.started <= report.ended
