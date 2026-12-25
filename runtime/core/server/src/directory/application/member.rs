@@ -21,8 +21,6 @@ pub(in crate::directory) struct Members(Arc<Catalog>);
 struct Catalog {
     assets: Arc<PlanAssets>,
     collections: BTreeMap<(PlanHash, InputId), MemberInput>,
-    /// Only the configured installations. A way to add an instance to a collection
-    /// at run time has to extend this.
     providers: BTreeMap<Id, (PlanHash, Vec<[u32; 3]>)>,
     // Reuse the connection, never its snapshot. Opening a reader for every
     // event would scan the SQLite schema even for an untouched collection.
