@@ -765,6 +765,9 @@ fn run_27_a_burst_waits_for_a_free_run_before_claiming_more() {
     let next = worker.event(CLAIM);
     assert!(pattern.apply(&mut worker, &next, ""));
     assert!(world.gateway.wait_for_step(8, LIMIT));
+    // The first run is over, and the stop leaves the others as they are.
+    worker.stop();
+    assert_eq!(in_flight(&world), 8);
 }
 
 #[test]

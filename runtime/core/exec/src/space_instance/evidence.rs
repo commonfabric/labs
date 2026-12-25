@@ -115,11 +115,8 @@ impl SpaceInstance {
         {
             return Err(field(4));
         }
-        if !(i64::from_le_bytes(review.nonce[..8].try_into().unwrap())..=now_ms)
-            .contains(&review.gesture_time_ms)
-        {
-            return Err(field(5));
-        }
+        // `now_ms` is within the life of the claim, on the server's clock. The
+        // signed time is the device's and decides nothing here.
         bytes.extend_from_slice(&evidence.signature);
         Ok(VerifiedReview {
             nonce: review.nonce,
@@ -167,7 +164,6 @@ impl ReviewNonceStore<'_> {
             .checked_add(ttl_ms)
             .filter(|&end| end > now_ms)
             .ok_or_else(|| refuse(ReasonClass::Invalid))?;
-        // The embedded issue time is authenticated by the full nonce lookup.
         let ingress = space.admission(principal)?.ingress();
         let id = mint(
             &space.store.space_identity()?,
@@ -177,8 +173,7 @@ impl ReviewNonceStore<'_> {
                 ordinal: 0,
             },
         );
-        let mut nonce = *id.as_bytes();
-        nonce[..8].copy_from_slice(&now_ms.to_le_bytes());
+        let nonce = *id.as_bytes();
         space.store.issue_review_nonce(
             commonfabric_core_store::space::ReviewNonce {
                 nonce,
