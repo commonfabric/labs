@@ -59,14 +59,22 @@ handlers and the key of an absent field. This plan covers the filters of views.
 
 1. **Lists with references, records or arrays.** `plain_columns` in
    `exec/src/eval/indexed.rs` refuses an index if any field of the list holds
-   one of these, also a field that the filter does not read. That excludes the
-   messages and the members of FabriChat and the comments of Topics. For a
-   reference there is a reason: the loader fails if the row that it names is not
-   loaded, so the page has to load that row as well. For records and arrays the
-   code gives no other reason than that the index's reader does not build them.
-   Only the fields in the index key have to be scalars. `sorted_window_for` also
-   needs a window with constant bounds, and FabriChat's window grows with a
-   value of the page.
+   one of these, also a field that the filter does not read. Only the fields in
+   the index key have to be scalars. Of the 31 filters that an index can serve,
+   11 read lists of scalars only, one reads a list with records, 14 read a list
+   with references to rows, and 5 read a list with references to instances.
+
+   Records and arrays need no other row, and neither does a reference to an
+   instance, which the loader decodes from the row alone. A reference to a row
+   does: the loader fails if the row that it names is not loaded. So the page
+   also loads the rows that the selected rows name, and not those of the whole
+   list. The labels of the reference and of the row that it names count as they
+   do today.
+
+   `sorted_window_for` has two more limits. It needs a window with constant
+   bounds, and FabriChat's window grows with a value of the page. It also
+   refuses a list that each person has for themselves, as the rooms of
+   FabriChat's manager are.
 2. **A filter without a window.** `row_lookup` in the verifier accepts a final
    projection only behind a window, and `sorted_window_for` in the server
    accepts none. The projection cannot change which rows the filter selects, so
