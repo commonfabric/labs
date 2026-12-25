@@ -661,6 +661,41 @@ impl BrowserCore {
                 }
             }
         }
+        let mut child_resumes = Vec::new();
+        for (child_plan, child_host, child_world, child_server_fields) in
+            self.trees.projected_sessions(id)
+        {
+            let child_request = BrowserSubscription {
+                plan: child_plan,
+                instance: child_host.as_bytes().to_vec(),
+                ..request.clone()
+            };
+            let mut child_edited = PlanKeys::new();
+            for overlay in self
+                .session_local
+                .iter()
+                .filter(|o| o.belongs(&child_request))
+            {
+                for edit in &overlay.edits {
+                    let RowChange::Set(key, field, _) = &edit.change else {
+                        continue;
+                    };
+                    let field_use = FieldUse {
+                        relation: key.relation,
+                        field: *field,
+                    };
+                    if child_server_fields.contains(&field_use) {
+                        found = true;
+                        if !replaceable(overlay, &field_use) {
+                            child_edited.insert((key.clone(), *field));
+                        }
+                    }
+                }
+            }
+            if !child_edited.is_empty() {
+                child_resumes.push((child_request, child_world, child_edited));
+            }
+        }
         if !found {
             return Ok(None);
         }
@@ -693,7 +728,10 @@ impl BrowserCore {
             if refers_to_row(value) || !label.confidentiality.is_empty() {
                 lost.insert((key, field));
             } else {
-                values.insert((key, field), value.clone());
+                let mut payload = value.clone();
+                let ty = &verified.relations[&key.relation].fields[&field].ty;
+                field_payload(verified.executable(), ty, &mut payload, &mut self.labels)?;
+                values.insert((key, field), payload);
             }
         }
         if !lost.is_empty() {
@@ -706,7 +744,74 @@ impl BrowserCore {
             }
             self.session_local.retain(|state| !state.edits.is_empty());
         }
-        session_payload(verified.executable(), values, &mut self.labels).map(Some)
+        for (child_request, child_world, child_edited) in child_resumes {
+            let Some(child_installed) = self.plans.get(&child_request.plan).cloned() else {
+                continue;
+            };
+            let child_verified = child_installed.verified();
+            let mut child_policy = policy.clone();
+            child_policy.inputs = policy
+                .children
+                .get(&child_request.plan)
+                .cloned()
+                .unwrap_or_default();
+            let child_evaluator = Evaluator::new(
+                &child_verified,
+                &child_world,
+                &session,
+                &identity,
+                &bindings,
+                &authority,
+            );
+            let mut child_lost = PlanKeys::new();
+            for (key, field) in child_edited {
+                let field_use = FieldUse {
+                    relation: key.relation,
+                    field,
+                };
+                let Some(value) = child_world
+                    .rows
+                    .get(&key)
+                    .and_then(|row| row.fields.get(&field))
+                else {
+                    continue;
+                };
+                if views::guarded_editor(
+                    &child_evaluator,
+                    &child_policy,
+                    &field_use,
+                    &mut self.labels,
+                ) {
+                    continue;
+                }
+                let label = views::joined(value, &self.labels)?;
+                if refers_to_row(value) || !label.confidentiality.is_empty() {
+                    child_lost.insert((key, field));
+                } else {
+                    let mut payload = value.clone();
+                    let ty = &child_verified.relations[&key.relation].fields[&field].ty;
+                    field_payload(
+                        child_verified.executable(),
+                        ty,
+                        &mut payload,
+                        &mut self.labels,
+                    )?;
+                    values.insert((key, field), payload);
+                }
+            }
+            if !child_lost.is_empty() {
+                for overlay in &mut self.session_local {
+                    if overlay.belongs(&child_request) {
+                        overlay.edits.retain(|edit| match &edit.change {
+                            RowChange::Set(k, f, _) => !child_lost.contains(&(k.clone(), *f)),
+                            _ => true,
+                        });
+                    }
+                }
+                self.session_local.retain(|state| !state.edits.is_empty());
+            }
+        }
+        Ok(Some(values))
     }
 
     /// Marks the start of a new socket session before its first delivery.
@@ -1484,6 +1589,7 @@ impl BrowserCore {
             .as_ref()
             .and_then(|_| self.snapshots[&id].policy.targets.get(&plan).copied());
         let route = child.as_ref().and_then(|c| c.projected);
+        let child_host_instance = child.as_ref().and_then(|c| c.host_instance);
         let projected = route.is_some();
         let child_binding;
         let (binding, child_world) = if let Some(child) = child {
@@ -1667,6 +1773,29 @@ impl BrowserCore {
                 {
                     confirmed_mixed = Some(id);
                 }
+            } else if child_host_instance.is_some()
+                && let Some(def) = verified.handlers.get(&id)
+            {
+                session_fields.extend(session_reads(&verified, def, &policy));
+                for (param, input) in &def.state {
+                    if let Some((row, field)) = world.inputs.get(input)
+                        && verified
+                            .relations
+                            .get(&row.relation)
+                            .is_some_and(|r| r.scope == Scope::PerSession && !r.presence())
+                        && def
+                            .effects
+                            .reads
+                            .through_parameters
+                            .get(param)
+                            .is_some_and(|columns| columns.contains(field))
+                    {
+                        session_fields.insert(FieldUse {
+                            relation: row.relation,
+                            field: *field,
+                        });
+                    }
+                }
             }
             for (row, field) in world.inputs.values() {
                 if session_fields.contains(&FieldUse {
@@ -1766,7 +1895,14 @@ impl BrowserCore {
                         )
                     }),
             );
+            let child_server_fields = (!root_event)
+                .then(|| {
+                    self.trees
+                        .server_session_fields(id, plan, &request.instance)
+                })
+                .flatten();
             let mut values = PlanTable::new();
+            let mut child_refresh = false;
             for entry in &edits {
                 let RowChange::Set(key, field, value) = &entry.change else {
                     continue;
@@ -1789,15 +1925,29 @@ impl BrowserCore {
                     && !views::guarded_editor(&evaluator, &policy, &input, &mut self.labels)
                 {
                     values.insert((key.clone(), *field), value.clone());
+                } else if child_server_fields.is_some_and(|fields| fields.contains(&input))
+                    && !views::guarded_editor(&evaluator, &policy, &input, &mut self.labels)
+                    && views::joined(value, &self.labels)?
+                        .confidentiality
+                        .is_empty()
+                {
+                    values.insert((key.clone(), *field), value.clone());
+                    child_refresh = true;
                 }
             }
             let values = session_payload(verified.executable(), values, &mut self.labels)?;
+            let (refresh_instance, refresh_plan) = if child_refresh {
+                let root_req = &self.snapshots[&id].request;
+                (root_req.instance.clone(), root_req.plan)
+            } else {
+                (request.instance.clone(), plan)
+            };
             let refresh = (!values.is_empty()).then(|| Event {
                 subscription: id,
                 id: event_id,
                 space: request.space.clone(),
-                instance: request.instance.clone(),
-                plan,
+                instance: refresh_instance,
+                plan: refresh_plan,
                 handler: views::REFRESH,
                 target: Some(Target::Refresh),
                 created_at: now_ms,
@@ -1854,7 +2004,8 @@ impl BrowserCore {
                     id: event_id.clone(),
                     subscription: id,
                     space: request.space.clone(),
-                    instance: request.instance.clone(),
+                    instance: child_host_instance
+                        .map_or_else(|| request.instance.clone(), |id| id.as_bytes().to_vec()),
                     plan,
                     ordinal,
                     time: session.event_time(),
@@ -1864,7 +2015,7 @@ impl BrowserCore {
                         .filter(|_| !projected)
                         .and_then(|id| session_reset(&verified, id, &world, &fields, &self.labels)),
                     session_writes: handler
-                        .or(remote.filter(|_| !projected))
+                        .or(remote.filter(|_| !projected || child_host_instance.is_some()))
                         .map(|id| session_writes(&verified, &verified.handlers[&id]))
                         .unwrap_or_default(),
                     args,
@@ -1904,7 +2055,8 @@ impl BrowserCore {
                             || fields.values().any(|value| names_row(value, r.id))
                             || world.rows.keys().any(|key| key.id == r.id)
                     })
-                    .map(|r| *r.id.as_bytes()),
+                    .map(|r| *r.id.as_bytes())
+                    .or_else(|| child_host_instance.map(|id| *id.as_bytes())),
                 arguments: fields,
                 dependencies,
                 causes,
@@ -2505,40 +2657,140 @@ impl BrowserCore {
                 let mut labels = std::mem::take(&mut self.labels);
                 let mut counters = std::mem::take(&mut self.counters);
                 let result = if let Some(mounts) = &snapshot.policy.mounts {
-                    trees.windows(
-                        request.id,
-                        subscriptions,
-                        &sub,
-                        &self.plans,
-                        mounts,
-                        &snapshot.policy.undrawn,
-                        &snapshot.delivered,
-                        &evaluator,
-                        &mut roots,
-                        &mut batch.children,
-                        &mut labels,
-                        &mut counters,
-                    )
-                } else {
-                    slots::Library::new(self, &mut labels, &policy, &sub, &evaluator, snapshot)
-                        .and_then(|library| {
-                            trees.refresh(
-                                slots::Paint {
-                                    id: request.id,
-                                    sub: &sub,
-                                    evaluator: &evaluator,
-                                    library,
-                                    root: subscriptions.root(request.id),
-                                    remaining: BUDGET
-                                        .checked_sub(counters.fuel_used - start)
-                                        .ok_or(Refusal::Limit)?,
-                                    labels: &mut labels,
-                                    counters: &mut counters,
-                                },
-                                &mut roots,
-                                &mut batch.children,
-                            )
+                    let root_has_local = projected::has_local_child(verified.executable(), &|h| {
+                        self.plans.get(&h).map(|plan| plan.verified().executable())
+                    });
+                    trees
+                        .windows(
+                            request.id,
+                            subscriptions,
+                            &sub,
+                            &policy,
+                            &snapshot.classes,
+                            &self.session_local,
+                            &self.plans,
+                            mounts,
+                            &snapshot.policy.undrawn,
+                            &snapshot.delivered,
+                            &evaluator,
+                            &mut roots,
+                            &mut batch.children,
+                            &mut labels,
+                            &mut counters,
+                        )
+                        .and_then(|hosts| {
+                            if root_has_local {
+                                let library = slots::Library::new(
+                                    self,
+                                    &mut labels,
+                                    &policy,
+                                    &sub,
+                                    &evaluator,
+                                    &snapshot.views,
+                                    &snapshot.classes,
+                                )?;
+                                trees.refresh(
+                                    slots::Paint {
+                                        id: request.id,
+                                        sub: &sub,
+                                        evaluator: &evaluator,
+                                        library,
+                                        root: subscriptions.root(request.id),
+                                        remaining: BUDGET
+                                            .checked_sub(counters.fuel_used - start)
+                                            .ok_or(Refusal::Limit)?,
+                                        only_local: true,
+                                        labels: &mut labels,
+                                        counters: &mut counters,
+                                    },
+                                    &mut roots,
+                                    &mut batch.children,
+                                )?;
+                            }
+                            for host in hosts {
+                                let host_plan = self
+                                    .plans
+                                    .get(&host.plan)
+                                    .ok_or(Refusal::Missing)?
+                                    .verified();
+                                let host_world = World::default();
+                                let mut host_eval = Evaluator::new(
+                                    &host_plan,
+                                    &host_world,
+                                    &session,
+                                    &identity,
+                                    &bindings,
+                                    &authority,
+                                );
+                                host_eval.delivered = Some((&host.delivered, &[]));
+                                let host_sub = Subscription {
+                                    plan: host.plan,
+                                    instance: host.instance.as_bytes().to_vec(),
+                                    view: host.view,
+                                    parameters: vec![],
+                                    window: Default::default(),
+                                    ..sub.clone()
+                                };
+                                let library = slots::Library::new(
+                                    self,
+                                    &mut labels,
+                                    &policy,
+                                    &host_sub,
+                                    &host_eval,
+                                    &host.image,
+                                    &snapshot.classes,
+                                )?;
+                                trees.refresh_projected(
+                                    host.entry,
+                                    &host.changes,
+                                    slots::Paint {
+                                        id: request.id,
+                                        sub: &host_sub,
+                                        evaluator: &host_eval,
+                                        library,
+                                        root: None,
+                                        remaining: BUDGET
+                                            .checked_sub(counters.fuel_used - start)
+                                            .ok_or(Refusal::Limit)?,
+                                        only_local: true,
+                                        labels: &mut labels,
+                                        counters: &mut counters,
+                                    },
+                                    &mut roots,
+                                    &mut batch.children,
+                                )?;
+                            }
+                            Ok(())
                         })
+                } else {
+                    slots::Library::new(
+                        self,
+                        &mut labels,
+                        &policy,
+                        &sub,
+                        &evaluator,
+                        &snapshot.views,
+                        &snapshot.classes,
+                    )
+                    .and_then(|library| {
+                        trees.refresh(
+                            slots::Paint {
+                                id: request.id,
+                                sub: &sub,
+                                evaluator: &evaluator,
+                                library,
+                                root: subscriptions.root(request.id),
+                                remaining: BUDGET
+                                    .checked_sub(counters.fuel_used - start)
+                                    .ok_or(Refusal::Limit)?,
+                                only_local: false,
+                                labels: &mut labels,
+                                counters: &mut counters,
+                            },
+                            &mut roots,
+                            &mut batch.children,
+                        )
+                    })
                 };
                 self.labels = labels;
                 self.counters = counters;

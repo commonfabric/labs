@@ -341,6 +341,8 @@ impl Read<'_> {
                     .is_some(),
             )?;
             cold.controls.clone_from(&demand.controls);
+            cold.child_controls.clone_from(&demand.child_controls);
+            cold.child_mounts.clone_from(&demand.child_mounts);
             cold.deferred.clone_from(&demand.deferred);
             let expected = self.project_at(
                 verified,
@@ -797,7 +799,7 @@ impl Read<'_> {
                             &mut counters,
                             access,
                             demand.projected_only,
-                            demand.project_children,
+                            demand.project_children && !demand.has_local_children,
                             Refusal::Refused,
                         );
                         if attempt.is_err() {
@@ -981,6 +983,7 @@ impl Read<'_> {
                     &display,
                     self.host.publication.role_revision,
                 );
+                demand.child_mounts.clear();
                 let mut children = mounts::Windows {
                     owners: Some(owners),
                     previous,
@@ -1000,6 +1003,7 @@ impl Read<'_> {
                     &mounts::Roster::new(&with_members),
                 )
                 .ok_or("Child projection unavailable")?;
+                children.demand.pending_resumed_children = None;
                 Some(children.places)
             } else {
                 views::check(evaluator, request, display, &result, dictionary)
@@ -1311,6 +1315,7 @@ impl ExecSpaceCore {
             || plan.inputs.values().any(|i| i.wish.is_some())
             || !plan.interface.field_scopes.is_empty()
             || !current.controls.is_empty()
+            || !current.child_controls.is_empty()
         {
             return Err("Subscription requires a fresh baseline".into());
         }

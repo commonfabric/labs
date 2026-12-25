@@ -305,15 +305,16 @@ pub(super) fn is_directory(installed: &InstancePlan) -> bool {
     installed.branch.is_none() && !installed.ui.as_ref().is_some_and(Ui::configured)
 }
 
-/// Outside links require a checked projection even on a branch. Local
-/// composition could send the source row alongside a withheld destination.
+/// Outside links and mounted sub-plans require a checked projection even when
+/// `is_directory` is false (on a branch or a configured space root), because
+/// neither path can rely on raw singleton rows to compose child views locally.
 fn project_windows(
     installed: &InstancePlan,
     assets: Option<&crate::http::PlanAssets>,
 ) -> Option<bool> {
     if is_directory(installed)
         || !installed.plan.interface.reviewed_writers.is_empty()
-        || (installed.branch.is_some() && !installed.plan.sub_plans.is_empty())
+        || !installed.plan.sub_plans.is_empty()
         || installed.plan.templates.values().any(|template| {
             template
                 .holes
@@ -3685,5 +3686,77 @@ export const Links=pattern((s:PatternState<State>)=>({
         assert!(none.is_empty() && rows.is_empty());
         let table = &batch.dictionaries.identifiers;
         assert!(table[own.clone()].starts_with(&5u32.to_le_bytes()));
+    }
+
+    #[test]
+    fn configured_root_with_plain_sub_plan_projects_mounted_windows() {
+        let load_asset = |source: &str| {
+            let bundle = compile_bundle(source);
+            let dir = tempfile::tempdir().unwrap();
+            let root_path = dir.path().join("root.plan");
+            std::fs::write(&root_path, &bundle.plan_bytes).unwrap();
+            let mut libraries = Vec::new();
+            for (i, link) in bundle.links.iter().enumerate() {
+                let path = dir.path().join(format!("{i}.plan"));
+                std::fs::write(&path, &link.plan_bytes).unwrap();
+                libraries.push(path);
+            }
+            let assets = crate::http::PlanAssets::with_libraries(&[root_path], &libraries).unwrap();
+            let plan = decode_executable(&bundle.plan_bytes).unwrap();
+            let hash = commonfabric_core_ir::plan::executable_hash(&plan).unwrap();
+            let asset = assets.entries[&hash].clone();
+            (hash, asset, assets)
+        };
+
+        let (hash, asset, assets) = load_asset(
+            r#"
+import { pattern, UI, type PatternState, type Default } from '@commonfabric/pattern-language';
+const Child = pattern((s: PatternState<{ label: string }>) => ({
+  [UI]: <span>{s.label}</span>,
+}));
+export default pattern((s: PatternState<{ title: Default<string, "hi"> }>) => ({
+  [UI]: <div><Child label={s.title} /></div>,
+}));
+"#,
+        );
+        assert!(!asset.sub_plans.is_empty());
+        let installed = InstancePlan {
+            existence: Label::default(),
+            ui: Some(Ui {
+                inputs: Some(vec![]),
+                edits: Default::default(),
+                returned: Default::default(),
+            }),
+            hash,
+            plan: asset,
+            lock: None,
+            branch: None,
+        };
+        assert!(!is_directory(&installed));
+        assert_eq!(project_windows(&installed, Some(&assets)), Some(true));
+
+        let (leaf_hash, leaf_asset, leaf_assets) = load_asset(
+            r#"
+import { pattern, UI, type PatternState, type Default } from '@commonfabric/pattern-language';
+export default pattern((s: PatternState<{ title: Default<string, "hi"> }>) => ({
+  [UI]: <div><span>{s.title}</span></div>,
+}));
+"#,
+        );
+        assert!(leaf_asset.sub_plans.is_empty());
+        let leaf = InstancePlan {
+            existence: Label::default(),
+            ui: Some(Ui {
+                inputs: Some(vec![]),
+                edits: Default::default(),
+                returned: Default::default(),
+            }),
+            hash: leaf_hash,
+            plan: leaf_asset,
+            lock: None,
+            branch: None,
+        };
+        assert!(!is_directory(&leaf));
+        assert_eq!(project_windows(&leaf, Some(&leaf_assets)), Some(false));
     }
 }

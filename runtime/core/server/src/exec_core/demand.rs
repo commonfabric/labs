@@ -15,6 +15,7 @@ pub(super) struct Demand {
     pub deferred: BTreeMap<ViewId, BTreeSet<RelationId>>,
     pub children: BTreeSet<PlanHash>,
     pub project_children: bool,
+    pub has_local_children: bool,
     pub captures: BTreeSet<RelationId>,
     // Dynamic providers in the last successfully released projection.
     pub applied: BTreeMap<Id, PlanHash>,
@@ -31,6 +32,9 @@ pub(super) struct Demand {
     pub withdrawn: Option<Box<FirstMessage>>,
     pub remote: BTreeSet<ViewId>,
     pub controls: BTreeMap<FieldUse, (u64, views::Field)>,
+    pub child_controls: BTreeMap<(commonfabric_core_exec::RowKey, FieldId), (u64, views::Field)>,
+    pub child_mounts: BTreeSet<([u8; 32], PlanHash)>,
+    pub pending_resumed_children: Option<(u64, Vec<u8>)>,
     pub waiting: crate::directory::application::Waiting,
     pub position: commonfabric_core_kernel::MemoPosition,
     pub viewer_role: Option<Role>,
@@ -87,20 +91,7 @@ impl ProjectedEditor {
     }
 }
 
-fn checked_destinations(plan: &ExecutablePlan) -> bool {
-    plan.templates
-        .values()
-        .flat_map(|t| t.holes.values())
-        .any(|h| {
-            matches!(
-                h.sink,
-                SinkClass::InsideLink
-                    | SinkClass::OutsideLink
-                    | SinkClass::Title
-                    | SinkClass::BlobSource
-            )
-        })
-}
+use commonfabric_core_exec::client::projected::{checked_destinations, local_child};
 
 /// Returns whether `plan` shows an instance that a row of its own names. Such an
 /// instance can have any plan, and the browser does not get it. The plans of the
@@ -216,6 +207,21 @@ impl Demand {
         self.waiting.overwrite(edits, call);
         for (key, value) in edits {
             self.controls.insert(key.clone(), (batch, value.clone()));
+        }
+    }
+
+    /// Writes browser-local `PerSession` controls belonging to server-projected
+    /// child mounts so server-projected child views re-render for this viewer.
+    pub fn commit_child_controls(
+        &mut self,
+        batch: u64,
+        edits: &BTreeMap<(commonfabric_core_exec::RowKey, FieldId), views::Field>,
+    ) {
+        self.cache.park();
+        self.leaves = Default::default();
+        for (key, value) in edits {
+            self.child_controls
+                .insert(key.clone(), (batch, value.clone()));
         }
     }
 
@@ -361,6 +367,13 @@ impl Demand {
         // The patterns that a value in a row chooses.
         let mut chosen = BTreeSet::new();
         let mut captures = BTreeSet::new();
+        let mut withheld_child_capture = false;
+        let lookup = |hash| {
+            assets
+                .entries
+                .get(&hash)
+                .map(|asset| asset.installed.verified().executable())
+        };
         let mut templates = view.template.into_iter().collect::<Vec<_>>();
         let mut visited = BTreeSet::new();
         while let Some(id) = templates.pop() {
@@ -454,15 +467,16 @@ impl Demand {
                     | TemplateNode::Component { children, .. } => nodes.extend(children),
                     TemplateNode::Application { sub_plan, bindings } => {
                         let sub = &plan.sub_plans[sub_plan];
-                        if plan.interface.ref_sites.contains_key(sub_plan) {
+                        let site_local = if plan.interface.ref_sites.contains_key(sub_plan) {
                             children_plans.extend(plan.sub_plans.values().filter_map(|s| {
                                 match s.target {
                                     SubPlanTarget::Plan { hash } => Some(hash),
                                     _ => None,
                                 }
                             }));
+                            false
                         } else {
-                            children_plans.insert(match sub.target {
+                            let hash = match sub.target {
                                 SubPlanTarget::Plan { hash } => hash,
                                 SubPlanTarget::Reference { interface } => {
                                     let hash = assets
@@ -471,17 +485,44 @@ impl Demand {
                                     chosen.insert(hash);
                                     hash
                                 }
-                            });
-                        }
-                        for binding in sub.bindings.values().chain(bindings.values()) {
-                            if let Binding::Collection { relation } = binding {
-                                captures.insert(*relation);
+                            };
+                            children_plans.insert(hash);
+                            matches!(sub.target, SubPlanTarget::Plan { .. })
+                                && local_child(hash, &lookup)
+                        };
+                        let mut site_withheld = false;
+                        for binding in sub
+                            .bindings
+                            .iter()
+                            .filter(|(k, _)| !bindings.contains_key(k))
+                            .map(|(_, v)| v)
+                            .chain(bindings.values())
+                        {
+                            match binding {
+                                Binding::Collection { relation } => {
+                                    captures.insert(*relation);
+                                    site_withheld = true;
+                                }
+                                Binding::Compute { .. } => {
+                                    site_withheld = true;
+                                }
+                                Binding::Input { input }
+                                    if policy.inputs.get(input).is_none_or(|f| {
+                                        plan.relations[&f.relation].scope != Scope::PerSession
+                                    }) =>
+                                {
+                                    site_withheld = true;
+                                }
+                                _ => {}
                             }
                             if let Binding::Output { view, .. } = binding
                                 && plan.views.contains_key(view)
                             {
                                 mounted.insert(*view);
                             }
+                        }
+                        if !site_local && site_withheld {
+                            withheld_child_capture = true;
                         }
                     }
                     TemplateNode::MemberView { interface, .. } => {
@@ -520,6 +561,9 @@ impl Demand {
                 }
             }
         }
+        let has_local_children = children_plans
+            .iter()
+            .any(|&hash| local_child(hash, &lookup));
         // The evaluator owns collection windows. A handler's effect set
         // describes potential work, never a license to send a collection.
         let mut targets = relations.clone();
@@ -594,7 +638,7 @@ impl Demand {
         let keeps_field = page.is_some_and(|page| page.keep_field) || parts().any(keeps_field);
         let shows_members = shows_members(plan)
             || parts().any(|hash| shows_members(&assets.entries[hash].installed.verified()));
-        let project_children = !member_interfaces.is_empty() && checked_destinations(plan)
+        let mut project_children = !member_interfaces.is_empty() && checked_destinations(plan)
             || (looks_up_in_parts || shows_members) && !keeps_field
             || parts().any(|hash| {
                 let child = assets.entries[hash].installed.verified();
@@ -616,6 +660,13 @@ impl Demand {
             || columns::private(plan)
             || checked_destinations(plan)
             || !plan.interface.text_contracts.is_empty();
+        // When the parent withholds raw relations (`projected_only`) and passes
+        // withheld state (collections, non-session inputs, or computed captures)
+        // into any stateless child sub-plan, enable server-projected mounts for
+        // those children while stateful sibling children stay browser-composed.
+        if projected_only && withheld_child_capture {
+            project_children = true;
+        }
         if projected_only {
             // A local singleton can contain the source of a withheld URL.
             // Deliver only the checked outputs for every view of this plan.
@@ -659,6 +710,7 @@ impl Demand {
             wishes,
             children: children_plans,
             project_children,
+            has_local_children,
             captures,
             applied: BTreeMap::new(),
             member_interfaces,
@@ -692,6 +744,9 @@ impl Demand {
             },
             withdrawn: None,
             controls: Default::default(),
+            child_controls: Default::default(),
+            child_mounts: Default::default(),
+            pending_resumed_children: None,
             waiting: Default::default(),
             position: policy.position,
             viewer_role: policy.viewer_role,

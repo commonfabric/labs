@@ -540,8 +540,19 @@ impl Harness {
         site[..4].copy_from_slice(&cards.to_le_bytes());
         let mut providers = BTreeMap::new();
         let mut signers_for_rows = signers.iter();
+        let mut needed: std::collections::BTreeSet<_> = reader
+            .sub_plans
+            .values()
+            .filter_map(|sub| match sub.target {
+                SubPlanTarget::Plan { hash } => Some(hash),
+                SubPlanTarget::Reference { .. } => None,
+            })
+            .collect();
+        let mut by_hash = BTreeMap::new();
         for (i, link) in plan.links.iter().enumerate() {
             let mut provider = decode_executable(&link.plan_bytes).unwrap();
+            let raw_hash = executable_hash(&provider).unwrap();
+            by_hash.insert(raw_hash, (i, link.plan_bytes.as_slice()));
             if !provider.interface.provides.contains_key(&interface) {
                 continue;
             }
@@ -550,6 +561,11 @@ impl Harness {
             let file = path.join(format!("{i}.plan"));
             fs::write(&file, encode_executable(&provider).unwrap()).unwrap();
             paths.push(file);
+            for sub in provider.sub_plans.values() {
+                if let SubPlanTarget::Plan { hash } = sub.target {
+                    needed.insert(hash);
+                }
+            }
             let user = key(*signers_for_rows.next().unwrap())
                 .did()
                 .to_string()
@@ -596,6 +612,22 @@ impl Harness {
                 .unwrap();
         }
         drop(store);
+        let mut pending: Vec<_> = needed.iter().copied().collect();
+        while let Some(hash) = pending.pop() {
+            if let Some(&(i, bytes)) = by_hash.get(&hash) {
+                let sub_plan = decode_executable(bytes).unwrap();
+                for sub in sub_plan.sub_plans.values() {
+                    if let SubPlanTarget::Plan { hash } = sub.target
+                        && needed.insert(hash)
+                    {
+                        pending.push(hash);
+                    }
+                }
+                let file = path.join(format!("{i}.plan"));
+                fs::write(&file, bytes).unwrap();
+                paths.push(file);
+            }
+        }
         installed::seed(
             path,
             SPACE,
@@ -882,6 +914,50 @@ impl Harness {
     pub async fn reconnect(&mut self, index: usize) {
         let held = self.viewers[index].held.clone();
         self.reconnect_holding(index, held).await;
+    }
+
+    /// Opens a second subscription on the same root and socket and returns its
+    /// initial rendered view, then unsubscribes it cleanly.
+    #[allow(dead_code)]
+    pub async fn second_subscription(&mut self, index: usize) -> View {
+        use commonfabric_core_server::protocol::UnsubscribeMessage;
+        let viewer = &mut self.viewers[index];
+        viewer.request += 1;
+        let sub_id = viewer.subscription + 1;
+        let request = SubscribeMessage {
+            sub_id,
+            request_id: viewer.request,
+            space: installed::id(SPACE).to_vec(),
+            instance: viewer.socket.instance.to_vec(),
+            view: self.root,
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 10,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
+            session_values: vec![],
+        };
+        viewer.send(ClientMessage::Subscribe(request)).await;
+        let message = receive(&mut viewer.socket).await;
+        let ServerMessage::First(ref first) = message else {
+            panic!("Expected First for second subscription, got {message:?}");
+        };
+        assert_eq!(first.sub_id, sub_id);
+        let mut core = Core::default();
+        let mut renderer = Renderer::new();
+        let mut bytes = message.encode().unwrap();
+        bytes[10..18].copy_from_slice(&1u64.to_le_bytes());
+        success(&core.deliver(&bytes));
+        let batch = core.tick(&timed(b"CRAB\x01".to_vec()));
+        let view: View = serde_json::from_slice(&renderer.request(b'T', success(&batch))).unwrap();
+        let _ = renderer.read();
+        viewer
+            .send(ClientMessage::Unsubscribe(UnsubscribeMessage { sub_id }))
+            .await;
+        view
     }
 
     /// Continues the same page and names the plans that it holds.

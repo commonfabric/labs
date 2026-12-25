@@ -260,6 +260,10 @@ pub struct BrowserBindings {
     session_change: Option<(SessionId, Option<[u8; 32]>)>,
     session_edits:
         BTreeMap<commonfabric_core_store::events::IngressId, BTreeMap<FieldUse, views::Field>>,
+    child_session_edits: BTreeMap<
+        commonfabric_core_store::events::IngressId,
+        BTreeMap<(commonfabric_core_exec::RowKey, FieldId), views::Field>,
+    >,
     session_results: BTreeMap<commonfabric_core_store::events::IngressId, client::SessionResult>,
     /// Invocation sites whose outcomes have delivery requirements.
     guarded_outcomes: BTreeSet<[u8; 32]>,
@@ -503,6 +507,7 @@ impl BrowserBindings {
             sessions: Default::default(),
             session_change: None,
             session_edits: Default::default(),
+            child_session_edits: Default::default(),
             session_results: Default::default(),
             guarded_outcomes: Default::default(),
             reviewed: Default::default(),
@@ -1006,7 +1011,387 @@ pub(crate) fn is_refresh(message: &EventMessage) -> bool {
     HandlerId(message.handler) == views::REFRESH && message.arguments.is_empty()
 }
 
+fn is_sub_plan(assets: &PlanAssets, root: PlanHash, target: PlanHash) -> bool {
+    let mut stack = vec![root];
+    let mut seen = BTreeSet::new();
+    while let Some(hash) = stack.pop() {
+        if !seen.insert(hash) {
+            continue;
+        }
+        let Some(asset) = assets.entries.get(&hash) else {
+            continue;
+        };
+        for site in asset.installed.verified().executable().sub_plans.values() {
+            if let SubPlanTarget::Plan { hash: child } = site.target {
+                if child == target {
+                    return true;
+                }
+                stack.push(child);
+            }
+        }
+    }
+    false
+}
+
 impl BrowserBindings {
+    fn child_event_root(&self, event: &AdmittedRequest, hash: PlanHash) -> Option<PlanHash> {
+        if event.rule.is_some() || is_refresh(&event.message) || event.message.handler == EDIT {
+            return None;
+        }
+        let state = self.installations.get(&event.target.instance)?;
+        let (&root_hash, _) = self
+            .assets
+            .installed_plans()
+            .find(|(_, asset)| asset.installed.verified().header.lineage == state.lineage)?;
+        if root_hash == hash {
+            return None;
+        }
+        is_sub_plan(&self.assets, root_hash, hash).then_some(root_hash)
+    }
+
+    fn evaluate_projected_child(
+        &mut self,
+        root_hash: PlanHash,
+        verified: commonfabric_core_exec::VerifiedPlan,
+        request: &AdmittedRequest,
+        overlay: &mut OverlayView,
+        labels: &mut LabelStore,
+        worlds: &mut Worlds,
+    ) -> HostResult<EventOverlay> {
+        let actor = request.session;
+        let child_plan = verified.executable();
+        let head = self
+            .root
+            .as_ref()
+            .ok_or("Missing image")?
+            .positions()
+            .clone();
+        let finish = |disposition| -> HostResult<EventOverlay> {
+            Ok(EventOverlay::new(EventOutcome::Invocation {
+                applied: matches!(disposition, Disposition::Committed { .. }),
+                receipt: Box::new(receipt(request, head.generation, disposition)),
+            }))
+        };
+        let decline = |class| finish(refused(class));
+        let handler = HandlerId(request.target.handler);
+        let Some(definition) = verified.session_handler(handler) else {
+            return decline(ReasonClass::NotFound);
+        };
+        if child_plan.interface.reviewed_writers.contains(&handler) {
+            return decline(ReasonClass::Evidence);
+        }
+        if child_plan.interface.owner_handlers.contains(&handler)
+            && role(actor.principal, &self.roots.roles) != Some(Role::Owner)
+        {
+            return decline(ReasonClass::Policy);
+        }
+        if !definition.effects.sends.is_empty()
+            || !definition.effects.effects.is_empty()
+            || !definition.effects.creates_instances.is_empty()
+        {
+            return decline(ReasonClass::Policy);
+        }
+        let Some((root_sub, root_controls, child_controls)) =
+            self.event_demands(actor).and_then(|demands| {
+                demands
+                    .values()
+                    .find(|d| {
+                        d.subscription.instance == request.target.instance
+                            && d.project_children
+                            && d.children.contains(&verified.hash())
+                    })
+                    .map(|d| {
+                        (
+                            d.subscription.clone(),
+                            d.controls.clone(),
+                            d.child_controls.clone(),
+                        )
+                    })
+            })
+        else {
+            return decline(ReasonClass::NotFound);
+        };
+        let root_asset = self
+            .assets
+            .entries
+            .get(&root_hash)
+            .ok_or("Missing root plan")?;
+        let root_verified = root_asset.installed.verified();
+        let root_plan = root_verified.executable();
+        let root_policy = self.policy(
+            request.target.instance,
+            root_plan,
+            labels,
+            actor,
+            request.admitted_at_ms(),
+        )?;
+        let mut guard = worlds.project(
+            &root_verified,
+            self.viewer(
+                actor,
+                root_policy.instance,
+                columns::Source::Overlay(overlay),
+            ),
+            &root_policy,
+            labels,
+            self.root.as_ref().ok_or("Missing image")?,
+            Some(overlay),
+        )?;
+        let _ = self.compose_inputs(
+            &mut guard,
+            actor,
+            &browser(&self.connections, actor),
+            &root_policy,
+            labels,
+            columns::Source::Overlay(overlay),
+            &|id| {
+                crate::describe::visible_in(overlay.durable_snapshot(), actor.principal, labels, id)
+            },
+            None,
+            0,
+        )?;
+        let projection = &mut *guard;
+        self.roots
+            .check_local(actor, labels, projection.classes.keys().copied())?;
+        self.bind_local_roles(
+            root_plan,
+            &root_policy,
+            &browser(&self.connections, actor),
+            projection,
+            labels,
+            columns::Source::Overlay(overlay),
+            |id| {
+                crate::describe::visible_in(overlay.durable_snapshot(), actor.principal, labels, id)
+            },
+        )?;
+        let dictionary = &mut projection.dictionary;
+        let world = &mut projection.world;
+        let homes = self.roots.attach(actor, root_plan, world);
+        let (mut session, viewer) =
+            checked(root_policy.session(&browser(&self.connections, actor), 0, dictionary))?;
+        if let Some(directory) = &self.installations[&root_policy.instance]
+            .selection
+            .directory
+        {
+            session.bind_owner(subject(directory.creator).as_str().into());
+        }
+        if let Some(auth) = self.roots.sessions.get(&actor.id) {
+            session.bind_session_key(auth.signer().as_str().into());
+        }
+        let _ = homes.bind(
+            &root_verified,
+            world,
+            &session,
+            self.identity.as_ref().ok_or("Missing mint")?,
+            dictionary,
+        )?;
+        let mut saved_rows = BTreeMap::new();
+        for (field, (_, packed)) in &root_controls {
+            let key =
+                client::session_key(root_policy.instance, field.relation, root_policy.partition);
+            let ty = &root_plan.relations[&field.relation].fields[&field.field].ty;
+            if let Ok(value) = packed.restore(root_plan, ty, dictionary)
+                && let Some(row) = world.rows.get_mut(&key)
+            {
+                saved_rows.entry(key).or_insert_with(|| row.clone());
+                row.fields.insert(field.field, value);
+            }
+        }
+        let target_host = request.target.owning_row.map(Id::from_bytes);
+        let bindings = Default::default();
+        let authority = Default::default();
+        let root_eval = Evaluator::new(
+            &root_verified,
+            world,
+            &session,
+            self.identity.as_ref().ok_or("Missing mint")?,
+            &bindings,
+            &authority,
+        );
+        let found = mounts::child_world(
+            self,
+            &root_eval,
+            &root_sub,
+            &root_policy,
+            &viewer,
+            &child_controls,
+            verified.hash(),
+            target_host,
+            dictionary,
+        );
+        for (key, row) in saved_rows {
+            world.rows.insert(key, row);
+        }
+        let Some((child_owner, child_world)) = found else {
+            return decline(ReasonClass::NotFound);
+        };
+        let supplied = dictionary.intern(client::supplied_label(subject(actor.principal)))?;
+        let Some(event) = commonfabric_core_abi::Core::resolved_arguments(
+            &request.message.arguments,
+            &supplied,
+            &Default::default(),
+        )
+        .filter(crate::resolve::valid_principals) else {
+            return decline(ReasonClass::Invalid);
+        };
+        let Some(values) = commonfabric_core_abi::Core::session_inputs(
+            &request.message.session_values,
+            &supplied,
+            &Default::default(),
+        ) else {
+            return decline(ReasonClass::Invalid);
+        };
+        let mut declared = definition.effects.reads.fields.clone();
+        for (param, input) in &definition.state {
+            if let Some((row, field)) = child_world.inputs.get(input)
+                && definition
+                    .effects
+                    .reads
+                    .through_parameters
+                    .get(param)
+                    .is_some_and(|columns| columns.contains(field))
+            {
+                declared.insert(FieldUse {
+                    relation: row.relation,
+                    field: *field,
+                });
+            }
+        }
+        declared.retain(|field| {
+            child_plan
+                .relations
+                .get(&field.relation)
+                .is_some_and(|r| r.scope == Scope::PerSession && !r.presence())
+        });
+        for ((row, field), value) in &values {
+            let use_field = FieldUse {
+                relation: row.relation,
+                field: *field,
+            };
+            if !declared.contains(&use_field)
+                || !child_plan
+                    .relations
+                    .get(&row.relation)
+                    .is_some_and(|r| r.scope == Scope::PerSession && !r.presence())
+                || !child_world
+                    .inputs
+                    .values()
+                    .any(|pair| pair == &(row.clone(), *field))
+                || !crate::resolve::valid_principals(value)
+                || !client::valid_input(
+                    child_plan,
+                    &child_plan.relations[&row.relation].fields[field].ty,
+                    value,
+                )
+            {
+                return decline(ReasonClass::Invalid);
+            }
+        }
+        let mut child_eval = Evaluator::new(
+            &verified,
+            &child_world,
+            &session,
+            self.identity.as_ref().ok_or("Missing mint")?,
+            &bindings,
+            &authority,
+        );
+        child_eval.origin = EventOrigin::Session;
+        child_eval.session_inputs = Some(&values);
+        let mut args = vec![event];
+        for &input in definition.state.values() {
+            match child_eval.input(input, dictionary) {
+                Ok(value) if !matches!(*value.value, Value::Reason(_)) => args.push(value),
+                _ if child_world.withheld.read().is_some() => {
+                    return decline(ReasonClass::Unavailable);
+                }
+                Ok(value) => args.push(value),
+                Err(_) => return decline(ReasonClass::NotFound),
+            }
+        }
+        let (execution, observation) = child_eval.invoke_labeled(
+            handler,
+            args,
+            request.ingress(),
+            dictionary,
+            request.fuel(),
+            &viewer,
+        );
+        if child_world.withheld.read().is_some() {
+            return decline(ReasonClass::Unavailable);
+        }
+        let (run, _) = match execution {
+            Ok(execution) => execution,
+            Err(disposition) => {
+                let mut result = finish(disposition)?;
+                result.commit_decision.record_observation(observation);
+                return Ok(result);
+            }
+        };
+        if run.observations.fields.keys().any(|key| {
+            child_plan
+                .relations
+                .get(&key.0.relation)
+                .is_some_and(|r| r.scope == Scope::PerSession)
+                && !values.contains_key(key)
+        }) {
+            return decline(ReasonClass::Invalid);
+        }
+        let mut child_edits = BTreeMap::new();
+        for entry in &run.changes {
+            let Change::Set(key, field, value) = &entry.change else {
+                return decline(ReasonClass::Policy);
+            };
+            let Some(rel) = child_plan.relations.get(&key.relation) else {
+                return decline(ReasonClass::Invalid);
+            };
+            if rel.scope != Scope::PerSession {
+                return decline(ReasonClass::Policy);
+            }
+            let Some(ty) = rel.fields.get(field).map(|f| &f.ty) else {
+                return decline(ReasonClass::Invalid);
+            };
+            if !crate::resolve::valid_principals(value)
+                || !client::valid_input(child_plan, ty, value)
+            {
+                return decline(ReasonClass::Invalid);
+            }
+            let packed = checked(views::Field::pack(child_plan, ty, value, dictionary))?;
+            let session_row = client::session_key(child_owner, key.relation, root_policy.partition);
+            child_edits.insert((session_row, *field), packed);
+        }
+        if !child_edits.is_empty() {
+            self.child_session_edits
+                .insert(request.ingress(), child_edits);
+        }
+        let returned = client::session_values(
+            child_plan,
+            handler,
+            &child_world,
+            &run,
+            child_owner,
+            root_policy.partition,
+            dictionary,
+        );
+        if let Some(values) = returned {
+            self.session_results.insert(
+                request.ingress(),
+                client::SessionResult {
+                    event: request.message.client_event_id.clone(),
+                    plan: verified.hash(),
+                    values,
+                },
+            );
+        }
+        finish(Disposition::Committed {
+            positions: call::Positions {
+                space: head.space_position,
+                user: None,
+            },
+            result: Shown::Value(Stored::Unit),
+            minted: vec![],
+        })
+    }
+
     fn event_demands(&self, actor: ActingSession) -> Option<&BTreeMap<u32, Demand>> {
         if let Some(retry) = &self.retry {
             let (owner, demands) = retry.demands.get(&actor.id)?;
@@ -1103,18 +1488,107 @@ impl BrowserBindings {
                         views::controllers(plan, d.subscription.view, d.remote.iter().copied())
                     }),
             );
-            let edits = crate::directory::application::checked_controls(
-                plan,
-                &policy,
-                &fields,
-                &request.message.session_values,
-                labels.dictionary(),
-                false,
-            );
-            let Some(edits) = edits.filter(|edits| !edits.is_empty()) else {
-                return decline(ReasonClass::Invalid);
-            };
-            self.session_edits.insert(request.ingress(), edits);
+            let child_mounts: BTreeSet<([u8; 32], PlanHash)> = demands
+                .values()
+                .filter(|d| {
+                    d.subscription.instance == request.target.instance && d.project_children
+                })
+                .flat_map(|d| d.child_mounts.iter().copied())
+                .collect();
+            if child_mounts.is_empty() {
+                let edits = crate::directory::application::checked_controls(
+                    plan,
+                    &policy,
+                    &fields,
+                    &request.message.session_values,
+                    labels.dictionary(),
+                    false,
+                );
+                let Some(edits) = edits.filter(|edits| !edits.is_empty()) else {
+                    return decline(ReasonClass::Invalid);
+                };
+                self.session_edits.insert(request.ingress(), edits);
+            } else {
+                let Some(inputs) = commonfabric_core_abi::Core::session_inputs(
+                    &request.message.session_values,
+                    &labels.dictionary().public(),
+                    &Default::default(),
+                ) else {
+                    return decline(ReasonClass::Invalid);
+                };
+                let mut edits = BTreeMap::new();
+                let mut child_edits = BTreeMap::new();
+                for ((row, field), value) in inputs {
+                    let slot = FieldUse {
+                        relation: row.relation,
+                        field,
+                    };
+                    let root_key =
+                        client::session_key(policy.instance, row.relation, policy.partition);
+                    if fields.contains(&slot) && row == root_key {
+                        let ty = &plan.relations[&slot.relation].fields[&field].ty;
+                        if !crate::resolve::valid_principals(&value)
+                            || !client::valid_input(plan, ty, &value)
+                        {
+                            return decline(ReasonClass::Invalid);
+                        }
+                        let Ok(packed) = views::Field::pack(plan, ty, &value, labels.dictionary())
+                        else {
+                            return decline(ReasonClass::Invalid);
+                        };
+                        edits.insert(slot, packed);
+                    } else {
+                        let matched_hashes: BTreeSet<PlanHash> = child_mounts
+                            .iter()
+                            .filter_map(|&(owner, hash)| {
+                                (client::session_key(owner, row.relation, policy.partition) == row)
+                                    .then_some(hash)
+                            })
+                            .collect();
+                        if matched_hashes.len() != 1 {
+                            return decline(ReasonClass::Invalid);
+                        }
+                        let child_hash = *matched_hashes.iter().next().unwrap();
+                        let Some(child) = self
+                            .assets
+                            .entries
+                            .get(&child_hash)
+                            .map(|a| a.installed.verified().executable())
+                        else {
+                            return decline(ReasonClass::Invalid);
+                        };
+                        let Some(rel) = child.relations.get(&row.relation) else {
+                            return decline(ReasonClass::Invalid);
+                        };
+                        if rel.scope != Scope::PerSession {
+                            return decline(ReasonClass::Invalid);
+                        }
+                        let Some(ty) = rel.fields.get(&field).map(|f| &f.ty) else {
+                            return decline(ReasonClass::Invalid);
+                        };
+                        if !crate::resolve::valid_principals(&value)
+                            || !client::valid_input(child, ty, &value)
+                        {
+                            return decline(ReasonClass::Invalid);
+                        }
+                        let Ok(packed) = views::Field::pack(child, ty, &value, labels.dictionary())
+                        else {
+                            return decline(ReasonClass::Invalid);
+                        };
+                        child_edits.insert((row, field), packed);
+                    }
+                }
+                if edits.is_empty() && child_edits.is_empty() {
+                    return decline(ReasonClass::Invalid);
+                }
+                if !edits.is_empty() {
+                    self.session_edits.insert(request.ingress(), edits);
+                }
+                if !child_edits.is_empty() {
+                    self.child_session_edits
+                        .insert(request.ingress(), child_edits);
+                }
+            }
             return finish(Disposition::Committed {
                 positions: call::Positions {
                     space: head.space_position,
@@ -1126,6 +1600,13 @@ impl BrowserBindings {
         }
         if request.message.evidence.is_some() {
             return decline(ReasonClass::Evidence);
+        }
+        if request.rule.is_none()
+            && request.message.handler != EDIT
+            && let Some(root_hash) = self.child_event_root(request, verified.hash())
+        {
+            return self
+                .evaluate_projected_child(root_hash, verified, request, overlay, labels, worlds);
         }
         let rule = request.rule.map(|id| &plan.rules[&id]);
         let handler = match rule {
@@ -1755,18 +2236,74 @@ impl BrowserBindings {
         demand.parameters.clone_from(&request.parameters);
         demand.role_revision = self.publication.role_revision;
         let batch = read.sequencer.durable().batch;
-        let resumed = crate::directory::application::resumed_controls(
-            plan,
-            hash,
-            &policy,
-            &request.held_plan_hashes,
-            &request.session_values,
-            read.labels.dictionary(),
-        );
-        let resumed = resumed
-            .into_iter()
-            .map(|(field, value)| (field, (batch, value)));
-        demand.controls.extend(resumed);
+        if demand.project_children
+            && !request.session_values.is_empty()
+            && request.session_values.len() <= commonfabric_core_protocol::MAX_SESSION_VALUES
+            && request.held_plan_hashes.contains(&hash.0)
+        {
+            if let Some(inputs) = commonfabric_core_abi::Core::session_inputs(
+                &request.session_values,
+                &read.labels.dictionary().public(),
+                &Default::default(),
+            ) {
+                let fields = views::session_fields(plan, &policy, plan.views.keys().copied());
+                let mut root_resumed = BTreeMap::new();
+                let mut has_child_resumed = false;
+                let mut valid = true;
+                for ((row, field), value) in inputs {
+                    if !crate::resolve::valid_principals(&value) || client::refers_to_row(&value) {
+                        valid = false;
+                        break;
+                    }
+                    let slot = FieldUse {
+                        relation: row.relation,
+                        field,
+                    };
+                    let root_key =
+                        client::session_key(policy.instance, row.relation, policy.partition);
+                    if row == root_key {
+                        if !fields.contains(&slot) {
+                            valid = false;
+                            break;
+                        }
+                        let ty = &plan.relations[&slot.relation].fields[&field].ty;
+                        if !client::valid_input(plan, ty, &value) {
+                            valid = false;
+                            break;
+                        }
+                        let Ok(packed) =
+                            views::Field::pack(plan, ty, &value, read.labels.dictionary())
+                        else {
+                            valid = false;
+                            break;
+                        };
+                        root_resumed.insert(slot, (batch, packed));
+                    } else {
+                        has_child_resumed = true;
+                    }
+                }
+                if valid {
+                    demand.controls.extend(root_resumed);
+                    if has_child_resumed {
+                        demand.pending_resumed_children =
+                            Some((batch, request.session_values.clone()));
+                    }
+                }
+            }
+        } else {
+            let resumed = crate::directory::application::resumed_controls(
+                plan,
+                hash,
+                &policy,
+                &request.held_plan_hashes,
+                &request.session_values,
+                read.labels.dictionary(),
+            );
+            let resumed = resumed
+                .into_iter()
+                .map(|(field, value)| (field, (batch, value)));
+            demand.controls.extend(resumed);
+        }
         if let Some(peer) = self.peers.get(&actor.id) {
             for other in peer
                 .demand
@@ -1775,6 +2312,10 @@ impl BrowserBindings {
             {
                 // A sibling subscription can hold a newer value.
                 demand.controls.extend(other.controls.clone());
+                demand.child_controls.extend(other.child_controls.clone());
+                demand
+                    .child_mounts
+                    .extend(other.child_mounts.iter().copied());
                 if other.subscription.plan == demand.subscription.plan {
                     demand.waiting.clone_from(&other.waiting);
                 }
@@ -2660,7 +3201,7 @@ impl Bindings for BrowserBindings {
             self.installations
                 .get(&event.target.instance)
                 .is_some_and(|s| s.lineage == lineage)
-        })
+        }) || self.child_event_root(event, hash).is_some()
     }
 
     fn designate(
@@ -2885,6 +3426,35 @@ impl Bindings for BrowserBindings {
             if !self.current_event(event, hash) {
                 continue;
             }
+            if let Some(root_hash) = self.child_event_root(event, hash) {
+                self.promote_instances(image, store, event.target.instance)?;
+                let root_plan = self.assets.entries[&root_hash]
+                    .installed
+                    .verified()
+                    .executable();
+                let mut required = self
+                    .installations
+                    .get(&event.target.instance)
+                    .map(|s| {
+                        s.inputs
+                            .values()
+                            .map(|b| b.relation)
+                            .collect::<BTreeSet<_>>()
+                    })
+                    .unwrap_or_default();
+                for view in root_plan.views.values() {
+                    required.extend(demand::collections(root_plan, view.inputs.iter().cloned()));
+                }
+                demand::include_targets(root_plan, &mut required);
+                world::promote(
+                    &self.publication.dependencies,
+                    image,
+                    store,
+                    root_plan,
+                    required,
+                )?;
+                continue;
+            }
             let verified = self
                 .assets
                 .installed_plan(hash)
@@ -3039,6 +3609,9 @@ impl Bindings for BrowserBindings {
         else {
             return Ok(invalid);
         };
+        if self.child_event_root(request, hash).is_some() {
+            return Ok(None);
+        }
         if relations.is_empty() && message.owning_row.is_none() {
             return Ok(None);
         }
@@ -3390,6 +3963,7 @@ impl BrowserBindings {
             id
         });
         let mut session_edits = std::mem::take(&mut self.session_edits);
+        let mut child_session_edits = std::mem::take(&mut self.child_session_edits);
         let mut session_results = std::mem::take(&mut self.session_results);
         let mut replies = BTreeMap::<SessionId, Vec<client::Settlement>>::new();
         let mut submitted = events.iter();
@@ -3437,6 +4011,15 @@ impl BrowserBindings {
                             .filter(|d| d.subscription.instance == request.target.instance)
                         {
                             demand.commit_controls(report.durable.batch, &edits, None);
+                        }
+                    }
+                    if let Some(edits) = child_session_edits.remove(&ingress) {
+                        for demand in peer
+                            .demand
+                            .values_mut()
+                            .filter(|d| d.subscription.instance == request.target.instance)
+                        {
+                            demand.commit_child_controls(report.durable.batch, &edits);
                         }
                     }
                     let plan = self.assets.entries[&version].installed.verified();
