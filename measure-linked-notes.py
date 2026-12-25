@@ -9,7 +9,7 @@ time that another write in the same space waited meanwhile. A CASE is a number
 of notes that all link to each other, or `ring` for 50 notes of which each links
 to three others, and these back. The case `spaces` prints a second table: how
 long a read in an idle space waits while titles are read in other spaces, by the
-number of those spaces and of the server's workers.
+number of those spaces, of the requests in each, and of the server's workers.
 """
 
 import json
@@ -180,8 +180,8 @@ def measure(server, case):
     return [*map(shown, save), *map(shown, beside(lambda: server.title(notes[0]), write))]
 
 
-def spaces(server, count):
-    """Reads a title among eight linked notes in each of `count` spaces at once."""
+def spaces(server, count, requests):
+    """Reads a title among eight linked notes in `count` spaces at once, `requests` times in each."""
     slow = []
     for _ in range(count):
         notes = [server.note(n) for n in range(8)]
@@ -195,10 +195,10 @@ def spaces(server, count):
     def together():
         times = []
         run = lambda note: times.append(timed(lambda: server.title(note)))
-        threads = [threading.Thread(target=run, args=[note]) for note in slow]
+        threads = [threading.Thread(target=run, args=[note]) for note in slow * requests]
         [thread.start() for thread in threads]
         [thread.join() for thread in threads]
-        if None in times or len(times) < count:
+        if None in times or len(times) < count * requests:
             raise Late
 
     return map(shown, beside(together, lambda: server.title(idle)))
@@ -225,15 +225,15 @@ def main():
             print("|", " | ".join([name, build, *cells]), "|", flush=True)
     if "spaces" not in cases:
         return
-    print("\n| Workers | Slow spaces | Build | The slow reads | A read in an idle space |")
-    print("| --- | --- | --- | --- | --- |", flush=True)
-    for workers, count in [(2, 0), (2, 1), (2, 2), (1, 1)]:
+    print("\n| Workers | Slow spaces | Requests in each | Build | The slow reads | A read in an idle space |")
+    print("| --- | --- | --- | --- | --- | --- |", flush=True)
+    for workers, count, requests in [(2, 0, 1), (2, 1, 1), (2, 2, 1), (2, 2, 3), (1, 1, 1)]:
         for build, binary in binaries:
-            folder = base / f"spaces-{workers}-{count}-{build}"
+            folder = base / f"spaces-{workers}-{count}-{requests}-{build}"
             server = Server(binary, folder, CF_DIRECTORY_WORKERS=str(workers))
             try:
-                cells = spaces(server, count)
-                print("|", " | ".join([str(workers), str(count), build, *cells]), "|", flush=True)
+                cells = [workers, count, requests, build, *spaces(server, count, requests)]
+                print("|", " | ".join(map(str, cells)), "|", flush=True)
             finally:
                 server.stop()
 
