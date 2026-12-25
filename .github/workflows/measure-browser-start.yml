@@ -20,15 +20,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
-      fail-fast: true
+      fail-fast: false
       # The organization's runners are shared with every pull request.
       max-parallel: 6
       matrix:
-        round: [1, 2, 3]
-        chrome: [cold, started before]
+        round: [1, 2, 3, 4, 5, 6]
+        chrome: [cold]
         tree:
-          - { name: main, commit: 68eb0c560bd3405ff07c054f5fc82144cd30130d }
-          - { name: "#11155", commit: addc0b5e222853b2c1fa949aa87aaf1e74d47394 }
+          - { name: repaired, commit: 7bac219e85fa0af97d142c7c80095177e231518f }
     steps:
       - name: 📥 Check out the commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -67,7 +66,7 @@ jobs:
       # printed the sample. The later runs are for comparison.
       - name: ⏱️ Measure three starts
         run: |
-          for run in 1 2 3; do
+          for run in 1; do
             echo "RUN $run"
             deno run -A --unstable-lazy-dynamic-imports runtime/client/integration/once.ts 2>&1 | tee "$RUNNER_TEMP/run-$run" || true
             grep -q '"startMs"' "$RUNNER_TEMP/run-$run"

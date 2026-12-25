@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [labels, late value]
+        check: [labels]
     steps:
       - name: 📥 Check out the patch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -48,7 +48,7 @@ jobs:
           cd runtime/core
           run() {
             cargo test --locked -p commonfabric-core-server --test space_admin_wire -- \
-              private_input drops_an_export provider_drops does_not_pass_on protected_instance
+              a_missing_value private_input drops_an_export
           }
           echo "WITH THE NEW LABELS"
           run

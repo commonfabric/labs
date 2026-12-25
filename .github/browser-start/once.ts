@@ -1,4 +1,6 @@
-/** Measures the start of the Lunch Poll page once, as its test does. */
+/** Measures the start of both pages once, as their tests do. */
 import { measure } from "./screen.ts";
 
-await measure("Lunch Poll", false);
+for (const page of ["Lunch Poll", "Topics"] as const) {
+  await measure(page, false).catch(console.error);
+}

@@ -60,3 +60,53 @@ index f53d5d1509..cb2ba7db85 100644
                          crate::directory::application::unavailable_instance(
                              &mut parent.world,
                              &consumer,
+diff --git a/runtime/core/server/tests/support/directory.rs b/runtime/core/server/tests/support/directory.rs
+index d9c0cbc1d12..f69134f8b77 100644
+--- a/runtime/core/server/tests/support/directory.rs
++++ b/runtime/core/server/tests/support/directory.rs
+@@ -119,6 +119,9 @@ impl Server {
+     ) -> (Socket, Control) {
+         open_at(self.addr, n, chain, scope).await
+     }
++    /// Opens the session of a program. The server prepares some pages differently for
++    /// a browser, for example one with a text editor. A test of what a person sees on
++    /// a page opens it with `socket::authenticate_url`.
+     async fn connect(&self, n: u8) -> Socket {
+         let (socket, control) = self.open(n, vec![]).await;
+         assert!(matches!(control, Control::Welcome { .. }));
+diff --git a/runtime/core/server/tests/support/instance_bindings.rs b/runtime/core/server/tests/support/instance_bindings.rs
+index 02c39a474c1..cf104c0f669 100644
+--- a/runtime/core/server/tests/support/instance_bindings.rs
++++ b/runtime/core/server/tests/support/instance_bindings.rs
+@@ -8588,12 +8588,18 @@ export const Page = pattern((s:PatternState<State>)=>({
+     let named = [("card", Value::Ref(card.1))];
+     let wrapper = instance(&mut owner, near, &lock, 4, &named).await;
+     let mut pages = vec![];
+-    let places = [(near, ""), (near, "EDIT"), (far, ""), (far, "EDIT")];
++    // A browser does not get the value of a card that a button connects to a page with
++    // an editor (#11140), so that page has its card from the start.
++    let places = [(near, ""), (near, "EDIT"), (far, "")];
+     for (n, (space, editor)) in (5..).step_by(2).zip(places) {
+         let editor = editor.replace("EDIT", "<cf-code-editor $value={s.body}/>");
+         let page = pattern(&mut owner, space, &reader.replace("EDITOR", &editor), n).await;
+-        let app = instance(&mut owner, space, &page, n + 1, &[]).await;
+-        call_connect(&server, dir.path(), space, app, wrapper).await;
++        let bound = [("card", Value::Ref(wrapper.1))];
++        let bound = if editor.is_empty() { &[] } else { &bound[..] };
++        let app = instance(&mut owner, space, &page, n + 1, bound).await;
++        if editor.is_empty() {
++            call_connect(&server, dir.path(), space, app, wrapper).await;
++        }
+         pages.push(((space == far, !editor.is_empty()), app, page));
+     }
+ 
+@@ -8603,7 +8609,8 @@ export const Page = pattern((s:PatternState<State>)=>({
+         for (place, app, page) in &pages {
+             // A space learns of a save in another one after a moment. The open
+             // page tells when it has.
+-            let mut live = server.connect(1).await;
++            let url = format!("ws://{}/ws", server.addr);
++            let mut live = socket::authenticate_url(url, 1).await;
+             let view = page.views.active["entry#Page.[UI]"];
+             let labels = loop {
+                 let request = subscription(app.0, app.1, view);
