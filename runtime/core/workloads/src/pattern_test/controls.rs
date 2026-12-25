@@ -724,6 +724,12 @@ impl Runner<'_> {
                 visible()
             ));
         }
+        if matches!(action, Activation::Press(Some(_))) && tag.contains('-') {
+            return Err(format!(
+                "`at` needs a native element, and {} {name:?} is a `{tag}`, which sends no place",
+                target.role
+            ));
+        }
         if let Some(contract) = review {
             let root = &projection[&(plan.views[&view].query, 0)].rows[0];
             let declared = events.get(&Text::from("click")).and_then(|event| {
