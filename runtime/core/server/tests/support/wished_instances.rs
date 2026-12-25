@@ -756,7 +756,7 @@ async fn a_page_outside_a_home_shows_the_cards_that_its_viewer_may_see() {
         ];
         for spaces in [&[1][..], &[1, number]] {
             for bounded in [false, true] {
-                let grant = observations::read_grant_for(spaces, bounded);
+                let grant = observations::read_grant_to(2, spaces, bounded);
                 texts.push(cards.look(&page, 2, Some(&grant)).await);
             }
         }

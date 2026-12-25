@@ -548,6 +548,7 @@ impl Subscription {
                     &windows,
                     Some(super::Capture::Window),
                     peer.limit(live).as_ref(),
+                    true,
                 )?;
                 if scan.is_some() {
                     projection.search = scan.take();

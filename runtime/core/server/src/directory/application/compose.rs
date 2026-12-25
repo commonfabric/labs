@@ -1671,6 +1671,8 @@ pub(crate) struct Trail {
     above: usize,
     /// Whether it came here from another space.
     crossed: bool,
+    /// What the instances of this space have read of its root.
+    pub(super) root: root::Readings,
     used: std::rc::Rc<Used>,
 }
 
@@ -1692,6 +1694,7 @@ impl Trail {
             levels: vec![],
             above: 0,
             crossed: false,
+            root: Default::default(),
             used: Default::default(),
         }
     }
@@ -1702,6 +1705,7 @@ impl Trail {
             levels: vec![],
             above: self.total(),
             crossed: false,
+            root: self.root.clone(),
             used: self.used.clone(),
         }
     }
@@ -1728,6 +1732,7 @@ impl Trail {
             levels: vec![instance],
             above: self.above + self.depth(),
             crossed: false,
+            root: self.root.clone(),
             used: self.used.clone(),
         }
     }
@@ -1790,6 +1795,7 @@ impl Trail {
         self.fits().then(|| Self {
             levels: vec![instance],
             crossed: true,
+            root: Default::default(),
             ..self.apart()
         })
     }
@@ -1853,9 +1859,9 @@ impl Execution<'_> {
             None,
             limit,
         )?;
-        let composed = self
-            .live?
-            .compose_handles(peer, installed, skip, &mut current, trail);
+        let live = self.live?;
+        live.attach_exports(peer, installed, None, &mut current, &trail.root, limit);
+        let composed = live.compose_handles(peer, installed, skip, &mut current, trail);
         if composed.is_none() {
             *labels = current.labels;
             return None;
@@ -2132,6 +2138,8 @@ impl Live {
         remote.absence(&directory, &target, &busy)
     }
 
+    /// Reads what `current` takes from the root of the space and from the
+    /// instances it refers to.
     pub(super) fn compose_projection(
         &self,
         peer: &Peer,
@@ -2140,6 +2148,15 @@ impl Live {
         mut current: Projection,
         trail: &Trail,
     ) -> Option<Projection> {
+        let limit = peer.limit(self);
+        self.attach_exports(
+            peer,
+            installed,
+            None,
+            &mut current,
+            &trail.root,
+            limit.as_ref(),
+        );
         self.compose_handles(peer, installed, skip, &mut current, trail)?;
         Some(current)
     }
@@ -2147,7 +2164,7 @@ impl Live {
     /// Reads the values that `current` takes from the instances it refers to.
     /// An instance that has no projection is unavailable to it (VIEW-80). So is
     /// the reference that closes a cycle (XSPACE-59).
-    fn compose_handles(
+    pub(super) fn compose_handles(
         &self,
         peer: &Peer,
         installed: &InstancePlan,
@@ -2706,7 +2723,7 @@ pub(super) struct Effects {
     /// Only the durable request binding may name this private response row.
     pub progress: Option<(RelationKey, commonfabric_core_store::binding::Row)>,
     pub issue_result: Option<(
-        commonfabric_core_store::schema::Value,
+        Option<commonfabric_core_store::schema::Value>,
         commonfabric_core_kernel::FactoredLabel,
     )>,
     pub issue_failure: Option<commonfabric_core_store::schema::outcome::ReasonClass>,
@@ -3758,7 +3775,10 @@ enum Check {
     Diamond,
     Triangle,
     Between,
-    Home,
+    /// Presses `verb` while another request uses the person's home.
+    Home {
+        verb: &'static str,
+    },
     /// A press while the space of the title is in use, or one that makes a rule
     /// of the page run.
     Press {
@@ -3809,7 +3829,14 @@ async fn a_rule_does_not_separate_what_a_press_left_in_the_tab_from_its_outcome(
 #[tokio::test]
 async fn a_home_in_use_defers_the_page_and_its_events() -> HostResult<()> {
     let page = include_str!("../../../tests/fixtures/home-title.tsx");
-    foreign_windows(page, Check::Home).await
+    foreign_windows(page, Check::Home { verb: "add" }).await
+}
+
+// The wish has no value while the home is in use. This does not refuse the event.
+#[tokio::test]
+async fn a_home_in_use_defers_an_event_that_requires_its_value() -> HostResult<()> {
+    let page = include_str!("../../../tests/fixtures/home-title.tsx");
+    foreign_windows(page, Check::Home { verb: "sign" }).await
 }
 
 #[tokio::test]
@@ -3997,7 +4024,7 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
     let mut client = connect(1, "journal").await?;
     let intersecting = matches!(check, Check::Intersecting);
     let mut note = install_with_bindings(&mut client, 10, provider, intersecting).await?;
-    if matches!(check, Check::Home) {
+    if let Check::Home { verb } = check {
         let desc = client.describe_labeled(&note).await?;
         let Some(Entity::Row(id)) = note.entity() else {
             panic!()
@@ -4019,12 +4046,19 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
             positions: None,
             include_changes: false,
             session_values: vec![],
+        };
+        let sized = SubscribeMessage {
+            sub_id: 2,
+            view: export("size"),
+            ..subscribe.clone()
         }
         .encode_read(&ReadOptions::default())
         .unwrap();
-        let press = |nonce| {
-            ClientMessage::Event(event(consumer, *id, export("add"), desc.plan_hash, nonce))
+        let subscribe = subscribe.encode_read(&ReadOptions::default()).unwrap();
+        let call = |verb, nonce| {
+            ClientMessage::Event(event(consumer, *id, export(verb), desc.plan_hash, nonce))
         };
+        let press = |nonce| call(verb, nonce);
         let batch = || shared.heads.get(consumer).unwrap().root.positions().batch;
         let before = batch();
         let mut socket = socket::open_kind(format!("{endpoint}/ws"), 1, ClientKind::Row)
@@ -4088,6 +4122,24 @@ export const Home=pattern((s:PatternState<{title:Default<string,"Ada">}>)=>({tit
             );
             assert_eq!(batch(), before + commits);
         }
+
+        // The home's title is no number. The log names that wish once for an
+        // event and a page, and not again for the next event (VIEW-79).
+        let known = || shared.homes.misfits.lock().unwrap().clone();
+        shared.homes.misfits.lock().unwrap().clear();
+        let refused = settle(&mut socket, &call("measure", 35)).await;
+        assert!(
+            matches!(refused.outcomes[0].kind, Outcome::Refused { .. }),
+            "{refused:?}"
+        );
+        let found = known();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found.first().unwrap().plan, desc.plan_hash);
+        shared.homes.misfits.lock().unwrap().clear();
+        assert_eq!(titles(exchange(&mut socket, sized).await), ["Unknown"]);
+        assert_eq!(known(), found);
+        settle(&mut socket, &call("measure", 36)).await;
+        assert_eq!(known(), found);
         stop.cancel();
         server.await??;
         return Ok(());

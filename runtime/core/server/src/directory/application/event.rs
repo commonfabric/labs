@@ -1372,15 +1372,15 @@ impl Live {
                         );
                         // A branch holds no row of a relation that declares
                         // authorship or writers. The check precedes any write.
-                        // This server may not decode the plan that declares
-                        // the rows (LIFE-98).
+                        // The server may not know the declarations of a row
+                        // (LIFE-100).
                         let refused = match &committed {
                             Err(AdminError::History(HistoryError::PolicyUnavailable(_))) => {
                                 Some(ReasonClass::Policy)
                             }
-                            Err(AdminError::History(HistoryError::Undecoded(_))) => {
-                                Some(ReasonClass::Unavailable)
-                            }
+                            Err(AdminError::History(
+                                HistoryError::Undecoded(_) | HistoryError::AmbiguousPlan(_),
+                            )) => Some(ReasonClass::Unavailable),
                             _ => None,
                         };
                         if let Some(class) = refused {
@@ -2499,7 +2499,7 @@ impl Execution<'_> {
                     .flat_map(super::cursor::Named::window_relations)
                     .collect();
                 live.projection_of(
-                    peer, instance, installed, share, named, &windows, None, None,
+                    peer, instance, installed, share, named, &windows, None, None, false,
                 )
             }
             None => {
@@ -2585,16 +2585,12 @@ impl Execution<'_> {
                 .bind(&mut world, &mut labels)
                 .ok_or(ReasonClass::Policy)?;
         }
-        if let Some(peer) = peer {
-            let changed = prefix.is_some_and(|rows| !rows.is_empty());
-            self.attach_root(
-                peer,
-                (instance, installed),
-                handler,
-                changed,
-                &mut world,
-                &mut labels,
-            )?;
+        // No read finds the rows that earlier events of this batch wrote.
+        let written = prefix
+            .is_some_and(|rows| !rows.is_empty())
+            .then_some(instance);
+        if let (Some(live), Some(peer)) = (self.live, peer) {
+            live.attach_root(peer, installed, handler, written, &mut world, &mut labels)?;
         }
         let binding = |id: EffectId| {
             registry
@@ -3210,11 +3206,21 @@ impl Execution<'_> {
         let mut args = vec![argument];
         for &input in definition.state.values() {
             let value = match home_inputs.get(&input) {
-                Some(value) => value.clone(),
-                None => evaluator
-                    .input(input, &mut labels)
-                    .map_err(|error| self.application.unread(&world, error.into()))?,
+                Some(value) => Ok(value.clone()),
+                None => evaluator.input(input, &mut labels),
             };
+            let missing = match &value {
+                Ok(value) => matches!(*value.value, Value::Reason(_)),
+                Err(_) => true,
+            };
+            // A withheld read declines the event below, whatever it held.
+            if missing
+                && world.withheld.read().is_none()
+                && let Some(refusal) = evaluator.wish_refusal(input)
+            {
+                return declined(refusal);
+            }
+            let value = value.map_err(|error| self.application.unread(&world, error.into()))?;
             let place = world.inputs.get(&input);
             let supplied = place.is_some_and(|place| values.contains_key(place));
             given.add(plan, input, &value, place, supplied);
@@ -3426,9 +3432,23 @@ impl Execution<'_> {
             let provider =
                 super::compose::Program::load(live, forwarded).ok_or(ReasonClass::Invalid)?;
             let destination = provider.declaration();
+            let principal = peer.session.principal;
             let mut recipient = live
                 .execution()
-                .composed(peer, forwarded, false, &mut labels, &Trail::new(id), None)
+                .project_with(
+                    principal,
+                    Some(peer),
+                    id,
+                    forwarded,
+                    false,
+                    &mut labels,
+                    None,
+                    None,
+                )
+                .ok_or(ReasonClass::Policy)?;
+            let trail = Trail::new(id);
+            live.attach_exports(peer, forwarded, written, &mut recipient, &trail.root, None);
+            live.compose_handles(peer, forwarded, false, &mut recipient, &trail)
                 .ok_or(ReasonClass::Policy)?;
             let mut frame = recipient.frame(forwarded.hash).ok_or(ReasonClass::Policy)?;
             if peer.detached {
