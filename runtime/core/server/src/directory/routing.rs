@@ -12586,7 +12586,6 @@ export const Page = pattern((s: PatternState<PageState>) => ({
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_lease, mut peer, mut output) = connect(&host);
         Arc::get_mut(&mut peer).unwrap().engine = true;
-        use commonfabric_core_protocol::presence::{Channel, Owner};
         connect_presence(&peer);
         let root = tempfile::tempdir()?;
         let directory = super::super::Directory::open(
