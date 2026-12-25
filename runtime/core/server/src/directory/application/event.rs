@@ -731,7 +731,7 @@ impl Live {
             if withheld.is_some_and(|id| self.withheld(peer, id, branch).is_some()) {
                 return self.settled(peer, message, rejected(ReasonClass::Unavailable));
             }
-            return Ok((self, Some(rejected(ReasonClass::NotFound)), None));
+            return Ok((self, Some({ eprintln!("NF {}:{}", file!(), line!()); rejected(ReasonClass::NotFound) }), None));
         };
         self.invoke_application(peer, message, settings, registry, branch, target, false)
     }
@@ -820,7 +820,7 @@ impl Live {
         });
         if crate::exec_core::is_refresh(message) && ui.is_some() {
             let Some(controls) = controls else {
-                return Ok((self, Some(rejected(ReasonClass::NotFound)), None));
+                return Ok((self, Some({ eprintln!("NF {}:{}", file!(), line!()); rejected(ReasonClass::NotFound) }), None));
             };
             let Some((edits, position)) =
                 self.refresh_controls(peer, message, instance, &installed, branch)
@@ -1844,7 +1844,7 @@ impl Live {
             .ok_or(ReasonClass::Invalid)?;
         let mut edges = Default::default();
         let mut external = BTreeMap::new();
-        let ty = p.plan.handlers.get(&handler).ok_or(ReasonClass::NotFound)?;
+        let ty = p.plan.handlers.get(&handler).ok_or_else(|| { eprintln!("NF {}:{}", file!(), line!()); ReasonClass::NotFound })?;
         super::inputs::instance_arguments(
             &p.plan,
             ty.argument_row_type,
@@ -2193,11 +2193,11 @@ impl ExecSpaceCore {
         let instance = message.instance.as_slice().try_into()?;
         let Some(installed) = live.instance_plan(peer, instance, None) else {
             if live.withheld(peer, instance, None).is_none() {
-                return Ok((live, Some(rejected(ReasonClass::NotFound)), None));
+                return Ok((live, Some({ eprintln!("NF {}:{}", file!(), line!()); rejected(ReasonClass::NotFound) }), None));
             }
             return live.settled(peer, message, rejected(ReasonClass::Unavailable));
         };
-        let mut refusal = rejected(ReasonClass::NotFound);
+        let mut refusal = { eprintln!("NF {}:{}", file!(), line!()); rejected(ReasonClass::NotFound) };
         let target = match invocation {
             Invocation::Action => {
                 // A stale click on an active mount needs a new view before
@@ -2447,7 +2447,7 @@ impl Execution<'_> {
             Input::Verb(peer, m, required, _) => {
                 let definition = verified
                     .session_handler(handler)
-                    .ok_or(ReasonClass::NotFound)?;
+                    .ok_or_else(|| { eprintln!("NF {}:{}", file!(), line!()); ReasonClass::NotFound })?;
                 if m.plan.is_some_and(|hash| hash != installed.hash.0) {
                     return declined(Disposition::PlanChanged);
                 }
@@ -2455,17 +2455,17 @@ impl Execution<'_> {
             }
             Input::Issue(peer, _, _, _, _) => (
                 peer,
-                plan.handlers.get(&handler).ok_or(ReasonClass::NotFound)?,
+                plan.handlers.get(&handler).ok_or_else(|| { eprintln!("NF {}:{}", file!(), line!()); ReasonClass::NotFound })?,
                 verb_role(plan, handler).max(Role::Writer),
             ),
             Input::Response(_) | Input::Member(..) | Input::Demand(..) | Input::Notice(..) => (
                 None,
-                plan.handlers.get(&handler).ok_or(ReasonClass::NotFound)?,
+                plan.handlers.get(&handler).ok_or_else(|| { eprintln!("NF {}:{}", file!(), line!()); ReasonClass::NotFound })?,
                 verb_role(plan, handler).max(Role::Writer),
             ),
             Input::Call(call) => (
                 call.session.or(unlimited.as_deref()),
-                plan.handlers.get(&handler).ok_or(ReasonClass::NotFound)?,
+                plan.handlers.get(&handler).ok_or_else(|| { eprintln!("NF {}:{}", file!(), line!()); ReasonClass::NotFound })?,
                 verb_role(plan, handler),
             ),
         };
@@ -2532,7 +2532,7 @@ impl Execution<'_> {
                 self.project_with(actor, peer, instance, installed, false, labels, named)
             }
         }
-        .ok_or(ReasonClass::NotFound)?;
+        .ok_or_else(|| { eprintln!("NF {}:{}", file!(), line!()); ReasonClass::NotFound })?;
         if let Some(rows) = prefix {
             if !projection.seeks.is_empty()
                 || !projection.borrowed.is_empty()
@@ -2827,7 +2827,7 @@ impl Execution<'_> {
                 let live = self
                     .live
                     .filter(|_| installed.branch.is_none())
-                    .ok_or(ReasonClass::NotFound)?;
+                    .ok_or_else(|| { eprintln!("NF {}:{}", file!(), line!()); ReasonClass::NotFound })?;
                 let mut host = crate::exec_core::composition::Frame::directory(
                     installed.hash,
                     commonfabric_core_ir::identity::Id::from_bytes(instance),
@@ -2870,7 +2870,7 @@ impl Execution<'_> {
                             // An event can name the instance that it is sent to.
                             &Trail::outside(),
                         )
-                        .ok_or(ReasonClass::NotFound)
+                        .ok_or_else(|| { eprintln!("NF {}:{}", file!(), line!()); ReasonClass::NotFound })
                         .and_then(|projected| projected.map_err(|_| ReasonClass::Invalid));
                     if let Err(class) = projected {
                         // Only a handler that reads what a lookup found needs it
@@ -3063,7 +3063,7 @@ impl Execution<'_> {
                     .as_deref()
                     .is_some_and(|id| !evaluator.may_name_owner(id, &mut labels))
             {
-                return Err(ReasonClass::NotFound);
+                return { eprintln!("NF {}:{}", file!(), line!()); Err(ReasonClass::NotFound) };
             }
             let supplied = labels
                 .intern(logged_label(1)?)
@@ -3164,7 +3164,7 @@ impl Execution<'_> {
                     .rows
                     .into_iter()
                     .find(|row| row.id == key)
-                    .ok_or(ReasonClass::NotFound)?
+                    .ok_or_else(|| { eprintln!("NF {}:{}", file!(), line!()); ReasonClass::NotFound })?
                     .record
             }
             Input::Demand(reader, activation) => {
@@ -3479,7 +3479,7 @@ impl Execution<'_> {
                 refused.0.commit_decision.record_observation(observation);
                 return Ok(refused);
             }
-            let (id, owner) = passed.owner.ok_or(ReasonClass::NotFound)?;
+            let (id, owner) = passed.owner.ok_or_else(|| { eprintln!("NF {}:{}", file!(), line!()); ReasonClass::NotFound })?;
             let forwarded = forwarded.insert(owner);
             let mut routed = entry.clone();
             let Change::SendMember(member, ..) = &mut routed.change else {
@@ -3523,7 +3523,7 @@ impl Execution<'_> {
                 .ok_or(ReasonClass::Policy)?;
             let verb = forwarded.plan.handlers[&receiver.export.handler]
                 .exported_verb
-                .ok_or(ReasonClass::NotFound)?;
+                .ok_or_else(|| { eprintln!("NF {}:{}", file!(), line!()); ReasonClass::NotFound })?;
             let (_, role) =
                 verb_access(peer, verb.0, &forwarded.plan, self.core).ok_or(ReasonClass::Policy)?;
             if peer.access(live).is_none_or(|r| r < role)
@@ -4015,7 +4015,7 @@ impl Execution<'_> {
                 (r.owner != owner && !(configured && def.scope == Scope::PerSpace))
                     || r.partition != partition
             }) {
-                return Err(ReasonClass::NotFound);
+                return { eprintln!("NF {}:{}", file!(), line!()); Err(ReasonClass::NotFound) };
             }
             let Some(row) = world.rows.get(&k) else {
                 if previous.is_some() {
@@ -5594,7 +5594,7 @@ impl super::Worker {
             }
             installed.ui = Some(
                 Ui::load(store, &installed.plan, installed.hash, instance)
-                    .ok_or(ReasonClass::NotFound)?,
+                    .ok_or_else(|| { eprintln!("NF {}:{}", file!(), line!()); ReasonClass::NotFound })?,
             );
             (handler, Role::Owner)
         } else {

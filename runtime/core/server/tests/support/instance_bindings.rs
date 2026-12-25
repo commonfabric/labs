@@ -9256,6 +9256,7 @@ export const Page = pattern((s:PatternState<State>)=>({
         // place, so the whole write is refused.
         for (n, verb) in (20..).zip(public) {
             let answer = send(&mut owner, app, verb, n, named(note.1)).await;
+            eprintln!("ANSWER {verb} {answer:?}");
             if answer != protected.then_some(ReasonClass::Policy) {
                 wrong.push((verb, 1, answer));
             }

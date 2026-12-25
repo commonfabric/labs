@@ -1528,39 +1528,39 @@ impl Live {
             Some((live, address)) => (live, address.instance, Some(address)),
             None => (self, handle, None),
         };
-        let role = peer.direct_read(live)?;
+        let role = peer.direct_read(live).or_else(|| { eprintln!("NF compose {}", line!()); None })?;
         if !role.can_read() {
             if external.is_some() && peer.verified.live(now()).is_ok() {
                 host.world
                     .project_sender(handle, &did(&peer.session.principal.0), labels)
-                    .ok()?;
+                    .ok().or_else(|| { eprintln!("NF compose {}", line!()); None })?;
             }
-            return None;
+eprintln!("NF compose none {}", line!()); return None;
         }
         // SPACE-10 is implicit only inside the source. Guard availability
         // before checking the instance, including absent optional exports.
         let mut audience = if external.is_some() {
             let readers = super::super::views::members_label(live);
             if readers.confidentiality.iter().any(Vec::is_empty) {
-                return None;
+eprintln!("NF compose none {}", line!()); return None;
             }
-            let audience = labels.intern(readers).ok()?;
+            let audience = labels.intern(readers).ok().or_else(|| { eprintln!("NF compose {}", line!()); None })?;
             *known = audience.clone();
             audience
         } else {
             labels.public()
         };
-        let target = live.instance_plan(peer, *id.as_bytes(), None)?;
+        let target = live.instance_plan(peer, *id.as_bytes(), None).or_else(|| { eprintln!("NF compose {}", line!()); None })?;
         // The handle may not tell of a protected instance. The label of its
         // existence is this space's, and another space does not take it over.
         if target.existence != Default::default() {
             if external.is_some() {
-                return None;
+eprintln!("NF compose none {}", line!()); return None;
             }
-            audience = labels.intern(target.existence.clone()).ok()?;
+            audience = labels.intern(target.existence.clone()).ok().or_else(|| { eprintln!("NF compose {}", line!()); None })?;
             *known = audience.clone();
         }
-        let provider = Program::load(live, &target)?;
+        let provider = Program::load(live, &target).or_else(|| { eprintln!("NF compose {}", line!()); None })?;
         let pd = provider.declaration();
         if target.plan.interface.delegate.is_none() && !reader.accepts_slot(interface, &pd.plan) {
             return Some(Err(Unfit::new(reader, &pd.plan).into()));
@@ -1600,7 +1600,7 @@ impl Live {
                 true,
                 &mut LabelDictionary::new(),
                 None,
-            )?;
+            ).or_else(|| { eprintln!("NF compose {}", line!()); None })?;
             // Isolate this composition's reads from the provider's own events.
             let previous = live.application.observed.take();
             let cuts = live.application.cuts.take();
@@ -1620,9 +1620,9 @@ impl Live {
             self.application.rise(exports.height);
             exports.sources = live.application.observed.replace(previous);
             if self.blocked_by(address.space, &attempt) {
-                return None;
+eprintln!("NF compose none {}", line!()); return None;
             }
-            exports.record_sources(&self.application, address.space)?;
+            exports.record_sources(&self.application, address.space).or_else(|| { eprintln!("NF compose {}", line!()); None })?;
             let Some(projection) = projection else {
                 return Some(Err("Provider composition failed".into()));
             };
@@ -1632,7 +1632,7 @@ impl Live {
             live.execution()
                 .composed(peer, &target, true, labels, &trail)?
         };
-        let frame = nested.frame(target.hash)?;
+        let frame = nested.frame(target.hash).or_else(|| { eprintln!("NF compose {}", line!()); None })?;
         let members = if external.is_some() && reader.reads_space_members() {
             Some(
                 commonfabric_core_exec::runtime::MemberSnapshot::project(
@@ -1673,7 +1673,7 @@ impl Live {
                 &host.session,
                 labels,
                 &trail,
-            )?;
+            ).or_else(|| { eprintln!("NF compose {}", line!()); None })?;
             match result {
                 Ok(expiry) => nested.provider_expiry.include(expiry),
                 Err(error) => return Some(Err(error)),
@@ -1708,9 +1708,9 @@ impl Live {
                 .sources
                 .extend(live.application.observed.replace(previous));
             if self.blocked_by(live.core.space_id(), &attempt) {
-                return None;
+eprintln!("NF compose none {}", line!()); return None;
             }
-            exports.record_sources(&self.application, live.core.space_id())?;
+            exports.record_sources(&self.application, live.core.space_id()).or_else(|| { eprintln!("NF compose {}", line!()); None })?;
             match result? {
                 Ok(expiry) => nested.provider_expiry.include(expiry),
                 Err(error) => return Some(Err(error)),
@@ -1734,7 +1734,7 @@ impl Live {
                         name,
                         shape,
                         &mut counters,
-                    )?;
+                    ).or_else(|| { eprintln!("NF compose {}", line!()); None })?;
                     let export = match transfer_export(export, &nested.labels, labels, &audience)? {
                         Ok(export) => export,
                         // The cache holds values. It has no reason labels.
@@ -1776,9 +1776,9 @@ impl Live {
             && head.root.positions().space_position == nested.positions.space
         {
             let rows = nested.provider_rows.take().unwrap_or_default();
-            let classes = nested.portable_classes(&rows)?;
+            let classes = nested.portable_classes(&rows).or_else(|| { eprintln!("NF compose {}", line!()); None })?;
             let entries = if reader.reads_space_members() {
-                let mut current = live.core.store().members().snapshot()?;
+                let mut current = live.core.store().members().snapshot().or_else(|| { eprintln!("NF compose {}", line!()); None })?;
                 current.sort_unstable_by_key(|entry| entry.member.changed_at);
                 Some(current.into_iter().map(Into::into).collect())
             } else {
