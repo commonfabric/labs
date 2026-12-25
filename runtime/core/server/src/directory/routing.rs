@@ -15702,13 +15702,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     /// that reads one page after the other has no limit on its pages.
     #[tokio::test]
     async fn an_answer_starts_the_count_of_hops_again() -> HostResult<()> {
-        use crate::connectors::{Connector, Delivery, Registry, Reply, SinkBinding};
-        use commonfabric_core_exec::{
-            firing::HOP_LIMIT,
-            outbox::{SinkSpec, derived::Site},
-        };
-        use commonfabric_core_ir::plan::RuleId;
-        use commonfabric_core_store::labels::{Grant, LabelStore};
+        use crate::connectors::{Connector, Delivery, Registry, Reply, test_service};
+        use commonfabric_core_exec::firing::HOP_LIMIT;
         const PAGES: usize = HOP_LIMIT as usize + 8;
         /// Answers with one page after the other.
         struct Pages(Arc<Mutex<usize>>);
@@ -15754,48 +15749,11 @@ export const Pages=pattern((s:PatternState<State>)=>{
         let mut turn = shared.turn(space.id).await.unwrap();
         turn.slot.wake(shared, space.id)?;
 
-        let verified = commonfabric_core_verify::verify_plan(&space.plan)?;
-        let (&effect, definition) = space.plan.effects.first_key_value().unwrap();
-        let name = std::str::from_utf8(definition.sink.index_key())?;
-        let site = Site::from_plan(&verified, space.instance, RuleId(effect.0), name)?;
         let asked = Arc::new(Mutex::new(0));
+        let minute = std::time::Duration::from_secs(60);
         let mut registry = Registry::default();
-        registry.register(
-            SinkSpec {
-                sink_id: [7; 32],
-                ceiling: vec![],
-                integrity: vec![],
-                response_confidentiality: vec![],
-                repeatable: true,
-                idempotent: true,
-                max_retries: 0,
-                max_response_bytes: 4096,
-            },
-            Pages(asked.clone()),
-            vec![SinkBinding {
-                plan: verified.hash(),
-                effect,
-                name: name.into(),
-                site: site.call_site,
-                grant: [7; 32],
-                lifetime: std::time::Duration::from_secs(60),
-                demand_installer: Some(peer.session.principal),
-            }],
-        )?;
+        registry.register("http", minute, test_service(7, true), Pages(asked.clone()))?;
         turn.slot.live.as_mut().unwrap().application.effects = Arc::new(registry);
-        let grant = Grant {
-            id: [7; 32],
-            kind: "send".into(),
-            resource: [7; 32],
-            grantee: commonfabric_core_kernel::Atom::User(crate::auth::did(
-                &peer.session.principal.0,
-            )),
-            deadline: None,
-        };
-        space.edit(shared, &mut turn, |store| {
-            LabelStore::open(store)?.write(store, |tx| tx.record_grant(grant))?;
-            Ok(())
-        })?;
         space.submit(shared, &mut turn, 1, &peer, "start")?;
         shared.deliver(turn);
         shared.tasks.close();
