@@ -41,7 +41,10 @@ const write = handler<{text: string},State>(({text},s)=>{s.note=text;});
 const copy = handler<Entry,State>(({profile},s)=>{s.note=profile.name;});
 export const Home = pattern((s: PatternState<State>)=>({
     add: add(s), write: write(s), copy: copy(s), note: s.note, own: s.own ?? "no home",
-    names: s.profiles.map(row=>isUnavailable(row.profile.name) ? "syncing" : row.profile.name)
+    names: s.profiles.map(row=>isUnavailable(row.profile.name) ? "syncing" : row.profile.name),
+    both: s.profiles.map(row=>({
+        name: isUnavailable(row.profile.name) ? "syncing" : row.profile.name, own: s.own ?? "no home"
+    }))
 }));
 "#;
 
@@ -120,6 +123,13 @@ export const Home = pattern((s: PatternState<State>)=>({
         <b>{isSyncing(row.profile.name) ? "syncing" : row.profile.name}</b>
     </section>)}</main>
 }));
+"#;
+
+/// A card that shows the name in the home of whoever reads it.
+const WISHING_CARD: &str = r#"
+import {pattern, type PatternState, type Wish} from "@commonfabric/pattern-language";
+type State = {own?: Wish<string, "home", "name">};
+export const Card = pattern((s: PatternState<State>)=>({name: s.own ?? "no home"}));
 "#;
 
 /// A profile that a home on the consumer can refer to.
@@ -329,6 +339,9 @@ impl Pair {
         self.source.stop().await;
     }
 }
+
+/// How long a view is watched that keeps what it shows.
+const KEPT: Duration = Duration::from_secs(1);
 
 /// XSPACE-66, T-XSPACE-19. An event that names a remote instance waits for it
 /// while others commit, and the view then shows the remote value.
@@ -574,6 +587,78 @@ async fn a_view_opened_during_a_move_shows_its_source_once_it_reopens() {
     session.shows("Ada").await;
     pair.rename(30).await;
     assert_eq!(session.shows("Grace").await, NOTHING);
+    pair.stop().await;
+}
+
+/// The page lists an instance of the viewer's own home. Unlike a wish, that
+/// can be read on another server too. The views that wish for the home stay as
+/// they are, because a wish reads it only in place.
+///
+/// That holds for all that such a view shows. A view that also reads the home by
+/// an address therefore misses the new name. This is a limit and no rule to
+/// keep.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_follows_an_instance_of_its_viewers_home_to_another_server() {
+    let page = r#"[UI]: <main>{s.own ?? "no home"}</main>, both:"#;
+    let home = HOME.replace("isUnavailable,", "isUnavailable, UI,");
+    let home = home.replace("both:", page);
+    let pair = Pair::start_with("source", &home, PROFILE).await;
+    let mut owner = pair.consumer.client(OWNER).await;
+    let mut own = pair.install_root(&mut owner, 60, PROFILE, true).await;
+    let add = format!("{}/add", pair.home.instance);
+    let args = json!({"profile": own.instance.to_string()});
+    call(&mut owner, &add, args, 50).await;
+    let mut session = pair.session(OWNER).await;
+    session.follow("names").await;
+    session.shows("Ada").await;
+    let mut wishes = pair.session(OWNER).await;
+    wishes.follow("own").await;
+    wishes.shows("Ada").await;
+    let mut both = pair.session(OWNER).await;
+    both.follow("both").await;
+    both.shows("Ada").await;
+    let mut browser = pair.open_page().await;
+    Page::default().wait(&mut browser, "Ada").await;
+    assert!(pair.cluster.opened().is_empty());
+    drop(owner);
+
+    let space = own.space();
+    pair.cluster.route(space, Route::Parked);
+    carry(&own, &pair.consumer, &pair.source).await;
+    assert_eq!(session.shows("syncing").await, NOTHING);
+    let mut owner = open_on(&mut own, &pair.consumer, &pair.source, 2).await;
+    pair.cluster.serve(space, "source", 2);
+    session.shows("Ada").await;
+    let rename = format!("{}/rename", own.instance);
+    call(&mut owner, &rename, json!({}), 30).await;
+    assert_eq!(session.shows("Grace").await, NOTHING);
+    tokio::join!(wishes.stays(KEPT), both.stays(KEPT), browser.stays(KEPT));
+    drop(owner);
+    pair.stop().await;
+}
+
+/// A card of another space wishes for the home of whoever reads it. The page
+/// that lists the card keeps the name while that home is on another server.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_keeps_what_a_card_wished_from_a_home_that_is_away() {
+    let pair = Pair::start().await;
+    let mut owner = pair.consumer.client(OWNER).await;
+    let mut own = pair.install_root(&mut owner, 60, PROFILE, true).await;
+    let card = pair.install_root(&mut owner, 70, WISHING_CARD, false).await;
+    let add = format!("{}/add", pair.home.instance);
+    let args = json!({"profile": card.instance.to_string()});
+    call(&mut owner, &add, args, 50).await;
+    let mut session = pair.session(OWNER).await;
+    session.follow("names").await;
+    session.shows("Ada").await;
+    drop(owner);
+
+    pair.cluster.route(own.space(), Route::Parked);
+    carry(&own, &pair.consumer, &pair.source).await;
+    session.stays(KEPT).await;
+    open_on(&mut own, &pair.consumer, &pair.source, 2).await;
+    pair.cluster.serve(own.space(), "source", 2);
+    session.stays(KEPT).await;
     pair.stop().await;
 }
 

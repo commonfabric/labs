@@ -463,14 +463,15 @@ impl ProviderRow {
 }
 
 impl Foreign {
+    /// The spaces that the provider reads by an address.
     pub(in crate::directory) fn upstream(&self) -> impl Iterator<Item = Space> + '_ {
-        self.exports.iter().flat_map(|e| {
-            e.sources
-                .keys()
-                .chain(e.homes.keys())
-                .chain(&e.remote)
-                .copied()
-        })
+        let exports = self.exports.iter();
+        exports.flat_map(|e| e.sources.keys().chain(&e.remote).copied())
+    }
+
+    /// The homes in which the provider can look up a wish.
+    pub(in crate::directory) fn homes(&self) -> impl Iterator<Item = Space> + '_ {
+        self.exports.iter().flat_map(|e| e.homes.keys().copied())
     }
 
     pub(in crate::directory) fn current(&self, head: Option<&Arc<PublishedSpaceHead>>) -> bool {

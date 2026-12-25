@@ -2289,8 +2289,8 @@ impl Shared {
         let registry = self.registry.lock().expect("directory registry");
         let mut watchers = self.watchers.lock().unwrap();
         watchers.retain(|_, targets| {
-            targets.retain(|(target, _), peer| {
-                peer.strong_count() > 0 && registry.slots.contains_key(target)
+            targets.retain(|(target, _), watcher| {
+                watcher.peer.strong_count() > 0 && registry.slots.contains_key(target)
             });
             !targets.is_empty()
         });
@@ -2947,9 +2947,13 @@ impl Shared {
                 Store::open(&file)?.park()?;
             }
         }
+        if slot.home(id) {
+            self.homes.away(id);
+        } else {
+            self.homes.remove(id);
+        }
         slot.record = Registration::Unknown;
         slot.faults = Default::default();
-        self.homes.remove(id);
         self.ingress.lock().unwrap().remove(&id);
         self.file_deadlines.lock().unwrap().remove(&id);
         self.failed_effects.lock().unwrap().remove(&id);

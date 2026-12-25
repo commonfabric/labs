@@ -4,6 +4,7 @@
 use super::{
     Peer, SpaceId,
     create::{CreationPolicy, Live, Shared, SpaceSlot},
+    routing::{Watcher, Watchers},
 };
 use crate::session::DeliveryOrigin;
 use crate::{
@@ -443,16 +444,17 @@ impl Engine {
         &self,
         leases: &BTreeMap<crate::exec_core::Target, SpaceId>,
         id: SpaceId,
-        watchers: &mut super::routing::Watchers,
+        watchers: &mut Watchers,
     ) {
         let core = self.core.borrow();
         for (&peer, client) in &self.clients {
-            for target in core.session_targets(client.session.acting.id) {
+            let session = client.session.acting.id;
+            for target in core.session_targets(session) {
                 let mut watch = |&source: &SpaceId| {
-                    watchers
-                        .entry(source)
-                        .or_default()
-                        .insert((id, peer), client.peer.clone());
+                    let mut targets = core.session_targets(session);
+                    let follows = !targets.any(|target| target.wishes(source));
+                    let entries = watchers.entry(source).or_default();
+                    Watcher::add(entries, (id, peer), client.peer.clone(), follows);
                 };
                 if let Some(source) = leases.get(target) {
                     watch(source);
@@ -1705,8 +1707,21 @@ impl Live {
         homes: std::collections::BTreeSet<SpaceId>,
         _policy: &CreationPolicy,
     ) -> HostResult<Self> {
-        let mut live = self.refresh_sessions(|peer, _, reads| {
-            homes.iter().any(|&home| peer.uses_home(home)) || !reads.is_disjoint(&homes)
+        let directory = self.application.directory.upgrade();
+        let away: std::collections::BTreeSet<_> = homes
+            .iter()
+            .copied()
+            .filter(|&home| directory.as_ref().is_some_and(|d| d.home_away(home)))
+            .collect();
+        let mut live = self.refresh_sessions(|peer, _, reads, wished| {
+            homes.iter().any(|home| {
+                // A wish reads its viewer's home only in place.
+                if away.contains(home) {
+                    reads.contains(home) && !wished.contains(home)
+                } else {
+                    reads.contains(home) || peer.uses_home(*home)
+                }
+            })
         })?;
         live.publish_home(homes)?;
         Ok(live)
@@ -1715,7 +1730,7 @@ impl Live {
     /// Evaluates the views again whose inputs changed with the clock alone
     /// (T-VIEW-20). `now` is in seconds.
     pub(super) fn refresh_clock(self, now: i64) -> HostResult<Self> {
-        let mut live = self.refresh_sessions(|_, expiry, _| expiry.passed(now))?;
+        let mut live = self.refresh_sessions(|_, expiry, _, _| expiry.passed(now))?;
         live.publish_clock(now)?;
         Ok(live)
     }
@@ -1744,13 +1759,15 @@ impl Live {
         expiry
     }
 
-    /// Renders the queued sessions that `stale` selects from their peer, the
-    /// expiry of their views, and the spaces that they read.
+    /// Renders again each session that `stale` picks from its peer, the expiry of
+    /// its views, the spaces that it reads, and those of them in which it looks up
+    /// a wish.
     fn refresh_sessions(
         mut self,
         stale: impl Fn(
             &Peer,
             super::application::ProviderExpiry,
+            &std::collections::BTreeSet<SpaceId>,
             &std::collections::BTreeSet<SpaceId>,
         ) -> bool,
     ) -> HostResult<Self> {
@@ -1769,18 +1786,24 @@ impl Live {
                 let core = engine.core.borrow();
                 let mut reads = std::collections::BTreeSet::new();
                 let mut inputs = std::collections::BTreeSet::new();
+                let mut wished = std::collections::BTreeSet::new();
                 for target in core.session_targets(session) {
                     let direct = self.application.leases.get(target);
                     reads.extend(direct.copied());
-                    if let crate::exec_core::Target::Handle(handle) = target {
-                        inputs.extend(direct.copied());
-                        if let Some(upstream) = engine.upstream.get(&(id, *handle)) {
-                            inputs.extend(upstream);
+                    match target {
+                        crate::exec_core::Target::Handle(handle) => {
+                            inputs.extend(direct.copied());
+                            if let Some(upstream) = engine.upstream.get(&(id, *handle)) {
+                                inputs.extend(upstream);
+                            }
+                        }
+                        crate::exec_core::Target::Wish { space, .. } => {
+                            wished.insert(*space);
                         }
                     }
                 }
                 reads.extend(inputs.iter().copied());
-                if stale(&peer, core.session_expiry(session), &reads) {
+                if stale(&peer, core.session_expiry(session), &reads, &wished) {
                     needed.extend(inputs.iter().copied());
                     pending.push((session, inputs));
                 }

@@ -537,7 +537,8 @@ A view follows a space that moves. When a server gives up a space or opens one,
 it computes the views that read the space again, through an image or in place.
 While the space is closed for a move, those views keep what they show. A view
 that wishes for its viewer's home keeps its value while the home is on another
-server, because a wish reads the home only in place.
+server, because a wish reads the home only in place. If that view also reads the
+home by an address, it keeps those values too.
 
 ### Mirrors and leases
 

@@ -62,6 +62,8 @@ pub(crate) struct Subscription {
     pub(in crate::directory) unchanged: bool,
     pub(in crate::directory) deferred: bool,
     pub(in crate::directory) upstream: BTreeSet<[u8; 32]>,
+    /// The homes in which the view, or a provider that it reads, looks up a wish.
+    pub(in crate::directory) homes: BTreeSet<[u8; 32]>,
     pub(in crate::directory) mounted_membership: bool,
     /// The end of the period that the last release's inputs hold for.
     pub(in crate::directory) expiry: ProviderExpiry,
@@ -306,6 +308,7 @@ impl Subscription {
             unchanged: false,
             deferred: false,
             upstream: Default::default(),
+            homes: Default::default(),
             mounted_membership: false,
             expiry: Default::default(),
             dependencies: Default::default(),
@@ -666,6 +669,7 @@ impl Subscription {
         // A provider may have no subscribers of its own. Keep its upstream
         // cuts on this demand so a leaf commit reaches the final reader.
         self.upstream.clear();
+        self.homes.clear();
         for (&(recipient, space, instance, ..), provider) in
             live.application.foreign.borrow().iter()
         {
@@ -673,6 +677,7 @@ impl Subscription {
                 commonfabric_core_store::instances::ExternalInstance { space, instance }.handle();
             if recipient == peer.id && dependencies.contains(handle.as_bytes()) {
                 self.upstream.extend(provider.upstream());
+                self.homes.extend(provider.homes());
             }
         }
         use crate::exec_core::Target;
@@ -680,6 +685,10 @@ impl Subscription {
         if !dependencies.is_disjoint(&live.application.remote_dependencies.borrow()) {
             targets.extend(dependencies.iter().copied().map(Target::Handle));
         }
+        // The view reads some of the inputs that the plan looks up. What a part
+        // looks up counts for every view, because the part can be in any of them.
+        let shown = rendered.image.keys().map(|&(view, _)| view);
+        let reads_home = (installed.plan).reads_home_in(shown.chain([self.window.slot]));
         for wish in installed
             .plan
             .wishes()
@@ -690,6 +699,9 @@ impl Subscription {
                 .flatten()
             {
                 if dependencies.contains(&source.0) {
+                    if reads_home {
+                        self.homes.insert(source.0);
+                    }
                     targets.insert(Target::Wish {
                         space: source.0,
                         instance: None,

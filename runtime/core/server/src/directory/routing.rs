@@ -747,7 +747,29 @@ impl Peer {
     }
 }
 
-pub(super) type Watchers = BTreeMap<SpaceId, BTreeMap<(SpaceId, SpaceId), Weak<Peer>>>;
+/// The sessions whose views read a space, each with the space of those views.
+pub(super) type Watchers = BTreeMap<SpaceId, BTreeMap<(SpaceId, SpaceId), Watcher>>;
+
+pub(super) struct Watcher {
+    pub(super) peer: Weak<Peer>,
+    /// Whether a view follows the space to another server. A view that looks up a
+    /// wish in the space does not.
+    pub(super) follows: bool,
+}
+
+impl Watcher {
+    /// Adds a session to `watchers`, or what it reads to its entry there.
+    pub(super) fn add(
+        watchers: &mut BTreeMap<(SpaceId, SpaceId), Self>,
+        reader: (SpaceId, SpaceId),
+        peer: Weak<Peer>,
+        follows: bool,
+    ) {
+        let known = watchers.get(&reader).is_some_and(|w| w.follows);
+        let follows = follows || known;
+        watchers.insert(reader, Self { peer, follows });
+    }
+}
 
 pub(super) struct Subscriber {
     pub(super) peer: Weak<Peer>,
@@ -2553,8 +2575,9 @@ impl Shared {
                         live.application.watching.insert(source.0);
                     }
                     let mut watchers = self.watchers.lock().unwrap();
-                    let entry = ((id, peer.id), Arc::downgrade(peer));
-                    self.watch(&mut watchers, source.0, [entry].into());
+                    let mut entries = BTreeMap::new();
+                    Watcher::add(&mut entries, (id, peer.id), Arc::downgrade(peer), false);
+                    self.watch(&mut watchers, source.0, entries);
                 }
             }
         }
@@ -2735,22 +2758,17 @@ impl Shared {
                     continue;
                 };
                 let trigger = demand.branch.is_none() && read.change_trigger();
-                for &source in read
-                    .window
-                    .lease
-                    .targets()
-                    .iter()
-                    .filter_map(|t| leases.get(t))
-                    .chain(&read.upstream)
-                {
+                let targets = read.window.lease.targets().iter();
+                let sources = targets.filter_map(|target| leases.get(target));
+                for &source in sources.chain(&read.upstream).chain(&read.homes) {
                     if trigger {
                         edges.insert(source, EdgeKind::RuleTrigger);
                     } else if demand.branch.is_none() {
                         edges.entry(source).or_insert(EdgeKind::DerivedExport);
                     }
-                    next.entry(source)
-                        .or_default()
-                        .insert((id, peer), sub.peer.clone());
+                    let entries = next.entry(source).or_default();
+                    let follows = !read.homes.contains(&source);
+                    Watcher::add(entries, (id, peer), sub.peer.clone(), follows);
                 }
             }
         }
@@ -2880,9 +2898,12 @@ impl Shared {
         &self,
         watchers: &mut Watchers,
         source: SpaceId,
-        entries: BTreeMap<(SpaceId, SpaceId), Weak<Peer>>,
+        entries: BTreeMap<(SpaceId, SpaceId), Watcher>,
     ) {
-        watchers.entry(source).or_default().extend(entries);
+        let watching = watchers.entry(source).or_default();
+        for (reader, Watcher { peer, follows }) in entries {
+            Watcher::add(watching, reader, peer, follows);
+        }
         let mut followed = self.followed.lock().unwrap();
         if let std::collections::btree_map::Entry::Vacant(slot) = followed.entry(source)
             && let Some(guard) = self.follow_gate(source)
@@ -3027,8 +3048,8 @@ impl Shared {
                 let Some(entries) = watchers.get_mut(&source) else {
                     return targets;
                 };
-                entries.retain(|(space, _), weak| {
-                    weak.upgrade().is_some_and(|p| {
+                entries.retain(|(space, _), watcher| {
+                    watcher.peer.upgrade().is_some_and(|p| {
                         // Only schedules a delivery, which checks authority
                         // itself. The provider can block, and runtime workers
                         // can wait for this lock through the registry's.
@@ -5770,6 +5791,14 @@ impl Live {
             let mut subscribers = std::mem::take(&mut self.subscribers);
             let mut fanout = super::application::Fanout::default();
             let mut pending = Vec::new();
+            // A view that wishes for a home that is away keeps what it shows.
+            let away: BTreeSet<_> = match (&publication, self.application.directory.upgrade()) {
+                (Publication::Home(homes), Some(directory)) => {
+                    let homes = homes.iter().copied();
+                    homes.filter(|&home| directory.home_away(home)).collect()
+                }
+                _ => BTreeSet::new(),
+            };
             let mut publish = |subscriber: &mut Subscriber, outcome: Option<Vec<EventOutcome>>| {
                 let Some(peer) = subscriber.peer.upgrade() else {
                     return false;
@@ -5796,11 +5825,17 @@ impl Live {
                     // A membership or plan change can end an application read
                     // without changing any of its rows.
                     match (&demand.application, &publication) {
-                        (Some(read), Publication::Home(home))
-                            if !read.dependencies.is_disjoint(home)
-                                || !read.upstream.is_disjoint(home) => {}
-                        (Some(read), Publication::Home(home))
-                            if home.iter().any(|&id| peer.uses_home(id))
+                        (Some(read), Publication::Home(homes))
+                            if homes.iter().any(|&home| {
+                                let reads = read.dependencies.contains(&home)
+                                    || read.upstream.contains(&home)
+                                    || read.homes.contains(&home);
+                                reads && !(away.contains(&home) && read.homes.contains(&home))
+                            }) => {}
+                        (Some(read), Publication::Home(homes))
+                            if homes
+                                .iter()
+                                .any(|&home| !away.contains(&home) && peer.uses_home(home))
                                 && read.current(self, &peer, demand.branch).is_some_and(|p| {
                                     p.plan.inputs.values().any(|i| i.wish.is_some())
                                 }) => {}
@@ -6661,10 +6696,12 @@ pub(super) mod tests {
         let shared = &directory.shared;
         let (source, consumer) = ([5; 32], [6; 32]);
         peer.subs.lock().unwrap().insert(1, consumer.to_vec());
-        shared.watchers.lock().unwrap().insert(
-            source,
-            [((consumer, peer.id), Arc::downgrade(&peer))].into(),
-        );
+        let watcher = Watcher {
+            peer: Arc::downgrade(&peer),
+            follows: true,
+        };
+        let watchers = [((consumer, peer.id), watcher)].into();
+        shared.watchers.lock().unwrap().insert(source, watchers);
 
         let checks = provider.0.load(Ordering::Relaxed);
         assert_ne!(checks, 0);
