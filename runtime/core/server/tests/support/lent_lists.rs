@@ -269,7 +269,7 @@ async fn a_card_changes_the_list_that_its_page_gave_it() {
 
     // Who may only read the space changes nothing through a card.
     let refusal = desk.press(3, first, "add", "Soap").await;
-    assert_eq!(refusal, Some(ReasonClass::NotFound));
+    assert_eq!(refusal, Some(ReasonClass::Role(Role::Writer)));
     assert_eq!(desk.read(1, page, ["Soap"]).await, [0]);
 }
 
