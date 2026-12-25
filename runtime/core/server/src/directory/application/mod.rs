@@ -636,7 +636,7 @@ impl Live {
     }
 
     /// The labels of the plan's policies for `actor` that the space does not have
-    /// yet. There are none while a role of the instance has nobody.
+    /// yet.
     fn policy_labels(
         &self,
         actor: commonfabric_core_store::events::PrincipalId,

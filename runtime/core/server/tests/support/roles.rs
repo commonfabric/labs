@@ -174,3 +174,60 @@ async fn a_value_of_two_roles_opens_only_to_who_is_in_both_lists() {
     }
     server.stop().await;
 }
+
+/// Rows that name the person who created them, beside a role and as its
+/// alternative.
+const MIXED: &str = r#"
+import {pattern, UI, type AnyOf, type Confidential, type CurrentPrincipal, type PatternState,
+    type Principal, type UserRole} from "@commonfabric/pattern-language";
+type Me = {type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal};
+type State = {
+    title: Principal[];
+    either: {name: Confidential<string, readonly [AnyOf<readonly [Me, UserRole<"title">]>]>}[];
+    both: {name: Confidential<string, readonly [Me, UserRole<"title">]>}[];
+};
+export const Page = pattern((s: PatternState<State>) => ({
+    either: s.either.map(i => i.name).join(" "), both: s.both.map(i => i.name).join(" "),
+    [UI]: <p>{s.title.length}</p>
+}));
+"#;
+
+/// A row that an instance gets when it is made keeps its creator among its
+/// readers. Another member does not take their place.
+#[tokio::test]
+async fn a_row_from_the_creation_keeps_the_person_who_created_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut ana, space) = start(&server).await;
+    let page = pattern(&mut ana, space, MIXED, 40).await;
+    let row = |list: &str| {
+        let relation = page.relations.active[&format!("entry#Page.{list}")];
+        let name = page.fields[&relation].active["name"];
+        let fields = [(name, text("given name"))].into();
+        Value::Array(vec![Some(Value::Record(fields))])
+    };
+    // Who reads each list, if the role has these people from the start.
+    let cases: [(&[u8], &[u8], &[u8]); 3] = [
+        (&[], &[ANA], &[]),
+        (&[ANA, BEN], &[ANA, BEN], &[ANA]),
+        (&[BEN], &[ANA, BEN], &[]),
+    ];
+    for (n, (role, either, both)) in (41..).zip(cases) {
+        let given = [
+            ("title", people(role)),
+            ("either", row("either")),
+            ("both", row("both")),
+        ];
+        let app = instance(&mut ana, space, &page, n, &given).await;
+        for who in [ANA, BEN, CARL] {
+            let mut reader = server.connect(who).await;
+            for (list, allowed) in [("either", either), ("both", both)] {
+                let view = page.views.active[&format!("entry#Page.{list}")];
+                let shown = read_bytes(&mut reader, app, view, vec![], None).await;
+                let read = holds(&shown, "given name");
+                assert_eq!(read, allowed.contains(&who), "{role:?} {who} {list}");
+            }
+        }
+    }
+    server.stop().await;
+}
