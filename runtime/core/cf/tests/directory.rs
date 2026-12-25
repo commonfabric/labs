@@ -2599,7 +2599,7 @@ fn t_ident_15_delegated_owner_may_follow_apply_and_unfollow() {
             ],
             4,
         );
-        assert_eq!(refusal["class"], "policy");
+        assert_eq!(refusal["class"], "session");
     }
     s.run(
         2,
@@ -3035,6 +3035,14 @@ fn work(s: &Server, kind: &str, step: impl FnOnce()) -> Vec<Value> {
         .collect()
 }
 
+/// Waits until the work log has the line of every event that the space of
+/// `instance` has answered. The server writes that line when the event's turn
+/// ends, which can be after the answer. A read takes a later turn.
+fn logged(s: &Server, instance: &str) {
+    let (space, _) = instance.rsplit_once('/').unwrap();
+    s.ok(&["read", &format!("{space}/~space/lineages")]);
+}
+
 /// The rows the space's reader read for requests of one kind among the
 /// requests `step` made.
 fn rows_read(s: &Server, kind: &str, step: impl FnOnce()) -> u64 {
@@ -3083,7 +3091,10 @@ fn a_request_reads_only_the_relations_it_names() {
             &s.origin.replace("ws://", "cf://"),
         );
         let note = format!("at {size}");
-        let event = rows_read(&s, "event", || rename(&s, &app, &note));
+        let event = rows_read(&s, "event", || {
+            rename(&s, &app, &note);
+            logged(&s, &app);
+        });
         let mut value = Value::Null;
         let scalar = rows_read(&s, "subscribe", || value = read(&s, &app, "note"));
         assert_eq!(value, json!(note));
@@ -4156,6 +4167,73 @@ fn an_upgrade_that_adds_a_window_answers_as_the_whole_relation() {
     upgraded_window(&Server::checking_loads());
 }
 
+/// Each message refers to its text, and one can quote another.
+const ROOM: &str = r#"import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
+interface Body { text:string }
+interface Message { body?:Body; quote?:Message }
+interface State { bodies:Default<Body[],[]>; messages:Default<Message[],[]> }
+const post = handler<{text:string;time:number},State>(({text,time},s)=>{
+  if (time < 0) throw new Error("No time.");
+  s.bodies.push({text});
+  const body = s.bodies.at(-1);
+  if (body === undefined) throw new Error("No body.");
+  s.messages.push({body});
+});
+const repeat = handler<void,State>((_,s)=>{
+  const last = s.messages.at(-1);
+  if (last === undefined) throw new Error("No message.");
+  s.messages.push({body:last.body,quote:last});
+});
+export const Room = pattern((s:PatternState<State>)=>({
+  post:post(s),
+  repeat:repeat(s),
+  said:s.messages.map((m)=>m.body?.text ?? ""),
+}));
+"#;
+
+#[test]
+fn stored_references_stay_good_when_their_entity_takes_a_field() {
+    let s = Server::start();
+    let (space, app, saved) = install_newest(&s, ROOM);
+    let send = |verb: &str, arguments: Value| {
+        let reply = s.ok(&["call", &format!("{app}/{verb}"), &arguments.to_string()]);
+        assert_eq!(reply["status"], "committed", "{reply}");
+    };
+    let read = |view: &str| column(&s.ok(&["read", &format!("{app}/{view}")]));
+    send("post", json!({"text":"First","time":1}));
+
+    let next = ROOM
+        .replace("{ text:string }", "{ text:string; posted?:number }")
+        .replace("push({text})", "push({text,posted:time})")
+        .replace(
+            "  said:",
+            "  times:s.messages.map((m)=>m.body?.posted ?? 0),\n  said:",
+        );
+    fs::write(s.dir.path().join("lock"), saved["lock"].as_str().unwrap()).unwrap();
+    fs::write(s.dir.path().join("main.tsx"), next).unwrap();
+    s.ok(&[
+        "save",
+        &space,
+        "main.tsx",
+        "--lock",
+        "lock",
+        "--update-lock",
+        "--revision",
+        "1",
+    ]);
+    // The text from before has no time. The next one has its own, also where
+    // another message refers to it again.
+    assert_eq!(read("said"), [json!("First")]);
+    send("post", json!({"text":"Second","time":2}));
+    send("repeat", json!({}));
+    assert_eq!(
+        read("said"),
+        [json!("First"), json!("Second"), json!("Second")]
+    );
+    let times: Vec<_> = read("times").iter().map(Value::as_f64).collect();
+    assert_eq!(times, [Some(0.0), Some(2.0), Some(2.0)]);
+}
+
 const APPENDED: &str = r#"import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
 type Item = {key:string};
 type State = {items:Default<Item[],[]>};
@@ -4528,8 +4606,10 @@ fn an_append_reads_the_same_at_any_store_size_and_keeps_the_order() {
             stored.extend(next);
         }
         let last = vec![format!("at{size}")];
+        logged(&s, &address(&s));
         measured.push(rows_read(&s, "event", || {
-            committed(&s, "fill", json!({"0": last}))
+            committed(&s, "fill", json!({"0": last}));
+            logged(&s, &address(&s));
         }));
         stored.extend(last);
     }
@@ -4586,6 +4666,7 @@ fn a_checked_read_loads_every_relation_and_answers_the_same() {
     let rows = rows_read(&s, "event", || {
         let reply = call(&s, &format!("{app}/rename"), json!({"0":"checked"}));
         assert_eq!(reply["status"], "committed");
+        logged(&s, &app);
     });
     assert!(rows >= 1000, "the full handler projection read {rows} rows");
     assert_eq!(read("note"), "checked");
@@ -4633,16 +4714,16 @@ fn an_event_syncs_once_and_reads_the_same_at_any_store_size() {
             let reply = call(&s, &format!("{app}/fill"), titles(500, 8));
             assert_eq!(reply["status"], "committed", "{reply}");
         }
-        // The first event after the fill loads the pages an event of this
-        // kind touches into the writer's cache.
-        rename(&format!("near {size}"));
         let events = work(&s, "event", || {
-            for n in 0..8 {
+            for n in 0..9 {
                 rename(&format!("{n} at {size}"));
             }
+            logged(&s, &app);
         });
-        assert_eq!(events.len(), 8, "{events:?}");
-        measured.push(events.iter().map(writer).collect::<Vec<_>>());
+        assert_eq!(events.len(), 9, "{events:?}");
+        // The first event after the fill loads the pages an event of this
+        // kind touches into the writer's cache.
+        measured.push(events[1..].iter().map(writer).collect::<Vec<_>>());
     }
     let stated = "(rows read, pages read, syncs, syncs of a new log's header) on the writer \
         for each of eight events at 500 rows, then at 3,000";
@@ -4658,13 +4739,15 @@ fn an_event_syncs_once_and_reads_the_same_at_any_store_size() {
     // its own. The event after it gives up the rest of its block and its
     // claim, so it syncs a reservation and a claim before its commit. The
     // event after that syncs once again.
-    s.ok(&["grant", &space, &did(2), "reader", "--confirm-stdin"]);
     let events = work(&s, "event", || {
+        s.ok(&["grant", &space, &did(2), "reader", "--confirm-stdin"]);
         rename("after the grant");
         rename("and after that");
+        logged(&s, &app);
     });
-    let syncs = events.iter().map(|e| writer(e).2).collect::<Vec<_>>();
-    assert_eq!(syncs, [3, 1], "{events:?}");
+    assert_eq!(events.len(), 3, "{events:?}");
+    let renames = events[1..].iter().map(|e| writer(e).2);
+    assert_eq!(renames.collect::<Vec<_>>(), [3, 1], "{events:?}");
 }
 
 fn unified_server() -> Server {
@@ -5390,21 +5473,21 @@ fn an_earlier_release_of_the_proposals_keeps_their_rules() {
                 "summary":"Order", "delegate":did(delegate)
             })
         };
-        assert_eq!(agent("propose", offer(3), 4)["class"], "policy");
+        assert_eq!(agent("propose", offer(3), 4)["class"], "unsupported");
         if n == 0 {
             assert_eq!(agent("propose", offer(2), 0)["status"], "committed");
         } else {
-            assert_eq!(agent("propose", offer(2), 4)["class"], "policy", "{n}");
+            assert_eq!(agent("propose", offer(2), 4)["class"], "unsupported", "{n}");
         }
         let decision = json!({"proposalId":"order-1","settlement":"receipt"});
-        assert_eq!(agent("approve", decision.clone(), 4)["class"], "policy");
-        // The owner's own call has no gesture.
-        let approve = [&format!("{inbox}/approve"), &decision.to_string()];
         let (class, code) = if n == 0 {
             ("evidence", 27)
         } else {
-            ("policy", 4)
+            ("unsupported", 4)
         };
+        assert_eq!(agent("approve", decision.clone(), 4)["class"], class, "{n}");
+        // The owner's own call has no gesture.
+        let approve = [&format!("{inbox}/approve"), &decision.to_string()];
         let refused = s.run(1, &["call", approve[0], approve[1]], code);
         assert_eq!(refused["class"], class, "{n}");
         drop(s._process);

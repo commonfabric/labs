@@ -14,18 +14,19 @@ import {
   attachSession,
   sessionAnchor,
 } from "../../client/src/trusted/interaction.ts";
+import { DeviceKey } from "../../client/src/identity/mod.ts";
 
-/** Returns the persisted byte fields after checking their representation. */
+/** Returns the persisted fields after checking that they hold no seed. */
 export async function savedDevice(storage: object) {
   const data = await binaryRecords(storage).read("cf.row.device.v1");
   if (
-    !isPlainObject(data) || !recordBytes(data.deviceSeed) ||
+    !isPlainObject(data) || "deviceSeed" in data ||
     typeof data.principal !== "string" || !Array.isArray(data.chain) ||
     data.chain.length !== 1 || !recordBytes(data.chain[0])
   ) throw new Error("Invalid device");
   return {
     principal: data.principal,
-    deviceSeed: data.deviceSeed,
+    deviceKey: DeviceKey.restore(data.deviceKey).record,
     chain: [data.chain[0]],
   };
 }
