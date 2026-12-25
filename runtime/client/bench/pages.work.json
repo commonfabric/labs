@@ -42,7 +42,7 @@
   },
   "topics": {
     "load": {
-      "bytes": 89259,
+      "bytes": 89269,
       "rows": 333,
       "syncs": 0,
       "transactions": 0
@@ -180,7 +180,7 @@
   },
   "project-list": {
     "load": {
-      "bytes": 140041,
+      "bytes": 140039,
       "rows": 322,
       "syncs": 0,
       "transactions": 0
@@ -235,7 +235,7 @@
   },
   "many-spaces": {
     "load": {
-      "bytes": 93724,
+      "bytes": 89632,
       "rows": 391,
       "syncs": 0,
       "transactions": 0

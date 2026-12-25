@@ -585,18 +585,26 @@ describe("a page without its first content", { ignore: unavailable }, () => {
           await interruption.waitFor({ state: "detached" });
         }
         core.resolve();
+        // The session has no draft yet, so only the server can apply this one.
         await input.pressSequentially("Milk");
-        await kept.and(page.locator('span:text-is("Milk")')).waitFor();
+        await page.waitForFunction(() =>
+          performance.getEntriesByName("row-tick").length > 0
+        );
         if (first === "worker") {
+          expect(await input.inputValue()).toBe("Milk");
           expect(await interruption.count()).toBe(1);
+          expect(await page.getByText("Reload to try again.").count()).toBe(0);
           back.resolve();
           await interruption.waitFor({ state: "detached" });
         }
+        await kept.and(page.locator('span:text-is("Milk")')).waitFor();
+        expect(await input.inputValue()).toBe("Milk");
 
         await page.getByRole("button", { name: "Save draft" }).click();
         await page.locator('p:text-is("Milk")').waitFor();
         expect(await kept.count()).toBe(1);
         expect([opened.length, workers, redrawn]).toEqual([2, 1, 0]);
+        expect(await page.getByText("Reload to try again.").count()).toBe(0);
         expect(await shown()).toEqual(["shell", "shell interrupted", "shell"]);
       });
     });

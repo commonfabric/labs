@@ -964,6 +964,13 @@ describe("registrationStatus()", () => {
     });
   });
 
+  it("does not ask for a reload when the connection ended, and skips Home", async () => {
+    const recording = Promise.reject(new Error("Connection closed"));
+    expect(await registrationStatus(recording, () => false)).toEqual({
+      ready: false,
+    });
+  });
+
   it("allows Home with a queued retry and reports the pending delegation", async () => {
     expect(await registrationStatus(Promise.resolve(true))).toEqual({
       ready: true,
