@@ -1160,6 +1160,7 @@ async fn branch_effect(granted: bool) {
             session_values: vec![],
             dependencies: vec![],
             evidence: None,
+            statement: vec![],
         })
         .encode()
         .unwrap()
@@ -1503,6 +1504,7 @@ async fn act_after_typing(source: &str) -> (Vec<Outcome>, u64) {
                 session_scope_values: vec![],
                 sealed_burst: Some(wire::SealedBurst::Replay(edit)),
                 after_burst_id: None,
+                statement: vec![],
             })),
         }),
     };

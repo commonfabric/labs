@@ -124,8 +124,24 @@ named features.
   The optional `lock-edits` feature allows a client to confirm declaration
   renames and retirements on a source save or preview in lock update mode.
   The client checks the offers in `welcome` before sending those decisions,
-  including on replay. The optional `replica` feature covers the fields
-  and the message that [Client replica](30-client-replica.md) adds: a
+  including on replay. The optional `editor-occurrence` feature adds the
+  space, the instance, the nested patterns, the plan, the template, the row
+  and the client's number of an editor to its address, and the reason to the
+  message that closes one
+  ([CLIENT-81](09-client-and-rendering.md#a-shared-editor)). With it, one
+  message holds the updates for many editors of the session. It has each
+  update once, with the addresses of the editors that get it, and the
+  updates of an editor are in their order. So a change of a text that a page
+  shows in a thousand editors is one message. The server divides a large
+  set of updates into several messages. Without the feature, a message
+  has one update for one editor, an address names an editor in the page's own
+  view and in no part of it, and the server refuses it if a part has an
+  editor at the same hole. The optional `event-provenance` feature adds
+  what the client states about the origin of the values to an event and to a
+  subscription ([CLIENT-138](09-client-and-rendering.md)). A server without the
+  feature ignores the field of an unsigned event. A signed event carries it only
+  if the server offers the feature. The optional `replica` feature covers the
+  fields and the message that [Client replica](30-client-replica.md) adds: a
   hold's kind, an extent, the flag `held`, and `released`. A deployment
   that does not offer it serves every subscription as
   [CLIENT-34](09-client-and-rendering.md#lists-and-windows) states, and a

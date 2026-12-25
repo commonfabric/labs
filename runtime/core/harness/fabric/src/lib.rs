@@ -36,7 +36,7 @@ use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
 use catalog::{Catalog, effect};
-pub use readers::floor;
+pub use readers::{floor, stated};
 use readers::reads;
 
 type Result<T> = client::Result<T>;

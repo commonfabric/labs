@@ -600,6 +600,7 @@ impl Runner<'_> {
                     evidence: None,
                     admitted_at_ms: self.time,
                     random_seed: id,
+                    provenance: None,
                 };
                 if req.binding.owning_row.is_some()
                     && rules::records_firing(&plan, RelationId(effect.0))

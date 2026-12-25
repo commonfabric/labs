@@ -609,8 +609,8 @@ instances that is no `map`. Write the field to show, or a `map` that says what
 to show of each entry.
 
 The instance can use any pattern that exports the declared fields and a
-`[UI]`. Its controls work as on its own page, except for shared editors and
-`PerSession` fields ([their limits](#choose-the-lifetime-and-the-readers)).
+`[UI]`. Its controls work as on its own page, except for `PerSession` fields
+([their limit](#choose-the-lifetime-and-the-readers)).
 
 If the instance was removed, the reader has no access to it, or its view fails,
 its place shows "This item is not available." and the rest of the page stays.
@@ -1428,14 +1428,19 @@ For example, render pins in one list and map `present(s.pointer)` to a
 separate overlay of coordinates. Test with a second tab while a pointer
 is visible and again after it leaves.
 
-**Browser limitation for shared editors in a shown instance.**
+**Shared editors in a shown instance.**
 A page can show another instance whose view has a
 [shared editor](../../specs/compiled-row-runtime/02-pattern-language.md#views),
-`<cf-code-editor $value={note.body} />`. The page shows its text, but a person
-cannot change it there, and the editor says so. The address of an editor does
-not name an instance, so the server could store the change in a field of the
-page. Give the instance a page of its own, and link to it, so that people can
-edit the text there. Other fields, such as a `cf-input`, can be changed in place.
+`<cf-code-editor $value={note.body} />`. A person can type in it there, and the
+text is saved in that instance. This includes an editor in a condition or in a
+list of that view. An editor in a pattern that the view applies can be read-only,
+and then it says why. Put such an editor into the view itself, or show an
+instance that has it.
+
+One browser tab can have 1,024 editors of one space open. An editor past that
+number shows the text that was there when it opened, does not show later
+changes, is read-only, and says why. For a page that shows more notes than that,
+show the text of each note as plain text and link to the note's own page.
 
 **Browser limitation for tab fields in a shown instance.**
 The `PerSession` fields of an instance do not work where a page shows it from a

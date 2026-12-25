@@ -4,11 +4,13 @@ use std::collections::BTreeMap;
 
 use commonfabric_core_identity::MlDsa65Did;
 use commonfabric_core_ir::plan::{Bytes, Number, PlanHash, Text};
+use commonfabric_core_kernel::{Clause, Stated};
 use commonfabric_core_protocol::argument::{Argument as Input, encode_arguments};
 use commonfabric_core_protocol::{
     describe::{Export, Field, Type},
     outcome::{self, Disposition, Shown, Value},
     space::arguments,
+    statement::{Provenance, Statement},
 };
 
 use commonfabric_core_protocol::protocol::{EventMessage, Outcome};
@@ -608,6 +610,7 @@ pub async fn event(
             session_values: vec![],
             dependencies: vec![],
             evidence: None,
+            statement: vec![],
         },
         instances,
     ))
@@ -653,6 +656,31 @@ fn collection_item(item: &Json) -> Result<Value> {
         }
     }
     Ok(Value::Record(fields))
+}
+
+/// States the limits of a call that a model chose. They are those of everything
+/// that it had read, so each argument has them, and the call itself.
+pub fn statement(export: &Export, args: &Json, limits: &[Clause]) -> Result<Vec<u8>> {
+    let Some(Type::Record(fs)) = &export.event else {
+        return Err("Expected event record".into());
+    };
+    let stated = Stated {
+        limits: limits.to_vec(),
+        ..Default::default()
+    };
+    let mut arguments: Vec<_> = (fields(fs, args)?.iter())
+        .map(|(field, _)| (field.id, stated.clone()))
+        .collect();
+    arguments.sort_by_key(|(id, _)| *id);
+    let statement = Statement {
+        provenance: Provenance {
+            trigger: stated.limits,
+            arguments,
+            fields: vec![],
+        },
+        ..Default::default()
+    };
+    Ok(statement.encode().map_err(|_| "Invalid event statement")?)
 }
 
 pub fn reserved(export: &Export, args: &Json) -> Result<Vec<u8>> {

@@ -21,6 +21,7 @@ use tokio::sync::{Semaphore, mpsc};
 
 use crate::{
     HostResult,
+    lifecycle::statement,
     protocol::{
         ClientMessage, EventMessage, Identifier, MAX_FRAME_BYTES, MAX_IDENTIFIER_BYTES, Outcome,
         Reason, ReasonClass, Refusal, RefusalMessage, ServerMessage,
@@ -509,11 +510,14 @@ impl Queue {
                 Ok(Some(rejected(ReasonClass::Expired)))
             }
             Some(Admission::New(entry)) => {
-                let input = match (admission.prepare)(session.acting, &event) {
+                let input = (admission.prepare)(session.acting, &event)
+                    .map_err(Reason::new)
+                    .and_then(|input| statement::read(&event.statement).map(|_| input));
+                let input = match input {
                     Ok(input) => input,
-                    Err(class) => {
+                    Err(reason) => {
                         admission.events.release(&entry);
-                        return Ok(Some(rejected(class)));
+                        return Ok(Some(Outcome::Rejected { reason }));
                     }
                 };
                 let mut request =

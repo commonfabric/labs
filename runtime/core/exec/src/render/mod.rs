@@ -4,6 +4,8 @@ use std::rc::Rc;
 
 use commonfabric_core_ir::{identity::Id, plan::*};
 
+use commonfabric_core_kernel::TimedLabel;
+
 use crate::{Datum, Refusal, Value, availability::Outcome, eval::OutputRow};
 
 /// A mounted instance or the implicit instance of an active region.
@@ -131,6 +133,10 @@ pub(crate) struct Node {
     /// For each of `lists`, why it could not be computed.
     reasons: Vec<Option<UnavailableReason>>,
     slots: Vec<Slot>,
+    /// The label of the value that selected this part of a condition.
+    condition: Option<TimedLabel>,
+    /// The holes that fill a text field.
+    texts: Vec<HoleId>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -384,8 +390,12 @@ impl Builder<'_, '_, '_> {
             lists: Vec::new(),
             reasons: Vec::new(),
             slots: Vec::new(),
+            condition: None,
+            texts: Vec::new(),
         };
         let targets = &self.targets[&id];
+        let texts = targets.iter().filter(|(_, target)| target.entered);
+        node.texts.extend(texts.map(|(&hole, _)| hole));
         if let Some(row) = row {
             for (key, hole) in &definition.holes {
                 let target = targets.get(key).copied().unwrap_or_default();
@@ -464,16 +474,19 @@ impl Builder<'_, '_, '_> {
             } => {
                 let value = node.holes.get(selector);
                 let arm = value.and_then(selector_arm);
-                let unavailable = node.row.as_ref().is_some_and(|row| {
-                    let field = self.plan.templates[&node.template].holes[selector].field;
-                    row.field(field).is_ok_and(|v| v.reason().is_some())
-                });
+                let field = self.plan.templates[&node.template].holes[selector].field;
+                let row = node.row.as_ref();
+                let condition = row.and_then(|row| row.field(field).ok());
+                let unavailable = condition.is_some_and(|v| v.reason().is_some());
                 let template = value
                     .map_or(*default, |value| selected(value, arms, *default))
                     .filter(|_| !unavailable);
-                let child = template
-                    .map(|template| self.node(template, node.row.as_ref(), depth + 1, None))
+                let mut child = template
+                    .map(|template| self.node(template, row, depth + 1, None))
                     .transpose()?;
+                if let Some(child) = &mut child {
+                    child.condition = condition.map(|value| value.label.clone());
+                }
                 node.regions.push((arm, child));
             }
             TemplateNode::List {
@@ -630,7 +643,7 @@ fn selector_arm(value: &Datum) -> Option<u32> {
 }
 
 mod targets;
-pub(crate) use targets::{Target, bound_text, hole_targets};
+pub(crate) use targets::{Target, bound_text, hole_targets, text_payloads};
 
 fn collect_constants(
     plan: &ExecutablePlan,
@@ -668,7 +681,7 @@ fn collect_constants(
 }
 
 /// The renderer's depth-first, per-template event index.
-pub(crate) fn event_binding<'a>(
+pub fn event_binding<'a>(
     node: &'a TemplateNode,
     index: &mut usize,
 ) -> Option<(&'a Text, &'a EventBinding)> {
@@ -706,7 +719,7 @@ pub use composition::{
 };
 
 mod diff;
-pub(crate) use diff::{Mounted, Renderer};
+pub(crate) use diff::{Given, Mounted, Renderer, Typed, text_hash};
 
 #[cfg(test)]
 mod tests {

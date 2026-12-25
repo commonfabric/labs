@@ -98,6 +98,7 @@ fn vectors() -> Vec<RowMessage> {
             session_values: Vec::new(),
             dependencies: vec![hex("ff00")],
             evidence: Some(Vec::new()),
+            statement: vec![],
         })),
         RowMessage::Server(First(FirstMessage {
             seq: 1,

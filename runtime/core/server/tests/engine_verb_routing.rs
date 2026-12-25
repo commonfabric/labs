@@ -482,6 +482,7 @@ async fn a_history_fork_after_the_last_unsubscribe_keeps_the_directory_session()
             session_values: vec![],
             owning_row: None,
             dependencies: vec![],
+            statement: vec![],
         }),
     ] {
         browser
@@ -540,6 +541,7 @@ async fn signed_export_and_handler_with_the_same_number_on_one_mount() {
                     dependencies: vec![],
                     after_burst_id: None,
                     sealed_burst: None,
+                    statement: vec![],
                 })),
             }),
             signature: vec![],
@@ -2442,6 +2444,7 @@ async fn an_event_is_never_earlier_than_the_last_commit() {
         evidence: None,
         admitted_at_ms: ahead * 1000,
         random_seed: [0; 32],
+        provenance: None,
     };
     Sequencer::open(&mut store, BatchLimits::default())
         .unwrap()
@@ -3060,6 +3063,7 @@ async fn a_button_does_not_read_an_instance_that_is_closed_to_the_person() {
                 session_values: vec![],
                 owning_row: None,
                 dependencies: vec![],
+                statement: vec![],
             });
             owner
                 .send(Message::Binary(remove.encode().unwrap().into()))

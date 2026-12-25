@@ -233,6 +233,7 @@ impl Engine {
             return Err(client::usage("Unknown tool").into());
         }
         let mut proposal = None;
+        let limits = &readers::stated(&call.context.conversation);
         self.client.submit_through(None)?;
         if entry.is_some() {
             // The call was sent before. A second time, it goes as it went.
@@ -311,7 +312,13 @@ impl Engine {
             self.aim_at(call, name, id).await?;
             Some(
                 self.client
-                    .call_pinned(&export(&base, verb)?, args, id, self.catalog.space_plan)
+                    .call_pinned(
+                        &export(&base, verb)?,
+                        args,
+                        id,
+                        self.catalog.space_plan,
+                        limits,
+                    )
                     .await,
             )
         } else {
@@ -392,14 +399,14 @@ impl Engine {
                 self.aim(call, &inbox).await?;
                 Some(
                     self.client
-                        .call_pinned(&export(&inbox, "propose")?, offer, id, plan)
+                        .call_pinned(&export(&inbox, "propose")?, offer, id, plan, limits)
                         .await,
                 )
             } else {
                 self.aim(call, &address).await?;
                 Some(
                     self.client
-                        .call_pinned(&export(&address, &e.name)?, args, id, plan)
+                        .call_pinned(&export(&address, &e.name)?, args, id, plan, limits)
                         .await,
                 )
             }

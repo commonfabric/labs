@@ -843,11 +843,13 @@ impl Harness {
         let reply = viewer.core.deliver(b"CRAB\x01\x47\0\0\0\0");
         match success(&reply) {
             [] => None,
-            // A count of one, the subscription's number, and a blob.
+            // A count of one, the subscription's number, the values, and what
+            // the page states about them.
             edits => {
                 assert_eq!(edits[..4], 1u32.to_le_bytes());
                 assert_eq!(edits[4..8], viewer.subscription.to_le_bytes());
-                Some(edits[12..].to_vec())
+                let (length, edits) = edits[8..].split_first_chunk().unwrap();
+                Some(edits[..u32::from_le_bytes(*length) as usize].to_vec())
             }
         }
     }

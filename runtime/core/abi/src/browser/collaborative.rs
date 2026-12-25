@@ -4,6 +4,9 @@
 //! then positions in the pending document (offset, right association byte).
 //! Output is committed-over-pending, pending-over-committed, then mapped
 //! offsets. Lists, positions and string lengths use little-endian u32.
+//!
+//! `u64::MAX - 2` selects a request for the address of each of the painted
+//! templates in a list, which an editor needs before it can open.
 
 use super::*;
 use commonfabric_core_ir::collaborative::{Change, Edit};
@@ -18,6 +21,39 @@ fn edit(read: &mut Reader<'_>, len: u32) -> Result<Edit> {
         });
     }
     Edit::new(len, changes).map_err(|_| Error::Arguments)
+}
+
+impl Core {
+    pub(super) fn locate(&self, mut read: Reader<'_>) -> Result<Writer> {
+        let mut out = Writer::success();
+        let n = read.count(MAX_ITEMS, 5)?;
+        out.len(n)?;
+        for _ in 0..n {
+            let painted = render::read_instance(&mut read, 0)?;
+            let place = self.browser.locate(&painted);
+            out.byte(u8::from(place.is_some()))?;
+            if let Some(place) = place {
+                out.u32(place.subscription)?;
+                blob_out(&mut out, place.space)?;
+                blob_out(&mut out, place.instance)?;
+                out.len(place.path.len())?;
+                for step in place.path {
+                    out.u32(step.template.0)?;
+                    out.bytes(step.row.as_bytes())?;
+                    out.u32(step.slot)?;
+                }
+                out.bytes(&place.plan.0)?;
+                out.u32(place.view.0)?;
+                out.u32(place.template.0)?;
+                out.byte(u8::from(place.row.is_some()))?;
+                if let Some(row) = place.row {
+                    out.bytes(row.as_bytes())?;
+                }
+            }
+        }
+        read.finish()?;
+        Ok(out)
+    }
 }
 
 pub(super) fn map(mut read: Reader<'_>) -> Result<Writer> {

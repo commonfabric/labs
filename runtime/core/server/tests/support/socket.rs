@@ -463,6 +463,7 @@ pub(super) fn browser_event(socket: &Socket, space: u8, hash: PlanHash, id: &[u8
             .unwrap()
             .as_millis() as f64,
         owning_row: None,
+        provenance: Default::default(),
         arguments: [(
             0,
             Datum::new(Value::Int(7), LabelDictionary::new().public()),

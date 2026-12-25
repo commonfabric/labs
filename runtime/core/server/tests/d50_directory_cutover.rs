@@ -606,6 +606,7 @@ async fn delegation_then_row_write_advances_the_attached_browser() {
         session_values: vec![],
         owning_row: None,
         dependencies: vec![],
+        statement: vec![],
     });
     owner
         .send(Message::Binary(record.encode().unwrap().into()))
@@ -886,6 +887,7 @@ async fn a_reviewed_role_grant_changes_the_open_peers_view() {
         session_values: vec![],
         owning_row: None,
         dependencies: vec![],
+        statement: vec![],
     });
     admin
         .send(Message::Binary(message.encode().unwrap().into()))

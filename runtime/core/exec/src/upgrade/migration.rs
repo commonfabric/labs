@@ -319,6 +319,7 @@ impl<'a, 's> UpgradeEngine<'a, 's> {
             evidence: Some(self.input.current.hash().0.to_vec()),
             admitted_at_ms: self.event.now_ms,
             random_seed: [0; 32],
+            provenance: None,
         };
         self.stage.enqueue(event, overlay)?;
         self.turns += 1;

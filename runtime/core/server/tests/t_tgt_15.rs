@@ -389,6 +389,7 @@ fn reviewed_with_card(
                 session_scope_values: vec![0; 4],
                 sealed_burst: burst,
                 after_burst_id: None,
+                statement: vec![],
             })),
         }),
     };
@@ -1257,6 +1258,7 @@ async fn exercise_burst(
                             session_scope_values: vec![],
                             sealed_burst: Some(burst),
                             after_burst_id: None,
+                            statement: vec![],
                         })),
                     }),
                 };

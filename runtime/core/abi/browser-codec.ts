@@ -690,6 +690,35 @@ export const browserCoreCodec: HostCoreCodec = {
     return write.finish();
   },
 
+  encodeLocate(painted): Bytes {
+    const write = new FrameWriter();
+    write.u64(0xffff_ffff_ffff_fffdn);
+    write.list(painted, (instance) => writeInstance(write, instance));
+    return write.finish();
+  },
+
+  decodeLocate(payload) {
+    const read = new FrameReader(payload, "payload");
+    const places = read.list(() =>
+      optional(read, () => ({
+        subId: read.u32(),
+        space: read.identifier(),
+        instance: read.identifier(true),
+        path: read.list(() => ({
+          template: read.u32(),
+          row: rowId(read),
+          slot: read.u32(),
+        })),
+        planHash: rowId(read),
+        view: read.u32(),
+        template: read.u32(),
+        row: optional(read, () => rowId(read)),
+      }))
+    );
+    read.end();
+    return places;
+  },
+
   decodeSubmit(payload: Bytes): SubmitResult {
     const read = new FrameReader(payload, "payload");
     const render = batch(read);

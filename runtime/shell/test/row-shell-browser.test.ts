@@ -311,10 +311,15 @@ async function exerciseInstance(
             socket.on("framereceived", ({ payload }) => {
               if (typeof payload === "string") return;
               const message = decodeServerMessage(new Uint8Array(payload));
-              if (message.kind === "presence" && message.admitted) {
-                admitted = true;
+              if (message.kind !== "editors") return;
+              for (const { update, editors } of message.updates) {
+                if (update.kind === "presence" && update.admitted) {
+                  admitted = true;
+                }
+                if (update.kind === "editorClosed") {
+                  for (const { subId } of editors) closed.push(subId);
+                }
               }
-              if (message.kind === "editorClosed") closed.push(message.subId);
             });
           });
           await page.goto(route.href);

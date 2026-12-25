@@ -136,6 +136,7 @@ impl Effect {
             evidence: None,
             admitted_at_ms: NOW,
             random_seed: [8; 32],
+            provenance: None,
         };
         let check = OutboxCheck {
             sinks: &sinks(),

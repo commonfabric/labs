@@ -125,6 +125,7 @@ pub fn edit(f: &Fixture, room: Room, id: Id, text: &str) -> Result<Message> {
         dependencies: vec![],
         evidence: None,
         owning_row: None,
+        statement: vec![],
     };
     Ok(Message::binary(ClientMessage::Event(event).encode()?))
 }

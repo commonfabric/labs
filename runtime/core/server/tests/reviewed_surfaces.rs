@@ -336,6 +336,7 @@ impl MountedAction {
             session_values: vec![0; 4],
             owning_row: None,
             dependencies: vec![],
+            statement: vec![],
         }
     }
 

@@ -93,6 +93,7 @@ impl Event {
                 evidence,
                 admitted_at_ms: 0,
                 random_seed,
+                provenance: None,
             },
         })
     }

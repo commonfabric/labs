@@ -409,6 +409,7 @@ impl Prepared<'_> {
             evidence: None,
             admitted_at_ms: event.now_ms,
             random_seed: [0; 32],
+            provenance: None,
         };
         let overlay = EventOverlay::new(EventOutcome::Invocation {
             receipt: Box::new(receipt),

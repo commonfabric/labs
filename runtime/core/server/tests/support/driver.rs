@@ -332,6 +332,7 @@ impl RowDriver {
             session_values: vec![],
             dependencies: vec![],
             evidence: None,
+            statement: vec![],
         }
     }
 

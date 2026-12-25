@@ -2730,6 +2730,7 @@ export const Form = pattern((s:PatternState<Fields>,{utcDay})=>({
                 .unwrap()
                 .as_millis() as f64,
             owning_row: None,
+            provenance: Default::default(),
             arguments: Default::default(),
             dependencies: vec![],
         };

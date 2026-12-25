@@ -2508,6 +2508,7 @@ fn upgraded_interface_rows_are_visible_at_the_baseline_batch()
         evidence: None,
         admitted_at_ms: 0,
         random_seed: id(7),
+        provenance: None,
     };
     Sequencer::open(&mut store, BatchLimits::default())?.submit(
         vec![event],

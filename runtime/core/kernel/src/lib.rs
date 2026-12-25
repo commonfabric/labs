@@ -24,6 +24,8 @@ pub mod links;
 mod order;
 #[cfg(not(target_arch = "wasm32"))]
 mod prompt_slot;
+mod provenance;
+pub use provenance::Stated;
 pub mod ref_writes;
 use ref_writes::Writer;
 pub mod succession;

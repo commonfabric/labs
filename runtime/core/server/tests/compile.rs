@@ -294,6 +294,7 @@ fn only_the_current_space_owner_can_save_or_upgrade_a_verified_lineage() {
             retry_key: None,
             admitted_at_ms: 0,
             random_seed: [0; 32],
+            provenance: None,
         };
         let mut space = PatternSpace {
             id: [7; 32],

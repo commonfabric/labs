@@ -830,6 +830,7 @@ pub(crate) mod tests {
             evidence: None,
             admitted_at_ms: 12,
             random_seed: [1; 32],
+            provenance: None,
         };
         let report = Sequencer::open(&mut store, BatchLimits::default())?.submit(
             vec![event(1), event(2)],
@@ -1471,6 +1472,7 @@ pub(crate) mod tests {
                 evidence: None,
                 admitted_at_ms: 1,
                 random_seed: [1; 32],
+                provenance: None,
             };
             let options = BatchOptions {
                 derive: Some(&mut prepare),
@@ -1816,6 +1818,7 @@ pub(crate) mod tests {
             evidence: None,
             admitted_at_ms: 1,
             random_seed: [1; 32],
+            provenance: None,
         };
         Sequencer::open(&mut store, BatchLimits::default())
             .unwrap()

@@ -25,8 +25,14 @@ import {
   encodeSettled,
   outcomeQuery,
   outcomeTarget,
+  withoutDelivery,
 } from "./codec.ts";
-import { decodeTextEdit, encodeTextEdit } from "./collaborative.ts";
+import {
+  decodeTextEdit,
+  editorField,
+  editorFields,
+  encodeTextEdit,
+} from "./collaborative.ts";
 import { readCoseRecord } from "@commonfabric/identity/cose";
 import {
   decodeMaterialMessage,
@@ -43,29 +49,68 @@ import {
   spaceReviewSigningBytes,
 } from "./space.ts";
 
-/** Snapshot, join, leave, resume, publish, edit, closure and peer list vectors. */
-const editorFrames = [
-  "435241420123110000000300000002000000010000000300000000",
-  "435241420123110000000300000002000000010000000000000000",
-  "435241420123110000000300000002000000010000000200000000",
-  "4352414201231f0000000300000002000000010000000402000000000000000101000000cd00000000",
-  "43524142012327000000030000000200000001000000010200000000000000000000000100000001000000410000000000",
-  "435241420122290000000100000000000000030000000200000001000000000100000000000000020000003dd800de00000000",
-  "4352414201223900000001000000000000000300000002000000010000000102000000000000000101000000ab01000000000000000100000001000000410000000000",
-  "4352414201221900000001000000000000000300000002000000010000000200000000",
-  "4352414201245b00000001000000000000000300000002000000010000000101000000070000000000000021212121212121212121212121212121212121212121212121212121212121210200000000000000000000000100000001000000410000000000",
-  "4352414201241d0000000100000000000000030000000200000001000000000000000000000000",
-];
+/** Reads frames that a test of the Rust codec checks too. */
+function frames(...files: string[]): Bytes[] {
+  const core = new URL("../../../core/", import.meta.url);
+  return files.flatMap((file) =>
+    Deno.readTextFileSync(new URL(file, core)).trim().split("\n")
+  ).map((hex) => Uint8Array.fromHex(hex));
+}
+
+/**
+ * Messages about an editor, first as they are and then with `at`. The five
+ * requests are before the updates. Then come the reasons for closing an editor
+ * that only one with `at` gets, and one message with all updates.
+ */
+function editorFrames() {
+  const all = frames("protocol/tests/collaborative.hex").slice(0, -2);
+  const together = all.pop()!;
+  const reasons = all.splice(-4);
+  const half = all.length / 2;
+  const pairs = all.slice(0, half).map((plain, i) => ({
+    plain,
+    placed: all[half + i]!,
+  }));
+  return {
+    requests: pairs.slice(0, 5),
+    updates: pairs.slice(5),
+    reasons,
+    together,
+  };
+}
+
+/** The updates of a message for editors with `at`. */
+function editorUpdates(frame: Bytes) {
+  const message = decodeServerMessage(frame);
+  if (message.kind !== "editors") throw new Error(message.kind);
+  expect(encodeMessage(message)).toEqual(frame);
+  const routed = { ...message, session: 7 };
+  expect(decodeMessage(encodeMessage(routed))).toEqual(routed);
+  return message.updates;
+}
+
+/** The editor of the shared vectors. */
+const editor = { subId: 3, view: 2, hole: 1 };
+
+/** What the editor of template 5 belongs to, mounted sixth in its tab. */
+const at = {
+  space: "a1".repeat(32),
+  instance: "a2".repeat(32),
+  path: [{ template: 7, row: "a4".repeat(32), slot: 8 }],
+  planHash: "a3".repeat(32),
+  template: 5,
+  row: "a5".repeat(32),
+  mount: 6,
+};
 
 /** Reads complete CRAB frames shared by every session codec check. */
 function vectors(): Bytes[] {
-  const core = new URL("../../../core/", import.meta.url);
-  return ["server/tests/protocol-vectors.hex", "abi/tests/source.hex"]
-    .flatMap((file) =>
-      Deno.readTextFileSync(new URL(file, core)).trim().split("\n")
-    )
-    .concat(editorFrames)
-    .map((hex) => Uint8Array.fromHex(hex));
+  const { requests, updates, together } = editorFrames();
+  return frames("server/tests/protocol-vectors.hex", "abi/tests/source.hex")
+    .concat(
+      [...requests, ...updates].map((frame) => frame.plain),
+      together,
+    );
 }
 
 /** Replaces the empty field list and accounts for it in the body length. */
@@ -478,8 +523,115 @@ describe("codec", () => {
     expect(() => encodeTextEdit({ ...edit, changes: [] })).toThrow();
   });
 
+  it("says why an editor is closed only if its address has `at`", () => {
+    const frames = editorFrames().reasons;
+    const reasons = frames.map((frame) => {
+      const update = editorUpdates(frame)[0]!.update;
+      if (update.kind !== "editorClosed") throw new Error(update.kind);
+      const plain = { ...editor, seq: 1n, ...update };
+      expect(decodeMessage(encodeMessage(plain)))
+        .toEqual({ ...plain, reason: "withheld" });
+      return update.reason;
+    });
+    expect(reasons)
+      .toEqual(["limit", "changed", "unsupported", "unavailable"]);
+    // The reason follows the header, the sequence, the length and two kinds.
+    const later = frames[0]!;
+    later[10 + 8 + 4 + 2] = 99;
+    expect(decodeMessage(later)).toEqual({
+      kind: "editors",
+      seq: 1n,
+      updates: [{
+        update: { kind: "editorClosed", reason: "unknown" },
+        editors: [{ ...editor, at }],
+      }],
+    });
+  });
+
+  it("names the instance and the template of an editor in a request", () => {
+    for (const { plain, placed } of editorFrames().requests) {
+      const message = decodeMessage(placed);
+      expect(message).toEqual({ ...decodeMessage(plain), at });
+      if (message.kind === "unknown") throw new Error("Missing decoder");
+      expect(encodeMessage(message)).toEqual(placed);
+      const routed = { ...message, session: 7 };
+      expect(decodeMessage(encodeMessage(routed))).toEqual(routed);
+      const field = Array.from(placed.subarray(plain.length));
+      expect(() => decodeMessage(withFields(plain, 2, [...field, ...field])))
+        .toThrow("Duplicate editor address");
+      const [tag, length, ...rest] = field;
+      expect(() =>
+        decodeMessage(
+          withFields(plain, 1, [tag!, length! - 1, ...rest.slice(0, -1)]),
+        )
+      ).toThrow();
+    }
+  });
+
+  it("reads the updates of many editors from one message", () => {
+    const { updates, reasons, together } = editorFrames();
+    const each = updates.map(({ plain, placed }) => {
+      const [group, ...others] = editorUpdates(placed);
+      expect(others).toEqual([]);
+      expect(group!.editors).toEqual([{ ...editor, at }]);
+      expect(decodeMessage(plain))
+        .toEqual({ ...editor, seq: 1n, ...group!.update });
+      return group!.update;
+    });
+    for (const frame of reasons) each.push(editorUpdates(frame)[0]!.update);
+    const editors = [6, 7].map((mount) => ({
+      ...editor,
+      at: { ...at, mount },
+    }));
+    expect(editorUpdates(together))
+      .toEqual(each.map((update) => ({ update, editors })));
+
+    // The kind of the first update follows the sequence and the length.
+    together[10 + 8 + 4] = 35;
+    expect(() => decodeMessage(together)).toThrow("Invalid editor delivery");
+  });
+
+  it("names the instance and the template of an editor in an edit", () => {
+    const edit = {
+      subId: 3,
+      view: 2,
+      hole: 1,
+      base: 1n,
+      changes: [{ from: 0, to: 0, insert: "A" }],
+    };
+    const [plain, placed] = frames("protocol/tests/collaborative.hex")
+      .slice(-2);
+    expect(encodeTextEdit(edit)).toEqual(plain);
+    expect(encodeTextEdit({ ...edit, at })).toEqual(placed);
+    expect(decodeTextEdit(plain!)).toEqual(edit);
+    expect(decodeTextEdit(placed!)).toEqual({ ...edit, at });
+    expect(() => decodeTextEdit(placed!.subarray(0, 60))).toThrow();
+    expect(() => encodeTextEdit({ ...edit, at: { ...at, space: "a1" } }))
+      .toThrow("Invalid editor address");
+  });
+
+  it("reads at most 32 nested patterns around an editor", () => {
+    const [step] = at.path;
+    const place = (depth: number) => ({
+      subId: 3,
+      view: 2,
+      hole: 1,
+      at: { ...at, path: new Array<typeof step>(depth).fill(step) },
+    });
+    const [[tag, deepest]] = editorFields(place(32)) as [[number, Bytes]];
+    expect(editorField(tag, deepest)).toEqual({ at: place(32).at });
+    expect(() => editorFields(place(33))).toThrow("Too many patterns");
+
+    // The number of patterns comes after the space and the instance.
+    const deeper = new Uint8Array(deepest.length + 40);
+    deeper.set(deepest);
+    deeper.copyWithin(108, 68, deepest.length);
+    new DataView(deeper.buffer).setUint32(64, 33, true);
+    expect(() => editorField(tag, deeper)).toThrow("Invalid collection length");
+  });
+
   it("rejects sibling records after admission is lost", () => {
-    const bytes = Uint8Array.fromHex(editorFrames[8]);
+    const bytes = editorFrames().updates[3]!.plain;
     bytes[30] = 0;
     expect(() => decodeServerMessage(bytes)).toThrow("Unadmitted presence");
   });
@@ -505,6 +657,7 @@ describe("codec", () => {
         editorClosed: 34,
         editor: 35,
         presence: 36,
+        editors: 45,
       } satisfies Record<RowMessage["kind"], number>;
       const seen = new Set<string>();
       for (const frame of vectors()) {
@@ -549,6 +702,47 @@ describe("codec", () => {
       ).toThrow();
       expect(() => decodeClientMessage(withFields(frame, 1, [1, 0, 0, 0, 0])))
         .toThrow();
+    });
+
+    it("carries what the core states with an event, and removes its delivery number", () => {
+      const frame = vectors().find((bytes) => bytes[5] === 3)!;
+      const event = decodeClientMessage(frame);
+      if (event.kind !== "event") throw new Error("Expected event");
+      const statement = Uint8Array.of(7, 1, 0, 0, 0, 0, 0, 0, 2, 3);
+      const stated = { ...event, statement };
+      const bytes = encodeMessage(stated);
+      const field = [12, 10, 0, 0, 0, ...statement];
+      expect(bytes).toEqual(withFields(frame, 1, field));
+      expect(decodeClientMessage(bytes)).toEqual(stated);
+      // The bytes can be a part of a larger buffer.
+      const part = new Uint8Array(bytes.length + 3);
+      part.set(bytes, 3);
+      const again = withoutDelivery(part.subarray(3));
+      expect(again).toEqual(encodeMessage({
+        ...event,
+        statement: Uint8Array.of(0, 0, 0, 0, 0, 0, 0, 0, 2, 3),
+      }));
+      expect(part.subarray(3)).toEqual(bytes);
+      expect(withoutDelivery(frame)).toBe(frame);
+      expect(() =>
+        decodeClientMessage(withFields(frame, 1, [12, 1, 0, 0, 0, 0]))
+      )
+        .toThrow();
+      expect(() =>
+        decodeClientMessage(withFields(frame, 2, [...field, ...field]))
+      ).toThrow();
+    });
+
+    it("skips an unknown field of a text stream with the tag of an editor's place", () => {
+      const message = {
+        kind: "stream",
+        seq: 1n,
+        subId: 1,
+        hole: Uint8Array.of(2),
+        text: "A",
+      } as const;
+      const frame = withFields(encodeMessage(message), 1, [1, 1, 0, 0, 0, 9]);
+      expect(decodeServerMessage(frame)).toEqual(message);
     });
 
     it("skips one opaque frame without interpreting its body", () => {

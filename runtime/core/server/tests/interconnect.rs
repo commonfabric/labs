@@ -719,6 +719,7 @@ fn event(
         session_values: vec![],
         owning_row: None,
         dependencies: vec![],
+        statement: vec![],
     }
 }
 
@@ -880,6 +881,7 @@ fn signed_invocation(n: u8, anchor: [u8; 32], target: Target, verb: &SpaceVerb<'
                 dependencies: vec![],
                 session_scope_values: vec![],
                 authority: Authority::Ordinary,
+                statement: vec![],
             })),
         }),
         signature: vec![],
@@ -2128,6 +2130,7 @@ async fn add_row(route: &mut impl Session, (space, instance): Target, n: u8) {
         session_values: Default::default(),
         created_at: now() as f64,
         owning_row: None,
+        provenance: Default::default(),
         arguments: [(
             0,
             Datum::new(ExecValue::Int(7), LabelDictionary::new().public()),
@@ -3322,6 +3325,7 @@ export const Page = pattern((s:PatternState<{name?:Wish<string,"home","title">}>
         dependencies: vec![],
         evidence: None,
         created_at_ms: now() as f64,
+        statement: vec![],
     };
     let frame = invoke(&mut route, &inst_event).await;
     let Outcome::Committed { allocations } = &frame.outcomes[0].kind else {
@@ -3662,6 +3666,7 @@ export const Page = pattern((s:PatternState<{name?:Wish<string,"home","title">}>
         dependencies: vec![],
         evidence: None,
         created_at_ms: now() as f64,
+        statement: vec![],
     };
     let frame = invoke(&mut route, &inst_event).await;
     let Outcome::Committed { allocations } = &frame.outcomes[0].kind else {
@@ -4159,6 +4164,7 @@ export const Page = pattern((_s:PatternState<{}>)=>({
                         dependencies: vec![],
                         session_scope_values: vec![],
                         authority: Authority::Ordinary,
+                        statement: vec![],
                     })),
                 }),
                 signature: vec![],
@@ -4710,6 +4716,7 @@ async fn installed(connection: &quinn::Connection, n: u8, source: &str) -> (Rout
             session_values: vec![],
             owning_row: None,
             dependencies: vec![],
+            statement: vec![],
         },
     )
     .await;
@@ -4842,6 +4849,7 @@ export const Profile = pattern((s:PatternState<{name:Default<string,"Ada">}>)=>(
             session_values: vec![],
             owning_row: None,
             dependencies: vec![],
+            statement: vec![],
         };
         invoke(route, &event).await.outcomes.remove(0).kind
     }

@@ -483,6 +483,7 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
             session_values: vec![],
             owning_row: None,
             dependencies: vec![],
+            statement: vec![],
         });
         sockets[1]
             .send(Message::Binary(event.encode()?.into()))

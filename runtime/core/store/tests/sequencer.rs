@@ -18,9 +18,9 @@ use commonfabric_core_store::{
     events::PrincipalId,
     instances::Labeled,
     log::{
-        BatchRecord, BlobKind, EventOutcome, LoggedArgument, PlaneRecord, PriorFieldValue,
-        PriorRowState, RebuiltState, RefusalReason, RemoteBasisEntry, last_time, read_batch,
-        rebuild_at_batch,
+        BatchRecord, BlobKind, EventOutcome, LoggedArgument, LoggedOrigin, LoggedProvenance,
+        PlaneRecord, PriorFieldValue, PriorRowState, RebuiltState, RefusalReason, RemoteBasisEntry,
+        last_time, read_batch, rebuild_at_batch,
     },
     schema::{BlobRef, Index, RelationKey, Value},
     sequencer::{
@@ -206,6 +206,7 @@ fn event(ingress: u64) -> QueuedEvent {
         evidence: None,
         admitted_at_ms: -5,
         random_seed: [4; 32],
+        provenance: None,
     }
 }
 
@@ -482,6 +483,48 @@ fn t_call_23_replay_skips_refused_invocations_and_retains_their_receipts() {
             Ok(())
         })
         .unwrap();
+}
+
+/// A replay compares the bytes of an entry, so it must not leave a part out
+/// that events do not have at present.
+#[test]
+fn a_replay_keeps_what_a_session_stated_with_an_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = installed(&dir.path().join("source"));
+    let mut stated = event(1);
+    stated.provenance = Some(Box::new(LoggedProvenance {
+        trigger: LoggedOrigin {
+            expires: Some(5),
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+    let mut refuse = |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+        let outcome = EventOutcome::Refused(RefusalReason::Fault);
+        Ok(EventOverlay::new(outcome))
+    };
+    let events = vec![stated.clone(), event(2)];
+    Sequencer::open(&mut store, BatchLimits::default())
+        .unwrap()
+        .submit(events, &mut refuse, BatchOptions::default())
+        .unwrap();
+    let mut copy = installed(&dir.path().join("replay"));
+    let replayed = store.read(|snapshot| {
+        Sequencer::open(&mut copy, BatchLimits::default())?.replay_batch(
+            snapshot,
+            0,
+            1,
+            &mut |_, _, _| panic!("Refused handler ran"),
+            BatchOptions::default(),
+        )
+    });
+    replayed.unwrap();
+    let events = |store: &Store| {
+        let batch = store.read(|snapshot| read_batch(snapshot, 0, 1));
+        batch.unwrap().unwrap().events
+    };
+    assert_eq!(events(&copy)[0].provenance, stated.provenance);
+    assert_eq!(events(&copy), events(&store));
 }
 
 fn mixed(event: &QueuedEvent, view: &mut OverlayView<'_>) -> Result<EventOverlay> {

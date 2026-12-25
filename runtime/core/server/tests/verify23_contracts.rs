@@ -215,7 +215,9 @@ fn signed_open(addr: SocketAddr, challenge: &[u8], chain: Vec<Vec<u8>>) -> Open 
             "acts-for-write-bound",
             "lock-edits",
             "d52-compact",
-            "first-view"
+            "first-view",
+            "editor-occurrence",
+            "event-provenance"
         ]
     );
     assert_eq!(requires, ["base"]);
@@ -265,7 +267,9 @@ async fn t_conn_1_13_signed_description_extensions_and_feature_negotiation() {
             "acts-for-write-bound",
             "lock-edits",
             "d52-compact",
-            "first-view"
+            "first-view",
+            "editor-occurrence",
+            "event-provenance"
         ])
     );
     assert_eq!(body["requires"], json!(["base"]));
@@ -546,6 +550,7 @@ fn call(app: Space, desc: &Described, n: u8, name: &str) -> EventMessage {
         owning_row: None,
         dependencies: vec![],
         evidence: None,
+        statement: vec![],
     }
 }
 

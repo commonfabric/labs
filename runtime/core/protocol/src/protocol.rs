@@ -17,6 +17,7 @@ use std::{collections::HashSet, error::Error, fmt, hash::Hash};
 pub use crate::outcome::{
     self as call, Disposition, Minted, Reason, ReasonClass, Shown, Unsupported,
 };
+use crate::statement::{FIELD, Provenance};
 use wire::{Reader, Result, Writer};
 
 pub use crate::MAX_IDENTIFIER_BYTES;
@@ -109,6 +110,8 @@ pub struct ReadOptions {
     pub generation: Option<u64>,
     pub once: bool,
     pub projection: Option<Vec<u32>>,
+    /// What the session states about the session values.
+    pub provenance: Option<Provenance>,
 }
 
 fn decode_with_generation<T>(
@@ -227,6 +230,12 @@ fn decode_extended<T>(
                     return Err(CodecError("Invalid session values").into());
                 }
                 *session_values = value;
+            } else if kind == 0 && tag == FIELD {
+                let provenance = Provenance::decode(&value).ok();
+                if options.provenance.is_some() || provenance.is_none() {
+                    return Err(CodecError("Invalid provenance").into());
+                }
+                options.provenance = provenance;
             } else if kind == 0 && tag == 3 {
                 if once.is_some() || !matches!(value.as_slice(), [0] | [1]) {
                     return Err(CodecError("Invalid once flag").into());
@@ -391,6 +400,8 @@ pub struct EventMessage {
     pub session_values: Vec<u8>,
     pub dependencies: Vec<Identifier>,
     pub evidence: Option<Vec<u8>>,
+    /// The encoded [`Statement`](crate::statement::Statement), or empty.
+    pub statement: Vec<u8>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -640,6 +651,13 @@ impl SubscribeMessage {
         if !session_values.is_empty() {
             fields.push((10, session_values));
         }
+        if let Some(provenance) = &options.provenance {
+            if self.session_values.is_empty() {
+                return Err(CodecError("Provenance without session values"));
+            }
+            let provenance = provenance.encode();
+            fields.push((FIELD, provenance.map_err(|_| CodecError("Provenance"))?));
+        }
         bytes.truncate(bytes.len() - 4);
         bytes.extend_from_slice(&(fields.len() as u32).to_le_bytes());
         for (tag, value) in fields {
@@ -726,7 +744,8 @@ impl ClientMessage {
                 distinct(m.dependencies.iter())?;
                 w.list(&m.dependencies, |w, id| w.identifier(id))?;
                 w.optional(m.evidence.as_deref(), Writer::blob)?;
-                w.u32(u32::from(m.plan.is_some()) + u32::from(branch.is_some()))?;
+                let fields = [m.plan.is_some(), branch.is_some(), !m.statement.is_empty()];
+                w.u32(fields.into_iter().map(u32::from).sum())?;
                 if let Some(plan) = m.plan {
                     w.u8(EVENT_PLAN)?;
                     w.blob(&plan)?;
@@ -734,6 +753,10 @@ impl ClientMessage {
                 if let Some(id) = branch {
                     w.u8(6)?;
                     w.blob(&id.to_le_bytes())?;
+                }
+                if !m.statement.is_empty() {
+                    w.u8(FIELD)?;
+                    w.blob(&m.statement)?;
                 }
                 return w.finish_fields();
             }
@@ -1109,6 +1132,7 @@ fn read_client_scoped(
                 session_values: r.blob()?,
                 dependencies: r.list(Reader::identifier)?,
                 evidence: r.optional(Reader::blob)?,
+                statement: vec![],
             };
             distinct(event.dependencies.iter())?;
             for (tag, bytes) in r.list(|r| Ok((r.u8()?, r.blob()?)))? {
@@ -1123,6 +1147,11 @@ fn read_client_scoped(
                             .try_into()
                             .map_err(|_| CodecError("Invalid event plan"))?,
                     );
+                } else if tag == FIELD {
+                    if !event.statement.is_empty() || bytes.is_empty() {
+                        return Err(CodecError("Invalid event statement"));
+                    }
+                    event.statement = bytes;
                 }
             }
             ClientMessage::Event(event)
@@ -1442,6 +1471,7 @@ fn event_time(ms: f64) -> Result<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use commonfabric_core_kernel::Stated;
 
     #[test]
     fn a_refusal_keeps_its_reason() {
@@ -1485,9 +1515,18 @@ mod tests {
         message.session_values = vec![7, 8, 9];
         let options = ReadOptions {
             rows: true,
+            provenance: Some(Provenance {
+                fields: vec![Stated::default()],
+                ..Default::default()
+            }),
             ..Default::default()
         };
         let bytes = message.encode_scoped(&options, Some(4)).unwrap();
+        // An older server skips the provenance of the values, which comes last.
+        let end = [&[12, 17, 0, 0, 0][..], &[0; 12], &[1, 0, 0, 0, 0]].concat();
+        assert!(bytes.ends_with(&end));
+        let malformed = [&bytes[..bytes.len() - 1], &[255]].concat();
+        assert!(ClientMessage::decode_scoped(&malformed).is_err());
         assert_eq!(
             ClientMessage::decode_scoped(&bytes).unwrap(),
             (ClientMessage::Subscribe(message.clone()), options, Some(4))

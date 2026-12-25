@@ -184,6 +184,7 @@ fn events(store: &mut Store, start: u32, count: u32, score: impl Fn(u32) -> i64)
                 evidence: None,
                 admitted_at_ms: 0,
                 random_seed: [1; 32],
+                provenance: None,
             })
             .collect();
         let report = sequencer
@@ -317,6 +318,7 @@ fn wake_and_first_window_are_independent_of_unrelated_history() {
                     evidence: None,
                     admitted_at_ms: 0,
                     random_seed: [1; 32],
+                    provenance: None,
                 })
                 .collect();
             sequencer

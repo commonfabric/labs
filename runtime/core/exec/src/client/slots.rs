@@ -38,7 +38,7 @@ struct Tree {
     active: Vec<Rc<Context>>,
 }
 
-struct Context {
+pub(super) struct Context {
     key: ChildKey,
     hash: PlanHash,
     instance: Vec<u8>,
@@ -65,8 +65,72 @@ impl QueryBindings for Context {
     }
 }
 
+/// Where a painted template is. A press on the template and a text editor in it
+/// take the instance and the plan that they address from here.
+pub(super) struct Occurrence<'a> {
+    /// The subscription that shows it.
+    pub subscription: u32,
+    pub instance: &'a [u8],
+    /// The nested patterns of the instance around it, from the outside.
+    pub path: &'a [Step],
+    pub plan: PlanHash,
+    pub template: TemplateId,
+    /// The list item that it shows.
+    pub row: Option<&'a OutputRow>,
+    pub owner: Owner<'a>,
+}
+
+/// What has painted a template.
+pub(super) enum Owner<'a> {
+    /// The subscription, from its own plan.
+    Page,
+    /// The server, in a slot of the page.
+    Window(&'a projected::Entry),
+    /// The browser, in a slot of the page.
+    Child(&'a Context),
+}
+
+impl Occurrence<'_> {
+    /// Finds the event binding of a gesture on a template in a slot.
+    pub fn event(
+        &self,
+        gesture: &Gesture,
+        plans: &PlanMap<PlanHash, Rc<InstalledPlan>>,
+    ) -> Option<EventSource> {
+        let hash = self.plan;
+        let plan = plans.get(&hash)?.verified();
+        let def = &plan.templates[&self.template];
+        let (_, binding) = render::event_binding(&def.root, &mut (gesture.binding as usize))
+            .filter(|(name, _)| **name == gesture.event_type)?;
+        let mut binding = binding.clone();
+        let (world, projected) = match self.owner {
+            Owner::Page => return None,
+            Owner::Child(context) => (context.world.clone(), None),
+            Owner::Window(entry) => {
+                let mut target = hash;
+                if let EventBindingTarget::VerbRef {
+                    reference: Binding::Input { input },
+                } = binding.target
+                {
+                    let (host, handler) = entry.verb(input)?;
+                    target = host;
+                    binding.target = EventBindingTarget::Handler { handler };
+                }
+                (Default::default(), Some(target))
+            }
+        };
+        Some(EventSource {
+            plan: hash,
+            instance: self.instance.to_vec(),
+            world,
+            row: self.row.cloned(),
+            binding,
+            projected,
+        })
+    }
+}
+
 pub(super) struct EventSource {
-    pub id: u32,
     pub plan: PlanHash,
     pub instance: Vec<u8>,
     pub world: World,
@@ -117,6 +181,16 @@ pub(super) fn explicit(instance: &mut InstanceRef) -> &mut u32 {
 
 pub(super) const CHILD: u32 = 1 << 31;
 
+impl Tree {
+    /// The number that the renderer of a child gave to a painted template.
+    fn local(&self, painted: &InstanceRef) -> Option<InstanceRef> {
+        let mut painted = painted.clone();
+        let target = explicit(&mut painted);
+        *target = *self.ids.iter().find(|(_, global)| *global == target)?.0;
+        Some(painted)
+    }
+}
+
 impl Trees {
     pub fn contains(&self, id: u32) -> bool {
         self.trees.contains_key(&id)
@@ -145,40 +219,54 @@ impl Trees {
         }
     }
 
-    /// Finds the event binding of a gesture in an embedded view of a
-    /// subscription. Returns nothing if none shows its element any more.
+    /// Everything that the page shows of a subscription. Also returns whether the
+    /// view itself shows `painted`, and the number that its renderer gave it.
+    pub fn shown<'a>(
+        &'a self,
+        subscription: u32,
+        page: Option<&'a render::Mounted>,
+        painted: &InstanceRef,
+    ) -> Option<(provenance::Shown<'a>, bool, InstanceRef)> {
+        let tree = self.trees.get(&subscription);
+        let in_page = page.is_some_and(|page| page.find(painted).is_some());
+        let instance = if in_page {
+            painted.clone()
+        } else {
+            tree?.local(painted)?
+        };
+        let mut parts = Vec::new();
+        if let Some(windows) = tree.and_then(|tree| tree.windows.as_ref()) {
+            parts.extend(windows.parts());
+        } else if let Some(tree) = tree {
+            let children = tree.composition.children();
+            parts.extend(children.map(|(slot, root)| provenance::Part {
+                in_page: *explicit(&mut slot.instance.clone()) & CHILD == 0,
+                slot: slot.clone(),
+                root,
+            }));
+        }
+        Some((provenance::Shown { page, parts }, in_page, instance))
+    }
+
+    /// Finds a painted template in an embedded view of a subscription.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
-    pub fn event(
-        &self,
-        id: u32,
-        gesture: &mut Gesture,
-        plans: &PlanMap<PlanHash, Rc<InstalledPlan>>,
-    ) -> Option<EventSource> {
-        let tree = self.trees.get(&id)?;
-        let target = explicit(&mut gesture.instance);
-        *target = *tree.ids.iter().find(|(_, global)| *global == target)?.0;
+    pub fn occurrence(&self, subscription: u32, painted: &InstanceRef) -> Option<Occurrence<'_>> {
+        let tree = self.trees.get(&subscription)?;
+        let painted = tree.local(painted)?;
         if let Some(windows) = &tree.windows {
-            return windows.event(gesture, plans, id);
+            return windows.occurrence(&painted, subscription);
         }
-        for hash in tree.active.iter().map(|c| c.hash).collect::<PlanSet<_>>() {
-            let plan = plans[&hash].verified();
-            if let Ok((key, binding, row)) = tree.composition.event(&plan, gesture) {
-                let context = tree
-                    .active
-                    .iter()
-                    .find(|c| c.hash == hash && &c.key == key)?;
-                return Some(EventSource {
-                    id,
-                    plan: hash,
-                    instance: context.instance.clone(),
-                    world: context.world.clone(),
-                    row: row.cloned(),
-                    binding: binding.clone(),
-                    projected: None,
-                });
-            }
-        }
-        None
+        let (key, plan, template, row) = tree.composition.mounted(&painted)?;
+        let context = (tree.active.iter()).find(|c| c.hash == plan && c.key == *key)?;
+        Some(Occurrence {
+            subscription,
+            instance: &context.instance,
+            path: &[],
+            plan,
+            template,
+            row,
+            owner: Owner::Child(context),
+        })
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -194,6 +282,7 @@ impl Trees {
             evaluator,
             library,
             root,
+            typed,
             remaining,
             labels,
             counters,
@@ -220,6 +309,7 @@ impl Trees {
                 node: root,
                 changes: &roots.changes,
                 first_child: CHILD,
+                typed,
             }),
         )?;
         tree.active = library.into_contexts();
@@ -339,6 +429,7 @@ pub(super) struct Paint<'a> {
     pub evaluator: &'a Evaluator<'a>,
     pub library: Library<'a>,
     pub root: Option<&'a render::Mounted>,
+    pub typed: render::Typed,
     pub remaining: u64,
     pub labels: &'a mut LabelDictionary,
     pub counters: &'a mut EvalCounters,

@@ -36,6 +36,7 @@ import {
   encodeSettled,
   type EventOutcome,
   FrameWriter,
+  withoutDelivery,
 } from "../src/protocol/mod.ts";
 import { testDom } from "./dom.ts";
 import { Setter, VisibleRows } from "../src/trusted/burst.ts";
@@ -164,6 +165,8 @@ function recoveryHost(
     },
     codec: {
       encodeGesture: () => bytes(),
+      encodeLocate: () => bytes(),
+      decodeLocate: () => [],
       decodeSubmit: () => ({ subId: 1, event, changes: [] }),
       decodeChanges: () => ({ changes: [] }),
       encodeDelivery: (b) => b,
@@ -755,7 +758,7 @@ describe("D52 session-bound interactions", () => {
     }
   });
 
-  function sharedSocket(linked = false) {
+  function sharedSocket(linked = false, offers?: readonly string[]) {
     const { key, binding } = fixture();
     const sent: Bytes[] = [];
     const target = new EventTarget();
@@ -784,6 +787,7 @@ describe("D52 session-bound interactions", () => {
         token: bytes(),
         limits: { message: 65536, window: 50, eventsPerSecond: 1 },
         serverSignature: bytes(0),
+        ...(offers && { offers }),
       },
       binding,
       key,
@@ -989,6 +993,24 @@ describe("D52 session-bound interactions", () => {
     expect(sent).toHaveLength(1);
     expect(decodeSigned(sent[0])).toMatchObject({ spaceId: publicKey });
     transport.close();
+  });
+
+  it("signs what the core states only for a server that reads it", () => {
+    for (const offers of [undefined, ["event-provenance"]]) {
+      const { socket, transport, sent, event, space, publicKey } = sharedSocket(
+        false,
+        offers,
+      );
+      bindBootstrapKey(socket, { spaceId: space, spaceKey: publicKey.toHex() });
+      const message = decodeClientMessage(event);
+      if (message.kind !== "event") throw new Error("Expected event");
+      const statement = bytes(25, 1);
+      transport.send(encodeMessage({ ...message, statement }));
+      const signed = decodeSigned(sent[0]);
+      if (signed.kind !== "event") throw new Error("Expected event");
+      expect(signed.statement).toEqual(offers && statement);
+      transport.close();
+    }
   });
 
   for (const mismatch of [false, true]) {
@@ -1400,17 +1422,22 @@ describe("D52 session-bound interactions", () => {
       space: parseDid(key.did)!.toHex(),
       planHash: space.planHash.toHex(),
       dependencies: [bytes(16, 6).toHex()],
+      statement: bytes(25, 7),
     };
+    const later = decodeClientMessage(withoutDelivery(encodeMessage(request)));
+    if (later.kind !== "event") throw new Error("Missing event");
     const second = { ...binding, sessionSlot: 4, sessionAnchor: bytes(32, 9) };
     const a = decodeSigned(
       signInvocation(request, publicKey, binding, key, 3n, 0),
     );
     const b = decodeSigned(
-      signInvocation(request, publicKey, second, key, 1n, 0),
+      signInvocation(later, publicKey, second, key, 1n, 0),
     );
     if (a.kind !== "event" || b.kind !== "event") {
       throw new Error("Missing event");
     }
+    expect(a.statement).toEqual(request.statement);
+    expect(b.statement?.toHex()).toEqual("00".repeat(8) + "07".repeat(17));
     expect(a.clientEventId).toEqual(b.clientEventId);
     expect(a.dependencies.toHex()).toEqual(
       "0100000010000000" + request.dependencies[0],
@@ -1418,6 +1445,9 @@ describe("D52 session-bound interactions", () => {
     expect(a.dependencies).toEqual(b.dependencies);
     expect(verify(a, second, publicKey, space)).toBe(false);
     expect(verify(b, second, publicKey, space)).toBe(true);
+    expect(
+      verify({ ...b, statement: a.statement }, second, publicKey, space),
+    ).toBe(false);
     expect(() => signInvocation(request, bytes(1952, 1), second, key, 1n, 0))
       .toThrow();
   });

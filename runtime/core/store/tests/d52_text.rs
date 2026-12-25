@@ -136,6 +136,7 @@ fn run(order: &[u8], parent: Vec<Span>, coord: u32, independent: bool) -> String
         evidence: None,
         admitted_at_ms: 100,
         random_seed: [4; 32],
+        provenance: None,
     };
     let ordinary = |n, view: &OverlayView<'_>, overlay: &mut EventOverlay| {
         let (base, from, to, insert) = match n {

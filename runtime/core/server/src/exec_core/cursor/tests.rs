@@ -614,6 +614,7 @@ fn commit(store: &mut Store, key: RelationKey, id: [u8; 32], row: Option<Row>) {
         evidence: None,
         admitted_at_ms: 0,
         random_seed: [0; 32],
+        provenance: None,
     };
     let mut write = |_: &QueuedEvent, _: &mut OverlayView<'_>| {
         let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));

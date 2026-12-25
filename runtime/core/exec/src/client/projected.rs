@@ -357,12 +357,22 @@ fn hidden_region(
 const UNAVAILABLE: &str = "This item is not available.";
 
 #[derive(Clone)]
-struct Entry {
+pub(super) struct Entry {
     id: u32,
     parent: SlotRef,
     instance: Id,
+    /// The nested patterns of `instance` down to this one.
+    path: Vec<Step>,
     plan: PlanHash,
     verbs: PlanTable<InputId, (Id, PlanHash, HandlerId)>,
+}
+
+impl Entry {
+    /// The plan and the handler of a verb that the page passes in.
+    pub fn verb(&self, input: InputId) -> Option<(PlanHash, HandlerId)> {
+        let (_, plan, handler) = *self.verbs.get(&input)?;
+        Some((plan, handler))
+    }
 }
 
 #[derive(Clone, Default)]
@@ -375,38 +385,36 @@ pub(super) struct Windows {
 }
 
 impl Windows {
-    pub(super) fn event(
+    /// The children that are drawn, each with the slot that shows it.
+    pub(super) fn parts(&self) -> impl Iterator<Item = provenance::Part<'_>> {
+        self.entries.iter().filter_map(|entry| {
+            let mut slot = entry.parent.clone();
+            let owner = slots::explicit(&mut slot.instance);
+            let in_page = *owner & slots::CHILD != 0;
+            *owner &= !slots::CHILD;
+            Some(provenance::Part {
+                in_page,
+                slot,
+                root: self.renderer.root(entry.id)?,
+            })
+        })
+    }
+
+    pub(super) fn occurrence(
         &self,
-        gesture: &Gesture,
-        plans: &PlanMap<PlanHash, Rc<InstalledPlan>>,
-        id: u32,
-    ) -> Option<slots::EventSource> {
-        let (key, node) = self.renderer.mounted(&gesture.instance)?;
+        painted: &InstanceRef,
+        subscription: u32,
+    ) -> Option<slots::Occurrence<'_>> {
+        let (key, node) = self.renderer.mounted(painted)?;
         let entry = self.entries.iter().find(|e| e.id == key)?;
-        let plan = plans.get(&entry.plan)?.verified();
-        let def = &plan.templates[&node.template];
-        let (name, binding) = render::event_binding(&def.root, &mut (gesture.binding as usize))?;
-        if *name != gesture.event_type {
-            return None;
-        }
-        let mut binding = binding.clone();
-        let mut target = entry.plan;
-        if let EventBindingTarget::VerbRef {
-            reference: Binding::Input { input },
-        } = binding.target
-        {
-            let (_, host, handler) = *entry.verbs.get(&input)?;
-            target = host;
-            binding.target = EventBindingTarget::Handler { handler };
-        }
-        Some(slots::EventSource {
-            id,
-            plan: entry.plan,
-            instance: entry.instance.as_bytes().to_vec(),
-            world: Default::default(),
-            row: node.row.clone(),
-            binding,
-            projected: Some(target),
+        Some(slots::Occurrence {
+            subscription,
+            instance: entry.instance.as_bytes(),
+            path: &entry.path,
+            plan: node.plan,
+            template: node.template,
+            row: node.row.as_ref(),
+            owner: slots::Owner::Window(entry),
         })
     }
 
@@ -452,6 +460,7 @@ impl Windows {
         counters: &mut EvalCounters,
         ids: &mut PlanTable<u32, u32>,
     ) -> Result<Vec<Command>, Refusal> {
+        self.renderer.share_typed(subscriptions);
         let mut output = vec![];
         let old_texts = std::mem::take(&mut self.texts);
         let mut old = std::mem::take(&mut self.entries);
@@ -755,6 +764,15 @@ impl Windows {
                     other => Command::Render(other),
                 });
             }
+            let mut path = Vec::new();
+            if let TemplateNode::Application { .. } = site {
+                path.extend(owner_entry.into_iter().flat_map(|entry| &entry.path));
+                path.push(Step {
+                    template: m.template,
+                    row: m.row,
+                    slot: m.slot,
+                });
+            }
             // Several hidden slots can share the same list window.
             owner_images.insert(index as u32 + 1, delivered);
             rendered[index] = Some(self.entries.len());
@@ -762,6 +780,7 @@ impl Windows {
                 id: local,
                 parent: parent_slot,
                 instance: m.instance,
+                path,
                 plan: m.plan,
                 verbs,
             });

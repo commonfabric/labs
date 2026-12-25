@@ -370,6 +370,7 @@ async function page(
             sessionValues: none,
             createdAtMs,
             dependencies: [],
+            statement: new Uint8Array(25),
           },
           changes: [...take().changes, ...predictions.shift() ?? []],
         }),
@@ -381,6 +382,8 @@ async function page(
         taken.push(payload?.value ?? "press");
         return none;
       },
+      encodeLocate: () => none,
+      decodeLocate: () => [],
       decodeSubmit: batch,
       decodeChanges: batch,
       encodeDelivery: (bytes) => bytes,
@@ -1287,6 +1290,19 @@ describe("a press on a reviewed control", () => {
     f.expectSigned(f.sent[1], { 0: "Hello" }, { time: 1000 });
     expect([...f.made]).toEqual([[eventId(1), 1000], [eventId(2), 1000]]);
   });
+
+  for (const confirmed of [false, true]) {
+    const how = confirmed ? "with" : "without";
+    it(`names the delivery that the person saw, ${how} a confirmation`, async () => {
+      await using f = await page([0], "input", { confirmed });
+      const pressed = f.press();
+      // The page shows the second delivery before the press is sent.
+      f.deliver({ 1: "$11" });
+      await pressed;
+      const statement = f.sent[0].statement!.slice();
+      expect(new DataView(statement.buffer).getBigUint64(0, true)).toBe(1n);
+    });
+  }
 
   describe("that a trusted surface confirms", () => {
     it("discloses the typed text", async () => {

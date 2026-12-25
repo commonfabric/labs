@@ -777,6 +777,7 @@ fn sustained_text_appends_survive_a_backlog_of_small_segments() {
             evidence: None,
             admitted_at_ms: 0,
             random_seed: [4; 32],
+            provenance: None,
         };
         let report = seq
             .submit(

@@ -2,6 +2,7 @@
 
 use commonfabric_core_identity::{MlDsa65Did, SigningKey};
 use commonfabric_core_ir::{bundle::content_hash, plan::LineageId};
+use commonfabric_core_kernel::Clause;
 use commonfabric_core_protocol::admin::{self as space_instance, SpaceVerb, SpaceVerbId};
 use commonfabric_core_protocol::protocol::{ClientMessage, EventMessage};
 use commonfabric_core_protocol::space::{
@@ -182,12 +183,15 @@ impl Client {
     /// for a local verb. A `busy` reply means the server did not admit the call,
     /// so the client retries within the outage budget. For any other incomplete
     /// outcome the caller can check the journal before deciding to replay.
+    /// `limits` are the clauses of the labels of everything that a model had
+    /// read when it chose the call.
     pub async fn call_pinned(
         &mut self,
         address: &Address,
         args: Json,
         id: Id,
         plan: Id,
+        limits: &[Clause],
     ) -> Result<LabeledOutcome> {
         let mut lease = self.clone();
         lease.auto_reconnect = false;
@@ -208,6 +212,7 @@ impl Client {
             &mut outage,
             target,
             args,
+            limits,
             id,
             Gesture::AsNeeded(None),
             &mut |_| Ok(false),
@@ -232,16 +237,18 @@ impl Client {
         {
             return Err("Unexpected space interface".into());
         }
-        Box::pin(self.submit_target(&mut outage, t, args, id, gesture, confirm)).await
+        Box::pin(self.submit_target(&mut outage, t, args, &[], id, gesture, confirm)).await
     }
 
     /// Confirms (if reviewed), journals and sends the call once, then
     /// waits out `busy` replies within `outage`.
+    #[allow(clippy::too_many_arguments)]
     async fn submit_target(
         &mut self,
         outage: &mut Outage,
         t: Target,
         args: Json,
+        limits: &[Clause],
         id: Id,
         gesture: Gesture,
         confirm: &mut (impl FnMut(&Json) -> Result<bool> + ?Sized),
@@ -252,7 +259,7 @@ impl Client {
         if gesture != Gesture::AsNeeded(None) && reviewed.is_none() {
             return Err(usage("Expected a reviewed space verb").into());
         }
-        let (event, instances) = if reserved {
+        let (mut event, instances) = if reserved {
             let arguments = values::reserved(&t.export, &args)?;
             let evidence = if let (Some(verb), Gesture::AsNeeded(surface)) = (reviewed, gesture) {
                 let surface = surface.unwrap_or(Surface::Terminal);
@@ -291,6 +298,7 @@ impl Client {
                     session_values: vec![],
                     owning_row: None,
                     dependencies: vec![],
+                    statement: vec![],
                 },
                 vec![],
             )
@@ -306,6 +314,9 @@ impl Client {
             )
             .await?
         };
+        if !limits.is_empty() {
+            event.statement = values::statement(&t.export, &args, limits)?;
+        }
         let bytes = ClientMessage::Event(event).encode_scoped(self.branch)?;
         let first = Box::pin(self.submit_once(
             id,
@@ -359,6 +370,7 @@ impl Client {
             session_values: vec![],
             owning_row: None,
             dependencies: vec![],
+            statement: vec![],
         };
         self.submit_labeled(
             id,
@@ -432,6 +444,7 @@ impl Client {
                     dependencies: vec![],
                     after_burst_id: None,
                     sealed_burst: None,
+                    statement: vec![],
                 })),
             }),
             signature: vec![],

@@ -141,6 +141,7 @@ async fn t_conn_16_and_space_12_signed_grant_has_no_preflight_and_slots_are_isol
                 dependencies: vec![],
                 after_burst_id: None,
                 sealed_burst: None,
+                statement: vec![],
             })),
         }),
         signature: vec![],
@@ -992,6 +993,7 @@ async fn co_owner_recovers_and_retries_branch_changes_outside_the_sequence_windo
                     session_scope_values: vec![],
                     after_burst_id: None,
                     sealed_burst: None,
+                    statement: vec![],
                 })),
             }),
         };
@@ -1470,6 +1472,7 @@ export default pattern((s: PatternState<State>)=>({
                 session_values: vec![],
                 owning_row: None,
                 dependencies: vec![],
+                statement: vec![],
             },
         )
         .await;
@@ -1626,6 +1629,7 @@ async fn missing_branch_and_application_outcomes_leave_the_preview_deadline_live
         session_values: vec![],
         owning_row: None,
         dependencies: vec![],
+        statement: vec![],
     });
     let reply = exchange(&mut owner, draft.encode_scoped(Some(branch)).unwrap()).await;
     let (original, _) = FrameMessage::decode_batch(&reply).unwrap();
@@ -2088,6 +2092,73 @@ fn assert_expired(reply: &FrameMessage) {
     );
 }
 
+/// The number of a delivery is valid on one connection. A page that sends an
+/// event again on another one leaves the number out before it signs.
+#[tokio::test]
+async fn an_event_sent_again_without_its_delivery_number_gets_the_first_answer() {
+    use commonfabric_core_abi::space::arguments;
+    use commonfabric_core_kernel::Stated;
+    use commonfabric_core_protocol::statement::{Provenance, Statement};
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let setter = install_live_setter(&server).await;
+    let (text, created) = (call::Value::text(&"Kitchen".into()), now());
+    let sign = |session: &wire::Session, delivery| {
+        let typed = Stated {
+            typed: true,
+            ..Default::default()
+        };
+        let statement = Statement {
+            delivery,
+            control: None,
+            provenance: Provenance {
+                arguments: vec![(0, typed)],
+                ..Default::default()
+            },
+        };
+        let mut signed = wire::Signed {
+            request_id: 1,
+            session_slot: 0,
+            space: key(10).public_key().to_vec(),
+            signature: vec![],
+            body: wire::Body::Invoke(wire::Invocation {
+                client_event_id: vec![21; 32],
+                event_seq: 1,
+                created_at_ms: created,
+                branch: None,
+                action: wire::Action::Event(Box::new(wire::Event {
+                    target: wire::Target {
+                        instance: setter.instance,
+                        handler: setter.handler,
+                        owning_row: None,
+                    },
+                    plan_hash: setter.hash,
+                    arguments: arguments(&[(0, text.clone())].into()).unwrap(),
+                    authority: wire::Authority::Ordinary,
+                    dependencies: vec![],
+                    session_scope_values: vec![],
+                    sealed_burst: None,
+                    after_burst_id: None,
+                    statement: statement.encode().unwrap(),
+                })),
+            }),
+        };
+        let payload = signed.payload(session.session_anchor, None, sha256);
+        signed.signature = key(1).try_sign_cose(&payload.unwrap()).unwrap().to_vec();
+        signed.encode().unwrap()
+    };
+    let mut answers = Vec::new();
+    for delivery in [Some(7), None] {
+        let (mut socket, session) = signed_socket(&server).await;
+        let reply = exchange(&mut socket, sign(&session, delivery)).await;
+        let (reply, _) = FrameMessage::decode_batch(&reply).unwrap();
+        assert_committed(&reply);
+        answers.push(reply.outcomes);
+    }
+    assert_eq!(answers[0], answers[1]);
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn signed_template_uses_the_confirmed_delivery_without_a_nonce_request() {
     // The delivery that the press names proves when the page was drawn. A clock
@@ -2300,6 +2371,7 @@ export default pattern((s: PatternState<State>) => ({
                 session_scope_values: vec![0; 4],
                 sealed_burst: None,
                 after_burst_id: None,
+                statement: vec![],
             })),
         }),
     };
@@ -2416,6 +2488,7 @@ async fn damaged_space_defers_a_signed_event_without_interrupting_the_same_sessi
                 dependencies: vec![],
                 after_burst_id: None,
                 sealed_burst: None,
+                statement: vec![],
             })),
         }),
         signature: vec![],

@@ -631,6 +631,8 @@ describe("CLIENT-7", () => {
       sessionValues: Uint8Array.of(0, 0xff),
     };
     expect(decodeClientMessage(encodeMessage(message))).toEqual(message);
+    const stated = { ...message, provenance: new Uint8Array(16) };
+    expect(decodeClientMessage(encodeMessage(stated))).toEqual(stated);
   });
 });
 

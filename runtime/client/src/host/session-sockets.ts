@@ -1,7 +1,7 @@
 /** Carries independently authenticated browser sessions over shared WebSockets. */
 
 import type { Bytes } from "../protocol/binary.ts";
-import { routeFrame } from "../protocol/codec.ts";
+import { hasRoute, routeFrame } from "../protocol/codec.ts";
 import {
   decodeControl,
   encodeControl,
@@ -559,7 +559,7 @@ class Wire {
       return;
     }
     // Unsupported message kinds have no known field list (CONN-6).
-    if (tag > 29 && (tag < 34 || tag > 38)) return;
+    if (!hasRoute(tag)) return;
     const frame = routeFrame(bytes);
     this.#sessions.get(frame.session)?.receive(frame.bytes);
   }

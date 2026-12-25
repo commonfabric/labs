@@ -126,6 +126,7 @@ pub(crate) struct MountedRoot<'a> {
     pub node: Option<&'a Mounted>,
     pub changes: &'a [Change],
     pub first_child: u32,
+    pub typed: Typed,
 }
 
 impl Composition {
@@ -172,6 +173,7 @@ impl Composition {
         };
         let root = if let Some(mounted) = mounted {
             frame.renderer.reserve_below(mounted.first_child);
+            frame.renderer.typed = mounted.typed;
             for change in mounted.changes {
                 frame.remember_region(change);
             }
@@ -189,32 +191,21 @@ impl Composition {
         Ok(output)
     }
 
-    /// Returns the current child event binding and its captured row.
-    pub fn event<'a>(
+    /// The slots that show a child, with its outermost template.
+    pub(crate) fn children(&self) -> impl Iterator<Item = (&SlotRef, &Mounted)> {
+        let children = self.children.iter();
+        children.filter_map(|(slot, child)| Some((slot, child.root.as_deref()?)))
+    }
+
+    /// Finds a painted template of a child, and the row that it shows.
+    pub fn mounted(
         &self,
-        plan: &'a crate::VerifiedPlan,
-        gesture: &crate::client::Gesture,
-    ) -> Result<(&ChildKey, &'a EventBinding, Option<&OutputRow>), Refusal> {
-        let (key, mount) = 'find: {
-            for child in self.children.values() {
-                if let Some(root) = &child.root
-                    && let Some(mount) = root.find(&gesture.instance)
-                {
-                    break 'find (&child.key, mount);
-                }
-            }
-            return Err(Refusal::Missing);
-        };
-        if mount.plan != plan.hash() {
-            return Err(Refusal::Refused);
-        }
-        let def = &plan.executable().templates[&mount.template];
-        let (name, binding) =
-            event_binding(&def.root, &mut (gesture.binding as usize)).ok_or(Refusal::Missing)?;
-        if *name != gesture.event_type {
-            return Err(Refusal::Refused);
-        }
-        Ok((key, binding, mount.row.as_ref()))
+        painted: &InstanceRef,
+    ) -> Option<(&ChildKey, PlanHash, TemplateId, Option<&OutputRow>)> {
+        self.children.values().find_map(|child| {
+            let node = child.root.as_ref()?.find(painted)?;
+            Some((&child.key, node.plan, node.template, node.row.as_ref()))
+        })
     }
 }
 

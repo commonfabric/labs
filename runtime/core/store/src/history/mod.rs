@@ -200,6 +200,7 @@ fn commit(
         evidence: None,
         admitted_at_ms: input.now_ms,
         random_seed: [0; 32],
+        provenance: None,
     };
     if let Some(policy) = &policy {
         overlay.plane_records = policy.records()?;

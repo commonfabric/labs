@@ -917,6 +917,7 @@ fn a_batch_carries_the_largest_response_and_no_larger_one() -> Result<()> {
             evidence: None,
             admitted_at_ms: 1000,
             random_seed: [5; 32],
+            provenance: None,
         };
         let result = Sequencer::open(&mut store, BatchLimits::default())?.submit(
             vec![event],

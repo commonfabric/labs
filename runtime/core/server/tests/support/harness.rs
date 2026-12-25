@@ -589,6 +589,7 @@ fn confirmation(app: &Inbox, first: &FirstMessage, n: u8, decision: Decision<'_>
                 session_scope_values: vec![0; 4],
                 sealed_burst: None,
                 after_burst_id: None,
+                statement: vec![],
             })),
         }),
     }

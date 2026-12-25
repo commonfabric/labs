@@ -262,6 +262,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         evidence: None,
         admitted_at_ms: 100,
         random_seed: [3; 32],
+        provenance: None,
     };
     branch.record(
         &mut store,

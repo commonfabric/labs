@@ -171,8 +171,50 @@ impl EventOutcome {
     }
 }
 
+/// The label classes of the limits that a session stated with an event. The
+/// entry keeps them beside its inputs: the event ran with the labels in
+/// [`LoggedEvent::arguments`].
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LoggedProvenance {
+    /// The fact that the event happened.
+    pub trigger: LoggedOrigin,
+    /// The plan that drew the pressed control, which numbers the columns in
+    /// [`LoggedOrigin::from`]. Absent without such a column.
+    #[serde(with = "serde_bytes")]
+    pub plan: Option<[u8; 32]>,
+    /// One entry for each argument, under its number, in ascending order.
+    pub arguments: Vec<(u32, LoggedOrigin)>,
+    /// One entry for each tab field, in the order in which the event has them.
+    pub fields: Vec<LoggedOrigin>,
+}
+
+/// The origin of one value of an event, as its session stated it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LoggedOrigin {
+    /// The stated limits. The class also names the sender as the author if the
+    /// person of the session entered every part of the value.
+    pub label: LabelClassId,
+    /// The earliest deadline of the limits, which the class does not contain.
+    pub expires: Option<u64>,
+    /// The column of the control's row that holds the same value.
+    pub from: Option<u32>,
+}
+
+impl LoggedOrigin {
+    const BYTES: usize = 4 + 9 + 5;
+}
+
+impl LoggedProvenance {
+    /// The size that it counts in the batch bound, with fixed-width numbers.
+    pub fn byte_len(&self) -> usize {
+        33 + 2 * 4
+            + (4 + LoggedOrigin::BYTES) * self.arguments.len()
+            + LoggedOrigin::BYTES * (1 + self.fields.len())
+    }
+}
+
 /// Inputs to the original execution, with its durable verdict.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
 pub struct LoggedEvent {
     pub ingress: u64,
     #[serde(with = "serde_bytes")]
@@ -189,11 +231,52 @@ pub struct LoggedEvent {
     pub random_seed: [u8; 32],
     pub outcome: EventOutcome,
     /// The signing key is shared across acting principals in this space.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub signer_id: Option<u64>,
     /// The session signature, as the log holds it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub signature: Option<LoggedSignature>,
+    /// What the session stated about the origin of the inputs. A replay keeps
+    /// it. An event that runs now has none, because the server that runs after a
+    /// rollback has to read its entry.
+    #[serde(default)]
+    pub provenance: Option<Box<LoggedProvenance>>,
+}
+
+/// An entry is an array, so a member is left out only if all after it are
+/// absent too. An entry without the later members has the bytes that a build
+/// without them wrote.
+impl Serialize for LoggedEvent {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        use serde_bytes::{ByteArray, Bytes};
+        let later = [
+            self.signer_id.is_some(),
+            self.signature.is_some(),
+            self.provenance.is_some(),
+        ];
+        let later = later.iter().rposition(|set| *set).map_or(0, |at| at + 1);
+        let mut entry = serializer.serialize_struct("LoggedEvent", 9 + later)?;
+        entry.serialize_field("ingress", &self.ingress)?;
+        entry.serialize_field("principal", &ByteArray::new(self.principal))?;
+        entry.serialize_field("target", Bytes::new(&self.target))?;
+        entry.serialize_field("plan_hash", &ByteArray::new(self.plan_hash))?;
+        entry.serialize_field("arguments", &self.arguments)?;
+        entry.serialize_field("evidence", &self.evidence.as_deref().map(Bytes::new))?;
+        entry.serialize_field("admitted_at_ms", &self.admitted_at_ms)?;
+        entry.serialize_field("random_seed", &ByteArray::new(self.random_seed))?;
+        entry.serialize_field("outcome", &self.outcome)?;
+        if later > 0 {
+            entry.serialize_field("signer_id", &self.signer_id)?;
+        }
+        if later > 1 {
+            entry.serialize_field("signature", &self.signature)?;
+        }
+        if later > 2 {
+            entry.serialize_field("provenance", &self.provenance)?;
+        }
+        entry.end()
+    }
 }
 
 /// A session signature as a space's log holds it (STORE-86): a `COSE_Sign1`
@@ -551,5 +634,124 @@ mod logged_signature_tests {
             rmp_serde::from_slice::<Entry>(&stored).unwrap(),
             Entry { signature: None }
         );
+    }
+}
+
+#[cfg(test)]
+mod logged_event_tests {
+    use super::*;
+
+    fn event() -> LoggedEvent {
+        LoggedEvent {
+            ingress: 3,
+            principal: [1; 32],
+            target: vec![2; 36],
+            plan_hash: [3; 32],
+            arguments: vec![LoggedArgument {
+                value: vec![4, 5],
+                label: 6,
+            }],
+            evidence: Some(vec![7]),
+            admitted_at_ms: 8,
+            random_seed: [9; 32],
+            outcome: EventOutcome::Accepted(vec![10]),
+            signer_id: None,
+            signature: None,
+            provenance: None,
+        }
+    }
+
+    fn stated() -> Option<Box<LoggedProvenance>> {
+        Some(Box::new(LoggedProvenance {
+            trigger: LoggedOrigin {
+                label: 11,
+                ..Default::default()
+            },
+            plan: Some([12; 32]),
+            arguments: vec![(
+                13,
+                LoggedOrigin {
+                    label: 14,
+                    expires: Some(15),
+                    from: Some(16),
+                },
+            )],
+            fields: vec![LoggedOrigin::default()],
+        }))
+    }
+
+    #[test]
+    fn reads_what_a_session_stated_with_and_without_a_signature() {
+        for signer_id in [None, Some(1)] {
+            for signature in [None, LoggedSignature::new(&[7; 3309])] {
+                for provenance in [None, stated()] {
+                    let entry = LoggedEvent {
+                        signer_id,
+                        signature: signature.clone(),
+                        provenance,
+                        ..event()
+                    };
+                    let stored = rmp_serde::to_vec(&entry).unwrap();
+                    assert_eq!(
+                        rmp_serde::from_slice::<LoggedEvent>(&stored).unwrap(),
+                        entry
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn keeps_the_bytes_of_an_entry_without_a_statement() {
+        /// An entry as a build without statements wrote it.
+        #[derive(Serialize)]
+        struct Earlier {
+            ingress: u64,
+            #[serde(with = "serde_bytes")]
+            principal: [u8; 32],
+            #[serde(with = "serde_bytes")]
+            target: Vec<u8>,
+            #[serde(with = "serde_bytes")]
+            plan_hash: [u8; 32],
+            arguments: Vec<LoggedArgument>,
+            #[serde(with = "serde_bytes")]
+            evidence: Option<Vec<u8>>,
+            admitted_at_ms: i64,
+            #[serde(with = "serde_bytes")]
+            random_seed: [u8; 32],
+            outcome: EventOutcome,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            signer_id: Option<u64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            signature: Option<LoggedSignature>,
+        }
+        for (signer_id, signature) in [
+            (None, None),
+            (Some(1), None),
+            (Some(1), LoggedSignature::new(&[7; 3309])),
+        ] {
+            let entry = LoggedEvent {
+                signer_id,
+                signature,
+                ..event()
+            };
+            let earlier = Earlier {
+                ingress: entry.ingress,
+                principal: entry.principal,
+                target: entry.target.clone(),
+                plan_hash: entry.plan_hash,
+                arguments: entry.arguments.clone(),
+                evidence: entry.evidence.clone(),
+                admitted_at_ms: entry.admitted_at_ms,
+                random_seed: entry.random_seed,
+                outcome: entry.outcome.clone(),
+                signer_id: entry.signer_id,
+                signature: entry.signature.clone(),
+            };
+            assert_eq!(
+                rmp_serde::to_vec(&entry).unwrap(),
+                rmp_serde::to_vec(&earlier).unwrap()
+            );
+        }
     }
 }

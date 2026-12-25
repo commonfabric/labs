@@ -328,6 +328,7 @@ impl Sequencer<'_> {
                     evidence: event.evidence.clone(),
                     admitted_at_ms: event.admitted_at_ms,
                     random_seed: event.random_seed,
+                    provenance: None,
                 },
                 plans: &plans,
                 checked: source.validate(&plans, Some(&files))?,

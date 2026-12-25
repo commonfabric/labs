@@ -67,6 +67,7 @@ impl AdmittedRequest {
             evidence: message.evidence.clone(),
             admitted_at_ms,
             random_seed,
+            provenance: None,
         };
         Ok(Self {
             rule: None,

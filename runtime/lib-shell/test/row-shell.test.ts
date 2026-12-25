@@ -846,6 +846,40 @@ describe("Compiled-row shell", () => {
     expect(went).toEqual([]);
   });
 
+  it("asks the device for one delegation, with the proof and its challenge", async () => {
+    const asked: unknown[] = [];
+    const statement = new Uint8Array([9]);
+    const device = {
+      delegate(proof: unknown) {
+        asked.push(proof);
+        return Promise.resolve(statement);
+      },
+    } as unknown as DeviceIdentity;
+    const origin = "https://host.invalid";
+    const port = hostChannel(origin, {
+      navigate() {},
+      device,
+      prompt: () => Promise.reject(new Error("no prompt")),
+      record: () => Promise.resolve(),
+      lifetimeMs: 1000n,
+    });
+    const proof = {
+      space: "did:key:z6MkSpace",
+      key: new Uint8Array([1]),
+      signature: new Uint8Array([2]),
+    };
+    const message = { kind: "delegate", ...proof };
+    expect(await port.receive(message)).toEqual({
+      kind: "delegation",
+      statement,
+    });
+    const { challenge } = port;
+    expect(asked).toEqual([{ origin, challenge, ...proof, lifetimeMs: 1000n }]);
+    // The challenge is used, so the same proof does not count again.
+    expect(await port.receive(message)).toEqual({ kind: "refused" });
+    expect(asked).toHaveLength(1);
+  });
+
   it("locates a guest holder on the page's origin only where one is named", () => {
     const assets = { worker: "/worker.js", wasm: "/core.wasm" };
     const original = Object.getOwnPropertyDescriptor(globalThis, "location");

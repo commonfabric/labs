@@ -50,6 +50,7 @@ import {
   encodeResolution,
   type EndSession,
   type EventMessage,
+  eventProvenance,
   openKeys,
   outcomeQuery,
   type Positions,
@@ -315,9 +316,13 @@ class SocketSigner {
         send,
       );
     }
-    const event = request.planHash
-      ? request
-      : { ...request, planHash: this.#plans.get(request.space) };
+    // A server without the feature computes another signature.
+    const states = welcomes.get(this.socket)?.offers?.includes(eventProvenance);
+    const event = {
+      ...request,
+      planHash: request.planHash ?? this.#plans.get(request.space),
+      statement: states ? request.statement : undefined,
+    };
     return this.queue.next(
       (sequence) =>
         signInvocation(

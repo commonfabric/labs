@@ -231,6 +231,7 @@ async fn assert_closed(s: &Server<'_>, old: &Retained) {
         session_values: vec![],
         owning_row: None,
         dependencies: vec![],
+        statement: vec![],
     });
     socket
         .send(Message::Binary(event.encode().unwrap().into()))

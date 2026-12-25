@@ -305,6 +305,7 @@ impl Session {
                     dependencies: vec![],
                     session_scope_values: vec![],
                     authority: Authority::Ordinary,
+                    statement: vec![],
                 })),
             }),
             signature: vec![],

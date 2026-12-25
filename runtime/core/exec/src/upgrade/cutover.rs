@@ -719,6 +719,7 @@ impl<'s> UpgradeSpace<'s> {
             evidence: Some(descriptor),
             admitted_at_ms: now,
             random_seed: [0; 32],
+            provenance: None,
         };
         // An indeterminate sync may already have published the pointer.
         let unpublished = stage.cleanup.0.take();

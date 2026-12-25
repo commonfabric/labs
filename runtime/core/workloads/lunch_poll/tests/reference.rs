@@ -421,6 +421,7 @@ impl ReferenceSubject {
                         evidence: None,
                         admitted_at_ms: request.at * 1000,
                         random_seed: [0; 32],
+                        provenance: None,
                     });
                 }
                 Admission::Redelivery { ingress, outcome } => {

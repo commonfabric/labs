@@ -255,6 +255,7 @@ mod tests {
                 session_values: vec![],
                 owning_row: None,
                 dependencies: vec![],
+                statement: vec![],
             })
         }
 

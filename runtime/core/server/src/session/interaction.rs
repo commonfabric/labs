@@ -326,6 +326,7 @@ impl Sequences {
                     evidence: (!matches!(event.authority, Authority::Ordinary | Authority::Export))
                         .then(|| bytes.to_vec()),
                     dependencies: dependencies(&event.dependencies)?,
+                    statement: event.statement.clone(),
                 },
                 event.after_burst_id,
             ),
@@ -632,6 +633,7 @@ mod tests {
             session_values: vec![],
             dependencies: vec![],
             evidence: None,
+            statement: vec![],
         };
         let review = Review {
             template_hash: [0; 32],
