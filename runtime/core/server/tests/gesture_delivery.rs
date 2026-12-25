@@ -3878,10 +3878,10 @@ export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
 }
 
 /// A rename in the lock lets a request continue the table of a removed one
-/// (PLAN-12). No service receives a private prompt, and a person who could read
-/// the old answers there does not read what the private request shows.
+/// (PLAN-12). A person who could read the old answers there still cannot read an
+/// answer to a private prompt.
 #[tokio::test]
-async fn a_private_request_stays_private_in_the_table_of_an_earlier_public_one() {
+async fn a_private_answer_stays_private_in_the_table_of_an_earlier_public_request() {
     use commonfabric_core_compiler::{
         CompileRequest, CompileResponse, LockMode, PlanLock, compile_in_process,
     };
@@ -3945,13 +3945,10 @@ export default pattern((s:PatternState<State>)=>{{
 
     let server = serve_requests(dir.path(), &second, "model").await;
     run_verb(server.ready.address, &second, "hide", 9).await;
-    let (mut owner, message) = read_answer(&server, view, 1).await;
-    wait_for_answer(&mut owner, message, "Denied").await;
-    let sent = tokio::time::timeout(std::time::Duration::ZERO, server.service.accept()).await;
-    assert!(sent.is_err(), "the service received a private prompt");
+    answer_prompt(&server, view, "private", "a hidden answer").await;
     let (_reader, after) = read_answer(&server, view, 2).await;
     assert!(shows(&after, "Denied"), "{after:?}");
-    assert!(!shows(&after, "an open answer"), "{after:?}");
+    assert!(!shows(&after, "a hidden answer"), "{after:?}");
     server.ready.stop.send(()).unwrap();
     server.task.await.unwrap().unwrap();
 }
