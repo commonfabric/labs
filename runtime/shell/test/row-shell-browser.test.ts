@@ -8,7 +8,10 @@ import { dirname, join } from "@std/path";
 import { didFromDigest } from "@commonfabric/lib-shell/row";
 
 import {
+  decodeControl,
   decodeServerMessage,
+  encodeControl,
+  type EndSession,
   FrameReader,
 } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
@@ -25,6 +28,7 @@ import {
 import { RowDriver } from "../../client/src/driver/mod.ts";
 import { commitGesture } from "../../client/scripts/browser-transfers.ts";
 import { decodeDelegation, SigningKey } from "../../client/src/identity/mod.ts";
+import { decodeSigned } from "../../client/src/trusted/interaction.ts";
 import { rowLocation } from "../src/row/mod.ts";
 import {
   installBuild,
@@ -202,7 +206,7 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
 /** Saves source with its imported siblings and opens a new instance in a fresh space or beside the installed root. */
 async function exerciseInstance(
   source: URL,
-  visit: (page: Page) => Promise<void>,
+  visit: (page: Page, key: string) => Promise<void>,
   standalone = false,
   imports: readonly string[] = [],
 ) {
@@ -270,7 +274,7 @@ async function exerciseInstance(
           });
           await page.goto(route.href);
           await page.getByLabel("Identity key file").setInputFiles(key);
-          await visit(page);
+          await visit(page, key);
           expect(closed).toEqual([]);
           if (await page.locator("cf-code-editor").count()) {
             expect(admitted).toBe(true);
@@ -288,6 +292,339 @@ async function exerciseInstance(
     standalone ? 3 : 2,
   );
 }
+
+/** Where a test ends or stalls a connection, and the message that ends it. */
+type Cut =
+  /** The transport closes before the server has answered the device. */
+  | { before: "welcome"; message?: Extract<EndSession, { kind: "refused" }> }
+  /**
+   * The server ends the session that it has just opened. Without a message it
+   * keeps the connection and sends nothing more.
+   */
+  | { after: "welcome"; message?: Extract<EndSession, { kind: "closing" }> };
+
+/**
+ * Ends the page's connections one after the other as `cuts` says, and passes
+ * the later ones to the server. The lists that this returns get the time at
+ * which each connection opened, its socket, and the target instance of each
+ * action that the page sent on any of them.
+ */
+async function cutConnections(page: Page, cuts: Iterable<Cut> = []) {
+  const next = cuts[Symbol.iterator]();
+  const opened: number[] = [];
+  const sockets: WebSocketRoute[] = [];
+  const actions: string[] = [];
+  await page.routeWebSocket(/\/ws$/, (socket) => {
+    opened.push(performance.now());
+    sockets.push(socket);
+    const { value: cut } = next.next();
+    const server = socket.connectToServer();
+    let ended = false;
+    socket.onMessage((bytes) => {
+      if (ended) return;
+      if (typeof bytes !== "string" && bytes[5] === 41) {
+        const event = decodeSigned(new Uint8Array(bytes));
+        if (event.kind === "event") actions.push(event.target.instance.toHex());
+      }
+      server.send(bytes);
+    });
+    server.onMessage((bytes) => {
+      if (ended) return;
+      const reply = !cut || typeof bytes === "string"
+        ? undefined
+        : decodeControl(new Uint8Array(bytes));
+      if (!cut || reply?.kind !== "welcome") return socket.send(bytes);
+      ended = true;
+      if ("after" in cut) socket.send(bytes);
+      if (cut.message) socket.send(Buffer.from(encodeControl(cut.message)));
+      if (cut.message || "before" in cut) socket.close();
+    });
+  });
+  return { opened, sockets, actions };
+}
+
+/**
+ * Records what the page shows from its next navigation on: `shell` for the
+ * shell's own page, `interrupted` for the notice of a lost connection, and
+ * both where a person can see both. `loading` stands for the loading line, and
+ * is recorded only beside that notice. The returned function reads the record.
+ */
+async function recordPage(page: Page) {
+  await page.addInitScript(() => {
+    const shown: string[] = [];
+    Object.assign(globalThis, { shown });
+    new MutationObserver(() => {
+      const text = document.body?.innerText ?? "";
+      const interrupted = text.includes("Connection interrupted.");
+      const visible = [
+        document.querySelector(".row-shell")?.checkVisibility() && "shell",
+        interrupted && "interrupted",
+        interrupted && text.includes("Loading…") && "loading",
+      ].filter(Boolean).join(" ");
+      if (visible && visible !== shown.at(-1)) shown.push(visible);
+    }).observe(document, { childList: true, subtree: true });
+  });
+  return () =>
+    page.evaluate(() => Reflect.get(globalThis, "shown") as string[]);
+}
+
+/** The time between each connection and the one before it, in milliseconds. */
+function gaps(opened: number[]) {
+  return opened.slice(1).map((time, i) => time - opened[i]);
+}
+
+describe("a page without its first content", { ignore: unavailable }, () => {
+  const draft = new URL("./optional-draft.fixture.tsx", import.meta.url);
+
+  it("opens by itself after `restart` and `expired`, once the time that the server names has passed", async () => {
+    await exerciseInstance(draft, async (page) => {
+      const input = page.locator("cf-input input");
+      await input.waitFor();
+      const shown = await recordPage(page);
+      for (const reason of ["restart", "expired"] as const) {
+        const { opened } = await cutConnections(page, [{
+          after: "welcome",
+          message: { kind: "closing", reason, retryAfterMs: 700 },
+        }]);
+        await page.reload();
+        await input.waitFor();
+        expect(gaps(opened)).toHaveLength(1);
+        expect(gaps(opened)[0]).toBeGreaterThanOrEqual(700);
+        expect(await shown()).toEqual(["shell", "interrupted", "shell"]);
+        expect(await page.getByText("Connection interrupted.").count())
+          .toBe(0);
+      }
+      await input.pressSequentially("Milk");
+      await page.getByRole("button", { name: "Save draft" }).click();
+      await page.locator('p:text-is("Milk")').waitFor();
+    });
+  });
+
+  it("opens by itself when the server is back after several attempts", async () => {
+    await exerciseInstance(draft, async (page) => {
+      const input = page.locator("cf-input input");
+      await input.waitFor();
+      const shown = await recordPage(page);
+      const { opened } = await cutConnections(page, [
+        { before: "welcome" },
+        {
+          before: "welcome",
+          message: { kind: "refused", reason: "unavailable", features: [] },
+        },
+        { before: "welcome" },
+      ]);
+      let discoveries = 0;
+      await page.route("**/.well-known/cf-server", (route) => {
+        // The page itself needs the first one.
+        discoveries++;
+        return discoveries === 2 || discoveries === 3
+          ? route.fulfill({ status: 503 })
+          : route.continue();
+      });
+      await page.reload();
+      await input.waitFor();
+      expect(opened).toHaveLength(4);
+      expect(discoveries).toBe(6);
+      expect(await shown()).toEqual(["interrupted", "shell"]);
+    });
+  });
+
+  it("uses the worker that it started early, and no second one, after its first connection is cut", async () => {
+    await exerciseInstance(draft, async (page) => {
+      const input = page.locator("cf-input input");
+      await input.waitFor();
+      let workers = 0;
+      page.on("worker", () => workers++);
+      const { opened } = await cutConnections(page, [{ before: "welcome" }]);
+      const back = Promise.withResolvers<void>();
+      let discoveries = 0;
+      await page.route("**/.well-known/cf-server", async (route) => {
+        // The page itself needs the first one.
+        if (++discoveries === 2) await back.promise;
+        await route.continue();
+      });
+      await page.reload();
+      await page.getByText("Connection interrupted.").waitFor();
+      expect([opened.length, workers]).toEqual([1, 1]);
+      back.resolve();
+      await input.waitFor();
+      expect([opened.length, workers]).toEqual([2, 1]);
+      await input.pressSequentially("Milk");
+      await page.getByRole("button", { name: "Save draft" }).click();
+      await page.locator('p:text-is("Milk")').waitFor();
+    });
+  });
+
+  it("waits longer before each attempt while the server ends every session, and keeps saying so", async () => {
+    await exerciseInstance(draft, async (page) => {
+      const input = page.locator("cf-input input");
+      await input.waitFor();
+      const shown = await recordPage(page);
+      const { opened } = await cutConnections(
+        page,
+        Array.from({ length: 5 }, () => ({
+          after: "welcome" as const,
+          message: {
+            kind: "closing" as const,
+            reason: "restart" as const,
+            retryAfterMs: 1,
+          },
+        })),
+      );
+      await page.reload();
+      await input.waitFor();
+      const waits = gaps(opened);
+      expect(waits).toHaveLength(5);
+      [1, 250, 500, 1000, 2000].forEach((least, i) =>
+        expect(waits[i]).toBeGreaterThanOrEqual(least)
+      );
+      expect(await shown()).toEqual(["shell", "interrupted", "shell"]);
+    });
+  });
+
+  it("says only that the connection is interrupted on a page that said it is loading", async () => {
+    await exerciseInstance(draft, async (page) => {
+      const input = page.locator("cf-input input");
+      const loading = page.locator('[role=status]:text-is("Loading…")');
+      await input.waitFor();
+      const shown = await recordPage(page);
+
+      // The server stops answering before it has described the pattern.
+      const silent = await cutConnections(page, [
+        { after: "welcome" },
+        { after: "welcome" },
+      ]);
+      await page.reload();
+      await loading.waitFor();
+      await silent.sockets[0].close();
+      await page.getByText("Connection interrupted.").waitFor();
+      await loading.waitFor({ state: "attached" });
+      await silent.sockets[1].close();
+      await input.waitFor();
+      expect(await shown()).toEqual(["shell", "interrupted", "shell"]);
+
+      // The rows are there, and the page cannot draw them yet.
+      const { sockets } = await cutConnections(page);
+      const core = Promise.withResolvers<void>();
+      await page.route("**/*.wasm", async (route) => {
+        await core.promise;
+        await route.continue();
+      });
+      await page.reload();
+      await loading.waitFor();
+      await sockets[0].close();
+      await page.getByText("Connection interrupted.").waitFor();
+      core.resolve();
+      await input.waitFor();
+      await page.getByText("Connection interrupted.").waitFor({
+        state: "detached",
+      });
+      expect((await shown()).filter((s) => s.includes("loading"))).toEqual([]);
+    });
+  });
+
+  it("asks for the key again when the first sign-in on a device is cut", async () => {
+    await exerciseInstance(draft, async (page, key) => {
+      const context = await page.context().browser()!.newContext();
+      const guest = await context.newPage();
+      const { opened } = await cutConnections(guest, [{ before: "welcome" }]);
+      await guest.goto(page.url());
+      const file = guest.getByLabel("Identity key file");
+      await file.setInputFiles(key);
+      await file.waitFor({ state: "detached" });
+      await file.setInputFiles(key);
+      await guest.locator("cf-input input").waitFor();
+      expect(await guest.getByText("Connection interrupted.").count()).toBe(0);
+      expect(opened.length).toBeGreaterThan(1);
+      await context.close();
+    });
+  });
+
+  it("ends on `authority`, and waits for the person", async () => {
+    await exerciseInstance(draft, async (page) => {
+      await page.locator("cf-input input").waitFor();
+      const { opened } = await cutConnections(page, [{
+        after: "welcome",
+        message: { kind: "closing", reason: "authority" },
+      }]);
+      await page.reload();
+      await page.getByText("Session ended (authority).").waitFor();
+      expect(opened).toHaveLength(1);
+      await page.getByRole("button", { name: "Reconnect" }).click();
+      await page.locator("cf-input input").waitFor();
+    });
+  });
+
+  it("stops when the page goes away between two attempts", async () => {
+    await exerciseInstance(draft, async (page) => {
+      await page.locator("cf-input input").waitFor();
+      const { opened } = await cutConnections(page, [{
+        after: "welcome",
+        message: { kind: "closing", reason: "restart", retryAfterMs: 60_000 },
+      }]);
+      let discoveries = 0;
+      await page.route("**/.well-known/cf-server", (route) => {
+        discoveries++;
+        return route.continue();
+      });
+      await page.clock.install();
+      await page.reload();
+      await page.getByText("Connection interrupted.").waitFor();
+      await page.evaluate(() => dispatchEvent(new Event("pagehide")));
+      await page.clock.runFor(120_000);
+      expect([opened.length, discoveries]).toEqual([1, 1]);
+    });
+  });
+
+  it("sends an action of the earlier visit once after a restart", async () => {
+    await exerciseInstance(
+      new URL("./session-list.fixture.tsx", import.meta.url),
+      async (page) => {
+        const input = page.locator("cf-input input");
+        await input.waitFor();
+        const earlier = await cutConnections(page);
+        await page.reload();
+        await input.pressSequentially("Milk");
+        await page.locator('span:text-is("Milk")').waitFor();
+
+        // The action waits for a connection. A new build then replaces the
+        // page, which saves the action for the next visit.
+        const back = Promise.withResolvers<void>();
+        await page.route("**/.well-known/cf-server", async (route) => {
+          await back.promise;
+          await route.continue();
+        });
+        const later = await cutConnections(page, [
+          {
+            before: "welcome",
+            message: {
+              kind: "refused",
+              reason: "update-required",
+              features: [],
+            },
+          },
+          {
+            after: "welcome",
+            message: { kind: "closing", reason: "restart", retryAfterMs: 1 },
+          },
+        ]);
+        await Promise.all(earlier.sockets.map((socket) => socket.close()));
+        await page.getByText("Connection interrupted.").waitFor();
+        await page.getByRole("button", { name: "Add item" }).click();
+        const reloaded = page.waitForEvent("load");
+        back.resolve();
+        await reloaded;
+        const item = page.locator('p:text-is("Milk")');
+        await item.waitFor();
+        expect(await item.count()).toBe(1);
+        expect(later.opened).toHaveLength(3);
+        const instance = new URL(page.url()).pathname.split("cfrow1:")[1];
+        expect(later.actions.filter((target) => target === instance))
+          .toHaveLength(1);
+      },
+    );
+  });
+});
 
 describe("directory instances", { ignore: unavailable }, () => {
   for (const standalone of [true, false]) {
