@@ -3960,6 +3960,7 @@ impl Execution<'_> {
                     && plan.interface.field_scopes.get(&FieldUse {relation:key.relation, field:*field}) == Some(&Scope::PerSession)));
         let singletons: std::collections::BTreeSet<_> =
             policy.inputs.values().map(|f| f.relation).collect();
+        let wished = super::wish_columns(plan, installed.lock.as_deref());
         let mut tables = BTreeMap::new();
         for k in changed {
             if borrowed.contains(&k.relation) {
@@ -4042,6 +4043,25 @@ impl Execution<'_> {
                 .row_order
                 .get(&k)
                 .map(|(i, _)| i.to_be_bytes().to_vec());
+            // The store takes a row without a required value only if it has a
+            // label for it. The value then comes from a wish or from a field of
+            // another instance, or it came from there when the row was written.
+            let elsewhere: std::collections::BTreeSet<u32> = def
+                .fields
+                .keys()
+                .filter(|_| singletons.contains(&k.relation))
+                .filter(|field| {
+                    let column = FieldUse {
+                        relation: k.relation,
+                        field: **field,
+                    };
+                    external_fields.contains(&column)
+                        || wished.contains(&column)
+                        || !stored.fields.contains_key(&field.0)
+                            && stored.field_labels.contains_key(&field.0)
+                })
+                .map(|field| field.0)
+                .collect();
             // An instance on an earlier plan leaves the fields as they are
             // that only a later plan has.
             let unknown = |id: &u32| !def.fields.contains_key(&FieldId(*id));
@@ -4180,6 +4200,7 @@ impl Execution<'_> {
             if session_only {
                 continue;
             }
+            super::label_absent(def, &mut stored, |field| elsewhere.contains(&field.0));
             let layout = match tables.entry(relation) {
                 std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::btree_map::Entry::Vacant(e) => {
