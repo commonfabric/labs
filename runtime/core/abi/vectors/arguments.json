@@ -1,0 +1,819 @@
+{
+  "target": "cf://localhost/did:peer:3zQmNgFBpeKZjUxmJ6fiDhM57YaojGuc1xznsMM8z4dJwMgY/cfrow1:0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+  "cases": [
+    {
+      "name": "a text",
+      "type": {
+        "kind": "scalar",
+        "name": "string"
+      },
+      "takes": [
+        "\"rye\"",
+        "\"\"",
+        "\"\\ud83d\\ude00\"",
+        "{\"utf16\":[55296,97]}",
+        "{\"utf16\":[57343]}"
+      ],
+      "refuses": [
+        "1",
+        "null",
+        "[\"rye\"]",
+        "\"\\ud800\"",
+        "{\"utf16\":[97]}",
+        "{\"utf16\":[]}",
+        "{\"utf16\":[55296,65536]}",
+        "{\"utf16\":[55296,-1]}",
+        "{\"utf16\":[55296],\"extra\":1}"
+      ]
+    },
+    {
+      "name": "a truth value",
+      "type": {
+        "kind": "scalar",
+        "name": "bool"
+      },
+      "takes": [
+        "true",
+        "false"
+      ],
+      "refuses": [
+        "0",
+        "\"true\"",
+        "null"
+      ]
+    },
+    {
+      "name": "a number",
+      "type": {
+        "kind": "scalar",
+        "name": "number"
+      },
+      "takes": [
+        "2",
+        "-0",
+        "2.5",
+        "1e2",
+        "1.7976931348623157e308",
+        "1e-400",
+        "{\"/SpecialNumber@1\":\"-0\"}",
+        "{\"/SpecialNumber@1\":\"NaN\"}",
+        "{\"/SpecialNumber@1\":\"+Infinity\"}",
+        "{\"/SpecialNumber@1\":\"-Infinity\"}"
+      ],
+      "refuses": [
+        "\"2\"",
+        "null",
+        "1e400",
+        "{\"/SpecialNumber@1\":\"1\"}",
+        "{\"/SpecialNumber@1\":\"Infinity\"}",
+        "{\"rawJSON\":\"2\"}"
+      ]
+    },
+    {
+      "name": "a whole number",
+      "type": {
+        "kind": "scalar",
+        "name": "int"
+      },
+      "takes": [
+        "0",
+        "-1",
+        "-9223372036854775808",
+        "9223372036854775807"
+      ],
+      "refuses": [
+        "1.5",
+        "2.0",
+        "1e2",
+        "-0",
+        "9223372036854775808",
+        "-9223372036854775809",
+        "\"2\"",
+        "null"
+      ]
+    },
+    {
+      "name": "a time",
+      "type": {
+        "kind": "scalar",
+        "name": "time"
+      },
+      "takes": [
+        "0",
+        "-1",
+        "-9223372036854775808",
+        "9223372036854775807"
+      ],
+      "refuses": [
+        "1.5",
+        "2.0",
+        "1e2",
+        "-0",
+        "9223372036854775808",
+        "-9223372036854775809",
+        "\"2\"",
+        "null"
+      ]
+    },
+    {
+      "name": "a date",
+      "type": {
+        "kind": "scalar",
+        "name": "date"
+      },
+      "takes": [
+        "0",
+        "-1",
+        "-9223372036854775808",
+        "9223372036854775807"
+      ],
+      "refuses": [
+        "1.5",
+        "2.0",
+        "1e2",
+        "-0",
+        "9223372036854775808",
+        "-9223372036854775809",
+        "\"2\"",
+        "null"
+      ]
+    },
+    {
+      "name": "a decimal number",
+      "type": {
+        "kind": "scalar",
+        "name": "decimal(2)"
+      },
+      "takes": [
+        "{\"coefficient\":250,\"scale\":2}",
+        "{\"coefficient\":-9223372036854775808,\"scale\":2}",
+        "{\"coefficient\":9223372036854775807,\"scale\":2}"
+      ],
+      "refuses": [
+        "{\"coefficient\":250,\"scale\":3}",
+        "{\"coefficient\":250}",
+        "{\"coefficient\":2.5,\"scale\":2}",
+        "{\"coefficient\":9223372036854775808,\"scale\":2}",
+        "2.5",
+        "\"2.50\""
+      ]
+    },
+    {
+      "name": "bytes",
+      "type": {
+        "kind": "scalar",
+        "name": "bytes"
+      },
+      "takes": [
+        "\"\"",
+        "\"0aFF\""
+      ],
+      "refuses": [
+        "\"0a0\"",
+        "\"zz\"",
+        "10",
+        "null"
+      ]
+    },
+    {
+      "name": "opaque bytes",
+      "type": {
+        "kind": "scalar",
+        "name": "opaque"
+      },
+      "takes": [
+        "\"\"",
+        "\"0aFF\""
+      ],
+      "refuses": [
+        "\"0a0\"",
+        "\"zz\"",
+        "10",
+        "null"
+      ]
+    },
+    {
+      "name": "a stored file",
+      "type": {
+        "kind": "scalar",
+        "name": "blob"
+      },
+      "takes": [
+        "{\"hash\":\"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\",\"receipt\":\"00\",\"mediaType\":\"image/png\",\"size\":5}",
+        "{\"hash\":\"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\",\"receipt\":\"00\",\"mediaType\":\"image/png\",\"size\":0}",
+        "{\"hash\":\"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\",\"receipt\":\"00\",\"mediaType\":\"image/png\",\"size\":9223372036854775808}",
+        "{\"hash\":\"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\",\"receipt\":\"00\",\"mediaType\":\"image/png\",\"size\":18446744073709551615}"
+      ],
+      "refuses": [
+        "{\"hash\":\"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\",\"receipt\":\"00\",\"mediaType\":\"image/png\",\"size\":18446744073709551616}",
+        "{\"hash\":\"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\",\"receipt\":\"00\",\"mediaType\":\"image/png\",\"size\":-1}",
+        "{\"hash\":\"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\",\"receipt\":\"00\",\"mediaType\":\"image/png\",\"size\":1.5}",
+        "{\"hash\":\"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\",\"receipt\":\"00\",\"mediaType\":\"image/png\",\"size\":\"5\"}",
+        "{\"hash\":\"00\",\"receipt\":\"00\",\"mediaType\":\"image/png\",\"size\":5}",
+        "{\"hash\":\"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\",\"receipt\":\"0\",\"mediaType\":\"image/png\",\"size\":5}",
+        "{\"hash\":\"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\",\"receipt\":\"00\",\"mediaType\":1,\"size\":5}",
+        "{\"hash\":\"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\",\"mediaType\":\"image/png\",\"size\":5}",
+        "\"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\""
+      ]
+    },
+    {
+      "name": "a person",
+      "type": {
+        "kind": "scalar",
+        "name": "principal"
+      },
+      "takes": [
+        "\"did:peer:3zQmNwvNPrBc6g9frTfjxtekH3frhukQiDk56z1mDaohvgyN\""
+      ],
+      "refuses": [
+        "\"Ada\"",
+        "\"did:peer:3zQmNwvNPrBc6g9frTfjxtekH3frhukQiDk56z1mDaohvgyN1\"",
+        "null"
+      ]
+    },
+    {
+      "name": "null",
+      "type": {
+        "kind": "scalar",
+        "name": "null"
+      },
+      "takes": [
+        "null"
+      ],
+      "refuses": [
+        "0",
+        "\"\"",
+        "{}"
+      ]
+    },
+    {
+      "name": "no value",
+      "type": {
+        "kind": "scalar",
+        "name": "unit"
+      },
+      "takes": [
+        "null"
+      ],
+      "refuses": [
+        "0",
+        "\"unit\""
+      ]
+    },
+    {
+      "name": "an undefined value",
+      "type": {
+        "kind": "scalar",
+        "name": "undefined"
+      },
+      "takes": [
+        "null"
+      ],
+      "refuses": [
+        "0",
+        "\"undefined\""
+      ]
+    },
+    {
+      "name": "a type that no value has",
+      "type": {
+        "kind": "scalar",
+        "name": "vector"
+      },
+      "takes": [],
+      "refuses": [
+        "\"00\"",
+        "null",
+        "{}",
+        "{\"coefficient\":1,\"scale\":2}"
+      ]
+    },
+    {
+      "name": "a list",
+      "type": {
+        "kind": "array",
+        "element": {
+          "kind": "scalar",
+          "name": "int"
+        }
+      },
+      "takes": [
+        "[]",
+        "[1,2]"
+      ],
+      "refuses": [
+        "1",
+        "[1,\"2\"]",
+        "[null]",
+        "{\"0\":1}"
+      ]
+    },
+    {
+      "name": "a record",
+      "type": {
+        "kind": "record",
+        "fields": [
+          {
+            "id": 0,
+            "name": "by",
+            "optional": false,
+            "label": "",
+            "type": {
+              "kind": "scalar",
+              "name": "string"
+            }
+          },
+          {
+            "id": 1,
+            "name": "at",
+            "optional": true,
+            "label": "",
+            "type": {
+              "kind": "scalar",
+              "name": "time"
+            }
+          }
+        ]
+      },
+      "takes": [
+        "{\"by\":\"Ada\"}",
+        "{\"by\":\"Ada\",\"at\":3}"
+      ],
+      "refuses": [
+        "{}",
+        "[]",
+        "{\"by\":3}",
+        "{\"by\":\"Ada\",\"at\":\"3\"}",
+        "{\"by\":\"Ada\",\"at\":null}",
+        "{\"by\":\"Ada\",\"to\":1}",
+        "{\"by\":\"Ada\",\"0\":\"Ada\"}",
+        "{\"00\":\"Ada\"}"
+      ],
+      "takesByNumber": [
+        "{\"0\":\"Ada\",\"1\":3}"
+      ]
+    },
+    {
+      "name": "a record with a field that is named like a number",
+      "type": {
+        "kind": "record",
+        "fields": [
+          {
+            "id": 0,
+            "name": "1",
+            "optional": false,
+            "label": "",
+            "type": {
+              "kind": "scalar",
+              "name": "string"
+            }
+          },
+          {
+            "id": 1,
+            "name": "by",
+            "optional": true,
+            "label": "",
+            "type": {
+              "kind": "scalar",
+              "name": "string"
+            }
+          }
+        ]
+      },
+      "takes": [
+        "{\"1\":\"Ada\"}"
+      ],
+      "refuses": [
+        "{\"1\":\"Ada\",\"0\":\"Ada\"}",
+        "{\"by\":\"Ada\"}"
+      ],
+      "takesByNumber": [
+        "{\"0\":\"Ada\",\"by\":\"Ben\"}"
+      ]
+    },
+    {
+      "name": "an optional value",
+      "type": {
+        "kind": "optional",
+        "element": {
+          "kind": "scalar",
+          "name": "int"
+        }
+      },
+      "takes": [
+        "1",
+        "null"
+      ],
+      "refuses": [
+        "\"1\""
+      ]
+    },
+    {
+      "name": "an optional value that can be null",
+      "type": {
+        "kind": "optional",
+        "element": {
+          "kind": "union",
+          "fields": [
+            {
+              "id": 0,
+              "name": "0",
+              "optional": false,
+              "label": "",
+              "type": {
+                "kind": "scalar",
+                "name": "null"
+              }
+            },
+            {
+              "id": 1,
+              "name": "1",
+              "optional": false,
+              "label": "",
+              "type": {
+                "kind": "scalar",
+                "name": "int"
+              }
+            }
+          ]
+        }
+      },
+      "takes": [
+        "1",
+        "null"
+      ],
+      "refuses": [
+        "\"1\""
+      ]
+    },
+    {
+      "name": "one of two words",
+      "type": {
+        "kind": "union",
+        "fields": [
+          {
+            "id": 0,
+            "name": "open",
+            "optional": false,
+            "label": "",
+            "type": {
+              "kind": "scalar",
+              "name": "unit"
+            }
+          },
+          {
+            "id": 1,
+            "name": "closed",
+            "optional": false,
+            "label": "",
+            "type": {
+              "kind": "scalar",
+              "name": "unit"
+            }
+          }
+        ]
+      },
+      "takes": [
+        "\"open\"",
+        "\"closed\""
+      ],
+      "refuses": [
+        "\"other\"",
+        "\"\"",
+        "\"0\"",
+        "0",
+        "null",
+        "{}",
+        "[\"open\"]",
+        "{\"open\":null}",
+        "{\"open\":1}",
+        "{\"open\":null,\"closed\":null}"
+      ]
+    },
+    {
+      "name": "one of two words or null",
+      "type": {
+        "kind": "union",
+        "fields": [
+          {
+            "id": 0,
+            "name": "0",
+            "optional": false,
+            "label": "",
+            "type": {
+              "kind": "scalar",
+              "name": "null"
+            }
+          },
+          {
+            "id": 1,
+            "name": "1",
+            "optional": false,
+            "label": "",
+            "type": {
+              "kind": "union",
+              "fields": [
+                {
+                  "id": 0,
+                  "name": "open",
+                  "optional": false,
+                  "label": "",
+                  "type": {
+                    "kind": "scalar",
+                    "name": "unit"
+                  }
+                },
+                {
+                  "id": 1,
+                  "name": "closed",
+                  "optional": false,
+                  "label": "",
+                  "type": {
+                    "kind": "scalar",
+                    "name": "unit"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "takes": [
+        "null",
+        "\"open\"",
+        "\"closed\""
+      ],
+      "refuses": [
+        "\"0\"",
+        "\"1\"",
+        "\"null\"",
+        "\"other\"",
+        "{}",
+        "{\"0\":null}",
+        "{\"1\":\"open\"}",
+        "{\"open\":null}"
+      ]
+    },
+    {
+      "name": "one of two records",
+      "type": {
+        "kind": "union",
+        "fields": [
+          {
+            "id": 0,
+            "name": "0",
+            "optional": false,
+            "label": "",
+            "type": {
+              "kind": "record",
+              "fields": []
+            }
+          },
+          {
+            "id": 1,
+            "name": "1",
+            "optional": false,
+            "label": "",
+            "type": {
+              "kind": "record",
+              "fields": [
+                {
+                  "id": 0,
+                  "name": "by",
+                  "optional": false,
+                  "label": "",
+                  "type": {
+                    "kind": "scalar",
+                    "name": "string"
+                  }
+                },
+                {
+                  "id": 1,
+                  "name": "at",
+                  "optional": true,
+                  "label": "",
+                  "type": {
+                    "kind": "scalar",
+                    "name": "time"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "takes": [
+        "{\"0\":{}}",
+        "{\"1\":{\"by\":\"Ada\"}}",
+        "{\"1\":{\"by\":\"Ada\",\"at\":3}}"
+      ],
+      "refuses": [
+        "\"0\"",
+        "\"1\"",
+        "1",
+        "null",
+        "{}",
+        "[\"0\"]",
+        "{\"0\":null}",
+        "{\"0\":1}",
+        "{\"2\":{}}",
+        "{\"1\":{}}",
+        "{\"1\":{\"by\":1}}",
+        "{\"by\":\"Ada\"}",
+        "{\"0\":{},\"1\":{\"by\":\"Ada\"}}"
+      ]
+    },
+    {
+      "name": "one of two values",
+      "type": {
+        "kind": "union",
+        "fields": [
+          {
+            "id": 0,
+            "name": "0",
+            "optional": false,
+            "label": "",
+            "type": {
+              "kind": "scalar",
+              "name": "string"
+            }
+          },
+          {
+            "id": 1,
+            "name": "1",
+            "optional": false,
+            "label": "",
+            "type": {
+              "kind": "scalar",
+              "name": "int"
+            }
+          }
+        ]
+      },
+      "takes": [
+        "{\"0\":\"new\"}",
+        "{\"1\":1}"
+      ],
+      "refuses": [
+        "1",
+        "\"new\"",
+        "\"0\"",
+        "\"1\"",
+        "null",
+        "{\"0\":1}",
+        "{\"1\":null}"
+      ]
+    },
+    {
+      "name": "a value or null",
+      "type": {
+        "kind": "union",
+        "fields": [
+          {
+            "id": 0,
+            "name": "0",
+            "optional": false,
+            "label": "",
+            "type": {
+              "kind": "scalar",
+              "name": "null"
+            }
+          },
+          {
+            "id": 1,
+            "name": "1",
+            "optional": false,
+            "label": "",
+            "type": {
+              "kind": "scalar",
+              "name": "string"
+            }
+          }
+        ]
+      },
+      "takes": [
+        "null",
+        "\"1\"",
+        "\"new\""
+      ],
+      "refuses": [
+        "1",
+        "{\"1\":\"new\"}",
+        "{\"0\":null}"
+      ]
+    },
+    {
+      "name": "one of several values or null",
+      "type": {
+        "kind": "union",
+        "fields": [
+          {
+            "id": 0,
+            "name": "0",
+            "optional": false,
+            "label": "",
+            "type": {
+              "kind": "scalar",
+              "name": "null"
+            }
+          },
+          {
+            "id": 1,
+            "name": "1",
+            "optional": false,
+            "label": "",
+            "type": {
+              "kind": "union",
+              "fields": [
+                {
+                  "id": 0,
+                  "name": "0",
+                  "optional": false,
+                  "label": "",
+                  "type": {
+                    "kind": "scalar",
+                    "name": "string"
+                  }
+                },
+                {
+                  "id": 1,
+                  "name": "1",
+                  "optional": false,
+                  "label": "",
+                  "type": {
+                    "kind": "scalar",
+                    "name": "int"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "takes": [
+        "null",
+        "{\"0\":\"new\"}",
+        "{\"1\":1}"
+      ],
+      "refuses": [
+        "1",
+        "\"new\"",
+        "\"0\"",
+        "{\"0\":null}",
+        "{\"1\":\"1\"}",
+        "{\"2\":1}"
+      ]
+    },
+    {
+      "name": "a row",
+      "type": {
+        "kind": "reference",
+        "rowType": 0
+      },
+      "takes": [
+        "\"cf://localhost/did:peer:3zQmNgFBpeKZjUxmJ6fiDhM57YaojGuc1xznsMM8z4dJwMgY/cfrow1:0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\"",
+        "{\"address\":\"cf://localhost/did:peer:3zQmNgFBpeKZjUxmJ6fiDhM57YaojGuc1xznsMM8z4dJwMgY/cfrow1:0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\",\"relation\":0}",
+        "{\"address\":\"cf://localhost/did:peer:3zQmNgFBpeKZjUxmJ6fiDhM57YaojGuc1xznsMM8z4dJwMgY/cfrow1:0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\",\"relation\":4294967295}"
+      ],
+      "refuses": [
+        "\"shop\"",
+        "\"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\"",
+        "null",
+        "{\"address\":\"cf://localhost/did:peer:3zQmNgFBpeKZjUxmJ6fiDhM57YaojGuc1xznsMM8z4dJwMgY/cfrow1:0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\"}",
+        "{\"address\":\"cf://localhost/did:peer:3zQmNgFBpeKZjUxmJ6fiDhM57YaojGuc1xznsMM8z4dJwMgY/cfrow1:0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\",\"relation\":-1}",
+        "{\"address\":\"cf://localhost/did:peer:3zQmNgFBpeKZjUxmJ6fiDhM57YaojGuc1xznsMM8z4dJwMgY/cfrow1:0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\",\"relation\":4294967296}",
+        "\"cf://localhost/did:peer:3zQmNgFBpeKZjUxmJ6fiDhM57YaojGuc1xznsMM8z4dJwMgY/~root\"",
+        "\"cf://localhost/did:peer:3zQmNgFBpeKZjUxmJ6fiDhM57YaojGuc1xznsMM8z4dJwMgY/cfrow1:0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a/title\"",
+        "\"cf://localhost/did:peer:3zQmNp5n7FFav5ZDaHAj6HzuhJ8LDbL1N6NRzAgT6piWS2Kx/cfrow1:0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\"",
+        "\"cf://other/did:peer:3zQmNgFBpeKZjUxmJ6fiDhM57YaojGuc1xznsMM8z4dJwMgY/cfrow1:0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\""
+      ]
+    },
+    {
+      "name": "an instance",
+      "type": {
+        "kind": "instance",
+        "interfaceId": 0
+      },
+      "takes": [
+        "\"cf://localhost/did:peer:3zQmNgFBpeKZjUxmJ6fiDhM57YaojGuc1xznsMM8z4dJwMgY/cfrow1:0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\"",
+        "\"cf://localhost/did:peer:3zQmNgFBpeKZjUxmJ6fiDhM57YaojGuc1xznsMM8z4dJwMgY/~root\"",
+        "\"cf://localhost/did:peer:3zQmNgFBpeKZjUxmJ6fiDhM57YaojGuc1xznsMM8z4dJwMgY\"",
+        "\"cf://localhost/did:peer:3zQmNp5n7FFav5ZDaHAj6HzuhJ8LDbL1N6NRzAgT6piWS2Kx/cfrow1:0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\"",
+        "\"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\"",
+        "\"0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A\"",
+        "\"cfrow1:0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\""
+      ],
+      "refuses": [
+        "\"shop\"",
+        "null",
+        "\"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\"",
+        "\"CFROW1:0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\"",
+        "\"cfrow1:0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A\"",
+        "\"cfrow1:0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\"",
+        "\"cf://localhost/did:peer:3zQmNgFBpeKZjUxmJ6fiDhM57YaojGuc1xznsMM8z4dJwMgY/cfrow1:0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a/title\"",
+        "\"cf://localhost\"",
+        "\"cf://other/did:peer:3zQmNgFBpeKZjUxmJ6fiDhM57YaojGuc1xznsMM8z4dJwMgY/cfrow1:0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\""
+      ]
+    }
+  ]
+}
