@@ -18,7 +18,7 @@ function link(from: string, to: string, kind: "other" | "bundle" | "server") {
 
 /** A connection to a space whose view 8 lists `lineages`. */
 function connection(...lineages: [string, string, string][]) {
-  const edits = lineages.map(([lineage, plan, succession], at) => {
+  const edits = lineages.flatMap(([lineage, plan, succession], at) => {
     const values = [[1, lineage], [2, plan], [6, succession]] as const;
     const fields = values.map(([id, hex]) => {
       const value: ResultValue = {
@@ -27,7 +27,11 @@ function connection(...lineages: [string, string, string][]) {
       };
       return [id, { value }] as const;
     });
-    return { kind: "update", id: String(at), fields: new Map(fields) };
+    const id = String(at);
+    return [
+      { kind: "update", id, fields: new Map(fields) },
+      { kind: "place", id, at },
+    ];
   });
   const driver = {
     spaceInstance: () => Promise.resolve("space"),
