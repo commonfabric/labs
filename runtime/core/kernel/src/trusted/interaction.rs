@@ -111,6 +111,7 @@ impl Delivery<'_> {
         if self.acts_for || self.expected != review || now_ms < self.rendered_at_ms {
             return Err(Refusal::Invalid);
         }
+        // SPEC-PENDING https://github.com/commonfabric/specs/pull/177
         if now_ms > self.valid_until_ms {
             return Err(Refusal::StaleRender);
         }

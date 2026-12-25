@@ -5338,10 +5338,14 @@ fn a_delivery_that_is_replaced_before_the_commit_bounds_the_press() -> HostResul
         if let Some(Evidence::Event(_, proof)) = &mut *peer.verified.invocation.lock().unwrap() {
             proof.render_deadline = admitted.map(|(_, render)| render.until);
         }
-        assert!(peer.verified.render_deadline(&message).is_some());
+        assert_eq!(peer.verified.render_deadline(&message), Some(u64::MAX));
         if let Some(ago) = replaced {
             send(&peer, 6, now() - ago);
         }
+
+        // The end that the delivery had at the admission refuses none of them.
+        let admitted = peer.verified.render_deadline(&message);
+        assert_eq!(writer_refusal(true, admitted, now()), None);
 
         let report = commit(
             &mut Store::open_in_memory()?,
