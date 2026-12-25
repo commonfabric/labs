@@ -1,6 +1,6 @@
-/** Shared pointer state. Row handles are opaque strings owned by the host. */
+/** Shared pointer state. Row handles are opaque values owned by the host. */
 
-export type DragItem = string;
+export type DragItem = string | Readonly<Record<string, unknown>>;
 
 /** A drag event names the item that was bound when the gesture began. */
 export function dragReference(item: DragItem) {
@@ -75,8 +75,10 @@ export function startDrag(state: DragState): void {
  * End the current drag operation.
  * First notifies listeners with the final state (so drop zones can emit drop events),
  * then cleans up the preview element and notifies with null.
+ *
+ * @param dropped - Whether the person let go. A canceled drag drops nothing.
  */
-export function endDrag(): void {
+export function endDrag(dropped = true): void {
   if (!currentDrag) {
     return;
   }
@@ -86,7 +88,7 @@ export function endDrag(): void {
 
   // Notify listeners that drag is ending (with isEnding flag)
   // Drop zones use this to emit cf-drop if pointer is over them
-  notifyListenersOfEnd(finalState);
+  if (dropped) notifyListenersOfEnd(finalState);
 
   // Call cleanup function if provided
   if (finalState.previewCleanup) {

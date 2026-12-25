@@ -399,6 +399,85 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
       await page.locator('cf-drop-zone[data-dropped="item-7"]').waitFor();
     }));
 
+  it("drops a row by touch after a hold, and scrolls without one", () =>
+    open(async (page) => {
+      await page.setViewportSize({ width: 390, height: 600 });
+      const session = await page.context().newCDPSession(page);
+      await session.send("Emulation.setTouchEmulationEnabled", {
+        enabled: true,
+      });
+      await page.evaluate(() => {
+        const source = document.createElement("cf-drag-source");
+        Object.assign(source, {
+          cell: { relation: 1, id: "item-7" },
+          type: "card",
+        });
+        const target = document.createElement("cf-drop-zone");
+        Object.assign(target, { accept: "card" });
+        for (const element of [source, target]) {
+          const content = document.createElement("p");
+          content.textContent = "Card";
+          content.style.cssText = "margin:0;width:200px;height:200px";
+          element.append(content);
+        }
+        const dropped: unknown[] = [];
+        target.addEventListener("cf-drop", (event) => {
+          dropped.push((event as CustomEvent).detail.sourceCell);
+          target.dataset.dropped = JSON.stringify(dropped);
+        });
+        document.querySelector("main")!.append(source, target);
+        document.body.style.height = "3000px";
+      });
+      const [from, to] = await Promise.all(
+        ["cf-drag-source", "cf-drop-zone"].map(async (name) => {
+          const { x, y } = (await page.locator(name).boundingBox())!;
+          return { x: x + 50, y: y + 150 };
+        }),
+      );
+      const touch = (
+        type: string,
+        ...touchPoints: { x: number; y: number }[]
+      ) =>
+        session.send("Input.dispatchTouchEvent", {
+          type: type as "touchStart",
+          touchPoints,
+        });
+      const move = async (a: typeof from, b: typeof from) => {
+        for (let step = 1; step <= 10; step++) {
+          await touch("touchMove", {
+            x: a.x + (b.x - a.x) * step / 10,
+            y: a.y + (b.y - a.y) * step / 10,
+          });
+        }
+      };
+      const target = page.locator("cf-drop-zone");
+      const body = page.locator("cf-drag-source .drag-body.dragging");
+
+      // The browser takes the touch away, for example for a call.
+      await touch("touchStart", from);
+      await body.waitFor();
+      await move(from, to);
+      await touch("touchCancel");
+      await body.waitFor({ state: "detached" });
+      expect(await target.getAttribute("data-dropped")).toBeNull();
+
+      await touch("touchStart", from);
+      await body.waitFor();
+      await move(from, to);
+      await touch("touchEnd");
+      await body.waitFor({ state: "detached" });
+      const dropped = '[{"relation":1,"id":"item-7"}]';
+      expect(await target.getAttribute("data-dropped")).toBe(dropped);
+      expect(await page.evaluate(() => scrollY)).toBe(0);
+
+      // The page scrolls up under a finger that moves at once.
+      await touch("touchStart", from);
+      await move(from, { x: from.x, y: 20 });
+      await touch("touchEnd");
+      await page.waitForFunction(() => scrollY > 0);
+      expect(await target.getAttribute("data-dropped")).toBe(dropped);
+    }));
+
   it("refuses invalid guest labels without changing the next event", async () =>
     open(async (page) => {
       const result = await page.evaluate(async () => {

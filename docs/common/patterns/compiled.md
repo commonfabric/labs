@@ -2121,6 +2121,8 @@ export default pattern((s: PatternState<State>) => {
 - The row keeps its label. A drop of a private row does not release it.
 - Check permission to move that row to the destination inside the handler, even
   when the source is disabled in the view.
+- On a touch screen the person holds the row for a moment and then drags it. A
+  finger that moves at once scrolls the page.
 - Offer a second way, such as the button above, to people who do not use a
   pointer.
 

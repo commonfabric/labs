@@ -20,14 +20,21 @@ pub enum Target {
     Field(RowKey, FieldId),
 }
 
+/// What the page shows where a gesture took place.
+pub(super) struct Place<'a> {
+    pub row: Option<&'a OutputRow>,
+
+    /// The row that a person dropped, from any part of the page (CLIENT-140).
+    pub dropped: &'a PlanTable<Text, Datum>,
+}
+
 /// Resolves one event record in binding order, preserving capture reads.
 #[cfg_attr(target_arch = "wasm32", inline(never))]
 pub(super) fn arguments(
     browser: &BrowserSession,
     gesture: &Gesture,
     binding: &EventBinding,
-    row: Option<&OutputRow>,
-    shown: &PlanTable<Text, Datum>,
+    Place { row, dropped }: Place,
     evaluator: &Evaluator,
     labels: &mut LabelDictionary,
     observed: &mut Observations,
@@ -104,8 +111,7 @@ pub(super) fn arguments(
                     }
                     None => None,
                 };
-                // A dropped row comes from any part of the page (CLIENT-140).
-                let value = own.or_else(|| shown.get(name).cloned());
+                let value = own.or_else(|| dropped.get(name).cloned());
                 let value = value.ok_or(Refusal::Refused)?;
                 if !crate::cfc::readable(&value, evaluator.session.clearance(), labels)
                     .map_err(|_| Refusal::Refused)?

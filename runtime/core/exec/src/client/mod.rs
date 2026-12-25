@@ -1571,14 +1571,14 @@ impl BrowserCore {
         if row.as_ref().is_some_and(|row| expired(&row.id)) {
             return Err(Refusal::Refused);
         }
-        let mut shown = PlanTable::new();
+        let mut dropped = PlanTable::new();
         for argument in binding.arguments.values() {
             if let EventArgument::Handle { name } = argument
                 && let Some(crate::Reference::Row(key)) = gesture.handles.get(name)
                 && let Some(value) = self.shown_row(id, made, plan, key)
                 && !expired(&key.id)
             {
-                shown.insert(name.clone(), value);
+                dropped.insert(name.clone(), value);
             }
         }
         let mut observed = crate::runtime::Observations::default();
@@ -1586,8 +1586,10 @@ impl BrowserCore {
             &browser,
             &gesture,
             binding,
-            row.as_ref(),
-            &shown,
+            prediction::Place {
+                row: row.as_ref(),
+                dropped: &dropped,
+            },
             &evaluator,
             &mut self.labels,
             &mut observed,
