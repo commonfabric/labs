@@ -12,6 +12,7 @@ mod presence;
 mod selection;
 mod shared;
 mod style;
+pub(super) use shared::TOTAL_WORK as SHARE_WORK;
 pub(super) use style::TOTAL_WORK as STYLE_WORK;
 
 const COLLECTION_MUTATION: &str =
@@ -946,6 +947,114 @@ impl<'a> Lower<'a, '_> {
         }
     }
 
+    /// Replaces each parameter that holds a whole collection by a scan, and
+    /// returns the relations. A function takes the rows of its sources before
+    /// its other arguments.
+    pub(super) fn scan_collections(
+        &mut self,
+        query: QueryId,
+        collections: &Map<InputId, RelationId>,
+        parameters: &mut Vec<Parameter>,
+        nodes: &mut Vec<QueryNode>,
+        sources: &mut Vec<QueryEdge>,
+    ) -> Set<RelationId> {
+        let mut scans = Set::new();
+        parameters.retain(|p| {
+            let ParameterSource::Input { input } = p.source else {
+                return true;
+            };
+            let Some(&relation) = collections
+                .get(&input)
+                .filter(|_| self.plan.inputs[&input].wish.is_none())
+            else {
+                return true;
+            };
+            let node = NodeId(nodes.len() as u32);
+            let row = self.plan.relations[&relation].row_type;
+            let reference = TypeDef::Reference {
+                kind: RefKind::RowRef { row_type: row },
+            };
+            let row_type = self.plan.types.iter().position(|t| *t == reference);
+            let row_type = TypeId(row_type.unwrap() as u32);
+            nodes.push(QueryNode {
+                row_type,
+                operator: Operator::Scan { relation },
+            });
+            sources.push(QueryEdge { node, row_type });
+            scans.insert(relation);
+            for target in [
+                LabelTarget::ElementExistence { query, node },
+                LabelTarget::ElementOrder { query, node },
+            ] {
+                self.plan
+                    .labels
+                    .insert(target, LabelExpr::Existence { relation });
+            }
+            false
+        });
+        scans
+    }
+
+    /// Refuses a function that reads a wished collection and does not handle
+    /// its refusal.
+    pub(super) fn wishes_guarded(
+        &self,
+        f: &Frame,
+        collections: &Map<InputId, RelationId>,
+        parameters: &[Parameter],
+        guard_slots: &Map<InputId, ValueId>,
+        live: &Map<ValueId, ValueId>,
+    ) -> Result<()> {
+        if parameters.iter().any(|p| {
+            let ParameterSource::Input { input } = p.source else {
+                return false;
+            };
+            collections.contains_key(&input)
+                && self.plan.inputs[&input].wish.is_some()
+                && guard_slots
+                    .get(&input)
+                    .is_none_or(|slot| !live.contains_key(slot))
+        }) {
+            return Err(f.fail("handle refusal before reading a wished collection"));
+        }
+        Ok(())
+    }
+
+    /// Adds what a query reads through its function: rows, and the inputs of
+    /// the queries that the function runs, such as that of a request's answer.
+    pub(super) fn count_reads(&self, function: FunctionId, inputs: &mut Set<ViewInput>) {
+        let reads = &self.plan.functions[function.0 as usize].effects.reads;
+        for nested in &reads.queries {
+            inputs.extend(self.plan.queries[nested].inputs.iter().cloned());
+        }
+        for &relation in &reads.relations {
+            inputs.insert(ViewInput::Relation { relation });
+        }
+    }
+
+    /// Records what a query pays for the collections that it scans.
+    pub(super) fn count_scans(
+        &mut self,
+        file: &str,
+        span: Span,
+        scans: &Set<RelationId>,
+        inputs: &mut Set<ViewInput>,
+    ) {
+        for &relation in scans {
+            inputs.insert(ViewInput::Relation { relation });
+            self.plan
+                .interface
+                .relation_work
+                .insert(relation, work(scans.clone()));
+            self.notice(
+                file,
+                span,
+                "VIEW-11",
+                "Recomputing this projection scans an unbounded collection.",
+            );
+        }
+    }
+
     /// Mounts one provider projection behind a parameterless interface row.
     /// The nested view owns the typed holes, captures and region selectors,
     /// which can differ even between providers of the same interface.
@@ -1319,6 +1428,9 @@ impl<'a> Lower<'a, '_> {
                         .collect::<Vec<_>>()
                         .join(" ");
                     if !value.is_empty() {
+                        if self.drawing && !value.trim().is_empty() {
+                            return Err(self.only_shapes(f, t.span));
+                        }
                         p.nodes += 1;
                         nodes.push(TemplateNode::Text {
                             value: crate::frontend::jsx_text(&value).as_str().into(),
@@ -1328,13 +1440,23 @@ impl<'a> Lower<'a, '_> {
                 JSXChild::ExpressionContainer(c) => {
                     if let Some(e) = c.expression.as_expression() {
                         let inner = e.get_inner_expression();
+                        let site = (f.file.clone(), inner.span().start);
+                        if self.drawing
+                            && !self.regions.contains_key(&site)
+                            && !self.lists.contains_key(&site)
+                            && !matches!(
+                                inner,
+                                Expression::JSXElement(_) | Expression::JSXFragment(_)
+                            )
+                        {
+                            return Err(self.only_shapes(f, inner.span()));
+                        }
                         if let Expression::StaticMemberExpression(m) = inner
                             && let Some(output) = self.slot_output(f, p, m)?
                         {
                             nodes.push(output);
                             continue;
                         }
-                        let site = (f.file.clone(), inner.span().start);
                         if matches!(
                             self.graph.checked(&f.file, inner.span())?,
                             Ty::View | Ty::Instance(_)
@@ -1382,6 +1504,19 @@ impl<'a> Lower<'a, '_> {
         x: &'a JSXElement<'a>,
     ) -> Result<TemplateNode> {
         let open = &x.opening_element;
+        let shape = matches!(&open.name, JSXElementName::Identifier(id)
+            if id.name != "svg" && crate::types::jsx::drawing(&id.name));
+        if self.drawing && !shape {
+            return Err(self.only_shapes(f, open.name.span()));
+        }
+        if shape && !self.drawing {
+            return Err(self.graph.error(
+                &f.file,
+                open.name.span(),
+                "PLAN-7",
+                "A shape belongs to a drawing. Put it inside an `svg`.",
+            ));
+        }
         if let Some((declaration, contract)) = self
             .graph
             .facts
@@ -1626,7 +1761,6 @@ impl<'a> Lower<'a, '_> {
         let open = &x.opening_element;
         let mut principal = None;
         let component = tag.starts_with("cf-");
-        // The verifier accepts only constants in static vector graphics.
         let vector = crate::types::jsx::drawing(tag);
         let mut attributes = Map::new();
         let mut events = Map::new();
@@ -1648,6 +1782,8 @@ impl<'a> Lower<'a, '_> {
                 "strokeLinecap" => "stroke-linecap",
                 "strokeLinejoin" => "stroke-linejoin",
                 "fillRule" => "fill-rule",
+                "fillOpacity" => "fill-opacity",
+                "strokeOpacity" => "stroke-opacity",
                 _ => key,
             };
             let value = match &a.value {
@@ -1719,14 +1855,86 @@ impl<'a> Lower<'a, '_> {
                         principal = Some(p.hole(self.present(f, value)?, SinkClass::Text));
                         continue;
                     }
+                    if tag == "cf-profile-badge" && key == "person" {
+                        // A reference's fields travel by position, so its
+                        // kind would be lost on the way to the face. The
+                        // checked type says which it is, and the property
+                        // the value is sent to carries that.
+                        let value = self.expr(f, e)?;
+                        let property = match self.names.get(&value.ty).map(Vec::as_slice) {
+                            Some([name]) if name == "principal" => "personPrincipal",
+                            Some([name]) if name == "address" => "personAddress",
+                            _ => {
+                                return Err(f.fail(
+                                    "name a person by { principal } or by { address }, one in each face",
+                                ));
+                            }
+                        };
+                        let hole = p.hole(
+                            value,
+                            SinkClass::ComponentProperty {
+                                property: property.into(),
+                            },
+                        );
+                        if attributes
+                            .insert(property.into(), Attribute::Hole { hole })
+                            .is_some()
+                        {
+                            return Err(f.fail("duplicate attribute"));
+                        }
+                        continue;
+                    }
+                    if matches!(
+                        (tag, key),
+                        ("cf-person-input", "excludeAddresses" | "excludePrincipals")
+                            | ("cf-people", "addresses" | "principals")
+                    ) {
+                        // As for a face: the kind of the references is in
+                        // the property they are sent to, which the checked
+                        // type of each property fixes.
+                        let value = self.expr(f, e)?;
+                        let named = match self.plan.types[value.ty.0 as usize] {
+                            TypeDef::Array { element } => {
+                                self.names.get(&element).map(Vec::as_slice)
+                            }
+                            _ => None,
+                        };
+                        let wanted = if key.to_ascii_lowercase().ends_with("principals") {
+                            "principal"
+                        } else {
+                            "address"
+                        };
+                        if !matches!(named, Some([name]) if name == wanted) {
+                            return Err(
+                                f.fail("give a list projected to { principal } or to { address }")
+                            );
+                        }
+                        let hole = p.hole(
+                            value,
+                            SinkClass::ComponentProperty {
+                                property: key.into(),
+                            },
+                        );
+                        if attributes
+                            .insert(key.into(), Attribute::Hole { hole })
+                            .is_some()
+                        {
+                            return Err(f.fail("duplicate attribute"));
+                        }
+                        continue;
+                    }
                     if key == "style" && !vector {
                         self.style(f, p, e)?
-                    } else if vector {
-                        let (ty, value) = drawn(e)
-                            .ok_or_else(|| self.refused_drawing(f, e.span(), (tag, key), None))?;
+                    } else if vector && let Some((ty, value)) = drawn(e) {
                         let ty = self.ty(ty);
                         Attribute::Constant {
                             value: self.constant(ty, value),
+                        }
+                    } else if vector {
+                        self.check_drawn(f, (tag, key), e)?;
+                        let value = self.expr(f, e)?;
+                        Attribute::Hole {
+                            hole: p.hole(value, SinkClass::Attribute),
                         }
                     } else if (component || key.starts_with("aria-"))
                         && let Some((ty, value)) = scalar(e)
@@ -1856,7 +2064,7 @@ impl<'a> Lower<'a, '_> {
                 && let Constant::Value { value, .. } = &self.plan.constants[value.0 as usize]
                 && commonfabric_core_verify::drawing_attribute(&key.into(), value) != Some(true)
             {
-                return Err(self.refused_drawing(f, a.span, (tag, key), Some(value)));
+                return Err(self.refused_drawing(f, a.span, (tag, key), value));
             }
             if attributes.insert(key.into(), value).is_some() {
                 return Err(f.fail("duplicate attribute"));
@@ -1886,7 +2094,10 @@ impl<'a> Lower<'a, '_> {
         let children = if let Some(hole) = principal {
             vec![TemplateNode::Hole { hole }]
         } else {
-            self.children(f, p, &x.children)?
+            let outer = std::mem::replace(&mut self.drawing, vector);
+            let children = self.children(f, p, &x.children);
+            self.drawing = outer;
+            children?
         };
         if tag == "cf-cfc-render-boundary" {
             let policy = PolicyId(self.lock.policies.active["render:public"]);
@@ -2072,14 +2283,16 @@ impl<'a> Lower<'a, '_> {
             handles.insert(ParameterId(array.id.0), (sub_plan, element));
             self.instances.insert(start, array);
         }
-        // Apply receives source arrays before scalar query arguments.
-        for (name, input, relation) in self
+        // Apply receives source arrays before its other arguments. A stored
+        // collection is a source, and a wished one is an argument.
+        let mut lists: Vec<_> = self
             .state
             .iter()
             .filter(|(_, s)| s.field.is_none())
             .map(|(n, s)| (n.clone(), s.input, s.relation))
-            .collect::<Vec<_>>()
-        {
+            .collect();
+        lists.sort_by_key(|(_, input, _)| self.plan.inputs[input].wish.is_some());
+        for (name, input, relation) in lists {
             let row_type = self.plan.relations[&relation].row_type;
             let element = self.ty(TypeDef::Reference {
                 kind: RefKind::RowRef { row_type },
@@ -2523,7 +2736,8 @@ impl<'a> Lower<'a, '_> {
                     projection.hole(value, SinkClass::Title);
                 }
                 let root = self.template_root(&mut f, &mut projection, Some(e))?;
-                self.ui_issues(&f, &parameters, &inputs)?;
+                let lists = (body.body.span, &collections);
+                self.page_issues(&f, lists, &parameters, &inputs, &guard_slots)?;
                 let tid = TemplateId(self.lock.templates.active[&path]);
                 template = Some(tid);
                 self.install_template(Some(&f), tid, root, &mut projection)?;
@@ -2745,7 +2959,6 @@ impl<'a> Lower<'a, '_> {
                 ceiling,
                 dynamic,
             });
-            let mut scans = Set::new();
             let mut bound = vec![];
             parameters.retain(|p| {
                 if p.source == ParameterSource::Caller
@@ -2759,45 +2972,15 @@ impl<'a> Lower<'a, '_> {
                     true
                 }
             });
-            if parameters.iter().any(|p| {
-                let ParameterSource::Input { input } = p.source else {
-                    return false;
-                };
-                collections.contains_key(&input)
-                    && self.plan.inputs[&input].wish.is_some()
-                    && guard_slots
-                        .get(&input)
-                        .is_none_or(|slot| !live.contains_key(slot))
-            }) {
-                return Err(base.fail("handle refusal before reading a wished collection"));
-            }
+            self.wishes_guarded(&base, &collections, &parameters, &guard_slots, &live)?;
             let prefix = bound.len();
-            parameters.retain(|p| {
-                if let ParameterSource::Input { input } = p.source
-                    && self.plan.inputs[&input].wish.is_none()
-                    && let Some(&relation) = collections.get(&input)
-                {
-                    let node = NodeId(nodes.len() as u32);
-                    let rel = &self.plan.relations[&relation];
-                    let row_type = self.plan.types.iter().position(|t|matches!(t,TypeDef::Reference{kind:RefKind::RowRef{row_type}} if *row_type==rel.row_type)).map(|id|TypeId(id as u32)).unwrap();
-                    nodes.push(QueryNode {
-                        row_type,
-                        operator: Operator::Scan { relation },
-                    });
-                    sources.push(QueryEdge { node, row_type });
-                    scans.insert(relation);
-                    self.plan.labels.insert(
-                        LabelTarget::ElementExistence { query, node },
-                        LabelExpr::Existence { relation },
-                    );
-                    self.plan.labels.insert(
-                        LabelTarget::ElementOrder { query, node },
-                        LabelExpr::Existence { relation },
-                    );
-                    return false;
-                }
-                true
-            });
+            let scans = self.scan_collections(
+                query,
+                &collections,
+                &mut parameters,
+                &mut nodes,
+                &mut sources,
+            );
             for (i, (sub_plan, ty)) in bound.into_iter().enumerate() {
                 let owner = RelationId(self.lock.relations.active[&format!("{root}/PerSpace")]);
                 let row_type = self.plan.relations[&owner].row_type;
@@ -2844,33 +3027,8 @@ impl<'a> Lower<'a, '_> {
                 )?;
             }
             let function = self.finish(f, result, false)?;
-            for nested in &self.plan.functions[function.0 as usize]
-                .effects
-                .reads
-                .queries
-            {
-                inputs.extend(self.plan.queries[nested].inputs.iter().cloned());
-            }
-            for &relation in &self.plan.functions[function.0 as usize]
-                .effects
-                .reads
-                .relations
-            {
-                inputs.insert(ViewInput::Relation { relation });
-            }
-            for &relation in &scans {
-                inputs.insert(ViewInput::Relation { relation });
-                self.plan
-                    .interface
-                    .relation_work
-                    .insert(relation, work(scans.clone()));
-                self.notice(
-                    file,
-                    body.body.span,
-                    "VIEW-11",
-                    "Recomputing this projection scans an unbounded collection.",
-                );
-            }
+            self.count_reads(function, &mut inputs);
+            self.count_scans(file, body.body.span, &scans, &mut inputs);
 
             let site = self
                 .lock
@@ -2886,28 +3044,9 @@ impl<'a> Lower<'a, '_> {
             } else if indexed {
                 Operator::Apply { sources, function }
             } else {
-                let arguments = parameters
-                    .iter()
-                    .map(|p| {
-                        if let ParameterSource::Input { input } = p.source {
-                            inputs.insert(ViewInput::Binding { input });
-                            if let Some(slot) = guard_slots.get(&input).and_then(|id| live.get(id))
-                            {
-                                guards.push(GuardedInput {
-                                    parameter: p.id,
-                                    path: vec![],
-                                    consumer: function,
-                                });
-                                return QueryArgument::GuardedParameter {
-                                    id: p.id,
-                                    path: vec![],
-                                    available: slot.0 == p.id.0,
-                                };
-                            }
-                        }
-                        QueryArgument::Parameter { id: p.id }
-                    })
-                    .collect();
+                let arguments;
+                (arguments, guards) =
+                    query_arguments(&parameters, &guard_slots, &live, function, &mut inputs);
                 Operator::ApplyWithArguments {
                     sources,
                     arguments,
@@ -3071,7 +3210,8 @@ impl<'a> Lower<'a, '_> {
             }
             self.plan.functions.pop();
         }
-        Ok(())
+        let lists = (body.body.span, &collections);
+        self.serve_silent_issues(&base, lists, &parameters, &inputs, &guard_slots)
     }
 }
 
@@ -3114,6 +3254,42 @@ fn compact_with_caller(
         }
     });
     Ok(ids)
+}
+
+/// The arguments of a query's function, and the inputs among them whose
+/// refusal the function handles. `live` maps the slots that compaction kept.
+pub(super) fn query_arguments(
+    parameters: &[Parameter],
+    guard_slots: &Map<InputId, ValueId>,
+    live: &Map<ValueId, ValueId>,
+    function: FunctionId,
+    inputs: &mut Set<ViewInput>,
+) -> (Vec<QueryArgument>, Vec<GuardedInput>) {
+    let mut guards = vec![];
+    let arguments = parameters
+        .iter()
+        .map(|p| {
+            if let ParameterSource::Input { input } = p.source {
+                // Compaction removes an input with each parameter that it
+                // removes, also when another parameter still reads it.
+                inputs.insert(ViewInput::Binding { input });
+                if let Some(slot) = guard_slots.get(&input).and_then(|id| live.get(id)) {
+                    guards.push(GuardedInput {
+                        parameter: p.id,
+                        path: vec![],
+                        consumer: function,
+                    });
+                    return QueryArgument::GuardedParameter {
+                        id: p.id,
+                        path: vec![],
+                        available: slot.0 == p.id.0,
+                    };
+                }
+            }
+            QueryArgument::Parameter { id: p.id }
+        })
+        .collect();
+    (arguments, guards)
 }
 
 fn collection_target(op: &Operation) -> Option<ValueId> {
@@ -3717,6 +3893,9 @@ fn block_operands(
 fn drawn(e: &Expression<'_>) -> Option<(TypeDef, Literal)> {
     let value = match (e.get_inner_expression(), scalar(e)) {
         (Expression::StringLiteral(s), _) => crate::frontend::literal(s),
+        (Expression::TemplateLiteral(t), _) if t.expressions.is_empty() => {
+            crate::frontend::template(t.quasis.first()?)?
+        }
         (_, Some((_, Literal::Number { value }))) => {
             to_decimal(f64::from_bits(value.bits()), &mut Fuel::new(1000)).ok()?
         }

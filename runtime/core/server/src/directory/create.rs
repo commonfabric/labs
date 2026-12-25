@@ -32,6 +32,7 @@ use crate::{
     auth::{decode_hex, did, hex},
     connectors::{OutboxDispatcher, Registry as Effects},
     interconnect::{GateRefusal, InterconnectGate, SpaceLocation, WritePermit},
+    plans::verified::{SpacePlans, VerifiedPlans},
     resolve::space_instance,
 };
 use commonfabric_core_ir::plan::LineageId;
@@ -51,6 +52,11 @@ pub struct CreationPolicy {
     #[cfg(test)]
     #[serde(skip)]
     pub(crate) before_invoke: Option<crate::exec_core::BeforeInvoke>,
+    /// Gives a turn no time, so that it sends one request, records one response
+    /// and runs the event of at most one.
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) single_response: bool,
     #[serde(skip)]
     pub composition: CompositionPolicy,
     #[serde(skip)]
@@ -161,6 +167,16 @@ impl CreationPolicy {
                 .sender_bytes_per_principal
                 .unwrap_or(defaults.bytes_per_principal),
         }
+    }
+
+    /// The time that a turn has for the responses of its requests before a
+    /// waiting event of the space can run (EFFECT-83).
+    pub(super) fn response_share(&self) -> std::time::Duration {
+        #[cfg(test)]
+        if self.single_response {
+            return std::time::Duration::ZERO;
+        }
+        crate::connectors::RESPONSE_SHARE
     }
 
     pub(super) fn configure(&self, core: &mut SpaceInstance) {
@@ -877,6 +893,7 @@ impl Drop for WriterLock {
 
 pub(crate) struct Shared {
     pub(super) columns: Arc<crate::exec_core::columns::Sessions>,
+    pub(super) plans: Arc<VerifiedPlans>,
     pub(super) weak: std::sync::Weak<Self>,
     /// Decides which spaces this host may write. Every turn answers to it.
     pub(super) gate: Option<Arc<dyn InterconnectGate>>,
@@ -904,11 +921,18 @@ pub(crate) struct Shared {
     pub(super) hold_fences: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(super) issue_busy: tokio::sync::Notify,
+    /// How many refreshes of each space for a source have started. The gate
+    /// can still refuse one of them.
+    #[cfg(test)]
+    pub(super) refreshes: Mutex<BTreeMap<SpaceId, usize>>,
     #[cfg(test)]
     pub(super) completed_rules: Mutex<BTreeMap<(super::catalog::RuleCut, SpaceId), usize>>,
     pub(super) federation: super::federation::Federation,
     pub(super) waves: Arc<Mutex<super::routing::Waves>>,
     pub(super) failed_effects: Mutex<BTreeSet<SpaceId>>,
+    /// The refreshes that wait until the gate admits their reader, by the
+    /// reader and the source.
+    pub(super) awaiting_gate: Mutex<BTreeSet<(SpaceId, SpaceId)>>,
     /// Per-space cancellation tokens triggered when a space is unmounted or
     /// permanently closed/evicted from this host so deferred work stops waiting.
     departed: Mutex<BTreeMap<SpaceId, tokio_util::sync::CancellationToken>>,
@@ -921,6 +945,8 @@ pub(crate) struct Shared {
     revocations_read: Mutex<BTreeSet<SpaceId>>,
     pub(super) published: Mutex<BTreeMap<SpaceId, (u64, u64)>>,
     pub(super) watchers: Mutex<super::routing::Watchers>,
+    /// What follows the gate for each space in `watchers`. Locked after it.
+    pub(super) followed: Mutex<BTreeMap<SpaceId, tokio_util::sync::DropGuard>>,
     /// The peer streams that read each space.
     pub(crate) commits: Arc<crate::peer_protocol::commits::Commits>,
     pub(super) authority: std::sync::RwLock<()>,
@@ -1245,6 +1271,7 @@ impl Directory {
         let cold = Mutex::new(super::catchup::Mounted::new()?);
         let shared = Arc::new_cyclic(|weak| Shared {
             failed_effects: Default::default(),
+            awaiting_gate: Default::default(),
             departed: Default::default(),
             departed_consumers: Default::default(),
             revocations_read: Default::default(),
@@ -1269,13 +1296,17 @@ impl Directory {
             #[cfg(test)]
             issue_busy: Default::default(),
             #[cfg(test)]
+            refreshes: Default::default(),
+            #[cfg(test)]
             completed_rules: Default::default(),
             federation: Default::default(),
             waves: Default::default(),
             published: Default::default(),
             watchers: Default::default(),
+            followed: Default::default(),
             commits: Default::default(),
             columns: Default::default(),
+            plans: Default::default(),
             authority: Default::default(),
             effects,
             stop: Default::default(),
@@ -1837,7 +1868,9 @@ impl SpaceSlot {
                         .ok_or("Directory stopped")?
                         .resume_cut(cut, None)?;
                 }
-                let mut live = live.drain_issues(None, &directory.policy)?.0;
+                let mut live = live;
+                live.application.plans = SpacePlans::new(directory.plans.clone());
+                live = live.drain_issues(None, &directory.policy)?.0;
                 directory.prepare_live(id, &mut live, self.home(id))?;
                 directory.following.watch(&mut live)?;
                 // The deliveries wait for the turn that opened the space.
@@ -2215,7 +2248,7 @@ impl Shared {
         failure.map_or(Ok(count), Err)
     }
 
-    fn sweep(&self, idle: Duration) -> HostResult<usize> {
+    pub(super) fn sweep(&self, idle: Duration) -> HostResult<usize> {
         let ids: Vec<_> = self
             .registry
             .lock()
@@ -2227,6 +2260,7 @@ impl Shared {
             })
             .collect();
         self.columns.sweep();
+        self.plans.sweep();
         let mut parked = 0;
         let mut failure = None;
         for id in ids {
@@ -2260,6 +2294,10 @@ impl Shared {
             });
             !targets.is_empty()
         });
+        self.followed
+            .lock()
+            .unwrap()
+            .retain(|id, _| watchers.contains_key(id));
         self.published
             .lock()
             .unwrap()
@@ -2513,6 +2551,7 @@ impl Shared {
             }
         };
         let mut live = live;
+        live.application.plans = SpacePlans::new(self.plans.clone());
         let mut publish = || {
             directory.sync_all()?;
             self.catalog.mark_open(id, actor.0)?;

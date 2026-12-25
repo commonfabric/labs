@@ -16,12 +16,14 @@ use commonfabric_core_exec::{
 use commonfabric_core_ir::{
     bundle::content_hash,
     identity::Id,
-    plan::{ExecutablePlan, LineageId, PlanHash, ViewId, WorkCounts},
+    plan::{LineageId, PlanHash, SubPlanTarget, ViewId, WorkCounts},
 };
 use commonfabric_core_kernel::{Atom, Label};
 use commonfabric_core_store::schema::Value;
 
 use super::create::Live;
+use crate::http::socket::Request;
+use crate::plans::verified::PlanAsset;
 use crate::protocol::{Dictionaries, Positions, ReadOptions, SubscribeMessage, ViewWindow};
 
 pub(super) const LINEAGE: LineageId = LineageId(*b"commonfabric-space-instance-v001");
@@ -388,7 +390,7 @@ pub(super) struct InstancePlan {
     pub existence: commonfabric_core_kernel::Label,
     pub ui: Option<super::application::Ui>,
     pub hash: PlanHash,
-    pub plan: std::sync::Arc<ExecutablePlan>,
+    pub plan: std::sync::Arc<PlanAsset>,
     pub lock: Option<Vec<u8>>,
     pub branch: Option<(
         commonfabric_core_exec::space_instance::BranchView,
@@ -396,7 +398,58 @@ pub(super) struct InstancePlan {
     )>,
 }
 
+/// The code that an instance names, before this build has checked it.
+struct Located {
+    row: commonfabric_core_store::instances::Instance,
+    existence: Label,
+    hash: PlanHash,
+    bytes: Vec<u8>,
+    lock: Option<Vec<u8>>,
+    /// Whether the instance keeps its plan when its lineage is saved.
+    linked: bool,
+    branch: Option<(
+        commonfabric_core_exec::space_instance::BranchView,
+        super::branch::Image,
+    )>,
+}
+
+impl Located {
+    /// Verifies the plan with its imports. A branch brings the ones that the
+    /// store may lack.
+    fn plan(&self, live: &Live) -> crate::HostResult<Option<std::sync::Arc<PlanAsset>>> {
+        let version = self.branch.as_ref().filter(|_| !self.linked);
+        let version = version.and_then(|(_, image)| image.version(self.row.lineage));
+        let (plans, store) = (&live.application.plans, live.core.store());
+        match version.and_then(|version| version.binding_plan().1) {
+            Some(private) => plans.private(store, self.hash, private),
+            None => plans.plan(store, self.hash, &self.bytes),
+        }
+    }
+}
+
+/// The instance that a subscription, an event or a description names.
+pub(super) fn target_of(request: &Request) -> Option<[u8; 32]> {
+    use crate::protocol::ClientMessage;
+    match request {
+        Request::View(ClientMessage::Subscribe(m), _) => m.instance.as_slice().try_into().ok(),
+        Request::View(ClientMessage::Event(m), _) => m.instance.as_slice().try_into().ok(),
+        Request::Describe(m) => Some(m.instance),
+        _ => None,
+    }
+}
+
 impl InstancePlan {
+    /// Returns the plan if it can run by itself. A plan that links another one
+    /// runs with the imports of its installation.
+    pub(super) fn checked(&self) -> Option<std::sync::Arc<PlanAsset>> {
+        let linked = self
+            .plan
+            .sub_plans
+            .values()
+            .any(|sub| matches!(sub.target, SubPlanTarget::Plan { .. }));
+        (!linked).then(|| self.plan.clone())
+    }
+
     pub fn describe(
         &self,
         m: &crate::protocol::Describe,
@@ -451,6 +504,56 @@ impl Live {
         self.readable_instance(peer, id, branch)
     }
 
+    /// Whether a session may read what carries this label: with its own access if
+    /// `direct`, or for the person that it reads for.
+    fn admits(
+        &self,
+        peer: &super::Peer,
+        direct: bool,
+        label: &Label,
+        shape: &commonfabric_core_kernel::FactoredLabel,
+        labels: &commonfabric_core_store::labels::LabelStore,
+        branch: Option<u64>,
+    ) -> bool {
+        let own =
+            || direct && crate::describe::clearance(peer.session.principal, labels).allows(shape);
+        let delegated = || {
+            branch.is_none()
+                && peer.reader(self).is_some_and(|person| {
+                    peer.verified.admits_read_label(label)
+                        && crate::describe::clearance(person, labels).allows(shape)
+                })
+        };
+        peer.verified.admits_label(label) && (own() || delegated())
+    }
+
+    /// The person of this session, who follows the delegated exports of an
+    /// instance.
+    pub(super) fn path_reader<'a>(
+        &'a self,
+        peer: &'a super::Peer,
+        branch: Option<u64>,
+    ) -> crate::resolve::PathReader<'a> {
+        // A policy that names the current person means the one whose access this
+        // read uses. A session that may not read here itself reads for another
+        // person, and only with the access of that person.
+        let access = peer.access(self);
+        let reads = access.is_some_and(|role| role.can_read());
+        let reader = || peer.reader(self).filter(|_| branch.is_none());
+        let person = (!reads).then(reader).flatten();
+        let direct = person.is_none() && access.is_some();
+        crate::resolve::PathReader::new(
+            crate::auth::did(&person.unwrap_or(peer.session.principal).0),
+            Box::new(move |label, labels| {
+                label
+                    .clone()
+                    .try_into()
+                    .is_ok_and(|shape| self.admits(peer, direct, label, &shape, labels, branch))
+            }),
+        )
+        .with_plans(&self.application.plans)
+    }
+
     /// Checks current authority and existence labels on a retained instance.
     pub(super) fn readable_instance(
         &self,
@@ -459,6 +562,7 @@ impl Live {
         branch: Option<u64>,
     ) -> Option<(commonfabric_core_store::instances::Instance, Label)> {
         peer.read_access(self)?;
+        let direct = peer.access(self).is_some();
         let mut reader = self.reader.borrow_mut();
         let row = reader.read(|s| s.instance(id)).ok()??;
         let existence = if let Some(class) = reader.read(|s| s.instance_label(id)).ok()? {
@@ -471,16 +575,8 @@ impl Live {
                 confidentiality: l.confidentiality().to_vec(),
                 integrity: l.integrity().to_vec(),
             };
-            let direct = peer.access(self).is_some()
-                && crate::describe::clearance(peer.session.principal, &labels).allows(l);
-            let delegated = branch.is_none()
-                && peer.reader(self).is_some_and(|person| {
-                    peer.verified.admits_read_label(&label)
-                        && crate::describe::clearance(person, &labels).allows(l)
-                });
             if !l.exchange_units().is_empty()
-                || !peer.verified.admits_label(&label)
-                || !(direct || delegated)
+                || !self.admits(peer, direct, &label, l, &labels, branch)
             {
                 return None;
             }
@@ -496,18 +592,21 @@ impl Live {
         &self,
         peer: &super::Peer,
         member: commonfabric_core_exec::members::Member,
-        asset: &crate::http::PlanAsset,
+        asset: &std::sync::Arc<PlanAsset>,
     ) -> Option<InstancePlan> {
         let (row, existence) = self.readable_instance(peer, member.instance, None)?;
-        let plan = asset.executable(&self.core.executable_bytes(member.plan).ok()??)?;
-        if plan.header.lineage != row.lineage || asset.installed.verified().hash() != member.plan {
+        let bytes = self.core.executable_bytes(member.plan).ok()??;
+        if asset.bytes != bytes
+            || asset.header.lineage != row.lineage
+            || asset.verified().hash() != member.plan
+        {
             return None;
         }
         Some(InstancePlan {
             existence,
             ui: None,
             hash: member.plan,
-            plan,
+            plan: asset.clone(),
             lock: None,
             branch: None,
         })
@@ -519,23 +618,25 @@ impl Live {
         &self,
         peer: &super::Peer,
         id: [u8; 32],
-        inspect: impl FnOnce(PlanHash, &ExecutablePlan) -> T,
+        inspect: impl FnOnce(PlanHash, &PlanAsset) -> T,
     ) -> Option<T> {
         let (row, _) = self.visible_instance(peer, Id::from_bytes(id), None)?;
         let bytes = self.core.executable_bytes(row.plan).ok()??;
         let decoded;
         let retained;
-        let plan = if let Some(plan) = self
+        let plan: &PlanAsset = if let Some(plan) = self
             .engine
             .as_ref()
             .and_then(|engine| engine.plan(row.plan, &bytes))
         {
             retained = plan;
-            &*retained
+            &retained
         } else {
             decoded = self
                 .application
-                .executable(self.core.store(), row.plan, bytes)?;
+                .plans
+                .plan(self.core.store(), row.plan, &bytes)
+                .ok()??;
             &decoded
         };
         (plan.header.lineage == row.lineage).then(|| inspect(row.plan, plan))
@@ -550,6 +651,40 @@ impl Live {
         self.instance_with_asset(peer, id, branch, |_| None)
     }
 
+    /// Finds an instance that `peer` may see and whose plan this build refuses
+    /// to run, with that plan. If the branch itself does not decode, its version
+    /// is unknown, and the plan is the one on main.
+    pub(super) fn withheld(
+        &self,
+        peer: &super::Peer,
+        id: [u8; 32],
+        branch: Option<u64>,
+    ) -> Option<commonfabric_core_store::instances::Instance> {
+        let found = match self.located(peer, id, branch)? {
+            Ok(found) => found,
+            Err(row) => return Some(row),
+        };
+        let plans = &self.application.plans;
+        if plans.refusal(found.hash).is_none() {
+            found.plan(self).ok()?;
+        }
+        plans.refusal(found.hash)?;
+        Some(commonfabric_core_store::instances::Instance {
+            plan: found.hash,
+            ..found.row
+        })
+    }
+
+    /// Refuses a request that found nothing to run. Someone who may see the
+    /// instance learns that it is unavailable. For anyone else it does not
+    /// exist.
+    pub(super) fn refuse(&self, peer: &super::Peer, request: &Request, branch: Option<u64>) {
+        match target_of(request).and_then(|id| self.withheld(peer, id, branch)) {
+            Some(_) => peer.refuse_unavailable(request),
+            None => peer.refuse(request),
+        }
+    }
+
     /// A member reuses the consumer's verified imports after the same visibility,
     /// version and lineage checks as a direct request.
     pub(super) fn instance_with_asset<'a>(
@@ -557,45 +692,30 @@ impl Live {
         peer: &super::Peer,
         id: [u8; 32],
         branch: Option<u64>,
-        asset: impl FnOnce(PlanHash) -> Option<&'a crate::http::PlanAsset>,
+        asset: impl FnOnce(PlanHash) -> Option<&'a std::sync::Arc<PlanAsset>>,
     ) -> Option<InstancePlan> {
-        let id = Id::from_bytes(id);
-        let (row, existence) = if branch.is_some() {
-            self.readable_instance(peer, id, branch)?
-        } else {
-            self.visible_instance(peer, id, None)?
-        };
-        let mut hash = row.plan;
-        let mut lock = None;
-        let mut bytes = None;
-        let mut snapshot = None;
-        if let Some(branch) = branch {
-            let view = self.private_branch(peer, branch)?;
-            let image = super::branch::Image::load(self, view).ok()?;
-            if image.removed.contains(id.as_bytes()) || !self.core.instance_at(id, view.base_batch)
-            {
+        let found = self.located(peer, id, branch)?.ok()?;
+        let plan = if let Some(asset) = asset(found.hash) {
+            if found.hash != asset.verified().hash() || asset.bytes != found.bytes {
                 return None;
             }
-            let v = image.version(row.lineage)?;
-            hash = PlanHash(v.hash);
-            bytes = v.executable.clone();
-            lock = v.lock.clone();
-            snapshot = Some((view, image));
-        }
-        let bytes = bytes.or_else(|| self.core.executable_bytes(hash).ok().flatten())?;
-        let plan = if let Some(asset) = asset(hash) {
-            if hash != asset.installed.verified().hash() {
-                return None;
-            }
-            asset.executable(&bytes)?
+            asset.clone()
         } else {
-            self.application
-                .executable(self.core.store(), hash, bytes)?
+            found.plan(self).ok()??
         };
+        let Located {
+            row,
+            existence,
+            hash,
+            mut lock,
+            linked,
+            branch: snapshot,
+            ..
+        } = found;
         if plan.header.lineage != row.lineage {
             return None;
         }
-        if branch.is_none() {
+        if branch.is_none() || linked {
             lock = self.core.lineage_lock(row.lineage).ok().flatten();
         }
         Some(InstancePlan {
@@ -606,6 +726,60 @@ impl Live {
             lock,
             branch: snapshot,
         })
+    }
+
+    /// Finds the plan that an instance runs for `peer`, on main or on a branch.
+    /// Returns only the instance if this build does not decode a version that
+    /// was saved on the branch.
+    fn located(
+        &self,
+        peer: &super::Peer,
+        id: [u8; 32],
+        branch: Option<u64>,
+    ) -> Option<Result<Located, commonfabric_core_store::instances::Instance>> {
+        use crate::protocol::ReasonClass;
+        use commonfabric_core_exec::space_instance::AdminError;
+        let id = Id::from_bytes(id);
+        let (row, existence) = if branch.is_some() {
+            self.readable_instance(peer, id, branch)?
+        } else {
+            self.visible_instance(peer, id, None)?
+        };
+        let mut hash = row.plan;
+        let mut lock = None;
+        let mut bytes = None;
+        let mut linked = false;
+        let mut snapshot = None;
+        if let Some(branch) = branch {
+            let view = self.private_branch(peer, branch)?;
+            let image = match super::branch::Image::load(self, view) {
+                Ok(image) => image,
+                Err(AdminError::Refused(ReasonClass::Unavailable)) => return Some(Err(row)),
+                Err(_) => return None,
+            };
+            if !image.holds(self, &view, id) {
+                return None;
+            }
+            let endpoint = self.reader.borrow_mut().read(|s| s.binding_endpoint(id));
+            (_, linked) = endpoint.ok()??;
+            if !linked {
+                let v = image.version(row.lineage)?;
+                hash = PlanHash(v.hash);
+                bytes = v.executable.clone();
+                lock = v.lock.clone();
+            }
+            snapshot = Some((view, image));
+        }
+        let bytes = bytes.or_else(|| self.core.executable_bytes(hash).ok().flatten())?;
+        Some(Ok(Located {
+            row,
+            existence,
+            hash,
+            bytes,
+            lock,
+            linked,
+            branch: snapshot,
+        }))
     }
 
     pub(super) fn resolve(
@@ -657,7 +831,10 @@ impl Live {
                     ..
                 } if !peer.verified.bounded() => return Some(resolved),
                 Resolved::Found { entity, kind, .. } => {
-                    let p = self.instance_plan(peer, *entity, None)?;
+                    let Some(p) = self.instance_plan(peer, *entity, None) else {
+                        let row = self.withheld(peer, *entity, None)?;
+                        return self.found(address, *entity, unavailable(&row));
+                    };
                     if let Kind::Export { export, what } = kind {
                         let m = crate::protocol::Describe {
                             request_id: 1,
@@ -681,7 +858,24 @@ impl Live {
                     }
                     return Some(resolved);
                 }
-                Resolved::Unavailable { .. } => return Some(resolved),
+                Resolved::Unavailable { .. } => {
+                    // No name can be looked up in a plan that does not decode.
+                    let instance = Address::new(
+                        target.authority().clone(),
+                        target.space().map(str::to_owned),
+                        target.entity().cloned(),
+                        vec![],
+                    )
+                    .ok()?;
+                    if !target.tokens().is_empty()
+                        && let Resolved::Found { entity, .. } =
+                            resolver.resolve(self.core.store(), &instance.to_string())
+                        && let Some(row) = self.withheld(peer, entity, None)
+                    {
+                        return self.found(address, entity, unavailable(&row));
+                    }
+                    return Some(resolved);
+                }
                 _ if matches!(address.entity(), Some(Entity::Name(_))) => return None,
                 _ => {}
             }
@@ -701,9 +895,13 @@ impl Live {
                     Entity::Row(id) => *id,
                     _ => return None,
                 };
-                let mut p = self.instance_plan(peer, entity, branch)?;
+                let Some(mut p) = self.instance_plan(peer, entity, branch) else {
+                    let row = self.withheld(peer, entity, branch)?;
+                    return self.found(address, entity, unavailable(&row));
+                };
                 let kind = if let [name] = address.tokens() {
-                    let mut path = crate::resolve::ExportPath::default();
+                    let reader = self.path_reader(peer, branch);
+                    let mut path = crate::resolve::ExportPath::new(&reader);
                     loop {
                         let locks = crate::resolve::lock::retained(
                             self.core.store(),
@@ -773,6 +971,10 @@ impl Live {
             }
             _ => return None,
         };
+        self.found(address, entity, kind)
+    }
+
+    fn found(&self, address: &Address, entity: [u8; 32], kind: Kind) -> Option<Resolved> {
         let canonical = if address.entity().is_none() {
             address.to_string()
         } else {
@@ -798,6 +1000,15 @@ impl Live {
             space: self.position,
             user: None,
         }
+    }
+}
+
+/// An address of an instance whose plan does not run here names the instance,
+/// so that the reader can ask why it is unavailable.
+fn unavailable(row: &commonfabric_core_store::instances::Instance) -> Kind {
+    Kind::Instance {
+        lineage: row.lineage,
+        plan: row.plan,
     }
 }
 
@@ -890,7 +1101,9 @@ impl Demand {
                 roles: &roles,
             };
             let ids = peer.ids.lock().ok()?;
-            let direct = resolver.read_row(live.core.store(), &ids, m, options);
+            let store = live.core.store();
+            let runs = |plan| live.application.plans.imports(store, plan).is_ok();
+            let direct = resolver.read_row(store, runs, &ids, m, options);
             match direct {
                 Some(row) => Some(row),
                 None => {
@@ -899,7 +1112,7 @@ impl Demand {
                         actor: peer.reader(live)?,
                         ..resolver
                     };
-                    let row = resolver.read_row(live.core.store(), &ids, m, options)?;
+                    let row = resolver.read_row(store, runs, &ids, m, options)?;
                     if !peer.verified.admits_read_label(&row.existence)
                         || row
                             .fields

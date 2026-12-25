@@ -6,12 +6,17 @@ use commonfabric_core_exec::{
     Datum, Refusal, Value,
     client::{
         Allocation, BrowserPolicy, BrowserSession, BrowserSubscription, ConfirmedDelta,
-        ConfirmedRow, Event, First, Frame, Gesture, Outcome, PlanBytes, RowEdit, Settlement,
+        ConfirmedRow, Event, First, Frame, Gesture, GestureMode, Outcome, PlanBytes, RowEdit,
+        SessionFields, Settlement,
     },
     subs::ViewWindow,
 };
 use commonfabric_core_ir::plan::*;
-use commonfabric_core_store::image;
+use commonfabric_core_protocol::MAX_SESSION_VALUES;
+use commonfabric_core_store::{
+    image,
+    schema::projection::{AllocationCause, Place},
+};
 
 use crate::{
     Core, Error, Result, reply,
@@ -74,10 +79,16 @@ impl Core {
                 handles: handles(&mut read)?,
                 payload: named_values(&mut read)?,
             };
+            let behind = read.u32()?;
             read.finish()?;
+            let mode = if preview {
+                GestureMode::Preview
+            } else {
+                GestureMode::Commit { behind }
+            };
             let mut output = self
                 .browser
-                .gesture_with(gesture, now_ms, preview, |result| {
+                .gesture_with(gesture, now_ms, mode, |result| {
                     encode_reply(|| {
                         let mut output = Writer::success();
                         render::commands(&mut output, &result.render, &result.children)?;
@@ -173,8 +184,20 @@ impl Core {
         }
         if fragment == 0x47 {
             read.finish()?;
+            let mut edits = Vec::new();
+            for (sub, values) in self.browser.resume_session() {
+                edits.push((sub, resumed_values(values)?));
+            }
             self.browser.reconnect();
-            return Ok(Writer::success());
+            let mut output = Writer::success();
+            if !edits.is_empty() {
+                count(&mut output, edits.len())?;
+                for (sub, values) in &edits {
+                    output.u32(*sub)?;
+                    blob_out(&mut output, values)?;
+                }
+            }
+            return Ok(output);
         }
         let tag = match fragment {
             4..=7 | 0x14 | 0x25 | 0x36 | 0x44 | 0x55 => fragment & 15,
@@ -186,6 +209,7 @@ impl Core {
         if sequence == 0 {
             return Err(Error::Arguments);
         }
+        let mut shown = None;
         match tag {
             4 => {
                 let (id, request) = subscription_request(&mut read)?;
@@ -278,6 +302,7 @@ impl Core {
                 self.browser
                     .first_with_views(first, support, classes, projected)
                     .map_err(refusal)?;
+                shown = Some(id);
                 if adopt {
                     self.browser
                         .tick_composed(time as f64 * 1000.)
@@ -450,8 +475,8 @@ impl Core {
         }
         let mut output = Writer::success();
         output.u64(sequence)?;
-        output.len(self.browser.held_plan_hashes().count())?;
-        for hash in self.browser.held_plan_hashes() {
+        output.len(self.browser.held_plan_hashes(shown).count())?;
+        for hash in self.browser.held_plan_hashes(shown) {
             output.bytes(&hash.0)?;
         }
         let cancellations = self.browser.cancellations().count();
@@ -657,6 +682,19 @@ fn read_policy(
     } else {
         vec![]
     };
+    let undrawn = if read.remaining().starts_with(&(u32::MAX - 3).to_le_bytes()) {
+        read.u32()?;
+        list(read, |r| {
+            Ok(commonfabric_core_exec::client::views::Undrawn {
+                parent: r.u32()?,
+                template: TemplateId(r.u32()?),
+                row: id_from_bytes(&r.fixed()?),
+                slot: r.u32()?,
+            })
+        })?
+    } else {
+        vec![]
+    };
     let mounts = if read.remaining().starts_with(&u32::MAX.to_le_bytes()) {
         read.u32()?;
         record(read.remaining().len());
@@ -693,6 +731,7 @@ fn read_policy(
     let inputs = policy_inputs(read)?;
     Ok(BrowserPolicy {
         mounts,
+        undrawn,
         space_members,
         viewer_role,
         inputs,
@@ -895,16 +934,13 @@ fn literal_tag(read: &mut Reader<'_>, depth: usize, tag: u8) -> Result<Literal> 
     })
 }
 
-type Causes =
-    PlanTable<commonfabric_core_ir::identity::Id, commonfabric_core_exec::client::AllocationCause>;
+type Causes = PlanTable<commonfabric_core_ir::identity::Id, AllocationCause>;
 
-fn cause(
-    write: &mut Writer,
-    cause: &commonfabric_core_exec::client::AllocationCause,
-) -> Result<()> {
+fn cause(write: &mut Writer, cause: &AllocationCause) -> Result<()> {
+    let made = &cause.creation;
     blob_out(write, &cause.event)?;
-    write.bytes(&cause.site.0)?;
-    write.u64(cause.ordinal)
+    write.bytes(&made.site.0)?;
+    write.u64(Place::join(made.place, made.ordinal))
 }
 
 fn row_target(
@@ -971,16 +1007,10 @@ fn event_message(event: &Event) -> Result<Vec<u8>> {
         output_record(&mut args, &event.arguments, &event.causes)?;
     }
     blob_out(&mut output, &args.finish())?;
-    let mut session = Writer::payload();
-    if !event.session_values.is_empty() {
-        count(&mut session, event.session_values.len())?;
-        for ((row, field), value) in &event.session_values {
-            row_target(&mut session, row, &event.causes)?;
-            session.u32(field.0)?;
-            encode_value(&mut session, &value.value, 0, &event.causes, true)?;
-        }
-    }
-    blob_out(&mut output, &session.finish())?;
+    blob_out(
+        &mut output,
+        &session_values(&event.session_values, &event.causes)?,
+    )?;
     count(&mut output, event.dependencies.len())?;
     for dependency in &event.dependencies {
         blob_out(&mut output, dependency)?;
@@ -995,6 +1025,38 @@ fn event_message(event: &Event) -> Result<Vec<u8>> {
     let length = (bytes.len() - body) as u32;
     bytes[body - 4..body].copy_from_slice(&length.to_le_bytes());
     Ok(bytes)
+}
+
+/// Encodes the values that a new session gets. One that the message cannot hold
+/// stays in this tab alone.
+fn resumed_values(values: SessionFields) -> Result<Vec<u8>> {
+    let encode = |values: &SessionFields| session_values(values, &Default::default());
+    let mut room = MAX_SESSION_VALUES;
+    let mut kept = SessionFields::new();
+    for (slot, value) in values {
+        let one = SessionFields::from([(slot.clone(), value.clone())]);
+        if let Ok(bytes) = encode(&one)
+            && bytes.len() <= room
+        {
+            // Counts the length of the list once for each value.
+            room -= bytes.len();
+            kept.insert(slot, value);
+        }
+    }
+    encode(&kept)
+}
+
+fn session_values(values: &SessionFields, causes: &Causes) -> Result<Vec<u8>> {
+    let mut output = Writer::payload();
+    if !values.is_empty() {
+        count(&mut output, values.len())?;
+        for ((row, field), value) in values {
+            row_target(&mut output, row, causes)?;
+            output.u32(field.0)?;
+            encode_value(&mut output, &value.value, 0, causes, true)?;
+        }
+    }
+    Ok(output.finish())
 }
 
 fn output_record(
@@ -1186,13 +1248,55 @@ pub fn event_arguments(
     bytes: &[u8],
     label: &commonfabric_core_kernel::TimedLabel,
 ) -> Option<Datum> {
-    Core::resolved_arguments(bytes, label, &BTreeMap::new())
+    Core::resolved_arguments(bytes, label, &NewRows::default())
 }
 
-type Allocations = BTreeMap<(Vec<u8>, SiteId, u64), [u8; 32]>;
+/// The one row that an event created in each place, or none for several.
+type Places = BTreeMap<(SiteId, Place), Option<[u8; 32]>>;
+
+/// The rows that earlier events of a session created, for the later events that
+/// name them. A name holds the place where the session predicted the row, and
+/// reaches no row that the server's run created in another place (CLIENT-46).
+#[derive(Default)]
+pub struct NewRows {
+    events: BTreeMap<Vec<u8>, Places>,
+    missed: std::cell::Cell<bool>,
+}
+
+impl NewRows {
+    /// Adds the rows that the outcome of `event` lists.
+    pub fn insert(&mut self, event: &[u8], minted: Vec<outcome::Minted>) {
+        let rows = self.events.entry(event.to_vec()).or_default();
+        for row in minted {
+            if let Some(place) = row.place {
+                rows.entry((SiteId(row.site), place))
+                    // Nothing tells two rows of one place apart.
+                    .and_modify(|id| *id = None)
+                    .or_insert(Some(row.id));
+            }
+        }
+    }
+
+    pub fn get(&self, cause: &AllocationCause) -> Option<[u8; 32]> {
+        let rows = self.events.get(&cause.event)?;
+        let made = &cause.creation;
+        let id = made.place.and_then(|place| *rows.get(&(made.site, place))?);
+        if id.is_none() {
+            self.missed.set(true);
+        }
+        id
+    }
+
+    /// Whether a name stood for a row that its event did not create in the place.
+    pub fn missed(&self) -> bool {
+        self.missed.get()
+    }
+}
+
 type SessionValues = BTreeMap<(commonfabric_core_exec::RowKey, FieldId), Datum>;
 
-struct Inputs<'a>(&'a Allocations, bool);
+/// Without `NewRows`, a row that a waiting event creates has a zero identifier.
+struct Inputs<'a>(Option<&'a NewRows>, bool);
 
 impl Inputs<'_> {
     fn row(&self, read: &mut Reader, tag: u8) -> Result<commonfabric_core_exec::RowKey> {
@@ -1201,10 +1305,10 @@ impl Inputs<'_> {
             10 => read.fixed()?,
             20 => {
                 let cause = read_cause(read)?;
-                *self
-                    .0
-                    .get(&(cause.event, cause.site, cause.ordinal))
-                    .ok_or(Error::Arguments)?
+                match self.0 {
+                    Some(created) => created.get(&cause).ok_or(Error::Arguments)?,
+                    None => [0; 32],
+                }
             }
             _ => return Err(Error::Encoding),
         };
@@ -1302,9 +1406,7 @@ impl Core {
         event_message(event).ok()
     }
 
-    pub fn allocation_cause(
-        bytes: &[u8],
-    ) -> Option<commonfabric_core_exec::client::AllocationCause> {
+    pub fn allocation_cause(bytes: &[u8]) -> Option<AllocationCause> {
         allocation_cause(bytes)
     }
 
@@ -1312,9 +1414,9 @@ impl Core {
     pub fn resolved_arguments(
         bytes: &[u8],
         label: &commonfabric_core_kernel::TimedLabel,
-        allocations: &Allocations,
+        created: &NewRows,
     ) -> Option<Datum> {
-        Self::decode_arguments(bytes, label, allocations, false)
+        Self::decode_arguments(bytes, label, created, false)
     }
 
     /// Preserves untrusted receipts for a host that provides upload admission.
@@ -1322,35 +1424,67 @@ impl Core {
         bytes: &[u8],
         label: &commonfabric_core_kernel::TimedLabel,
     ) -> Option<Datum> {
-        Self::decode_arguments(bytes, label, &BTreeMap::new(), true)
+        Self::decode_arguments(bytes, label, &NewRows::default(), true)
     }
 
     fn decode_arguments(
         bytes: &[u8],
         label: &commonfabric_core_kernel::TimedLabel,
-        allocations: &Allocations,
+        created: &NewRows,
         uploads: bool,
     ) -> Option<Datum> {
         let mut read = Reader::payload(bytes);
-        let value = Inputs(allocations, uploads)
+        let value = Inputs(Some(created), uploads)
             .fields_value(&mut read, 0, label)
             .ok()?;
         read.finish().ok()?;
         Some(Datum::new(value, label.clone()))
     }
 
+    /// Gives each argument of an event the number that `slot` returns for its
+    /// number in the event. The bytes of the values stay the same.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn renumbered_arguments(
+        bytes: &[u8],
+        label: &commonfabric_core_kernel::TimedLabel,
+        slot: impl Fn(u32) -> Option<u32>,
+    ) -> Option<Vec<u8>> {
+        // A row that a waiting event creates has no identifier yet.
+        let inputs = Inputs(None, true);
+        let mut read = Reader::payload(bytes);
+        let mut fields = BTreeMap::new();
+        for _ in 0..read.count(MAX_ITEMS, 5).ok()? {
+            let id = read.u32().ok()?;
+            let start = read.remaining();
+            let tag = read.byte().ok()?;
+            inputs.input_value(&mut read, 0, tag, label).ok()?;
+            let value = &start[..start.len() - read.remaining().len()];
+            if fields.insert(slot(id)?, value).is_some() {
+                return None;
+            }
+        }
+        read.finish().ok()?;
+        let mut write = Writer::payload();
+        count(&mut write, fields.len()).ok()?;
+        for (id, value) in fields {
+            write.u32(id).ok()?;
+            write.bytes(value).ok()?;
+        }
+        Some(write.finish())
+    }
+
     /// Decodes exactly one value per session field with the host-supplied label.
     pub fn session_inputs(
         bytes: &[u8],
         label: &commonfabric_core_kernel::TimedLabel,
-        allocations: &Allocations,
+        created: &NewRows,
     ) -> Option<SessionValues> {
         let mut fields = BTreeMap::new();
         if bytes.is_empty() {
             return Some(fields);
         }
         let mut read = Reader::payload(bytes);
-        let inputs = Inputs(allocations, false);
+        let inputs = Inputs(Some(created), false);
         for _ in 0..read.count(MAX_ITEMS, 42).ok()? {
             let tag = read.byte().ok()?;
             let row = inputs.row(&mut read, tag).ok()?;
@@ -1568,15 +1702,92 @@ mod tests {
     }
 
     #[test]
+    fn a_name_finds_the_one_row_of_its_place_whatever_its_ordinal() {
+        use commonfabric_core_exec::client::Creation;
+        let [here, there, shared] = [1, 2, 3].map(|n| Some(Place::new([n; 32])));
+        let minted = |ordinal, place| outcome::Minted {
+            site: [7; 32],
+            ordinal,
+            place,
+            id: [ordinal as u8; 32],
+        };
+        let mut rows = NewRows::default();
+        let list = [here, there, shared, shared, None];
+        rows.insert(&[4], (0..).zip(list).map(|(n, p)| minted(n, p)).collect());
+        let cause = |event, ordinal, place| AllocationCause {
+            event: vec![event],
+            creation: Creation {
+                site: SiteId([7; 32]),
+                ordinal,
+                place,
+            },
+        };
+        assert_eq!(rows.get(&cause(4, 0, there)), Some([1; 32]));
+        // The message does not list this event among its dependencies.
+        assert_eq!(rows.get(&cause(5, 0, here)), None);
+        assert!(!rows.missed());
+        for (ordinal, place) in [(2, shared), (4, None), (0, Some(Place::new([9; 32])))] {
+            rows.missed.set(false);
+            assert_eq!(rows.get(&cause(4, ordinal, place)), None);
+            assert!(rows.missed(), "{ordinal}");
+        }
+    }
+
+    /// CALL-8. The bytes of a value stay, also of one that names a row by the
+    /// waiting event that creates it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_event_gets_the_numbers_of_another_plan_for_its_arguments() {
+        use commonfabric_core_exec::client::Creation;
+        let label = commonfabric_core_kernel::LabelDictionary::new().public();
+        let waiting = AllocationCause {
+            event: vec![4],
+            creation: Creation {
+                site: SiteId([7; 32]),
+                ordinal: 1,
+                place: None,
+            },
+        };
+        let arguments = |numbers: [u32; 2]| {
+            let mut write = Writer::payload();
+            write.u32(2).unwrap();
+            write.u32(numbers[0]).unwrap();
+            write.byte(20).unwrap();
+            write.u32(9).unwrap();
+            cause(&mut write, &waiting).unwrap();
+            write.u32(numbers[1]).unwrap();
+            write.bytes(&[1, 1]).unwrap();
+            write.finish()
+        };
+        let sent = arguments([0, 1]);
+        let moved = |bytes: &[u8], slot: fn(u32) -> Option<u32>| {
+            Core::renumbered_arguments(bytes, &label, slot)
+        };
+        assert_eq!(moved(&sent, |n| Some(n + 1)), Some(arguments([1, 2])));
+        // One argument has no number in the other plan, or two have the same.
+        assert_eq!(moved(&sent, |n| (n == 0).then_some(0)), None);
+        assert_eq!(moved(&sent, |_| Some(0)), None);
+        // A message that ends too early or too late is no list of arguments.
+        assert_eq!(moved(&sent[..sent.len() - 1], Some), None);
+        assert_eq!(moved(&[&sent[..], &[0]].concat(), Some), None);
+        // The handler gets the row only once the other event has run.
+        let resolved = Core::resolved_arguments(&sent, &label, &NewRows::default());
+        assert!(resolved.is_none());
+    }
+
+    #[test]
     fn outbound_provisional_owner_and_nested_reference_use_the_same_cause() {
-        use commonfabric_core_exec::{Reference, RowKey, client::AllocationCause};
+        use commonfabric_core_exec::{Reference, RowKey, client::Creation};
         let provisional = [0x55; 32];
         let id = id_from_bytes(&provisional);
         let site = SiteId([0x77; 32]);
         let cause = AllocationCause {
             event: vec![0x44],
-            site,
-            ordinal: 7,
+            creation: Creation {
+                site,
+                ordinal: 7,
+                place: Some(Place::new([0xee; 32])),
+            },
         };
         let reference = Value::Reference(Reference::Row(RowKey {
             relation: RelationId(9),
@@ -1607,7 +1818,8 @@ mod tests {
         assert!(!bytes.windows(32).any(|bytes| bytes == provisional));
         let mut expected = vec![1, 0, 0, 0, 0x44];
         expected.extend(site.0);
-        expected.extend(7u64.to_le_bytes());
+        // The low bits hold the ordinal, and the place has the others.
+        expected.extend([7, 0, 0, 0xee, 0xee, 0xee, 0xee, 0xee]);
         assert_eq!(
             bytes
                 .windows(expected.len())

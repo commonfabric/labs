@@ -560,6 +560,7 @@ impl Machine<'_, '_, '_> {
                 match self.environment.world.space_members(
                     self.environment.session,
                     reference.as_ref().map(|d| d.value.as_ref()),
+                    self.labels,
                 ) {
                     Ok(list) => {
                         match reference.as_ref().and_then(Datum::instance) {
@@ -592,6 +593,9 @@ impl Machine<'_, '_, '_> {
                     self.branch_on()?;
                     self.charge(1)?;
                     return self.immutable_result(Value::Bool(true));
+                }
+                if let Some(from) = BootstrapLibraryOp::elements_from(op.0) {
+                    return self.choose_elements(frame, *op, from, arguments);
                 }
                 let (arguments, unspent) = match self.inspected_args(frame, *op, arguments) {
                     Err(Failure(kind))

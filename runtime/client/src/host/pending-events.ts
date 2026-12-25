@@ -130,6 +130,11 @@ export class PendingEvents {
     return this.#events.get(clientEventId)?.space;
   }
 
+  /** Returns the subscription whose view made an event that is retained. */
+  subscriptionOf(clientEventId: string): number | undefined {
+    return this.#events.get(clientEventId)?.subId;
+  }
+
   /** Canceled sends can still have an ID while a reply is in flight. */
   hasTransmission(id: string): boolean {
     return this.#events.get(id)?.transmission !== undefined;
@@ -152,6 +157,17 @@ export class PendingEvents {
       this.#events.set(id, pending);
     }
     this.#unread = [...this.#unread, ...live.#unread];
+  }
+
+  /** The wire images of the events that were never sent, in order. */
+  get neverSent(): Bytes[] {
+    const images = [];
+    for (const { transmission } of this.#events.values()) {
+      if (transmission && !transmission.attempted && !transmission.held) {
+        images.push(transmission.bytes);
+      }
+    }
+    return images;
   }
 
   /** Imports an exact wire image, including fields unknown to this build. */

@@ -11,8 +11,8 @@ use sha2::{Digest, Sha256};
 use crate::integer;
 
 use super::{
-    DebugInfo, ExecutablePlan, FlowCheck, FlowPair, LabelExpr, Plan, PlanHash, PlanMap, PlanSet,
-    PolicyDef, PolicyId, Text,
+    DebugInfo, ExecutablePlan, FlowCheck, FlowPair, Header, LabelExpr, LineageId, Plan, PlanHash,
+    PlanMap, PlanSet, PolicyDef, PolicyId, Text,
 };
 
 const MAGIC: &[u8] = b"CRPL\x01";
@@ -142,8 +142,20 @@ pub fn decode_executable(bytes: &[u8]) -> Result<ExecutablePlan> {
     decode_executable_located(bytes).map_err(|error| error.rule)
 }
 
+/// Counts the executables decoded in isolated measurements.
+#[cfg(feature = "measure")]
+pub static DECODES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Plans that a test has this build fail to decode, as a build without their
+/// form would. The bytes to decode must be the executable alone.
+#[cfg(feature = "measure")]
+pub static UNREADABLE: std::sync::Mutex<std::collections::BTreeSet<PlanHash>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
 /// Reads a canonical executable and retains the decoder cursor on failure.
 pub fn decode_executable_located(bytes: &[u8]) -> std::result::Result<ExecutablePlan, DecodeError> {
+    #[cfg(feature = "measure")]
+    DECODES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut reader = executable_reader(bytes)?;
     let mut decode = || {
         let executable = reader.decode::<ExecutablePlan>()?;
@@ -164,8 +176,17 @@ pub fn decode_hashed_executable(
     Ok((plan, digest(bytes)))
 }
 
+/// Reads the lineage from the header of an executable, also of one with a part
+/// that this build cannot decode.
+pub fn executable_lineage(bytes: &[u8]) -> Result<LineageId> {
+    let mut reader = header_reader(bytes).map_err(|error| error.rule)?;
+    Ok(reader.decode::<Header>()?.lineage)
+}
+
 /// Reads a complete plan and checks canonical syntax and the debug hash.
 pub fn decode_plan(bytes: &[u8]) -> Result<Plan> {
+    #[cfg(feature = "measure")]
+    DECODES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut reader = executable_reader(bytes).map_err(|error| error.rule)?;
     let executable = reader.decode::<ExecutablePlan>()?;
     let executable_end = reader.position();
@@ -231,6 +252,20 @@ fn executable_writer(plan: &ExecutablePlan) -> Result<Writer> {
 }
 
 fn executable_reader(bytes: &[u8]) -> std::result::Result<Reader<'_>, DecodeError> {
+    #[cfg(feature = "measure")]
+    {
+        let unreadable = UNREADABLE.lock().expect("unreadable plans");
+        if !unreadable.is_empty() && unreadable.contains(&digest(bytes)) {
+            return Err(DecodeError {
+                rule: CodecError::UnsupportedFormat,
+                offset: MAGIC.len(),
+            });
+        }
+    }
+    header_reader(bytes)
+}
+
+fn header_reader(bytes: &[u8]) -> std::result::Result<Reader<'_>, DecodeError> {
     if bytes.len() > MAX_BYTES {
         return Err(DecodeError {
             rule: CodecError::LimitExceeded,
