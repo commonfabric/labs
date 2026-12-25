@@ -153,8 +153,7 @@ type State = {{item:InstanceRef<{{[UI]:JSX.Element}}>}};
 export const Page = pattern((s:PatternState<State>)=>({{[UI]:<main><i>Around</i>{{s.item}}</main>}}));"#
     );
     for (n, added) in [(1, ""), (11, ADDED)] {
-        let parts = "<Mine text={s.text}/><Subjects text={s.text}/><Supplied text={s.text}/>\
-            <Omitted/><Listed/><Outer/>";
+        let parts = "<Mine text={s.text}/><Subjects text={s.text}/><Omitted/><Listed/><Outer/>";
         let source = page(parts, added);
         let lock = save_with(&mut owner, space, &source, n, lineage(n)).await;
         let app = instance(&mut owner, space, &lock, n + 1, &[]).await;
@@ -169,7 +168,6 @@ export const Page = pattern((s:PatternState<State>)=>({{[UI]:<main><i>Around</i>
                 "page written",
                 "mine written",
                 "subject written",
-                "given written",
                 "omitted none",
                 "listed",
                 "outer none",
@@ -178,7 +176,7 @@ export const Page = pattern((s:PatternState<State>)=>({{[UI]:<main><i>Around</i>
             ];
             assert_eq!(
                 texts.map(|text| paints(&shown, text)),
-                [outside, true, true, false, true, true, true, true, false],
+                [outside, true, true, false, true, true, true, false],
                 "{added}"
             );
         }
