@@ -26,8 +26,9 @@ import {
 } from "../../client/src/protocol/resolve.ts";
 import { connectDevice, DeviceIdentity, mountAddress } from "../src/row/mod.ts";
 import { deviceScope, spaceDigest } from "../src/row/device-identity.ts";
-import { boundWelcome, savedDevice } from "./device.fixture.ts";
+import { boundWelcome, deviceKeys, savedDevice } from "./device.fixture.ts";
 
+const [seedKey, heldKey] = deviceKeys;
 const offers = ["base", "held-plans"];
 const plan = Uint8Array.of(1, 2, 3);
 const hash = sha256(plan).toHex();
@@ -52,11 +53,6 @@ class Browser {
 
   readonly #server = new SigningKey();
 
-  /** The deployment's identity. */
-  get identity() {
-    return this.#server.did;
-  }
-
   /** Links a new device key to `person`, as signing in does. */
   link(person: SigningKey, lifetimeMs = 60_000) {
     return DeviceIdentity.link(
@@ -66,6 +62,24 @@ class Browser {
       BigInt(Date.now() + lifetimeMs),
       () => Promise.resolve(),
     );
+  }
+
+  /** Returns the record of a device with a seed, as an older build stores it. */
+  seeded(person: SigningKey) {
+    const deviceSeed = crypto.getRandomValues(new Uint8Array(32));
+    const now = BigInt(Date.now());
+    return {
+      principal: person.did,
+      deviceSeed,
+      chain: [encodeDelegation(issueDelegation(person, {
+        kind: "represents",
+        delegate: new SigningKey(deviceSeed.slice()).did,
+        scope: deviceScope,
+        notBefore: now,
+        expires: now + 60_000n,
+        server: this.#server.did,
+      }))],
+    };
   }
 
   /** Links the key of a request to `person`, as a host does. */
@@ -370,7 +384,7 @@ describe("held plans", () => {
   it("are not stored when the link cannot be read, and the page stays open", async () => {
     const browser = new Browser();
     const device = await browser.link(new SigningKey());
-    await binaryRecords(browser.storage).write("cf.row.device.v1", {
+    await binaryRecords(browser.storage).write(heldKey, {
       chain: [Uint8Array.of(1)],
     });
     using warn = stub(console, "warn");
@@ -387,7 +401,7 @@ describe("held plans", () => {
   it("are not stored when the saved record has no link", async () => {
     const browser = new Browser();
     const device = await browser.link(new SigningKey());
-    await binaryRecords(browser.storage).write("cf.row.device.v1", {
+    await binaryRecords(browser.storage).write(heldKey, {
       chain: [],
     });
 
@@ -410,33 +424,64 @@ describe("held plans", () => {
 
   it("stay when a key that the browser holds replaces the saved seed", async () => {
     const browser = new Browser();
-    const deviceSeed = crypto.getRandomValues(new Uint8Array(32));
     const person = new SigningKey();
-    const now = BigInt(Date.now());
+    const seeded = browser.seeded(person);
     const records = binaryRecords(browser.storage);
-    await records.write("cf.row.device.v1", {
-      principal: person.did,
-      deviceSeed: deviceSeed.slice(),
-      chain: [encodeDelegation(issueDelegation(person, {
-        kind: "represents",
-        delegate: new SigningKey(deviceSeed).did,
-        scope: deviceScope,
-        notBefore: now,
-        expires: now + 60_000n,
-        server: browser.identity,
-      }))],
-    });
-    const seeded = await records.read("cf.row.device.v1");
-
+    await records.write(seedKey, structuredClone(seeded));
     const device = await DeviceIdentity.restore(browser.storage);
     await browser.page(device!, whole);
-    await records.write("cf.row.device.v1", seeded);
+    await records.updateAll(deviceKeys, () => [seeded, undefined]);
+
     const again = await DeviceIdentity.restore(browser.storage);
 
     // `savedDevice()` refuses a record that still has a seed.
     expect((await savedDevice(browser.storage)).principal).toBe(person.did);
     expect(claim((await browser.page(again!, named)).open)).toEqual([hash]);
   });
+
+  it("stay when the link is renewed", async () => {
+    const browser = new Browser();
+    const person = new SigningKey();
+    const device = await browser.link(person);
+    await browser.page(device, whole);
+
+    await device.accept(encodeDelegation(issueDelegation(person, {
+      kind: "represents",
+      delegate: device.did,
+      scope: deviceScope,
+      // The device's clock follows the server's, which can be behind.
+      notBefore: BigInt(Date.now() - 10_000),
+      expires: device.expires + 60_000n,
+      server: device.server,
+    })));
+
+    const restored = await DeviceIdentity.restore(browser.storage);
+    expect(restored?.expires).toBe(device.expires);
+    expect(claim((await browser.page(restored!, named)).open)).toEqual([hash]);
+  });
+
+  for (const act of ["out", "in"] as const) {
+    it(`are removed after an older build signed a person ${act}`, async () => {
+      const browser = new Browser();
+      const before = await browser.link(new SigningKey());
+      await browser.page(before, whole);
+      const person = new SigningKey();
+      // That build knows one record, and no plans.
+      await binaryRecords(browser.storage).write(
+        seedKey,
+        act === "in" ? browser.seeded(person) : undefined,
+      );
+      const [[key]] = await browser.records();
+
+      const device = await DeviceIdentity.restore(browser.storage);
+
+      expect(device?.principal).toBe(act === "in" ? person.did : undefined);
+      expect(await binaryRecords(browser.storage).read(key)).toBeUndefined();
+      // A tab of the earlier person is still open.
+      await browser.page(before, whole);
+      expect(await browser.records()).toEqual([]);
+    });
+  }
 
   it("are removed when the link is removed", async () => {
     const browser = new Browser();

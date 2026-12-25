@@ -7,6 +7,7 @@ import {
   forgetPlans,
   KeptPlans,
   preparePlans,
+  updatePlanOwner,
 } from "../../src/host/kept-plans.ts";
 import { binaryRecords, recordBytes } from "../../src/host/records.ts";
 import type { Bytes } from "../../src/protocol/binary.ts";
@@ -48,8 +49,8 @@ async function page(scope: object, {
   space = "aa",
 } = {}) {
   const kept = new KeptPlans(scope, { server, principal, space }, {
-    key: linkKey,
-    holds: (record) => record === link,
+    keys: [linkKey],
+    holds: ([record]) => record === link,
   });
   await kept.loaded;
   return kept;
@@ -73,7 +74,7 @@ describe("kept-plans", () => {
           const kept = new KeptPlans(
             scope,
             { server: "did:server", principal: "did:ada", space: "aa" },
-            { key: linkKey, holds: () => true },
+            { keys: [linkKey], holds: () => true },
           );
 
           expect(kept.hashes()).toEqual([]);
@@ -236,7 +237,11 @@ describe("kept-plans", () => {
         it("keeps nothing after the person has signed out in another tab", async () => {
           const scope = await browser();
           const open = await page(scope);
-          await forgetPlans(scope, [[linkKey, undefined]]);
+          await updatePlanOwner(
+            scope,
+            [linkKey],
+            () => ({ link: [], plansStay: false }),
+          );
           await open.keep(table([plan(1)]));
 
           expect(await records(scope)).toEqual([]);
@@ -310,7 +315,7 @@ describe("kept-plans", () => {
   });
 
   describe("preparePlans()", () => {
-    const owner = { key: linkKey, holds: () => true };
+    const owner = { keys: [linkKey], holds: () => true };
     const reader = { server: "did:server", principal: "did:ada", space: "aa" };
 
     it("lets the next instance name its plans at once", async () => {
@@ -318,7 +323,7 @@ describe("kept-plans", () => {
       await (await page(scope)).keep(table([plan(1)]));
       await (await page(scope, { space: "bb" })).keep(table([plan(2)]));
 
-      await preparePlans(scope, linkKey, () => "aa");
+      await preparePlans(scope, [linkKey], () => "aa");
 
       const other = new KeptPlans(scope, { ...reader, space: "bb" }, owner);
       expect(other.hashes()).toEqual([]);
@@ -330,7 +335,11 @@ describe("kept-plans", () => {
     it("gives an instance the plans that it is still reading", async () => {
       const scope = await browser();
       await (await page(scope)).keep(table([plan(1)]));
-      preparePlans(scope, linkKey, (link) => link === "ada" ? "aa" : undefined);
+      preparePlans(
+        scope,
+        [linkKey],
+        ([link]) => link === "ada" ? "aa" : undefined,
+      );
 
       expect(hashes(await page(scope))).toEqual([plan(1)[0]]);
     });
@@ -338,7 +347,7 @@ describe("kept-plans", () => {
     it("leaves the read to the instance when it fails", async () => {
       const scope = await browser();
       await (await page(scope)).keep(table([plan(1)]));
-      await preparePlans(scope, linkKey, () => {
+      await preparePlans(scope, [linkKey], () => {
         throw new Error("not a link");
       });
 
@@ -349,7 +358,7 @@ describe("kept-plans", () => {
       const scope = await browser();
       await (await page(scope)).keep(table([plan(1)]));
       const other = await page(scope);
-      await preparePlans(scope, linkKey, () => "aa");
+      await preparePlans(scope, [linkKey], () => "aa");
       await other.forgetSpace();
 
       const kept = await page(scope);
@@ -361,7 +370,7 @@ describe("kept-plans", () => {
     it("holds nothing after the person has signed out", async () => {
       const scope = await browser();
       await (await page(scope)).keep(table([plan(1)]));
-      await preparePlans(scope, linkKey, () => "aa");
+      await preparePlans(scope, [linkKey], () => "aa");
 
       await forgetPlans(scope);
 
@@ -369,17 +378,36 @@ describe("kept-plans", () => {
     });
   });
 
-  describe("forgetPlans()", () => {
-    it("removes the plans and applies the changes to other records", async () => {
+  describe("updatePlanOwner()", () => {
+    it("changes the link and removes the plans", async () => {
       const scope = await browser();
       await (await page(scope)).keep(table([plan(1)]));
       const [key] = await records(scope);
 
-      await forgetPlans(scope, [[linkKey, "bob"]]);
+      await updatePlanOwner(scope, [linkKey], ([link]) => {
+        expect(link).toBe("ada");
+        return { link: ["bob"], plansStay: false };
+      });
 
       expect(await binaryRecords(scope).read(key)).toBeUndefined();
       expect(await binaryRecords(scope).read(linkKey)).toBe("bob");
       expect(await records(scope)).toEqual([]);
+    });
+
+    it("changes the link and leaves the plans of the same owner", async () => {
+      const scope = await browser();
+      await (await page(scope)).keep(table([plan(1)]));
+      const before = await records(scope);
+
+      await updatePlanOwner(
+        scope,
+        [linkKey],
+        () => ({ link: ["ada, renewed"], plansStay: true }),
+      );
+
+      expect(await binaryRecords(scope).read(linkKey)).toBe("ada, renewed");
+      expect(before).toHaveLength(1);
+      expect(await records(scope)).toEqual(before);
     });
   });
 

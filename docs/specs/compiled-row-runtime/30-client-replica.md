@@ -578,16 +578,22 @@ client hold anything.
     ([IDENT-10](22-identity-and-delegation.md#representing-a-principal)). The plans of
     every principal and space are removed in the transaction that removes
     the link or replaces it, which is how a person signs out and another
-    signs in. They are also removed when the client finds that the link
-    has expired, on `closing` with the reason `authority`, and on
+    signs in. They stay where the link is renewed, or where its seed is
+    replaced by a key in the browser's key store, because it then names
+    the same device key. They are also removed when the client finds that
+    the link has expired, on `closing` with the reason `authority`, and on
     `refused` with the reason `authentication`.
+  - A build that keeps no plans cannot remove them. Where such a build
+    signed a person out or in while the browser held a device's key, the
+    next build that reads the link finds the record of that device
+    (IDENT-10) and removes the plans with it.
   - The plans of one space are removed when the server refuses a view of
     the space's page for another reason than a bound, as the rows of a
     hold are (REPLICA-40), and when it does not find the address of the
     page. The second is the answer to a person who opens the page after
     losing access ([ADDR-15](18-addresses.md#resolution)). An address that
-    is missing for another reason has the same answer. The removal then costs the bytes of the plans on
-    the next opening and nothing else.
+    is missing for another reason has the same answer. The removal then
+    costs the bytes of the plans on the next opening and nothing else.
   - The transaction that writes a plan checks that the link is still the
     one that opened the session. A tab that stays open after a person
     signed out writes nothing. It also checks that no plans of a space were
@@ -595,8 +601,8 @@ client hold anything.
     so that a tab with an earlier answer does not write them back.
 
   The plans are not encrypted at rest. The browser profile and the
-  device's disk encryption protect them, as they protect the key of the
-  link beside them and a browser's replica (REPLICA-41, REPLICA-42).
+  device's disk encryption protect them, as they protect the link beside
+  them and a browser's replica (REPLICA-41, REPLICA-42).
 
 ### Bounds and eviction
 
@@ -732,7 +738,6 @@ question.
 | The budget is met by dropping unsent events | REPLICA-44 | T-REPLICA-11 | |
 | A plan upgrade leaves rows in a table of the earlier layout | REPLICA-47 | T-REPLICA-12 | |
 | A new build cannot read the earlier build's replica and unconfirmed actions are lost without notice | REPLICA-45 | T-REPLICA-11 | E-002 |
-
 | A second person on one computer finds the source text of the first one's private patterns after that person signed out | REPLICA-59 | T-REPLICA-15 | |
 | The source text of a space's patterns stays in the browser of a person who lost access to the space | REPLICA-59 | T-REPLICA-15 | |
 | A damaged plan in the browser's storage breaks the page | REPLICA-59 | T-REPLICA-15 | |
@@ -864,10 +869,13 @@ process.
   again and draws the page. With another principal, space or deployment, it
   names none. After the link is removed, replaced or expired, or the server
   withdrew the session's authority, no record holds a plan, and a tab of the
-  earlier link that is still open adds none. After the server refuses a view
+  earlier link that is still open adds none. A renewed link and a replaced
+  seed remove nothing. After the server refuses a view
   of one space, or does not find its page's address, no record holds a plan
   of that space, the plans of another space stay, and a tab that opened
-  before adds none. A refusal for a bound and a `busy` remove nothing.
+  before adds none. A refusal for a bound and a `busy` remove nothing. After
+  a build that keeps no plans signed a person out or in, the next opening
+  removes the plans of the earlier link.
 
 ## Interfaces to other modules
 

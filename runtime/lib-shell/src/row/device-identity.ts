@@ -6,6 +6,7 @@ import {
   KeptPlans,
   preparePlans,
   recordBytes,
+  updatePlanOwner,
 } from "@commonfabric/client/host";
 import { isPlainObject } from "@commonfabric/js-values/types";
 import {
@@ -122,7 +123,18 @@ export async function readKeyFile(file: File) {
   return signingKeyFromSeed(new Uint8Array(await file.arrayBuffer()));
 }
 
-const storageKey = "cf.row.device.v1";
+/**
+ * Where the page stores a device with a seed. Builds from before the browser
+ * held keys read only this key, and stop at a record without a seed.
+ */
+const seedKey = "cf.row.device.v1";
+
+/**
+ * Where the page stores a device whose key the browser holds. `placeholder()`
+ * is then under `seedKey`.
+ */
+const heldKey = "cf.row.device.v2";
+const deviceKeys = [seedKey, heldKey] as const;
 const actions = {
   1: "Grant",
   2: "Revoke",
@@ -172,6 +184,115 @@ async function restoreDeviceKey(
       stored: { deviceSeed },
       seed: deviceSeed,
     };
+}
+
+/**
+ * Makes the record that stands under `seedKey` for a device with a held key. A
+ * build that reads only `seedKey` finds an expired link there, so it asks the
+ * person to sign in. Where that build signs in or out, it replaces or removes
+ * this record, and the device with the held key counts no longer. The key and
+ * the link belong to nobody.
+ */
+function placeholder() {
+  const deviceSeed = crypto.getRandomValues(new Uint8Array(32));
+  return {
+    principal: "",
+    deviceSeed,
+    chain: [encodeDelegation(issueDelegation(new SigningKey(), {
+      kind: "represents",
+      delegate: new SigningKey(deviceSeed.slice()).did,
+      server: new SigningKey().did,
+      scope: deviceScope,
+      notBefore: 0n,
+      expires: 1n,
+    }))],
+    held: true,
+  };
+}
+
+/** Returns the stored device of the records under `deviceKeys`. */
+function storedDevice([record, held]: readonly unknown[]) {
+  return isPlainObject(record) && record.held === true ? held : record;
+}
+
+/** Returns the delegation in a stored device record, or nothing in any other. */
+function storedLink(record: unknown) {
+  if (!isPlainObject(record)) return;
+  const { chain } = record;
+  if (!Array.isArray(chain) || !recordBytes(chain[0])) return;
+  return decodeDelegation(chain[0]);
+}
+
+/** Returns the identifier of the key that a stored device's link names. */
+function linkedKey(record: unknown) {
+  try {
+    return storedLink(record)?.delegate;
+  } catch {
+    // A build with another statement format saved this link.
+    return undefined;
+  }
+}
+
+/**
+ * Changes the stored device, wherever it is, while no other tab can. The plans
+ * that the device kept stay only where its link names the same key before and
+ * after. An older build that signs a person in or out keeps no plans and
+ * leaves the record under `heldKey`, so that record has to name the key too.
+ */
+async function updateDevice(
+  storage: StoragePort,
+  change: (device: unknown) => unknown,
+) {
+  await updatePlanOwner(storage, deviceKeys, (records) => {
+    const device = storedDevice(records);
+    const next = change(device);
+    if (next === undefined) return { link: [], plansStay: false };
+    const did = linkedKey(next);
+    const plansStay = did !== undefined &&
+      linkedKey(device) === did &&
+      (records[1] === undefined || linkedKey(records[1]) === did);
+    const link = next === device
+      ? records
+      : isPlainObject(next) && "deviceKey" in next
+      ? [placeholder(), next]
+      : [next, undefined];
+    return { link, plansStay };
+  });
+}
+
+/**
+ * Changes the stored device where that is possible, and returns whether it
+ * was. A record that stays still opens the device, and the next load tries
+ * again.
+ */
+async function tryUpdateDevice(
+  storage: StoragePort,
+  change: (device: unknown) => unknown,
+) {
+  try {
+    await updateDevice(storage, change);
+    return true;
+  } catch (error) {
+    console.error("Could not replace the stored device", error);
+    return false;
+  }
+}
+
+/** Replaces the stored device, and any copy of an older build. */
+async function storeDevice(
+  storage: StoragePort,
+  device: { principal: string; chain: Bytes[] } & StoredKey,
+) {
+  await updateDevice(storage, () => device);
+  storage.removeItem(seedKey);
+}
+
+/** Whether `device` is a stored device whose link names the key `did`. */
+function namesKey(
+  device: unknown,
+  did: string,
+): device is Record<string, unknown> {
+  return isPlainObject(device) && storedLink(device)?.delegate === did;
 }
 
 /** Erases the seed of a key that has been stored. */
@@ -300,14 +421,6 @@ export interface DeviceRequest {
     principal: string,
     options?: AcceptOptions,
   ): Promise<DeviceIdentity>;
-}
-
-/** Returns the delegation in a stored device record, or nothing in any other. */
-function storedLink(record: unknown) {
-  if (!isPlainObject(record)) return;
-  const { chain } = record;
-  if (!Array.isArray(chain) || !recordBytes(chain[0])) return;
-  return decodeDelegation(chain[0]);
 }
 
 /** Verified `IDENT-11` control statement and optional `IDENT-24` read grant. */
@@ -470,8 +583,8 @@ export class DeviceIdentity {
         saved.expires < expires;
     };
     if (this.#storage) {
-      await binaryRecords(this.#storage).update(
-        storageKey,
+      await updateDevice(
+        this.#storage,
         (current) =>
           isPlainObject(current) && earlier(current)
             ? { ...current, chain: [copy] }
@@ -564,8 +677,8 @@ export class DeviceIdentity {
     if (!this.#storage) return;
     const { server, principal, did } = this;
     return new KeptPlans(this.#storage, { server, principal, space }, {
-      key: storageKey,
-      holds: (record) => storedLink(record)?.delegate === did,
+      keys: deviceKeys,
+      holds: (records) => storedLink(storedDevice(records))?.delegate === did,
     });
   }
 
@@ -575,8 +688,8 @@ export class DeviceIdentity {
    * restored device then has them sooner.
    */
   static prepareKeptPlans(storage: object, space?: string): Promise<void> {
-    return preparePlans(storage, storageKey, (record) => {
-      const person = storedLink(record)?.issuer;
+    return preparePlans(storage, deviceKeys, (records) => {
+      const person = storedLink(storedDevice(records))?.issuer;
       return person && (space ?? spaceDigest(person));
     });
   }
@@ -881,12 +994,7 @@ export class DeviceIdentity {
             now,
             storage,
           );
-          await forgetPlans(storage, [[storageKey, {
-            principal,
-            ...stored,
-            chain: [copy],
-          }]]);
-          storage.removeItem(storageKey);
+          await storeDevice(storage, { principal, ...stored, chain: [copy] });
           return device;
         } finally {
           eraseSeed(stored);
@@ -955,12 +1063,11 @@ export class DeviceIdentity {
         }
       }
       await record("record-delegation", statement.slice());
-      await forgetPlans(storage, [[storageKey, {
+      await storeDevice(storage, {
         principal: link.issuer,
         ...stored,
         chain: [statement],
-      }]]);
-      storage.removeItem(storageKey);
+      });
       return device;
     } finally {
       eraseSeed(stored);
@@ -968,18 +1075,20 @@ export class DeviceIdentity {
   }
 
   /**
-   * Forgets both copies so a future restore cannot recreate the link, and
-   * every plan that the device kept.
+   * Forgets every copy so a future restore cannot recreate the link, and every
+   * plan that the device kept.
    */
   static async unlink(storage: StoragePort) {
-    storage.removeItem(storageKey);
-    await forgetPlans(storage, [[storageKey, undefined]]);
+    storage.removeItem(seedKey);
+    await updateDevice(storage, () => undefined);
   }
 
   /**
    * Verifies the signed link before migrating a local storage record. A saved
    * seed is replaced by its key where the browser can hold that, under the
-   * same identifier, so the link still holds.
+   * same identifier, so the link still holds. The device then moves away from
+   * where an older build looks for it, so that such a build asks the person to
+   * sign in.
    *
    * @param server The identity of the deployment the page connects to, where
    *   it knows it.
@@ -994,10 +1103,16 @@ export class DeviceIdentity {
     now = () => BigInt(Date.now()),
     server?: string,
   ) {
-    const records = binaryRecords(storage);
-    const saved = await records.read(storageKey);
-    const text = storage.getItem(storageKey);
-    if (saved === undefined && text === null) return;
+    const records = await binaryRecords(storage).readAll(deviceKeys);
+    const saved = storedDevice(records);
+    const text = storage.getItem(seedKey);
+    if (saved === undefined && text === null) {
+      // An older build signed out, which leaves the held key to erase.
+      if (records[1] !== undefined) {
+        await tryUpdateDevice(storage, (current) => current);
+      }
+      return;
+    }
     const data: unknown = saved === undefined ? JSON.parse(text!) : saved;
     if (
       !isPlainObject(data) || typeof data.principal !== "string" ||
@@ -1024,9 +1139,28 @@ export class DeviceIdentity {
         await DeviceIdentity.unlink(storage);
         return;
       }
+      // Another tab can have linked the device again, renewed its link, or
+      // moved it.
+      const { did } = key;
+      const move = () =>
+        tryUpdateDevice(storage, (current) => {
+          if (current === undefined && saved === undefined) {
+            return { principal: data.principal, ...stored, chain: [statement] };
+          }
+          if (!namesKey(current, did)) return current;
+          const { deviceSeed: _, ...rest } = current;
+          return "deviceKey" in current ? rest : { ...rest, ...stored };
+        });
       if (link.expires !== undefined && link.expires <= now()) {
-        if (text !== null) storage.removeItem(storageKey);
-        await forgetPlans(storage);
+        if (text !== null) storage.removeItem(seedKey);
+        // An older build cannot read a held key, even one with an expired link.
+        if (saved === records[0] && "deviceKey" in data) await move();
+        try {
+          await forgetPlans(storage);
+        } catch (error) {
+          // The next opening finds the expired link again.
+          console.error("Could not remove the kept plans", error);
+        }
         return;
       }
       const device = new DeviceIdentity(
@@ -1036,30 +1170,10 @@ export class DeviceIdentity {
         now,
         storage,
       );
-      try {
-        if (saved === undefined) {
-          await records.update(storageKey, (current) =>
-            current ?? {
-              principal: data.principal,
-              ...stored,
-              chain: [statement],
-            });
-        } else if (seed && "deviceKey" in stored) {
-          // Another tab can have linked the device again, or renewed its link.
-          await records.update(storageKey, (current) => {
-            if (
-              !isPlainObject(current) || !recordBytes(current.deviceSeed) ||
-              current.deviceSeed.toHex() !== seed.toHex()
-            ) return current;
-            const { deviceSeed: _, ...rest } = current;
-            return { ...rest, ...stored };
-          });
-        }
-        if (text !== null) storage.removeItem(storageKey);
-      } catch (error) {
-        // The saved record still opens the device, and the next load tries
-        // again.
-        console.error("Could not replace the stored device key", error);
+      const moves = saved === undefined ||
+        saved === records[0] && "deviceKey" in stored;
+      if ((!moves || await move()) && text !== null) {
+        storage.removeItem(seedKey);
       }
       return server === undefined || link.server === server
         ? device

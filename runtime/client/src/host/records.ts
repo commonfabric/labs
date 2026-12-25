@@ -2,22 +2,36 @@
 
 const fallback = new WeakMap<object, Map<string, unknown>>();
 
+/** The keys of one transaction, at least one. */
+type Keys = readonly [string, ...string[]];
+
+/** Replaces the values of some keys by the ones it returns, in the same order. */
+type Change = (values: unknown[]) => readonly unknown[];
+
 /** Records to write by key. An `undefined` value removes the record. */
 export type RecordChanges = Iterable<readonly [key: string, value: unknown]>;
 
-/** Applies all changes while the transaction still owns the records it read. */
+/**
+ * Reads `keys` and applies all changes while the transaction still owns the
+ * records. Either every record changes or none does.
+ */
 function transact(
   scope: object,
-  keys: readonly string[],
+  keys: Keys,
   change?: (values: unknown[]) => RecordChanges,
 ): Promise<unknown[]> {
   if (typeof indexedDB === "undefined" && typeof document === "undefined") {
     let records = fallback.get(scope);
     if (!records) fallback.set(scope, records = new Map());
     const values = keys.map((key) => structuredClone(records.get(key)));
-    for (const [key, next] of change?.(values) ?? []) {
-      if (next === undefined) records.delete(key);
-      else records.set(key, structuredClone(next));
+    if (change) {
+      const changes = [...change(values)].map(([key, value]) =>
+        [key, structuredClone(value)] as const
+      );
+      for (const [key, value] of changes) {
+        if (value === undefined) records.delete(key);
+        else records.set(key, value);
+      }
     }
     return Promise.resolve(values);
   }
@@ -31,18 +45,17 @@ function transact(
         const tx = db.transaction("records", change ? "readwrite" : "readonly");
         const store = tx.objectStore("records");
         const requests = keys.map((key) => store.get(key));
-        const values = () => requests.map((request) => request.result);
+        const values = () => requests.map(({ result }) => result);
         tx.onabort = () =>
           reject(tx.error ?? new Error("Record transaction aborted"));
         tx.oncomplete = () => resolve(values());
-        const last = requests.at(-1);
-        if (change && last) {
-          // Requests of one transaction complete in order.
-          last.onsuccess = () => {
+        if (change) {
+          // Requests succeed in the order in which they were made.
+          requests.at(-1)!.onsuccess = () => {
             try {
-              for (const [key, next] of change(values())) {
-                if (next === undefined) store.delete(key);
-                else store.put(next, key);
+              for (const [key, value] of change(values())) {
+                if (value === undefined) store.delete(key);
+                else store.put(value, key);
               }
             } catch (error) {
               tx.abort();
@@ -68,11 +81,24 @@ export function binaryRecords(scope: object = globalThis) {
     write: (key: string, value: unknown) => update(key, () => value),
     update,
 
-    /** Reads the records of `keys`, at least one, and applies any changes. */
-    transaction: (
-      keys: readonly string[],
-      change?: (values: unknown[]) => RecordChanges,
-    ) => transact(scope, keys, change),
+    /** Reads several keys at one point in time. */
+    readAll: (keys: Keys) => transact(scope, keys),
+
+    /** Changes several keys in one step, or none of them. */
+    updateAll: async (keys: Keys, change: Change) =>
+      await transact(scope, keys, (values) => {
+        const next = change(values);
+        return keys.map((key, i) => [key, next[i]] as const);
+      }),
+
+    /**
+     * As `updateAll()`, for a change that names its records itself. It can
+     * also change records that the transaction did not read.
+     */
+    transaction: async (
+      keys: Keys,
+      change: (values: unknown[]) => RecordChanges,
+    ) => await transact(scope, keys, change),
   };
 }
 

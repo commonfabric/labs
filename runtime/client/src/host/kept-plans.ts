@@ -32,11 +32,11 @@ const maxSpaces = 16;
 
 /** The device link that a person signs out by removing. */
 export interface PlanOwner {
-  /** The key of the record with the link. */
-  readonly key: string;
+  /** The keys of the records that say what the link is. */
+  readonly keys: readonly string[];
 
-  /** Whether that record is still the link that opened this session. */
-  holds(record: unknown): boolean;
+  /** Whether those records still have the link that opened this session. */
+  holds(records: readonly unknown[]): boolean;
 }
 
 /** Whose plans these are, and of which space. */
@@ -70,7 +70,7 @@ interface Stored {
 
 /** Reads the record and drops each plan whose bytes do not have its hash. */
 async function readStored(scope: object, key: string): Promise<Stored> {
-  const [record, removal] = await binaryRecords(scope).transaction([
+  const [record, removal] = await binaryRecords(scope).readAll([
     key,
     removalKey,
   ]);
@@ -114,18 +114,19 @@ function takePrepared(scope: object, key: string) {
  * session names only plans that are read by then. The next `KeptPlans` of the
  * space takes them.
  *
- * `spaceOf` returns the space, given the record of the device's link.
+ * `spaceOf` returns the space, given the records of `linkKeys`, which say what
+ * the device's link is.
  */
 export function preparePlans(
   scope: object,
-  linkKey: string,
-  spaceOf: (link: unknown) => string | undefined,
+  linkKeys: readonly string[],
+  spaceOf: (link: readonly unknown[]) => string | undefined,
 ): Promise<void> {
   const records = new Map<string, Stored>();
   const read = async () => {
-    const [link, list] = await binaryRecords(scope).transaction([
-      linkKey,
+    const [list, ...link] = await binaryRecords(scope).readAll([
       listKey,
+      ...linkKeys,
     ]);
     const space = spaceOf(link);
     const keys = listed(list).filter((key) => key.endsWith("." + space));
@@ -140,19 +141,40 @@ export function preparePlans(
 }
 
 /**
- * Removes the plans of every space, and applies `changes` in the same
- * transaction.
+ * Changes the records of `linkKeys`, which say what the device's link is, and
+ * removes the plans of every space in the same transaction, unless they still
+ * belong to the link.
+ *
+ * `change` returns the new records in the order of `linkKeys`, and whether the
+ * plans stay.
  */
-export async function forgetPlans(
+export async function updatePlanOwner(
   scope: object,
-  changes: readonly (readonly [string, unknown])[] = [],
+  linkKeys: readonly string[],
+  change: (
+    link: readonly unknown[],
+  ) => { link: readonly unknown[]; plansStay: boolean },
 ): Promise<void> {
+  await binaryRecords(scope).transaction(
+    [listKey, ...linkKeys],
+    ([list, ...before]) => {
+      const { link, plansStay } = change(before);
+      const changes = linkKeys.map((key, i) => [key, link[i]] as const);
+      if (plansStay) return changes;
+      prepared.delete(scope);
+      return [
+        ...changes,
+        ...listed(list).map((key) => [key, undefined] as const),
+        [listKey, undefined],
+      ];
+    },
+  );
+}
+
+/** Removes the plans of every space. */
+export async function forgetPlans(scope: object): Promise<void> {
   prepared.delete(scope);
-  await binaryRecords(scope).transaction([listKey], ([list]) => [
-    ...listed(list).map((key) => [key, undefined] as const),
-    [listKey, undefined],
-    ...changes,
-  ]);
+  await updatePlanOwner(scope, [], () => ({ link: [], plansStay: false }));
 }
 
 /** The plans that one reader's pages of one space used last. */
@@ -241,7 +263,7 @@ export class KeptPlans {
       bytes += plan.length;
     }
     const key = this.#key;
-    const change = ([link, list, removal]: unknown[]): RecordChanges => {
+    const change = ([list, removal, ...link]: unknown[]): RecordChanges => {
       if (
         this.#ended || !this.#owner.holds(link) || removal !== this.#removal
       ) return [];
@@ -255,7 +277,7 @@ export class KeptPlans {
       ];
     };
     await binaryRecords(this.#scope).transaction(
-      [this.#owner.key, listKey, removalKey],
+      [listKey, removalKey, ...this.#owner.keys],
       change,
     );
   }

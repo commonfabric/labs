@@ -1495,7 +1495,7 @@ describe("a press on a reviewed control", () => {
       const whole = writePlanTable(new Map([[hash, bytes]]));
       const scope = {};
       const reader = { server: "server", principal: "viewer", space: plan };
-      const owner = { key: "link", holds: () => true };
+      const owner = { keys: ["link"], holds: () => true };
       await new KeptPlans(scope, reader, owner).keep(whole);
       const kept = new KeptPlans(scope, reader, owner);
       await kept.loaded;
