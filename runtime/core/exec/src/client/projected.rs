@@ -2,7 +2,7 @@
 //! bindings as a top-level subscription. Mount identity includes the parent
 //! slot, so repeated occurrences of one instance keep separate DOM nodes.
 
-use std::cell::OnceCell;
+use std::{cell::OnceCell, sync::Arc};
 
 use super::*;
 use crate::{
@@ -353,10 +353,56 @@ struct Entry {
     instance: Id,
     plan: PlanHash,
     verbs: PlanTable<InputId, (Id, PlanHash, HandlerId)>,
+    view: ViewId,
+    changes: Arc<views::Changes>,
+    delivered: Rc<views::Delivered>,
+}
+
+/// What a paint of a part depends on, besides the part's own delivery and its
+/// place. The plans are immutable.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Basis {
+    session: BrowserSession,
+    policy: BrowserPolicy,
+}
+
+impl Basis {
+    /// Leaves out the parts themselves and the time, which [`Evidence`]
+    /// compares. The position stays: it moves when a policy or a grant does.
+    pub fn new(session: BrowserSession, policy: BrowserPolicy) -> Self {
+        Self {
+            session,
+            policy: BrowserPolicy {
+                time: 0,
+                mounts: None,
+                undrawn: vec![],
+                ..policy
+            },
+        }
+    }
+}
+
+/// The basis of the current paint and its second.
+pub(super) struct Evidence<'a> {
+    pub basis: Basis,
+    pub time: i64,
+    /// Whether a label or a period ended since the given second.
+    pub ended_since: &'a dyn Fn(i64) -> bool,
+}
+
+#[cfg(test)]
+impl Windows {
+    /// The data that each shown part was last computed from. A part that a
+    /// paint keeps has the same allocation as before.
+    pub fn drawn(&self) -> impl Iterator<Item = &Rc<views::Delivered>> {
+        self.entries.iter().map(|entry| &entry.delivered)
+    }
 }
 
 #[derive(Clone, Default)]
 pub(super) struct Windows {
+    /// The evidence of the last paint, and its second.
+    painted: Option<(Rc<Basis>, i64)>,
     renderer: BrowserMounts,
     entries: Vec<Entry>,
     addresses: Vec<(u32, InstanceRef)>,
@@ -436,12 +482,23 @@ impl Windows {
         mounts: &[views::Mount],
         undrawn: &[views::Undrawn],
         confirmed: &views::Delivered,
+        evidence: Evidence,
         evaluator: &Evaluator,
         roots: &mut RenderBatch,
         labels: &mut LabelDictionary,
         counters: &mut EvalCounters,
         ids: &mut PlanTable<u32, u32>,
     ) -> Result<Vec<Command>, Refusal> {
+        let Evidence {
+            basis,
+            time,
+            ended_since,
+        } = evidence;
+        let reuse = self
+            .painted
+            .as_ref()
+            .is_some_and(|(painted, at)| **painted == basis && *at <= time && !ended_since(*at));
+        self.painted = Some((Rc::new(basis), time));
         let mut output = vec![];
         let old_texts = std::mem::take(&mut self.texts);
         let mut old = std::mem::take(&mut self.entries);
@@ -464,7 +521,7 @@ impl Windows {
         }
         // Parent ordinals index the delivered mounts, including omitted subtrees
         // and scalar slots. Only rendered views have an entry for gesture routing.
-        let mut owner_images = PlanTable::new();
+        let mut owner_images = PlanTable::<u32, Rc<views::Delivered>>::new();
         let confirmed_rows = OnceCell::new();
         let by_row = || {
             let mut rows = Confirmed::new();
@@ -567,7 +624,7 @@ impl Windows {
                     nested = Evaluator {
                         plan: &host,
                         world: &world,
-                        delivered: Some((&owner_images[&m.parent], &[])),
+                        delivered: Some((&*owner_images[&m.parent], &[])),
                         // Query IDs and their room guards belong to one plan.
                         empty_rooms: None,
                         ..*evaluator
@@ -663,9 +720,29 @@ impl Windows {
                 }
                 _ => return Err(Refusal::InvalidInput),
             };
+            // A new arm of a region has no element for the old drawing.
+            let old_entry = (!replaced(&regions, &parent_slot.instance))
+                .then(|| {
+                    old.iter().position(|e| {
+                        e.parent == parent_slot && e.instance == m.instance && e.plan == m.plan
+                    })
+                })
+                .flatten();
+            if reuse
+                && scalar.is_none()
+                && let Some(pos) = old_entry
+                && old[pos].view == m.view
+                && Arc::ptr_eq(&old[pos].changes, &m.changes)
+            {
+                let entry = old.swap_remove(pos);
+                owner_images.insert(index as u32 + 1, entry.delivered.clone());
+                rendered[index] = Some(self.entries.len());
+                self.entries.push(Entry { verbs, ..entry });
+                continue;
+            }
             let mut image = views::Image::new();
             views::apply(&mut image, &m.changes)?;
-            let delivered = views::restore(&child, &image, labels)?;
+            let delivered = Rc::new(views::restore(&child, &image, labels)?);
             // The delivery does not name the space of a member of another space.
             let own = policies
                 .entry(m.plan)
@@ -710,10 +787,7 @@ impl Windows {
                 }
                 result => result?,
             };
-            let local = if let Some(pos) = old.iter().position(|e| {
-                e.parent == parent_slot && e.instance == m.instance && e.plan == m.plan
-            }) && !replaced(&regions, &parent_slot.instance)
-            {
+            let local = if let Some(pos) = old_entry {
                 old.swap_remove(pos).id
             } else {
                 self.next = self.next.checked_add(1).ok_or(Refusal::Limit)?;
@@ -745,7 +819,7 @@ impl Windows {
                 });
             }
             // Several hidden slots can share the same list window.
-            owner_images.insert(index as u32 + 1, delivered);
+            owner_images.insert(index as u32 + 1, delivered.clone());
             rendered[index] = Some(self.entries.len());
             self.entries.push(Entry {
                 id: local,
@@ -753,6 +827,9 @@ impl Windows {
                 instance: m.instance,
                 plan: m.plan,
                 verbs,
+                view: m.view,
+                changes: m.changes.clone(),
+                delivered,
             });
         }
         for place in undrawn {

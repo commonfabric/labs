@@ -1,5 +1,7 @@
 //! Windowed, labeled view outputs kept separately from the handler image.
 
+use std::sync::Arc;
+
 use super::*;
 use crate::{
     Reference, RowKey,
@@ -105,7 +107,9 @@ pub struct Mount {
     pub instance: Id,
     pub plan: PlanHash,
     pub view: ViewId,
-    pub changes: Changes,
+    /// A message that names a part as unchanged keeps this allocation, and a
+    /// paint skips a part that still has it.
+    pub changes: Arc<Changes>,
 }
 
 /// The slot of a member that the server could not draw (CLIENT-41). `parent`

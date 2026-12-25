@@ -1353,7 +1353,7 @@ fn nested_delivery_with_host(selection: Selection, mut host: ExecutablePlan) -> 
             instance: Id::from_bytes([4; 32]),
             plan,
             view: VIEW,
-            changes: views::diff(&Default::default(), &image),
+            changes: views::diff(&Default::default(), &image).into(),
         }
     };
     let expires = Label {
@@ -1463,7 +1463,10 @@ fn a_member_without_a_window_shows_a_text_until_it_has_one() {
 fn removing_a_provider_also_disposes_its_scalar_slots() {
     let mut first = nested_delivery(Selection::Dynamic);
     let host = &mut first.policy.mounts.as_mut().unwrap()[0];
-    for edit in host.changes.values_mut().flatten() {
+    for edit in std::sync::Arc::make_mut(&mut host.changes)
+        .values_mut()
+        .flatten()
+    {
         if let views::Edit::Update { label, .. } = edit {
             *label = Some(Label {
                 confidentiality: vec![vec![Atom::Expires(1)]],
@@ -1500,7 +1503,7 @@ fn expired_list_owner_still_requires_the_application_plan() {
 #[test]
 fn expired_list_owner_must_be_inside_the_list_window() {
     let mut first = nested_delivery(Selection::RegionList);
-    let changes = &mut first.policy.mounts.as_mut().unwrap()[0].changes;
+    let changes = std::sync::Arc::make_mut(&mut first.policy.mounts.as_mut().unwrap()[0].changes);
     // The second subscription row falls outside the one-item list.
     let extra = changes.remove(&(VIEW, 1)).unwrap();
     let rows = changes.get_mut(&(VIEW, 0)).unwrap();
@@ -1608,7 +1611,7 @@ fn visible_explicit_window_respects_the_second_caller_argument() {
 #[test]
 fn expired_list_owner_is_refused_in_an_oversized_explicit_window() {
     let mut first = nested_delivery(Selection::RegionList);
-    let changes = &mut first.policy.mounts.as_mut().unwrap()[0].changes;
+    let changes = std::sync::Arc::make_mut(&mut first.policy.mounts.as_mut().unwrap()[0].changes);
     // Placing row 3 first pushes the nested owner, row 5, past the limit.
     let subscription = changes[&(VIEW, 0)].clone();
     changes.get_mut(&(VIEW, 1)).unwrap().extend(subscription);
@@ -1664,7 +1667,7 @@ fn nested_expiry(selection: Selection) {
 fn nested_expiry_uses_the_subscription_when_the_list_window_is_absent() {
     let mut first = nested_delivery(Selection::RegionList);
     let mounts = first.policy.mounts.as_mut().unwrap();
-    mounts[0].changes.remove(&(VIEW, 1));
+    std::sync::Arc::make_mut(&mut mounts[0].changes).remove(&(VIEW, 1));
     mounts[1].row = Id::from_bytes([3; 32]);
     check_nested_expiry(Selection::RegionList, first);
 }

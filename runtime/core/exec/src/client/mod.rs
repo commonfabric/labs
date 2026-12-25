@@ -2018,13 +2018,7 @@ impl BrowserCore {
     }
 
     fn deadline_after(&self, now: i64) -> Option<i64> {
-        let mut periods = PlanSet::new();
-        for plan in self.plans.values() {
-            for view in plan.verified().executable().views.values() {
-                let read = view.inputs.iter().filter_map(ViewInput::period);
-                periods.extend(read.filter_map(|period| i64::try_from(period).ok()));
-            }
-        }
+        let periods = self.periods();
         self.snapshots
             .values()
             .filter_map(|snapshot| {
@@ -2044,6 +2038,18 @@ impl BrowserCore {
                     .min()
             })
             .min()
+    }
+
+    /// The lengths in seconds of the periods that the views of all plans read.
+    fn periods(&self) -> PlanKeys<i64> {
+        let mut periods = PlanKeys::new();
+        for plan in self.plans.values() {
+            for view in plan.verified().executable().views.values() {
+                let read = view.inputs.iter().filter_map(ViewInput::period);
+                periods.extend(read.filter_map(|period| i64::try_from(period).ok()));
+            }
+        }
+        periods
     }
 
     /// Cancellations to stop retransmitting before the next paint.
@@ -2523,6 +2529,25 @@ impl BrowserCore {
                 let mut labels = std::mem::take(&mut self.labels);
                 let mut counters = std::mem::take(&mut self.counters);
                 let result = if let Some(mounts) = &snapshot.policy.mounts {
+                    let time = policy.time as i64;
+                    let ended_since = |from: i64| {
+                        snapshot.deadlines.ended(from, time)
+                            || self.periods().into_iter().any(|period| {
+                                from.checked_div_euclid(period) != time.checked_div_euclid(period)
+                            })
+                    };
+                    let evidence = projected::Evidence {
+                        // `delivery_policy` replaced the delivered revisions.
+                        basis: projected::Basis::new(
+                            browser.clone(),
+                            BrowserPolicy {
+                                position: snapshot.policy.position,
+                                ..policy
+                            },
+                        ),
+                        time,
+                        ended_since: &ended_since,
+                    };
                     trees.windows(
                         request.id,
                         subscriptions,
@@ -2531,6 +2556,7 @@ impl BrowserCore {
                         mounts,
                         &snapshot.policy.undrawn,
                         &snapshot.delivered,
+                        evidence,
                         &evaluator,
                         &mut roots,
                         &mut batch.children,
@@ -2673,14 +2699,16 @@ impl Deadlines {
     fn needs_refresh(&self, now: i64) -> bool {
         // A replacement delivered since the last paint may remove the
         // selected mount and its deadlines together.
-        let Some(painted_at) = self.painted_at else {
-            return true;
-        };
+        self.painted_at.is_none_or(|at| self.ended(at, now))
+    }
+
+    /// Whether a row or a label expired since `from`. Its last second is `end`.
+    fn ended(&self, from: i64, now: i64) -> bool {
         self.rows
             .iter()
             .map(|(_, end)| end)
             .chain(&self.labels)
-            .any(|&end| painted_at <= end && end < now)
+            .any(|&end| from <= end && end < now)
     }
 
     fn include_fields<'a>(&mut self, fields: impl Iterator<Item = &'a views::Field>) {
@@ -3373,6 +3401,277 @@ mod tests {
         let steady = core.tick_composed(1.).unwrap();
         assert!(steady.changes.is_empty() && steady.children.is_empty());
         assert_eq!(core.counters.query_evaluations, 4);
+    }
+
+    /// A plan that shows one number in each row and can be a part of a page.
+    fn part_plan(lineage: u8) -> ExecutablePlan {
+        use crate::browser_fixture as fixture;
+
+        let mut plan = fixture::fixture();
+        plan.header.lineage = LineageId([lineage; 32]);
+        fixture::scan_template(&mut plan, fixture::REL, fixture::ROW).prediction =
+            Prediction::ConfirmedOnly;
+        plan
+    }
+
+    /// Adds `count` slots for `part` to the template of `host`.
+    fn embed(host: &mut ExecutablePlan, part: &ExecutablePlan, count: usize) {
+        let sub_plan = SubPlanUseId(0);
+        host.sub_plans.insert(
+            sub_plan,
+            SubPlanUse {
+                target: SubPlanTarget::Plan {
+                    hash: executable_hash(part).unwrap(),
+                },
+                mode: SubPlanMode::Once,
+                bindings: Default::default(),
+                site: SiteId([3; 32]),
+            },
+        );
+        let root = &mut host.templates.get_mut(&TemplateId(0)).unwrap().root;
+        let TemplateNode::Element { children, .. } = root else {
+            unreachable!()
+        };
+        children.extend((0..count).map(|_| TemplateNode::Application {
+            sub_plan,
+            bindings: Default::default(),
+        }));
+    }
+
+    /// The part `plan` in the first slot of the page's row, with a label that
+    /// allows second `end`.
+    fn mount(plan: &ExecutablePlan, end: u64) -> views::Mount {
+        views::Mount {
+            parent: 0,
+            template: TemplateId(0),
+            row: Id::from_bytes([1; 32]),
+            slot: 0,
+            instance: Id::from_bytes([4; 32]),
+            plan: executable_hash(plan).unwrap(),
+            view: crate::browser_fixture::VIEW,
+            changes: part(0, end),
+        }
+    }
+
+    /// A `page` that shows `mounts`, whose plans are `parts`, before its first
+    /// paint.
+    fn page_with(
+        page: &ExecutablePlan,
+        parts: &[&ExecutablePlan],
+        mounts: Vec<views::Mount>,
+    ) -> (BrowserCore, BrowserPolicy) {
+        let mut first = crate::browser_fixture::baseline(page);
+        first.policy.time = 1;
+        first.plans.extend(parts.iter().map(|plan| PlanBytes {
+            hash: executable_hash(plan).unwrap(),
+            bytes: encode_executable(plan).unwrap(),
+        }));
+        first.policy.mounts = Some(mounts);
+        let policy = first.policy.clone();
+        let mut core = BrowserCore::default();
+        core.first(first).unwrap();
+        (core, policy)
+    }
+
+    /// A page with one embedded part per second in `parts`. The label of each
+    /// part's row expires after that second.
+    fn page_of_parts(parts: &[u64]) -> (BrowserCore, BrowserPolicy) {
+        use crate::browser_fixture as fixture;
+
+        let child = part_plan(7);
+        let mut page = fixture::fixture();
+        fixture::scan_template(&mut page, fixture::REL, fixture::ROW);
+        embed(&mut page, &child, parts.len());
+        let mounts = parts.iter().enumerate().map(|(slot, &end)| views::Mount {
+            slot: slot as u32,
+            ..mount(&child, end)
+        });
+        page_with(&page, &[&child], mounts.collect())
+    }
+
+    /// A page with one embedded part, the first mount, which embeds the second
+    /// mount.
+    fn page_of_nested_parts() -> (BrowserCore, BrowserPolicy) {
+        use crate::browser_fixture as fixture;
+
+        let inner = part_plan(8);
+        let mut outer = part_plan(7);
+        embed(&mut outer, &inner, 1);
+        let mut page = fixture::fixture();
+        fixture::scan_template(&mut page, fixture::REL, fixture::ROW);
+        embed(&mut page, &outer, 1);
+        let mounts = vec![
+            mount(&outer, 1000),
+            views::Mount {
+                parent: 1,
+                row: Id::from_bytes([3; 32]),
+                instance: Id::from_bytes([5; 32]),
+                ..mount(&inner, 1000)
+            },
+        ];
+        page_with(&page, &[&outer, &inner], mounts)
+    }
+
+    /// The delivery of a part that shows one row with the number `shown`.
+    fn part(shown: i64, end: u64) -> std::sync::Arc<views::Changes> {
+        use crate::browser_fixture as fixture;
+
+        let mut output = views::Output::default();
+        output.rows.push(views::Row {
+            id: Id::from_bytes([3; 32]),
+            label: commonfabric_core_kernel::Label {
+                confidentiality: vec![vec![Atom::Expires(end)]],
+                ..Default::default()
+            },
+            fields: [(
+                fixture::KEY.0,
+                views::Field {
+                    wrapped: false,
+                    reason: None,
+                    value: Some(commonfabric_core_store::schema::Value::Int(shown)),
+                    labels: vec![Default::default()],
+                    references: Default::default(),
+                },
+            )]
+            .into(),
+        });
+        views::diff(&Default::default(), &[((fixture::VIEW, 0), output)].into()).into()
+    }
+
+    /// Delivers a policy and paints it. Returns the commands for the parts and
+    /// the number of shown parts that the paint computed.
+    fn paint(
+        core: &mut BrowserCore,
+        policy: &BrowserPolicy,
+        now_ms: f64,
+    ) -> (Vec<render::Command>, usize) {
+        let sequence = core.last_sequence + 1;
+        core.frame(Frame {
+            sequence,
+            plans: vec![],
+            settlements: vec![],
+            deltas: vec![ConfirmedDelta {
+                session: vec![],
+                window: None,
+                policy: Some(policy.clone()),
+                request_id: None,
+                subscription: 1,
+                space_position: sequence,
+                user_position: None,
+                edits: vec![],
+            }],
+        })
+        .unwrap();
+        let before: Vec<_> = core.trees.windows_of(1).drawn().cloned().collect();
+        let batch = core.tick_composed(now_ms).unwrap();
+        let drawn = core.trees.windows_of(1).drawn();
+        let computed = drawn.filter(|part| !before.iter().any(|old| Rc::ptr_eq(old, part)));
+        (batch.children, computed.count())
+    }
+
+    #[test]
+    fn an_answer_computes_only_the_parts_that_it_changes() {
+        const LATE: u64 = 1000;
+        for count in [2, 12] {
+            let (mut core, mut policy) = page_of_parts(&vec![LATE; count]);
+            core.tick_composed(1000.).unwrap();
+            let (commands, unchanged) = paint(&mut core, &policy, 2000.);
+            assert_eq!(commands, []);
+
+            policy.mounts.as_mut().unwrap()[1].changes = part(1, LATE);
+            let (commands, changed) = paint(&mut core, &policy, 3000.);
+            assert!(
+                matches!(
+                    &commands[..],
+                    [render::Command::Render(Change::SetHole { .. })]
+                ),
+                "{commands:?}"
+            );
+            assert_eq!((unchanged, changed), (0, 1), "{count} parts");
+        }
+    }
+
+    /// Delivers the number `shown` for the mount at `index`. Checks that the
+    /// paint computes that part alone and changes one text on the page. Returns
+    /// the instance that shows the text.
+    fn change_one(
+        core: &mut BrowserCore,
+        policy: &mut BrowserPolicy,
+        index: usize,
+        shown: i64,
+        now_ms: f64,
+    ) -> InstanceRef {
+        policy.mounts.as_mut().unwrap()[index].changes = part(shown, 1000);
+        let before: Vec<_> = core.trees.windows_of(1).drawn().cloned().collect();
+        let (commands, computed) = paint(core, policy, now_ms);
+        let after: Vec<_> = core.trees.windows_of(1).drawn().cloned().collect();
+        assert_eq!((before.len(), after.len(), computed), (2, 2, 1));
+        assert!(!Rc::ptr_eq(&before[index], &after[index]));
+        let [
+            render::Command::Render(Change::SetHole {
+                instance, value, ..
+            }),
+        ] = &commands[..]
+        else {
+            panic!("{commands:?}")
+        };
+        assert_eq!(*value.value, Value::Int(shown));
+        instance.clone()
+    }
+
+    #[test]
+    fn a_changed_part_inside_an_unchanged_part_is_computed_alone() {
+        let (mut core, mut policy) = page_of_nested_parts();
+        core.tick_composed(1000.).unwrap();
+        assert_eq!(paint(&mut core, &policy, 2000.), (vec![], 0));
+        let inner = change_one(&mut core, &mut policy, 1, 1, 3000.);
+        // The next change finds the same text on the page.
+        assert_eq!(change_one(&mut core, &mut policy, 1, 2, 4000.), inner);
+    }
+
+    #[test]
+    fn an_unchanged_part_inside_a_changed_part_stays_on_the_page() {
+        let (mut core, mut policy) = page_of_nested_parts();
+        core.tick_composed(1000.).unwrap();
+        let outer = change_one(&mut core, &mut policy, 0, 1, 2000.);
+        // Both parts are still on the page and can change.
+        let inner = change_one(&mut core, &mut policy, 1, 2, 3000.);
+        assert_ne!(inner, outer);
+        assert_eq!(change_one(&mut core, &mut policy, 0, 3, 4000.), outer);
+    }
+
+    #[test]
+    fn an_unchanged_part_is_computed_again_when_its_evidence_changes() {
+        let (mut core, mut policy) = page_of_parts(&[3, 1000]);
+        core.tick_composed(1000.).unwrap();
+        // The label allows second 3. Then the part goes, and the other stays.
+        assert_eq!(paint(&mut core, &policy, 3000.), (vec![], 0));
+        let (commands, computed) = paint(&mut core, &policy, 4000.);
+        assert!(
+            matches!(
+                &commands[..],
+                [render::Command::Render(Change::Unmount { .. })]
+            ),
+            "{commands:?}"
+        );
+        assert_eq!(computed, 1);
+
+        // The time of a delivery counts also when the browser's clock is late.
+        let (mut core, mut policy_late) = page_of_parts(&[3, 1000]);
+        core.tick_composed(1000.).unwrap();
+        policy_late.time = 4;
+        let (commands, _) = paint(&mut core, &policy_late, 1500.);
+        assert_eq!(commands.len(), 1, "{commands:?}");
+
+        // Other evidence about the reader computes every part.
+        let (mut core, _) = page_of_parts(&[1000, 1000]);
+        core.tick_composed(1000.).unwrap();
+        policy = core.snapshots[&1].policy.clone();
+        policy.access.facts.push(Atom::User("did:key:other".into()));
+        assert_eq!(paint(&mut core, &policy, 2000.), (vec![], 2));
+        assert_eq!(paint(&mut core, &policy, 3000.), (vec![], 0));
+        policy.position.grants += 1;
+        assert_eq!(paint(&mut core, &policy, 4000.), (vec![], 2));
     }
 
     #[test]
