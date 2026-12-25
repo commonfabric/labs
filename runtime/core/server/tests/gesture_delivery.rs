@@ -5311,6 +5311,74 @@ async fn a_control_whose_private_text_is_absent_is_empty() {
     }
 }
 
+/// Two people have a text each in the same field of the same page. Each page
+/// shows and receives only the text of its own person: when the pages open one
+/// directly after the other or at the same time, when one write changes both,
+/// and when one of the two people replaces or removes their text.
+#[tokio::test]
+async fn two_people_with_a_private_text_in_one_field_each_get_only_their_own() {
+    let answer = r#"<b>{generateText({ prompt: "" }).result ?? "idle"}</b>"#;
+    for scope in ["PerSession", "PerUser"] {
+        for value in ["s.draft", r#"s.draft ?? """#] {
+            for answer in ["", answer] {
+                let form = format!("{scope} {value} {answer}");
+                let source = PRIVATE_DRAFT
+                    .replace("SCOPE", scope)
+                    .replace("VALUE", value)
+                    .replace("ANSWER", &format!("<i>{{`${{s.turns}}`}}</i>{answer}"));
+                let mut app = Harness::install(compile(&source), &[1, 2]).await;
+                let check = |app: &mut Harness, turns: &str, own: [&str; 2], others: [&str; 2]| {
+                    for viewer in [0, 1] {
+                        let page = app.view(viewer);
+                        assert!(!page.refused, "{form} {viewer}");
+                        assert_eq!(page.one("i").text, turns, "{form} {viewer}");
+                        assert_eq!(page.one("cf-input").value, own[viewer], "{form} {viewer}");
+                        let other = others[viewer];
+                        assert!(!app.received(viewer, other), "{form} {viewer}");
+                        assert!(!app.commands_hold(viewer, other), "{form} {viewer}");
+                    }
+                };
+                app.fire(0, edit("Milk")).await;
+                check(&mut app, "0", ["Milk", ""], ["Bread", "Milk"]);
+                app.fire(1, edit("Bread")).await;
+                let (own, others) = (["Milk", "Bread"], ["Bread", "Milk"]);
+                check(&mut app, "0", own, others);
+                for order in [[0, 1], [1, 0]] {
+                    for viewer in order {
+                        // A new tab has no `PerSession` text of the old one.
+                        if scope == "PerUser" {
+                            app.reload(viewer).await;
+                        } else {
+                            app.reconnect(viewer).await;
+                        }
+                    }
+                    check(&mut app, "0", own, others);
+                }
+                let stored = scope == "PerUser";
+                let received = tokio::join!(
+                    app.receives(1, "Milk"),
+                    app.receives(2, "Milk"),
+                    app.receives(1, "Bread"),
+                    app.receives(2, "Bread"),
+                );
+                assert_eq!(received, (stored, false, false, stored), "{form}");
+                app.fire(0, click("Next")).await;
+                check(&mut app, "1", own, others);
+                app.fire(1, click("Next")).await;
+                check(&mut app, "2", own, others);
+                app.fire(0, edit("Oats")).await;
+                check(&mut app, "2", ["Oats", "Bread"], ["Bread", "Oats"]);
+                app.fire(0, click("Clear")).await;
+                check(&mut app, "2", ["", "Bread"], ["Bread", "Oats"]);
+                app.reconnect(1).await;
+                app.reconnect(0).await;
+                check(&mut app, "2", ["", "Bread"], ["Bread", "Oats"]);
+                app.shutdown().await;
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_typed_private_text_is_stored_with_the_label_of_its_field() {
     use commonfabric_core_kernel::Atom;
