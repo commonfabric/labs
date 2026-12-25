@@ -4,6 +4,7 @@ import { changedReview } from "@commonfabric/client";
 import { holderLocation, refusalMessage } from "../src/row/mount.ts";
 import { binaryRecords } from "@commonfabric/client/host";
 import { expect } from "@std/expect";
+import { stub } from "@std/testing/mock";
 import { FakeTime } from "@std/testing/time";
 
 import { sha256 } from "@commonfabric/content-hash";
@@ -758,6 +759,46 @@ describe("Compiled-row shell", () => {
       ]
     ) expect(await port.receive(message)).toEqual({ kind: "refused" });
     expect(went).toEqual([]);
+  });
+
+  it("hands on one proof for its own origin and challenge, and refuses the next", async () => {
+    const device = await DeviceIdentity.link(
+      disk(),
+      () => Promise.resolve(new SigningKey()),
+      new SigningKey().did,
+      BigInt(Date.now() + 60_000),
+      () => Promise.resolve(),
+    );
+    const statement = Uint8Array.of(7);
+    using delegate = stub(device, "delegate", () => Promise.resolve(statement));
+    const port = hostChannel("https://host.invalid", {
+      navigate: () => {},
+      device,
+      prompt: () => Promise.reject(new Error("no prompt")),
+      record: () => Promise.resolve(),
+      lifetimeMs: 1000n,
+    });
+    const proof = {
+      kind: "delegate",
+      space: "did:key:z6MkSpace",
+      key: Uint8Array.of(1),
+      signature: Uint8Array.of(2),
+    };
+    expect(await port.receive({ ...proof, origin: "https://other.invalid" }))
+      .toEqual({ kind: "refused" });
+    expect(await port.receive(proof)).toEqual({
+      kind: "delegation",
+      statement,
+    });
+    expect(await port.receive(proof)).toEqual({ kind: "refused" });
+    expect(delegate.calls.map((call) => call.args[0])).toEqual([{
+      origin: "https://host.invalid",
+      challenge: port.challenge,
+      space: proof.space,
+      key: proof.key,
+      signature: proof.signature,
+      lifetimeMs: 1000n,
+    }]);
   });
 
   it("locates a guest holder on the page's origin only where one is named", () => {

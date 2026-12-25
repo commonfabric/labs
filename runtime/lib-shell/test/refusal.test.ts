@@ -3,7 +3,7 @@ import { FakeTime } from "@std/testing/time";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { RefusalNotice } from "../src/row/refusal.ts";
+import { LimitNotice, RefusalNotice } from "../src/row/refusal.ts";
 
 /** A page whose first element can be the message. */
 function page() {
@@ -93,5 +93,56 @@ describe("RefusalNotice", () => {
     notice.show("The page changed");
     notice.remove();
     expect(shown).toEqual([]);
+  });
+});
+
+describe("LimitNotice", () => {
+  /** A page whose first element can be the message about a limit. */
+  function page() {
+    const status = {
+      role: "",
+      textContent: "",
+      isConnected: false,
+      setAttribute(_name: string, value: string) {
+        this.role = value;
+      },
+      remove() {
+        this.isConnected = false;
+      },
+    };
+    const root = {
+      prepend: (element: { isConnected: boolean }) => {
+        element.isConnected = true;
+      },
+    };
+    return { status, limit: new LimitNotice(root, status) };
+  }
+
+  it("names the limit in the page's place, as a status", () => {
+    const { limit, status } = page();
+    expect(limit.shown).toBe(false);
+    limit.show({ limit: "rows", value: 65_536n });
+    expect(limit.shown).toBe(true);
+    expect(status.role).toBe("status");
+    expect(status.textContent).toContain("because it reached the limit");
+  });
+
+  it("stays while the browser asks again, and goes with the answer", () => {
+    const { limit } = page();
+    limit.show({ limit: "rows", value: 65_536n });
+    limit.update(true);
+    expect(limit.shown).toBe(true);
+    limit.update(false);
+    expect(limit.shown).toBe(false);
+  });
+
+  it("is shown again after another refusal", () => {
+    const { limit } = page();
+    limit.show({ limit: "rows", value: 65_536n });
+    limit.update(false);
+    limit.show({ limit: "rows", value: 65_536n });
+    expect(limit.shown).toBe(true);
+    limit.remove();
+    expect(limit.shown).toBe(false);
   });
 });

@@ -52,7 +52,7 @@ import {
   RowSession,
   type VerifiedBuild,
 } from "./reload.ts";
-import { RefusalNotice } from "./refusal.ts";
+import { LimitNotice, RefusalNotice } from "./refusal.ts";
 import { describeSettled, resolveSettled } from "./settle.ts";
 
 export type { HostTheme, PeopleProvider };
@@ -209,9 +209,7 @@ export async function mountPattern(
     };
     const notice = new RefusalNotice(root, document.createElement("p"));
     const refused = (reason: Reason) => notice.show(refusalMessage(reason));
-    // Stands in the place of a view that needs more than the server allows.
-    const limited = document.createElement("p");
-    limited.setAttribute("role", "status");
+    const limit = new LimitNotice(root, document.createElement("p"));
     const guests = guestSession(
       server.base,
       sub.space,
@@ -280,7 +278,7 @@ export async function mountPattern(
         // stream. Their caller-visible reason arrives in the receipt.
         onRefused: ({ event, reason }) => {
           // The message about a limit says more than the uniform one.
-          if (event === undefined && !limited.isConnected) refused(reason);
+          if (event === undefined && !limit.shown) refused(reason);
         },
       },
       entryCounter: {
@@ -352,21 +350,17 @@ export async function mountPattern(
         const ended = request === "subscribe" && !closed;
         if (ended && bound) {
           // The host draws the view again once it is within the limit.
-          limited.textContent = viewRefusalMessage(bound);
-          root.prepend(limited);
+          limit.show(bound);
           return;
         }
         report(new Error(viewRefusalMessage(bound)));
         if (ended) withdraw();
       },
-      onLoadingChange(_, loading) {
-        // An answer has arrived. Another refusal shows the message again.
-        if (!loading) limited.remove();
-      },
+      onLoadingChange: (_, loading) => limit.update(loading),
     });
     // The person may no longer read what the view shows.
     const withdraw = () => {
-      limited.remove();
+      limit.remove();
       drawing.unmount(sub.subId);
       callbacks.onWithdrawn?.();
     };
@@ -391,7 +385,7 @@ export async function mountPattern(
         session.releaseBaseline(sub.space, sub.subId);
         session.releaseRecovered(forwardRecovered);
         notice.remove();
-        limited.remove();
+        limit.remove();
         provider.remove();
         return closing;
       },

@@ -1,6 +1,10 @@
-/** Tells a person that an action did nothing, until a later one succeeds. */
+/** Tells a person that an action did nothing, or why a view is not there. */
 
-import type { EventOutcome } from "@commonfabric/client/protocol";
+import {
+  type Bound,
+  type EventOutcome,
+  viewRefusalMessage,
+} from "@commonfabric/client/protocol";
 
 /** What the message needs of its element. */
 type Alert = Pick<Element, "remove" | "setAttribute" | "textContent">;
@@ -49,5 +53,42 @@ export class RefusalNotice<A extends Alert> {
   /** Removes the message, for example when its view closes. */
   remove(): void {
     this.#alert.remove();
+  }
+}
+
+/** The message in the place of a view that needs more than the server allows. */
+export class LimitNotice<A extends Alert & Pick<Element, "isConnected">> {
+  readonly #root: { prepend(status: A): void };
+  readonly #status: A;
+
+  /** Constructs an instance that shows its message in `status` within `root`. */
+  constructor(root: { prepend(status: NoInfer<A>): void }, status: A) {
+    status.setAttribute("role", "status");
+    this.#root = root;
+    this.#status = status;
+  }
+
+  /** Whether the page has the message now. */
+  get shown(): boolean {
+    return this.#status.isConnected;
+  }
+
+  /** Names the limit that the view reached. */
+  show(bound: Bound): void {
+    this.#status.textContent = viewRefusalMessage(bound);
+    this.#root.prepend(this.#status);
+  }
+
+  /**
+   * Removes the message once the server has answered. If the answer is another
+   * refusal, the message is shown again.
+   */
+  update(loading: boolean): void {
+    if (!loading) this.remove();
+  }
+
+  /** Removes the message, for example when its view closes. */
+  remove(): void {
+    this.#status.remove();
   }
 }
