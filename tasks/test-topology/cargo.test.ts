@@ -79,11 +79,35 @@ describe("cargo", () => {
       expect(checks).toContain("wasm-library-tests");
       expect(checks).toContain("native-compiler-agreement");
       expect(checks).toContain("compare-row-plans");
+      expect(checks).toContain("check-system-patterns");
       // A pattern's own change leaves the compiler as it is.
       expect(reached("cargo-checks", "patterns/apps/topics/main.ts"))
         .not.toContain("compare-row-plans");
       expect(reached("cargo-checks", "base/pattern-language/src/dom.d.ts"))
         .toContain("compare-row-plans");
+      // The server embeds its own patterns and saves them at its start.
+      for (
+        const file of [
+          "patterns/system/home/model.ts",
+          "runtime/core/server/src/directory/source.rs",
+          "runtime/core/server/src/directory/system/publication.rs",
+          "runtime/core/compiler/src/lib.rs",
+        ]
+      ) {
+        expect(reached("cargo-checks", file)).toContain(
+          "check-system-patterns",
+        );
+      }
+      for (
+        const file of [
+          "patterns/apps/topics/main.ts",
+          "runtime/core/server/src/lib.rs",
+        ]
+      ) {
+        expect(reached("cargo-checks", file)).not.toContain(
+          "check-system-patterns",
+        );
+      }
       expect(reached("cargo-checks", "tasks/test-topology/cargo.ts"))
         .toContain("compare-row-plans");
       // A source file changes no lockfile, and a crate's manifest can.
