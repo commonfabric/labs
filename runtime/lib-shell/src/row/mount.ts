@@ -692,7 +692,6 @@ export async function mountAddress(
     const { socket } = active;
     // Recovery can outlast the socket whose receipts it was checking.
     if (socket.readyState === WebSocket.CLOSED) {
-      sayConnected(false);
       move(active);
       return;
     }
@@ -748,6 +747,8 @@ export async function mountAddress(
   function move(active: Mounted) {
     const renewal = renewals;
     const { socket } = active;
+    // A renewal moves the view while its connection is open.
+    if (socket.readyState !== WebSocket.OPEN) sayConnected(false);
     moving = active;
     const settled = () => {
       if (moving === active) moving = undefined;
