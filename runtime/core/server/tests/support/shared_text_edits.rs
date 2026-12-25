@@ -70,6 +70,13 @@ impl Note {
         call(&mut self.owner, self.app, verb, self.events, arguments).await;
     }
 
+    /// The class of the refusal of a mark at a position of `version`.
+    async fn stamp_refused(&mut self, version: f64) -> Option<ReasonClass> {
+        self.events += 1;
+        let at = vec![("at", Argument::Number(Number::new(version)))];
+        send(&mut self.owner, self.app, "stamp", self.events, at).await
+    }
+
     /// The rows read for all requests since the last call, for the open pages
     /// and for the writer.
     async fn rows_read(&mut self) -> u64 {
@@ -119,8 +126,7 @@ async fn a_position_of_an_earlier_version_moves_with_the_later_edits() {
     let (_, shown) = note.tab(2).await;
     assert!(paints(&shown, "marked 34 to 36") && paints(&shown, "0 hits at version 45"));
 
-    let later = vec![("at", Argument::Number(Number::new(46.)))];
-    let refused = send(&mut note.owner, note.app, "stamp", 90, later).await;
+    let refused = note.stamp_refused(46.).await;
     assert!(refused.is_some(), "A version that does not exist yet");
 
     let text = vec![("text", Argument::Text("another text".into()))];
@@ -130,6 +136,35 @@ async fn a_position_of_an_earlier_version_moves_with_the_later_edits() {
     tab.follow("marked again", vec!["marked 1 to 3"]).await;
     let (_, shown) = note.tab(2).await;
     assert!(paints(&shown, "marked 1 to 3") && paints(&shown, "0 hits at version 46"));
+}
+
+/// A trimmed history keeps the edits from its oldest kept version on.
+#[tokio::test]
+async fn a_position_from_before_the_kept_edits_is_refused() {
+    use commonfabric_core_store::{binding::Store, log::trim_batch_log};
+    let mut note = Note::open().await;
+    note.number("type", "times", 40.).await;
+    note.number("type", "times", 5.).await;
+    // Stop the server, so that the test can trim the history in its file.
+    let data = note.dir.path().join("spaces/data");
+    let file = sharded_path(&data, note.app.0).join("space.sqlite");
+    note.server = {
+        drop(note.server);
+        let mut store = Store::open(file).unwrap();
+        let head = store.read(|s| s.image_positions()).unwrap().batch;
+        assert_eq!(trim_batch_log(&mut store, head).unwrap(), head);
+        store.park().unwrap();
+        Binary::launch(note.dir.path(), serde_json::json!({}))
+    };
+    note.owner = note.server.socket(1).await;
+    let (_, shown) = note.tab(2).await;
+    assert!(paints(&shown, "0 hits at version 45"));
+    let future = note.stamp_refused(46.).await;
+    assert!(future.is_some());
+    assert_eq!(note.stamp_refused(39.).await, future);
+    assert_eq!(note.stamp_refused(40.).await, None);
+    let (_, shown) = note.tab(2).await;
+    assert!(paints(&shown, "marked 6 to 8"));
 }
 
 #[tokio::test]
