@@ -66,7 +66,7 @@ their plan starts.
 | 11 | specs#169, amended | A declared control gives a command, also for acts outside the space | 8.5, 8.6, 8.8 |
 | 12 | D | The label of a saved revision, and the evidence that a restored value keeps | 11.8, 11.11 |
 | 13 | C | A signed statement that a server carries is evidence of the acting person. How long a membership answer holds. Opening an embedded address tells its server | 9.6 |
-| 14 | G | The snapshot of a press may hold a value that a pending event of the same person wrote, if the evidence says so. The verifier compares it with its own state after that event, and takes the label from there (§6.3.1) | 3.10 |
+| 14 | G | The snapshot of a press may hold a value that a pending event of the same page wrote, if the evidence says so. The verifier compares it with its own state after that event, and takes the label from there (§6.3.1) | 3.10 |
 
 Most changes follow specs#158, so it states only what 3.2 and 3.4 need.
 specs#157 is based on `codex/cfc-chain-proofs`, not on `main`; its author says

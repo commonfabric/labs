@@ -309,6 +309,10 @@ plan 5 lands first, `exec_core.rs` drops out.
       as any event does that read what it wrote (CLIENT-44). A row that the
       person just added is named by the event that creates it (CLIENT-46). A
       `provisional` change of another person (CLIENT-114) is no such value.
+      As today, a change of a disclosed value cancels a press that has begun,
+      also if the old value returns (CLIENT-65). The server's answer to the
+      pending event does not cancel it if the value stays the same. That answer
+      can change the label, and it often arrives while the button is down.
     - _Server:_ it decides the press after the events on which it depends. It
       compares a marked value with the one that is stored then, and takes the
       label and the provenance from its own rows, because the browser cannot

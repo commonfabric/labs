@@ -73,7 +73,7 @@ These give people the most:
 
 Changes of one step can run at the same time, except where a line under the
 table says otherwise. The column "Specification" names the pull request in
-`commonfabric/specs` that states the rule. L is specs#172. A to F are not
+`commonfabric/specs` that states the rule. L is specs#172. A to G are not
 written yet. [Plan 15](15-specification-and-cleanup.md) says what each has to
 state. Code may land before it merges, with a marker. "(in part)" means that
 only a part of the change needs it.
@@ -117,7 +117,7 @@ only a part of the change needs it.
 | 13.1 | A stored value has the readers of its place |  | A | Rows stored before keep their labels |
 | 15.5 | One function chooses rows for prediction |  |  |  |
 | 12.7a | A sub-pattern that fails loses only its place |  |  |  |
-| 3.10 | A press confirms a value that the page predicted | [labs#11184](https://github.com/commonfabric/labs/pull/11184) | G | Until then, a press right after a rename is refused for one round trip |
+| 3.10 | A press confirms a value that the page predicted | [labs#11184](https://github.com/commonfabric/labs/pull/11184) | G | Until then, a press right after a rename fails for one round trip |
 | 10.1 | Draw a person, a role, a space | [labs#11033](https://github.com/commonfabric/labs/pull/11033) |  |  |
 | 8.1 | The read limit moves into the clearance | [labs#11075](https://github.com/commonfabric/labs/pull/11075) |  |  |
 
