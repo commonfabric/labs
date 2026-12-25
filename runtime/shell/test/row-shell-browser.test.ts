@@ -393,15 +393,16 @@ describe("directory instances", { ignore: unavailable }, () => {
           undefined,
           { instance: await driver.spaceInstance() },
         );
-        // The server can neither finish this write nor open the Home again.
-        const journal = spacePath(root, "restore", home);
-        using entries = new DatabaseSync(journal + ".entries");
-        entries.exec(
-          `CREATE TRIGGER full BEFORE INSERT ON retries
-           BEGIN SELECT RAISE(ABORT,'No space left'); END;`,
-        );
-        await Deno.rename(journal, journal + ".aside");
-        await Deno.mkdir(journal);
+        // The server can neither finish this write nor open the Home again. It
+        // can still read which delegations are revoked.
+        const journal = spacePath(root, "restore", home) + ".entries";
+        using entries = new DatabaseSync(journal);
+        for (const table of ["retries", "bounds"]) {
+          entries.exec(
+            `CREATE TRIGGER full_${table} BEFORE INSERT ON ${table}
+             BEGIN SELECT RAISE(ABORT,'No space left'); END;`,
+          );
+        }
         await expect(driver.invoke(revocation)).rejects.toThrow();
         await driver.close();
         driver = await connect();
