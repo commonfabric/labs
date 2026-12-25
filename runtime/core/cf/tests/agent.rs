@@ -257,26 +257,15 @@ async fn bounded(dir: &Path, server: &str, signer: u8, readers: &[u8]) -> Client
             .unwrap(),
         ]
     };
-    let scope = (signer != 1).then(|| Scope {
-        reads: Some(readers.iter().map(|&n| key(n).did().clone()).collect()),
-        ..Scope::ALL
-    });
-    connect_with(dir, server, signer, chain, scope).await
-}
-
-async fn connect_with(
-    dir: &Path,
-    server: &str,
-    signer: u8,
-    chain: Vec<Delegation>,
-    scope: Option<Scope>,
-) -> Client {
     Client::connect(
         server,
         Arc::new(Credentials {
             signer: key(signer),
             chain,
-            scope,
+            scope: (signer != 1).then(|| Scope {
+                reads: Some(readers.iter().map(|&n| key(n).did().clone()).collect()),
+                ..Scope::ALL
+            }),
             deployment: Some(key(99).did().clone()),
         }),
         Journal(dir.join(format!("journal-{signer}"))),
