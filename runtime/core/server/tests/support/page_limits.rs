@@ -19,7 +19,7 @@ const resize = handler<{size:number},Pick<State,"size">>(({size},s)=>{s.size=siz
 const keep = handler<{text:Confidential<string,Owner>},Pick<State,"notes">>(({text},s)=>{s.notes.push({text});});
 export const Page = pattern((s:PatternState<State>)=>({
     resize:resize(s), keep:keep(s),
-    [UI]: <main><h1>{"size "+"x".repeat(s.size).length}</h1><p>{s.notes.length}</p></main>
+    [UI]: <main><h1>{`size ${"x".repeat(s.size).length}`}</h1><p>{s.notes.length}</p></main>
 }));
 "#;
 
