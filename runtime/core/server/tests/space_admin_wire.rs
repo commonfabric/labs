@@ -6382,6 +6382,8 @@ mod configured_references;
 #[path = "support/cross_space_verbs.rs"]
 mod cross_space_verbs;
 
+#[path = "support/absent_instances.rs"]
+mod absent_instances;
 #[path = "support/editor_page_instances.rs"]
 mod editor_page_instances;
 #[path = "support/instance_bindings.rs"]
@@ -6390,6 +6392,8 @@ mod instance_bindings;
 mod older_fields;
 #[path = "support/older_indexes.rs"]
 mod older_indexes;
+#[path = "support/page_limits.rs"]
+mod page_limits;
 #[path = "support/part_lookups.rs"]
 mod part_lookups;
 #[path = "support/part_requirements.rs"]
