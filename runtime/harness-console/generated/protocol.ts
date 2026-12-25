@@ -390,8 +390,10 @@ export type Atom =
   | { "redacted": { "digest": Array<number> } }
   | {
     "group": {
+      "field": number;
+      "input": number;
       "instance": Array<number>;
-      "list": number;
+      "relation": number;
       "space": Array<number>;
     };
   };

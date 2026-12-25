@@ -439,7 +439,9 @@ mod tests {
         let group = Atom::Group(Box::new(crate::Group {
             space: [3; 32],
             instance: [4; 32],
-            list: 5,
+            input: 5,
+            relation: 6,
+            field: 7,
         }));
         for (atom, expected) in [
             (person, true),

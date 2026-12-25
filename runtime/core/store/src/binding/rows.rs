@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     LabelClassId,
+    lists::Place,
     schema::{
         Access, Column, Index, RelationKey, Schema, Value, index_id, index_name, key,
         packed::{Layout, Slot},
@@ -1057,7 +1058,7 @@ impl Writer<'_> {
         insert: Option<&mut String>,
     ) -> Result<()> {
         self.row_operation(|| {
-            self.note_change(relation);
+            self.note_change(relation, &row.id, &row.owner);
             let schema = self.catalog.schema(relation)?;
             let table = schema.table(relation);
             let aggregates = self.catalog.aggregates.contains_key(&relation);
@@ -1083,7 +1084,12 @@ impl Writer<'_> {
         })
     }
 
-    fn note_change(&self, relation: RelationKey) {
+    fn note_change(&self, relation: RelationKey, id: &[u8; 32], owner: &[u8; 32]) {
+        for place in [Place::Row(relation, *id), Place::State(relation, *owner)] {
+            if self.list_rows.contains_key(&place) {
+                self.list_changes.borrow_mut().rows.insert(place);
+            }
+        }
         if let Some(changed) = self.changed_relations.borrow_mut().as_mut() {
             changed.insert(relation);
         }
@@ -1100,7 +1106,7 @@ impl Writer<'_> {
             let Some(prior) = previous_row(self.db, &table, id, schema)? else {
                 return Ok(false);
             };
-            self.note_change(relation);
+            self.note_change(relation, id, &prior.row.owner);
             let hashes = prior.blob_hashes(self.catalog, &table, schema)?;
             let aggregates = self.catalog.aggregates.contains_key(&relation);
             let files = schema.can_hold_files();

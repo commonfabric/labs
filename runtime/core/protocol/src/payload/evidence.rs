@@ -47,6 +47,15 @@ impl Binary for u64 {
     }
 }
 
+impl Binary for u32 {
+    fn read(input: &mut Reader) -> Result<Self> {
+        input.u32()
+    }
+    fn write(&self, out: &mut Writer) -> Result<()> {
+        out.u32(*self)
+    }
+}
+
 impl<T: Binary> Binary for Vec<T> {
     fn read(input: &mut Reader) -> Result<Self> {
         list(input, T::read)
@@ -119,6 +128,13 @@ fields!(Label {
     confidentiality,
     integrity
 });
+fields!(Group {
+    space,
+    instance,
+    input,
+    relation,
+    field
+});
 fields!(PinnedSource { url, commit_sha });
 fields!(CommandCapture {
     kernel_name,
@@ -178,18 +194,21 @@ impl Binary for Atom {
             5 => Self::Runtime {
                 environment: Binary::read(input)?,
             },
+            // 7 and 8 belong to a space and to an atom of a later version.
+            9 => Self::Group(Box::new(Binary::read(input)?)),
             _ => return Err(Error::Encoding),
         })
     }
     fn write(&self, out: &mut Writer) -> Result<()> {
         match self {
-            // A page gets a commitment, or the name of its own reader, in place
-            // of a list (CLIENT-89).
             Self::ModulePolicy(_)
             | Self::CustodySeal
             | Self::SpaceReader { .. }
-            | Self::Group(_)
             | Self::InGroups { .. } => Err(Error::Encoding),
+            Self::Group(group) => {
+                out.byte(9)?;
+                group.write(out)
+            }
             Self::Redacted { digest } => {
                 out.byte(6)?;
                 out.bytes(digest)
@@ -408,6 +427,13 @@ mod tests {
                     },
                 ],
                 vec![Atom::Expires(123)],
+                vec![Atom::Group(Box::new(Group {
+                    space: [1; 32],
+                    instance: [2; 32],
+                    input: 3,
+                    relation: 4,
+                    field: 5,
+                }))],
             ],
             integrity: vec![IntegrityAtom::ExternalIngest(ExternalIngest::Fetch {
                 kind: IngestKind::Fetch,

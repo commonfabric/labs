@@ -77,6 +77,8 @@ impl std::ops::AddAssign for Work {
 pub(crate) struct Database {
     pub(super) declarations: std::cell::RefCell<Option<super::DeclarationCache>>,
     pub(crate) grants: std::cell::RefCell<Option<crate::labels::GrantCache>>,
+    /// All connections of an open store share this relation.
+    pub(crate) lists: crate::lists::Lists,
     pub(super) changed_groups: std::cell::RefCell<super::aggregate::Changes>,
     pub(super) db: Connection,
     pub(super) memory: bool,
@@ -173,6 +175,7 @@ impl Database {
             changed_groups: Default::default(),
             declarations: Default::default(),
             grants: Default::default(),
+            lists: Default::default(),
             db,
             memory: flags.contains(OpenFlags::SQLITE_OPEN_MEMORY),
             blob_work: Default::default(),
@@ -372,6 +375,10 @@ impl Database {
 }
 
 impl ReadOnlyDb<'_> {
+    pub(crate) fn lists(&self) -> &crate::lists::Lists {
+        &self.0.lists
+    }
+
     pub(crate) fn identity(&self) -> Result<DatabaseIdentity> {
         self.0.identity()
     }

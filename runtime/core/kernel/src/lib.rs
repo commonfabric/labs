@@ -107,7 +107,8 @@ pub enum Atom {
     },
 }
 
-/// A list of people that an instance holds in one of its inputs.
+/// A list of people that is an input of an instance. A handler can change it in the
+/// field of the instance's shared state that has the same name.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[cfg_attr(
     any(feature = "serde", test, not(target_arch = "wasm32")),
@@ -121,8 +122,11 @@ pub struct Group {
     pub space: [u8; 32],
     pub instance: [u8; 32],
 
-    /// The number of the input, which it keeps when its name changes.
-    pub list: u32,
+    /// The numbers of the input and of the relation and field where it is stored.
+    /// They stay when a name changes.
+    pub input: u32,
+    pub relation: u32,
+    pub field: u32,
 }
 
 /// Standard runtime principal environments from §4.1.2.
@@ -355,7 +359,9 @@ mod tests {
         let group = Group {
             space: [1; 32],
             instance: [2; 32],
-            list: 3,
+            input: 3,
+            relation: 4,
+            field: 5,
         };
         let named = |principal: &str, groups: &[Group]| Atom::InGroups {
             principal: principal.into(),
@@ -383,7 +389,12 @@ mod tests {
                 instance: [9; 32],
                 ..group
             },
-            Group { list: 9, ..group },
+            Group { input: 9, ..group },
+            Group {
+                relation: 9,
+                ..group
+            },
+            Group { field: 9, ..group },
         ] {
             assert!(!reads(&[user("bea"), named("bea", &[other])], &team));
         }

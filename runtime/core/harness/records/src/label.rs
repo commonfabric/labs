@@ -208,8 +208,14 @@ kernel_form!(AtomForm, "Atom", |generator| {
             variant(
                 "group",
                 object(
-                    json!({ "space": bytes32(), "instance": bytes32(), "list": unsigned() }),
-                    &["space", "instance", "list"],
+                    json!({
+                        "space": bytes32(),
+                        "instance": bytes32(),
+                        "input": unsigned(),
+                        "relation": unsigned(),
+                        "field": unsigned(),
+                    }),
+                    &["space", "instance", "input", "relation", "field"],
                     true,
                 ),
             ),

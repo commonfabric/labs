@@ -23,6 +23,8 @@ pub mod kept;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod labels;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+pub mod lists;
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod log;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod members;

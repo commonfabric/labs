@@ -531,6 +531,14 @@ pub(crate) fn decode_retained_plan(key: PlanHash, bytes: &[u8]) -> Result<Execut
     Ok(plan)
 }
 
+fn retained_plan(db: &Database, hash: PlanHash) -> Result<Option<ExecutablePlan>> {
+    let sql = "SELECT executable FROM plans WHERE hash=?";
+    let bytes = db
+        .query(sql, [hash.0], |row| row.get::<_, Vec<u8>>(0))?
+        .pop();
+    bytes.map(|b| decode_retained_plan(hash, &b)).transpose()
+}
+
 /// A retained plan, or why this build cannot decode it although its bytes
 /// match its hash.
 type Retained = std::result::Result<ExecutablePlan, Undecoded>;
@@ -692,6 +700,28 @@ impl Store {
     /// The executable selected by this lineage's latest committed installation.
     pub fn active_plan(&self, lineage: LineageId) -> Result<Option<PlanHash>> {
         active_plan(&self.db, lineage)
+    }
+
+    /// Who is now in the lists that labels of this space name.
+    pub fn lists(&self) -> &crate::lists::Lists {
+        &self.db.lists
+    }
+
+    fn open_lists(&self) -> Result<()> {
+        let changes = crate::lists::Changes {
+            named: crate::labels::named_lists(&self.db.read_only())?,
+            ..Default::default()
+        };
+        let snapshot = Snapshot {
+            combined: None,
+            observe: None,
+            db: &self.db,
+            catalog: &self.catalog,
+        };
+        if let Some(publication) = self.db.lists.stage(&snapshot, changes)? {
+            publication.finish(&Ok(()));
+        }
+        Ok(())
     }
 
     /// Derives a stable mint from this database's private random instance key.
@@ -859,6 +889,7 @@ impl Store {
             store.ensure_projection_indexes()?;
         }
         store.open_members()?;
+        store.open_lists()?;
         #[cfg(feature = "test-support")]
         TEST_GATES
             .lock()
@@ -996,6 +1027,7 @@ impl Store {
             // the first pragma on the replacement attaches a writable index.
             let mut db = Database::connect(&self.path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
             db.blob_work = self.db.blob_work.clone();
+            db.lists = self.db.lists.clone();
             db.keep_wal_on_close()?;
             db.include_work(self.db.take_work());
             self.db = db;
@@ -1500,7 +1532,10 @@ impl Store {
         }
         let reference_publisher = self.reference_publisher.clone();
         let members = self.members.clone();
+        let lists = self.db.lists.clone();
+        let list_rows = lists.rows();
         let mut publication = None;
+        let mut list_publication = None;
         let unlogged = Cell::new(false);
         let result = self.transact_bounded(frames, |db, catalog| {
             let writer = Writer {
@@ -1516,6 +1551,8 @@ impl Store {
                 unlogged: &unlogged,
                 space_changes: RefCell::default(),
                 membership: RefCell::default(),
+                list_changes: RefCell::default(),
+                list_rows: &list_rows,
                 failed: Cell::new(false),
                 release: Cell::new(None),
                 reference_publisher: reference_publisher.as_deref(),
@@ -1526,6 +1563,13 @@ impl Store {
             if writer.failed.get() {
                 return Err(Error::WritePoisoned);
             }
+            let snapshot = Snapshot {
+                combined: None,
+                observe: None,
+                db,
+                catalog: writer.installed.get().unwrap_or(catalog),
+            };
+            list_publication = lists.stage(&snapshot, writer.list_changes.take())?;
             let changes = writer.membership.into_inner();
             if !changes.is_empty() {
                 publication = Some(members.stage(changes)?);
@@ -1539,6 +1583,9 @@ impl Store {
             ))
         });
         if let Some(publication) = publication {
+            publication.finish(&result);
+        }
+        if let Some(publication) = list_publication {
             publication.finish(&result);
         }
         // An error can follow the commit, so a failed transaction counts too.
@@ -1645,6 +1692,7 @@ impl Store {
             self.lock.is_none() && !self.projection,
         )?;
         reader.db.blob_work = self.db.blob_work.clone();
+        reader.db.lists = self.db.lists.clone();
         Ok(reader)
     }
 
@@ -1930,6 +1978,7 @@ impl Store {
         }
         let mut db = Database::open(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         db.blob_work = self.db.blob_work.clone();
+        db.lists = self.db.lists.clone();
         Ok(ProjectionReader {
             owner: std::marker::PhantomData,
             store: Self {
@@ -2120,6 +2169,8 @@ pub struct Writer<'a> {
     unlogged: &'a Cell<bool>,
     pub(crate) space_changes: RefCell<Option<crate::space::replay::Changes>>,
     pub(crate) membership: RefCell<Vec<crate::members::Change>>,
+    pub(crate) list_changes: RefCell<crate::lists::Changes>,
+    pub(crate) list_rows: &'a crate::lists::Rows,
     failed: Cell<bool>,
     pub(crate) release: Cell<Option<[u8; 32]>>,
     pub(crate) reference_publisher: Option<&'a crate::space::follow::ReferencePublisher>,
@@ -2139,16 +2190,7 @@ impl Writer<'_> {
 
     /// Resolves the predecessor of an immediate apply inside the cutover batch.
     pub fn retained_plan(&self, hash: PlanHash) -> Result<Option<ExecutablePlan>> {
-        self.write_op(|db| {
-            let bytes = db
-                .query(
-                    "SELECT executable FROM plans WHERE hash=?",
-                    [hash.0],
-                    |row| row.get::<_, Vec<u8>>(0),
-                )?
-                .pop();
-            bytes.map(|b| decode_retained_plan(hash, &b)).transpose()
-        })
+        self.write_op(|db| retained_plan(db, hash))
     }
 
     /// Adds storage for a verified linked plan on first instantiation. A linked
@@ -2475,6 +2517,10 @@ pub struct Snapshot<'a> {
 }
 
 impl Snapshot<'_> {
+    pub(crate) fn retained_plan(&self, hash: PlanHash) -> Result<Option<ExecutablePlan>> {
+        retained_plan(self.db, hash)
+    }
+
     /// Attributes work from an auxiliary read connection to this snapshot's reader.
     pub fn add_work(&self, work: Work) {
         self.db.add_work(work);

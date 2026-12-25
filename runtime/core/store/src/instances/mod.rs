@@ -423,12 +423,17 @@ impl Writer<'_> {
             if changed != 1 {
                 return Err(Error::Format("Invalid root candidate"));
             }
+            self.list_changes.borrow_mut().plans = true;
             db.execute(
                 "UPDATE instances SET plan=? WHERE lineage=? AND plan<>? AND id NOT IN (SELECT id FROM linked_instances)",
                 params![instance.plan.0, instance.lineage.0, instance.plan.0],
             )?;
             Ok(())
         })
+    }
+
+    fn inputs_changed(&self, instance: &[u8; 32]) {
+        self.list_changes.borrow_mut().instances.insert(*instance);
     }
 
     // Settlement runs before the sequencer advances the durable head.
@@ -464,6 +469,7 @@ impl Writer<'_> {
                     self.instance_batch()?
                 ],
             )?;
+            self.inputs_changed(instance.id.as_bytes());
             for (input, binding) in bindings {
                 handles::admit(db, instance, *input, &binding.source)?;
                 db.execute(
@@ -501,6 +507,7 @@ impl Writer<'_> {
             crate::space::replay::Mutation::Bind(*instance.as_bytes(), input.0, binding.clone())
         });
         self.write_op(|db| {
+            self.inputs_changed(instance.as_bytes());
             let prior = db.query(
                 "SELECT payload FROM bindings WHERE instance=? AND input=?",
                 params![instance.as_bytes(), input.0],
@@ -591,6 +598,7 @@ impl Writer<'_> {
                     |row| row.get::<_, [u8; 32]>(0),
                 )? {
                     upgrade::retire(db, Id::from_bytes(child), self.instance_batch()?)?;
+                    self.inputs_changed(&child);
                     db.execute("DELETE FROM captured_verbs WHERE child=?", [child])?;
                     db.execute("DELETE FROM bindings WHERE instance=?", [child])?;
                     db.execute("DELETE FROM instance_labels WHERE instance=?", [child])?;
@@ -752,6 +760,19 @@ impl Snapshot<'_> {
             [lineage.0],
             |row| row.get(0),
         )
+    }
+
+    /// Reads one input of an instance.
+    pub(crate) fn binding(&self, id: Id, input: InputId) -> Result<Option<Binding>> {
+        let payload = self
+            .db()
+            .query(
+                "SELECT payload FROM bindings WHERE instance=? AND input=?",
+                params![id.as_bytes(), input.0],
+                |row| row.get::<_, Vec<u8>>(0),
+            )?
+            .pop();
+        payload.map(|bytes| decode(&bytes)).transpose()
     }
 
     /// Loads the input map once when planning this instance.

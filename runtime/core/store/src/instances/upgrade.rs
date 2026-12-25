@@ -371,6 +371,7 @@ impl Writer<'_> {
                     params![encode(&edge.binding)?, id, edge.input.0],
                 )?;
             }
+            self.list_changes.borrow_mut().plans = true;
             db.execute(
                 "UPDATE instances SET plan=? WHERE lineage=? AND plan<>?
                  AND id NOT IN (SELECT id FROM linked_instances)",

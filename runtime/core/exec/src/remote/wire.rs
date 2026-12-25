@@ -493,10 +493,12 @@ impl Wire for Atom {
                 environment.write(w)
             }
             Self::Group(group) => {
-                w.put(&[6])?;
+                w.put(&[7])?;
                 group.space.write(w)?;
                 group.instance.write(w)?;
-                group.list.write(w)
+                group.input.write(w)?;
+                group.relation.write(w)?;
+                group.field.write(w)
             }
         }
     }
@@ -510,10 +512,12 @@ impl Wire for Atom {
             5 => Self::Runtime {
                 environment: Wire::read(r)?,
             },
-            6 => Self::Group(Box::new(Group {
+            7 => Self::Group(Box::new(Group {
                 space: Wire::read(r)?,
                 instance: Wire::read(r)?,
-                list: Wire::read(r)?,
+                input: Wire::read(r)?,
+                relation: Wire::read(r)?,
+                field: Wire::read(r)?,
             })),
             _ => return Err(Refusal),
         })
@@ -707,7 +711,9 @@ fn every_claim_that_may_travel_arrives_unchanged() {
         Atom::Group(Box::new(Group {
             space: [1; 32],
             instance: [2; 32],
-            list: 3,
+            input: 3,
+            relation: 4,
+            field: 5,
         })),
     ];
     let label = Label {

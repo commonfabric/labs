@@ -268,7 +268,9 @@ fn atoms() -> Vec<kernel::Atom> {
         Atom::Group(Box::new(kernel::Group {
             space: [6; 32],
             instance: [7; 32],
-            list: 8,
+            input: 8,
+            relation: 9,
+            field: 10,
         })),
     ]
 }

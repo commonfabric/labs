@@ -167,6 +167,16 @@
             "group": {
               "additionalProperties": false,
               "properties": {
+                "field": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "input": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
                 "instance": {
                   "items": {
                     "maximum": 255,
@@ -177,7 +187,7 @@
                   "minItems": 32,
                   "type": "array"
                 },
-                "list": {
+                "relation": {
                   "format": "uint64",
                   "minimum": 0,
                   "type": "integer"
@@ -196,7 +206,9 @@
               "required": [
                 "space",
                 "instance",
-                "list"
+                "input",
+                "relation",
+                "field"
               ],
               "type": "object"
             }

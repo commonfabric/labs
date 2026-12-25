@@ -14,12 +14,13 @@ use std::{
     sync::Arc,
 };
 
+use commonfabric_core_identity::MlDsa65Did;
 use commonfabric_core_ir::plan::{
     AtomParameter, CodecError, IntegrityExpr, LineageId, PolicyDef, PolicyId, atom_kind,
 };
 use commonfabric_core_kernel::{
-    Atom, FactoredLabel, KernelFault, Label, LabelDictionary, LabelId, MemoPosition, TimedLabel,
-    decisions::can_update_store_label,
+    Atom, FactoredLabel, Group, KernelFault, Label, LabelDictionary, LabelId, MemoPosition,
+    TimedLabel, decisions::can_update_store_label,
 };
 use rusqlite::{params, types::ValueRef};
 
@@ -28,6 +29,7 @@ use crate::{
     binding::{
         self, Database, DatabaseIdentity, ReferenceLabels, Row, RowLabels, Snapshot, Store, Writer,
     },
+    events::PrincipalId,
     schema::{Index, RelationKey},
 };
 
@@ -283,6 +285,31 @@ impl LabelPosition {
     }
 }
 
+/// The lists that the stored labels name. An atom that cannot be decoded is
+/// left to the opening of the labels, which refuses it.
+pub(crate) fn named_lists(db: &binding::ReadOnlyDb<'_>) -> binding::Result<Vec<Group>> {
+    let mut groups = vec![];
+    // The tag of the atom is in its encoding, so the other atoms stay encoded.
+    db.scan(
+        "SELECT id,atom FROM label_atoms WHERE instr(atom,CAST('group' AS BLOB))>0",
+        [],
+        |row| {
+            let bytes: Vec<u8> = row.get(1)?;
+            let record = Record {
+                table: "label_atoms",
+                id: row.get(0)?,
+                bytes: &bytes,
+            };
+            if let Ok(StoredAtom::Confidentiality(Atom::Group(group))) = codec::decode_atom(record)
+            {
+                groups.push(*group);
+            }
+            Ok(true)
+        },
+    )?;
+    Ok(groups)
+}
+
 // Only committed reader snapshots publish this immutable prefix. Writer
 // transactions can still roll back and must never advance a reader's cursor.
 pub(crate) struct GrantCache {
@@ -301,6 +328,9 @@ pub struct LabelStore {
     path: Option<PathBuf>,
     identity: Option<DatabaseIdentity>,
     dictionary: LabelDictionary,
+
+    /// Who is in the lists that the labels name, now and not at the snapshot.
+    lists: crate::lists::Lists,
     classes: Vec<ClassEntry>,
     class_ids: HashMap<LabelId, LabelClassId>,
     shapes: Shapes,
@@ -353,6 +383,7 @@ impl LabelStore {
         let identity = db.identity()?;
         let mut labels = Self {
             identity: Some(identity),
+            lists: db.lists().clone(),
             ..Self::default()
         };
         let mut atoms = Vec::new();
@@ -426,6 +457,20 @@ impl LabelStore {
         }
         labels.dictionary.advance_positions(labels.position)?;
         Ok(labels)
+    }
+
+    /// What decides whether `person` may read a value at `time`, in seconds:
+    /// who the person is, and which lists of this space name them.
+    pub fn reader_facts(&self, person: PrincipalId, time: u64) -> Vec<Atom> {
+        let name = MlDsa65Did::from_digest(person.0).as_str().into();
+        let mut facts = vec![Atom::User(name)];
+        facts.extend(self.lists.naming(person, time));
+        facts
+    }
+
+    /// Who is in the lists that the labels name.
+    pub fn lists(&self) -> &crate::lists::Lists {
+        &self.lists
     }
 
     /// Returns the kernel dictionary that owns the resolved IDs.
@@ -886,6 +931,7 @@ impl LabelWriteTx<'_, '_> {
 
     /// Interns a resolved kernel label's shape. The row supplies its deadline bindings.
     pub fn intern_class_shape(&mut self, label: &FactoredLabel) -> Result<LabelClassId> {
+        let writer = self.writer;
         self.mutate(|base, delta, db| {
             let class = Class::from_label(label);
             if let Some(id) = delta.class_ids.get(&class.label) {
@@ -904,6 +950,9 @@ impl LabelWriteTx<'_, '_> {
                     "INSERT INTO label_atoms VALUES (?, ?)",
                     params![id, codec::encode_atom(&atom)?],
                 )?;
+                if let StoredAtom::Confidentiality(Atom::Group(group)) = &atom {
+                    writer.list_changes.borrow_mut().named.push(**group);
+                }
                 delta.atoms.insert(atom, id);
                 Ok(id)
             })?;
