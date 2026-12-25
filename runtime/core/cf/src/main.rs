@@ -44,6 +44,8 @@ mod space;
 mod surface;
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_command;
+#[cfg(not(target_arch = "wasm32"))]
+mod verify;
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::{
@@ -69,7 +71,7 @@ fn code(reply: &Value) -> u8 {
     match reply["status"].as_str() {
         Some(
             "committed" | "checked" | "found" | "described" | "first" | "journal" | "identity"
-            | "retired",
+            | "retired" | "verified",
         ) => 0,
         Some("usage") => 2,
         Some("refused") => match reply["class"].as_str() {
@@ -192,6 +194,7 @@ async fn run(cli: Cli) -> Result<Value> {
             return Ok(json!({"status":"identity","did":keys::restore(path, io::stdin())?}));
         }
         RecoveryPhrase => return keys::recovery_phrase(cli.key.as_deref()),
+        Verify(command) => return verify::run(command, io::stdin().lock()),
         Index(args) => return index::run(&cli, args).await,
         Identity { action: None } => {
             return Ok(
@@ -272,6 +275,7 @@ async fn run(cli: Cli) -> Result<Value> {
         | Journal { .. }
         | Index(_)
         | Session(_)
+        | Verify(_)
         | WakeFollowers { .. } => {
             unreachable!()
         }

@@ -994,6 +994,8 @@ fn delivery(
     // whole view.
     if let Some(binding) = &packet.binding {
         json["more"] = binding.has_more.into();
+        // Field numbers are those of this plan alone.
+        json["plan_hash"] = hex::encode(binding.plan_hash.0).into();
     }
     Ok(Delivery { json, changes })
 }
