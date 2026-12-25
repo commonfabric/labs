@@ -940,7 +940,10 @@ async fn t_search_5_a_rule_that_searches_gets_its_index() {
         )
         .replace("\n}));", "\n};});");
     let condition = handler
-        .replace(&format!("of {HITS}.slice(0,10)"), "of s.items.slice(0,1)")
+        .replace(
+            &format!("for (const hit of {HITS}.slice(0,10)) hits+=hit.row.title.length>0?1:0;"),
+            "hits=1;",
+        )
         .replace(
             "count:s.items.length",
             &format!(
