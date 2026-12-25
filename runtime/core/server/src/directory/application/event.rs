@@ -2863,6 +2863,7 @@ impl Execution<'_> {
                             // An event can name the instance that it is sent to.
                             &Trail::outside(),
                         )
+                        .inspect(|p| eprintln!("DBG projected {:?} public {}", p.as_ref().err().map(|e| e.to_string()), labels.is_public(&audience)))
                         // An argument does not say that its instance is protected.
                         // A handler could store it where others can read it.
                         .filter(|_| {
@@ -3735,7 +3736,7 @@ impl Execution<'_> {
                             class,
                         )
                     };
-                    let child = child.map_err(|_| { eprintln!("DBG event.rs:{}", line!()); ReasonClass::Policy })?;
+                    let child = child.map_err(|e| { eprintln!("DBG child {e}"); ReasonClass::Policy })?;
                     first_rows = child.has_rows();
                     effects.child = Some(child);
                 }
