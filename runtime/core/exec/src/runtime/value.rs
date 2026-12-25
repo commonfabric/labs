@@ -553,7 +553,7 @@ impl Value {
 
     /// Compares key contents with SameValueZero. Callers observe labels separately.
     /// Ordinary datum equality still distinguishes labels and signed zeros.
-    pub(crate) fn same_key(&self, other: &Self) -> bool {
+    pub fn same_key(&self, other: &Self) -> bool {
         match (self.key_payload(), other.key_payload()) {
             (Self::Number(a), Self::Number(b)) => {
                 let (a, b) = (f64::from_bits(a.bits()), f64::from_bits(b.bits()));

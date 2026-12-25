@@ -1749,6 +1749,13 @@ same template. Put `data-ui-action="Reserve"` and `onClick={commit(state)}`
 on the button. Use `discloses={[state.savedDate, state.savedItems]}` when
 the date and item list are the two strings under review. Show each disclosed
 value in the same template.
+
+The event can also send a value that `discloses` does not name, as in
+`onClick={() => reserve({ price: slot.price })}`. If that value has changed when
+the event arrives, the press is refused, and the person is told that the page
+changed. A handler reads its state when the event arrives, so it can find a
+newer value there. Send in the event what the person decided on.
+
 `TrustedActionUiContract<T, "Reserve", "Bakery">` requires the gesture
 independently of any restriction on which handler writes the field.
 

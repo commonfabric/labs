@@ -50,10 +50,11 @@ limit", or none.
 **The reviewed path already has real labels.** `verify_gesture`
 (`server/src/directory/gesture.rs`) compares the signed digests with the
 server's own, and refuses a session that acts for somebody. `review_action`
-(`server/src/directory/application/windows.rs`) evaluates the view again, and
-the server's `captures` replace the sent arguments. A press on "Post" with a
-private draft is therefore refused today: the evidence is valid, and nothing
-releases. Nothing checks that the person could see the control.
+(`server/src/directory/application/windows.rs`) evaluates the view again. The
+sent arguments have to equal the server's `captures`, which then replace them.
+A press on "Post" with a private draft is therefore refused today: the evidence
+is valid, and nothing releases. Nothing checks that the person could see the
+control.
 
 **Four rules compensate:**
 

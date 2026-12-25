@@ -183,6 +183,16 @@ fn sent(app: &Harness) -> &str {
     text
 }
 
+async fn is_refused(app: &mut Harness, press: Press, name: &str) {
+    let before = sent(app).to_owned();
+    let outcome = press.arrive(app).await;
+    let Outcome::Refused { reason } = &outcome else {
+        panic!("{name}: {outcome:?}");
+    };
+    assert_eq!(reason.class(), ReasonClass::Evidence, "{name}");
+    assert_eq!(sent(app), before, "{name}");
+}
+
 async fn sends(app: &mut Harness, press: Press, text: &str) {
     let outcome = press.arrive(app).await;
     let committed = matches!(outcome, Outcome::Committed { .. });
@@ -199,20 +209,24 @@ async fn a_press_is_refused_if_a_value_that_it_sends_has_changed() {
         ("Unpay", "Tea two 2 false large plain"),
         ("Resize", "Tea two 2 false small plain"),
     ] {
-        let before = sent(&app).to_owned();
         let press = Press::new(&mut app);
         change(&mut app, button).await;
-        let outcome = press.arrive(&mut app).await;
-        let Outcome::Refused { reason } = &outcome else {
-            panic!("{button}: {outcome:?}");
-        };
-        assert_eq!(reason.class(), ReasonClass::Evidence, "{button}");
-        assert_eq!(sent(&app), before, "{button}");
+        is_refused(&mut app, press, button).await;
 
         // The page has the new value, so the next press sends that.
         let press = Press::new(&mut app);
         sends(&mut app, press, text).await;
     }
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_press_is_refused_if_it_does_not_say_what_it_sends() {
+    let mut app = orders().await;
+    let mut press = Press::new(&mut app);
+    // A record without fields.
+    press.submission.event.as_mut().unwrap().arguments = vec![0; 4];
+    is_refused(&mut app, press, "no arguments").await;
     app.shutdown().await;
 }
 
