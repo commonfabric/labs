@@ -1128,5 +1128,3 @@ export const uncertified =
       alice.sees(page.publishedBody, ""),
     ];
   });
-
-// CI runs a pattern test only if its file changes.

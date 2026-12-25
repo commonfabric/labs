@@ -106,5 +106,3 @@ export const certified =
       owner.sees(cert.subjectName, "Alex"),
     ];
   });
-
-// CI runs a pattern test only if its file changes.

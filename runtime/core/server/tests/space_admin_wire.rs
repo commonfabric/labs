@@ -5994,7 +5994,7 @@ async fn instance_exports_protect_private_reads_and_public_writes() {
     for event in [exported, missing] {
         let denied = invoke(&mut sender, event).await;
         assert!(
-            matches!(&denied.outcomes[0].kind, Outcome::Rejected{reason} if reason.class()==ReasonClass::NotFound),
+            matches!(&denied.replies[0].kind, Outcome::Rejected{reason} if reason.class()==ReasonClass::NotFound),
             "{denied:?}"
         );
     }
