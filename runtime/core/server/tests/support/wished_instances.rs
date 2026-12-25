@@ -102,7 +102,7 @@ impl Cards {
 
     async fn of(cards: &[(u8, &str, &str)], card: impl Fn(&str) -> String) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("creation.json"), r#"{"default":8}"#).unwrap();
+        fs::write(dir.path().join("creation.json"), r#"{"default":12}"#).unwrap();
         let server = Server::start(dir.path(), 99).await;
         let mut owner = server.connect(1).await;
         let source = home();
