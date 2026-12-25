@@ -11247,16 +11247,22 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
         };
         let source = |title: &str| {
             r#"
-import {pattern, handler, type PatternState, type Default} from "@commonfabric/pattern-language";
-type State = {title: Default<string, "Room">};
+import {pattern, handler, UI, type InstanceRef, type PatternState, type Default} from "@commonfabric/pattern-language";
+type State = {title: Default<string, "Room">; cards: Default<{card: InstanceRef<{title: string}>}[], []>};
 const save = handler<{value:string},State>(({value},s)=>{s.title=value;});
-export default pattern((s: PatternState<State>)=>({save:save(s),title:"TITLE " + s.title}));
+export default pattern((s: PatternState<State>)=>({
+    save:save(s),
+    [UI]: <main>TITLE {s.title}{s.cards.map(row=><p>{row.card}</p>)}</main>,
+}));
 "#
             .replace("TITLE", title)
         };
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
-        let (_lease, owner, mut stays) = connect(&host);
-        let (_reader_lease, reader, mut leaves) = connect_as(&host, AuthorityCase::Direct, 5);
+        let (_lease, mut owner, mut stays) = connect(&host);
+        let (_reader_lease, mut reader, mut leaves) = connect_as(&host, AuthorityCase::Direct, 5);
+        for browser in [&mut owner, &mut reader] {
+            Arc::get_mut(browser).unwrap().engine = true;
+        }
         let root = tempfile::tempdir()?;
         let policy = super::super::CreationPolicy {
             default: Some(1),
