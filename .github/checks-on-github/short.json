@@ -1,9 +1,11 @@
 [
     {
         "pulls": [
-            11229
+            "linked-notes-1"
         ],
+        "commit": "541ccf30929d083fd0b759ae4146d8b295080be1",
         "kinds": [
+            "previous deployment",
             "rust 1/2",
             "rust 2/2",
             "clippy"
@@ -14,39 +16,22 @@
     },
     {
         "pulls": [
-            "skip-composed-pages"
-        ],
-        "commit": "669ba354b79b61b75ec6b2ac2c75d06fcfc91229",
-        "kinds": [
-            "clippy",
-            "suites"
-        ],
-        "previous": [
-            "ada0fd8007"
-        ],
-        "suites": [
-            "server/tests",
-            "CF_CHECK_LOADS=1 server/tests"
-        ]
-    },
-    {
-        "pulls": [
-            11331
+            11284,
+            11290,
+            11313
         ],
         "kinds": [
             "previous deployment",
             "rust 1/2",
             "rust 2/2",
             "clippy",
-            "suites"
+            "own checks"
         ],
         "previous": [
             "ada0fd8007"
         ],
-        "suites": [
-            "CF_CHECK_LOADS=1 exec/tests",
-            "CF_CHECK_LOADS=1 workloads/tests",
-            "CF_CHECK_LOADS=1 cf/tests"
+        "extra": [
+            "patterns"
         ]
     }
 ]
