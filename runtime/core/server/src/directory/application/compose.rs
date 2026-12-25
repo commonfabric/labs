@@ -4663,6 +4663,33 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>; own
             } else {
                 assert_eq!(reasons(&first.rows), [UnavailableReason::Syncing]);
             }
+            // A single read ends with the same page. It is not told to try again.
+            let read = SubscribeMessage {
+                sub_id: 1,
+                request_id: 41,
+                space: space(&page)?.to_vec(),
+                instance: instance.to_vec(),
+                view: lock.views.active["entry#Page.[UI]"],
+                parameters: vec![],
+                window: ViewWindow {
+                    cursor: vec![],
+                    count: 10,
+                },
+                held_plan_hashes: vec![],
+                positions: None,
+                include_changes: false,
+                session_values: vec![],
+            }
+            .encode_read(&ReadOptions {
+                once: true,
+                ..Default::default()
+            })?;
+            let mut single = socket::authenticate_url(format!("{endpoint}/ws"), 1).await;
+            let ServerMessage::First(single) = exchange(&mut single, read).await else {
+                panic!("Expected the page")
+            };
+            assert!(has_text(&single.rows, false, "Own"));
+            assert_eq!(reasons(&single.rows), reasons(&first.rows));
             // Without a watcher the test would wait for a frame that never comes.
             drop(shared.turn(space(&page)?).await.unwrap());
             assert!(shared.watchers.lock().unwrap().contains_key(&leaf));
