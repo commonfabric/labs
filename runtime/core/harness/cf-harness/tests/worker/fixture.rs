@@ -69,6 +69,8 @@ pub struct Pattern {
     trigger: Option<Label>,
     /// The deployment signs the queue's plan as its own request pattern.
     pub connector: bool,
+    /// The queue gets another plan after its description was read.
+    pub replaced: bool,
     /// The label the server states for the space of the queue.
     pub space: Label,
     pub progress: bool,
@@ -92,6 +94,7 @@ impl Pattern {
             response: None,
             trigger: None,
             connector: true,
+            replaced: false,
             space: Label::default(),
             progress: false,
             history: vec![],
@@ -194,6 +197,8 @@ impl Pattern {
             seq: 0,
             sub: 0,
             space: self.space.clone(),
+            replaced: self.replaced,
+            described: false,
         };
         worker.subscribe(self);
         if self.trigger.is_some() {
@@ -557,6 +562,8 @@ pub struct Worker {
     seq: u64,
     sub: u32,
     space: Label,
+    replaced: bool,
+    described: bool,
 }
 
 impl Drop for Worker {
@@ -638,7 +645,11 @@ impl Worker {
                     result: Resolved::Found {
                         kind: resolve::Kind::Instance {
                             lineage: LineageId(INSTANCE),
-                            plan: PLAN,
+                            plan: if self.replaced && self.described {
+                                PlanHash([5; 32])
+                            } else {
+                                PLAN
+                            },
                         },
                         space: key(1).did().digest(),
                         entity: if r.address.ends_with("/~space") {
@@ -652,6 +663,7 @@ impl Worker {
                 .encode()
                 .unwrap()
             } else if let Some(d) = Describe::decode(&bytes) {
+                self.described |= d.instance == INSTANCE;
                 let description = Described {
                     origins: None,
                     seq,

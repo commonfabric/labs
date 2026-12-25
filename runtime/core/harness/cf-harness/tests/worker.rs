@@ -147,13 +147,23 @@ fn a_text_from_a_queue_that_is_not_the_connectors_is_quoted() {
         let part = part.expect("the text of the request");
         assert_eq!(part.role, role, "connector: {connector}");
         if !connector {
-            // The row says that the text is public, and the server that it is not.
+            // The label is the server's and not the one in the row.
             let label = &part.raw.as_ref().unwrap().label.0;
             assert_eq!(label.confidentiality, private);
             assert!(label.integrity.is_empty(), "{label:?}");
         }
         world.gateway.release(0);
     }
+}
+
+#[test]
+fn a_queue_that_gets_another_plan_is_opened_again() {
+    let mut pattern = Pattern::new();
+    pattern.replaced = true;
+    let world = World::new(vec![says("done")], json!({}));
+    let mut worker = pattern.start(&world, 2, 10_000);
+    worker.reports("The request queue has another plan. Retrying");
+    assert!(world.gateway.recorded().is_empty());
 }
 
 #[test]

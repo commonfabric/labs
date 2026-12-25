@@ -114,9 +114,9 @@ struct Worker {
     permits: Arc<Semaphore>,
     engine: Delegated,
     plan: Id,
-    /// Whether `plan` is the server's own request pattern. Only the server's
-    /// connector stores requests in it, so what they say about who wrote their
-    /// texts can be believed.
+    /// Whether `plan` is the server's own request pattern. The server's
+    /// connector stores the requests there, and no handler of the pattern
+    /// does. So the worker believes what they say about who wrote their texts.
     connector: bool,
     /// The bound of what the worker reads: every ceiling of the queue's
     /// profiles while it watches, and that of one run while it follows a
@@ -150,7 +150,8 @@ struct Request {
 #[derive(Clone)]
 struct Task {
     parts: Vec<(String, Label)>,
-    /// Nothing says who wrote the parts.
+    /// Whether every part is quoted material, because nothing says who wrote
+    /// it.
     quoted: bool,
     tools: Vec<String>,
     profile: String,
@@ -376,8 +377,9 @@ fn stock(
     };
     let mut response = label(13)?;
     let task = if [3, 6, 7, 9, 10, 14, 16].iter().any(|i| row.contains_key(i)) {
-        // The connector stamps the immutable request fields together. Only
-        // that authenticated projection can attest to the embedded labels.
+        // The immutable request fields have one certificate, which shows that
+        // they were written together. Any pattern can declare one, so it says
+        // nothing about the labels inside `promptParts`.
         let stamp = label(11)?;
         if !stamp.0.integrity.iter().any(|atom|matches!(atom,IntegrityAtom::PolicyCertified{policy_id,..} if !policy_id.is_empty()))
             || [3,6,7,9,10,12,14,16].into_iter().any(|i|!row.contains_key(&i)||label(i).as_ref()!=Some(&stamp)) {
@@ -490,7 +492,7 @@ fn request(field: &TypedField, issuer: &str, signer: &str, connector: bool) -> O
 }
 
 /// Whether `plan` is the request pattern that the deployment signed as its own.
-fn is_connectors(engine: &Delegated, plan: Id) -> bool {
+fn is_request_pattern(engine: &Delegated, plan: Id) -> bool {
     engine.client.system_lineage("harness_requests_plan") == Some(plan)
 }
 
@@ -1315,7 +1317,7 @@ impl Worker {
             return Err("Request identity changed".into());
         }
         let plan = engine.client.describe_labeled(&target).await?.plan_hash.0;
-        if !is_connectors(&engine, plan) {
+        if !is_request_pattern(&engine, plan) {
             return Err("Unrecognized request queue".into());
         }
         Self {
@@ -1585,7 +1587,7 @@ async fn supervise(
             let worker = Worker {
                 permits: permits.clone(),
                 plan,
-                connector: is_connectors(&engine, plan),
+                connector: is_request_pattern(&engine, plan),
                 ceiling: ceiling.clone(),
                 governed,
                 profile: queue.profiles.first().cloned(),
