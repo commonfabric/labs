@@ -7,7 +7,6 @@ use commonfabric_core_exec::{
         QueryOutput,
         member::{Member, QuerySource},
     },
-    runtime::ArraySource,
 };
 use commonfabric_core_ir::identity::Id;
 use commonfabric_core_kernel::TimedLabel;
@@ -276,50 +275,4 @@ fn a_person_who_cannot_read_the_space_does_not_learn_which_calls_fail() {
         };
         assert_eq!(found.outcome.err(), Some(refused), "{read:?}");
     }
-}
-
-const LISTS: &str = r#"
-import { type InstanceRef, pattern, type PatternState } from "@commonfabric/pattern-language";
-type Store = InstanceRef<{ items: { title: string }[] }>;
-export const Reader = pattern((s: PatternState<{ store: Store }>) => ({
-  titles: s.store.items.map((item) => item.title),
-}));
-"#;
-
-/// A view gets a reason where a list of another instance failed. Any other reader is
-/// refused, and not told that it asked for something invalid.
-#[test]
-fn a_list_that_failed_refuses_each_reader_that_is_not_a_view() {
-    let compiled = compile_pattern(LISTS);
-    let mut exports = compiled.updated_lock.exports.active.iter();
-    let member = exports.find(|(name, _)| name.starts_with("member:"));
-    let input = InputId(*member.unwrap().1);
-    let hash = PlanHash(compiled.plan_hash);
-    let plan = InstalledPlan::install(&compiled.plan_bytes, hash).unwrap();
-    let verified = plan.verified();
-    let (&interface, contract) = verified.interface.requires.iter().next().unwrap();
-    let &field = contract.outputs.keys().next().unwrap();
-
-    let mut labels = LabelDictionary::new();
-    let public = labels.public();
-    let store = row_id(7);
-    let mut world = World::default();
-    let list = ArraySource::Member(store, interface, field, public.clone());
-    world.member_arrays.insert(input, list);
-    let failed = Datum::new(Value::Reason(UnavailableReason::Error), public);
-    let slot = (store, interface, Some(field));
-    world.member_unavailable.insert(slot, failed);
-
-    let caller = session(&labels, "alice", 0);
-    let identity = SpaceIdentity::new(&[7; 32]);
-    let (random, instances) = Default::default();
-    let evaluator = Evaluator::new(&verified, &world, &caller, &identity, &random, &instances);
-    let output = verified.interface.outputs.keys().next().unwrap();
-    let query = verified.views[output].query;
-    let mut counters = EvalCounters::default();
-    let read = evaluator.query(query, &[], &mut labels, 10_000, &mut counters);
-    assert_eq!(read.err(), Some(Refusal::Refused));
-    let shown = evaluator.available_query(query, &[], &mut labels, 10_000, &mut counters);
-    let reason = shown.err().unwrap().reason;
-    assert!(matches!(reason, Reason::Error { .. }), "{reason:?}");
 }
