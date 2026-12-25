@@ -171,8 +171,6 @@ pub(crate) struct Peer {
     staged: Mutex<PeerStages>,
     capacity: Arc<Semaphore>,
     pub(super) subs: Mutex<BTreeMap<u32, Vec<u8>>>,
-    /// The instances and views with a timer for events that a read caused.
-    held_reads: Mutex<std::collections::BTreeSet<(SpaceId, u32)>>,
     pub(super) rooms:
         Mutex<std::collections::BTreeSet<commonfabric_core_abi::collaborative::Editor>>,
     /// How many refused events the session has logged. The streams of a
@@ -279,7 +277,6 @@ impl Peer {
                 capacity: Arc::new(Semaphore::new(Limits::default().max_outbound_bytes)),
                 closed: CancellationToken::new(),
                 subs: Mutex::default(),
-                held_reads: Mutex::default(),
                 rooms: Mutex::default(),
                 refusals_logged: Default::default(),
             }),
@@ -298,9 +295,17 @@ impl Peer {
     }
 
     /// As [`Self::detached`], for work that a session with these limits left. It
-    /// has the narrower of these limits and what the person may do now.
-    pub(super) fn limited(limits: &Arc<SessionLimits>) -> HostResult<Arc<Self>> {
-        Self::of_server(crate::lifecycle::Sessions::limited(limits)?)
+    /// has the narrower of these limits and what the person may do now. The host
+    /// knows whether the delegation of the session was revoked.
+    pub(super) fn limited(
+        limits: &Arc<SessionLimits>,
+        host: Option<&Shared>,
+    ) -> HostResult<Arc<Self>> {
+        let policy = host.and_then(|shared| shared.delegations.lock().unwrap().clone());
+        Self::of_server(crate::lifecycle::Sessions::limited(
+            limits,
+            policy.as_ref(),
+        )?)
     }
 
     fn of_server(
@@ -1234,6 +1239,10 @@ impl Live {
     }
 }
 
+/// How long work waits before the server asks again whether a delegation was
+/// revoked, in milliseconds.
+pub(super) const UNDECIDED_MS: u64 = if cfg!(test) { 20 } else { 5_000 };
+
 /// Stands for the person who began a chain where the limits of their session are
 /// not known. No key has this digest.
 pub(super) const NOBODY: PrincipalId = PrincipalId([0; 32]);
@@ -1282,6 +1291,22 @@ impl RuleWriter {
             presses: vec![],
             limits: limits.cloned(),
         }
+    }
+
+    /// Records before the commit of `event`, which makes a request, that this act
+    /// waits for the answer. Without a record, the answer works for the person of
+    /// the event.
+    pub(super) fn awaits(
+        &self,
+        store: &commonfabric_core_store::binding::Store,
+        event: &commonfabric_core_store::sequencer::QueuedEvent,
+    ) -> HostResult<()> {
+        let began = self.began();
+        if began.0 == event.principal {
+            return Ok(());
+        }
+        let request = BTreeSet::from([event.random_seed]);
+        super::restore::record_causes(store, &request, (began, self.limits.as_deref()))
     }
 
     /// The writer of an act whose limits are not known. No limits have this name,
@@ -1383,17 +1408,12 @@ pub(super) enum HeldBy {
     Read {
         instance: SpaceId,
         view: commonfabric_core_ir::plan::ViewId,
+        session: SpaceId,
     },
 }
 
-impl HeldBy {
-    /// Lets the next read of the view start a timer.
-    fn release(self, session: &Weak<Peer>) {
-        if let (Self::Read { instance, view }, Some(peer)) = (self, session.upgrade()) {
-            peer.held_reads.lock().unwrap().remove(&(instance, view.0));
-        }
-    }
-}
+/// The space, the instance and the view that a session read.
+pub(super) type HeldRead = (SpaceId, SpaceId, u32, SpaceId);
 
 enum HeldRetry {
     Done,
@@ -3724,14 +3744,19 @@ impl Shared {
         let peer = turn
             .peer
             .as_ref()
-            .filter(|p| RuleWriter::new(p.session.principal, Some(p)) == *writer)
+            .filter(|p| p.active() && RuleWriter::new(p.session.principal, Some(p)) == *writer)
             .cloned();
         // The session can have ended. Its limits still hold for what it caused.
         let peer = match (peer, &writer.limits) {
-            (None, Some(limits)) => Some(Peer::limited(limits)?),
+            (None, Some(limits)) => Some(Peer::limited(limits, Some(self))?),
             (peer, _) => peer,
         };
         let peer = peer.as_ref();
+        if peer.is_some_and(|p| p.verified.undecided(now())) {
+            let retry = RuleRetry::At(now() + UNDECIDED_MS);
+            turn.deferred.lock().unwrap().insert(turn.cause.id, retry);
+            return Ok((live, BTreeSet::new()));
+        }
         let before = self.last_cut(space)?;
         // The source can change while the rules wait for a turn.
         let current = turn.current && !self.catalog.superseded(&turn.cause)?;
@@ -4246,10 +4271,52 @@ impl Shared {
         (instance, view): (SpaceId, commonfabric_core_ir::plan::ViewId),
         at: u64,
     ) {
-        if peer.held_reads.lock().unwrap().insert((instance, view.0)) {
-            let held = HeldBy::Read { instance, view };
+        let session = peer.id;
+        let read = (id, instance, view.0, session);
+        let mut timers = self.held_reads.lock().unwrap();
+        if let std::collections::btree_map::Entry::Vacant(timer) = timers.entry(read) {
+            timer.insert(Arc::downgrade(peer));
+            let held = HeldBy::Read {
+                instance,
+                view,
+                session,
+            };
             self.schedule_issue(id, held, at, Arc::downgrade(peer));
         }
+    }
+
+    /// Lets the next read of the view start a timer.
+    fn end_timer(&self, id: SpaceId, held: HeldBy) {
+        if let HeldBy::Read {
+            instance,
+            view,
+            session,
+        } = held
+        {
+            let read = (id, instance, view.0, session);
+            self.held_reads.lock().unwrap().remove(&read);
+        }
+    }
+
+    /// Whether an open session will send the events that a read of `writer` left
+    /// in `instance`.
+    pub(super) fn waits_to_send(
+        &self,
+        (space, instance): (SpaceId, SpaceId),
+        writer: &RuleWriter,
+    ) -> bool {
+        let first = (space, instance, 0, [0; 32]);
+        let last = (space, instance, u32::MAX, [u8::MAX; 32]);
+        let timers = self.held_reads.lock().unwrap();
+        let mut sessions = timers.range(first..=last).map(|(_, session)| session);
+        sessions.any(|session| {
+            session.upgrade().is_some_and(|peer| {
+                // Sending checks the authority itself. The provider can block, and
+                // this lock is that of all spaces.
+                peer.registry.registered(&peer.token)
+                    && RuleWriter::new(peer.session.principal, Some(&peer)) == *writer
+            })
+        })
     }
 
     /// Sends the events over their allowance at `at`, when it renews.
@@ -4272,7 +4339,7 @@ impl Shared {
                     } => turn,
                 };
                 let Some(mut turn) = turn else {
-                    return held.release(&writer);
+                    return shared.end_timer(id, held);
                 };
                 let host = shared.clone();
                 let session = writer.clone();
@@ -4280,7 +4347,7 @@ impl Shared {
                     let retry = host.send_held(&mut turn, id, held, &session, at);
                     // A read that follows this turn starts a timer of its own.
                     if !matches!(retry, Ok(HeldRetry::Busy | HeldRetry::At(_))) {
-                        held.release(&session);
+                        host.end_timer(id, held);
                     }
                     let live = turn.slot.live.as_ref();
                     if live.is_some_and(|l| l.application.pending) {
@@ -4305,7 +4372,7 @@ impl Shared {
                         return crate::auth::log_error("Cannot retry deferred issue", error);
                     }
                     Err(error) => {
-                        held.release(&writer);
+                        shared.end_timer(id, held);
                         return crate::auth::log_error("Deferred issue task failed", error);
                     }
                 }
@@ -4321,8 +4388,7 @@ impl Shared {
         session: &Weak<Peer>,
         at: u64,
     ) -> HostResult<HeldRetry> {
-        // A person who left sends the event with their next read, unless the
-        // event is bound to the session that ended.
+        // A person who left sends the event with their next read.
         let peer = session.upgrade();
         let reader = peer.as_ref().filter(|p| p.active());
         if matches!(held, HeldBy::Read { .. }) && reader.is_none() {
@@ -4336,7 +4402,7 @@ impl Shared {
         }
         let ingress = match (held, reader) {
             (HeldBy::Commit(ingress), _) => ingress,
-            (HeldBy::Read { instance, view }, Some(peer)) => {
+            (HeldBy::Read { instance, view, .. }, Some(peer)) => {
                 let next = self.fire_read(&mut turn.slot, peer, instance, view)?;
                 return Ok(next.map_or(HeldRetry::Done, HeldRetry::At));
             }
@@ -6748,7 +6814,8 @@ pub(super) mod tests {
                 | AuthorityCase::Revoked
         );
         let owner = SigningKey::from_seed(&[seed; 32]);
-        let signer = SigningKey::from_seed(&[if delegated { 4 } else { seed }; 32]);
+        let device = matches!(case, AuthorityCase::Device | AuthorityCase::DeviceWithin(_));
+        let signer = SigningKey::from_seed(&[if delegated || device { 4 } else { seed }; 32]);
         let session = Session {
             principal: PrincipalId(owner.did().digest()),
             session_signing_key: signer.did().digest(),
@@ -6782,6 +6849,26 @@ pub(super) mod tests {
             )
             .unwrap();
             (vec![grant], Some(scope.encode().unwrap()))
+        } else if device {
+            let start = crate::lifecycle::now() / 1000 * 1000;
+            let link = Delegation::issue(
+                &owner,
+                signer.did().clone(),
+                Some(host.key.did().clone()),
+                Kind::Represents,
+                Scope::ALL,
+                start,
+                Some(start + 60000),
+            )
+            .unwrap();
+            let scope = match case {
+                AuthorityCase::DeviceWithin(space) => Some(Scope {
+                    spaces: Covered::Only(vec![crate::auth::did(&space).parse().unwrap()]),
+                    ..Scope::ALL
+                }),
+                _ => None,
+            };
+            (vec![link], scope.map(|scope| scope.encode().unwrap()))
         } else if let AuthorityCase::Verb(lineage, verb) = case {
             let scope = Scope {
                 verbs: Covered::Only(vec![(lineage, verb.into())]),
@@ -6908,28 +6995,47 @@ pub(super) mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn a_delivery_graph_asks_no_revocation_provider() -> HostResult<()> {
-        use commonfabric_core_identity::{DelegationId, MlDsa65Did, Target};
-        use std::sync::atomic::{AtomicUsize, Ordering};
+    /// Counts how often it is asked whether a delegation is revoked.
+    #[derive(Default)]
+    struct Counted(std::sync::atomic::AtomicUsize);
 
-        #[derive(Default)]
-        struct Counted(AtomicUsize);
-        impl crate::lifecycle::chain::Revocations for Counted {
-            fn revoked(&self, _: &MlDsa65Did, _: DelegationId, _: &MlDsa65Did) -> Option<bool> {
-                self.0.fetch_add(1, Ordering::Relaxed);
-                Some(false)
-            }
-            fn record(&self, _: &MlDsa65Did, _: &Target) -> HostResult<()> {
-                unreachable!()
-            }
+    impl Counted {
+        fn checks(&self) -> usize {
+            self.0.load(std::sync::atomic::Ordering::Relaxed)
         }
 
+        fn host(self: &Arc<Self>) -> HostResult<Deployment> {
+            let mut config = crate::lifecycle::SessionConfig::default();
+            config.delegations.as_mut().unwrap().revocations = self.clone();
+            Deployment::new(SigningKey::from_seed(&[1; 32]), config)
+        }
+    }
+
+    impl crate::lifecycle::chain::Revocations for Counted {
+        fn revoked(
+            &self,
+            _: &commonfabric_core_identity::MlDsa65Did,
+            _: commonfabric_core_identity::DelegationId,
+            _: &commonfabric_core_identity::MlDsa65Did,
+        ) -> Option<bool> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some(false)
+        }
+
+        fn record(
+            &self,
+            _: &commonfabric_core_identity::MlDsa65Did,
+            _: &commonfabric_core_identity::Target,
+        ) -> HostResult<()> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_delivery_graph_asks_no_revocation_provider() -> HostResult<()> {
         // The graph holds the watcher lock, and the provider can block.
         let provider = Arc::new(Counted::default());
-        let mut config = crate::lifecycle::SessionConfig::default();
-        config.delegations.as_mut().unwrap().revocations = provider.clone();
-        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), config)?;
+        let host = provider.host()?;
         let (lease, peer, _output) = connect_writer(&host, AuthorityCase::Delegate);
         let dir = tempfile::tempdir()?;
         let directory = super::super::Directory::open(dir.path(), Default::default())?;
@@ -6941,16 +7047,43 @@ pub(super) mod tests {
             [((consumer, peer.id), Arc::downgrade(&peer))].into(),
         );
 
-        let checks = provider.0.load(Ordering::Relaxed);
+        let checks = provider.checks();
         assert_ne!(checks, 0);
         let (ranks, _) = shared.delivery_graph(source, false)?;
         assert_eq!(ranks, [[(consumer, [source].into())].into()]);
-        assert_eq!(provider.0.load(Ordering::Relaxed), checks);
+        assert_eq!(provider.checks(), checks);
 
         // A session that has ended watches nothing.
         drop(lease);
         assert!(shared.delivery_graph(source, false)?.0.is_empty());
         assert!(shared.watchers.lock().unwrap()[&source].is_empty());
+        Ok(())
+    }
+
+    /// All spaces share the lock on the sessions that wait to send the events of
+    /// a read, and the provider can block.
+    #[tokio::test]
+    async fn finding_who_waits_to_send_asks_no_revocation_provider() -> HostResult<()> {
+        let provider = Arc::new(Counted::default());
+        let host = provider.host()?;
+        let (lease, peer, _output) = connect_writer(&host, AuthorityCase::Delegate);
+        let dir = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(dir.path(), Default::default())?;
+        let shared = &directory.shared;
+        let (space, instance) = ([5; 32], [6; 32]);
+        let writer = RuleWriter::new(peer.session.principal, Some(&peer));
+        let read = (space, instance, 0, peer.id);
+        let mut timers = shared.held_reads.lock().unwrap();
+        timers.insert(read, Arc::downgrade(&peer));
+        drop(timers);
+
+        let checks = provider.checks();
+        assert_ne!(checks, 0);
+        assert!(shared.waits_to_send((space, instance), &writer));
+        assert_eq!(provider.checks(), checks);
+
+        drop(lease);
+        assert!(!shared.waits_to_send((space, instance), &writer));
         Ok(())
     }
 
@@ -15290,7 +15423,7 @@ export const Form=pattern((s:PatternState<State>)=>({
     }
 
     #[tokio::test]
-    async fn a_revoked_writers_deferred_key_stays_pinned_after_refusal() -> HostResult<()> {
+    async fn the_held_run_of_a_revoked_writer_is_refused() -> HostResult<()> {
         check_local_retry(LocalRetry::Revoke, Call::Agent).await
     }
 
@@ -15952,7 +16085,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         let times = sent(&turn)?;
         assert_eq!(times.len(), 3, "{times:?}");
         assert!(times[0] < times[1] && times[1] < times[2], "{times:?}");
-        assert!(second.held_reads.lock().unwrap().is_empty());
+        assert!(shared.held_reads.lock().unwrap().is_empty());
         Ok(())
     }
 
@@ -16024,6 +16157,458 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         let (_, _, left) = held(&turn)?;
         assert_eq!(left.targets.len(), 1);
         assert!(left.writer == scan.writer);
+        Ok(())
+    }
+
+    /// The runs of an agent work for the person whose act asked for them, with
+    /// the limits of that session. It ends while some of them wait for their
+    /// allowance, and they start all the same (VIEW-90).
+    #[tokio::test]
+    async fn a_held_run_of_an_agent_starts_after_its_session_has_ended() -> HostResult<()> {
+        check_refused_run(Held::Ended).await
+    }
+
+    /// The person takes back the delegation of the session meanwhile (IDENT-20).
+    #[tokio::test]
+    async fn a_held_run_of_an_agent_is_refused_after_its_delegation_was_revoked() -> HostResult<()>
+    {
+        check_refused_run(Held::Revoked).await
+    }
+
+    /// A change of another space asked for the runs, and a later change there took
+    /// its place while one of them waited (VIEW-95).
+    #[tokio::test]
+    async fn a_held_run_of_an_agent_is_refused_after_a_later_change() -> HostResult<()> {
+        check_refused_run(Held::Overtaken).await
+    }
+
+    /// The later change is there before the retry of the one that it replaces.
+    #[tokio::test]
+    async fn a_held_run_of_an_agent_is_refused_with_the_change_it_waited_for() -> HostResult<()> {
+        check_refused_run(Held::Replaced).await
+    }
+
+    /// The rules do not run for the later change either, because the rows already
+    /// have another one. That is recorded beside the refused runs (VIEW-90).
+    #[tokio::test]
+    async fn a_change_whose_runs_never_start_is_recorded_after_the_earlier_ones() -> HostResult<()>
+    {
+        check_refused_run(Held::Unrun).await
+    }
+
+    /// A later change adds a row while runs of an earlier one wait to be refused.
+    /// Its run uses the allowance first, so the change after it does not refuse it.
+    /// It also counts from its own change: the earlier one came from a chain that
+    /// has reached the limit (VIEW-70).
+    #[tokio::test]
+    async fn a_run_of_a_later_change_starts_before_the_earlier_ones_are_refused() -> HostResult<()>
+    {
+        check_refused_run(Held::Followed).await
+    }
+
+    /// A server that did not store the calls of the runs that wait has stopped.
+    /// Nothing says how these read as errors. They still work only for the person
+    /// who asked for them, and the next change of another person starts no run but
+    /// its own.
+    #[tokio::test]
+    async fn a_run_that_an_older_server_held_works_for_nobody_else() -> HostResult<()> {
+        check_refused_run(Held::Older).await
+    }
+
+    /// Evaluates the first commit whose events wait for their allowance, when that
+    /// renews and without the session that made the commit.
+    fn retry_held(shared: &Shared, turn: &mut Turn) -> HostResult<()> {
+        turn.slot.update(|mut live| {
+            let deadlines = &live.application.issue_deadlines;
+            let (&ingress, &at) = deadlines.first_key_value().unwrap();
+            live.application.issue_time = Some(at);
+            let retried = live.drain_issue_scan(Some(ingress), None, &shared.policy)?;
+            Ok(retried.0)
+        })
+    }
+
+    /// The person of `seed` takes back what they delegated.
+    fn revoke(shared: &Shared, seed: u8) -> HostResult<()> {
+        let [person, delegate] = [seed, 4].map(|n| SigningKey::from_seed(&[n; 32]));
+        let delegate = commonfabric_core_identity::Target::Delegate(delegate.did().clone());
+        let policy = shared.delegations.lock().unwrap();
+        let revocations = &policy.as_ref().unwrap().revocations;
+        revocations.record(person.did(), &delegate)
+    }
+
+    /// What happens to a run that waits for its allowance.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Held {
+        /// It starts after its session has ended.
+        Ended,
+        Followed,
+        Older,
+        Overtaken,
+        Replaced,
+        Revoked,
+        /// As before, and the rules do not run for the later change either.
+        Unrun,
+    }
+
+    /// Two of four runs start, or one of three if they all belong to one commit.
+    /// The other ones read as errors, and the calls of the creator that wait for
+    /// them see that. A refusal uses the allowance as a run does, so each one waits
+    /// for an interval of its own.
+    async fn check_refused_run(held: Held) -> HostResult<()> {
+        use super::super::catalog::PendingRule;
+        use commonfabric_core_store::{members::Subject, schema::Value};
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, first, _out_a) = connect(&host);
+        let id = SigningKey::from_seed(&[3; 32]).did().digest();
+        let session = match held {
+            Held::Revoked => AuthorityCase::DelegateWriter,
+            _ => AuthorityCase::Within(id),
+        };
+        let (lease, limited, _out_b) = connect_as(&host, session, 5);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let shared = &directory.shared;
+        let code = r#"
+import {pattern,handler,once,agent,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>; told:Default<{note:string}[],[]>}
+const one=handler<void,State>((_,s)=>{s.tasks.push({text:"a"});});
+const all=handler<void,State>((_,s)=>{for(const text of ["a","b","c"]) s.tasks.push({text});});
+const tell=handler<{text:string},State>(({text},s)=>{s.told.push({note:text});});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const tellTask=tell(s);
+ return {one:one(s),all:all(s),tellTask,
+ tasks:s.tasks.map(task=>{
+  const run=agent<string>({prompt:task.text});
+  const told=once(tellTask,run.pending?undefined:{text:task.text});
+  return {pending:told.pending};
+ })};
+});"#;
+        let personal = commonfabric_core_exec::firing::personal;
+        let space = RuleSpace::install(&directory, &first, code, |plan| {
+            let mut rules = plan.rules.values_mut();
+            let run = rules.find(|rule| personal(&rule.principal)).unwrap();
+            run.budget.effects = 1;
+            run.budget.interval_seconds = 1;
+        })
+        .await?;
+        let member = Subject::Principal(limited.session.principal);
+        space.admit(dir.path(), &[(member, Role::Writer)])?;
+        let mut turn = shared.turn(id).await.unwrap();
+        turn.slot.wake(shared, id)?;
+        let start = crate::lifecycle::now();
+        turn.slot.live.as_mut().unwrap().application.issue_time = Some(start);
+        let mut rules = space.plan.rules.iter();
+        let (run, _) = rules.find(|(_, rule)| personal(&rule.principal)).unwrap();
+        let (runs, told) = (space.key(run.0), space.relation("note"));
+        // The error of each run that no longer waits, and how many of them the
+        // creator's calls have seen.
+        let read = |turn: &Turn| -> HostResult<(Vec<Value>, usize)> {
+            let store = turn.slot.live.as_ref().unwrap().core.store();
+            let mut errors = Vec::new();
+            for row in store.read(|s| s.scan_relation(runs))? {
+                let person = Value::Bytes(limited.session.principal.0.to_vec());
+                assert_eq!(row.fields[&7], person);
+                let Value::Record(output) = &row.fields[&11] else {
+                    panic!("{row:?}")
+                };
+                assert_eq!(output[&1], Value::Bool(false));
+                errors.push(output[&0].clone());
+            }
+            errors.sort_by_key(|error| format!("{error:?}"));
+            Ok((errors, store.read(|s| s.scan_relation(told))?.len()))
+        };
+        // The server has no agent, so a run that starts ends at once.
+        let reason = match held {
+            Held::Ended => "policy",
+            Held::Revoked => "session",
+            _ => "unavailable",
+        };
+        let [started, refused] = ["policy", reason].map(|reason| Value::text(&reason.into()));
+        if matches!(
+            held,
+            Held::Followed | Held::Overtaken | Held::Replaced | Held::Unrun
+        ) {
+            space.submit(shared, &mut turn, 1, &limited, "one")?;
+            space.copies(shared, &mut turn, space.relation("text"), 0..3, true)?;
+            let cause = |id| PendingRule {
+                id,
+                consumer: space.id,
+                cut: RuleCut {
+                    source: [9; 32],
+                    generation: 0,
+                    position: 1,
+                },
+                writer: RuleWriter::new(limited.session.principal, Some(&limited)),
+                depth: match (held, id) {
+                    (Held::Followed, 7) => commonfabric_core_exec::firing::HOP_LIMIT - 1,
+                    _ => 0,
+                },
+            };
+            let replace = |turn: &mut Turn, id: i64| {
+                let replace = |live: Live| live.replace_causes(&[cause(id)], &cause(id + 1));
+                turn.slot.update(replace)
+            };
+            let turns = [[9; 32]].into();
+            // Returns whether something is left for a later interval.
+            let fire = |turn: &mut Turn, id, current, interval: u64| -> HostResult<bool> {
+                let mut left = None;
+                turn.slot.update(|mut live| {
+                    live.application.issue_time = Some(start + interval * 2_000);
+                    let peer = Some(&*limited);
+                    let live =
+                        live.fire_space_issues(&cause(id), peer, current, &turns, &shared.policy)?;
+                    left = live.1;
+                    Ok(live.0)
+                })?;
+                Ok(left.is_some())
+            };
+            assert!(fire(&mut turn, 7, true, 1)?);
+            if held == Held::Followed {
+                replace(&mut turn, 7)?;
+                space.copies(shared, &mut turn, space.relation("text"), 3..4, true)?;
+                // The changed space is in use at first. That leaves the allowance
+                // to the run.
+                let mut busy = BTreeSet::new();
+                turn.slot.update(|mut live| {
+                    live.application.issue_time = Some(start + 4_000);
+                    let (none, peer) = (BTreeSet::new(), Some(&*limited));
+                    let live =
+                        live.fire_space_issues(&cause(8), peer, false, &none, &shared.policy)?;
+                    busy = live.2;
+                    Ok(live.0)
+                })?;
+                assert_eq!(busy, turns);
+                assert_eq!(read(&turn)?.0.len(), 2);
+                assert!(fire(&mut turn, 8, true, 2)?);
+                replace(&mut turn, 8)?;
+                assert!(fire(&mut turn, 9, true, 3)?);
+                assert!(!fire(&mut turn, 9, true, 4)?);
+                let errors = [vec![started; 3], vec![refused; 2]].concat();
+                // The earlier change has reached the limit with its runs, so the
+                // calls that wait for these are refused. Those of the first
+                // commit and of the later change are not.
+                assert_eq!(read(&turn)?, (errors, 2));
+                return Ok(());
+            }
+            let mut errors = vec![started; 2];
+            assert_eq!(read(&turn)?, (errors.clone(), 2));
+            let (id, current) = match held {
+                Held::Replaced => (8, true),
+                Held::Unrun => (8, false),
+                _ => (7, false),
+            };
+            if id == 8 {
+                replace(&mut turn, 7)?;
+            }
+            assert!(fire(&mut turn, id, current, 1)?);
+            assert_eq!(read(&turn)?, (errors.clone(), 2));
+            let unrun = held == Held::Unrun;
+            for (interval, left) in [(2, true), (3, unrun)] {
+                assert_eq!(fire(&mut turn, id, current, interval)?, left);
+                errors.push(refused.clone());
+                assert_eq!(read(&turn)?, (errors.clone(), errors.len()));
+            }
+            // How often the log says that the rules did not run for a change.
+            let recorded = |turn: &Turn| {
+                use crate::directory::application::ISSUE_SCANS;
+                use commonfabric_core_store::{events::EventTarget, log};
+                use rusqlite::types::ValueRef;
+                let store = turn.slot.live.as_ref().unwrap().core.store();
+                store.read(|s| {
+                    let head = s.image_positions()?;
+                    let mut count = 0;
+                    for batch in 1..=head.batch {
+                        let record = log::read_batch(s, head.generation, batch)?.unwrap();
+                        let scans = record.events.iter().filter(|event| {
+                            matches!(event.outcome, log::EventOutcome::Refused(_))
+                                && EventTarget::decode(ValueRef::Blob(&event.target))
+                                    .is_ok_and(|target| ISSUE_SCANS.contains(&target.handler))
+                        });
+                        count += scans.count();
+                    }
+                    Ok(count)
+                })
+            };
+            assert_eq!(recorded(&turn)?, 0);
+            if unrun {
+                assert!(!fire(&mut turn, id, current, 4)?);
+                assert_eq!(recorded(&turn)?, 1);
+            }
+            return Ok(());
+        }
+        space.submit(shared, &mut turn, 1, &limited, "all")?;
+        assert_eq!(read(&turn)?, (vec![started.clone()], 1));
+
+        if held == Held::Older {
+            let path = super::super::sharded_path(&dir.path().join("data"), id);
+            let db = super::super::restore::space_writer(&path.join("space.sqlite"))?;
+            let writer = RuleWriter::new(limited.session.principal, Some(&limited));
+            let session = Some(limited.id);
+            let pin = rmp_serde::to_vec(&(writer.actor, session, &writer.proof, 1, false))?;
+            assert_eq!(db.execute("UPDATE issue_writers SET writer=?", [pin])?, 2);
+            assert_eq!(db.execute("DELETE FROM scan_limits", [])?, 1);
+            drop((db, lease));
+            retry_held(shared, &mut turn)?;
+            assert_eq!(read(&turn)?, (vec![started], 1));
+            let live = turn.slot.live.as_mut().unwrap();
+            assert!(live.application.issue_deadlines.is_empty());
+            live.application.issue_time = Some(start + 4_000);
+            space.submit(shared, &mut turn, 1, &first, "one")?;
+            let live = turn.slot.live.as_ref().unwrap();
+            assert!(live.application.issue_deadlines.is_empty());
+            let rows = live.core.store().read(|s| s.scan_relation(runs))?;
+            let people = [&limited, &first];
+            let people = people.map(|peer| Value::Bytes(peer.session.principal.0.to_vec()));
+            let of = |person: &Value| rows.iter().filter(|row| row.fields[&7] == *person).count();
+            assert_eq!(people.each_ref().map(of), [1, 1]);
+            return Ok(());
+        }
+        drop(lease);
+        if held == Held::Revoked {
+            revoke(shared, 5)?;
+        }
+        let mut errors = vec![started];
+        while errors.len() < 3 {
+            retry_held(shared, &mut turn)?;
+            errors.push(refused.clone());
+            assert_eq!(read(&turn)?, (errors.clone(), errors.len()));
+        }
+        let live = turn.slot.live.as_ref().unwrap();
+        assert!(live.application.issue_deadlines.is_empty());
+        Ok(())
+    }
+
+    /// The first read is that of a session with limits. Two events wait for their
+    /// allowance, and another session of the same person leaves them to the first
+    /// one while that is open. It evaluates its read again when the allowance
+    /// renews, and sends an event once the first session has ended.
+    #[tokio::test]
+    async fn a_read_sends_the_event_that_an_ended_session_left() -> HostResult<()> {
+        check_left_event(LeftBy::Read).await
+    }
+
+    /// A read can send the event of a call in the user scope, so it is not refused
+    /// when the person takes back the delegation of the session that caused it.
+    #[tokio::test]
+    async fn a_read_sends_the_event_that_the_commit_of_an_ended_session_left() -> HostResult<()> {
+        check_left_event(LeftBy::Commit).await
+    }
+
+    /// The commit also asked for runs of an agent, which are refused over several
+    /// intervals. The read does not wait for the last of them.
+    #[tokio::test]
+    async fn a_read_sends_an_event_while_runs_wait_to_be_refused() -> HostResult<()> {
+        check_left_event(LeftBy::CommitWithRuns).await
+    }
+
+    /// What left an event in the user scope when the session ended.
+    #[derive(Clone, Copy, PartialEq)]
+    enum LeftBy {
+        Read,
+        Commit,
+        CommitWithRuns,
+    }
+
+    async fn check_left_event(left_by: LeftBy) -> HostResult<()> {
+        use commonfabric_core_store::members::Subject;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, first, _out_a) = connect(&host);
+        let id = SigningKey::from_seed(&[3; 32]).did().digest();
+        let session = match left_by {
+            LeftBy::Read => AuthorityCase::Within(id),
+            _ => AuthorityCase::DelegateWriter,
+        };
+        let (lease, limited, _out_b) = connect_as(&host, session, 5);
+        let (_c, person, _out_c) = connect_as(&host, AuthorityCase::Direct, 5);
+        assert!(person.session.principal == limited.session.principal);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let shared = &directory.shared;
+        let code = r#"
+import {pattern,handler,once,agent,type PatternState,type Default,type PerUser} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>; seen:Default<{note:string}[],[]>}
+const add=handler<void,State>((_,s)=>{for(const text of ["a","b","c"]) s.tasks.push({text});});
+const see=handler<{text:string},State>(({text},s)=>{s.seen.push({note:text});});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const seeTask=see(s);
+ return {add:add(s),seeTask,tasks:s.tasks.map(task=>({pending:once<PerUser<boolean>>(seeTask,{text:task.text}).pending}))RUNS};
+});"#;
+        let runs = match left_by {
+            LeftBy::CommitWithRuns => {
+                ",runs:s.tasks.map(task=>({pending:agent<string>({prompt:task.text}).pending}))"
+            }
+            _ => "",
+        };
+        let code = code.replace("RUNS", runs);
+        let space = RuleSpace::install(&directory, &first, &code, |plan| {
+            for rule in plan.rules.values_mut() {
+                rule.budget.effects = 1;
+                rule.budget.interval_seconds = 1;
+            }
+        })
+        .await?;
+        let member = Subject::Principal(person.session.principal);
+        space.admit(dir.path(), &[(member, Role::Writer)])?;
+        let mut turn = shared.turn(id).await.unwrap();
+        turn.slot.wake(shared, id)?;
+        let start = crate::lifecycle::now();
+        turn.slot.live.as_mut().unwrap().application.issue_time = Some(start);
+        let adds = match left_by {
+            LeftBy::Read => &first,
+            _ => &limited,
+        };
+        space.submit(shared, &mut turn, 1, adds, "add")?;
+        let seen = |turn: &Turn| -> HostResult<usize> {
+            let store = turn.slot.live.as_ref().unwrap().core.store();
+            Ok(store
+                .read(|s| s.scan_relation(space.relation("note")))?
+                .len())
+        };
+        // The person who added the rows sees one of them, and waits for the others.
+        let before = seen(&turn)?;
+        let views = space.plan.views.keys();
+        // Returns whether the session evaluates its read again.
+        let read = |turn: &mut Turn, peer: &Arc<Peer>, at: u64| -> HostResult<bool> {
+            let live = turn.slot.live.as_mut().unwrap();
+            live.application.issue_time = Some(at);
+            let installed = live.instance_plan(peer, space.instance, None);
+            let mut views = views.clone();
+            let view = *views
+                .find(|view| installed.as_ref().unwrap().sends_on_read(**view))
+                .unwrap();
+            let held = shared.fire_read(&mut turn.slot, peer, space.instance, view)?;
+            if let Some(at) = held {
+                shared.schedule_read(id, peer, (space.instance, view), at);
+            }
+            Ok(held.is_some())
+        };
+        let mut sent = before;
+        if left_by == LeftBy::Read {
+            assert!(read(&mut turn, &limited, start + 2_000)?);
+            sent += 1;
+            assert_eq!(seen(&turn)?, sent);
+        }
+        assert!(read(&mut turn, &person, start + 4_000)?);
+        assert_eq!(seen(&turn)?, sent);
+        drop(lease);
+        if left_by != LeftBy::Read {
+            revoke(shared, 5)?;
+            retry_held(shared, &mut turn)?;
+            assert_eq!(seen(&turn)?, sent);
+            let live = turn.slot.live.as_ref().unwrap();
+            let waiting = !live.application.issue_deadlines.is_empty();
+            assert_eq!(waiting, left_by == LeftBy::CommitWithRuns);
+        }
+        read(&mut turn, &person, start + 6_000)?;
+        assert_eq!(seen(&turn)?, sent + 1);
         Ok(())
     }
 
@@ -16664,26 +17249,7 @@ export const Pages=pattern((s:PatternState<State>)=>{
             name: &str,
             argument: Option<commonfabric_core_protocol::argument::Argument>,
         ) -> HostResult<Option<crate::protocol::ReasonClass>> {
-            let mut verbs = self.plan.interface.verbs.iter();
-            let (verb, _) = verbs
-                .find(|(_, v)| v.name.current.index_key() == name.as_bytes())
-                .unwrap();
-            let message = crate::protocol::EventMessage {
-                space: self.id.to_vec(),
-                instance: self.instance.to_vec(),
-                handler: verb.0,
-                client_event_id: vec![n; 32],
-                plan: Some(self.hash),
-                created_at_ms: self.created as f64,
-                arguments: commonfabric_core_protocol::argument::encode_arguments(
-                    &argument.map(|value| (0, value)).into_iter().collect(),
-                )
-                .unwrap(),
-                evidence: None,
-                session_values: vec![0; 4],
-                owning_row: None,
-                dependencies: vec![],
-            };
+            let message = self.message(n, name, argument);
             let mut refusal = None;
             turn.slot.update(|live| {
                 let effects = live.application.effects.clone();
@@ -16704,6 +17270,76 @@ export const Pages=pattern((s:PatternState<State>)=>{
                 Ok(live)
             })?;
             Ok(refusal)
+        }
+
+        /// `author` calls the verb `name` on a branch of `owner`, and `merger` merges
+        /// it.
+        fn submit_through_branch(
+            &self,
+            shared: &Shared,
+            turn: &mut Turn,
+            (n, name): (u8, &str),
+            [owner, author, merger]: [&Arc<Peer>; 3],
+        ) -> HostResult<()> {
+            use commonfabric_core_exec::space_instance::Replay;
+            use commonfabric_core_store::log::EventOutcome;
+            let message = self.message(n, name, None);
+            let now = crate::lifecycle::now() as i64;
+            turn.slot.update(|mut live| {
+                let image =
+                    super::super::branch::Image::fork(&live, owner.session.principal).unwrap();
+                let image = crate::persistence::encode(&image)?;
+                let base = live.core.store().read(|s| s.image_positions())?.batch;
+                let branch = live.core.fork(owner.session, base, image, now).unwrap();
+                let effects = live.application.effects.clone();
+                let branched = Some(branch);
+                (live, _, _) =
+                    live.application_event(author, &message, &shared.policy, &effects, branched)?;
+                let (application, generation) = (&mut live.application, live.generation);
+                let report = live
+                    .core
+                    .merge_branch(merger.session, branch, now, |input| match input {
+                        Replay::Event(store, event) => {
+                            application.replay(store, merger, event, branch, generation)
+                        }
+                        _ => panic!("The branch has one event"),
+                    })
+                    .unwrap();
+                let [(_, EventOutcome::Invocation { applied: true, .. })] = &report.outcomes[..]
+                else {
+                    panic!("{:?}", report.outcomes)
+                };
+                Ok(live)
+            })
+        }
+
+        /// The call of the verb `name` as event `n`.
+        fn message(
+            &self,
+            n: u8,
+            name: &str,
+            argument: Option<commonfabric_core_protocol::argument::Argument>,
+        ) -> crate::protocol::EventMessage {
+            let mut verbs = self.plan.interface.verbs.iter();
+            let (verb, _) = verbs
+                .find(|(_, v)| v.name.current.index_key() == name.as_bytes())
+                .unwrap();
+            crate::protocol::EventMessage {
+                space: self.id.to_vec(),
+                instance: self.instance.to_vec(),
+                handler: verb.0,
+                client_event_id: vec![n; 32],
+                plan: Some(self.hash),
+                created_at_ms: self.created as f64,
+                arguments: commonfabric_core_protocol::argument::encode_arguments(
+                    &argument.map(|value| (0, value)).into_iter().collect(),
+                )
+                .unwrap(),
+                evidence: None,
+                session_values: vec![0; 4],
+                owning_row: None,
+                dependencies: vec![],
+            }
         }
 
         /// Adds copies of a row of `relation` under the identifiers in
@@ -17090,7 +17726,7 @@ export const Marks=pattern((s:PatternState<State>)=>{
     #[tokio::test]
     async fn a_change_in_another_space_waits_for_a_rule_whose_plan_is_refused() -> HostResult<()> {
         use commonfabric_core_ir::plan::{PlanHash, RulePrincipal, Scope};
-        use commonfabric_core_store::events::EventTarget;
+        use commonfabric_core_store::{events::EventTarget, schema::Value};
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_a, first, _out_a) = connect(&host);
         let dir = tempfile::tempdir()?;
@@ -17138,10 +17774,12 @@ export const Source=pattern((s:PatternState<State>)=>({add:add(s),count:s.count}
             let db = rusqlite::Connection::open(&pinned)?;
             Ok(db.query_row("SELECT count(*) FROM queued_issues", [], |r| r.get(0))?)
         };
+        let (rule, _) = space.plan.rules.iter().next().unwrap();
         // A later change of the same source replaces the one that waits, and the
-        // event of a person that waited with it is refused (VIEW-95).
+        // event of a person that waited with it is refused (VIEW-95). If a call
+        // waits for the event, it reads the refusal once the plan runs again.
         let mut cuts = Vec::new();
-        for (n, events) in [(1, 1), (2, 0), (3, 0)] {
+        for (n, events) in [(1, 2), (2, 1), (3, 1)] {
             let mut turn = shared.turn(source.id).await?;
             turn.slot.wake(shared, source.id)?;
             source.submit(shared, &mut turn, n, &first, "add")?;
@@ -17161,18 +17799,24 @@ export const Source=pattern((s:PatternState<State>)=>({add:add(s),count:s.count}
                 // The event that runs as the creator holds nothing. The next
                 // evaluation finds it again.
                 let cause = queue.pending_rules(None)?[0].id;
-                for creator in [false, true] {
+                use commonfabric_core_kernel::{FactoredLabel, Label};
+                let label = FactoredLabel::try_from(Label::default())?;
+                let call = super::super::restore::HeldCall::new(rule.0, space.instance, 0, &label)?;
+                for (marker, creator, call) in
+                    [(7, false, None), (8, true, None), (9, false, Some(call))]
+                {
                     let target = EventTarget {
                         instance: space.instance,
                         handler: 0,
-                        owning_row: Some([7 + u8::from(creator); 32]),
+                        owning_row: Some([marker; 32]),
                     };
                     super::super::restore::issue_writers(
                         &pinned,
                         None,
                         Some(cause),
                         (&writer, 0, creator),
-                        [target].into_iter(),
+                        [(target, call)],
+                        |_| false,
                     )?;
                 }
             }
@@ -17193,6 +17837,15 @@ export const Source=pattern((s:PatternState<State>)=>({add:add(s),count:s.count}
         drop(turn);
         shared.rules_rest(space.id).await;
         assert!(queue.pending_rules(None)?.is_empty());
+        assert_eq!(pins()?, 0);
+        let mut turn = shared.turn(space.id).await?;
+        turn.slot.wake(shared, space.id)?;
+        let store = turn.slot.live.as_ref().unwrap().core.store();
+        let rows = store.read(|s| s.scan_relation(space.key(rule.0)))?;
+        let held = Value::Bytes(vec![9; 32]);
+        let row = rows.iter().find(|row| row.fields[&1] == held).unwrap();
+        let error = Value::text(&"unavailable".into());
+        assert!(matches!(&row.fields[&11], Value::Record(output) if output[&0] == error));
         let completed = cuts
             .into_iter()
             .map(|cut| shared.completed_rule_count(cut, space.id));
@@ -17753,7 +18406,14 @@ export const Relay=pattern((s:PatternState<State>)=>{
 
     /// A directory whose spaces have rules that read other spaces.
     fn open_watched(dir: &std::path::Path) -> HostResult<super::super::Directory> {
-        super::super::Directory::open(dir, three_spaces())
+        open_with_services(dir, Default::default())
+    }
+
+    fn open_with_services(
+        dir: &std::path::Path,
+        services: Arc<crate::connectors::Registry>,
+    ) -> HostResult<super::super::Directory> {
+        super::super::Directory::with_effects(dir, three_spaces(), services)
     }
 
     fn three_spaces() -> super::super::CreationPolicy {
@@ -17799,7 +18459,21 @@ export const Relay=pattern((s:PatternState<State>)=>{
             services: &[(u8, &str)],
             asked: &Arc<Mutex<Vec<u8>>>,
         ) -> HostResult<commonfabric_core_store::schema::RelationKey> {
-            use crate::connectors::{Connector, Delivery, Registry, Reply, SinkBinding};
+            let responses = self.connect_sinks(shared, turn, creator, services, asked)?;
+            Ok(responses.expect("a model"))
+        }
+
+        /// As above, also where no service is a model. The "harness" for agents has
+        /// no queue, so what an agent asks for ends with an error.
+        fn connect_sinks(
+            &self,
+            shared: &Shared,
+            turn: &mut Turn,
+            creator: &Peer,
+            services: &[(u8, &str)],
+            asked: &Arc<Mutex<Vec<u8>>>,
+        ) -> HostResult<Option<commonfabric_core_store::schema::RelationKey>> {
+            use crate::connectors::{Connector, Delivery, Harness, Registry, Reply, SinkBinding};
             use commonfabric_core_exec::outbox::{SinkSpec, derived::Site};
             use commonfabric_core_ir::{identity::SiteId, plan::RuleId};
             use commonfabric_core_store::labels::{Grant, LabelStore};
@@ -17836,35 +18510,45 @@ export const Relay=pattern((s:PatternState<State>)=>{
                     }
                     false => SiteId([n; 32]),
                 };
-                registry.register(
-                    SinkSpec {
-                        sink_id: [n; 32],
-                        ceiling: vec![],
-                        integrity: vec![],
-                        response_confidentiality: vec![],
-                        repeatable: model,
-                        idempotent: true,
-                        max_retries: 0,
-                        max_response_bytes: 4096,
-                    },
-                    Service([n; 32], asked.clone()),
-                    vec![SinkBinding {
-                        plan: verified.hash(),
-                        effect,
-                        name: name.into(),
-                        site,
-                        grant: [n; 32],
-                        lifetime: std::time::Duration::from_secs(60),
-                        demand_installer: model.then_some(creator.session.principal),
-                    }],
-                )?;
+                let mut spec = SinkSpec {
+                    sink_id: [n; 32],
+                    ceiling: vec![],
+                    integrity: vec![],
+                    response_confidentiality: vec![],
+                    repeatable: model,
+                    idempotent: true,
+                    max_retries: 0,
+                    max_response_bytes: 4096,
+                };
+                let bindings = vec![SinkBinding {
+                    plan: verified.hash(),
+                    effect,
+                    name: name.into(),
+                    site,
+                    grant: [n; 32],
+                    lifetime: std::time::Duration::from_secs(60),
+                    demand_installer: model.then_some(creator.session.principal),
+                }];
+                let user = commonfabric_core_kernel::Atom::User(crate::auth::did(
+                    &creator.session.principal.0,
+                ));
+                if name == "harness" {
+                    spec.ceiling = vec![vec![user.clone()]];
+                    spec.integrity =
+                        vec![commonfabric_core_kernel::IntegrityAtom::PolicyCertified {
+                            policy_id: name.into(),
+                            enforcer: None,
+                        }];
+                    let harness = Harness::new([6; 32], [[5; 32]].into());
+                    registry.register_harness(spec, harness, bindings)?;
+                } else {
+                    registry.register(spec, Service([n; 32], asked.clone()), bindings)?;
+                }
                 grants.push(Grant {
                     id: [n; 32],
                     kind: "send".into(),
                     resource: [n; 32],
-                    grantee: commonfabric_core_kernel::Atom::User(crate::auth::did(
-                        &creator.session.principal.0,
-                    )),
+                    grantee: user,
                     deadline: None,
                 });
             }
@@ -17877,7 +18561,7 @@ export const Relay=pattern((s:PatternState<State>)=>{
                 })?;
                 Ok(())
             })?;
-            Ok(responses.unwrap())
+            Ok(responses)
         }
 
         /// Lets everybody read the space, so that rules can store what they read
@@ -17913,6 +18597,41 @@ export const Relay=pattern((s:PatternState<State>)=>{
                 }
             }
             Ok(sent)
+        }
+
+        /// Who waits for answers, in the order in which they came.
+        fn waiting(&self, turn: &Turn) -> HostResult<Vec<PrincipalId>> {
+            let store = turn.slot.live.as_ref().unwrap().core.store();
+            let db = rusqlite::Connection::open(store.path())?;
+            let mut people = db.prepare("SELECT DISTINCT person FROM request_causes")?;
+            let people = people.query_map([], |row| row.get(0).map(PrincipalId))?;
+            Ok(people.collect::<Result<_, _>>()?)
+        }
+
+        /// For whom the agents here have started. A call that was refused has made
+        /// no request.
+        async fn agents(&self, shared: &Arc<Shared>) -> HostResult<Vec<PrincipalId>> {
+            use commonfabric_core_store::schema::Value;
+            let mut turn = shared.turn(self.id).await.unwrap();
+            turn.slot.wake(shared, self.id)?;
+            let store = turn.slot.live.as_ref().unwrap().core.store();
+            let mut agents = vec![];
+            for (id, rule) in &self.plan.rules {
+                if !commonfabric_core_exec::firing::personal(&rule.principal) {
+                    continue;
+                }
+                for marker in store.read(|s| s.scan_relation(self.key(id.0)))? {
+                    let [Value::Bytes(request), Value::Bytes(person)] =
+                        [5, 7].map(|field| &marker.fields[&field])
+                    else {
+                        panic!("{marker:?}")
+                    };
+                    if !request.is_empty() {
+                        agents.push(PrincipalId(person.as_slice().try_into()?));
+                    }
+                }
+            }
+            Ok(agents)
         }
 
         /// How many events the first rule here has sent, with those that were
@@ -18812,6 +19531,8 @@ export const Reader=pattern((s:PatternState<State>)=>{
             PersonRemoved,
             /// As after a rollback, from a server with another version of the limits.
             LimitsUnknown,
+            /// The person asks the same in a session with all access.
+            PersonAsks,
         }
         use Before::*;
         let code = r#"
@@ -18833,7 +19554,15 @@ export const Tasks=pattern((s:PatternState<State>)=>{
   kept:once<PerUser<boolean>>(store,text?{text}:undefined,task.text).pending};
  })};
 });"#;
-        for case in [Answer, SessionEnds, Restart, PersonRemoved, LimitsUnknown] {
+        let cases = [
+            Answer,
+            SessionEnds,
+            Restart,
+            PersonRemoved,
+            LimitsUnknown,
+            PersonAsks,
+        ];
+        for case in cases {
             let runs = !matches!(case, PersonRemoved | LimitsUnknown);
             let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
             let (_lease, person, _output) = connect(&host);
@@ -18863,11 +19592,25 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             let refusal = space.refusal(shared, &mut turn, (2, &delegate), "copy", None)?;
             assert!(refusal.is_some());
             space.submit(shared, &mut turn, 3, &delegate, "add")?;
+            if case == PersonAsks {
+                space.submit(shared, &mut turn, 4, &person, "add")?;
+            }
+            // The events that name the delegate.
+            let recorded = |store: &Store| -> HostResult<usize> {
+                let mut recorded = 0;
+                for ingress in 1..=commonfabric_core_store::events::reserved_bound(store)? {
+                    let proof = store.event_provenance(ingress)?;
+                    recorded += usize::from(proof == delegate.provenance() && proof.is_some());
+                }
+                Ok(recorded)
+            };
+            let before = recorded(turn.slot.live.as_ref().unwrap().core.store())?;
+            assert!(before > 0);
             if case != Answer {
                 drop(lease);
                 assert!(!delegate.active());
             }
-            if !matches!(case, Answer | SessionEnds) {
+            if matches!(case, Restart | PersonRemoved | LimitsUnknown) {
                 drop(turn);
                 directory.shutdown().await;
                 drop(directory);
@@ -18904,15 +19647,420 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             let secret = Value::text(&"private".into());
             let fields = secrets.iter().flat_map(|row| row.fields.values());
             // The person's own row has both fields.
-            assert_eq!(fields.filter(|v| **v == secret).count(), 1, "{case:?}");
-            // The delegate's call, and the event that kept the answer.
-            let events = 1..=commonfabric_core_store::events::reserved_bound(store)?;
-            let mut recorded = 0;
-            for ingress in events {
-                recorded += usize::from(store.event_provenance(ingress)?.is_some());
+            let copies = if case == PersonAsks { 2 } else { 1 };
+            assert_eq!(fields.filter(|v| **v == secret).count(), copies, "{case:?}");
+            // The event that kept the answer names the delegate, except where
+            // the person asked too.
+            let after = recorded(store)?;
+            assert_eq!(after > before, runs && case != PersonAsks, "{case:?}");
+        }
+        Ok(())
+    }
+
+    /// A handler that a delegate calls sends a request itself. The answer has the
+    /// delegate's limits. That the delegate could not read the person's text does
+    /// not keep the rule from running after the person's own next act.
+    #[tokio::test]
+    async fn the_answer_to_a_delegates_own_request_keeps_its_limits() -> HostResult<()> {
+        use commonfabric_core_store::schema::Value;
+        let code = r#"
+import {pattern,handler,once,fetch,type PatternState,type Default,type PerUser,type Confidential,type CurrentPrincipal} from "@commonfabric/pattern-language";
+type Own=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
+type Mine=PerUser<Confidential<Default<string,"">,Own>>;
+interface State {open:Default<boolean,false>; notes:Default<{n:number}[],[]>; secret:Mine; copied:Mine}
+const write=handler<void,State>((_,s)=>{s.secret="private";});
+const ask=handler<void,State>((_,s)=>{s.open=true;fetch({method:"POST",url:"/ask",body:"ask",sink:"save"});});
+const note=handler<void,State>((_,s)=>{s.notes.push({n:1});});
+const copy=handler<{text:string},State>(({text},s)=>{s.copied=text;});
+export const Work=pattern((s:PatternState<State>)=>{
+ const later=copy(s);
+ return {write:write(s),ask:ask(s),note:note(s),later,
+ copied:once<PerUser<boolean>>(later,s.open&&s.secret!==""?{text:s.secret}:undefined,"one").pending};
+});"#;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, person, _output) = connect(&host);
+        let (_delegate_lease, delegate, _replies) =
+            connect_writer(&host, AuthorityCase::DelegateToPublic);
+        let dir = tempfile::tempdir()?;
+        let directory = open_watched(dir.path())?;
+        let shared = &directory.shared;
+        let space = RuleSpace::install(&directory, &person, code, |_| {}).await?;
+        space.open_to_all(dir.path())?;
+        let asked = Arc::new(Mutex::new(vec![]));
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        space.connect_sinks(shared, &mut turn, &person, &[(8, "save")], &asked)?;
+        space.submit(shared, &mut turn, 1, &person, "write")?;
+        space.submit(shared, &mut turn, 2, &delegate, "ask")?;
+        let limits = delegate.verified.limits().unwrap();
+        assert_eq!(space.waiting(&turn)?, [PrincipalId(limits.name)]);
+
+        let copies = |turn: &Turn| -> HostResult<usize> {
+            let store = turn.slot.live.as_ref().unwrap().core.store();
+            let rows = store.read(|s| s.scan_relation(space.relation("secret")))?;
+            let secret = Value::text(&"private".into());
+            let fields = rows.iter().flat_map(|row| row.fields.values());
+            Ok(fields.filter(|v| **v == secret).count() - 1)
+        };
+        shared.deliver(turn);
+        rules_have_run(shared).await?;
+        assert_eq!(*asked.lock().unwrap(), [8]);
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        assert_eq!(copies(&turn)?, 0);
+        space.submit(shared, &mut turn, 3, &person, "note")?;
+        assert_eq!(copies(&turn)?, 1);
+        Ok(())
+    }
+
+    /// The rule waits for the turn of its space while the session of the delegate
+    /// that changed the board ends. The server can still hold that session.
+    #[tokio::test]
+    async fn a_waiting_rule_runs_with_the_limits_of_a_session_that_has_ended() -> HostResult<()> {
+        let code = WATCHER
+            .replace("type Default,", "type Default,type PerUser,")
+            .replace("once(send", "once<PerUser<boolean>>(send");
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, person, _output) = connect(&host);
+        let (lease, delegate, _replies) = connect_writer(&host, AuthorityCase::DelegateWriter);
+        let dir = tempfile::tempdir()?;
+        let directory = open_watched(dir.path())?;
+        let shared = &directory.shared;
+        let watcher = RuleSpace::install(&directory, &person, &code, |_| {}).await?;
+        let board = RuleSpace::install_seeded(&directory, &person, 9, BOARD, |_| {}).await?;
+        board.open_to_all(dir.path())?;
+        let mut occupied = shared.turn(watcher.id).await.unwrap();
+        watcher.act(shared, &mut occupied, (1, &person), "connect", Some(&board))?;
+        let mut turn = free_turn(shared, &board).await?;
+        board.act(shared, &mut turn, (2, &delegate), "add", None)?;
+        drop(turn);
+        drop(lease);
+        assert!(!delegate.active());
+        drop(occupied);
+        rules_have_run(shared).await?;
+        assert_eq!(watcher.sent_as(dir.path())?, [0, 1]);
+        let turn = shared.turn(watcher.id).await.unwrap();
+        let store = turn.slot.live.as_ref().unwrap().core.store();
+        // A refused event would leave no row.
+        let saved = store.read(|s| s.scan_relation(watcher.relation("n")))?;
+        assert_eq!(saved.len(), 1);
+        let mut proofs = vec![];
+        for ingress in 1..=commonfabric_core_store::events::reserved_bound(store)? {
+            proofs.extend(store.event_provenance(ingress)?);
+        }
+        assert_eq!(proofs, Vec::from_iter(delegate.provenance()));
+        Ok(())
+    }
+
+    /// What happens between a request and its answer.
+    #[derive(Clone, Copy, Debug)]
+    enum BeforeAnswer {
+        Nothing,
+        /// The session ends. The server can hold its connection longer.
+        Ended,
+        /// The person takes back what they delegated to the session.
+        TakenBack,
+        /// Nobody can say for a while whether they did.
+        Unknown,
+        /// The server stops and starts again.
+        Restart,
+    }
+
+    /// Does not know at first whether a delegation was revoked.
+    #[derive(Default)]
+    struct Later(std::sync::atomic::AtomicUsize);
+
+    impl Later {
+        const UNKNOWN: usize = 5;
+
+        fn asked(&self) -> usize {
+            self.0.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    impl crate::lifecycle::chain::Revocations for Later {
+        fn revoked(
+            &self,
+            _: &commonfabric_core_identity::MlDsa65Did,
+            _: commonfabric_core_identity::DelegationId,
+            _: &commonfabric_core_identity::MlDsa65Did,
+        ) -> Option<bool> {
+            let asked = self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            (asked >= Self::UNKNOWN).then_some(false)
+        }
+
+        fn record(
+            &self,
+            _: &commonfabric_core_identity::MlDsa65Did,
+            _: &commonfabric_core_identity::Target,
+        ) -> HostResult<()> {
+            unreachable!()
+        }
+    }
+
+    /// The answer of a model makes an agent's call due. It starts for the person
+    /// who acted, also if their session has ended, with the limits that it had. It
+    /// does not start once the person has taken back a delegate's access, and it
+    /// waits while nobody can say whether they have. Their own device has no limits,
+    /// so the work goes on without it.
+    #[tokio::test]
+    async fn an_answer_starts_an_agent_within_the_limits_of_the_session() -> HostResult<()> {
+        let code = r#"
+import {pattern,handler,once,agent,generateText,type PatternState} from "@commonfabric/pattern-language";
+interface State {text?:string; kind?:string}
+const add=handler<void,State>((_,s)=>{s.text="fig";});
+const save=handler<{kind:string},State>(({kind},s)=>{s.kind=kind;});
+export const Reader=pattern((s:PatternState<State>)=>{
+ const send=save(s);
+ const kind=generateText({prompt:s.text}).result;
+ return {add:add(s),send,
+ saved:once(send,kind?{kind}:undefined,s.text??"").pending,
+ run:agent<string>(s.kind?{prompt:s.kind}:undefined).pending};
+});"#;
+        use AuthorityCase::{DelegateWriter, Device, DeviceWithin, Direct, ReadsFor, Within};
+        let here = SigningKey::from_seed(&[3; 32]).did().digest();
+        for (limits, meanwhile, limited) in [
+            (Direct, BeforeAnswer::Nothing, false),
+            (Direct, BeforeAnswer::Ended, false),
+            (Direct, BeforeAnswer::Restart, false),
+            (Device, BeforeAnswer::Nothing, false),
+            (Device, BeforeAnswer::Ended, false),
+            (Device, BeforeAnswer::TakenBack, false),
+            (Device, BeforeAnswer::Unknown, false),
+            (DeviceWithin(here), BeforeAnswer::TakenBack, true),
+            (DeviceWithin(here), BeforeAnswer::Unknown, true),
+            // To read as another person too is not a limit.
+            (ReadsFor(5, [9; 32]), BeforeAnswer::Ended, false),
+            (Within(here), BeforeAnswer::Nothing, true),
+            (Within(here), BeforeAnswer::Ended, true),
+            (Within(here), BeforeAnswer::Restart, true),
+            (DelegateWriter, BeforeAnswer::Nothing, true),
+            (DelegateWriter, BeforeAnswer::Ended, true),
+            (DelegateWriter, BeforeAnswer::TakenBack, true),
+            (DelegateWriter, BeforeAnswer::Unknown, true),
+            (DelegateWriter, BeforeAnswer::Restart, true),
+        ] {
+            let case = format!("{limits:?}, meanwhile: {meanwhile:?}");
+            let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+            let (_lease, creator, _out) = connect(&host);
+            let (lease, peer, _output) = connect_as(&host, limits, 2);
+            let mut lease = Some(lease);
+            let dir = tempfile::tempdir()?;
+            let mut directory = open_watched(dir.path())?;
+            let delegations = |directory: &super::super::Directory, policy| {
+                *directory.shared.delegations.lock().unwrap() = policy;
+            };
+            delegations(&directory, host.config.delegations.clone());
+            let later = Arc::new(Later::default());
+            let space = RuleSpace::install(&directory, &creator, code, |_| {}).await?;
+            let asked = Arc::new(Mutex::new(vec![]));
+            let services = [(7, "model"), (9, "harness")];
+            let mut turn = directory.shared.turn(space.id).await.unwrap();
+            turn.slot.wake(&directory.shared, space.id)?;
+            space.connect_services(&directory.shared, &mut turn, &creator, &services, &asked)?;
+            space.submit(&directory.shared, &mut turn, 1, &peer, "add")?;
+            assert!(asked.lock().unwrap().is_empty(), "{case}");
+            assert_eq!(peer.verified.limits().is_some(), limited, "{case}");
+            let began = RuleWriter::new(peer.session.principal, Some(&peer)).began();
+            assert_eq!(space.waiting(&turn)?, [began], "{case}");
+            match meanwhile {
+                BeforeAnswer::Nothing => {}
+                BeforeAnswer::Ended => drop(lease.take()),
+                BeforeAnswer::TakenBack => {
+                    revoke(&directory.shared, 2)?;
+                    assert!(!peer.active());
+                }
+                BeforeAnswer::Unknown => {
+                    drop(lease.take());
+                    let mut policy = host.config.delegations.clone().unwrap();
+                    policy.revocations = later.clone();
+                    delegations(&directory, Some(policy));
+                }
+                BeforeAnswer::Restart => {
+                    let live = turn.slot.live.as_ref().unwrap();
+                    let services = live.application.effects.clone();
+                    drop(turn);
+                    directory.shutdown().await;
+                    drop(directory);
+                    directory = open_with_services(dir.path(), services)?;
+                    turn = directory.shared.turn(space.id).await.unwrap();
+                    turn.slot.wake(&directory.shared, space.id)?;
+                }
             }
-            let least = if runs { 2 } else { 1 };
-            assert!(recorded >= least, "{case:?}: {recorded}");
+            // The answer arrives in a task of its own.
+            directory.shared.deliver(turn);
+            rules_have_run(&directory.shared).await?;
+            assert_eq!(*asked.lock().unwrap(), [7], "{case}");
+            let delegate = peer.session.acts_for;
+            let starts = !(delegate && matches!(meanwhile, BeforeAnswer::TakenBack));
+            let sent = [1, usize::from(starts)];
+            assert_eq!(space.sent_as(dir.path())?, sent, "{case}");
+            let waited = delegate && matches!(meanwhile, BeforeAnswer::Unknown);
+            assert_eq!(later.asked() > Later::UNKNOWN, waited, "{case}");
+            // The server forgets who waited, and their limits.
+            let mut turn = directory.shared.turn(space.id).await.unwrap();
+            turn.slot.wake(&directory.shared, space.id)?;
+            let store = turn.slot.live.as_ref().unwrap().core.store();
+            assert!(store.cause_limits(&began.0)?.is_none(), "{case}");
+            assert!(space.waiting(&turn)?.is_empty(), "{case}");
+            drop(turn);
+            let started = vec![peer.session.principal; usize::from(starts)];
+            assert_eq!(space.agents(&directory.shared).await?, started, "{case}");
+        }
+        Ok(())
+    }
+
+    /// What makes a request.
+    #[derive(Clone, Copy, Debug)]
+    enum Asks {
+        Handler,
+        /// A handler on a branch, which the creator merges.
+        Branch,
+        /// The session merges a branch, on which the creator ran a handler.
+        Merge,
+        View,
+    }
+
+    /// The answer to a request starts the agent's call that has become due since
+    /// the request was made.
+    #[tokio::test]
+    async fn a_request_keeps_the_limits_of_the_session_that_made_it() -> HostResult<()> {
+        let code = r#"
+import {pattern,handler,fetch,agent,generateText,UI,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>; posted?:boolean}
+const add=handler<void,State>((_,s)=>{s.tasks.push({text:"fig"});});
+const post=handler<void,State>((_,s)=>{
+ s.posted=true; fetch({method:"POST",url:"/save",body:"fig",sink:"save"});
+});
+export const Tasks=pattern((s:PatternState<State>)=>({
+ add:add(s),post:post(s),
+ run:agent<string>(s.tasks.length>1?{prompt:"Sort the tasks"}:undefined).pending,
+ [UI]:<p>{generateText({prompt:"Name a fruit"}).result}</p>
+}));"#;
+        use AuthorityCase::{DelegateWriter, Device, Direct, Within};
+        let here = Within(SigningKey::from_seed(&[3; 32]).did().digest());
+        // Whose limits the server records, if it records any.
+        const NONE: Option<bool> = None;
+        const SESSION: Option<bool> = Some(true);
+        const UNKNOWN: Option<bool> = Some(false);
+        // The sessions belong to the creator, or to another person.
+        for (asks, limits, person, ends, recorded, agents) in [
+            (Asks::Handler, here, 2, false, SESSION, 1),
+            (Asks::Handler, here, 2, true, SESSION, 1),
+            (Asks::Handler, Device, 2, true, NONE, 1),
+            (Asks::Handler, DelegateWriter, 2, true, SESSION, 1),
+            // The merge makes the request, and the session has no part in that.
+            (Asks::Branch, DelegateWriter, 2, false, UNKNOWN, 0),
+            (Asks::Branch, Device, 2, false, NONE, 1),
+            (Asks::Merge, here, 2, false, SESSION, 1),
+            (Asks::Merge, here, 2, true, SESSION, 1),
+            (Asks::Merge, Device, 2, true, NONE, 1),
+            // The agent works for who wrote the event, and not for who merges.
+            (Asks::Merge, here, 5, false, UNKNOWN, 0),
+            (Asks::Merge, Direct, 5, false, NONE, 1),
+            (Asks::View, here, 2, false, SESSION, 1),
+            (Asks::View, here, 2, true, SESSION, 1),
+            (Asks::View, Device, 2, true, NONE, 1),
+            // The request of a view is sent in the name of the creator here.
+            (Asks::View, here, 5, true, NONE, 1),
+        ] {
+            let case = format!("{asks:?}, {limits:?} of {person}, ends: {ends}");
+            let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+            let (_lease, creator, _out) = connect(&host);
+            let (lease, peer, mut output) = connect_as(&host, limits, person);
+            let dir = tempfile::tempdir()?;
+            let directory = open_watched(dir.path())?;
+            let shared = &directory.shared;
+            let space = RuleSpace::install(&directory, &creator, code, |_| {}).await?;
+            space.open_to_all(dir.path())?;
+            let mut turn = shared.turn(space.id).await.unwrap();
+            turn.slot.wake(shared, space.id)?;
+            let asked = Arc::new(Mutex::new(vec![]));
+            let services = [(7, "model"), (8, "save"), (9, "harness")];
+            space.connect_services(shared, &mut turn, &creator, &services, &asked)?;
+            space.submit(shared, &mut turn, 1, &creator, "add")?;
+            let service = match asks {
+                Asks::Handler => {
+                    space.submit(shared, &mut turn, 2, &peer, "post")?;
+                    8
+                }
+                Asks::Branch => {
+                    let people = [&creator, &peer, &creator];
+                    space.submit_through_branch(shared, &mut turn, (2, "post"), people)?;
+                    8
+                }
+                Asks::Merge => {
+                    space.edit(shared, &mut turn, |store| {
+                        let merger = Subject::Principal(peer.session.principal);
+                        Ok(store.set_member(merger, Some(Role::Owner))?)
+                    })?;
+                    let people = [&creator, &creator, &peer];
+                    space.submit_through_branch(shared, &mut turn, (2, "post"), people)?;
+                    8
+                }
+                Asks::View => {
+                    let mut views = space.plan.views.iter();
+                    let (view, _) = views.find(|(_, view)| view.template.is_some()).unwrap();
+                    let (instance, view) = (space.instance, view.0);
+                    subscribe_preview(shared, &mut turn, &peer, &mut output, instance, view, 1)?;
+                    7
+                }
+            };
+            let expected = recorded.map(|known| match known {
+                true => PrincipalId(peer.verified.limits().unwrap().name),
+                false => NOBODY,
+            });
+            assert_eq!(space.waiting(&turn)?, Vec::from_iter(expected), "{case}");
+            space.copies(shared, &mut turn, space.relation("text"), 0..1, true)?;
+            if ends {
+                drop(lease);
+            }
+            shared.deliver(turn);
+            rules_have_run(shared).await?;
+            assert_eq!(*asked.lock().unwrap(), [service], "{case}");
+            assert_eq!(space.sent_as(dir.path())?[1], agents, "{case}");
+            let started = vec![creator.session.principal; agents];
+            assert_eq!(space.agents(shared).await?, started, "{case}");
+        }
+        Ok(())
+    }
+
+    /// Several people can wait for one answer, and one person in several sessions.
+    #[tokio::test]
+    async fn an_answer_works_for_the_first_who_may_write() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, creator, _out) = connect(&host);
+        let (_open, delegate, _out) = connect_as(&host, AuthorityCase::DelegateWriter, 2);
+        let (_other, elsewhere, _out) = connect_as(&host, AuthorityCase::Within([9; 32]), 2);
+        let dir = tempfile::tempdir()?;
+        let directory = open_watched(dir.path())?;
+        let shared = &directory.shared;
+        let space = RuleSpace::install(&directory, &creator, BOARD, |_| {}).await?;
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        let live = turn.slot.live.as_ref().unwrap();
+        let person = creator.session.principal;
+        let [delegate, elsewhere] = [&delegate, &elsewhere].map(|peer| {
+            let writer = RuleWriter::new(person, Some(peer));
+            let cause = (writer.began(), writer.limits.as_deref());
+            super::super::restore::record_causes(live.core.store(), &[[7; 32]].into(), cause)
+                .map(|()| cause.0)
+        });
+        let (delegate, elsewhere) = (delegate?, elsewhere?);
+        let stranger = PrincipalId([8; 32]);
+        for (causes, expected) in [
+            (vec![], None),
+            (vec![NOBODY], None),
+            (vec![NOBODY, delegate, stranger], Some(delegate)),
+            (vec![elsewhere, stranger, delegate], Some(delegate)),
+            (vec![NOBODY, stranger, elsewhere], Some(stranger)),
+            // The person also asked in a session without limits.
+            (vec![delegate, person], Some(person)),
+            (vec![elsewhere, person, delegate], Some(person)),
+        ] {
+            let found = live.answered(&causes)?;
+            let found = found.map(|(person, peer)| RuleWriter::new(person, peer.as_deref()));
+            assert_eq!(found.map(|writer| writer.began()), expected, "{causes:?}");
         }
         Ok(())
     }
@@ -19066,8 +20214,11 @@ export const Page=pattern((s:PatternState<State>)=>({
         let limits = delegate.verified.limits().unwrap().clone();
         assert_eq!(writer.began(), PrincipalId(limits.name));
         drop(lease);
+        let dir = tempfile::tempdir()?;
+        let directory = open_watched(dir.path())?;
+        let shared = &*directory.shared;
         let kept = SessionLimits::read(limits.name, limits.bytes.clone()).unwrap();
-        let later = Peer::limited(&kept)?;
+        let later = Peer::limited(&kept, Some(shared))?;
         assert!(later.active() && later.detached && later.session.acts_for);
         assert_eq!(later.session.principal, actor);
         assert!(RuleWriter::new(actor, Some(&later)) == writer);
@@ -19082,12 +20233,20 @@ export const Page=pattern((s:PatternState<State>)=>({
         assert!(person.verified.admits_label(&own));
         assert!(!later.verified.admits_label(&own));
 
-        let dir = tempfile::tempdir()?;
-        let catalog = &open_watched(dir.path())?.shared.catalog;
+        let catalog = &shared.catalog;
         catalog.queue_rules([2; 32], (0, 1), &writer, &[[3; 32]].into())?;
-        let waiting = catalog.pending_rules(None)?.pop().unwrap().writer;
-        assert!(waiting == writer);
-        assert!(waiting.limits.unwrap().bytes == limits.bytes);
+        let waiting =
+            || -> HostResult<RuleWriter> { Ok(catalog.pending_rules(None)?.pop().unwrap().writer) };
+        assert!(waiting()? == writer);
+        assert!(waiting()?.limits.unwrap().bytes == limits.bytes);
+        // An earlier server stores another writer, and leaves the limits. They
+        // are not those of the new writer, whoever that is.
+        let (_other, public, _replies) = connect_as(&host, AuthorityCase::DelegateToPublic, 5);
+        let writer = RuleWriter::new(public.session.principal, Some(&public));
+        let db = rusqlite::Connection::open(dir.path().join("catalog.sqlite"))?;
+        let bytes = rmp_serde::to_vec(&writer)?;
+        db.execute("UPDATE rule_queue SET writer=?", [bytes])?;
+        assert!(waiting()? == writer && waiting()?.limits.is_none());
 
         // An earlier server stored the number of the session.
         let session = Some(delegate.id);
@@ -19098,6 +20257,97 @@ export const Page=pattern((s:PatternState<State>)=>({
         later[0] += 1;
         assert!(SessionLimits::read(limits.name, later).is_none());
         assert_eq!(RuleWriter::ended(actor).began(), NOBODY);
+        Ok(())
+    }
+
+    /// The link of a person's own device ends by itself after a time, and what it
+    /// began goes on. A delegate's work ends with the delegation (IDENT-20).
+    #[tokio::test]
+    async fn work_ends_with_the_delegation_and_not_with_the_link_of_a_device() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let dir = tempfile::tempdir()?;
+        let directory = open_watched(dir.path())?;
+        let now = crate::lifecycle::now();
+        let later = now + 365 * 86_400_000;
+        let (_lease, device, _output) = connect_as(&host, AuthorityCase::Device, 2);
+        assert!(device.verified.live(later).is_err());
+        assert!(device.verified.limits().is_none());
+        for (case, goes_on) in [
+            (AuthorityCase::DeviceWithin([3; 32]), true),
+            (AuthorityCase::DelegateWriter, false),
+        ] {
+            let (_lease, peer, _output) = connect_as(&host, case, 2);
+            assert!(peer.verified.live(later).is_err());
+            let kept = Peer::limited(peer.verified.limits().unwrap(), Some(&directory.shared))?;
+            assert!(kept.verified.live(now).is_ok(), "{case:?}");
+            assert_eq!(kept.verified.live(later).is_ok(), goes_on, "{case:?}");
+            assert!(!kept.verified.undecided(later), "{case:?}");
+        }
+        Ok(())
+    }
+
+    /// The server stops after an answer or during a failed commit, and leaves a
+    /// record of who waited. It goes when the space opens. The record of a request
+    /// that still waits for its answer stays.
+    #[tokio::test]
+    async fn opening_a_space_forgets_who_waited_for_an_answer() -> HostResult<()> {
+        let code = r#"
+import {pattern,handler,fetch,type PatternState} from "@commonfabric/pattern-language";
+interface State {n?:number}
+const ask=handler<void,State>((_,s)=>{s.n=1;fetch({method:"POST",url:"/ask",body:"ask",sink:"save"});});
+export const Work=pattern((s:PatternState<State>)=>({ask:ask(s),n:s.n}));"#;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, person, _output) = connect(&host);
+        let (_open, delegate, _replies) = connect_writer(&host, AuthorityCase::DelegateWriter);
+        let (_other, elsewhere, _replies) = connect_writer(&host, AuthorityCase::Within([9; 32]));
+        let dir = tempfile::tempdir()?;
+        let directory = open_watched(dir.path())?;
+        let space = RuleSpace::install(&directory, &person, code, |_| {}).await?;
+        let asked = Arc::new(Mutex::new(vec![]));
+        let mut turn = directory.shared.turn(space.id).await.unwrap();
+        turn.slot.wake(&directory.shared, space.id)?;
+        space.connect_sinks(
+            &directory.shared,
+            &mut turn,
+            &person,
+            &[(8, "save")],
+            &asked,
+        )?;
+        space.submit(&directory.shared, &mut turn, 1, &delegate, "ask")?;
+        let writer = |peer: &Arc<Peer>| RuleWriter::new(peer.session.principal, Some(peer));
+        let [waits, unused] = [&delegate, &elsewhere].map(writer);
+        let people = [&waits, &unused].map(RuleWriter::began);
+        let leave = |live: &Live| {
+            let left = (unused.began(), unused.limits.as_deref());
+            super::super::restore::record_causes(live.core.store(), &[[7; 32]].into(), left)
+        };
+        let services = turn.slot.live.as_ref().unwrap().application.effects.clone();
+        leave(turn.slot.live.as_ref().unwrap())?;
+        assert_eq!(space.waiting(&turn)?, people);
+        // As when the space opens, but nothing can answer the request meanwhile.
+        turn.slot.update(|mut live| {
+            use crate::connectors::OutboxDispatcher;
+            let store = live.core.into_store()?;
+            let dispatcher = OutboxDispatcher::reopen(store, services.specs().clone())?;
+            super::super::restore::forget_unused_causes(dispatcher.outbox())?;
+            let policy = &directory.shared.policy;
+            live.core = SpaceInstance::open(dispatcher.into_store(), policy.sender_role)?;
+            policy.configure(&mut live.core);
+            Ok(live)
+        })?;
+        assert_eq!(space.waiting(&turn)?, people[..1]);
+        let store = turn.slot.live.as_ref().unwrap().core.store();
+        assert!(store.cause_limits(&people[0].0)?.is_some());
+        assert!(store.cause_limits(&people[1].0)?.is_none());
+
+        leave(turn.slot.live.as_ref().unwrap())?;
+        drop(turn);
+        directory.shutdown().await;
+        drop(directory);
+        let directory = open_with_services(dir.path(), services)?;
+        let mut turn = directory.shared.turn(space.id).await.unwrap();
+        turn.slot.wake(&directory.shared, space.id)?;
+        assert!(!space.waiting(&turn)?.contains(&people[1]));
         Ok(())
     }
 
@@ -20874,11 +22124,28 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             assert!(super::super::restore::deferred_scan(&path, ingress)?.is_none());
             let live = turn.slot.live.as_ref().unwrap();
             let before = live.core.store().read(|s| s.scan_relation(markers))?;
-            assert_eq!(before.len(), 1, "Only the seed should have fired");
+            let ended = matches!((case, call), (LocalRetry::Revoke, Call::Agent));
+            if ended {
+                // The call of a person without access reads as an error.
+                let held = before.iter().find(|row| row.id == key[36..]).unwrap();
+                let error = [(0, Value::text(&"role".into())), (1, Value::Bool(false))];
+                assert_eq!(held.fields[&11], Value::Record(error.into()));
+                assert_eq!(
+                    held.fields[&7],
+                    Value::Bytes(first.session.principal.0.to_vec())
+                );
+            }
+            let sent = 1 + usize::from(ended);
+            assert_eq!(before.len(), sent, "Only the seed should have fired");
             submit(&mut turn, 3, &second, "y")?;
-            if matches!((case, call), (LocalRetry::ExhaustFuel, Call::Once)) {
-                // The other member's commit finds the held event and its own.
-                // One of the two waits for the next interval.
+            let both = matches!((case, call), (LocalRetry::ExhaustFuel, Call::Once));
+            if ended || both {
+                // The other member's commit finds its own event, and the held one
+                // if that runs as the creator. The refusal or the first of the
+                // two events has used the allowance of this interval.
+                let live = turn.slot.live.as_ref().unwrap();
+                let rows = live.core.store().read(|s| s.scan_relation(markers))?;
+                assert_eq!(rows.len(), 2);
                 turn.slot.update(|mut live| {
                     live.application.issue_time = Some(at + 2_000);
                     let held = live.application.issue_deadlines.keys().copied();
@@ -20889,6 +22156,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                     }
                     Ok(live)
                 })?;
+            }
+            if both {
                 let live = turn.slot.live.as_ref().unwrap();
                 let rows = live.core.store().read(|s| s.scan_relation(markers))?;
                 assert_eq!(rows.len(), 3);
@@ -20899,8 +22168,11 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             }
             let live = turn.slot.live.as_ref().unwrap();
             let rows = live.core.store().read(|s| s.scan_relation(markers))?;
-            assert_eq!(rows.len(), 2);
-            let new = rows.iter().find(|row| row.id != before[0].id).unwrap();
+            assert_eq!(rows.len(), sent + 1);
+            let new = rows
+                .iter()
+                .find(|row| before.iter().all(|old| old.id != row.id));
+            let new = new.unwrap();
             if matches!((case, call), (LocalRetry::Revoke, Call::Once)) {
                 // The second writer's commit finds both events. One of them
                 // uses up what the rule may send in this interval.
@@ -20937,6 +22209,11 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             assert_ne!(new.id, key[36..]);
             let runner = runs_as(second.session.principal);
             assert_eq!(new.fields[&7], Value::Bytes(runner.0.to_vec()));
+            if ended {
+                let pins = "SELECT 1 FROM issue_writers WHERE target=?";
+                assert!(!db.prepare(pins)?.exists([key])?);
+                return Ok(());
+            }
             let writer: Vec<u8> = db.query_row(
                 "SELECT writer FROM issue_writers JOIN issue_sources USING(target) WHERE target=?",
                 [key],
@@ -21210,9 +22487,13 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     pub(in crate::directory) enum AuthorityCase {
         Direct,
+        /// A device of the person, as a browser is.
+        Device,
+        /// The same, for one space.
+        DeviceWithin(SpaceId),
         Agent,
         ReadsFor(u8, SpaceId),
         Delegate,
@@ -21240,7 +22521,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         FailedRank,
     }
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     pub(in crate::directory) enum EngineCase {
         Publish,
         Panic,
@@ -22278,6 +23559,15 @@ export const Work=pattern((s:PatternState<State>)=>{
                     Stage::Input(key, target, incoming, stamp),
                 )?;
             }
+            if deferred {
+                // The refusal waits for the next interval, as the event did. No
+                // task of the server has run yet.
+                let mut turn = reopened.shared.available(consumer).ok().unwrap();
+                turn.slot.wake(&reopened.shared, consumer)?;
+                let live = turn.slot.live.as_mut().unwrap();
+                live.application.issue_time = Some(4_000_000_000_000);
+                live.application.after_rule_read = Some(Box::new(|| ()));
+            }
             reopened.shared.tasks.close();
             reopened.shared.tasks.wait().await;
             let pending = reopened.shared.catalog.pending_rules(None)?;
@@ -22290,21 +23580,27 @@ export const Work=pattern((s:PatternState<State>)=>{
             let turn = reopened.shared.turn(consumer).await.unwrap();
             let live = turn.slot.live.as_ref().expect("startup scheduled consumer");
             if deferred {
-                let event = live
-                    .core
-                    .store()
-                    .read(|s| {
-                        let head = s.image_positions()?;
-                        commonfabric_core_store::log::read_batch(s, head.generation, head.batch)
-                    })?
-                    .unwrap()
-                    .events
-                    .remove(0);
-                assert_eq!(event.principal, first.0);
-                assert!(matches!(
-                    event.outcome,
-                    commonfabric_core_store::log::EventOutcome::Refused(_)
-                ));
+                let rule = plan.rules.keys().next().unwrap().0;
+                let markers = RelationKey {
+                    lineage,
+                    relation: commonfabric_core_ir::plan::RelationId(rule),
+                };
+                let rows = live.core.store().read(|s| s.scan_relation(markers))?;
+                assert_eq!(rows.len(), 2);
+                // The server has no agent for the run that started. The other one
+                // was refused in the next interval, because the person may only
+                // read by then.
+                // A run starts after its rule has read the rows, and nothing read
+                // them for this one.
+                let next = Value::Int(4_000_000_000_000);
+                for (reason, refused) in [("policy", false), ("role", true)] {
+                    let row = rows.iter().find(|row| (row.fields[&6] == next) == refused);
+                    let row = row.unwrap();
+                    let error = [(0, Value::text(&reason.into())), (1, Value::Bool(false))];
+                    assert_eq!(row.fields[&7], Value::Bytes(first.0.to_vec()));
+                    assert_eq!(row.fields[&11], Value::Record(error.into()));
+                }
+                assert!(live.application.after_rule_read.is_some());
             } else {
                 assert_eq!(
                     live.core.store().read(|s| s.scan_relation(key))?[0].fields[&stamp],

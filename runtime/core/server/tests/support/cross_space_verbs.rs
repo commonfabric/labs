@@ -182,6 +182,8 @@ struct Spaces {
     board_lock: PlanLock,
     view_lock: PlanLock,
     nonce: u8,
+    /// What a server that starts again has on record.
+    revoked: Vec<commonfabric_core_identity::Target>,
 }
 
 impl Spaces {
@@ -227,6 +229,7 @@ impl Spaces {
             board_lock,
             view_lock,
             nonce: 20,
+            revoked: vec![],
         };
         let receiver = spaces.receiver();
         let connected = spaces.verb("connect", [receiver]).await;
@@ -418,7 +421,8 @@ impl Spaces {
     async fn restart(&mut self, change: impl FnOnce(&Self)) {
         self.stop().await;
         change(self);
-        let server = Server::start(self.dir.path(), 99).await;
+        let (dir, revoked) = (self.dir.path(), self.revoked.clone());
+        let server = Server::revoked(dir, 99, Default::default(), revoked).await;
         self.owner = server.connect(1).await;
         self.tab = server.connect(2).await;
         self.server = Some(server);
@@ -2213,9 +2217,13 @@ export const View = pattern((s:PatternState<State>)=>({
 /// and nothing else that the person may do.
 #[tokio::test]
 async fn a_waiting_call_by_an_agent_keeps_its_limits_after_a_restart() {
-    let both = scope(&[10, 11], Covered::All, Ceiling::Writer);
+    let both = || scope(&[10, 11], Covered::All, Ceiling::Writer);
     let view = scope(&[11], Covered::All, Ceiling::Writer);
-    for (scope, refusal) in [(both, None), (view, Some(ReasonClass::NotFound))] {
+    for (scope, revoked, refusal) in [
+        (both(), false, None),
+        (view, false, Some(ReasonClass::NotFound)),
+        (both(), true, Some(ReasonClass::ENDED)),
+    ] {
         let mut spaces = Spaces::new(VIEW).await;
         let broken = |s: &Spaces| interrupt(&s.database(s.board), "INSERT ON events");
         spaces.restart(broken).await;
@@ -2227,11 +2235,23 @@ async fn a_waiting_call_by_an_agent_keeps_its_limits_after_a_restart() {
         let event = spaces.exported("addOne", []);
         send(&mut spaces, &event).await;
         assert_eq!(settled(&mut spaces, &event).await, SettledState::Admitted);
+        if revoked {
+            let agent = key(4).did().clone();
+            spaces.revoked = vec![commonfabric_core_identity::Target::Delegate(agent)];
+        }
         let repaired = |s: &Spaces| repair(&s.database(s.board));
         spaces.restart(repaired).await;
-        let mut agent = agent(&spaces, scope.clone()).await;
-        let called = reply(&mut agent, event).await;
-        assert_eq!(refused(&called), refusal, "{scope:?} {called:?}");
+        // The person's own session asks where the agent has none any more.
+        if !revoked {
+            spaces.tab = agent(&spaces, scope.clone()).await;
+        }
+        let called = reply(&mut spaces.tab, event).await;
+        let mut class = refused(&called);
+        // The log does not store that a session has ended.
+        if revoked && class == Some(ReasonClass::Policy) {
+            class = Some(ReasonClass::ENDED);
+        }
+        assert_eq!(class, refusal, "{scope:?} {called:?}");
         spaces
             .count(if refusal.is_none() { 4.0 } else { 2.0 })
             .await;

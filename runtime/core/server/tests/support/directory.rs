@@ -50,6 +50,10 @@ impl Server {
         Self::start_with(dir, server, SessionConfig::default()).await
     }
     async fn start_with(dir: &Path, server: u8, config: SessionConfig) -> Self {
+        Self::revoked(dir, server, config, vec![]).await
+    }
+    /// As the others, where `revoked` is on record from the start.
+    async fn revoked(dir: &Path, server: u8, config: SessionConfig, revoked: Vec<Target>) -> Self {
         Self::configured(
             dir,
             server,
@@ -58,7 +62,7 @@ impl Server {
                     represents_ms: 120000,
                     reads_for_ms: 120_000,
                     acts_for_ms: 60000,
-                    revocations: Arc::new(Records::default()),
+                    revocations: Arc::new(Records(revoked.into())),
                 }),
                 ..config
             },

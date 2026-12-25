@@ -187,7 +187,7 @@ struct Call {
     principal: [u8; 32],
     /// The identifier of the session's key, which the called handler can read.
     session_key: String,
-    /// Whether the session's grant limits what the call can do.
+    /// Whether the session had limits, which are stored beside the call.
     limited: bool,
     /// Who signed for the person, as the commits of the call record it.
     provenance: Option<Provenance>,
@@ -260,6 +260,13 @@ impl Delivery {
         open.or_else(|| self.kept.clone())
     }
 
+    /// The session whose access the call has, if that is not all access of its
+    /// person: `maker`, if it has limits or can also read as somebody else.
+    fn session<'a>(&self, maker: Option<&'a Arc<Peer>>) -> Option<&'a Peer> {
+        let maker = maker.map(|peer| &**peer);
+        maker.filter(|peer| self.call.limited || peer.verified.has_read_grant())
+    }
+
     /// Whose authority a rule in a third space has if it reads what the call
     /// changed. The session that made the call loads what the rule reads, and
     /// its grant limits the rule too.
@@ -312,6 +319,9 @@ pub(in crate::directory) enum Delivered {
     Answered(Answer),
     /// The caller's rate or the space's queue admits no event now.
     Full,
+    /// Nobody can say now whether the delegation of the session that made the
+    /// call was revoked.
+    Undecided,
     /// The verb reads a space that another request holds.
     Needs(SpaceId),
 }
@@ -1040,9 +1050,7 @@ impl Live {
             generation: self.generation,
             principal: queued.principal,
             session_key: did(&peer.session.session_signing_key),
-            limited: peer.session.acts_for
-                || !peer.verified.unrestricted()
-                || peer.verified.has_read_grant(),
+            limited: peer.verified.limits().is_some(),
             provenance: peer.provenance(),
             delegate: peer.creator_delegate(),
             caller: target.instance,
@@ -1136,7 +1144,9 @@ impl Live {
             Some((name, bytes)) => SessionLimits::read(name, bytes),
             None => None,
         };
-        let kept = kept.map(|limits| Peer::limited(&limits)).transpose()?;
+        let host = self.application.directory.upgrade();
+        let kept = kept.map(|limits| Peer::limited(&limits, host.as_deref()));
+        let kept = kept.transpose()?;
         Ok(Some(Delivery {
             sequence: pending.sequence,
             kept,
@@ -1177,9 +1187,12 @@ impl Live {
 
     /// Whether the person who made a call may see the called instance.
     fn shows(&self, delivery: &Delivery, id: Id) -> HostResult<bool> {
+        let maker = delivery.maker();
+        if let Some(peer) = delivery.session(maker.as_ref()) {
+            return Ok(self.readable_instance(peer, id, None).is_some());
+        }
         if delivery.call.limited {
-            let maker = delivery.maker();
-            return Ok(maker.is_some_and(|peer| self.readable_instance(&peer, id, None).is_some()));
+            return Ok(false);
         }
         let actor = delivery.principal();
         Ok(self.core.role(actor).is_some() && self.reads_instance(id, actor)?)
@@ -1265,10 +1278,19 @@ impl Live {
         let handler = receiver.export.handler;
         let required = verb_role(provider.plan.executable(), handler);
         let maker = delivery.maker();
-        let session = maker.as_deref().filter(|_| call.limited);
+        let session = delivery.session(maker.as_ref());
         // An earlier server did not store the limits.
         if call.limited && session.is_none() {
             return Ok((self, Delivered::refused(ReasonClass::Unavailable)));
+        }
+        if let Some(peer) = session {
+            if peer.verified.undecided(now()) {
+                return Ok((self, Delivered::Undecided));
+            }
+            // The delegation has ended (IDENT-20).
+            if !peer.active() {
+                return Ok((self, Delivered::refused(ReasonClass::ENDED)));
+            }
         }
         let role = match session {
             Some(peer) => peer.access(&self),
@@ -1466,6 +1488,9 @@ impl Live {
             issues |= self.stage_issues(&queued, person, *target, plan, &mut overlay)?;
         }
         issues |= self.stage_created_issues(&queued, person, &effects, &mut overlay)?;
+        if !requests.is_empty() {
+            RuleWriter::new(actor, person.1).awaits(self.core.store(), &queued)?;
+        }
         let report;
         (self, report, _) = self.commit_alone(
             Some(&installed.plan),

@@ -22,7 +22,7 @@ impl Store {
                 'queued_issues','issue_cause','consume_queued_issue',
                 'issue_sources','issue_source','consume_issue_source',
                 'request_causes','scan_limits','finish_limited_scan',
-                'cause_limits'))=19
+                'cause_limits','cause_person'))=20
         AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN
             ('remember_issue_scan','remember_deferred_issue_source','remember_issue_source',
              'issue_scans','consume_issue_writer'))
@@ -331,6 +331,7 @@ const ORIGINS: &str = "
       CREATE TABLE IF NOT EXISTS issue_sources(target BLOB PRIMARY KEY,source INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS issue_source ON issue_sources(source);
       CREATE TABLE IF NOT EXISTS request_causes(request BLOB, person BLOB, PRIMARY KEY(request, person));
+      CREATE INDEX IF NOT EXISTS cause_person ON request_causes(person);
       CREATE TABLE IF NOT EXISTS scan_limits(
         ingress INTEGER PRIMARY KEY, name BLOB NOT NULL, limits BLOB NOT NULL);
       CREATE TABLE IF NOT EXISTS cause_limits(name BLOB PRIMARY KEY, limits BLOB NOT NULL) WITHOUT ROWID;

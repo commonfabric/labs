@@ -19,7 +19,7 @@ use std::{
 };
 
 use commonfabric_core_abi::session::{
-    ClientKind, Closing, Control, Limits, Nonce, Open, RELEASE_SESSION, Refused,
+    ClientKind, Closing, Control, FIRST_DRAWING, Limits, Nonce, Open, RELEASE_SESSION, Refused,
 };
 
 use commonfabric_core_identity::{PublicKey, Revocation, SigningKey, verify_cose};
@@ -107,6 +107,7 @@ impl Requirements {
                     | "live-edits"
                     | "restore-gap"
                     | "mount-reuse"
+                    | FIRST_DRAWING
                     | "list-reason"
                     | RELEASE_SESSION
             )
@@ -160,8 +161,9 @@ impl Sessions {
     /// As [`Self::detached`], with the limits that a session had.
     pub(crate) fn limited(
         limits: &std::sync::Arc<chain::SessionLimits>,
+        policy: Option<&chain::Policy>,
     ) -> HostResult<(Self, chain::Verified, [u8; 32])> {
-        Self::of_server(|redaction| chain::limited(limits, redaction))
+        Self::of_server(|redaction| chain::limited(limits, policy, redaction))
     }
 
     fn of_server(
@@ -506,6 +508,7 @@ impl Deployment {
         let live_edits = supports("live-edits");
         let restore_gap = supports("restore-gap");
         let mount_reuse = supports("mount-reuse");
+        let first_drawing = supports(FIRST_DRAWING);
         let list_reason = supports("list-reason");
         let release_session = supports(RELEASE_SESSION);
         let mut requirements = Requirements {
@@ -605,6 +608,7 @@ impl Deployment {
             live_edits,
             restore_gap,
             mount_reuse,
+            first_drawing,
             list_reason,
             release_session,
             interaction,
@@ -799,6 +803,7 @@ impl Deployment {
             live_edits: false,
             restore_gap: false,
             mount_reuse: false,
+            first_drawing: false,
             list_reason: false,
             release_session: false,
             interaction,
@@ -827,6 +832,7 @@ pub(crate) struct Lease {
     pub live_edits: bool,
     pub restore_gap: bool,
     pub mount_reuse: bool,
+    pub first_drawing: bool,
     /// The page can show why a list has no rows.
     pub list_reason: bool,
     pub release_session: bool,

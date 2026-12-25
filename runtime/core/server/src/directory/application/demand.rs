@@ -58,7 +58,8 @@ pub(in crate::directory) struct Reader<'a> {
     pub peer: Option<&'a Peer>,
     pub consumer: Consumer,
     /// The person whose event began the chain in which a rule reads them, or the
-    /// name of the limits that their session had, with these limits.
+    /// name of the limits that their session had, with these limits. For a view,
+    /// the limits of the viewer's session if it has any.
     pub cause: Option<(PrincipalId, Option<&'a SessionLimits>)>,
 }
 
@@ -71,7 +72,10 @@ impl<'a> Reader<'a> {
                 session: u64::from_le_bytes(peer.id[..8].try_into()?),
                 id: sub.into(),
             },
-            cause: None,
+            cause: peer
+                .verified
+                .limits()
+                .map(|limits| (PrincipalId(limits.name), Some(&**limits))),
         })
     }
 
@@ -701,7 +705,12 @@ impl Live {
             }
             if !unanswered.is_empty() {
                 super::event::record_classes(&mut store, &effects.staged_labels)?;
-                crate::directory::restore::replace_causes(&store, &unanswered, reader.cause)?;
+                // The answer to a view's request works for its principal, whom the
+                // session of another viewer does not limit.
+                let viewed = !matches!(reader.consumer, Consumer::Rule(_));
+                let own = !viewed || reader.actor == call.installer;
+                let cause = reader.cause.filter(|_| own);
+                crate::directory::restore::replace_causes(&store, &unanswered, cause)?;
                 let mut outbox = outbox(store)?;
                 let check = OutboxCheck {
                     sinks: self.application.effects.specs(),
