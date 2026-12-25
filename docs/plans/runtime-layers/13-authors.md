@@ -90,8 +90,7 @@ An ordinary pattern needs only these declarations:
    role.** A write stores each clause that names the acting person and no role,
    with that person in it (LABEL-130). A clause that also names a role, such as
    "me or the baker", is evaluated at each read with the reader as the acting
-   person, so every member of the space reads the value unless the value brings
-   a label of its own.
+   person. A value that has to be private needs a label of its own there.
    - _The clause_ has to be stored with an atom for the role in that instance,
      which is looked up when somebody reads, like `Space(S)` of plan 2 (statement
      4 of the guide). A new baker then reads reviews from before, and a former
