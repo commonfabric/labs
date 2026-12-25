@@ -2820,11 +2820,15 @@ export const rules = test("rules", t => {{
             "lin.sees(app.errors, rows => rows.length === 1)",
         );
         let failure = report.tests[0].failure.as_ref().expect("a withheld error");
-        failure.detail.clone()
+        // The runner adds a line for the author when it refused an event.
+        failure.detail.lines().next().map(str::to_owned)
     });
     // Lin gets the list without the error, and does not learn whether the call
     // was refused (VIEW-79).
-    assert_eq!(withheld, ["a value is unavailable (error)"; 2]);
+    assert_eq!(
+        withheld,
+        [(); 2].map(|()| Some("a value is unavailable (error)".into()))
+    );
 }
 
 /// The server refuses it as well, because a rule's event has no creator.
