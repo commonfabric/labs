@@ -115,6 +115,11 @@ remove its row. A loop collects the rows to remove in an array and removes them
 afterwards, unless each step removes only the row it visits. Never reassign the
 collection field.
 
+A handler can take a list from its state by name, as in
+`({ flavor }, { rows }) => { rows.push({ flavor }); }`, or with
+`const { rows } = s`. After `const rows = s.rows`, the constant holds the rows
+that the list had then, and `push` on it is refused.
+
 ## Write a loop
 
 A handler or a function at module scope can use `for (const item of items)`,
@@ -504,7 +509,9 @@ The pattern cannot tell that this happened. An instance is never drawn inside
 itself, so two boards that show each other end in the same text.
 
 A page that shows or reads an instance can have up to 16 instances and
-sub-patterns inside each other. The place of a deeper one shows that text too.
+sub-patterns inside each other, in all spaces and on all servers together. The
+place of a deeper one shows that text too. A sub-pattern that only draws rows of
+its page does not count.
 The same limit applies to a value that one instance reads from another, which
 reads it from a third, and so on. Past the limit, the value is unavailable.
 
