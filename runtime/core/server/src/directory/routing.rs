@@ -11762,18 +11762,23 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
 
     #[test]
     fn a_page_with_many_editors_of_one_text_gets_each_change_in_one_message() -> HostResult<()> {
+        for count in [2, 10, 100, 1000] { measured(count)?; }
+        Ok(())
+    }
+
+    fn measured(editors: u32) -> HostResult<()> {
         let source = conditional_editor("<cf-code-editor $value={s.a}/>", "Private", true);
         with_editor_page(&source, |shared, turn, [(owner, inbox), _], page| {
             let root = crate::http::root_view(&page.plan.plan).unwrap().0;
             open_view(shared, turn, owner, inbox, page.instance, root, 1)?;
             // The first editor of the page shows another text.
             let mut editor = placed_editors(turn.id, &page, 1)[1].clone();
-            const EDITORS: u32 = 1000;
-            for mount in 0..EDITORS {
+            
+            for mount in 0..editors {
                 editor.at.as_mut().unwrap().mount = mount;
                 ask_editor(shared, turn, owner, inbox, &editor, Action::Snapshot)?;
             }
-            for id in [54, 55] {
+            for id in 54..74u8 {
                 let event = crate::protocol::EventMessage {
                     space: turn.id.to_vec(),
                     instance: page.instance.to_vec(),
@@ -11782,6 +11787,7 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
                     session_values: vec![],
                     ..setter_message(id, &format!("text {id}"))
                 };
+                let started = std::time::Instant::now();
                 shared.serve(
                     &mut turn.slot,
                     owner,
@@ -11791,8 +11797,11 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
                     Default::default(),
                     &mut false,
                 )?;
+                let elapsed = started.elapsed();
                 let packets = std::iter::from_fn(|| inbox.try_recv().ok());
-                let messages: Vec<_> = packets.filter_map(|p| Delivery::decode(&p.0)).collect();
+                let packets = packets.collect::<Vec<_>>();
+                eprintln!("MEASURE editors {editors} write {id}: {elapsed:?}, {} packets, bytes {:?}", packets.len(), packets.iter().map(|p| p.0.len()).collect::<Vec<_>>());
+                let messages: Vec<_> = packets.iter().filter_map(|p| Delivery::decode(&p.0)).collect();
                 let [message] = &messages[..] else {
                     panic!("{} messages", messages.len());
                 };
@@ -11800,7 +11809,7 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
                     .map(|d| d.editor.at.as_ref().unwrap().mount)
                     .collect();
                 mounts.sort_unstable();
-                assert!(mounts.into_iter().eq(0..EDITORS));
+                assert!(mounts.into_iter().eq(0..editors));
                 for delivery in message {
                     assert_eq!(delivery.update, message[0].update);
                 }
