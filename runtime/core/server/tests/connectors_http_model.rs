@@ -16,7 +16,7 @@ use commonfabric_core_exec::outbox::{
     State,
 };
 use commonfabric_core_ir::identity::SiteId;
-use commonfabric_core_kernel::{Atom, IntegrityAtom, Label, Recipient};
+use commonfabric_core_kernel::{Atom, IntegrityAtom, Label};
 use commonfabric_core_server::{
     auth::did,
     connectors::{

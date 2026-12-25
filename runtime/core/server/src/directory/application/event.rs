@@ -3261,7 +3261,13 @@ impl Execution<'_> {
             }
             Ok(invoked)
         };
-        let (execution, observation) = invoke(args, &mut labels)?;
+        let (mut execution, mut observation) = invoke(args, &mut labels)?;
+        // A request that cannot be made does not hold back the others.
+        while execution.is_err()
+            && let Some(argument) = batch.pop()
+        {
+            (execution, observation) = invoke(vec![argument], &mut labels)?;
+        }
         let (mut run, mut disposition) = match execution {
             Ok(run) => run,
             Err(d) => {
@@ -3277,7 +3283,7 @@ impl Execution<'_> {
         };
         for argument in batch {
             let (execution, _) = invoke(vec![argument], &mut labels)?;
-            // The row reads as pending until a later projection asks again.
+            // The page reads an error for a request that is left out.
             if let Ok((next, _)) = execution {
                 run.changes.extend(next.changes);
             }

@@ -17784,9 +17784,9 @@ export const People=pattern((s:PatternState<State>)=>{
         assert_eq!(calls.len(), 2);
         let creator = Value::Bytes(ada.session.principal.0.to_vec());
         assert!(calls.iter().all(|call| call.fields[&7] == creator));
-        // Neither call has a result or an error.
-        let done = Value::Record([(1, Value::Bool(false))].into());
-        assert!(calls.iter().all(|call| call.fields[&11] == done));
+        // Both have returned, and neither has an error.
+        let returned = Value::Record([(1, Value::Bool(false)), (2, Value::Bool(true))].into());
+        assert!(calls.iter().all(|call| call.fields[&11] == returned));
         Ok(())
     }
 

@@ -552,7 +552,7 @@ async fn delivery(readers: &[u8], stricter: &[u8]) {
     );
     let store = Store::open(installed::path(dir, 10)).unwrap();
     let id = commonfabric_core_client::fixed(id).unwrap();
-    let key = RelationKey {
+    let relation_key = RelationKey {
         lineage: REQUESTS.plan.header.lineage,
         relation: RelationId(
             REQUESTS.compiled.updated_lock.relations.active["entry#HarnessRequests.requests"],
@@ -561,11 +561,11 @@ async fn delivery(readers: &[u8], stricter: &[u8]) {
     let row = store
         .reader()
         .unwrap()
-        .read(|s| s.get(key, &id))
+        .read(|s| s.get(relation_key, &id))
         .unwrap()
         .unwrap();
     let labels = commonfabric_core_store::labels::LabelStore::open(&store).unwrap();
-    let columns = &REQUESTS.compiled.updated_lock.fields[&key.relation.0].active;
+    let columns = &REQUESTS.compiled.updated_lock.fields[&relation_key.relation.0].active;
     assert_eq!(row.fields[&columns["requester"]], principal_value(1));
     assert_eq!(row.fields[&columns["claimant"]], principal_value(successor));
     let Stored::Array(history) = &row.fields[&columns["claimants"]] else {

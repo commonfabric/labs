@@ -4,7 +4,7 @@
 use super::{BrowserPolicy, Execution, InstancePlan, Live, Peer, ProviderExpiry, Subscription};
 use crate::{
     HostResult,
-    connectors::{Counted, Rates, Registry, Service, Unsent, note_refusal},
+    connectors::{Counted, Rates, Registry, Service, UnsentRequests, note_refusal},
     directory::CreationPolicy,
     lifecycle::now,
     protocol::ReasonClass,
@@ -97,8 +97,8 @@ pub(in crate::directory) struct Activation {
     binding: Binding,
     limits: [Limit; 2],
     time: i64,
-    /// Whether one of the requests can pass in a later interval.
-    waits: Cell<bool>,
+    /// The responses whose requests can pass in a later interval.
+    waits: RefCell<BTreeSet<[u8; 32]>>,
 }
 
 /// Binds the compiler's linked effect, receiver and relation together.
@@ -236,7 +236,7 @@ impl Subscription {
                 binding,
                 limits,
                 time,
-                waits: Cell::new(false),
+                waits: Default::default(),
             });
         }
         (!calls.is_empty()).then_some(calls)
@@ -303,7 +303,7 @@ impl Activation {
                 &self.installed,
                 false,
             )
-            .ok_or(ReasonClass::Policy)?;
+            .ok_or_else(|| execution.application.unshown(ReasonClass::Policy))?;
         let (session, _) = viewer.policy.session(&viewer.session, 0, &viewer.labels)?;
         let bindings = Default::default();
         let authority = Default::default();
@@ -326,7 +326,10 @@ impl Activation {
                 Ok(result) => result,
                 // A request that alone needs more than all fuel never passes.
                 Err(Refusal::Limit) if *fuel == whole => return Err(ReasonClass::Invalid),
-                Err(refusal) => return Err(refusal.into()),
+                Err(refusal) => {
+                    let unread = execution.application.unread(&viewer.world, refusal.into());
+                    return Err(unread);
+                }
             };
             *fuel = fuel.saturating_sub(work.fuel_used);
             let [row] = result.rows.as_slice() else {
@@ -362,7 +365,7 @@ impl Activation {
                 (roles, reader.payer(core))
             }),
         );
-        self.waits.set(false);
+        self.waits.borrow_mut().clear();
         let mut arguments = vec![];
         let mut refused = ReasonClass::Policy;
         for asked in &self.asked {
@@ -392,6 +395,10 @@ impl Activation {
                 let payload = fields.get(&0).ok_or(ReasonClass::Invalid)?;
                 let mut request = native::Request::encode(payload, &mut viewer.labels)
                     .ok_or(ReasonClass::Invalid)?;
+                // The commit charges one unit for the row and one for each byte.
+                if request.bytes.len() as u64 >= whole {
+                    return Err(ReasonClass::Invalid);
+                }
                 request.label = record.label.clone();
                 requests
                     .key(self.id, &request, &mut viewer.labels)
@@ -403,16 +410,18 @@ impl Activation {
             };
             match accept() {
                 Ok(argument) => arguments.push(argument),
-                // Only a request over the rate, or over the fuel that the ones
-                // before it left, can pass later.
-                Err(ReasonClass::Budget) => self.waits.set(true),
+                // Only a request over the rate, over the fuel that the ones
+                // before it left, or with a source that is away can pass later.
+                Err(ReasonClass::Budget | ReasonClass::Unavailable) => {
+                    self.waits.borrow_mut().insert(asked.response);
+                }
                 Err(reason) => refused = reason,
             }
         }
-        match (arguments.is_empty(), self.waits.get()) {
+        match (arguments.is_empty(), self.waits.borrow().is_empty()) {
             (false, _) => Ok(arguments),
-            (true, true) => Err(ReasonClass::Budget),
-            (true, false) => Err(refused),
+            (true, false) => Err(ReasonClass::Budget),
+            (true, true) => Err(refused),
         }
     }
 
@@ -633,11 +642,11 @@ impl Live {
         let mut changed = false;
         // A later interval has a new rate, and what could not be read can be
         // there by then. No other refusal ends by itself.
-        let mut complete = !call.waits.get()
-            && !matches!(
-                prepared,
-                Err(ReasonClass::Budget | ReasonClass::Unavailable)
-            );
+        let all_wait = matches!(
+            prepared,
+            Err(ReasonClass::Budget | ReasonClass::Unavailable)
+        );
+        let mut waits = call.waits.take();
         if let Ok((overlay, requests, effects)) = prepared
             && overlay.commit_decision.applied()
             && overlay.upserts.is_empty()
@@ -675,7 +684,7 @@ impl Live {
                     continue;
                 }
                 unanswered.insert(row);
-                keys.push(key);
+                keys.push((key, row));
                 derived.demand(
                     Demand {
                         consumer: reader.consumer,
@@ -704,9 +713,9 @@ impl Live {
                         let rates = self.application.effects.rates();
                         rates.add(limit.what, asking.payer, interval, sent);
                     }
-                    complete &= !keys
-                        .iter()
-                        .any(|key| derived.refusal(key) == Some(&DerivedFailure::Budget));
+                    waits.extend(keys.iter().filter_map(|(key, row)| {
+                        (derived.refusal(key) == Some(&DerivedFailure::Budget)).then_some(*row)
+                    }));
                     store = Self::install_batch(
                         &mut self.engine,
                         &mut self.application,
@@ -722,28 +731,35 @@ impl Live {
         self.core = SpaceInstance::open(store, settings.sender_role)?;
         settings.configure(&mut self.core);
         // The page computes a request itself, and it cannot see that its rule
-        // did not make the same one.
-        let mut failed = false;
-        let settled = complete && reader.reads();
-        for asked in call.asked.iter().filter(|_| settled) {
-            let relation = call.site.relation;
+        // did not make the same one. If something was sent, the page is evaluated
+        // again and asks for what is left.
+        let mut failed = BTreeSet::new();
+        let settled = !all_wait && !changed && reader.reads();
+        let unsent = self.application.effects.unsent();
+        for asked in &call.asked {
+            let (relation, response) = (call.site.relation, asked.response);
             let mut reader = self.reader.borrow_mut();
-            let stored = reader.read(|s| s.get(relation, &asked.response))?;
-            let unsent = self.application.effects.unsent();
-            if stored.is_some() {
-                unsent.remove(&asked.response);
-            } else {
-                failed |= unsent.insert(asked.response);
+            if reader.read(|s| s.get(relation, &response))?.is_some() {
+                unsent.remove(&target.instance, &response);
+            } else if settled
+                && !waits.contains(&response)
+                && unsent.insert(target.instance, response)
+            {
+                failed.insert(response);
             }
         }
-        if failed {
+        if !failed.is_empty() {
             let name = &call.installed.plan.effects[&EffectId(call.id.0)].sink;
             let name = String::from_utf8_lossy(name.index_key());
             note_refusal(&name, "its rule could not make the request of a page");
         }
-        if changed || failed {
+        if changed || !failed.is_empty() {
             self.publish_response(target.instance)?;
         }
+        if !failed.is_empty() {
+            self = self.refresh_unsent(&failed)?;
+        }
+        let complete = !all_wait && waits.is_empty();
         let later = (!complete).then(|| {
             let rates = self.application.effects.rates();
             let time = time as u64;
@@ -805,7 +821,9 @@ pub(crate) struct Requests {
     /// Whether a request that can still be sent reads as pending and not as an
     /// error.
     waits: Cell<bool>,
-    unsent: Unsent,
+    /// The instance whose rules send the requests.
+    instance: [u8; 32],
+    unsent: UnsentRequests,
     rates: Rates,
 }
 
@@ -866,15 +884,16 @@ impl Requests {
             missing: Default::default(),
             waiting: Default::default(),
             waits: Cell::new(false),
+            instance: policy.instance,
             unsent: effects.unsent().clone(),
             rates: effects.rates().clone(),
         }
     }
 
-    /// Makes a request over the rate, or one that its rule did not make, read as
+    /// Makes a request over the rate, or one that its rule could not make, read as
     /// pending from now on. A rule waits for it (VIEW-69), and an event made
     /// from a passing error would be permanent.
-    pub(super) fn wait_over_rate(&self) {
+    pub(super) fn wait_for_requests(&self) {
         self.waits.set(true);
     }
 
@@ -967,7 +986,7 @@ impl Host for Requests {
             Err("Budget")
         };
         let response = *asked.response.as_bytes();
-        let sent = if self.waits.get() || !self.unsent.contains(&response) {
+        let sent = if self.waits.get() || !self.unsent.contains(&self.instance, &response) {
             Ok(())
         } else {
             Err("Unsent")

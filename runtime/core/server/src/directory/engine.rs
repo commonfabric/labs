@@ -1707,6 +1707,25 @@ impl Live {
         Ok(live)
     }
 
+    /// Evaluates the pages again that ask for one of the `responses`, whose
+    /// requests could not be made. No commit tells them.
+    pub(super) fn refresh_unsent(
+        self,
+        responses: &std::collections::BTreeSet<[u8; 32]>,
+    ) -> HostResult<Self> {
+        let Some(engine) = &self.engine else {
+            return Ok(self);
+        };
+        let core = engine.core.borrow();
+        let clients = engine.clients.iter();
+        let asking = clients
+            .filter(|(_, client)| core.asks_for(client.session.acting.id, responses))
+            .map(|(&id, _)| id)
+            .collect::<std::collections::BTreeSet<_>>();
+        drop(core);
+        self.refresh_sessions(|peer, _, _| asking.contains(&peer.id))
+    }
+
     /// The last second for which every subscription's release is current.
     pub(super) fn view_expiry(&self) -> super::application::ProviderExpiry {
         let mut expiry = super::application::ProviderExpiry::default();

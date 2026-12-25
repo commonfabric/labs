@@ -270,11 +270,11 @@ mod tests {
                 ..Label::default()
             })
             .unwrap();
-        let member = [Atom::SpaceReader {
+        let member = Atom::SpaceReader {
             space: [3; 32],
             principal: "ada".into(),
-        }];
-        let ada = person(&member, &[]);
+        };
+        let ada = person(&[member, user("ada")], &[]);
         let missing = Err(KernelFault::Exchange(ExchangeFailure::Unresolved));
         assert_eq!(labels.may_send(&ada, &post, Recipient::Service), missing);
         labels.install_exchange(vec![ModulePolicy {

@@ -3484,33 +3484,62 @@ async fn answers_for_a_viewer(count: usize) -> Vec<usize> {
     request_commits(dir.path(), &site)
 }
 
-/// A page computes a request that is larger than one commit may be, so its rule
-/// cannot store it (SIDE-202). The page reads an error, and not "pending" for
-/// good, and asks again when the text changes.
+/// Each control character of the long text takes six bytes in the request. The
+/// request has 1,020,000 bytes, which a page can compute and its rule cannot store.
+const LONG_REQUEST: &str = r#"import { type Default, generateText, handler, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+type State = { asks: Default<{ text: string }[], []> };
+const fill = handler<void, State>((_, s) => {
+  for (const text of ["one", "\u0001".repeat(170000), "two"]) s.asks.push({ text });
+});
+const shorten = handler<void, State>((_, s) => {
+  const long = s.asks.find(ask => ask.text.length > 10);
+  if (long !== undefined) long.text = "short";
+});
+export default pattern((s: PatternState<State>) => ({
+  fill: fill(s),
+  shorten: shorten(s),
+  [UI]: <div>
+    <button onClick={fill(s)}>Fill</button>
+    <button onClick={shorten(s)}>Shorten</button>
+    {s.asks.map(ask => {
+      const answer = generateText({ prompt: ask.text });
+      return <p>{answer.pending ? "waiting" : answer.error ?? answer.result}</p>;
+    })}
+  </div>,
+}));"#;
+
+/// The page reads an error, and not "pending" for good. It asks again when the
+/// text changes. The other rows get their answers.
 #[tokio::test]
-async fn a_request_that_its_rule_cannot_make_reads_as_an_error() {
+async fn a_request_that_its_rule_cannot_store_reads_as_an_error() {
+    exercise_long_request(LONG_REQUEST).await;
+}
+
+/// The queue sends the updates of a page with an editor.
+#[tokio::test]
+async fn a_page_with_an_editor_reads_the_error_of_an_unsent_request() {
+    let mut source = LONG_REQUEST.to_owned();
+    for (from, to) in [
+        ("import { ", "import { type Text, "),
+        (
+            "type State = { ",
+            r#"type State = { body: Default<Text, "abc">; "#,
+        ),
+        ("<div>", "<div><cf-code-editor $value={s.body}/>"),
+    ] {
+        assert_eq!(source.matches(from).count(), 1, "{from}");
+        source = source.replace(from, to);
+    }
+    exercise_long_request(&source).await;
+}
+
+async fn exercise_long_request(source: &str) {
     use commonfabric_core_abi::Core;
     use commonfabric_core_ir::plan::{HandlerId, PlanHash};
     use commonfabric_core_server::{launch, protocol::ServerMessage};
     use futures_util::SinkExt;
     use tokio_tungstenite::tungstenite::Message;
 
-    let source = r#"import { type Default, generateText, handler, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
-type State = { text: Default<string, "">; copies: Default<number, 0> };
-const grow = handler<void, State>((_, s) => { s.text = "0123456789".repeat(100000); s.copies = 10; });
-const shrink = handler<void, State>((_, s) => { s.text = "short"; s.copies = 1; });
-export default pattern((s: PatternState<State>) => {
-  const answer = generateText({ prompt: s.copies === 0 ? undefined : s.text.repeat(s.copies) });
-  return {
-    grow: grow(s),
-    shrink: shrink(s),
-    [UI]: <div>
-      <button onClick={grow(s)}>Grow</button>
-      <button onClick={shrink(s)}>Shrink</button>
-      <p>{answer.pending ? "waiting" : answer.error ?? answer.result ?? "idle"}</p>
-    </div>,
-  };
-});"#;
     let compiled = compile(source);
     let dir = tempfile::tempdir().unwrap();
     let DemandServer {
@@ -3530,28 +3559,31 @@ export default pattern((s: PatternState<State>) => {
     let lock = &compiled.updated_lock;
     let ui = lock.views.active[&format!("{}.[UI]", compiled.root)];
     let (mut browser, _) = socket::connect_view(addr, 7, hash, 1, false, ui).await;
-    for (click, name, shown) in [(1, "grow", "Unsent"), (2, "shrink", "<short>")] {
+    for (click, name, mut texts) in [
+        (1, "fill", vec!["<one>", "Unsent", "<two>"]),
+        (2, "shorten", vec!["<short>"]),
+    ] {
         let mut event = socket::browser_event(&browser, 7, hash, &[click; 32]);
         event.handler = HandlerId(lock.handlers.active[&format!("entry#{name}")]);
         event.arguments.clear();
         let event = Message::Binary(Core::encode_event(&event).unwrap().into());
         browser.send(event).await.unwrap();
-        loop {
+        while !texts.is_empty() {
             let update = tokio::time::timeout(LONGEST_WAIT, socket::receive(&mut browser));
             let update = update.await;
-            let update = update.unwrap_or_else(|_| panic!("The page never shows {shown:?}"));
+            let update = update.unwrap_or_else(|_| panic!("The page never shows {texts:?}"));
             let ServerMessage::Frame(frame) = update else {
                 panic!("Expected an update")
             };
-            if frame.deltas.iter().any(|d| has_text(&d.delta, shown)) {
-                break;
-            }
+            texts.retain(|text| !frame.deltas.iter().any(|d| has_text(&d.delta, text)));
         }
     }
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
     service.abort();
-    assert_eq!(*prompts.lock().unwrap(), ["short"]);
+    let mut prompts = prompts.lock().unwrap().clone();
+    prompts.sort();
+    assert_eq!(prompts, ["one", "short", "two"]);
 }
 
 /// Runs a verb from a connection that has ended its only subscription.
@@ -3935,7 +3967,7 @@ export default pattern((s:PatternState<State>)=>{{
     let view = first.updated_lock.views.active[&format!("{}.answer", first.root)];
 
     let server = serve_requests(dir.path(), &first, "model").await;
-    answer_prompt(&server, view, "public", "an open answer").await;
+    answer_prompt(&server, view, 1, "public", "an open answer").await;
     let (_reader, before) = read_answer(&server, view, 2).await;
     assert!(shows(&before, "an open answer"), "{before:?}");
     let address = server.ready.address;
@@ -3945,9 +3977,12 @@ export default pattern((s:PatternState<State>)=>{{
 
     let server = serve_requests(dir.path(), &second, "model").await;
     run_verb(server.ready.address, &second, "hide", 9).await;
-    answer_prompt(&server, view, "private", "a hidden answer").await;
+    answer_prompt(&server, view, 1, "private", "a hidden answer").await;
+    // For the other person the field has its default value, and the page asks
+    // with that one.
+    answer_prompt(&server, view, 2, "", "another answer").await;
     let (_reader, after) = read_answer(&server, view, 2).await;
-    assert!(shows(&after, "Denied"), "{after:?}");
+    assert!(shows(&after, "another answer"), "{after:?}");
     assert!(!shows(&after, "a hidden answer"), "{after:?}");
     server.ready.stop.send(()).unwrap();
     server.task.await.unwrap().unwrap();
@@ -4002,12 +4037,12 @@ fn shows(message: &commonfabric_core_server::protocol::ServerMessage, text: &str
 }
 
 /// Answers the next model request, which must have `prompt`, and waits until the
-/// owner sees the answer in `view`.
-async fn answer_prompt(server: &DemandServer, view: u32, prompt: &str, text: &str) {
+/// person who asks sees the answer in `view`.
+async fn answer_prompt(server: &DemandServer, view: u32, signer: u8, prompt: &str, text: &str) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
-    let (mut ws, message) = read_answer(server, view, 1).await;
+    let (mut ws, message) = read_answer(server, view, signer).await;
     let accepted = tokio::time::timeout(LIMIT, server.service.accept()).await;
     let Ok(Ok((mut stream, _))) = accepted else {
         let state = tokio::time::timeout(LIMIT, socket::receive(&mut ws)).await;

@@ -291,6 +291,7 @@ impl Fixture {
         let request = self.outbox.request(id).unwrap().unwrap();
         let mut event = self.event(time);
         event.ingress = self.outbox.response(id).unwrap().unwrap().ingress;
+        event.principal = request.principal.0;
         event.target = EventTarget {
             instance: INSTANCE,
             handler: self.site.receiver,

@@ -1841,13 +1841,6 @@ fn a_hidden_previous_field_witness_cannot_reveal_write_admission() {
     let mut plan = plan();
     let mut body = Body::new(&[OTHER, INT]);
     body.add(
-        Operation::Enqueue {
-            effect: EffectId(0),
-            request: v(1),
-        },
-        None,
-    );
-    body.add(
         Operation::RowSet {
             row: v(0),
             field: FIELD,
@@ -1872,7 +1865,7 @@ fn a_hidden_previous_field_witness_cannot_reveal_write_admission() {
         let run = fixture.run_in(&plan, write, inputs.clone(), 128, &world, false);
         if admitted {
             assert_eq!(*run.result.as_ref().unwrap().value, Value::Int(17));
-            assert_eq!(run.changes.len(), 2);
+            assert_eq!(run.changes.len(), 1);
         } else {
             let fault = run.result.as_ref().unwrap_err();
             assert!(matches!(fault.fault, RunFault::WriteRefused(_)));

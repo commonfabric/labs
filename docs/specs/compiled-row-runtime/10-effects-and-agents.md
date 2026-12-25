@@ -327,13 +327,14 @@ declares one.
   service the deployment does not have any more waits for that service until it
   expires. One without a reserved attempt is then canceled in the same way. A
   consumer reads a stored answer also when a new request could not be sent.
-  A page and the rule that sends its requests each compute the request. If
-  the rule makes no such request, for example because it is larger than one
-  commit may be, nothing is stored and the page reads an error. The error is
-  the same for every reason, since the rule can read rows that the reader of
-  the page may not read. Each new evaluation of the page asks again. A
-  request over the rate, or one whose rule could not read a source, stays
-  pending and is tried again in the next interval.
+  A page and the rule that sends its requests each compute the request. A
+  page can have more fuel than the rule, whose budget also pays one unit for
+  each byte of the request. If the rule cannot make the request, nothing is
+  stored and the page reads an error. The other requests of the page are
+  sent. Each new evaluation of the page asks again. A request over the rate,
+  or one whose rule could not read a source, stays pending and is tried again
+  in the next interval. A rule that reads a request that cannot be made
+  reads it as pending.
 - **EFFECT-75.** The result of `fetch` for a GET is a record with the `status`,
   `ok`, which is true for a status from 200 to 299, the body as `text`, and
   `headers`. A response of any status is a result. The results of `fetchText`
