@@ -6605,6 +6605,26 @@ fn an_event_arrow_says_what_it_cannot_do() {
             "without a default",
         ),
         (
+            "<cf-message-input oncf-send={(e={message:\"\"})=>send({round:s.round,text:e.message})}/>",
+            "without a default",
+        ),
+        (
+            "<cf-message-input oncf-send={({...e})=>send({round:s.round,text:e.message})}/>",
+            "name the event, or its fields",
+        ),
+        (
+            "<cf-message-input oncf-send={({[\"message\"]:text})=>send({round:s.round,text})}/>",
+            "name the field of the event",
+        ),
+        (
+            "<cf-message-input oncf-send={(e,more)=>send({round:s.round,text:e.message})}/>",
+            "take only the event",
+        ),
+        (
+            "<cf-message-input oncf-send={(e:{note:string})=>send({round:s.round,text:e.note})}/>",
+            "can use `e.message`",
+        ),
+        (
             "<form onSubmit={(e)=>send({round:s.round,text:\"\"})}/>",
             "`oncf-send` of a `<cf-message-input>`",
         ),
