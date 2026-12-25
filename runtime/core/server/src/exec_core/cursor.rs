@@ -64,6 +64,11 @@ impl Named {
         }
     }
 
+    /// Whether the event looks rows of `relation` up in an index.
+    pub(crate) fn seeks(&self, relation: RelationId) -> bool {
+        self.seeks.iter().any(|&(r, _)| r == relation)
+    }
+
     pub(crate) fn window_relations(&self) -> impl Iterator<Item = RelationId> + '_ {
         self.windows.keys().copied()
     }
