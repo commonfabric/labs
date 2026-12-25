@@ -502,12 +502,11 @@ export class DeviceIdentity {
       ...(core
         ? { clientKind: "engine" as const, core }
         : { clientKind: "row" as const }),
-      ...interactionFeatures([
-        ...understands,
-        "release-session",
-        // The browser core puts the unchanged parts of a page back itself.
-        ...(core ? ["mount-reuse" as const] : []),
-      ]),
+      ...interactionFeatures(
+        [...understands, "release-session"],
+        undefined,
+        core,
+      ),
       clientNonce: clientNonce.slice(),
       signingKey: this.#key.publicKey,
       signature: proof,

@@ -16,6 +16,7 @@ import {
 import { browserSupport } from "../../../client/src/boot/manifest.ts";
 import { RowDriver } from "../../../client/src/driver/mod.ts";
 import { SessionSockets } from "../../../client/src/host/session-sockets.ts";
+import { authenticateSocket } from "../../../client/src/host/transport.ts";
 import {
   decodeDelegation,
   decodeDetachedDelegation,
@@ -179,9 +180,17 @@ describe("DeviceIdentity", () => {
     expect((await DeviceIdentity.restore(port))?.did).toBe(current.did);
   });
 
-  it("names the reuse of unchanged parts only for a session with a browser core", async () => {
+  it("names the same features of the browser core as the client's own session", async () => {
     const root = new SigningKey();
     const time = BigInt(Date.now());
+    const challenge = {
+      kind: "challenge" as const,
+      nonce: new Uint8Array(16),
+      identity: server.did,
+      time,
+      offers: ["base"],
+      requires: [],
+    };
     const device = await DeviceIdentity.link(
       storage(),
       () => Promise.resolve(root),
@@ -189,22 +198,36 @@ describe("DeviceIdentity", () => {
       time + hour,
       () => Promise.resolve(),
     );
-    const understands = (core?: typeof browserSupport) =>
+    const shell = (core?: typeof browserSupport) =>
       device.open(
         new URL("https://example.org"),
         server.did,
-        {
-          kind: "challenge",
-          nonce: new Uint8Array(16),
-          identity: server.did,
-          time,
-          offers: ["base"],
-          requires: [],
-        },
+        challenge,
         core,
       ).message.understands;
-    expect(understands(browserSupport)).toContain("mount-reuse");
-    expect(understands()).not.toContain("mount-reuse");
+    const client = (core?: typeof browserSupport) => {
+      const sent: Bytes[] = [];
+      const socket = Object.assign(new EventTarget(), {
+        url: "wss://example.org/ws",
+        send: (bytes: Bytes) => sent.push(bytes),
+      }) as unknown as WebSocket;
+      void authenticateSocket(socket, {
+        key: root,
+        identity: server.did,
+        core,
+      });
+      const data = encodeControl(challenge).slice().buffer;
+      socket.dispatchEvent(new MessageEvent("message", { data }));
+      const open = decodeControl(sent[0]!);
+      if (open.kind !== "open") throw new Error("Expected an open");
+      return open.understands;
+    };
+    const added = (names: typeof shell | typeof client) => {
+      const without = names();
+      return names(browserSupport).filter((name) => !without.includes(name));
+    };
+    expect(added(shell)).toContain("mount-reuse");
+    expect(added(shell)).toEqual(added(client));
   });
 
   it("applies server time to renewal deadlines only after welcome verification", async () => {
