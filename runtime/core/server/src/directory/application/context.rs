@@ -1,4 +1,5 @@
-//! Some declarations depend on the current principal or invoking handler.
+//! Some declarations depend on the current principal, the invoking handler or
+//! an input of the instance.
 //! The verified machine checks these at invocation. The store's generic
 //! history policy evaluator knows no invocation and cannot check them, so
 //! carry those row changes with the directory's branch event. Merge always
@@ -7,7 +8,7 @@
 use super::*;
 use commonfabric_core_store::{
     binding::Row,
-    history::{Branch, BranchReader},
+    history::{Branch, BranchReader, is_checkable},
     log::{RebuiltState, RowHeader},
     schema::Value,
     sequencer::EventOverlay,
@@ -56,16 +57,13 @@ fn is_contextual((relations, policies): Declared<'_>, relation: RelationId) -> b
     let Some(def) = relations.get(&relation) else {
         return false;
     };
-    def.policies.authorized_writers.is_some()
-        || def.fields.values().any(|f| {
-            f.ty.requires_integrity.is_some()
-                || [f.floor, f.write_ceiling].into_iter().flatten().any(|id| {
-                    let p = &policies[&id];
-                    p.authorship.is_some()
-                        || p.represented_principal.is_some()
-                        || p.authorized_writers.is_some()
-                })
-        })
+    let p = &def.policies;
+    let row = [p.declared_floor, p.existence, p.write_ceiling];
+    let fields = def.fields.values().flat_map(|f| [f.floor, f.write_ceiling]);
+    p.authorized_writers.is_some()
+        || (def.fields.values()).any(|f| f.ty.requires_integrity.is_some())
+        || (row.into_iter().chain(fields).flatten())
+            .any(|id| !policies.get(&id).is_some_and(is_checkable))
 }
 
 /// Takes the rows for the directory's branch log out of what an event wrote. A
@@ -258,11 +256,10 @@ pub(super) fn read(
             }
             continue;
         };
-        let contextual = rows.relations.contains(&key);
-        if changed || !(contextual || elsewhere) {
+        if changed {
             reader.check(key, &row).ok()?;
         }
-        if contextual || elsewhere {
+        if elsewhere || rows.relations.contains(&key) {
             rows.insert(key, row.clone());
         }
         collect(key, row);
@@ -320,4 +317,93 @@ pub(super) fn public_base(
         }
     }
     Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: RelationKey = RelationKey {
+        lineage: LineageId([1; 32]),
+        relation: RelationId(2),
+    };
+    const ID: [u8; 32] = [3; 32];
+
+    fn row(text: &str) -> Row {
+        Row {
+            id: ID,
+            partition: 0,
+            owner: [4; 32],
+            issuer: None,
+            labels: Default::default(),
+            expiry: None,
+            version: 1,
+            occurrence: None,
+            fields: [(0, Value::Text(text.into()))].into(),
+            field_labels: Default::default(),
+            reference_labels: Default::default(),
+            visibility: [(commonfabric_core_store::schema::Index::Owner, 7)].into(),
+        }
+    }
+
+    fn write(text: Option<&str>) -> Vec<Edit> {
+        let value = text.map(|text| {
+            let row = row(text);
+            Payload {
+                header: RowHeader {
+                    partition: row.partition,
+                    owner: row.owner,
+                    issuer: row.issuer,
+                    labels: row.labels,
+                    expiry: row.expiry,
+                    version: row.version,
+                    occurrence: row.occurrence,
+                },
+                fields: row.fields,
+                labels: row.field_labels,
+            }
+        });
+        vec![Edit {
+            lineage: KEY.lineage.0,
+            relation: KEY.relation.0,
+            id: ID,
+            value,
+        }]
+    }
+
+    /// An earlier server also moved a row from the log to the store.
+    #[test]
+    fn a_row_is_where_the_last_event_wrote_it() {
+        let stored = row("in the store");
+        let mut edits = Edits::default();
+        assert_eq!(edits.row(KEY, ID, Some(&stored)), None);
+
+        edits.add(write(Some("in the log")));
+        let logged = edits.row(KEY, ID, Some(&stored)).unwrap().unwrap();
+        assert_eq!(logged, row("in the log"));
+        assert_eq!(edits.owned(KEY.lineage).count(), 1);
+        assert_eq!(edits.owned(LineageId([9; 32])).count(), 0);
+
+        edits.supersede(&[([4; 32], 5, ID)]);
+        assert!(edits.row(KEY, ID, Some(&stored)).is_some());
+        edits.supersede(&[([4; 32], KEY.relation.0, ID)]);
+        assert_eq!(edits.row(KEY, ID, Some(&stored)), None);
+    }
+
+    /// A row that the log removed has nothing in common with a later one.
+    #[test]
+    fn a_new_row_keeps_nothing_of_a_removed_one() {
+        let stored = row("in the store");
+        let mut edits = Edits::default();
+        edits.add(write(None));
+        assert_eq!(edits.row(KEY, ID, Some(&stored)), Some(None));
+        assert_eq!(edits.owned(KEY.lineage).count(), 0);
+
+        for text in ["new", "newer"] {
+            edits.add(write(Some(text)));
+            let new = edits.row(KEY, ID, Some(&stored)).unwrap().unwrap();
+            assert_eq!(new.fields, row(text).fields);
+            assert!(new.visibility.is_empty());
+        }
+    }
 }
