@@ -15774,6 +15774,17 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         (request, compiled)
     }
 
+    /// TEMPORARY: `n` in every byte, or a new value for each call with 255.
+    fn unique(n: u8) -> [u8; 32] {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let mut id = [n; 32];
+        if n == 255 {
+            let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            id[..8].copy_from_slice(&next.to_le_bytes());
+        }
+        id
+    }
+
     impl RuleSpace {
         pub(in crate::directory) async fn install(
             directory: &super::super::Directory,
@@ -15877,7 +15888,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 &Default::default(),
                 false,
                 self.created as i64,
-                Some((&[seed; 32], live.position + 1)),
+                Some((&unique(seed), live.position + 1)),
             );
             let instance = *instance.unwrap().instance_id.as_bytes();
             Ok(Self {
@@ -15903,7 +15914,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 space: self.id.to_vec(),
                 instance: self.instance.to_vec(),
                 handler: verb.0,
-                client_event_id: vec![n; 32],
+                client_event_id: unique(n).to_vec(),
                 plan: Some(self.hash),
                 created_at_ms: self.created as f64,
                 arguments: commonfabric_core_protocol::argument::encode_arguments(

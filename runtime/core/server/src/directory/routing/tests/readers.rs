@@ -50,7 +50,7 @@ impl Relays {
     async fn new(
         peer: &Arc<Peer>,
         code: &str,
-        count: u8,
+        count: usize,
         effects: Option<u32>,
     ) -> HostResult<Self> {
         let dir = tempfile::tempdir()?;
@@ -73,7 +73,8 @@ impl Relays {
             events: Default::default(),
         };
         let mut turn = this.turn(&first).await?;
-        let others = (1..count).map(|n| first.another(&mut turn, peer, 40 + n));
+        let others =
+            (1..count).map(|n| first.another(&mut turn, peer, u8::try_from(40 + n).unwrap_or(255)));
         let others = others.collect::<HostResult<Vec<_>>>()?;
         this.instances.push(first);
         this.instances.extend(others);
@@ -93,7 +94,7 @@ impl Relays {
     async fn send(&self, to: usize, verb: &str, argument: Option<Argument>) -> HostResult<()> {
         let to = &self.instances[to];
         let mut turn = self.turn(to).await?;
-        self.events.set(self.events.get() + 1);
+        self.events.set(self.events.get().saturating_add(1));
         let event = (self.events.get(), &self.peer);
         to.submit_with(&self.directory.shared, &mut turn, event, verb, argument)
     }
@@ -248,4 +249,47 @@ fn a_reader_over_its_allowance_goes_on_later() {
         assert_eq!(relays.counts().await?, [2, 3, 4]);
         Ok(())
     });
+}
+
+/// TEMPORARY: the cost of a commit in a space with reading instances.
+#[test]
+fn measure_readers() {
+    on_worker_stack(|| async {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, peer, _out) = connect(&host);
+        for readers in [1usize, 10, 100, 1000] {
+            for all in [false, true] {
+                if all && readers > 100 {
+                    continue;
+                }
+                // The first instance changes. The second is read by the others.
+                let relays = Relays::new(&peer, RELAY, readers + 2, Some(10_000)).await?;
+                for n in 0..readers {
+                    let read = if all || n == 0 { 0 } else { 1 };
+                    relays.link(n + 2, read).await?;
+                }
+                let affected = if all { readers } else { 1 };
+                let mut line = format!("MEASURED {readers} readers, {affected} affected");
+                for (what, count) in [("known", 10), ("after a load", 1), ("nobody reads", 10)] {
+                    if what == "after a load" {
+                        relays.directory.park_idle(std::time::Duration::ZERO)?;
+                    }
+                    let to = if what == "nobody reads" { 2 } else { 0 };
+                    drop(relays.turn(&relays.instances[0]).await?);
+                    let start = std::time::Instant::now();
+                    for _ in 0..count {
+                        relays.send(to, "next", None).await?;
+                    }
+                    let time = start.elapsed().as_secs_f64() * 1e3 / f64::from(count);
+                    let counts = relays.counts().await?;
+                    let read = if all { &counts[2..] } else { &counts[2..3] };
+                    let current = read.iter().filter(|c| **c == counts[0] + 1).count();
+                    line += &format!(" | {what} {time:.2} ms ({current} current)");
+                }
+                eprintln!("{line}");
+            }
+        }
+        Ok(())
+    });
+    panic!("MEASURED all");
 }
