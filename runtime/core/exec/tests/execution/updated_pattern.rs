@@ -319,7 +319,8 @@ fn text_that_the_person_removed_is_not_called_lost() {
         ),
         "value={s.draft}",
         r#"value={`${s.draft ?? ""}`}"#,
-    );
+    )
+    .replace(r#"s.draft ?? """#, "s.draft ?? 0");
     let first = compile_pattern(&source);
     let next = next_version(&first, &number);
     for (texts, lost) in [(&["Milk"][..], 1), (&["Milk", ""], 0)] {
