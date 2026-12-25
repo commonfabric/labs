@@ -674,8 +674,11 @@ impl Harness {
         };
         let viewer = &mut self.viewers[index];
         let url = format!("ws://{}/ws", self.addr);
-        let opened = open_limited(url, viewer.signer, scope.encode().unwrap()).await;
-        let (socket, first) = view_in(opened, self.addr, SPACE, self.hash, false, self.root).await;
+        let (socket, _) = open_limited(url, viewer.signer, scope.encode().unwrap()).await;
+        // Such a session cannot ask for the first page of a space.
+        let instance = viewer.socket.instance.to_vec();
+        let space = key(SPACE).did().digest().to_vec();
+        let (socket, first) = subscription(socket, space, instance, false, self.root).await;
         *viewer = Viewer::start(socket, first, viewer.signer);
     }
 
