@@ -2,11 +2,13 @@
 
 use super::{
     instance_bindings::{instance, pattern, text},
+    part_lookups::call,
     *,
 };
 use commonfabric_core_abi::{administration, resolve};
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_ir::plan::{PlanHash, UNREADABLE};
+use commonfabric_core_protocol::argument::Argument;
 use commonfabric_core_protocol::outcome_query::installation_target;
 use commonfabric_core_verify::{REFUSED, UNDECLARED};
 
@@ -502,6 +504,76 @@ async fn a_page_that_shows_a_refused_instance_keeps_its_own_state() {
     invoke_unit(&mut desk.owner, page, "copy", n).await;
     let kept = rows(&mut desk.owner, page, copied, None).await;
     assert_value(&kept, number(1));
+    desk.server.stop().await;
+}
+
+/// A page that shows the instances it is given and has no text for one that is
+/// unavailable.
+const SHOWS_GIVEN: &str = r#"
+import {pattern,handler,UI,type PatternState,type Default,type InstanceRef} from "@commonfabric/pattern-language";
+type Shown = {it:InstanceRef<{count:number}>};
+type State = {shown:Default<Shown[],[]>};
+const show = handler<Shown,State>(({it},s)=>{s.shown.push({it});});
+export const Page = pattern((s:PatternState<State>)=>({
+    show:show(s), [UI]:<ul>{s.shown.map(row=><li>{row.it.count}</li>)}</ul>
+}));
+"#;
+
+/// LIFE-98. The page is unavailable as long as the instance is, and its reader
+/// can tell that from a page that does not exist. The instance is in the space
+/// of the page, and then in another one.
+#[tokio::test]
+async fn a_page_without_a_text_for_a_refused_instance_is_unavailable() {
+    let (mut desk, _root) = Desk::rooted(&PAGE.replace("NAME", "root k")).await;
+    let near = desk.install(&PAGE.replace("NAME", "neighbor k")).await;
+    let source = PAGE.replace("NAME", "elsewhere k");
+    let modules = [("main.tsx", source.as_str())];
+    let none = |_: &PlanLock| Default::default();
+    let made = install_instance(&desk.server, 11, "main.tsx", &modules, none, true).await;
+    let (frame, lock, space) = made;
+    let Value::Bytes(root) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let address = (space.0, root.as_slice().try_into().unwrap());
+    let far = App::new(&mut desk.owner, address, lock).await;
+
+    let n = desk.next();
+    let lock = pattern(&mut desk.owner, desk.space, SHOWS_GIVEN, n).await;
+    let view = lock.views.active["entry#Page.[UI]"];
+    for shown in [&near, &far] {
+        let n = desk.next();
+        let (space, page) = instance(&mut desk.owner, desk.space, &lock, n, &[]).await;
+        let (at, instance) = shown.address;
+        let it = if at == space {
+            Argument::Handle(instance)
+        } else {
+            Argument::ExternalInstance {
+                space: at,
+                instance,
+            }
+        };
+        let n = desk.next();
+        call(&mut desk.owner, (space, page), "show", n, vec![("it", it)]).await;
+        for refused in [false, true, false] {
+            if refused {
+                desk = desk.stricter(shown.plan).await;
+            } else {
+                desk = desk.repaired(shown.plan).await;
+            }
+            let mut replies = vec![];
+            for (person, page) in [(1, page), (3, page), (3, [9; 32])] {
+                let mut tab = desk.tab(person).await;
+                let reply = exchange(&mut tab, subscription(space, page, view)).await;
+                replies.push(ServerMessage::decode(&reply).unwrap());
+            }
+            if refused {
+                assert_shown_unavailable(&replies[0]);
+            } else {
+                assert!(matches!(replies[0], ServerMessage::First(_)), "{replies:?}");
+            }
+            assert_eq!(format!("{:?}", replies[1]), format!("{:?}", replies[2]));
+        }
+    }
     desk.server.stop().await;
 }
 

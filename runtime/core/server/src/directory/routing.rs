@@ -4763,13 +4763,18 @@ impl Shared {
                     Demand::new(live, peer, m, options, branch, presented)
                 {
                     let mut dictionaries = frame().dictionaries;
-                    let Some(rows) = demand.release(live, peer, m.sub_id, &mut dictionaries, false)
-                    else {
-                        if live.application.busy_sources.borrow().is_empty() {
-                            peer.refuse_bound(&request, demand.limit());
-                        } else {
+                    live.application.withheld.set(false);
+                    let rows = demand.release(live, peer, m.sub_id, &mut dictionaries, false);
+                    let withheld = live.application.withheld.take();
+                    let Some(rows) = rows else {
+                        if !live.application.busy_sources.borrow().is_empty() {
                             peer.busy(&request);
                             live.application.forget_reads();
+                        } else if withheld && demand.limit().is_none() {
+                            // The page can come back without a change of its own.
+                            peer.refuse_unavailable(&request);
+                        } else {
+                            peer.refuse_bound(&request, demand.limit());
                         }
                         return Ok(());
                     };

@@ -38,6 +38,9 @@ pub(in crate::directory) struct Attempt {
     /// The spaces that could not be read, and the blocked providers.
     pub busy: std::collections::BTreeSet<Space>,
     pub blocked: BTreeMap<Space, Blocked>,
+    /// Whether the viewer may see an instance that was read, and its plan
+    /// cannot run here (LIFE-98).
+    pub withheld: bool,
 }
 
 impl Attempt {
@@ -49,6 +52,7 @@ impl Attempt {
         );
         std::mem::swap(&mut self.busy, &mut worker.busy_sources.borrow_mut());
         std::mem::swap(&mut self.blocked, &mut worker.blocked.borrow_mut());
+        self.withheld = worker.withheld.replace(self.withheld);
     }
 
     /// Every space asked for, also by a blocked provider.
@@ -71,6 +75,7 @@ impl Attempt {
     /// an obstacle blocked the provider. The obstacles are busy for the reader
     /// too, because whether an event can wait depends on them.
     fn add(&mut self, reader: Space, provider: Space, read: &Attempt) -> bool {
+        self.withheld |= read.withheld;
         if read.busy.is_empty() {
             return false;
         }
@@ -111,6 +116,7 @@ impl Attempt {
         }
         self.asked.append(&mut other.asked);
         self.busy.extend(other.busy);
+        self.withheld |= other.withheld;
     }
 }
 
@@ -935,6 +941,16 @@ impl Live {
         opened
     }
 
+    /// Finds the plan of an instance that a page refers to. Tells `reader` if
+    /// `peer` may see the instance and only its plan cannot run here.
+    fn linked_plan(&self, peer: &Peer, id: Id, reader: &Worker) -> Option<InstancePlan> {
+        let found = self.instance_plan(peer, *id.as_bytes(), None);
+        if found.is_none() && self.withheld(peer, *id.as_bytes(), None).is_some() {
+            reader.withheld.set(true);
+        }
+        found
+    }
+
     /// Marks a provider as busy if a space it asked for could not be read, and
     /// returns whether it did.
     fn blocked_by(&self, provider: Space, read: &Attempt) -> bool {
@@ -1435,7 +1451,7 @@ impl Live {
         }
         let audience = labels.intern(readers).ok()?;
         *known = audience.clone();
-        let target = self.instance_plan(peer, *address.instance.as_bytes(), None)?;
+        let target = self.linked_plan(peer, address.instance, &self.application)?;
         if target.existence != Default::default() {
             return None;
         }
@@ -1550,7 +1566,7 @@ impl Live {
         } else {
             labels.public()
         };
-        let target = live.instance_plan(peer, *id.as_bytes(), None)?;
+        let target = live.linked_plan(peer, id, &self.application)?;
         // The handle may not tell of a protected instance. The label of its
         // existence is this space's, and another space does not take it over.
         if target.existence != Default::default() {
@@ -2394,7 +2410,7 @@ impl Live {
                 opened.finish(address.space);
                 continue;
             }
-            let Some(target) = self.instance_plan(peer, *id.as_bytes(), None) else {
+            let Some(target) = self.linked_plan(peer, id, &self.application) else {
                 for (_, _, interface) in edges {
                     let reason = UnavailableReason::Refused;
                     let public = current.labels.public();

@@ -361,17 +361,19 @@ source with the plan.
   functions of a plan that the core refuses. A branch is unavailable as a
   whole when a version that was saved on it does not decode.
 
-  The server's log names the plan by its hash and gives the refusal, once
-  for each time the space is opened. A session that opens, describes or
-  invokes an unavailable instance that it may see gets the reason
-  `unavailable` (CALL-14). A session that may not see it gets `not-found`, as
-  for an instance that does not exist. To another instance that reads its
-  exports, it is as if it were removed: a view shows its fallback, and an
-  event that needs such an export is refused. A page that draws it keeps the
-  rest (CLIENT-41). A call to it from another space (XSPACE-67) ends as
-  `unavailable` for a person who may see the instance, and as `not-found` for
-  anyone else. A call that still waits when the plan that made it is refused
-  ends as `unavailable`.
+  The server's log names the plan by its hash and gives the refusal, once for
+  each time the space is opened. A session that opens, describes or invokes
+  an unavailable instance that it may see gets the reason `unavailable`
+  (CALL-14). A session that may not see it gets `not-found`, as for an
+  instance that does not exist. To another instance that reads its exports,
+  it is as if it were removed: a view shows its fallback, and an event that
+  needs such an export is refused. A page that draws it keeps the rest
+  (CLIENT-41). A page that needs the export and has no fallback cannot be
+  shown. Its reader gets `unavailable` if they may see both the reference and
+  the instance, and `not-found` otherwise. A call to it from another space
+  (XSPACE-67) ends as `unavailable` for a person who may see the instance,
+  and as `not-found` for anyone else. A call that still waits when the plan
+  that made it is refused ends as `unavailable`.
 - **LIFE-99.** The server replaces two kinds of running plan under LIFE-90,
   once a space has opened and first uses the plan. A _refused_ plan is one
   that the core does not run, or that links such a plan (LIFE-98). An
@@ -1247,21 +1249,23 @@ an outcome, a retry key, and a place in the batch log
   release with the same plan and another bundle names none until that
   bundle is compiled. A release whose bundle the space does not keep is not
   compared.
-- **T-LIFE-29. A plan the core cannot run.** A server whose verifier
-  refuses one plan of a space opens the space. An instance of another lineage
-  answers reads and events, and one of the refused plan, or of a plan that
-  links it, answers `unavailable` to a session that may see it and
-  `not-found` to one that may not. The same holds where the refused plan is
-  the root's. The owner saves a new version of a page that shows the refused
-  instance, and then of the refused lineage, whose instances run with the rows
-  they had. An effect's reply and a rule that another space fires wait while
-  the plan is refused, and run once it is accepted. After a restart with a
-  verifier that accepts the plan, every instance runs with the rows it had.
-  Where the bytes of a plan do not decode, an undo and a branch of the other
-  instances work. An undo that needs the plan's functions for a text index is
-  refused. So is an undo that writes rows of a lineage without an installed
-  plan, while the space keeps a plan of it that does not decode. A call from
-  another space ends as LIFE-98 says, whether it waited or was made later.
+- **T-LIFE-29. A plan the core cannot run.** A server whose verifier refuses
+  one plan of a space opens the space. An instance of another lineage answers
+  reads and events, and one of the refused plan, or of a plan that links it,
+  answers `unavailable` to a session that may see it and `not-found` to one
+  that may not. The same holds where the refused plan is the root's. A page
+  that shows the refused instance, of its own space or of another one, and
+  has no fallback answers in the same way until the plan is accepted. The
+  owner saves a new version of a page that shows the refused instance, and
+  then of the refused lineage, whose instances run with the rows they had. An
+  effect's reply and a rule that another space fires wait while the plan is
+  refused, and run once it is accepted. After a restart with a verifier that
+  accepts the plan, every instance runs with the rows it had. Where the bytes
+  of a plan do not decode, an undo and a branch of the other instances work.
+  An undo that needs the plan's functions for a text index is refused. So is
+  an undo that writes rows of a lineage without an installed plan, while the
+  space keeps a plan of it that does not decode. A call from another space
+  ends as LIFE-98 says, whether it waited or was made later.
 - **T-LIFE-30. A save after the compiler changed.** A space runs a plan
   that another build of the compiler made from the stored bundle. Where
   that build gave a stricter label, a save that leaves the label's source
