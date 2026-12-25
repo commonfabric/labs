@@ -32,21 +32,19 @@ pub struct Unmet {
 }
 
 /// What a write to a lent list lacked.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Requirement {
     /// The owner names the handlers that may write, and this is another one.
     Writer(Option<HandlerId>),
     /// Any other rule of the owner about who writes, or what.
     Rule,
-    /// The owner requires a field that the recipient does not know, and declares no
-    /// default for it.
-    Value,
 }
 
 impl Lent {
     /// Resolves the rules of the owner for the person who writes. `policy` holds the
-    /// owner's own roles, and `owner` is the person who created its instance. The owner
-    /// has to hold every field of the list that the recipient declares in `known`.
+    /// owner's own roles, and `owner` is the person who created its instance. A save
+    /// cannot change the fields of a lent list, so the owner has the fields that the
+    /// recipient declares in `known`.
     pub fn new(
         (relation, known): (RelationId, &RelationDef),
         (plan, owner): (Arc<InstalledPlan>, Option<Text>),
@@ -55,8 +53,7 @@ impl Lent {
         labels: &mut LabelDictionary,
     ) -> Result<Self, Refusal> {
         let declared = plan.verified().executable().relations.get(&relation);
-        let holds = |id| declared.is_some_and(|relation| relation.fields.contains_key(id));
-        if !known.fields.keys().all(holds) {
+        if declared.is_none_or(|relation| !relation.fields.keys().eq(known.fields.keys())) {
             return Err(Refusal::Missing);
         }
         let mut rules = World::default();
@@ -107,19 +104,5 @@ impl Lent {
     /// Takes the requirement that a write of the last run did not meet.
     pub fn take_unmet(&self) -> Option<Unmet> {
         self.refused.take()
-    }
-
-    /// The fields of the list that a recipient with this declaration does not know.
-    pub fn unknown<'a>(
-        &'a self,
-        relation: RelationId,
-        known: &'a RelationDef,
-    ) -> impl Iterator<Item = (FieldId, &'a FieldDef)> {
-        let fields = self.plan().relations.get(&relation);
-        fields
-            .into_iter()
-            .flat_map(|relation| &relation.fields)
-            .filter(|(id, _)| !known.fields.contains_key(id))
-            .map(|(id, field)| (*id, field))
     }
 }

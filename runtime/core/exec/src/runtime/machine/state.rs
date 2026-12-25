@@ -1294,20 +1294,6 @@ impl Machine<'_, '_, '_> {
                         &entry.site,
                     )?;
                 }
-                if let Some(lent) = self.lent(key.relation) {
-                    let known = &self.plan.relations[&key.relation];
-                    for (field, definition) in lent.unknown(key.relation, known) {
-                        self.charge(1)?;
-                        if definition.default.is_some() {
-                            // The new row holds the default of the owner.
-                            let destination = Destination::Field(key.relation, field);
-                            self.admit(&destination, &row.existence, &entry.site)?;
-                        } else if !definition.ty.optional {
-                            lent.refuse(Some(field), Requirement::Value);
-                            return Err(Failure::write_refused(&entry.site));
-                        }
-                    }
-                }
             }
         }
         for entry in &mut changes {

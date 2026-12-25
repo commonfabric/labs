@@ -199,30 +199,31 @@ impl Execution<'_> {
         }
     }
 
-    /// Writes once to the log why an instance refused a write to this place.
-    pub(super) fn report_refused(
+    /// Writes once to the log why an instance refused a write to this place, or cannot
+    /// show it.
+    pub(in crate::directory::application) fn report_refused(
         &self,
         (instance, installed): ([u8; 32], &InstancePlan),
         (relation, field): (RelationId, Option<FieldId>),
         what: Lack,
     ) {
-        let key = (instance, relation, field);
+        let key = (instance, relation, field, what);
         if self.application.unmet.borrow_mut().insert(key) {
-            eprintln!(
-                "{}",
-                refused_write(instance, installed, relation, field, what)
-            );
+            let refused = refused_write(instance, installed, relation, field, what);
+            crate::auth::log_error("lent list", refused);
         }
     }
 }
 
-/// Why a write was refused.
-#[derive(Clone, Copy)]
-pub(super) enum Lack {
+/// Why a write was refused, or a list is not available.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(in crate::directory) enum Lack {
     /// The owner of a lent list requires this of a write.
     Unmet(Requirement),
-    /// The runtime cannot write there yet. No label or rule asks for the refusal.
-    Unsupported(&'static str),
+    /// The instance that runs the handler cannot write there.
+    Own(&'static str),
+    /// The instance cannot read the list that another one lends to it.
+    Unread(&'static str),
 }
 
 /// Names the instance, the place and the requirement, as its source names them.
@@ -258,9 +259,15 @@ fn refused_write(
     };
     let what = match what {
         Lack::Unmet(what) => what,
-        Lack::Unsupported(missing) => {
+        Lack::Own(missing) => {
             return format!(
                 "Instance {} refused its own write to {place}: {missing}.",
+                crate::auth::hex(&instance)
+            );
+        }
+        Lack::Unread(missing) => {
+            return format!(
+                "Instance {} cannot show {place} of another instance: {missing}.",
                 crate::auth::hex(&instance)
             );
         }
@@ -276,7 +283,6 @@ fn refused_write(
         }
         Requirement::Writer(None) => "it names who may write there".into(),
         Requirement::Rule => "the value or its writer does not meet the rule there".into(),
-        Requirement::Value => "the row has no value there, and there is no default".into(),
     };
     format!(
         "Instance {} refused a write of another instance to {place}: {missing}.",

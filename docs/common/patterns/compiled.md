@@ -312,8 +312,9 @@ A handler cannot create an instance with a collection that is `PerUser`, or that
 is `Confidential` as a whole. The server refuses it with `policy`, because it
 cannot store yet that only some people may know of the new instance. Use
 `Confidential` for the fields of a row instead. If such a field names a role, as
-`UserRole<"team">` does, give both instances the same people for that role. The
-new instance does not open otherwise.
+`UserRole<"team">` does, give the new instance the same people for that role, or
+some of them. If it names anybody else, it does not open, and the log of the
+server says so.
 
 A view can also pass a collection to a child, as in
 `<Reviews reviews={s.reviews} />`. Both then declare a list of the same

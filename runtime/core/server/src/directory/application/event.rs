@@ -57,7 +57,7 @@ mod lent;
 pub(in crate::directory) use issues::RuleRetry;
 pub(super) use issues::{RuleKey, Settled};
 pub(super) use lent::Borrowed;
-pub(in crate::directory) use lent::writes as writes_lent;
+pub(in crate::directory) use lent::{Lack, writes as writes_lent};
 
 #[derive(Clone, Copy)]
 pub(super) enum Origin<'a> {
@@ -3968,16 +3968,24 @@ impl Execution<'_> {
         let singletons: std::collections::BTreeSet<_> =
             policy.inputs.values().map(|f| f.relation).collect();
         let mut tables = BTreeMap::new();
-        let unsupported = |relation, field, missing| {
-            let what = lent::Lack::Unsupported(missing);
+        let refused = |relation, field, missing| {
+            let what = lent::Lack::Own(missing);
             self.report_refused((instance, installed), (relation, field), what);
         };
         for k in changed {
             let lender = match lenders.get(&k.relation) {
                 Some(Ok(lender)) => Some(lender),
-                Some(Err(reason)) => return Err(*reason),
+                Some(Err(reason)) => {
+                    refused(
+                        k.relation,
+                        None,
+                        "the instance that owns the list is not available, or its rules do \
+                         not resolve for the person who writes",
+                    );
+                    return Err(*reason);
+                }
                 None if borrowed.contains_key(&k.relation) => {
-                    unsupported(
+                    refused(
                         k.relation,
                         None,
                         "a rule, a member event or a branch cannot write to a list of another \
@@ -4095,7 +4103,7 @@ impl Execution<'_> {
                 };
                 if external_fields.contains(&column) {
                     if set(field) {
-                        unsupported(
+                        refused(
                             k.relation,
                             Some(field),
                             "it is linked to a field of another instance, and such a write \
@@ -4162,7 +4170,7 @@ impl Execution<'_> {
                             _ if unchanged => {}
                             _ => {
                                 if lender.is_some() {
-                                    unsupported(
+                                    refused(
                                         k.relation,
                                         Some(field),
                                         "a PerSession field of a list that another instance \

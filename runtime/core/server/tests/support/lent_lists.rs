@@ -2,7 +2,7 @@
 
 use super::{
     cross_space_verbs::refused,
-    instance_bindings::{database, instance, pattern},
+    instance_bindings::{database, instance, pattern, upgrade},
     part_lookups::{Tab, attempt, call, times},
     *,
 };
@@ -273,6 +273,44 @@ async fn a_card_changes_the_list_that_its_page_gave_it() {
     assert_eq!(desk.read(1, page, ["Soap"]).await, [0]);
 }
 
+/// LIFE-15. A save of the page leaves its cards on the version that made them. They go on
+/// writing to the page's list, by the rules that the page has now.
+#[tokio::test]
+async fn a_card_writes_after_its_page_got_another_version() {
+    let mut desk = Desk::open("Line[]").await;
+    let page = desk.page;
+    let card = desk.make(page, "make").await;
+    let folder = desk.make(page, "fold").await;
+    let nested = desk.make(folder, "nest").await;
+    desk.add(card, "Milk").await;
+
+    // The new version has another handler, so its plan differs from that of the cards.
+    let next = SOURCE
+        .replace("LINES", "Line[]")
+        .replace(
+            "const own = handler",
+            "const clear = handler<void,State>((_,s)=>{s.count=0;});\nconst own = handler",
+        )
+        .replace("own:own(s), make", "clear:clear(s), own:own(s), make");
+    let saved = upgrade(&mut desk.owner, page, &next, &desk.lock, 3, 1).await;
+    let SaveResult::Accepted { .. } = &saved else {
+        panic!("{saved:?}")
+    };
+    for (target, text) in [(card, "Bread"), (nested, "Salt")] {
+        desk.add(target, text).await;
+        for shown in [page, card, nested] {
+            assert_eq!(desk.read(1, shown, [text]).await, [1], "{text}");
+        }
+    }
+    assert_eq!(desk.press(1, nested, "remove", "Milk").await, None);
+    let mut desk = desk.restart().await;
+    desk.add(nested, "Rice").await;
+    for shown in [page, card, nested] {
+        let read = desk.read(2, shown, ["Milk", "Bread", "Salt", "Rice"]);
+        assert_eq!(read.await, [0, 1, 1, 1]);
+    }
+}
+
 /// VIEW-90. A rule of the page runs for a row that a card adds.
 #[tokio::test]
 async fn a_row_of_a_card_runs_the_rules_of_the_page() {
@@ -363,7 +401,7 @@ async fn a_card_writes_an_owners_list_for_the_owner_of_the_page_only() {
 }
 
 /// A page with a list whose texts only its team may read. A card gets its team from the
-/// page, or another one.
+/// page, a part of that team, or another one.
 const TEAM: &str = r#"
 import {handler,pattern,UI,type Confidential,type Default,type InstanceRef,type JSX,type PatternState,type Principal,type UserRole} from "@commonfabric/pattern-language";
 interface Line {text:FIELD}
@@ -371,20 +409,25 @@ type Lines = {team:Principal[];lines:Line[]};
 interface Shown {[UI]:JSX.Element}
 const add = handler<{text:string},Lines>(({text},s)=>{s.lines.push({text});});
 const Card = pattern((s:PatternState<Lines>)=>({add:add(s), texts:s.lines.map(l=>({text:l.text})), [UI]:<ul>{s.lines.map(l=><li>{l.text}</li>)}</ul>}));
-type State = {team:Principal[];others:Principal[];lines:Line[];cards:Default<{card:InstanceRef<Shown>}[],[]>};
+type State = {team:Principal[];some:Principal[];others:Principal[];lines:Line[];cards:Default<{card:InstanceRef<Shown>}[],[]>};
 const own = handler<{text:string},State>(({text},s)=>{s.lines.push({text});});
 const make = handler<void,State>((_,s)=>{
     const card:InstanceRef<Shown> = Card({team:s.team,lines:s.lines});
+    s.cards.push({card});
+});
+const part = handler<void,State>((_,s)=>{
+    const card:InstanceRef<Shown> = Card({team:s.some,lines:s.lines});
     s.cards.push({card});
 });
 const mix = handler<void,State>((_,s)=>{
     const card:InstanceRef<Shown> = Card({team:s.others,lines:s.lines});
     s.cards.push({card});
 });
-export const Page = pattern((s:PatternState<State>)=>({own:own(s),make:make(s),mix:mix(s),texts:s.lines.map(l=>({text:l.text})),[UI]:<main>{s.cards.map(c=><div>{c.card}</div>)}</main>}));
+export const Page = pattern((s:PatternState<State>)=>({own:own(s),make:make(s),part:part(s),mix:mix(s),texts:s.lines.map(l=>({text:l.text})),[UI]:<main>{s.cards.map(c=><div>{c.card}</div>)}</main>}));
 "#;
 
-/// LABEL-46. The page says who may read its list. Another team of the card adds nobody.
+/// LABEL-46. The page says who may read its list. A card can show it to fewer people. It
+/// shows it to nobody if its own team has somebody whom the page does not name.
 #[tokio::test]
 async fn a_card_shows_the_list_to_the_team_of_its_page_only() {
     let field = r#"Confidential<string,readonly [UserRole<"team">]>"#;
@@ -394,7 +437,11 @@ async fn a_card_shows_the_list_to_the_team_of_its_page_only() {
         Value::Array(people.map(name).collect())
     };
     let source = TEAM.replace("FIELD", field);
-    let teams = [("team", team(&[1, 2])), ("others", team(&[1, 3]))];
+    let teams = [
+        ("team", team(&[1, 2])),
+        ("some", team(&[1])),
+        ("others", team(&[1, 3])),
+    ];
     let mut desk = Desk::with(&source, &teams).await;
     let page = desk.page;
     let card = desk.make(page, "make").await;
@@ -405,8 +452,19 @@ async fn a_card_shows_the_list_to_the_team_of_its_page_only() {
             assert_eq!(shown, reads, "{target:?} for {person}");
         }
     }
+    let some = desk.make(page, "part").await;
+    assert_eq!(desk.press(1, some, "add", "Bread").await, None);
+    for (person, reads) in [(1, 1), (2, 0), (3, 0)] {
+        for text in ["Milk", "Bread"] {
+            let shown = desk.shown(person, some, text).await;
+            assert_eq!(shown, reads, "{text} for {person}");
+        }
+    }
+    assert_eq!(desk.shown(2, page, "Bread").await, 1);
     let other = desk.make(page, "mix").await;
-    assert_eq!(desk.shown(3, other, "Milk").await, 0);
+    for person in [1, 2, 3] {
+        assert_eq!(desk.shown(person, other, "Milk").await, 0, "for {person}");
+    }
     assert_eq!(desk.shown(2, page, "Milk").await, 1);
 }
 

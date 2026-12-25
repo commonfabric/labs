@@ -1050,8 +1050,7 @@ pub(super) fn invocation(
     let handler = HandlerId(event.handler);
     // The queue writes rows. The directory writer also creates instances,
     // stages requests, calls the instances that stored references name, writes to the
-    // lists that other instances own and
-    // evaluates `once` and `agent` calls.
+    // lists that other instances own and evaluates `once` and `agent` calls.
     let directory_only = installed.plan.handlers.get(&handler).is_some_and(|h| {
         h.bound
             && (!h.effects.creates_instances.is_empty()

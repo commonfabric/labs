@@ -1090,79 +1090,124 @@ pub(super) fn lent_lists(
         .collect()
 }
 
-/// The clauses about readers that name a role, each as the people who have the role and
-/// the other alternatives. `field` is none for the row. It is `None` where a role has
-/// nobody, or not everyone may read who has it.
-fn role_clauses(
-    plan: &ExecutablePlan,
-    (relation, field): (RelationId, Option<FieldId>),
-    bindings: &BTreeMap<InputId, Binding>,
-    labels: Option<&LabelStore>,
-) -> Option<BTreeSet<(BTreeSet<String>, Vec<PolicyAtom>)>> {
-    let relation = plan.relations.get(&relation)?;
-    let rules = match field {
-        Some(field) => [relation.fields.get(&field)?.floor, None],
-        None => [
-            relation.policies.existence,
-            relation.policies.declared_floor,
-        ],
-    };
-    let rules = rules.iter().flatten().map(|id| &plan.policies[id]);
-    let input = |atom: &PolicyAtom| match atom.parameters.as_slice() {
-        [AtomParameter::Input { input }] => Some(*input),
-        _ => None,
-    };
-    let roles = resolve_roles(
-        policy_parameters(rules.clone()),
-        bindings,
-        &References::new(),
-        labels,
-    )?;
-    let clauses = rules
-        .flat_map(|rule| &rule.confidentiality.clauses)
-        .filter(|clause| clause.alternatives.iter().any(|atom| input(atom).is_some()))
-        .map(|clause| {
-            let mut people = BTreeSet::new();
-            let mut others = Vec::new();
-            for atom in &clause.alternatives {
-                match input(atom).and_then(|input| roles.get(&input)) {
-                    Some(names) => people.extend(names.iter().cloned()),
-                    None => others.push(atom.clone()),
-                }
-            }
-            (people, others)
-        });
-    Some(clauses.collect())
+/// A clause about readers that names a role: the people who have the role, and the other
+/// alternatives.
+type RoleClause = (BTreeSet<String>, Vec<PolicyAtom>);
+
+/// One of the instances that show the rows of a list.
+struct Shows<'a> {
+    plan: &'a ExecutablePlan,
+    bindings: &'a BTreeMap<InputId, Binding>,
 }
 
-/// Whether a list has the same readers in an instance that reads it as in the one that
-/// owns it. Each instance has its own people for a role, and a page shows a row by the
-/// declaration of its own plan. So that plan has to state every role clause of the
-/// owner, for the same people (LABEL-46).
-fn keeps_readers(
-    relation: RelationId,
-    (plan, bindings): (&ExecutablePlan, &BTreeMap<InputId, Binding>),
-    (owner, bound): (&ExecutablePlan, &BTreeMap<InputId, Binding>),
-    labels: Option<&LabelStore>,
-) -> bool {
-    let fields = owner.relations.get(&relation).into_iter();
-    fields
-        .flat_map(|relation| relation.fields.keys().copied().map(Some))
-        .chain([None])
-        .all(|field| {
-            let place = (relation, field);
-            let Some(required) = role_clauses(owner, place, bound, labels) else {
-                return false;
+impl Shows<'_> {
+    /// The rules about the readers of a field of a list, or of its rows.
+    fn rules(&self, relation: RelationId, field: Option<FieldId>) -> Option<Vec<&PolicyDef>> {
+        let relation = self.plan.relations.get(&relation)?;
+        let rules = match field {
+            Some(field) => [relation.fields.get(&field)?.floor, None],
+            None => [
+                relation.policies.existence,
+                relation.policies.declared_floor,
+            ],
+        };
+        let rules = rules.iter().flatten();
+        Some(rules.map(|id| &self.plan.policies[id]).collect())
+    }
+
+    /// The clauses of these rules that name a role. It is `None` where a role has nobody,
+    /// or not everyone may read who has it.
+    fn role_clauses(
+        &self,
+        rules: &[&PolicyDef],
+        snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
+        labels: Option<&LabelStore>,
+        plan_of: impl Fn(PlanHash) -> commonfabric_core_store::binding::Result<Option<Declared>>,
+    ) -> commonfabric_core_store::binding::Result<Option<Vec<RoleClause>>> {
+        let input = |atom: &PolicyAtom| match atom.parameters.as_slice() {
+            [AtomParameter::Input { input }] => Some(*input),
+            _ => None,
+        };
+        let used = || policy_parameters(rules.iter().copied());
+        let linked = |parameter: &AtomParameter| {
+            matches!(parameter, AtomParameter::Input { input }
+                if self.bindings.get(input).is_some_and(|b| matches!(b.source, Source::Reference(_))))
+        };
+        let roles = if used().any(linked) {
+            // The caller reads with the classes of one person. The people of a role that
+            // another instance keeps can need classes that are not among them.
+            let mut classes = LabelStore::load(snapshot).map_err(|_| {
+                commonfabric_core_store::binding::Error::Format("its labels cannot be read")
+            })?;
+            policy_roles(snapshot, &mut classes, rules, self.bindings, plan_of)?
+        } else {
+            resolve_roles(used(), self.bindings, &References::new(), labels)
+        };
+        let Some(roles) = roles else {
+            return Ok(None);
+        };
+        let clauses = rules
+            .iter()
+            .flat_map(|rule| &rule.confidentiality.clauses)
+            .filter(|clause| clause.alternatives.iter().any(|atom| input(atom).is_some()))
+            .map(|clause| {
+                let mut people = BTreeSet::new();
+                let mut others = Vec::new();
+                for atom in &clause.alternatives {
+                    match input(atom).and_then(|input| roles.get(&input)) {
+                        Some(names) => people.extend(names.iter().cloned()),
+                        None => others.push(atom.clone()),
+                    }
+                }
+                (people, others)
+            });
+        Ok(Some(clauses.collect()))
+    }
+
+    /// Whether this instance shows a list of `owner` to nobody whom the owner's roles
+    /// exclude. Each instance has its own people for a role, and a page shows a row by the
+    /// declaration of its own plan. So for each role clause of the owner, that plan has to
+    /// state one that admits the same people or fewer (LABEL-46).
+    fn keeps_readers(
+        &self,
+        relation: RelationId,
+        owner: &Shows,
+        snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
+        labels: Option<&LabelStore>,
+        plan_of: impl Fn(PlanHash) -> commonfabric_core_store::binding::Result<Option<Declared>>,
+    ) -> commonfabric_core_store::binding::Result<bool> {
+        let fields = owner.plan.relations.get(&relation).into_iter();
+        let fields = fields.flat_map(|relation| relation.fields.keys().copied().map(Some));
+        for field in fields.chain([None]) {
+            let clauses = |instance: &Shows| match instance.rules(relation, field) {
+                Some(rules) => instance.role_clauses(&rules, snapshot, labels, &plan_of),
+                None => Ok(None),
             };
-            required.is_empty()
-                || role_clauses(plan, place, bindings, labels)
-                    .is_some_and(|stated| required.is_subset(&stated))
-        })
+            let Some(required) = clauses(owner)? else {
+                return Ok(false);
+            };
+            if required.is_empty() {
+                continue;
+            }
+            let Some(stated) = clauses(self)? else {
+                return Ok(false);
+            };
+            let kept = required.iter().all(|(people, others)| {
+                stated.iter().any(|(some, rest)| {
+                    some.is_subset(people) && rest.iter().all(|atom| others.contains(atom))
+                })
+            });
+            if !kept {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 /// Follows a list to the instance that owns it, through every instance that passed it
 /// on, and takes its binding out of `bindings`. `plan_of` returns the plan of an
-/// instance on the way.
+/// instance on the way. A `Format` error says why the list is not available.
 pub(crate) fn collection_owner(
     snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
     plan: &ExecutablePlan,
@@ -1177,25 +1222,24 @@ pub(crate) fn collection_owner(
         return Ok(None);
     };
     if plan.relations[&relation].scope != Scope::PerSpace {
-        return Err(Format("Unavailable collection"));
+        return Err(Format("the space does not share it"));
     }
     let mut binding = bindings.remove(&input);
     let mut rows = plan.relations[&relation].row_type;
     let mut suppliers = Vec::new();
     while let Some(next) = binding.take() {
         let Source::Instance(edge) = next.source else {
-            return Err(Format("Invalid collection"));
+            return Err(Format("it is not bound to an instance"));
         };
         let source = Id::from_bytes(edge.instance);
         // The rows do not carry the label of an instance or of a link yet.
         let labeled = edge.label != 0
             || edge.consumer == edge.provider && snapshot.instance_label(source)?.unwrap_or(0) != 0;
-        if edge.interface != rows.0
-            || labeled
-            || !live(source)
-            || suppliers.contains(&edge.instance)
-        {
-            return Err(Format("Unavailable collection"));
+        if labeled {
+            return Err(Format("an instance on the way to it has a label"));
+        }
+        if edge.interface != rows.0 || !live(source) || suppliers.contains(&edge.instance) {
+            return Err(Format("an instance on the way to it is missing"));
         }
         suppliers.push(edge.instance);
         let mut bound = snapshot.bindings(source)?;
@@ -1207,23 +1251,35 @@ pub(crate) fn collection_owner(
             Some(row) => plan_of(row.plan)?,
             None => None,
         };
-        let supplier = supplier.ok_or(Format("Unavailable collection"))?;
+        let supplier = supplier.ok_or(Format("an instance on the way to it cannot run"))?;
         if let Some(input) = collection_input(&supplier, relation, &bound) {
             rows = supplier.relations[&relation].row_type;
             binding = bound.remove(&input);
         }
     }
-    let instance = *suppliers.last().ok_or(Format("Invalid collection"))?;
-    if uses_roles(plan) {
-        let source = Id::from_bytes(instance);
-        let owner = match snapshot.instance(source)? {
-            Some(row) => plan_of(row.plan)?,
-            None => None,
-        };
-        let owner = owner.ok_or(Format("Unavailable collection"))?;
+    let instance = *suppliers
+        .last()
+        .ok_or(Format("it is not bound to an instance"))?;
+    let source = Id::from_bytes(instance);
+    let owner = match snapshot.instance(source)? {
+        Some(row) => plan_of(row.plan)?,
+        None => None,
+    };
+    let owner = owner.ok_or(Format("the instance that owns it cannot run"))?;
+    if uses_roles(&owner) {
         let bound = snapshot.bindings(source)?;
-        if !keeps_readers(relation, (plan, bindings), (&owner, &bound), labels) {
-            return Err(Format("Changed collection authority"));
+        // The people of a role can change where another instance keeps them.
+        suppliers.extend(bound.values().filter_map(|binding| match &binding.source {
+            Source::Reference(link) => Some(link.instance),
+            _ => None,
+        }));
+        let reader = Shows { plan, bindings };
+        let owner = Shows {
+            plan: &owner,
+            bindings: &bound,
+        };
+        if !reader.keeps_readers(relation, &owner, snapshot, labels, &plan_of)? {
+            return Err(Format("its owner names a role that has other people here"));
         }
     }
     Ok(Some(Lender {

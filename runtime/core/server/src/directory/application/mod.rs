@@ -81,6 +81,9 @@ pub(super) type RuleRun = (
     bool,
 );
 
+/// Why an instance cannot use a place of a list.
+type Unmet = (super::SpaceId, RelationId, Option<FieldId>, event::Lack);
+
 pub(super) struct Worker {
     pub(super) space_id: super::SpaceId,
     // The queue takes ownership of this core when its first session joins.
@@ -124,9 +127,8 @@ pub(super) struct Worker {
     pub watching: std::collections::BTreeSet<super::SpaceId>,
     pub remote_dependencies: RefCell<std::collections::BTreeSet<super::SpaceId>>,
     pub busy_sources: RefCell<std::collections::BTreeSet<super::SpaceId>>,
-    /// The requirements of lent lists that the log already names, by the instance that
-    /// owns the list.
-    pub unmet: RefCell<std::collections::BTreeSet<(super::SpaceId, RelationId, Option<FieldId>)>>,
+    /// The refused writes and the unavailable lists that the log already names.
+    pub unmet: RefCell<std::collections::BTreeSet<Unmet>>,
     /// The providers that a space behind them blocked for the current reads.
     pub blocked: RefCell<BTreeMap<super::SpaceId, Blocked>>,
     /// The spaces whose turns the callers of the current read hold,
@@ -1271,7 +1273,13 @@ impl Execution<'_> {
                                 Ok(bytes.and_then(|b| plans.declared_in_snapshot(hash, &b)))
                             },
                             |source| self.core.is_some_and(|c| c.live_instance(source)),
-                        )?;
+                        )
+                        .inspect_err(|error| {
+                            if let commonfabric_core_store::binding::Error::Format(why) = error {
+                                let what = event::Lack::Unread(*why);
+                                self.report_refused((instance, installed), (relation, None), what);
+                            }
+                        })?;
                         let collection = collection.map(|lender| {
                             dependencies.extend(lender.suppliers);
                             borrowed.insert(relation, lender.instance);
@@ -1383,10 +1391,10 @@ impl Execution<'_> {
                         });
                         for mut row in relation_rows(snapshot, key, only)? {
                             if let Some(source) = collection {
-                                if row.owner != owner(source, principal, def.scope) {
+                                if row.owner != source {
                                     continue;
                                 }
-                                row.owner = owner(instance, principal, def.scope);
+                                row.owner = instance;
                             }
                             collect(key, row);
                         }
