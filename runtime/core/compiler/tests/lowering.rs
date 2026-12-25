@@ -240,6 +240,33 @@ fn refused_with(request: &CompileRequest, message: &str, case: &str) {
 }
 
 #[test]
+fn a_default_is_a_literal_value_of_a_required_field() {
+    for (field, message) in [
+        (
+            r#"note?: Default<string, "x">"#,
+            "optional fields cannot also have defaults",
+        ),
+        ("count: Default<number, number>", "write a literal default"),
+        (
+            "items: Default<{ title: string }[], { title: string }[]>",
+            "write a literal default",
+        ),
+        (
+            "items: Default<{ title: string }[], [null]>",
+            "write a tuple of literal records for a collection default",
+        ),
+    ] {
+        let source = format!(
+            r#"
+import {{pattern,type Default,type PatternState}} from '@commonfabric/pattern-language';
+type State = {{ {field} }};
+export default pattern((s: PatternState<State>) => ({{ title: "Page" }}));"#
+        );
+        refused_with(&request(&source), message, field);
+    }
+}
+
+#[test]
 fn a_handler_adds_rows_through_a_name_that_it_takes_from_the_state() {
     let source = |state: &str, body: &str| {
         request(&format!(
