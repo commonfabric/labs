@@ -1,7 +1,7 @@
 //! Reports execution sites without formatting application data or host errors.
 
-use super::{ExportFieldId, InputId, PlanHash, SubscribeMessage, ViewId};
-use commonfabric_core_exec::Refusal;
+use super::{InputId, PlanHash, SubscribeMessage, ViewId};
+use commonfabric_core_exec::{Refusal, eval::member::Member};
 use std::{
     collections::BTreeSet,
     error::Error,
@@ -124,16 +124,16 @@ pub(super) fn misfit(plan: PlanHash, input: InputId) {
 /// Reports a field that an instance does not give as its reader asks for it. The
 /// reader's page shows only a gap. Each update of a page finds the same gaps for
 /// each instance and reader, so the server writes the line once.
-pub(crate) fn ungiven(reader: PlanHash, provider: PlanHash, field: ExportFieldId) {
+pub(crate) fn ungiven(reader: PlanHash, provider: PlanHash, member: Member) {
     static WRITTEN: Mutex<BTreeSet<Gap>> = Mutex::new(BTreeSet::new());
     let mut written = WRITTEN.lock().unwrap_or_else(PoisonError::into_inner);
-    if first(&mut written, (reader, provider, field)) {
-        eprintln!("{}", ungiven_line(reader, provider, field));
+    if first(&mut written, (reader, provider, member)) {
+        eprintln!("{}", ungiven_line(reader, provider, member));
     }
 }
 
-/// The reader, the provider and the field that the provider does not give.
-type Gap = (PlanHash, PlanHash, ExportFieldId);
+/// The reader, the provider and the field or query that the provider does not give.
+type Gap = (PlanHash, PlanHash, Member);
 
 /// How many gaps the server remembers. After that it starts over.
 const GAPS: usize = 4096;
@@ -149,12 +149,13 @@ fn first(written: &mut BTreeSet<Gap>, gap: Gap) -> bool {
     written.insert(gap)
 }
 
-fn ungiven_line(reader: PlanHash, provider: PlanHash, field: ExportFieldId) -> String {
+fn ungiven_line(reader: PlanHash, provider: PlanHash, member: Member) -> String {
     let [reader, provider] = [reader, provider].map(|plan| crate::auth::hex(&plan.0[..6]));
-    format!(
-        "Export unavailable plan={provider} reader={reader} export={} reason=shape",
-        field.0
-    )
+    let (kind, id) = match member {
+        Member::Window(field) => ("export", field.0),
+        Member::Method(query) => ("query", query.0),
+    };
+    format!("Export unavailable plan={provider} reader={reader} {kind}={id} reason=shape")
 }
 
 fn misfit_line(plan: PlanHash, input: InputId) -> String {
@@ -167,18 +168,22 @@ fn misfit_line(plan: PlanHash, input: InputId) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::ExportFieldId, *};
+
+    fn field(id: u32) -> Member {
+        Member::Window(ExportFieldId(id))
+    }
 
     #[test]
     fn a_missing_field_is_reported_once_for_its_reader_and_provider() {
         let plan = |n: u8| PlanHash([n; 32]);
         let mut written = BTreeSet::new();
-        assert!(first(&mut written, (plan(1), plan(2), ExportFieldId(3))));
-        assert!(!first(&mut written, (plan(1), plan(2), ExportFieldId(3))));
-        assert!(first(&mut written, (plan(1), plan(2), ExportFieldId(4))));
-        assert!(first(&mut written, (plan(2), plan(1), ExportFieldId(3))));
-        for field in 0..=GAPS as u32 {
-            first(&mut written, (plan(5), plan(6), ExportFieldId(field)));
+        assert!(first(&mut written, (plan(1), plan(2), field(3))));
+        assert!(!first(&mut written, (plan(1), plan(2), field(3))));
+        assert!(first(&mut written, (plan(1), plan(2), field(4))));
+        assert!(first(&mut written, (plan(2), plan(1), field(3))));
+        for id in 0..=GAPS as u32 {
+            first(&mut written, (plan(5), plan(6), field(id)));
             assert!(written.len() <= GAPS);
         }
     }
@@ -204,7 +209,7 @@ mod tests {
             "Wish unavailable plan=abababababab input=3 reason=shape"
         );
         assert_eq!(
-            ungiven_line(PlanHash([0xab; 32]), PlanHash([0xcd; 32]), ExportFieldId(4)),
+            ungiven_line(PlanHash([0xab; 32]), PlanHash([0xcd; 32]), field(4)),
             "Export unavailable plan=cdcdcdcdcdcd reader=abababababab export=4 reason=shape"
         );
         let private = std::io::Error::other("private row value");
