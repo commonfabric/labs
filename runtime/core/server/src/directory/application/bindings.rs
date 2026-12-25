@@ -1436,6 +1436,9 @@ impl Subscription {
                     });
                     Some(complete.as_ref()?.session(session, 0, labels).ok()?.0)
                 };
+                let parts = commonfabric_core_store::measure::time(
+                    &commonfabric_core_store::measure::US_PARTS,
+                );
                 let collected = windows.collect(
                     live,
                     peer,
@@ -1446,6 +1449,7 @@ impl Subscription {
                     labels,
                     &crate::exec_core::mounts::Roster::new(&with_members),
                 );
+                drop(parts);
                 dependencies.append(&mut windows.dependencies);
                 if delta && !dependencies.is_disjoint(&live.application.busy_sources.borrow()) {
                     return None;

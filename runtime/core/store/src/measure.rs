@@ -1,6 +1,18 @@
 //! Counts what the server does for its open pages. For the measuring branch only.
 
+#![allow(unsafe_code)]
+
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+unsafe extern "C" {
+    fn cf_store_flush_nanos() -> u64;
+}
+
+/// The microseconds that flushes to the disk took since the last call.
+fn flushed() -> u64 {
+    // SAFETY: the function only swaps a counter.
+    unsafe { cf_store_flush_nanos() / 1000 }
+}
 
 macro_rules! counts {
     ($($name:ident)*) => {
@@ -8,7 +20,9 @@ macro_rules! counts {
 
         /// Returns every count since the last call and starts again at 0.
         pub fn take() -> Vec<(&'static str, u64)> {
-            vec![$((stringify!($name), $name.swap(0, Relaxed))),*]
+            let mut all = vec![$((stringify!($name), $name.swap(0, Relaxed))),*];
+            all.push(("US_FLUSH", flushed()));
+            all
         }
 
         /// The sum of all counts, to notice that work goes on.
@@ -29,7 +43,51 @@ counts!(SQL VIEWS SCANNED PARKS TEXTS EDITS TRIGGER MARKERS COLLECTED EDITORS
     US_PAGE PAGES US_LOAD US_PROJECT US_VIEWS US_RELEASE
     // And before the commit: the load of rows for the handler, the review of the
     // pressed control, and in it the load of the page and its views.
-    US_HANDLER_LOAD US_REVIEW US_REVIEW_LOAD US_REVIEW_VIEWS REVIEWS);
+    US_HANDLER_LOAD US_REVIEW US_REVIEW_LOAD US_REVIEW_VIEWS REVIEWS
+    // The steps of a press: all of it, the handler, the triggers of calls, the
+    // commit, the shared image, what follows for the store, and the pages.
+    US_INVOKE US_EXECUTE US_ISSUES US_COMMIT US_INSTALL US_REOPEN US_PUBLISH
+    // Outside of these: the wait for the turn, and encoding and queueing.
+    US_WAIT US_SEND
+    // In a page: the parts, and the load of a part's rows.
+    US_PARTS US_MEMBER
+    // The worlds built, their rows and their time: for the page's own
+    // instance, for another one of its space, and for another space.
+    WORLDS_OWN ROWS_OWN US_OWN WORLDS_SPACE ROWS_SPACE US_SPACE WORLDS_FAR ROWS_FAR US_FAR
+    // The lists of the page, and those with a field of a person or session.
+    LISTS LISTS_SCOPED);
+
+type Place = ([u8; 32], [u8; 32]);
+
+thread_local! {
+    static HERE: std::cell::Cell<Option<Place>> = const { std::cell::Cell::new(None) };
+}
+
+/// Until this is dropped, a page of this space and instance is made.
+pub struct Here(Option<Place>);
+
+pub fn here(space: [u8; 32], instance: [u8; 32]) -> Here {
+    Here(HERE.replace(Some((space, instance))))
+}
+
+impl Drop for Here {
+    fn drop(&mut self) {
+        HERE.set(self.0);
+    }
+}
+
+/// The counts of worlds, rows and time for an instance that a page reads.
+pub fn place(space: [u8; 32], instance: [u8; 32]) -> Option<[&'static AtomicU64; 3]> {
+    HERE.get().map(|here| {
+        if here == (space, instance) {
+            [&WORLDS_OWN, &ROWS_OWN, &US_OWN]
+        } else if here.0 == space {
+            [&WORLDS_SPACE, &ROWS_SPACE, &US_SPACE]
+        } else {
+            [&WORLDS_FAR, &ROWS_FAR, &US_FAR]
+        }
+    })
+}
 
 pub fn add(count: &AtomicU64, n: u64) {
     count.fetch_add(n, Relaxed);

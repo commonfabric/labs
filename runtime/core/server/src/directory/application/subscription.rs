@@ -455,6 +455,7 @@ impl Subscription {
         commonfabric_core_store::measure::add(&commonfabric_core_store::measure::PAGES, 1);
         let _page =
             commonfabric_core_store::measure::time(&commonfabric_core_store::measure::US_PAGE);
+        let _here = commonfabric_core_store::measure::here(live.core.space_id(), self.instance);
         let _display = live.application.display(peer);
         let _read = super::compose::ViewRead::new(&live.application);
         self.limit = None;
@@ -469,6 +470,30 @@ impl Subscription {
                 .installation(live, peer, self.instance, self.hash)?,
             None => self.current(live, peer, demand.branch)?,
         };
+        {
+            use commonfabric_core_ir::plan::{Operator, Scope};
+            use commonfabric_core_store::measure;
+            let plan = &installed.plan;
+            let lists: BTreeSet<_> = plan
+                .queries
+                .values()
+                .flat_map(|query| &query.nodes)
+                .filter_map(|node| match node.operator {
+                    Operator::Scan { relation } => Some(relation),
+                    _ => None,
+                })
+                .collect();
+            let scoped = lists.iter().filter(|relation| {
+                plan.relations[relation].scope != Scope::PerSpace
+                    || plan
+                        .interface
+                        .field_scopes
+                        .keys()
+                        .any(|field| field.relation == **relation)
+            });
+            measure::add(&measure::LISTS_SCOPED, scoped.count() as u64);
+            measure::add(&measure::LISTS, lists.len() as u64);
+        }
         if let Some(browser) = &mut self.browser {
             browser.attach(
                 live,

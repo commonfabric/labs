@@ -2136,6 +2136,8 @@ impl Shared {
     // turn while that wave is in flight.
     pub(super) async fn turn_holding(&self, id: SpaceId, permit: Option<WritePermit>) -> Turn {
         self.adopt_runtime();
+        let _wait =
+            commonfabric_core_store::measure::time(&commonfabric_core_store::measure::US_WAIT);
         let mut turn = loop {
             let turn = self.projection_turn(id).await;
             let wave = self.waves.lock().unwrap().reserved.get(&id).cloned();

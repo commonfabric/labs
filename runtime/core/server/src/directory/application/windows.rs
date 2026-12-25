@@ -165,6 +165,8 @@ impl mounts::Source for DirectoryWindows<'_> {
             hash,
             *id.as_bytes(),
         )?);
+        let _member =
+            commonfabric_core_store::measure::time(&commonfabric_core_store::measure::US_MEMBER);
         let mut execution = live.execution();
         execution.member_asset = Some(asset);
         // Its values are those of its own page, whichever page draws it.

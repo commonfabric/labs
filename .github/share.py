@@ -18,6 +18,10 @@ for line in open(sys.argv[1]):
 # US_VIEWS has the views of the review as well as those of the pages.
 names = ["US_PAGE", "US_LOAD", "US_PROJECT", "US_VIEWS", "US_RELEASE"]
 names += ["US_HANDLER_LOAD", "US_REVIEW", "US_REVIEW_LOAD", "US_REVIEW_VIEWS"]
+names += ["US_WAIT", "US_INVOKE", "US_EXECUTE", "US_ISSUES", "US_COMMIT", "US_FLUSH"]
+names += ["US_INSTALL", "US_REOPEN", "US_PUBLISH", "US_SEND", "US_PARTS", "US_MEMBER"]
+names += [n + p for p in ("_OWN", "_SPACE", "_FAR") for n in ("WORLDS", "ROWS", "US")]
+names += ["LISTS", "LISTS_SCOPED"]
 names += ["PAGES", "REVIEWS", "VIEWS", "SCANNED"]
 print("demo", "request", "n", "micros", "p99", "rows", *names, sep="\t")
 for (demo, request), items in sorted(presses.items()):

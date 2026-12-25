@@ -793,6 +793,8 @@ impl Live {
         (instance, mut installed, handler, required): (SpaceId, InstancePlan, HandlerId, Role),
         native: bool,
     ) -> HostResult<(Self, Option<Outcome>, Option<Publication>)> {
+        let _invoke =
+            commonfabric_core_store::measure::time(&commonfabric_core_store::measure::US_INVOKE);
         let actor = peer.session.principal;
         if peer.access(&self).is_none_or(|r| r < required)
             || !self.core.admits_verb(actor, Some(required))
@@ -1240,6 +1242,9 @@ impl Live {
                 );
                 let missing_evidence = message.evidence.is_none()
                     && settings.requires_review(installed.hash, &installed.plan, handler);
+                let execute = commonfabric_core_store::measure::time(
+                    &commonfabric_core_store::measure::US_EXECUTE,
+                );
                 let prepared = if missing_evidence || branch.is_some() && message.evidence.is_some()
                 {
                     Err(ReasonClass::Evidence)
@@ -1266,6 +1271,7 @@ impl Live {
                         registry,
                     )
                 };
+                drop(execute);
                 let prepared = prepared.and_then(|writes| {
                     crate::exec_core::columns::fits(&peer.columns, [&writes.2.session_columns])
                         .then_some(writes)
@@ -1454,6 +1460,9 @@ impl Live {
                                 self.stage_notice(&queued, target, id, decision, effects)?;
                         }
                         let person = (actor, Some(peer));
+                        let issues = commonfabric_core_store::measure::time(
+                            &commonfabric_core_store::measure::US_ISSUES,
+                        );
                         staged_issues = self.stage_issues(
                             &queued,
                             person,
@@ -1469,6 +1478,7 @@ impl Live {
                         }
                         staged_issues |=
                             self.stage_created_issues(&queued, person, &overlay.2, &mut overlay.0)?;
+                        drop(issues);
                         let (mut store, resume) = self.core.pause_rows()?;
                         if overlay.2.child.is_none()
                             && overlay.2.removed_owners.is_empty()
@@ -1529,6 +1539,9 @@ impl Live {
                         } else {
                             None
                         };
+                        let commit = commonfabric_core_store::measure::time(
+                            &commonfabric_core_store::measure::US_COMMIT,
+                        );
                         let mut report = match commit_batch(
                             engine.as_deref_mut(),
                             paired.clone(),
@@ -1559,6 +1572,7 @@ impl Live {
                             }
                             report => report?,
                         };
+                        drop(commit);
                         if consumes_claim
                             && report.outcomes.last().is_some_and(|(_, o)| o.applied())
                         {
@@ -1621,6 +1635,9 @@ impl Live {
                         if changed && self.engine.is_some() {
                             combine.extend(self.subscribers.keys().copied());
                         }
+                        let install = commonfabric_core_store::measure::time(
+                            &commonfabric_core_store::measure::US_INSTALL,
+                        );
                         let (store, deliveries) = Self::install_batch_for(
                             &mut self.engine,
                             &mut self.application,
@@ -1629,6 +1646,7 @@ impl Live {
                             combine,
                             origin,
                         )?;
+                        drop(install);
                         frames = deliveries;
                         (store, Outcome::Receipt(receipt), applied)
                     }
@@ -1636,6 +1654,9 @@ impl Live {
                 if let Some(burst) = &burst_entry {
                     self.application.reserved()?.release(burst);
                 }
+                let reopen = commonfabric_core_store::measure::time(
+                    &commonfabric_core_store::measure::US_REOPEN,
+                );
                 self.application.replenish(&mut store)?;
                 if let Some(resume) = resume_rows {
                     self.core = resume(store)?;
@@ -1646,6 +1667,7 @@ impl Live {
                     self.core = SpaceInstance::open(store, settings.sender_role)?;
                     settings.configure(&mut self.core);
                 }
+                drop(reopen);
                 if applied && let (Some(ui), Some(controls)) = (ui, controls) {
                     let edits = ui.edits.take();
                     session_changed |= !edits.is_empty() || returned.is_some();

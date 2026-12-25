@@ -889,7 +889,15 @@ impl Execution<'_> {
         labels: &mut LabelDictionary,
         named: Option<cursor::Named>,
     ) -> Option<Projection> {
+        use commonfabric_core_store::measure;
         let plan = &installed.plan;
+        let place = self
+            .core
+            .and_then(|core| measure::place(core.space_id(), instance));
+        let _world = place.map(|[worlds, _, micros]| {
+            measure::add(worlds, 1);
+            measure::time(micros)
+        });
         let delegated = peer.filter(|_| installed.branch.is_none()).and_then(|p| {
             let core = self.core?;
             let person = p.verified.reader(&core.space_id())?;
@@ -1996,6 +2004,9 @@ impl Execution<'_> {
                 BTreeMap::new(),
             )
         } else {
+            if let Some([_, count, _]) = place {
+                measure::add(count, rows.len() as u64);
+            }
             let mut world = client::materialize(&policy, plan, rows, labels, &classes).ok()?;
             inputs::apply_references(plan, &references, &did(&actor.0), &mut world, labels)?;
             world.issue_instance = Some(Id::from_bytes(instance));

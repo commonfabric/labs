@@ -8,6 +8,8 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <stdatomic.h>
+#include <time.h>
 
 #if defined(__APPLE__) || defined(__linux__)
 #include <errno.h>
@@ -485,12 +487,22 @@ static int Write(sqlite3_file *file, const void *buffer, int size, sqlite3_int64
 }
 
 #if defined(__APPLE__) || defined(__linux__)
+static _Atomic uint64_t flush_nanos;
+
+/* The time of all flushes since the last call. */
+uint64_t cf_store_flush_nanos(void) { return atomic_exchange(&flush_nanos, 0); }
+
 static int persist(int fd) {
+    struct timespec start, end;
+    clock_gettime(CLOCK_MONOTONIC, &start);
 #ifdef __APPLE__
-    return fcntl(fd, F_FULLFSYNC, 0);
+    int rc = fcntl(fd, F_FULLFSYNC, 0);
 #else
-    return fsync(fd);
+    int rc = fsync(fd);
 #endif
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    flush_nanos += (uint64_t)(end.tv_sec - start.tv_sec) * 1000000000 + end.tv_nsec - start.tv_nsec;
+    return rc;
 }
 
 /* Syncs the log. Large writes of other spaces let a writer pass whose log is

@@ -319,8 +319,10 @@ export async function prepare(
     for (const name of ["home", "chat", "poll", "note"] as const) {
       demos.push(await create(name, { kind: "core" }));
     }
-    for (const size of [10, 100, 1000]) {
-      demos.push(await create("home", { kind: "scale", size }));
+    for (const size of [10, 100, 1000, 10000]) {
+      if (size < 10000) {
+        demos.push(await create("home", { kind: "scale", size }));
+      }
       demos.push(await create("chat", { kind: "scale", size }));
     }
   }

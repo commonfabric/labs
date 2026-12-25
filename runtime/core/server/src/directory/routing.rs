@@ -5912,6 +5912,8 @@ impl Live {
         branch: Option<u64>,
         publication: Publication,
     ) -> HostResult<()> {
+        let _publish =
+            commonfabric_core_store::measure::time(&commonfabric_core_store::measure::US_PUBLISH);
         // Individual events and connector responses can publish from inside
         // execution, before the outer dispatch returns to the directory.
         if branch.is_none()
@@ -6281,6 +6283,8 @@ impl Live {
         mut subscriber: Option<&mut Subscriber>,
         release: &Release,
     ) -> HostResult<()> {
+        let _send =
+            commonfabric_core_store::measure::time(&commonfabric_core_store::measure::US_SEND);
         let mut message = ServerMessage::Frame(batch);
         let mut changes = vec![];
         if peer.verified.live_edits
