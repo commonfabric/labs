@@ -147,6 +147,273 @@ async fn a_row_of_a_loop_cannot_be_named_before_the_answer() {
     }
 }
 
+/// The server adds rows, and the connection is lost with its answer. Another
+/// person then closes the list, so the page predicts other rows than the server
+/// added. The stored answer has no session values (CLIENT-54), so the choice
+/// is the page's own. It must not become a row that the page did not choose.
+#[tokio::test]
+async fn a_choice_becomes_no_other_row_when_the_stored_answer_comes() {
+    let looped =
+        r#"for (const text of ["other", "mine"]) if (s.open || text !== "other") put(text);"#;
+    let skipped = r#"if (s.open) put("other"); put("mine");"#;
+    let branch = r#"put(s.open ? "other" : "mine");"#;
+    let both = ["other:", "mine:struck"].as_slice();
+    let mut wrong = vec![];
+    for (add, kept) in [(looped, both), (skipped, both), (branch, &["other:"][..])] {
+        for list in [List::Kept, List::Closed] {
+            let source = lines("PerSpace", &format!("{add} {CHOOSE}"));
+            let mut app = Harness::install(compile(&source), &[1, 2]).await;
+            let added = app.submit(1, click("Add"));
+            app.lose_reply(&added).await;
+            app.shows(0, "other:").await;
+            if list == List::Closed {
+                app.fire(0, click("Close")).await;
+            }
+            let answer = app.settle(added).await;
+            assert!(matches!(answer.outcome, Some(Outcome::Committed { .. })));
+            app.fire(1, click("Strike")).await;
+            let shown = texts(app.view(1), "p");
+            let right = match list {
+                List::Kept => shown == kept,
+                // The page cannot tell which row it chose, so it chose none.
+                List::Closed => !shown.iter().any(|line| line.contains("struck")),
+            };
+            if !right {
+                wrong.push(format!("{list:?} {add}: {shown:?}"));
+            }
+            app.shutdown().await;
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Shows what the tab holds after a press that creates rows. `ADD` is the body
+/// of the handler that the root calls, and a child calls as well.
+const CHOICES: &str = r#"
+import { type Default, handler, pattern, type PatternState, type PerSession, type PerSpace, UI, type Verb } from "@commonfabric/pattern-language";
+interface Line { text: string; at?: number }
+interface State {
+  open: Default<boolean, true>;
+  lines: PerSpace<Default<Line[], []>>;
+  chosen?: PerSession<Line>;
+  picked: PerSession<Default<Line | null, null>>;
+  draft: PerSession<Default<string, "typed">>;
+  mode?: PerSession<string>;
+}
+const close = handler<void, State>((_, s) => { s.open = false; });
+const rename = handler<void, State>((_, s) => { for (const line of s.lines) line.text = line.text + "!"; });
+const first = handler<void, State>((_, s) => { s.lines.push({ text: "first" }); s.chosen = s.lines.at(-1); });
+const add = handler<{}, State>((_, s, { time }) => { ADD });
+const strike = handler<void, State>((_, s) => {
+  const { chosen, picked } = s;
+  if (chosen !== undefined) chosen.text = chosen.text + " chosen";
+  if (picked !== null) picked.text = picked.text + " picked";
+});
+const Bar = pattern((s: PatternState<{ press: Verb<{}> }>) => ({
+  [UI]: <nav><button onClick={() => s.press({})}>Child</button></nav>,
+}));
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <button onClick={add(s)}>Add</button><button onClick={close(s)}>Close</button>
+    <button onClick={rename(s)}>Rename</button><button onClick={first(s)}>First</button>
+    <button onClick={strike(s)}>Strike</button><Bar press={add(s)} />
+    <i>{s.open ? "open" : "closed"}</i>{s.lines.map((line) => <p>{line.text}</p>)}
+    <b>{s.chosen?.text ?? "none"}</b><em>{s.mode ?? "view"}</em><strong>{s.draft}</strong>
+  </main>,
+}));"#;
+
+fn choices(add: &str) -> CompiledPlan {
+    compile(&CHOICES.replace("ADD", add))
+}
+
+/// Chooses the last row in an optional field and in one that can be null.
+const HOLD: &str = r#"
+  const line = s.lines.at(-1);
+  if (line !== undefined) { s.chosen = line; s.picked = line; }
+  s.mode = "edit"; s.draft = "";"#;
+
+/// Loses the answer to a press on `button` that creates rows, lets another
+/// person press `other`, and waits for the stored answer. Gives the mode and the
+/// draft of the tab, and all lines after a press that changes the held ones.
+async fn held_after(
+    plan: CompiledPlan,
+    button: &str,
+    earlier: bool,
+    other: Option<(&str, &str)>,
+) -> String {
+    let mut app = Harness::install(plan, &[1, 2]).await;
+    if earlier {
+        app.fire(1, click("First")).await;
+        assert_eq!(app.view(1).one("b").text, "first");
+    }
+    let added = app.submit(1, click(button));
+    app.lose_reply(&added).await;
+    if let Some((button, shown)) = other {
+        app.fire(0, click(button)).await;
+        app.shows(1, shown).await;
+    }
+    let answer = app.settle(added).await;
+    assert!(matches!(answer.outcome, Some(Outcome::Committed { .. })));
+    let [mode, draft] = ["em", "strong"].map(|tag| app.view(1).one(tag).text.clone());
+    app.fire(1, click("Strike")).await;
+    let lines = texts(app.view(0), "p").join(", ");
+    app.shutdown().await;
+    format!("{mode} {draft:?}: {lines}")
+}
+
+/// Every way of holding a row forgets it. The other values of the press stay,
+/// and the row from before the press does not come back beside them.
+#[tokio::test]
+async fn a_tab_forgets_a_new_row_that_it_cannot_find_again() {
+    let add = format!(
+        r#"for (const text of ["other", "mine"]) if (s.open || text !== "other") s.lines.push({{ text }}); {HOLD}"#
+    );
+    let mut wrong = vec![];
+    for (earlier, before) in [(false, ""), (true, "first, ")] {
+        let close = Some(("Close", "closed"));
+        for (button, other, held) in [
+            ("Add", None, true),
+            ("Add", close, false),
+            // The page runs a press within an embedded pattern once, as the
+            // server did before the other person closed the list.
+            ("Child", None, true),
+            ("Child", close, true),
+        ] {
+            let after = held_after(choices(&add), button, earlier, other).await;
+            let marks = if held { " chosen picked" } else { "" };
+            if after != format!("edit \"\": {before}other, mine{marks}") {
+                wrong.push(format!("{earlier} {button} {other:?}: {after}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Somebody else's change to a new row does not make it another row.
+#[tokio::test]
+async fn a_tab_keeps_a_new_row_that_somebody_changed_before_the_answer() {
+    let add = format!(r#"s.lines.push({{ text: "mine" }}); {HOLD}"#);
+    let after = held_after(choices(&add), "Add", false, Some(("Rename", "mine!"))).await;
+    assert_eq!(after, r#"edit "": mine! chosen picked"#);
+}
+
+/// Every run of the page has the time of the press.
+#[tokio::test]
+async fn a_tab_keeps_a_new_row_that_holds_the_time() {
+    let add = format!(r#"s.lines.push({{ text: "mine", at: time }}); {HOLD}"#);
+    for other in [None, Some(("Close", "closed"))] {
+        let after = held_after(choices(&add), "Add", false, other).await;
+        assert_eq!(after, r#"edit "": mine chosen picked"#, "{other:?}");
+    }
+}
+
+/// Another person closes the list before the press arrives. The page runs the
+/// press again when it learns this, and creates other rows than before. It then
+/// holds none of them, also where the press created only one row each time.
+#[tokio::test]
+async fn a_tab_holds_no_new_row_after_two_different_runs() {
+    let one = r#"s.lines.push({ text: s.open ? "mine" : "late" });"#;
+    let two = r#"for (const text of ["other", "mine"]) if (s.open || text !== "other") s.lines.push({ text });"#;
+    let arms =
+        r#"if (s.open) s.lines.push({ text: "mine" }); else s.lines.push({ text: "late" });"#;
+    let mut wrong = vec![];
+    for (add, expected) in [(one, "late"), (two, "mine"), (arms, "late")] {
+        let mut app = Harness::install(choices(&format!("{add} {HOLD}")), &[1, 2]).await;
+        let added = app.submit(1, click("Add"));
+        app.fire(0, click("Close")).await;
+        app.lose_reply(&added).await;
+        app.settle(added).await;
+        app.fire(1, click("Strike")).await;
+        let lines = texts(app.view(0), "p");
+        if lines != [expected] {
+            wrong.push(format!("{add} {lines:?}"));
+        }
+        app.shutdown().await;
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A list of the tab can hold a new row too. The server returns no values of a
+/// press that adds to such a list, so the tab has what its own run added. That
+/// must not become an entry for another row.
+#[tokio::test]
+async fn an_entry_of_a_tabs_list_names_no_row_that_the_tab_did_not_choose() {
+    let add = r#"for (const text of ["other", "mine"]) if (s.open || text !== "other") s.lines.push({ text });
+  const line = s.lines.at(0);
+  if (line !== undefined) s.marks.push({ line });"#;
+    let mut source = CHOICES.replace("ADD", add);
+    for (part, with_list) in [
+        (
+            "interface State {",
+            "interface Mark { line: Line }\ninterface State {\n  marks: PerSession<Default<Mark[], []>>;",
+        ),
+        (
+            "  const { chosen, picked } = s;",
+            r#"  const mark = s.marks.at(0);
+  if (mark !== undefined) mark.line.text = mark.line.text + " marked";
+  const { chosen, picked } = s;"#,
+        ),
+    ] {
+        assert_eq!(source.matches(part).count(), 1);
+        source = source.replace(part, with_list);
+    }
+    for (list, lines) in [
+        (List::Kept, ["other marked", "mine"].as_slice()),
+        (List::Closed, &["mine"]),
+    ] {
+        let mut app = Harness::install(compile(&source), &[1, 2]).await;
+        let added = app.submit(1, click("Add"));
+        if list == List::Closed {
+            app.fire(0, click("Close")).await;
+        }
+        let answer = app.settle(added).await;
+        assert!(matches!(answer.outcome, Some(Outcome::Committed { .. })));
+        app.fire(1, click("Strike")).await;
+        assert_eq!(texts(app.view(0), "p"), lines, "{list:?}");
+        app.shutdown().await;
+    }
+}
+
+/// An ordinary press, from the page itself and from a pattern within it.
+#[tokio::test]
+async fn a_tab_keeps_the_new_row_that_an_ordinary_press_chose() {
+    let add = format!(r#"s.lines.push({{ text: "mine" }}); {HOLD}"#);
+    for button in ["Add", "Child"] {
+        let mut app = Harness::install(choices(&add), &[1, 2]).await;
+        app.fire(1, click(button)).await;
+        app.fire(1, click("Strike")).await;
+        let lines = texts(app.view(0), "p");
+        assert_eq!(lines, ["mine chosen picked"], "{button}");
+        app.shutdown().await;
+    }
+}
+
+/// The second press waits for the answer that the connection lost.
+#[tokio::test]
+async fn a_waiting_press_strikes_no_row_that_it_did_not_choose() {
+    let looped =
+        r#"for (const text of ["other", "mine"]) if (s.open || text !== "other") put(text);"#;
+    let skipped = r#"if (s.open) put("other"); put("mine");"#;
+    for add in [looped, skipped] {
+        let source = lines("PerSpace", &format!("{add} {CHOOSE}"));
+        let mut app = Harness::install(compile(&source), &[1, 2]).await;
+        let added = app.submit(1, click("Add"));
+        let pressed = app.submit(1, click("Strike"));
+        app.lose_reply(&added).await;
+        app.shows(0, "other:").await;
+        app.fire(0, click("Close")).await;
+        app.settle(added).await;
+        let other = |app: &Harness| texts(app.view(1), "p").first().cloned();
+        assert_eq!(other(&app).as_deref(), Some("other:"), "{add}");
+        let answer = app.settle(pressed).await;
+        assert_eq!(other(&app).as_deref(), Some("other:"), "{add}");
+        if add == looped {
+            refused(&app, &answer, ReasonClass::Evidence, add);
+        }
+        app.shutdown().await;
+    }
+}
+
 #[tokio::test]
 async fn each_press_that_waits_for_a_refused_one_is_refused() {
     let add = format!(r#"if (!s.open) throw new Error("closed"); put("mine"); {CHOOSE}"#);
