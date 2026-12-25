@@ -149,6 +149,11 @@ pub(super) fn add(
         }
     };
     if additive(previous, schema) {
+        if schema.fields.keys().eq(previous.fields.keys()) {
+            // Readers load the catalog again when SQLite's schema version has
+            // changed. A field that becomes optional changes no table.
+            db.batch("CREATE TABLE catalog_change (id); DROP TABLE catalog_change")?;
+        }
         let mut charge = 0;
         for (&field, def) in &schema.fields {
             if previous.fields.contains_key(&field) {
