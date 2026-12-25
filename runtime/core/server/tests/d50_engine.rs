@@ -2487,6 +2487,80 @@ fn stale_authority_after_revocation_blocks_publication_until_rebuilt() -> HostRe
     Ok(())
 }
 
+/// A reader compares the cuts of two heads to know whether it saw one state of a space.
+/// Loading a relation shows it nothing new. A role, a grant or another instance can
+/// decide what it may read, also where the store has the change before the writer
+/// publishes it.
+#[test]
+fn a_loaded_relation_keeps_the_cut_of_its_space() -> HostResult<()> {
+    use commonfabric_core_store::labels::Grant;
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::open(dir.path().join("loaded"))?;
+    let owner = principal(1);
+    let viewer = Subject::Principal(principal(2));
+    store.set_member(Subject::Principal(owner), Some(Role::Owner))?;
+    let mut plan = fixture();
+    // Each relation can be loaded once, and every step below loads one.
+    let steps = [100, 101, 102, 103, 104, 105].map(RelationId);
+    for relation in steps {
+        let copy = plan.relations[&REL].clone();
+        plan.relations.insert(relation, copy);
+    }
+    let hash = executable_hash(&plan).unwrap();
+    let mut engine = SpaceEngine::new(install(dir.path(), &plan)?, vec![owner], Default::default());
+    engine.open(&mut store)?;
+    let mut labels = LabelStore::open(&store)?;
+    let reader = engine.head_reader();
+    let cut = || reader.load().unwrap().cut.clone();
+    let [first, second, role, granted, revoked, bound] = steps;
+
+    let opened = cut();
+    for relation in [first, second] {
+        engine.load_relations(&store, hash, [relation].into())?;
+        let head = reader.load().unwrap();
+        let key = RelationKey {
+            lineage: plan.header.lineage,
+            relation,
+        };
+        assert!(head.root.relation(key).is_some());
+        assert!(Arc::ptr_eq(&opened, &head.cut));
+    }
+
+    // Each change is in the store and not yet published when a relation is loaded.
+    store.set_member(viewer, Some(Role::Reader))?;
+    engine.load_relations(&store, hash, [role].into())?;
+    let changed = cut();
+    assert!(!Arc::ptr_eq(&opened, &changed));
+    engine.publish_authority(&store, &labels, &[viewer])?;
+    let published = cut();
+    assert!(!Arc::ptr_eq(&changed, &published));
+
+    labels.write(&mut store, |tx| {
+        tx.record_grant(Grant {
+            id: [1; 32],
+            kind: "read".into(),
+            resource: [8; 32],
+            grantee: Atom::User("reader".into()),
+            deadline: None,
+        })
+    })?;
+    engine.load_relations(&store, hash, [granted].into())?;
+    assert!(!Arc::ptr_eq(&published, &cut()));
+    engine.publish_authority(&store, &labels, &[])?;
+    let published = cut();
+    labels.write(&mut store, |tx| tx.record_revocation([1; 32]))?;
+    engine.load_relations(&store, hash, [revoked].into())?;
+    assert!(!Arc::ptr_eq(&published, &cut()));
+    engine.publish_authority(&store, &labels, &[])?;
+
+    // An instance is unloaded before it is read with other bindings.
+    let published = cut();
+    engine.unload_instance(commonfabric_core_ir::identity::Id::from_bytes([7; 32]));
+    engine.load_relations(&store, hash, [bound].into())?;
+    assert!(!Arc::ptr_eq(&published, &cut()));
+    Ok(())
+}
+
 fn compile(source: &str) -> Box<CompiledPlan> {
     let response = compile_in_process(&CompileRequest {
         entry: "main.tsx".into(),

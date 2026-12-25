@@ -580,9 +580,8 @@ impl Live {
     fn read_at(&self, cut: RuleCut) -> bool {
         let observed = self.application.observed.borrow();
         observed.get(&cut.source).is_none_or(|read| {
-            read.cut.head().is_some_and(|head| {
-                let p = head.root.positions();
-                (p.generation, p.space_position) == (cut.generation, cut.position)
+            read.cut.local_cut().is_some_and(|read| {
+                (read.generation, read.space_position) == (cut.generation, cut.position)
             })
         })
     }

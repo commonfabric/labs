@@ -371,15 +371,15 @@ impl Arrivals {
 /// The immutable source of one space's rows in an evaluation.
 #[derive(Clone)]
 pub(super) enum SourceCut {
-    /// A head of a space on this server, and its position in the shared rows,
-    /// which is still known after the writer has retired the head.
-    Local(Weak<crate::exec_core::PublishedSpaceHead>, u64),
+    /// A state of a space on this server, and its position in the shared rows,
+    /// which is still known after the writer has replaced the state.
+    Local(Weak<crate::exec_core::Cut>, u64),
     Remote(Weak<ExportImage>),
 }
 
 impl SourceCut {
     pub fn local(head: &Arc<crate::exec_core::PublishedSpaceHead>) -> Self {
-        Self::Local(Arc::downgrade(head), head.root.positions().space_position)
+        Self::Local(Arc::downgrade(&head.cut), head.cut.space_position)
     }
 
     /// The position in the shared rows of a space on this server.
@@ -391,7 +391,7 @@ impl SourceCut {
     }
 
     /// Whether both name one cut, given that their positions agree. A local
-    /// writer can publish two heads at one position. An image names its cut
+    /// writer can publish two states at one position. An image names its cut
     /// by the position alone.
     pub fn same(&self, other: &Self) -> bool {
         match (self, other) {
@@ -401,7 +401,7 @@ impl SourceCut {
     }
 
     pub fn is_head(&self, head: &Arc<crate::exec_core::PublishedSpaceHead>) -> bool {
-        matches!(self, Self::Local(old, _) if old.ptr_eq(&Arc::downgrade(head)))
+        matches!(self, Self::Local(old, _) if old.ptr_eq(&Arc::downgrade(&head.cut)))
     }
 
     pub fn image(&self) -> Option<&Weak<ExportImage>> {
@@ -411,9 +411,10 @@ impl SourceCut {
         }
     }
 
-    pub fn head(&self) -> Option<Arc<crate::exec_core::PublishedSpaceHead>> {
+    /// The state of a space on this server, while a head still has it.
+    pub fn local_cut(&self) -> Option<Arc<crate::exec_core::Cut>> {
         match self {
-            Self::Local(head, _) => head.upgrade(),
+            Self::Local(cut, _) => cut.upgrade(),
             Self::Remote(_) => None,
         }
     }

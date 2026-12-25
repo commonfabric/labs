@@ -37,10 +37,20 @@ pub(super) enum Owner {
 
 pub(super) type Dependencies = Mutex<Handles<Owner, Target>>;
 
+/// One state of a space as its readers see it. Two heads with the same `Cut` give a
+/// reader the same rows and the same access. Their positions alone do not say that,
+/// because roles, bindings, grants and plans can change between two batches.
+#[derive(Debug)]
+pub struct Cut {
+    pub generation: u64,
+    pub space_position: u64,
+}
+
 /// A single immutable cut. The root includes generation, batch, space and
 /// user positions. Readers can retain this cut across subsequent commits.
 #[derive(Clone)]
 pub struct PublishedSpaceHead {
+    pub cut: Arc<Cut>,
     pub space: [u8; 32],
     pub root: Arc<image::Root>,
     pub position: MemoPosition,
@@ -244,6 +254,8 @@ struct ExportPosition {
 #[derive(Default)]
 pub(super) struct Publication {
     reader: HeadReader,
+    /// Whether the plans or instances have changed since the last publication.
+    pub replaced: bool,
     authority_unavailable: bool,
     pub roles: PublishedRoles,
     pub role_revision: u64,
@@ -304,6 +316,7 @@ impl Publication {
     }
 
     fn unload(&mut self, id: Id) {
+        self.replaced = true;
         self.instances.remove(&id);
         self.dependencies
             .lock()
@@ -342,11 +355,56 @@ impl Publication {
         }
     }
 
-    pub fn publish(&self, roots: &roots::Roots, root: &image::Root) {
+    /// Publishes a state that can differ from the last one in anything that a reader
+    /// sees.
+    pub fn publish(&mut self, roots: &roots::Roots, root: &image::Root) {
+        let positions = root.positions();
+        let cut = Arc::new(Cut {
+            generation: positions.generation,
+            space_position: positions.space_position,
+        });
+        self.publish_cut(roots, root, cut);
+    }
+
+    /// Publishes the relations that a read has loaded. This is the state that readers
+    /// already have, unless something else has changed since the last publication. A
+    /// role, a grant or a policy can be in the store before it is published here.
+    /// Loading can also drop relations to make room. A value that was prepared from the
+    /// last head could need one of them, so the state counts as another one then. A
+    /// reader that still holds the last head keeps its relations.
+    pub fn publish_loaded(
+        &mut self,
+        store: &Store,
+        roots: &roots::Roots,
+        root: &image::Root,
+    ) -> HostResult<()> {
+        let same_access = LabelStore::open(store)?.position() == self.position
+            && self.roles.matches(store.members());
+        let last = self.reader.load().filter(|last| {
+            same_access
+                && !self.replaced
+                && last.space == roots.space
+                && last.position == self.position
+                && last.role_revision == self.role_revision
+                && Arc::ptr_eq(&last.local, &roots.local)
+                && Arc::ptr_eq(&last.export_positions, &self.export_positions)
+                && Arc::ptr_eq(&last.exports, &self.exports)
+                && root.extends(&last.root)
+        });
+        match last {
+            Some(last) => self.publish_cut(roots, root, last.cut.clone()),
+            None => self.publish(roots, root),
+        }
+        Ok(())
+    }
+
+    fn publish_cut(&mut self, roots: &roots::Roots, root: &image::Root, cut: Arc<Cut>) {
         if self.authority_unavailable {
             return;
         }
+        self.replaced = false;
         self.reader.publish(Some(PublishedSpaceHead {
+            cut,
             space: roots.space,
             root: Arc::new(root.clone()),
             position: self.position,
@@ -692,7 +750,10 @@ impl ExecSpaceCore {
                 plan,
                 [relation].into(),
             )?;
-            self.bindings.publish(image.sequenced());
+            let bindings = &mut self.bindings;
+            bindings
+                .publication
+                .publish_loaded(store, &bindings.roots, image.sequenced())?;
         }
         Ok((image.sequenced().clone(), work))
     }
@@ -1009,7 +1070,10 @@ impl ExecSpaceCore {
             &plan,
             relations,
         )?;
-        self.bindings.publish(image.sequenced());
+        let bindings = &mut self.bindings;
+        bindings
+            .publication
+            .publish_loaded(store, &bindings.roots, image.sequenced())?;
         Ok(())
     }
 

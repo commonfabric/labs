@@ -13,6 +13,13 @@ enum Node {
 }
 
 impl Node {
+    fn leaves(&self) -> usize {
+        match self {
+            Self::Leaf(..) => 1,
+            Self::Branch(children) => children.values().map(|next| next.leaves()).sum(),
+        }
+    }
+
     fn set(slot: &mut Arc<Self>, depth: usize, id: PrincipalId, role: Role) {
         if let Self::Leaf(old, _) = **slot {
             if old == id {
@@ -61,6 +68,31 @@ impl PublishedRoles {
             result.update(entry.member.subject, Some(entry.member.role));
         }
         Some(result)
+    }
+
+    /// Whether these are the roles that `members` holds.
+    pub fn matches(&self, members: &Members) -> bool {
+        let Some(entries) = members.snapshot() else {
+            return false;
+        };
+        let (mut everyone, mut personal) = (None, 0);
+        for entry in entries {
+            let role = Some(entry.member.role);
+            match entry.member.subject {
+                Subject::Everyone => everyone = role.map(|r| r.min(Role::Writer)),
+                Subject::Principal(id) if self.own(id) == role => personal += 1,
+                Subject::Principal(_) => return false,
+            }
+        }
+        everyone == self.everyone && personal == self.personal.as_ref().map_or(0, |n| n.leaves())
+    }
+
+    fn own(&self, id: PrincipalId) -> Option<Role> {
+        let alone = Self {
+            personal: self.personal.clone(),
+            everyone: None,
+        };
+        alone.role(id)
     }
 
     /// Applies one committed membership delta while preserving older heads.

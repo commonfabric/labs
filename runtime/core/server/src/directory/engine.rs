@@ -479,7 +479,7 @@ impl Engine {
 struct LinkReads {
     upstream: Upstream,
     reserved: BTreeMap<SpaceId, super::create::Turn>,
-    observed: BTreeMap<SpaceId, Arc<crate::exec_core::PublishedSpaceHead>>,
+    observed: BTreeMap<SpaceId, super::application::Observation>,
     busy: std::collections::BTreeSet<SpaceId>,
     remote: super::remote::Pass,
 }
@@ -505,8 +505,10 @@ impl LinkReads {
             return None;
         }
         if let Some(head) = directory.heads.get(space)
-            && let Some(prior) = self.observed.insert(space, head.clone())
-            && !Arc::ptr_eq(&head, &prior)
+            && let Some(prior) = self
+                .observed
+                .insert(space, super::application::Observation::of(&head))
+            && !prior.cut.is_head(&head)
         {
             self.busy.insert(space);
         }
@@ -549,10 +551,8 @@ async fn a_busy_external_destination_is_observed_on_retry() -> HostResult<()> {
     drop(held);
     let mut retry = LinkReads::default();
     assert!(retry.target(host, space).is_some());
-    assert!(Arc::ptr_eq(
-        &retry.observed[&space],
-        &host.heads.get(space).unwrap()
-    ));
+    let head = host.heads.get(space).unwrap();
+    assert!(retry.observed[&space].cut.is_head(&head));
     Ok(())
 }
 
@@ -676,8 +676,8 @@ impl Live {
             }
         }
         engine.upstream = active;
-        for (space, head) in reads.observed {
-            self.record_head(space, &head);
+        for (space, observation) in reads.observed {
+            self.application.record_observation(space, observation);
         }
         self.application.remote.get_mut().absorb(reads.remote);
         self.application
@@ -930,20 +930,17 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         reads
             .busy
             .extend(attempt.obstacles().filter(|&s| s != self.space));
-        for (space, cut) in observed {
-            if cut.cut.image().is_some() {
+        for (space, read) in observed {
+            if read.cut.image().is_some() {
                 continue;
             }
-            if let Some(head) = cut.cut.head()
-                && reads
-                    .observed
-                    .get(&space)
-                    .is_none_or(|prior| Arc::ptr_eq(prior, &head))
+            let prior = reads.observed.get(&space);
+            if read.cut.local_cut().is_some() && prior.is_none_or(|prior| prior.cut.same(&read.cut))
             {
                 ready &= !reads
                     .remote
-                    .contradicts(directory.remote.as_ref(), &head.basis());
-                reads.observed.insert(space, head);
+                    .contradicts(directory.remote.as_ref(), &read.basis);
+                reads.observed.insert(space, read);
             } else {
                 reads.busy.insert(space);
                 ready = false;

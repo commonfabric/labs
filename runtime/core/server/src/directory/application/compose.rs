@@ -16,7 +16,7 @@ use crate::directory::{
 };
 use crate::exec_core::composition::Unfit;
 use crate::exec_core::{
-    Handles, PublishedSpaceHead, columns::flag_key, readable_field, wished_handles,
+    Cut, Handles, PublishedSpaceHead, columns::flag_key, readable_field, wished_handles,
 };
 use commonfabric_core_kernel::Label;
 use std::sync::Weak;
@@ -212,6 +212,15 @@ pub(in crate::directory) struct Observation {
     pub basis: commonfabric_core_store::log::RemoteBasisEntry,
 }
 
+impl Observation {
+    pub fn of(head: &Arc<PublishedSpaceHead>) -> Self {
+        Self {
+            cut: SourceCut::local(head),
+            basis: head.basis(),
+        }
+    }
+}
+
 impl Worker {
     /// XSPACE-59. An edge back into a space on the current path is unavailable
     /// at once. Its turn is held by a caller of this read, so waiting for it
@@ -248,7 +257,11 @@ impl Worker {
 
     // A diamond can reach the same space through two different providers.
     // Keep the first cut and retry through the edge the consumer watches.
-    fn record_observation(&self, provider: Space, observation: Observation) -> Option<()> {
+    pub(in crate::directory) fn record_observation(
+        &self,
+        provider: Space,
+        observation: Observation,
+    ) -> Option<()> {
         use std::collections::btree_map::Entry;
         match self.observed.borrow_mut().entry(observation.basis.space_id) {
             Entry::Vacant(entry) => {
@@ -360,7 +373,7 @@ impl Worker {
 /// Reader-specific bindings for one immutable source cut. A new source
 /// head invalidates both the authorization and the prepared inputs.
 pub(in crate::directory) struct Foreign {
-    head: Weak<PublishedSpaceHead>,
+    cut: Weak<Cut>,
     program: Program,
     identity: Arc<SpaceIdentity>,
     audience: Label,
@@ -480,7 +493,7 @@ impl Foreign {
     }
 
     pub(in crate::directory) fn current(&self, head: Option<&Arc<PublishedSpaceHead>>) -> bool {
-        head.is_some_and(|head| self.head.ptr_eq(&Arc::downgrade(head)))
+        head.is_some_and(|head| self.cut.ptr_eq(&Arc::downgrade(&head.cut)))
             && self.expiry.0.is_none_or(|end| end >= (now() / 1000) as i64)
     }
     fn frame(&self, head: &PublishedSpaceHead, peer: &Peer) -> Option<(Frame, LabelDictionary)> {
@@ -958,13 +971,8 @@ impl Live {
         space: Space,
         head: &Arc<PublishedSpaceHead>,
     ) -> Option<()> {
-        self.application.record_observation(
-            space,
-            Observation {
-                cut: SourceCut::local(head),
-                basis: head.basis(),
-            },
-        )
+        self.application
+            .record_observation(space, Observation::of(head))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1819,7 +1827,7 @@ impl Live {
                 .map(|entry| ProviderRow::pin(&head, target.plan.header.lineage, entry))
                 .collect();
             let cached = Foreign {
-                head: Arc::downgrade(&head),
+                cut: Arc::downgrade(&head.cut),
                 program: provider.clone(),
                 identity: identity.clone(),
                 audience: super::super::views::members_label(live),

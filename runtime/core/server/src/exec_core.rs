@@ -12,7 +12,7 @@ pub(crate) mod window;
 use commonfabric_core_abi::collaborative::{EDIT, Submission};
 pub(crate) use editor::{Cursor, Stream};
 pub use engine::{
-    HeadReader, LoadedInstance, PublishedExport, PublishedSpaceHead, SpaceEngine, Target,
+    Cut, HeadReader, LoadedInstance, PublishedExport, PublishedSpaceHead, SpaceEngine, Target,
 };
 pub(crate) use engine::{HeadTable, WindowLease, WindowTargets, targets};
 pub(crate) mod diagnostics;
@@ -2661,6 +2661,7 @@ impl Bindings for BrowserBindings {
     }
 
     fn replace_assets(&mut self, assets: Arc<PlanAssets>) {
+        self.publication.replaced = true;
         let mut handles = self.publication.dependencies.lock().expect("handle table");
         for id in std::mem::take(&mut self.publication.instances).into_keys() {
             handles.replace(engine::Owner::Instance(id), Default::default());

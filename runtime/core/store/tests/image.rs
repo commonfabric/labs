@@ -324,6 +324,9 @@ fn store_36_resolves_reference_slots_on_load_delete_reinsert_and_eviction() {
     );
     assert_eq!(image.drop_unused_relations(5, 5).unwrap(), [TARGET]);
     let evicted = reader.durable();
+    assert!(new.extends(&evicted));
+    assert!(!evicted.extends(&new));
+    assert!(!new.extends(&old));
     assert_eq!(
         evicted
             .relation(RELATION)

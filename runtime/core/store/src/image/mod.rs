@@ -382,6 +382,16 @@ impl Root {
         &self.positions
     }
 
+    /// Whether this root has the same rows as `earlier` and holds every relation that
+    /// `earlier` does. It can hold more of them.
+    pub fn extends(&self, earlier: &Self) -> bool {
+        let same = |(key, old): (&RelationKey, &Arc<RelationImage>)| {
+            let held = self.relations.get(key);
+            held.is_some_and(|held| Arc::ptr_eq(held, old))
+        };
+        self.positions() == earlier.positions() && earlier.relations.iter().all(same)
+    }
+
     /// Borrows a loaded relation and records use at the space's current tick.
     pub fn relation(&self, key: RelationKey) -> Option<&RelationImage> {
         let relation = self.relations.get(&key)?;
