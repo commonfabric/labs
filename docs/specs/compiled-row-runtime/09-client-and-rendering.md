@@ -984,8 +984,10 @@ require.
   screen, and evidence is signed only for values that the control showed
   and a delivery holds. If the list replaces the screen, a reviewed
   gesture is refused with the message that the page changed. Another
-  gesture is handled if the core still has its row and its control, as
-  after any update that arrives just before a press.
+  gesture, also an edit of a text field, goes to the element of the new
+  screen that has the same template in the same rows. It is refused with
+  that message if there is not exactly one, or if its element was in an
+  embedded view.
 
   A `subscribe` says whether the client needs this change list. It asks
   only for the first view of a worker that has rendered nothing yet, and

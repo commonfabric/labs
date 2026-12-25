@@ -236,7 +236,7 @@ async function exerciseInstance(
     page: Page,
     key: string,
     update: (edit: (text: string) => string) => Promise<void>,
-  ) => Promise<void>,
+  ) => Promise<{ redrawn: number } | void>,
   standalone = false,
   imports: readonly string[] = [],
 ) {
@@ -321,7 +321,13 @@ async function exerciseInstance(
           });
           await page.goto(route.href);
           await page.getByLabel("Identity key file").setInputFiles(key);
-          await visit(page, key, update);
+          let redrawn = 0;
+          page.on("console", (message) => {
+            if (message.text().includes("was drawn again")) redrawn++;
+          });
+          // The server and the core of one build draw the same first screen.
+          const expected = await visit(page, key, update) ?? { redrawn: 0 };
+          expect({ redrawn }).toEqual(expected);
           expect(closed).toEqual([]);
           if (await page.locator("cf-code-editor").count()) {
             expect(admitted).toBe(true);
@@ -601,10 +607,6 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         const shown = await recordPage(page);
         let workers = 0;
         page.on("worker", () => workers++);
-        let redrawn = 0;
-        page.on("console", (message) => {
-          if (message.text().includes("was drawn again")) redrawn++;
-        });
         const core = Promise.withResolvers<void>();
         await page.route("**/*.wasm", async (route) => {
           await core.promise;
@@ -654,7 +656,7 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         await page.getByRole("button", { name: "Save draft" }).click();
         await page.locator('p:text-is("Milk")').waitFor();
         expect(await kept.count()).toBe(1);
-        expect([opened.length, workers, redrawn]).toEqual([2, 1, 0]);
+        expect([opened.length, workers]).toEqual([2, 1]);
         expect(await page.getByText("Reload to try again.").count()).toBe(0);
         expect(await shown()).toEqual(["shell", "shell interrupted", "shell"]);
       });
@@ -714,6 +716,77 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         await page.reload();
         await stored.waitFor();
         expect(await stored.allInnerTexts()).toEqual(["Milk"]);
+      });
+    });
+  }
+
+  for (const replaced of [false, true]) {
+    const change = replaced
+      ? "the worker draws another screen"
+      : "a new row comes before it";
+    it(`sends a press on the server's drawing to its own row if ${change}`, async () => {
+      const source = new URL("./newest-first.fixture.tsx", import.meta.url);
+      await exerciseInstance(source, async (page) => {
+        const add = page.getByRole("button", { name: "Add" });
+        const tasks = page.locator("p", { hasText: "Task" });
+        const press = page.getByRole("button", { name: "Press 2" });
+        await add.click();
+        await page.getByText("Task 1: 0").waitFor();
+        await add.click();
+        await page.getByText("Task 2: 0").waitFor();
+
+        let drawing: Uint8Array<ArrayBuffer> | undefined;
+        let old: Uint8Array<ArrayBuffer> | undefined;
+        let newer = Promise.withResolvers<void>();
+        await cutConnections(page, [], (bytes) => {
+          if (typeof bytes === "string") return bytes;
+          const message = decodeServerMessage(new Uint8Array(bytes));
+          if (message.kind === "frame" && message.deltas.length) {
+            newer.resolve();
+          }
+          if (message.kind !== "first" || !message.changes) return bytes;
+          drawing = message.changes;
+          return old
+            ? Buffer.from(encodeMessage({ ...message, changes: old }))
+            : bytes;
+        });
+        await page.reload();
+        await press.waitFor();
+        if (replaced) {
+          // The next drawing is older than its rows. In the worker's screen
+          // the new row has the number of the pressed one.
+          await add.click();
+          await page.getByText("Task 3: 0").waitFor();
+          old = drawing;
+        }
+        expect(drawing).toBeDefined();
+
+        const core = Promise.withResolvers<void>();
+        await page.route("**/*.wasm", async (route) => {
+          await core.promise;
+          await route.continue();
+        });
+        await page.reload();
+        await press.waitFor();
+        expect(await tasks.allInnerTexts()).toEqual(["Task 2: 0", "Task 1: 0"]);
+        if (!replaced) {
+          const other = await page.context().newPage();
+          await other.goto(page.url());
+          newer = Promise.withResolvers();
+          await other.getByRole("button", { name: "Add" }).click();
+          await other.getByText("Task 3: 0").waitFor();
+          await newer.promise;
+        }
+        await press.click();
+        core.resolve();
+        await page.getByText("Task 2: 1").waitFor();
+        expect(await tasks.allInnerTexts()).toEqual([
+          "Task 3: 0",
+          "Task 2: 1",
+          "Task 1: 0",
+        ]);
+        expect(await page.getByRole("alert").count()).toBe(0);
+        return { redrawn: replaced ? 1 : 0 };
       });
     });
   }

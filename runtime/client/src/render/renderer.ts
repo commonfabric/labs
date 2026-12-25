@@ -666,6 +666,39 @@ export class Renderer {
     return this.#instance(ref.instance)?.regions[ref.region]?.child;
   }
 
+  /**
+   * Names the template of an instance and the rows that this template and the
+   * ones around it show. Returns nothing if the page does not show the instance
+   * or if it is in an embedded view, whose row the page does not know.
+   */
+  place(ref: InstanceRef): string | undefined {
+    let place = "";
+    let mounted = this.#instance(ref);
+    if (!mounted) return;
+    for (; mounted; mounted = mounted.owner) {
+      const { templateKey: key, owner, slot, list, item } = mounted;
+      if (slot?.kind === "slot") return;
+      const part = slot
+        ? owner!.regions.indexOf(slot)
+        : list && owner!.lists.indexOf(list);
+      place += JSON.stringify([key.planHash, key.templateId, part, item?.key]);
+    }
+    return place;
+  }
+
+  /** Returns the instance at a place if there is exactly one. */
+  find(place: string | undefined): InstanceRef | undefined {
+    const found: InstanceRef[] = [];
+    const visit = (all: Iterable<Mounted>) => {
+      for (const { instance, children } of all) {
+        if (this.place(instance) === place) found.push(instance);
+        visit(children);
+      }
+    };
+    if (place) visit(this.#roots);
+    return found.length === 1 ? found[0] : undefined;
+  }
+
   #list(ref: ListRef): List | undefined {
     return this.#instance(ref.instance)?.lists[ref.list];
   }
