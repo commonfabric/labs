@@ -603,6 +603,58 @@ export default pattern((s: PatternState<State>) => ({
     }
 }
 
+/// Each control shows one text, which only its author may see. The other person's
+/// controls are closed (VIEW-83), so that nobody replaces a text unseen. They open
+/// and close with the text's author, on a page that stays open.
+#[tokio::test]
+async fn a_control_whose_value_is_withheld_takes_no_input() {
+    let source = include_str!("../../../shell/test/withheld-controls.fixture.tsx");
+    let bound = [
+        ("cf-input", "cf-input", json!({"value": "typed"})),
+        ("cf-textarea", "cf-input", json!({"value": "typed"})),
+        ("select", "change", json!(null)),
+        ("cf-checkbox", "cf-change", json!({"checked": true})),
+        ("input", "input", json!(null)),
+        ("textarea", "input", json!(null)),
+    ];
+    let mut app = Harness::everyone_writes(compile(source), &[1, 2]).await;
+    let new_text = || on("cf-textarea", "cf-input", json!({"value": "new"})).nth(1);
+    for (author, take, text) in [
+        (0, Some("Pear"), "pear"),
+        (1, Some("Plum"), "plum"),
+        (0, None, "new"),
+    ] {
+        // A control without a `value` stays the way to write without reading.
+        let result = app.fire(author, take.map_or_else(new_text, click)).await;
+        assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+        let other = 1 - author;
+        app.shows(other, "Not shown to you").await;
+        let writes = app.view(author).one("h2").text.clone();
+        for (tag, event, detail) in &bound {
+            let closed = app.view(other).all(tag).next().unwrap().clone();
+            // The person tries each control that lets them.
+            if !closed.disabled {
+                app.fire(other, on(tag, event, detail.clone()).nth(0)).await;
+            }
+            assert_eq!(app.view(author).one("p").text, text, "{tag}");
+            assert_eq!(app.view(author).one("h2").text, writes, "{tag}");
+            assert!(closed.disabled, "{tag}");
+            assert_eq!(closed.value, "", "{tag}");
+            let open = app.view(author).all(tag).next().unwrap();
+            assert!(!open.disabled, "{tag}");
+            if *tag != "cf-checkbox" {
+                assert_eq!(open.value, text, "{tag}");
+            }
+        }
+        let notes = |viewer| texts(app.view(viewer), "span");
+        assert_eq!(notes(other), ["Not shown to you"; 6]);
+        assert!(notes(author).is_empty());
+        let unbound = app.view(other).all("cf-textarea").nth(1).unwrap();
+        assert!(!unbound.disabled);
+    }
+    app.shutdown().await;
+}
+
 /// A withheld value has nothing whose integrity a part could test, so the part
 /// stays (LABEL-92). A press that sends the value is still refused (VIEW-84),
 /// although the handler does not look at it.
