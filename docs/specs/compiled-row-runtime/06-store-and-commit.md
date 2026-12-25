@@ -181,7 +181,12 @@ struct Packed<'a> {
 - **STORE-76.** A variable-width value longer than a stated threshold,
   proposed at 512 bytes, is stored once in `blobs` under the hash of its
   bytes, with a count of the rows that hold it, and the row holds the
-  hash. A change to another field of the row writes none of the value's
+  hash. The count starts at 2^40, so that it keeps its width as rows are
+  added and removed. SQLite then writes only the page with the count, and
+  a copy of a stored value writes none of its bytes. A smaller number was
+  written by a version that counts from zero, and gets 2^40 added when a
+  row more or less holds the value. Such a version keeps a value without a
+  holder at 2^40, and retention removes it. A change to another field of the row writes none of the value's
   bytes, to the table or to the log. The memory image holds such a value by
   its hash and not by its bytes, so a loaded relation's memory does not
   grow with its large values, and a change to one row copies no other
@@ -229,8 +234,10 @@ CREATE TABLE change_index (
   op INTEGER NOT NULL,  -- entered or left this key
   PRIMARY KEY (relation, idx, part, vis, key, position, id)
 ) WITHOUT ROWID;
-CREATE TABLE blobs      (hash BLOB PRIMARY KEY, refs INTEGER NOT NULL,
-                         bytes BLOB NOT NULL) WITHOUT ROWID;
+CREATE TABLE blobs      (hash BLOB PRIMARY KEY,
+                         refs INTEGER NOT NULL,  -- 2^40 and the holders
+                         bytes BLOB NOT NULL);
+CREATE INDEX blobs_unheld ON blobs (hash) WHERE refs = 1099511627776;
 CREATE TABLE signers    (signer_id INTEGER PRIMARY KEY AUTOINCREMENT,
                          public_key BLOB NOT NULL UNIQUE);
 CREATE TABLE upstream_watermarks (
@@ -403,9 +410,11 @@ bounded (CORE-111), so the time one batch can take is bounded.
   size, whose handler stores what the event carries, commits. Its bytes
   are written once in the table or in `blobs`, its index entries and its
   text index entries are written in the same transaction (SEARCH-16), and
-  it has one sync. A commit that passes the bound is undone whole, and
-  its event is recorded as refused with the bound `commit-pages`
-  ([CALL-29](20-invocation-and-outcomes.md#what-an-outcome-holds)). The
+  it has one sync. If the rows fit and the text index entries do not fit
+  beside them, the rows commit without the entries, and the index is
+  filled again afterwards (SEARCH-17). A commit that passes the bound is
+  undone whole, and its event is recorded as refused with the bound
+  `commit-pages` ([CALL-29](20-invocation-and-outcomes.md#what-an-outcome-holds)). The
   events before it in the batch commit, and the space takes the next
   batch.
 - **STORE-27.** Each transaction verifies the writer epoch it opened with
