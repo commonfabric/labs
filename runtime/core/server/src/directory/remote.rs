@@ -28,7 +28,7 @@ use commonfabric_core_store::{
 use commonfabric_core_verify::{InstalledPlan, MemberResult};
 use tokio_util::sync::DropGuard;
 
-use super::{Shared, SpaceId, routing::Peer};
+use super::{Shared, SpaceId, routing::Peer, wave::MAX_DERIVATION_HOPS};
 use crate::{
     auth::did,
     exec_core::composition::{Exported, Frame, ReferenceSite, SpaceAccess, Unreadable},
@@ -64,7 +64,8 @@ pub struct ImageKey {
     /// consumer to the space that reads (XSPACE-59).
     pub path: Arc<[SpaceId]>,
     /// How many levels the derivation has open above the instance. Its source
-    /// can open what is left of them.
+    /// can open what is left of them. This field stays the last one, so that the
+    /// keys that differ only in it are next to each other.
     pub open_levels: u8,
 }
 
@@ -99,6 +100,14 @@ impl ImageKey {
     fn read_by(&self) -> Viewer {
         (self.viewer, self.authority)
     }
+
+    /// The same image for a reader below `open_levels` others.
+    pub fn below(&self, open_levels: u8) -> Self {
+        Self {
+            open_levels,
+            ..self.clone()
+        }
+    }
 }
 
 /// What one viewer can read of an instance at one cut of its space.
@@ -128,6 +137,15 @@ pub struct ExportImage {
 }
 
 impl ExportImage {
+    /// Whether an image that was asked for below `asked` levels also answers a reader
+    /// below `open` levels (XSPACE-59). The reader needs room for all levels of the
+    /// image. An image that used every level it had can lack an instance, which a
+    /// reader with more room would see.
+    pub fn answers(&self, asked: u8, open: u8) -> bool {
+        let left = |above: u8| MAX_DERIVATION_HOPS.saturating_sub(above.into());
+        asked == open || self.levels < left(asked) && self.levels <= left(open)
+    }
+
     pub(super) fn basis(&self, space: SpaceId) -> RemoteBasisEntry {
         RemoteBasisEntry {
             space_id: space,
