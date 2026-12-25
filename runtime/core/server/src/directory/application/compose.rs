@@ -2,6 +2,7 @@
 //! provider runs with the caller's session and its own policies and inputs.
 
 use super::*;
+use crate::exec_core::mounts::Traced as _;
 use crate::{
     exec_core::composition::{
         Declaration, Exported, Frame, MemberSelection, Unreadable, transfer_export,
@@ -1957,7 +1958,8 @@ impl Live {
         mut current: Projection,
         trail: &Trail,
     ) -> Option<Projection> {
-        self.compose_handles(peer, installed, skip, &mut current, trail)?;
+        self.compose_handles(peer, installed, skip, &mut current, trail)
+            .tr()?;
         Some(current)
     }
 
