@@ -3961,7 +3961,7 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<Card>,title:string
 async fn three_spaces() -> (tempfile::TempDir, Server, Socket, [Space; 3]) {
     let dir = tempfile::tempdir().unwrap();
     let policy = serde_json::json!({
-        "creators": {(did(&id(1))): 3},
+        "creators": {(did(&id(1))): 4},
         "sender_role": true,
         "invitation_lifetime_ms": 60_000,
         "invitation_by_secret": true
@@ -10094,5 +10094,273 @@ export const Page = pattern((s:PatternState<State>)=>({
     }
     let expected = places.map(|(name, ..)| format!("{name}: shows Ada, stored Ada"));
     assert_eq!(seen, expected);
+    server.stop().await;
+}
+
+/// A person whose name a verb changes.
+const RENAMED: &str = r#"
+import {handler,pattern,type PatternState} from "@commonfabric/pattern-language";
+type State = {name:string};
+const rename = handler<{name:string},State>(({name},s)=>{s.name=name;});
+export const Page = pattern((s:PatternState<State>)=>({name:s.name,rename:rename(s)}));
+"#;
+
+const AUTHOR: &str = r#"
+import {pattern,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{person:InstanceRef<{name:string}>}>)=>({author:s.person.name}));
+"#;
+
+/// The address of an instance as an input of one in the space `from`.
+fn reference(server: &Server, from: Space, to: Space) -> Value {
+    if from.0 == to.0 {
+        Value::Ref(to.1)
+    } else {
+        address(server, to)
+    }
+}
+
+/// Makes an instance of a pattern that no other instance uses. Takes the event
+/// numbers `n` and `n + 1`.
+async fn made(
+    owner: &mut Socket,
+    place: Space,
+    source: &str,
+    n: u8,
+    inputs: &[(&str, Value)],
+) -> (Space, PlanLock) {
+    let lock = pattern(owner, place, source, n).await;
+    (instance(owner, place, &lock, n + 1, inputs).await, lock)
+}
+
+/// An event can change a person and then read a card that shows them. What the card
+/// passes on is the same in every space of the card. After an event that fails, nobody
+/// reads what it has written.
+#[tokio::test]
+async fn a_read_back_in_an_event_is_the_same_in_every_space() {
+    use super::part_lookups::{Tab, paints};
+
+    let (_dir, server, mut owner, [near, middle, _]) = three_spaces().await;
+    let board_source = r#"
+import {handler,pattern,type Confidential,type Default,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
+type State = {card:InstanceRef<{author:string}>;seen:Confidential<Default<string,"nobody">,Owner>};
+const note = handler<{},State>((_,s)=>{s.seen=s.card.author;});
+const fail = handler<{},State>((_,s)=>{s.seen=s.card.author;if(s.card.author!=="") throw new Error("Not today.");});
+export const Page = pattern((s:PatternState<State>)=>({seen:s.seen,note:note(s),fail:fail(s)}));
+"#
+    .replace("OWNER", &did(&id(1)));
+    let page_source = r#"
+import {handler,pattern,UI,type InstanceRef,type PatternState,type Verb} from "@commonfabric/pattern-language";
+type State = {
+    person:InstanceRef<{rename:Verb<{name:string}>}>;
+    board:InstanceRef<{seen:string;note:Verb<{}>;fail:Verb<{}>}>;
+    card:InstanceRef<{author:string}>;
+};
+const passes = handler<{},State>((_,s)=>{s.person.rename({name:"Grace"});s.board.note({});});
+const fails = handler<{},State>((_,s)=>{s.person.rename({name:"Eve"});s.board.fail({});});
+export const Page = pattern((s:PatternState<State>)=>({
+    passes:passes(s), fails:fails(s),
+    [UI]:<div><p>{"by "+s.card.author}</p><p>{"saw "+s.board.seen}</p></div>
+}));
+"#;
+    let texts = [
+        "by Ada",
+        "by Grace",
+        "by Eve",
+        "saw nobody",
+        "saw Ada",
+        "saw Grace",
+        "saw Eve",
+    ];
+    let mut seen = vec![];
+    for (place, n) in [(near, 100), (middle, 120)] {
+        let (person, _) = made(&mut owner, near, RENAMED, n, &[("name", text("Ada"))]).await;
+        let inputs = [("person", reference(&server, place, person))];
+        let (card, _) = made(&mut owner, place, AUTHOR, n + 2, &inputs).await;
+        let of_card = ("card", reference(&server, near, card));
+        let inputs = [of_card.clone()];
+        let (board, _) = made(&mut owner, near, &board_source, n + 4, &inputs).await;
+        let inputs = [
+            ("person", Value::Ref(person.1)),
+            ("board", Value::Ref(board.1)),
+            of_card,
+        ];
+        let (page, lock) = made(&mut owner, near, page_source, n + 6, &inputs).await;
+        let (mut tab, painted) = Tab::open(&server, "the open page", page, &lock).await;
+        let mut steps = vec![];
+        let mut paint = |painted: &[u8]| {
+            let shown = texts.into_iter().filter(|text| paints(painted, text));
+            steps.push(shown.collect::<Vec<_>>());
+        };
+        paint(&painted);
+        for (n, verb) in [(n + 8, "fails"), (n + 9, "passes")] {
+            let event = unit_event(&mut owner, page, verb, n).await;
+            invoke_when_free(&mut owner, event).await;
+            let (_, painted) = Tab::open(&server, verb, page, &lock).await;
+            paint(&painted);
+        }
+        let last = steps.last().unwrap().clone();
+        assert_eq!(last.first(), Some(&"by Grace"), "{steps:?}");
+        assert!(
+            !steps[1].iter().any(|text| text.ends_with("Eve")),
+            "{steps:?}"
+        );
+        // The page that stayed open follows.
+        tab.follow("the open page", vec!["by Grace"]).await;
+        seen.push(steps);
+    }
+    assert_eq!(seen[0], seen[1]);
+    server.stop().await;
+}
+
+/// A value that a card passes back into the space of its page is for the readers of both
+/// spaces. A reader of the page who may not read the card gets nothing of it.
+#[tokio::test]
+async fn a_value_that_is_read_back_is_for_the_readers_of_both_spaces() {
+    let (_dir, server, mut owner, [near, _, far]) = three_spaces().await;
+    let elsewhere = (id(13), create(&mut owner, &genesis(13, 1, 8)).await);
+    let page_source = r#"
+import {isUnavailable,pattern,UI,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{card:InstanceRef<{author:string}>}>)=>({
+    [UI]:<p>{isUnavailable(s.card.author) ? "nothing" : s.card.author}</p>
+}));
+"#;
+    for (space, reader, n) in [(near, 4, 90), (far, 3, 91), (elsewhere, 5, 92)] {
+        let grant = SpaceVerb::Grant(person(reader), Role::Reader);
+        commit(&mut owner, space, n, grant).await;
+    }
+    let mut wrong = vec![];
+    for (place, n) in [(elsewhere, 100), (far, 110)] {
+        let (person, _) = made(&mut owner, near, RENAMED, n, &[("name", text("bound"))]).await;
+        let inputs = [("person", address(&server, person))];
+        let (card, _) = made(&mut owner, place, AUTHOR, n + 2, &inputs).await;
+        let inputs = [("card", address(&server, card))];
+        let (page, lock) = made(&mut owner, near, page_source, n + 4, &inputs).await;
+        let first = shows(open(&server, 1, page, &lock).await, "bound");
+        let of_card = if place == far {
+            &[1, 2, 3][..]
+        } else {
+            &[1, 5]
+        };
+        for label in bound_labels(&first) {
+            for people in [&[1, 2, 4][..], of_card] {
+                let is_theirs = |clause: &Vec<Atom>| {
+                    let mut readers = people.iter().map(|&n| Atom::User(did(&id(n))));
+                    clause.len() == people.len() && readers.all(|reader| clause.contains(&reader))
+                };
+                if !label.confidentiality.iter().any(is_theirs) {
+                    wrong.push(format!("{people:?} are missing in {label:?}"));
+                }
+            }
+        }
+        let ServerMessage::First(first) = open(&server, 2, page, &lock).await else {
+            panic!("no page for the reader")
+        };
+        let reads = contains_value(&first.rows, text("bound"));
+        if reads != (place == far) || reads == contains_value(&first.rows, text("nothing")) {
+            wrong.push(format!("the reader gets the name: {reads}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    server.stop().await;
+}
+
+/// Two cards in two spaces that refer to each other end where the first one is reached
+/// again, and the page around them stays.
+#[tokio::test]
+async fn a_cycle_of_cards_in_two_spaces_ends_at_its_first_card() {
+    let (dir, server, mut owner, [near, middle, _]) = three_spaces().await;
+    let source = r#"
+import {handler,isUnavailable,pattern,UI,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+type Card = InstanceRef<{path:string}>;
+type State = {name:string;card?:Card};
+const connect = handler<{card:Card},State>(({card},s)=>{s.card=card;});
+export const Page = pattern((s:PatternState<State>)=>{
+    const path = s.name+", "+(s.card===undefined ? "alone" : isUnavailable(s.card.path) ? "end" : s.card.path);
+    return {path,connect:connect(s),[UI]:<p>{path}</p>};
+});
+"#;
+    for (place, n) in [(near, 100), (middle, 120)] {
+        let (first, lock) = made(&mut owner, near, source, n, &[("name", text("one"))]).await;
+        let inputs = [
+            ("name", text("two")),
+            ("card", reference(&server, place, first)),
+        ];
+        let (second, second_lock) = made(&mut owner, place, source, n + 2, &inputs).await;
+        call_connect(&server, dir.path(), near, first, second).await;
+        shows(open(&server, 1, first, &lock).await, "one, two, end");
+        shows(
+            open(&server, 1, second, &second_lock).await,
+            "two, one, end",
+        );
+    }
+    server.stop().await;
+}
+
+/// A home offers a card. A page shows it and its handler stores what it reads of it, also
+/// where the card is in the page's own space.
+#[tokio::test]
+async fn a_page_reads_a_card_of_its_own_space_that_a_home_offers() {
+    use super::part_lookups::{Tab, paints};
+
+    let (_dir, server, mut owner, [near, middle, _]) = three_spaces().await;
+    let mut home = genesis(1, 1, 7);
+    home.genesis.root = Some(commonfabric_core_ir::plan::LineageId([42; 32]));
+    home.genesis.sign(&key(1)).unwrap();
+    let home = (id(1), create(&mut owner, &home).await);
+    let home_source = r#"
+import {pattern,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+type State = {near:InstanceRef<{author:string}>;away:InstanceRef<{author:string}>};
+export const Page = pattern((s:PatternState<State>)=>({near:s.near,away:s.away}));
+"#;
+    let page_source = r#"
+import {handler,isUnavailable,pattern,UI,type Confidential,type Default,type InstanceRef,type PatternState,type Wish} from "@commonfabric/pattern-language";
+type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
+type Card = InstanceRef<{author:string}>;
+type State = {card?:Wish<Card,"home","OFFER">;note:Confidential<Default<string,"no note">,Owner>};
+const copy = handler<{},State>((_,s)=>{
+    s.note=s.card===undefined ? "stored nobody" : isUnavailable(s.card.author) ? "stored nothing" : "stored "+s.card.author;
+});
+export const Page = pattern((s:PatternState<State>)=>({
+    copy:copy(s), [UI]: <div>
+        <p>{s.card===undefined ? "shows nobody" : isUnavailable(s.card.author) ? "shows nothing" : "shows "+s.card.author}</p>
+        <p>{s.note}</p>
+    </div>
+}));
+"#
+    .replace("OWNER", &did(&id(1)));
+    let (person, _) = made(&mut owner, near, RENAMED, 100, &[("name", text("Ada"))]).await;
+    let mut cards = vec![];
+    for (place, n) in [(near, 102), (middle, 104)] {
+        let inputs = [("person", reference(&server, place, person))];
+        cards.push(made(&mut owner, place, AUTHOR, n, &inputs).await.0);
+    }
+    let lock = save_as(&mut owner, home, home_source, 106, true).await;
+    let inputs = [
+        ("near", address(&server, cards[0])),
+        ("away", address(&server, cards[1])),
+    ];
+    let root = instance(&mut owner, home, &lock, 107, &inputs).await;
+    designate(&mut owner, root).await;
+    let mut tabs = vec![];
+    let mut seen = vec![];
+    for (offer, n) in [("near", 110), ("away", 120)] {
+        let source = page_source.replace("OFFER", offer);
+        let (page, lock) = made(&mut owner, near, &source, n, &[]).await;
+        let (tab, painted) = Tab::open(&server, offer, page, &lock).await;
+        let copy = unit_event(&mut owner, page, "copy", n + 2).await;
+        let reply = invoke_when_free(&mut owner, copy).await;
+        let (_, stored) = Tab::open(&server, offer, page, &lock).await;
+        let all = paints(&painted, "shows Ada") && paints(&stored, "stored Ada");
+        if !all {
+            seen.push(format!("{offer}: {:?}", reply.outcomes));
+        }
+        tabs.push((offer, tab));
+    }
+    assert!(seen.is_empty(), "{seen:#?}");
+    send_text(&mut owner, person, "rename", "Grace", 130).await;
+    for (offer, mut tab) in tabs {
+        tab.follow(offer, vec!["shows Grace"]).await;
+    }
     server.stop().await;
 }
