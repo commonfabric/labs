@@ -1,0 +1,75 @@
+# Builds the two programs of one measurement, a pull request and the commit of
+# main below it. Then kills the new server in the middle of an import and opens
+# its folder with the published one. Nothing deploys the programs. The branch is
+# deleted after the measurement.
+name: Measurement of waiting batches (not a release)
+
+on:
+  push:
+    branches: [claude/measure-saves-beside-import]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      matrix:
+        include:
+          - side: before
+            commit: d0145e03a55d31931366c396e48a63ea3373574b
+          - side: after
+            commit: 73c066dc03cfbbcbd0890fba35b58f94a36e86a6
+    steps:
+      - name: Check out the branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 100
+
+      - name: Build cf without browser assets
+        env:
+          COMMIT: ${{ matrix.commit }}
+        run: |
+          git checkout --detach "$COMMIT"
+          cd runtime/core
+          rustup show
+          cargo build --locked --release -p commonfabric-core-cf
+          mkdir -p "$RUNNER_TEMP/out"
+          cp target/release/cf "$RUNNER_TEMP/out/cf"
+          git rev-parse HEAD > "$RUNNER_TEMP/out/SOURCE_COMMIT"
+
+      - name: Keep the binary for a day
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: measurement-only-${{ matrix.side }}
+          path: ${{ runner.temp }}/out/
+          retention-days: 1
+          if-no-files-found: error
+
+  back:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN: ${{ github.run_id }}
+    steps:
+      - name: Check out the branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch the published program and the new one
+        run: |
+          mkdir -p "$RUNNER_TEMP/cf/published" "$RUNNER_TEMP/cf/after"
+          gh run download 51702089754 --repo "$GITHUB_REPOSITORY" --name cf --dir "$RUNNER_TEMP/cf/published"
+          gh run download "$RUN" --repo "$GITHUB_REPOSITORY" --name measurement-only-after --dir "$RUNNER_TEMP/cf/after"
+          chmod +x "$RUNNER_TEMP"/cf/*/cf
+          grep -H . "$RUNNER_TEMP"/cf/*/SOURCE_COMMIT
+
+      - name: Kill, and open with the published server
+        run: python3 measure/restart.py "$RUNNER_TEMP/cf/after/cf" "$RUNNER_TEMP/cf/published/cf" "$RUNNER_TEMP/rst" measure/mirror.ts 20
