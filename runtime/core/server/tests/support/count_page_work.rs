@@ -176,6 +176,10 @@ async fn presses(name: &str, source: &str, presses: &[&str]) {
     for rows in [10, 100, 1000] {
         let mut bench = Bench::new(source).await;
         bench.fill(rows).await;
+        if source.contains("put:put(s)") {
+            bench.send(None, "put").await;
+            settle().await;
+        }
         for others in [0, 1] {
             let mut tab = bench.tab(1).await;
             let mut other = Vec::new();
@@ -315,6 +319,28 @@ async fn count_request() {
             ("CONTENT", "<p>{answer.error ?? \"idle\"}</p>"),
         ];
         presses("request", &page(parts), ALL).await;
+    }
+}
+
+/// Reading a field of an instance gives the page the route of the directory.
+#[tokio::test]
+async fn count_instance() {
+    if alone() {
+        let parts: Parts = &[
+            (
+                "type Row",
+                "type Likes = {likes:Default<number,0>}; const like = handler<{},Likes>((_,s)=>{s.likes+=1;}); const Card = pattern((s:PatternState<Likes>)=>({like:like(s), likes:s.likes, [UI]:<b>{s.likes}</b>})); type CardRef = InstanceRef<{likes:number}>; type Row",
+            ),
+            ("type PatternState", "type InstanceRef,type PatternState"),
+            ("STATE", "; card?:CardRef"),
+            (
+                "HANDLERS",
+                "const put = handler<void,State>((_,s)=>{const card:CardRef = Card({}); s.card=card;});",
+            ),
+            ("VERBS", "put:put(s),"),
+            ("CONTENT", "<p>{s.card?.likes ?? 0}</p>"),
+        ];
+        presses("an instance beside the list", &page(parts), ALL).await;
     }
 }
 
