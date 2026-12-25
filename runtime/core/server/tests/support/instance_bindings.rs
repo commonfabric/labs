@@ -6155,7 +6155,7 @@ export const Page=pattern((s:PatternState<{entries:{page:Titled}[];page?:Wish<Ti
     let server = Server::start(dir.path(), 99).await;
     let mut owner = server.connect(1).await;
     let space = space_for_root(&mut owner).await;
-    let card = pattern(&mut owner, space, CARD, 1).await;
+    let card = save_as(&mut owner, space, CARD, 1, false).await;
     let wrapper = pattern(&mut owner, space, WRAPPER, 2).await;
     let list = pattern(&mut owner, space, LIST, 3).await;
     let mut cards = vec![];
@@ -6172,7 +6172,7 @@ export const Page=pattern((s:PatternState<{entries:{page:Titled}[];page?:Wish<Ti
     let stored = entries(&list, chain[3]);
     let stores = instance(&mut owner, space, &list, 10, &stored).await;
     let page = [("page", Value::Ref(chain[3].1))];
-    let root = pattern(&mut owner, space, ROOT, 13).await;
+    let root = save_as(&mut owner, space, ROOT, 13, true).await;
     let root = instance(&mut owner, space, &root, 14, &page).await;
     designate(&mut owner, root).await;
     let finder = pattern(&mut owner, space, FINDER, 15).await;

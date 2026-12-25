@@ -219,6 +219,12 @@ async fn a_value_can_ask_whether_a_linked_note_can_be_drawn() {
 #[tokio::test]
 async fn a_list_that_requires_evidence_does_not_hide_the_other_values() {
     const SIGNED: &str = r#"
+import {handler,pattern,type AuthoredByCurrentUser,type Default,type PatternState,type WriteAuthorizedBy} from "@commonfabric/pattern-language";
+type State = {text:AuthoredByCurrentUser<WriteAuthorizedBy<Default<string,"">,typeof sign>>};
+const sign = handler<void,State>((_,s)=>{s.text="by hand";});
+export const Page = pattern((s:PatternState<State>)=>({sign:sign(s), shown:s.text}));
+"#;
+    const LISTS: &str = r#"
 import {handler,listWithSkip,pattern,requireIntegrity,UI,type AllowListingSkip,type CurrentPrincipal,type Default,type InstanceRef,type PatternState,type RequiresOwner} from "@commonfabric/pattern-language";
 type Evidence = readonly [{kind:"authored-by";subject:CurrentPrincipal}];
 type Note = InstanceRef<{shown:string}>;
@@ -232,16 +238,22 @@ export const Page = pattern((s:PatternState<State>)=>({
 "#;
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
-    let mut notes = Notes::new(&server, NOTE, 2).await;
+    let mut notes = Notes::new(&server, NOTE, 1).await;
     let space = notes.space;
     let signed = pattern(&mut notes.owner, space, SIGNED, 2).await;
-    let title = [("title", text("signed note"))];
-    let app = instance(&mut notes.owner, space, &signed, 20, &title).await;
-    notes.apps.push(app);
+    let signed = instance(&mut notes.owner, space, &signed, 20, &[]).await;
+    let mut sign = unit_event(&mut notes.owner, signed, "sign", 21).await;
+    sign.client_event_id = vec![21; 32];
+    let signs = invoke_when_free(&mut notes.owner, sign).await;
+    assert_eq!(result(&signs), &Value::Unit);
+    let lists = pattern(&mut notes.owner, space, LISTS, 3).await;
+    let title = [("title", text("listing note"))];
+    let lists = instance(&mut notes.owner, space, &lists, 22, &title).await;
+    notes.apps.extend([signed, lists]);
     notes.link(2, [1]).await;
     notes.link(0, [2]).await;
     let (rows, _) = notes.open(&server, 0).await;
-    assert_value(&rows, text("signed note"));
+    assert_value(&rows, text("listing note"));
     server.stop().await;
 }
 
