@@ -8892,3 +8892,51 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)
     assert!(wrong.is_empty(), "{wrong:#?}");
     server.stop().await;
 }
+
+/// Two people may read the prices. The output declares no readers of its own.
+#[tokio::test]
+async fn an_output_shows_only_to_the_two_people_who_may_read_its_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut ana, space) = setup(&server).await;
+    for member in [2, 3] {
+        let grant = SpaceVerb::Grant(person(member), Role::Writer);
+        commit(&mut ana, space, 10 + member, grant).await;
+    }
+    let source = format!(
+        r#"
+import {{handler, pattern, type AnyOf, type Confidential, type Default,
+    type PatternState}} from "@commonfabric/pattern-language";
+type Person<P> = {{type: "https://commonfabric.org/cfc/atom/User"; subject: P}};
+type Readers = readonly [AnyOf<readonly [Person<"{}">, Person<"{}">]>];
+type State = {{
+    prices: Confidential<Default<{{text: string}}[], []>, Readers>;
+    title: Default<string, "open title">;
+}};
+const add = handler<void, State>((_, s) => {{ s.prices.push({{text: "the price"}}); }});
+export const Page = pattern((s: PatternState<State>) => ({{
+    add: add(s), title: s.title, best: s.prices.at(0)?.text ?? "none",
+}}));
+"#,
+        did(&id(1)),
+        did(&id(2))
+    );
+    let lock = pattern(&mut ana, space, &source, 20).await;
+    let app = instance(&mut ana, space, &lock, 21, &[]).await;
+    let best = lock.views.active["entry#Page.best"];
+    let title = lock.views.active["entry#Page.title"];
+    assert!(holds(&rows(&mut ana, app, best, None).await, "none"));
+    let add = unit_event(&mut ana, app, "add", 22).await;
+    let reply = invoke(&mut ana, add).await;
+    assert_eq!(refused(&reply.replies[0].kind), None, "{reply:?}");
+    for (member, reads) in [(1, true), (2, true), (3, false)] {
+        let mut socket = server.connect(member).await;
+        assert!(holds(
+            &rows(&mut socket, app, title, None).await,
+            "open title"
+        ));
+        let shown = exchange(&mut socket, subscription(app.0, app.1, best)).await;
+        assert_eq!(holds(&shown, "the price"), reads, "person {member}");
+    }
+    server.stop().await;
+}

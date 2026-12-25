@@ -828,6 +828,9 @@ error: this write to a field anyone in the space may read reveals whether
   or a handler that read the result, or an effect request computed from it.
   The influences are the predicates, the join keys, the order keys, the
   references followed, and the bounds of a window or an aggregate.
+  An output is no write. If its type declares no readers, the compiler
+  refuses no flow into it. The output carries the label of what it shows,
+  and the kernel decides for each reader.
 - **PLAN-85.** The analysis is part of the checker (PLAN-67). It needs type
   checking, resolution, and label derivation, and it needs no lowering and
   no engine. It reports on every body the checker accepts, so a handler is

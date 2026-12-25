@@ -828,9 +828,9 @@ return {{ open: s.open }}; }});"#
             "const m = new Map<string, number>(); for (const i of s.items) {{ {body} }}"
         ))
     };
-    let d = refused(&looped("if (i.n > 0) m.set(i.name, 1);"), "D18");
-    assert_eq!(d.line, 6, "{d:?}");
-    assert!(d.message.contains("branch reads n"), "{d:?}");
+    let flow = private_output(&looped("if (i.n > 0) m.set(i.name, 1);"), "n");
+    assert!(flow.location.starts_with("main.tsx:6:"), "{flow:?}");
+    assert!(flow.branch.iter().any(|read| read.read == "n"), "{flow:?}");
     // Only an export that reads the `Map` depends on the values in it.
     accepted(&looped("m.set(i.name, i.n);"));
     accepted(&source("const m = count(s.items);"));

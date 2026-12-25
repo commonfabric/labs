@@ -80,6 +80,79 @@ fn refused(r: &CompileRequest, rule: &str) -> Diagnostic {
     ds.into_iter().next().unwrap()
 }
 
+/// The flow of an output that reads the private `read` and whose type declares
+/// no readers. The kernel decides about it where somebody reads the output.
+#[track_caller]
+fn private_output(r: &CompileRequest, read: &str) -> flow::Verdict {
+    let response = parity(r);
+    let CompileResponse::Analyzed {
+        executable: Some(plan),
+        ..
+    } = &response
+    else {
+        panic!("{response:?}")
+    };
+    let links = plan.links.iter().map(|l| (&l.plan_bytes, &l.flows));
+    for (bytes, flows) in links.chain([(&plan.plan_bytes, &plan.flows)]) {
+        let (executable, _) = decode_hashed_executable(bytes).unwrap();
+        let private = |read: &&flow::Influence| {
+            let policy = read.policy.map(commonfabric_core_ir::plan::PolicyId);
+            let policy = policy.and_then(|id| executable.policies.get(&id));
+            policy.is_some_and(|policy| !policy.confidentiality.clauses.is_empty())
+        };
+        for flow in flows {
+            let reads = flow.value.iter().chain(&flow.branch);
+            if flow.sink.starts_with("output ")
+                && flow.decision == flow::Decision::DecidedAtRunTime
+                && reads.filter(private).any(|found| found.read == read)
+            {
+                return flow.clone();
+            }
+        }
+    }
+    panic!("no output reads {read}: {:?}", plan.flows)
+}
+
+#[test]
+fn an_output_may_have_fewer_readers_than_its_space() {
+    let source = |readers: &str, output: &str| {
+        request(&format!(
+            r#"import {{pattern, type Confidential, type CurrentPrincipal, type Default, type PatternState}} from '@commonfabric/pattern-language';
+type Person<Did> = {{ type: 'https://commonfabric.org/cfc/atom/User'; subject: Did }};
+type Pair = readonly [{{ anyOf: readonly [Person<'alice'>, Person<'bob'>] }}];
+type Alice = readonly [Person<'alice'>];
+type Readers = {readers};
+type State = {{ prices: Confidential<Default<number[], []>, Readers>; open: Default<number, 1> }};
+export default pattern((s: PatternState<State>){output} => ({{ best: s.prices.at(0) ?? 0, open: s.open }}));"#
+        ))
+    };
+    for readers in ["Pair", "Alice", "readonly [Person<CurrentPrincipal>]"] {
+        for output in ["", ": { best: number; open: number }"] {
+            let (compiled, plan) = accepted(&source(readers, output));
+            let decision = |name: &str| {
+                let sink = format!("output {name}");
+                let flow = compiled.flows.iter().find(|flow| flow.sink == sink);
+                &flow.expect("the flow of the output").decision
+            };
+            assert_eq!(decision("best"), &flow::Decision::DecidedAtRunTime);
+            assert_eq!(decision("open"), &flow::Decision::Allowed);
+            // Nothing in the plan claims readers for the output.
+            assert!(
+                plan.views
+                    .values()
+                    .all(|view| view.label == commonfabric_core_ir::plan::LabelExpr::Dynamic)
+            );
+        }
+    }
+    // The type of the output declares its readers, and Bob may read the prices.
+    let output =
+        |readers: &str| format!(": {{ best: Confidential<number, {readers}>; open: number }}");
+    accepted(&source("Pair", &output("Pair")));
+    accepted(&source("Pair", &output("Alice")));
+    let error = refused(&source("Alice", &output("Pair")), "D18");
+    assert!(error.message.contains("output best"), "{error:?}");
+}
+
 #[test]
 fn a_tagged_union_converts_to_a_record_only_after_a_guard() {
     let source = |body: &str| {
@@ -1361,10 +1434,10 @@ fn indexed_confidential_type_and_unused_read_still_contribute_to_admission() {
 }
 
 #[test]
-fn private_predicate_reaching_public_titles_is_rejected() {
+fn an_output_carries_a_private_predicate() {
     let src=LIST.replace("type Item=", "type Team=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}];type Item=").replace("handler,pattern,", "handler,pattern,type Confidential,").replace("priority:Default<number,1>","priority:Confidential<number,Team>").replace("const add=handler<{title:string},State>(({title},s)=>{s.items.push({title});});","").replace("add:add(s),count:s.items.length","titles:s.items.filter(item=>item.priority>0).map(item=>item.title)");
-    let d = refused(&request(&src), "D18");
-    assert!(d.message.contains("titles") && d.message.contains("priority"));
+    let flow = private_output(&request(&src), "priority");
+    assert_eq!(flow.sink, "output titles");
 }
 
 #[test]
@@ -1660,15 +1733,15 @@ fn reductions_keep_predicate_influences_and_return_a_single_row() {
 }
 
 #[test]
-fn private_order_and_slice_bounds_cannot_select_public_rows() {
+fn an_output_carries_a_private_order_and_a_private_bound() {
     let src = r#"import {pattern,type PatternState,type Confidential} from '@commonfabric/pattern-language';
     type Team=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"alice"}];
     type State={items:{title:string;priority:Confidential<number,Team>}[];limit:Confidential<number,Team>};
     export const List=pattern((s:PatternState<State>)=>({names:s.items.slice(0,s.limit).map(i=>i.title)}))"#;
-    refused(&request(src), "D18");
-    refused(
+    private_output(&request(src), "limit");
+    private_output(
         &request(&src.replace("slice(0,s.limit)", "toSorted((a,b)=>a.priority-b.priority)")),
-        "D18",
+        "priority",
     );
 }
 
@@ -1832,7 +1905,7 @@ fn value_branches_are_lazy_and_retain_only_live_inputs() {
     assert_eq!(query.parameters.len(), 3);
     let guarded=src.replace("type PatternState","type PatternState,type Confidential")
       .replace("shown:boolean", "shown:Confidential<boolean,readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}]>");
-    refused(&request(&guarded), "D18");
+    private_output(&request(&guarded), "shown");
 }
 
 #[test]
@@ -2061,9 +2134,9 @@ fn private_map_aggregation_only_affects_its_consumers() {
             .iter()
             .any(|v| matches!(v, commonfabric_core_ir::plan::ViewInput::Relation { .. }))
     );
-    refused(
+    private_output(
         &request(&source.replace("total:s.visible", "total:totals.get('subtotal') ?? 0")),
-        "D18",
+        "amount",
     );
 }
 
@@ -2254,7 +2327,7 @@ export const Twice=pattern((s:PatternState<{n:number}>)=>({result:s.n*2}));
     assert_eq!(plan.sub_plans.len(), 1);
     let source = req.modules.get_mut("main.tsx").unwrap();
     *source = source.replace("{n:number}", "{n:Confidential<number,Team>}");
-    assert!(refused(&req, "D18").message.contains("alice"));
+    private_output(&req, "n");
 }
 
 #[test]
@@ -2294,7 +2367,7 @@ export const Panel=pattern((s:PatternState<{title:string}>)=>({[UI]:<div><Headin
 }
 
 #[test]
-fn nested_child_cannot_publish_a_confidential_argument() {
+fn an_output_of_a_nested_child_carries_a_confidential_argument() {
     let req = request(
         r#"
 import {UI,pattern,type PatternState,type Confidential} from '@commonfabric/pattern-language';
@@ -2306,11 +2379,7 @@ export const App=pattern((s:PatternState<{secret:Confidential<string,Team>}>)=>(
 }));
 "#,
     );
-    let error = refused(&req, "D18");
-    assert!(
-        error.message.contains("alice") && error.message.contains("secret"),
-        "{error:?}"
-    );
+    assert_eq!(private_output(&req, "secret").sink, "output copy");
 }
 
 #[test]
@@ -3617,10 +3686,18 @@ fn a_grandchild_reads_a_list_with_the_readers_that_its_parent_declares() {
     export const Page=pattern((s:PatternState<{list:Item[]}>)=>({[UI]:<Child items={s.list}/>}));
     "#;
     linked(&request(source));
+    let bob = "type Bob=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'bob'}];\n    interface Item";
     refused(
-        &request(&source.replace(":{size:Confidential<number,Alice>}", "")),
+        &request(&source.replace("interface Item", bob).replace(
+            "size:Confidential<number,Alice>",
+            "size:Confidential<number,Bob>",
+        )),
         "D18",
     );
+    // Without declared readers the output carries those of the list.
+    linked(&request(
+        &source.replace(":{size:Confidential<number,Alice>}", ""),
+    ));
 }
 
 #[test]
@@ -3645,8 +3722,8 @@ fn a_write_ceiling_does_not_take_the_readers_of_an_output() {
 }
 
 #[test]
-fn a_confidential_member_output_cannot_be_published() {
-    refused(
+fn an_output_carries_the_readers_of_a_members_output() {
+    private_output(
         &request(
             r#"
     import {pattern,type Confidential,type PatternState,type InstanceRef} from '@commonfabric/pattern-language';
@@ -3655,7 +3732,7 @@ fn a_confidential_member_output_cannot_be_published() {
     export const App=pattern((s:PatternState<{item:InstanceRef<Item>}>)=>({title:s.item.label}));
     "#,
         ),
-        "D18",
+        "label",
     );
 }
 
@@ -3942,15 +4019,15 @@ fn collection_read_methods_verify_in_both_compiler_hosts() {
 }
 
 #[test]
-fn private_fields_and_computed_windows_cannot_feed_public_outputs() {
-    for expression in [
-        "s.items.reduce((sum,r)=>sum+r.n,0)",
-        "s.items.flatMap(r=>[r.n])",
-        "s.items.map(r=>r.n).join()",
-        "s.items.findIndex(r=>r.n>0)",
-        "s.items.slice(0,s.limit+1).map(r=>r.title)",
+fn an_output_carries_private_fields_and_computed_windows() {
+    for (expression, read) in [
+        ("s.items.reduce((sum,r)=>sum+r.n,0)", "n"),
+        ("s.items.flatMap(r=>[r.n])", "n"),
+        ("s.items.map(r=>r.n).join()", "n"),
+        ("s.items.findIndex(r=>r.n>0)", "n"),
+        ("s.items.slice(0,s.limit+1).map(r=>r.title)", "limit"),
     ] {
-        refused(
+        private_output(
             &request(&format!(
                 r#"
         import {{pattern,type PatternState,type Confidential}} from '@commonfabric/pattern-language';
@@ -3959,7 +4036,7 @@ fn private_fields_and_computed_windows_cannot_feed_public_outputs() {
         export const Read=pattern((s:PatternState<{{items:Item[];limit:Confidential<number,Team>}}>)=>({{result:{expression}}}));
         "#
             )),
-            "D18",
+            read,
         );
     }
 }
@@ -4029,7 +4106,7 @@ fn a_private_read_carried_between_for_each_iterations_stays_private() {
             return {previous};
         });
     "#;
-    refused(&request(source), "D18");
+    private_output(&request(source), "n");
 }
 
 #[test]
@@ -11575,9 +11652,8 @@ fn an_exported_list_carries_the_state_its_callback_reads() {
             format!("{list}, [UI]: <p>{{s.items.length}}</p>"),
         ] {
             let source = TEAM_ROWS.replace("HELPER\n", "").replace("LIST", &list);
-            let d = refused(&request(&source), "D18");
-            assert!(d.message.contains("output list"), "{list} {d:?}");
-            assert!(d.message.contains("reads secret"), "{list} {d:?}");
+            let flow = private_output(&request(&source), "secret");
+            assert_eq!(flow.sink, "output list", "{list}");
             accepted(&request(
                 &source.replace("Confidential<number, Team>", "number"),
             ));
@@ -11605,8 +11681,7 @@ function run(xs: number[], secret: number): number {{ {body} }}"
         let source = TEAM_ROWS
             .replace("HELPER", &helper)
             .replace("LIST", "run(s.items.map(i => i.n), s.secret)");
-        let d = refused(&request(&source), "D18");
-        assert!(d.message.contains("reads secret"), "{body} {d:?}");
+        private_output(&request(&source), "secret");
         accepted(&request(
             &source.replace("Confidential<number, Team>", "number"),
         ));
