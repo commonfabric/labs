@@ -1051,3 +1051,179 @@ fn a_field_type_integrity_requirement_needs_verification_without_a_type_conversi
     );
     assert_eq!(compare(&b, &a, &lock, &lock), Err(LoosenedIntegrity(FIELD)));
 }
+
+/// Judges a save where `recompiled` is what this compiler makes of the source
+/// of `installed`.
+fn judge(
+    installed: &ExecutablePlan,
+    recompiled: &ExecutablePlan,
+    candidate: &ExecutablePlan,
+) -> Result<UpgradePlan, UpgradeRejection> {
+    let lock = lock(&[
+        (4, LockScope::Policy, Some("floor")),
+        (5, LockScope::Policy, Some("ceiling")),
+    ]);
+    let current = verify_plan(installed).unwrap();
+    let recompiled = verify_plan(recompiled).unwrap();
+    let candidate = verify_plan(candidate).unwrap();
+    let mut input = UpgradeCheckInput::new(
+        &current,
+        &candidate,
+        LockUpgradeInput {
+            current: &lock,
+            candidate: &lock,
+        },
+    );
+    input.labels = LabelBasis::Recompiled(&recompiled);
+    verify_upgrade(&input)
+}
+
+const TARGETS: [Target; 3] = [FIELD, Target::Relation(R), Target::Existence(R)];
+
+fn both(users: &[&str]) -> IntegrityExpr {
+    IntegrityExpr::All {
+        terms: users.iter().map(|user| evidence(user)).collect(),
+    }
+}
+
+#[test]
+fn a_label_that_only_the_compiler_loosens_is_accepted_and_named_in_the_report() {
+    for target in TARGETS {
+        let strict = labeled(target, policy(&["a"], both(&["a", "b"])));
+        for (loose, change) in [
+            (
+                labeled(target, policy(&["a", "b"], both(&["a", "b"]))),
+                Change::LoosenedConfidentiality,
+            ),
+            (
+                labeled(target, policy(&["a"], evidence("a"))),
+                Change::LoosenedIntegrity,
+            ),
+        ] {
+            assert!(judge(&strict, &strict, &loose).is_err());
+            let report = judge(&strict, &loose, &loose).unwrap();
+            let expected = [SchemaChange { target, change }];
+            assert_eq!(report.changes, expected);
+            assert_eq!(report.by_runtime, expected);
+            assert_eq!(expected[0].row_work(), RowWork::NoRowRewrite);
+            assert_eq!(label_difference(&strict, &loose), LabelDifference::Looser);
+            assert_eq!(label_difference(&loose, &strict), LabelDifference::Stricter);
+        }
+        assert_eq!(label_difference(&strict, &strict), LabelDifference::None);
+    }
+}
+
+#[test]
+fn a_label_that_the_source_loosens_is_refused_whatever_the_compiler_did() {
+    for target in TARGETS {
+        let readers = |users: &[&str]| labeled(target, policy(users, evidence("a")));
+        let refused = Err(LoosenedConfidentiality(target));
+        // The compiler left the label alone, loosened it, and tightened it.
+        for (installed, recompiled) in [
+            (&["a"][..], &["a"][..]),
+            (&["a"], &["a", "b"]),
+            (&["a", "b"], &["a"]),
+        ] {
+            assert_eq!(
+                judge(
+                    &readers(installed),
+                    &readers(recompiled),
+                    &readers(&["a", "b", "c"])
+                ),
+                refused
+            );
+        }
+    }
+}
+
+#[test]
+fn undoing_what_the_compiler_tightened_is_no_loosening() {
+    for target in TARGETS {
+        let wide = labeled(target, policy(&["a", "b"], evidence("a")));
+        let narrow = labeled(target, policy(&["a"], evidence("a")));
+        assert!(judge(&wide, &narrow, &wide).unwrap().changes.is_empty());
+
+        // Existing rows need the tighter label even if no source changed.
+        let report = judge(&wide, &narrow, &narrow).unwrap();
+        assert_eq!(report.by_runtime, report.changes);
+        assert_eq!(report.changes[0].row_work(), RowWork::RewriteRowHeaders);
+    }
+}
+
+#[test]
+fn the_report_keeps_the_changes_of_the_source_apart_from_those_of_the_compiler() {
+    let installed = labeled(FIELD, policy(&["a"], evidence("a")));
+    let recompiled = labeled(FIELD, policy(&["a", "b"], evidence("a")));
+    let candidate = labeled(FIELD, policy(&["a", "b"], both(&["a", "b"])));
+    let report = judge(&installed, &recompiled, &candidate).unwrap();
+    let change = |change| SchemaChange {
+        target: FIELD,
+        change,
+    };
+    assert_eq!(
+        report.changes,
+        [
+            change(Change::LoosenedConfidentiality),
+            change(Change::RaisedIntegrityFloor)
+        ]
+    );
+    assert_eq!(report.by_runtime, [change(Change::LoosenedConfidentiality)]);
+}
+
+#[test]
+fn a_relation_and_its_fields_are_judged_against_one_plan() {
+    let relation = Target::Relation(R);
+    let author = policy(&["a"], IntegrityExpr::None);
+    let on_field = labeled(FIELD, author.clone());
+    let on_relation = labeled(relation, author);
+
+    // The compiler moved the label from the field to its relation.
+    judge(&on_field, &on_relation, &on_relation).unwrap();
+    // The source then removed it. The field alone passes against the
+    // recompiled plan, and the relation alone against the installed one.
+    assert_eq!(
+        judge(&on_field, &on_relation, &plan()),
+        Err(LoosenedConfidentiality(relation))
+    );
+}
+
+#[test]
+fn readers_and_writers_are_judged_against_one_plan() {
+    let slot = |private: bool, limited: bool| {
+        let mut plan = plan();
+        if private {
+            plan.policies.insert(P, policy(&["a"], IntegrityExpr::None));
+        }
+        let ceiling = PolicyId(5);
+        if limited {
+            plan.policies.insert(ceiling, policy(&[], evidence("a")));
+        }
+        let relation = plan.relations.get_mut(&R).unwrap();
+        let slot = relation.fields.get_mut(&F).unwrap();
+        slot.floor = private.then_some(P);
+        slot.write_ceiling = limited.then_some(ceiling);
+        plan
+    };
+    // The compiler replaced one restriction by the other, and the source then
+    // removed the new one. Each plan alone lacks one of them.
+    let (private, limited, open) = (slot(true, false), slot(false, true), slot(false, false));
+    for (installed, recompiled, refusal) in [
+        (&private, &limited, LoosenedIntegrity(FIELD)),
+        (&limited, &private, LoosenedConfidentiality(FIELD)),
+    ] {
+        judge(installed, recompiled, recompiled).unwrap();
+        assert_eq!(judge(installed, recompiled, &open), Err(refusal));
+    }
+}
+
+#[test]
+fn a_field_that_the_recompiled_plan_lacks_is_judged_against_the_installed_plan() {
+    let strict = labeled(FIELD, policy(&["a"], evidence("a")));
+    let loose = labeled(FIELD, policy(&["a", "b"], evidence("a")));
+    let mut without = plan();
+    stored(&mut without, &[]);
+    assert_eq!(
+        judge(&strict, &without, &loose),
+        Err(LoosenedConfidentiality(FIELD))
+    );
+}
