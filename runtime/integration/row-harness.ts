@@ -529,7 +529,9 @@ export async function gotoRow(page: Page, view: AppView, identity: Identity) {
           db.close();
           held.onerror = () => reject(held.error);
           held.onsuccess = () =>
-            resolve((seed.result ?? held.result)?.principal ?? null);
+            resolve(
+              (seed.result?.held ? held : seed).result?.principal ?? null,
+            );
         };
       });
     }, { args: [server.origin] });

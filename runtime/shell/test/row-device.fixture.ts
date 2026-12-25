@@ -30,10 +30,12 @@ export function readBrowserDevice() {
       db.close();
       read.onerror = () => reject(read.error);
       read.onsuccess = () => {
-        if (seed.result && (read.result || seed.result.deviceKey)) {
+        // A device with a held key leaves an expired one for an older build.
+        const { held: moved } = seed.result ?? {};
+        if (!!moved !== !!read.result || seed.result?.deviceKey) {
           return reject(new Error("An older build would read this device"));
         }
-        const device = seed.result ?? read.result;
+        const device = moved ? read.result : seed.result;
         const key = device?.deviceKey;
         const held = key?.privateKey instanceof CryptoKey &&
           !key.privateKey.extractable && key.publicKey instanceof Uint8Array;

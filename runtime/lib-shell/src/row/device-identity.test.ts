@@ -272,17 +272,20 @@ describe("DeviceIdentity", () => {
 
     /**
      * Opens the stored device as a build does that knows no held key: it reads
-     * one key, and stops at a record without a seed.
+     * one key, stops at a record without a seed, and opens no expired link.
      */
-    async function olderRestore(port: object) {
+    async function olderRestore(port: object, now = BigInt(Date.now())) {
       const data = await binaryRecords(port).read("cf.row.device.v1") as
-        | { deviceSeed?: Bytes }
+        | { deviceSeed?: Bytes; chain: [Bytes] }
         | undefined;
       if (!data) return undefined;
       if (data.deviceSeed?.length !== 32) {
         throw new Error("Invalid stored device");
       }
-      return new SigningKey(data.deviceSeed).did;
+      const { delegate, expires } = decodeDelegation(data.chain[0]);
+      if (expires! <= now) return undefined;
+      expect(new SigningKey(data.deviceSeed).did).toBe(delegate);
+      return delegate;
     }
 
     /** Puts a held device where the first builds with held keys stored it. */
@@ -339,12 +342,31 @@ describe("DeviceIdentity", () => {
 
     it("moves a held device whose link has expired", async () => {
       const start = BigInt(Date.now());
-      const { port } = await saveHeldAtOlderKey(start + hour);
+      const { held, port } = await saveHeldAtOlderKey(start + hour);
 
       expect(await DeviceIdentity.restore(port, () => start + hour))
         .toBeUndefined();
 
+      expect((await savedDevice(port)).chain).toEqual(held.chain);
       expect(await olderRestore(port)).toBeUndefined();
+    });
+
+    it("returns no device where an expired one cannot be moved", async () => {
+      const start = BigInt(Date.now());
+      const { port } = await saveHeldAtOlderKey(start + hour);
+      using reported = stub(console, "error");
+      const clone = structuredClone;
+      using _ = stub(globalThis, "structuredClone", (value) => {
+        if (value && typeof value === "object" && "held" in value) {
+          throw new DOMException("", "QuotaExceededError");
+        }
+        return clone(value);
+      });
+
+      expect(await DeviceIdentity.restore(port, () => start + hour))
+        .toBeUndefined();
+
+      expect(reported.calls).toHaveLength(1);
     });
 
     it("keeps a renewal stored while it moves a held device", async () => {
@@ -385,6 +407,106 @@ describe("DeviceIdentity", () => {
       expect(device?.did).toBe(did);
       expect(DeviceKey.restore((await savedDevice(port)).deviceKey).did)
         .toBe(did);
+    });
+
+    it("opens no device after an older build signed out", async () => {
+      const start = BigInt(Date.now());
+      const { port } = await saveSeed(start + hour);
+      expect(await DeviceIdentity.restore(port, () => start)).toBeDefined();
+
+      // An older build removes the only record that it knows.
+      await binaryRecords(port).write("cf.row.device.v1", undefined);
+
+      expect(await DeviceIdentity.restore(port, () => start)).toBeUndefined();
+      expect(await binaryRecords(port).readAll(deviceKeys))
+        .toEqual([undefined, undefined]);
+    });
+
+    it("keeps an older build's sign-in stored while the seed was read", async () => {
+      const start = BigInt(Date.now());
+      const { port } = await saveSeed(start + hour);
+      const { did, port: other } = await saveSeed(start + hour);
+      using paused = pauseMigration();
+      const restoring = DeviceIdentity.restore(port, () => start);
+      await paused.reached;
+
+      await binaryRecords(port).write(
+        "cf.row.device.v1",
+        await binaryRecords(other).read("cf.row.device.v1"),
+      );
+      paused.resume();
+      await restoring;
+
+      expect(await olderRestore(port)).toBe(did);
+    });
+
+    it("moves a device that another tab gave a held key while the seed was read", async () => {
+      const start = BigInt(Date.now());
+      const { did, port } = await saveSeed(start + hour);
+      const { deviceSeed } = await binaryRecords(port).read(
+        "cf.row.device.v1",
+      ) as { deviceSeed: Bytes };
+      const deviceKey = (await DeviceKey.fromSeed(deviceSeed))!.record;
+      using paused = pauseMigration();
+      const restoring = DeviceIdentity.restore(port, () => start);
+      await paused.reached;
+
+      // The build of that tab leaves the held key where it found the seed.
+      await binaryRecords(port).update("cf.row.device.v1", (current) => {
+        const { deviceSeed: _, ...rest } = current as { deviceSeed: Bytes };
+        return { ...rest, deviceKey };
+      });
+      paused.resume();
+      await restoring;
+
+      expect(await olderRestore(port)).toBeUndefined();
+      expect((await DeviceIdentity.restore(port, () => start))?.did).toBe(did);
+    });
+
+    it("renews a device that is stored with its seed", async () => {
+      using _ = stub(
+        crypto.subtle,
+        "importKey",
+        () => Promise.reject(new DOMException("", "NotSupportedError")),
+      );
+      const start = BigInt(Date.now());
+      const { did, person, port } = await saveSeed(start + hour);
+      const device = (await DeviceIdentity.restore(port, () => start))!;
+      const newer = statement(person, did, start, {
+        scope: fullScope,
+        expires: start + 2n * hour,
+      });
+
+      await device.accept(newer);
+
+      expect(await olderRestore(port, start + hour)).toBe(did);
+    });
+
+    it("keeps the held device beside an older text copy", async () => {
+      const start = BigInt(Date.now());
+      const { chain, did, person } = await saveSeed(start + hour);
+      const text = JSON.stringify({
+        principal: person.did,
+        deviceSeed: new Uint8Array(32).toHex(),
+        chain: chain.map((bytes) => bytes.toBase64()),
+      });
+      let copy: string | null = null;
+      const port = { getItem: () => copy, removeItem: () => copy = null };
+      const device = await DeviceIdentity.link(
+        port,
+        () => Promise.resolve(new SigningKey()),
+        server.did,
+        start + hour,
+        () => Promise.resolve(),
+        () => start,
+      );
+      copy = text;
+
+      const restored = await DeviceIdentity.restore(port, () => start);
+
+      expect(restored?.did).toBe(device.did);
+      expect(restored?.did).not.toBe(did);
+      expect(copy).toBeNull();
     });
 
     it("forgets the device wherever a build stored it", async () => {

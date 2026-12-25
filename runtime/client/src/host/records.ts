@@ -2,6 +2,9 @@
 
 const fallback = new WeakMap<object, Map<string, unknown>>();
 
+/** The keys of one transaction, at least one. */
+type Keys = readonly [string, ...string[]];
+
 /** Replaces the values of some keys by the ones it returns, in the same order. */
 type Change = (values: unknown[]) => readonly unknown[];
 
@@ -11,7 +14,7 @@ type Change = (values: unknown[]) => readonly unknown[];
  */
 function transact(
   scope: object,
-  keys: readonly string[],
+  keys: Keys,
   change?: Change,
 ): Promise<unknown[]> {
   if (typeof indexedDB === "undefined" && typeof document === "undefined") {
@@ -75,10 +78,10 @@ export function binaryRecords(scope: object = globalThis) {
     update,
 
     /** Reads several keys at one point in time. */
-    readAll: (keys: readonly string[]) => transact(scope, keys),
+    readAll: (keys: Keys) => transact(scope, keys),
 
     /** Changes several keys in one step, or none of them. */
-    updateAll: async (keys: readonly string[], change: Change) =>
+    updateAll: async (keys: Keys, change: Change) =>
       await transact(scope, keys, change),
   };
 }
