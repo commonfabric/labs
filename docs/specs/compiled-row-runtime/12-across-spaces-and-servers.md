@@ -644,10 +644,10 @@ fields may carry.
   `plan-changed` until one of the two plans has the names of the other. A call
   has the same outcome wherever its verb no longer takes its arguments or
   returns what the caller expects. A caller without the role for the verb gets
-  the same refusal as before the upgrade. The save, and a check of it, have a notice for each binding of an
-  input in the same space, which names both patterns and the verb. There is no
-  notice for a caller in another space, for a reference in a row, or for a
-  save on a branch.
+  the same refusal as before the upgrade. The save, and a check of it, have a
+  notice for each binding of an input in the same space, which names both
+  patterns and the verb. There is no notice for a caller in another space, for
+  a reference in a row, or for a save on a branch.
 - **XSPACE-38.** When a binding is made, fields are matched by exported
   name and type as [DATA-34](05-data-model.md) says, and the binding stores
   the match. After that a field is matched by its identifier. It is never
