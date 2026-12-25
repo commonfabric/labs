@@ -1,0 +1,50 @@
+# Kills a server in the middle of an import and opens its folder with an older
+# one. Uses the programs that an earlier run of this branch built. Nothing
+# deploys them. The branch is deleted after the measurement.
+name: Measurement of a rollback (not a release)
+
+on:
+  push:
+    branches: [claude/measure-saves-beside-import]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  rollback:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: from the first change to main
+            new: before
+            old: main
+          - name: from the second change to the first
+            new: after
+            old: before
+    name: ${{ matrix.name }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      NEW: ${{ matrix.new }}
+      OLD: ${{ matrix.old }}
+    steps:
+      - name: Check out the branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch the programs
+        run: |
+          mkdir -p "$RUNNER_TEMP/cf/main" "$RUNNER_TEMP/cf/before" "$RUNNER_TEMP/cf/after"
+          gh run download 51683465340 --repo "$GITHUB_REPOSITORY" --name cf --dir "$RUNNER_TEMP/cf/main"
+          for side in before after; do
+            gh run download 51692637901 --repo "$GITHUB_REPOSITORY" --name "measurement-only-$side" --dir "$RUNNER_TEMP/cf/$side"
+          done
+          chmod +x "$RUNNER_TEMP"/cf/*/cf
+          grep -H . "$RUNNER_TEMP"/cf/*/SOURCE_COMMIT
+
+      - name: Kill, and open with the older server
+        run: python3 measure/restart.py "$RUNNER_TEMP/cf/$NEW/cf" "$RUNNER_TEMP/cf/$OLD/cf" "$RUNNER_TEMP/rst" measure/mirror.ts 20
