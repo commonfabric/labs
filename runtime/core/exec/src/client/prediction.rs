@@ -106,7 +106,8 @@ pub(super) fn arguments(
                 }
             }
             EventArgument::Payload { name }
-                if name.index_key() == b"detail" && !gesture.payload.contains_key(name) =>
+                if name.index_key() == b"detail"
+                    && gesture.event_type.index_key() == b"cf-selection-change" =>
             {
                 selection(plan, input, gesture, &supplier(labels)?)?
             }
