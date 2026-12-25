@@ -7,6 +7,8 @@ use crate::{
     runtime::QueryOrder,
 };
 use commonfabric_core_kernel::Label;
+#[cfg(not(target_arch = "wasm32"))]
+use commonfabric_core_kernel::links::may_follow;
 use commonfabric_core_store::schema::Value as Stored;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -441,72 +443,17 @@ fn has_nested_return(body: &Block) -> bool {
     false
 }
 
-/// The ambient space boundary at an outside destination (SPACE-21).
-/// A missing or fenced member relation grants no public access.
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub struct LinkAudience {
-    everyone_reads: bool,
-    withheld_by_selector: bool,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl LinkAudience {
-    pub fn new(members: &commonfabric_core_store::members::Members) -> Self {
-        use commonfabric_core_store::members::Subject;
-        Self {
-            withheld_by_selector: false,
-            everyone_reads: members
-                .get(Subject::Everyone)
-                .is_some_and(|m| m.role.can_read()),
-        }
-    }
-
-    /// A mounted destination also reveals the queries that selected its ancestors.
-    pub fn for_mount(self, plan: &ExecutablePlan, path: impl IntoIterator<Item = ViewId>) -> Self {
-        Self {
-            withheld_by_selector: self.withheld_by_selector
-                || path.into_iter().any(|view| !self.permits(plan, view)),
-            ..self
-        }
-    }
-
-    // Local membership reads rely on the space boundary during evaluation.
-    // At public egress the row must also fit that boundary. Check the
-    // producing query so unrelated views keep their own release decisions.
-    fn permits(self, plan: &ExecutablePlan, view: ViewId) -> bool {
-        if self.withheld_by_selector {
-            return false;
-        }
-        if self.everyone_reads {
-            return true;
-        }
-        let query = &plan.queries[&plan.views[&view].query];
-        let mut seen = query.dependencies(plan).functions;
-        let mut pending: Vec<_> = seen.iter().copied().collect();
-        while let Some(id) = pending.pop() {
-            let function = &plan.functions[id.0 as usize];
-            if function.body.reads_viewer_role() || function.body.reads_space_members() {
-                return false;
-            }
-            pending.extend(function.calls.iter().copied().filter(|id| seen.insert(*id)));
-        }
-        true
-    }
-}
-
 /// Replaces link columns with the checked display values before diffing.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn release_links(
     plan: &ExecutablePlan,
-    audience: LinkAudience,
+    viewer: &str,
     image: &mut Image,
     mut address: impl FnMut([u8; 32]) -> Option<String>,
     valid: impl Fn(&str) -> bool,
 ) {
     for (&(view, _), output) in image {
         let mut released = PlanSet::new();
-        let mut permits_outside = None;
         for hole in plan
             .templates
             .values()
@@ -529,18 +476,14 @@ pub fn release_links(
                 }
                 let value = match (&hole.sink, &field.value) {
                     (SinkClass::InsideLink, Some(Stored::Ref(id))) => address(*id),
-                    (SinkClass::OutsideLink, Some(Stored::Text(bytes)))
-                        if *permits_outside.get_or_insert_with(|| audience.permits(plan, view))
-                            && commonfabric_core_kernel::links::can_release(
-                                &output.existence,
-                                &row.label,
-                                &field.labels,
-                                constant,
-                            ) =>
-                    {
+                    (SinkClass::OutsideLink, Some(Stored::Text(bytes))) => {
+                        // A browser also ignores spaces around an address.
                         std::str::from_utf8(bytes)
                             .ok()
-                            .filter(|url| valid(url))
+                            .map(str::trim_ascii)
+                            .filter(|url| {
+                                valid(url) && may_follow(url, &field.labels, viewer, constant)
+                            })
                             .map(str::to_owned)
                     }
                     _ => None,
@@ -558,6 +501,31 @@ pub fn release_links(
                         ..withheld()
                     };
                 } else {
+                    *field = withheld();
+                }
+            }
+        }
+    }
+}
+
+/// Withholds each released outside address whose label `admits` refuses. A
+/// session with a limit on its reads still gets the rest of the view.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn withhold_outside_links(
+    plan: &ExecutablePlan,
+    image: &mut Image,
+    admits: impl Fn(&Label) -> bool,
+) {
+    for hole in plan.templates.values().flat_map(|template| {
+        let holes = template.holes.values().map(|hole| (template.view, hole));
+        holes.filter(|(_, hole)| hole.sink == SinkClass::OutsideLink)
+    }) {
+        let (view, hole) = hole;
+        for (_, output) in image.range_mut((view, 0)..=(view, u32::MAX)) {
+            for row in &mut output.rows {
+                if let Some(field) = row.fields.get_mut(&hole.field.0)
+                    && !field.labels.iter().all(&admits)
+                {
                     *field = withheld();
                 }
             }
@@ -839,7 +807,7 @@ pub(super) fn support_row(
             return Err(Refusal::Refused);
         }
         let ty = &column.ty;
-        let value = crate::cfc::project_field(
+        let mut value = crate::cfc::project_field(
             evaluator.world,
             (key.relation, field),
             ty,
@@ -850,6 +818,9 @@ pub(super) fn support_row(
             if !crate::cfc::readable(&value, c, labels).map_err(|_| Refusal::Refused)? {
                 return Err(Refusal::Refused);
             }
+        }
+        if crate::cfc::lost(plan, address, Some(&value)) {
+            value = Datum::new(Value::Reason(UnavailableReason::Error), value.label);
         }
         fields.insert(field.0, Field::pack(plan, ty, &value, labels)?);
     }

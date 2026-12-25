@@ -867,9 +867,15 @@ impl Machine<'_, '_, '_> {
                 if unavailable.is_some() && self.handler.is_some() {
                     return Err(Failure::read_refused());
                 }
-                if unavailable.is_none() {
-                    self.read_field(key, *field, &link)?;
-                }
+                // A row can lack the field, and a view then goes on without it.
+                let unavailable = match unavailable {
+                    None => match self.read_field(key, *field, &link) {
+                        Ok(_) => None,
+                        Err(failure) if self.isolated => Some(failure.reason().ok_or(failure)?),
+                        Err(failure) => return Err(failure),
+                    },
+                    unavailable => unavailable,
+                };
                 Value::Bool(unavailable.is_some_and(|r| reason.is_none_or(|wanted| wanted == r)))
             }
             MyRole { viewer, reference } => {
