@@ -10501,6 +10501,7 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)
 #[tokio::test]
 #[ignore]
 async fn measure_a_page_with_cards() {
+    use commonfabric_core_protocol::argument::Argument;
     use std::time::Instant;
     let board = r#"
 import {handler,pattern,type Default,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
