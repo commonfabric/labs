@@ -1293,7 +1293,7 @@ async fn an_event_names_an_instance_in_a_closed_space() {
     let mut spaces = Spaces::with(BOARD, KEEPER).await;
     let (space, instance) = spaces.board;
     let instance = Id::from_bytes(instance);
-    let stored = Argument::Handle(*ExternalInstance { space, instance }.handle().as_bytes());
+    let handle = *ExternalInstance { space, instance }.handle().as_bytes();
     let file = spaces.file(spaces.board);
     let aside = file.with_extension("aside");
     let obstruct = |_: &Spaces| {
@@ -1311,13 +1311,16 @@ async fn an_event_names_an_instance_in_a_closed_space() {
         panic!("{fields:?}")
     };
     let entry = fields.iter().map(|field| match field.name.as_str() {
-        "board" => (field.id, stored.clone()),
+        "board" => (field.id, Argument::Handle(handle)),
         _ => (field.id, Argument::Text("Note".into())),
     });
     let entry = Argument::Record(entry.collect());
     let events = [
         ("look", spaces.exported("look", [])),
-        ("choose", spaces.exported("choose", [stored])),
+        (
+            "choose",
+            spaces.exported("choose", [Argument::Handle(handle)]),
+        ),
         ("keep", spaces.exported("keep", [entry])),
     ];
     let mut answers = vec![];
