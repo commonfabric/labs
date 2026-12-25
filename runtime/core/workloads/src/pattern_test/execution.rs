@@ -1,6 +1,8 @@
 //! Executes one authenticated step against the preceding committed snapshot.
 
 use super::*;
+#[cfg(test)]
+use commonfabric_core_exec::runtime::{Destination, WritePolicy};
 use commonfabric_core_exec::{
     Refusal,
     cfc::{self, Session, resolve_readers},
@@ -9,7 +11,7 @@ use commonfabric_core_exec::{
     eval::{self, EventOrigin, OutputRow, QueryBindings},
     firing::Outcome,
     runtime::{
-        Change, Destination, WritePolicy, apply_rows,
+        Change, apply_rows,
         collaborative::{Address, TextWrite, durable},
     },
 };

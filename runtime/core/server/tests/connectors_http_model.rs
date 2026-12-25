@@ -214,7 +214,11 @@ impl Effect {
         let labels = LabelStore::open(outbox.store()).unwrap();
         let stamp = labels.class_shape(event.label).unwrap();
         assert_eq!(stamp.integrity(), label().integrity);
-        assert_eq!(stamp.confidentiality(), label().confidentiality);
+        // The answer has the readers of its request.
+        let request = outbox.request(self.id).unwrap().unwrap();
+        let asked = labels.class_shape(request.request_label);
+        let readers = asked.map_or(&[][..], |label| label.confidentiality());
+        assert_eq!(stamp.confidentiality(), readers);
         event.response
     }
 

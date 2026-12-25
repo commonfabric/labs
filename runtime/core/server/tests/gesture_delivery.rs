@@ -3978,9 +3978,9 @@ export default pattern((s:PatternState<State>)=>{{
     let server = serve_requests(dir.path(), &second, "model").await;
     run_verb(server.ready.address, &second, "hide", 9).await;
     answer_prompt(&server, view, 1, "private", "a hidden answer").await;
-    // For the other person the field has its default value, and the page asks
-    // with that one.
-    answer_prompt(&server, view, 2, "", "another answer").await;
+    // The constant that the handler stored has no readers of its own. The page of
+    // the other person asks with that person's access and gets its own answer.
+    answer_prompt(&server, view, 2, "private", "another answer").await;
     let (_reader, after) = read_answer(&server, view, 2).await;
     assert!(shows(&after, "another answer"), "{after:?}");
     assert!(!shows(&after, "a hidden answer"), "{after:?}");

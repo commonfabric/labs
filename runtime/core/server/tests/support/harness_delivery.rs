@@ -58,12 +58,26 @@ fn origin(readers: &[u8]) -> ExecutablePlan {
     send.effects.creates.clear();
     if !readers.is_empty() {
         // A generated prompt has a requester even without an authorship witness.
-        send.body.instructions[0] = instruction(
-            Some(text),
-            Operation::Constant {
-                constant: ConstantId(1),
-            },
-        );
+        // The handler reads the private list first, so the prompt is private too.
+        let rows = TypeId(p.types.len() as u32);
+        p.types.push(TypeDef::Array { element: REF });
+        send.effects.reads.relations.insert(REL);
+        send.body.instructions = vec![
+            instruction(Some(rows), Operation::RowScan { relation: REL }),
+            instruction(
+                Some(text),
+                Operation::Constant {
+                    constant: ConstantId(1),
+                },
+            ),
+            instruction(
+                None,
+                Operation::Enqueue {
+                    effect: EffectId(1),
+                    request: ValueId(2),
+                },
+            ),
+        ];
         // The receiver's status row must also accept the private response.
         let policy = PolicyId(7);
         p.policies.insert(
