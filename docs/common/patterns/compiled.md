@@ -233,6 +233,9 @@ or the list whose fields or indexes changed. Creation works again when you save
 the earlier version. A new list is no problem, because it gets a table of its
 own.
 
+If you remove the created pattern from the source, its instances stay too. The
+pages that refer to them still show them.
+
 ```tsx
 // Shown as a compiled pattern.
 import {
@@ -330,6 +333,17 @@ A new instance starts with public data only:
   an argument or a first row does not open.
 - A `PatternRef` takes no rows, because its caller does not know the columns of
   the pattern behind it.
+
+An instance can store a `PatternRef` that another instance gave it. Two such
+references are equal if they name the same pattern in the same version of the
+same source, bind the same instances, and the same person bound them. A stored
+reference does not need the instance that supplied it. After an update of the
+source that has the pattern, it gives the version that the space runs. If the
+updated source no longer has the pattern, if a bound instance is removed, or if
+a bound instance no longer gives what the pattern needs, a view paints nothing
+for the reference, and the server refuses an event that creates an instance from
+it with `policy`. The same refusal applies if the pattern now requires an input
+that nothing binds. The rest of the view and the other rows stay as they are.
 
 `cf test` shows the values of an instance that a handler created. It does not run
 the events of that instance, so a test cannot call its verbs, and its `once` and
@@ -2426,7 +2440,7 @@ cf read "$app/count"
 Keep `root.lock` with the entry. The save also writes `root.lock.revisions`,
 which lets the next save from this directory refuse to overwrite someone
 else's. Leave that file out of version control. An upgrade changes every instance of that
-lineage in the space. Preview it with `cf check "$space" main.tsx --lock root.lock --update-lock`.
+lineage in the space, except the instances that a handler created. Preview it with `cf check "$space" main.tsx --lock root.lock --update-lock`.
 Use the sections and names in the diagnostic. Pass `--rename SECTION:OLD=NEW`
 to preserve an ID or `--retire SECTION:NAME` to reserve it permanently.
 Repeat the same flags with `cf save` after reviewing the changes. Only a

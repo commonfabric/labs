@@ -143,12 +143,15 @@ about an action), `runtime/shell/test/row-shell.test.ts`,
 `runtime/client/src/driver/driver.test.ts`. +270 −120. Depends on nothing.
 
 **3. Only the kernel can say `label`.** Split `Refusal::Refused`, change the
-return types, and convert the last two groups. A verb that runs in another
-pattern of the same event returns its `Disposition` as it is, because it was
-made for the same person. The test of the declared writers (`writer_allowed` in
-`exec/src/runtime/machine/state.rs`) becomes a fourth check of the kernel, so
-that it gives a `Denied` too. `Answer`, for a call into another space, carries
-the `Reason` with its label. *Removed:* `From<Refusal> for ReasonClass`,
+return types, and convert the last two groups. A stored `PatternRef` that can no
+longer be used becomes `not-found` if its pattern or a bound instance is gone,
+and `invalid` if an input or a contract does not fit (`capture` in
+`compose.rs`). If the server could not read its store for it, that is a fault. A
+verb that runs in another pattern of the same event returns its `Disposition` as
+it is, because it was made for the same person. The test of the declared writers
+(`writer_allowed` in `exec/src/runtime/machine/state.rs`) becomes a fourth check
+of the kernel, so that it gives a `Denied` too. `Answer`, for a call into another
+space, carries the `Reason` with its label. *Removed:* `From<Refusal> for ReasonClass`,
 `Reason::new`, `RefusalReason::class`, and `cfc::Cause` where `Denied` says the
 same. `cfc::Access` is another type than the kernel's: it is renamed to
 `Stored`, or becomes part of `Read` of plan 4. *Tests:*
