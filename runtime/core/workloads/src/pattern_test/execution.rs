@@ -15,7 +15,7 @@ use commonfabric_core_exec::{
 };
 use commonfabric_core_ir::identity::Id;
 use commonfabric_core_kernel::{Clearance, Label};
-use commonfabric_core_server::exec_core::composition::Frame;
+use commonfabric_core_server::{directory, exec_core::composition::Frame};
 use commonfabric_core_store::{
     binding,
     events::{Admission, EventTarget},
@@ -813,8 +813,7 @@ impl Runner<'_> {
         world.wishes.reset(space);
         world.wishes.no_root(space);
         world.wishes.no_root(session.home_space());
-        commonfabric_core_server::directory::attach(&plan, &policy, &mut world)
-            .ok_or("invalid collection input")?;
+        directory::attach(&plan, &policy, &mut world).ok_or("invalid collection input")?;
         restore_text(&self.store, &plan, &mut world, &mut self.labels, &durable)?;
         for (key, SessionRow { row, order, .. }) in
             instance.sessions.get(&actor).into_iter().flatten()
@@ -2006,6 +2005,8 @@ impl Runner<'_> {
         let public = self.public;
         let event = admission.queue(plan.hash().0, arguments, evidence, self.time, random);
         let mut edits = vec![];
+        let lock = &self.instances[index].source.lock;
+        let wished = directory::wish_columns(&plan, Some(lock));
         for key in touched {
             let rel = RelationKey {
                 lineage: plan.header.lineage,
@@ -2046,7 +2047,7 @@ impl Runner<'_> {
                     link: public,
                     integrity: public,
                 };
-                let stored = binding::Row {
+                let mut stored = binding::Row {
                     id,
                     partition: part,
                     owner: owner(instance.id, principal.0, def.scope),
@@ -2060,6 +2061,10 @@ impl Runner<'_> {
                     reference_labels: Map::new(),
                     visibility: Default::default(),
                 };
+                let relation = key.relation;
+                directory::label_absent(def, &mut stored, |field| {
+                    wished.contains(&FieldUse { relation, field })
+                });
                 records.push((rel, stored));
                 continue;
             }
