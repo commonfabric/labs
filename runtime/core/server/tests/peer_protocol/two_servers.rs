@@ -146,7 +146,7 @@ export const Home = pattern((s: PatternState<State>)=>({
 /// reads it, and the other does not.
 const LOOKING: &str = r#"
 import {pattern, handler, type PatternState, type InstanceRef, type Default, type Confidential,
-    type Wish} from "@commonfabric/pattern-language";
+    type Verb, type Wish} from "@commonfabric/pattern-language";
 type Owner = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER"}];
 type State = {
     note: Confidential<Default<string, "none">, Owner>;
@@ -156,7 +156,10 @@ const write = handler<{text: string},State>(({text},s)=>{s.note=text;});
 const copy = handler<{text: string},State>(({text},s)=>{
     s.note = text+(s.card===undefined ? "nothing" : s.card.name);
 });
-export const Page = pattern((s: PatternState<State>)=>({
+type Shown = {
+    write: Verb<{text: string}>; copy: Verb<{text: string}>; note: Confidential<string, Owner>;
+};
+export const Page = pattern((s: PatternState<State>): Shown=>({
     write: write(s), copy: copy(s), note: s.note
 }));
 "#;
