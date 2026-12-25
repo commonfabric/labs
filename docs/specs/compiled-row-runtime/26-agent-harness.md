@@ -252,10 +252,10 @@ of a session of its own (AGENT-39).
   connections. A sign-in service that cannot be reached during a renewal is a
   failed attempt of the same kind. A service that refuses a credential the
   harness can renew is sent the request once more after the renewal, as one of
-  the attempts, and a second refusal fails the run. A status 429 with the error
-  code `token_ceiling` fails the run at once, because the ceiling can last for
-  most of a day. Any other refusal fails the run at once.
-  A response that holds no text and no tool call is a step of a run
+  the attempts, and a second refusal fails the run. Any other refusal fails the
+  run at once. So does a failure after which the wait before the next attempt is
+  as long as the time the run has left, or longer, and its message states both
+  times. A response that holds no text and no tool call is a step of a run
   that owes a result and is offered `submit_result`, and of a run that is
   offered `finish`. The loop tells the model so once in a run and names the tool
   to call, which is `submit_result` where both apply. This notice is not one of

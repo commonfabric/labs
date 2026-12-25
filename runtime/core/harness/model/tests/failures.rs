@@ -168,36 +168,6 @@ async fn the_wait_a_gateway_states_is_the_wait_before_the_next_attempt() {
 }
 
 #[tokio::test]
-async fn a_token_ceiling_fails_at_once_whatever_wait_it_states() {
-    let server = Server::start(|_, _| {
-        let body = json!({ "type": "error", "error": {
-            "type": "rate_limit_error",
-            "code": "token_ceiling",
-            "message": "This service has used the AI tokens of this period.",
-        } });
-        let headers = [
-            ("retry-after", "3600"),
-            ("content-type", "application/json"),
-        ];
-        whole(429, &headers, &body.to_string())
-    });
-    for format in FORMATS {
-        let gateway = select(format, &server.url(), json!({}));
-        let failure = checked(Ask::default().send(&*gateway).await.unwrap_err());
-        assert_eq!(failure.retry_after_ms, None, "{format:?}");
-        assert_eq!(
-            failure.message,
-            "The model gateway's token ceiling is reached."
-        );
-        let detail = failure.detail.unwrap();
-        assert!(
-            detail.contains("This service has used the AI tokens"),
-            "{detail}"
-        );
-    }
-}
-
-#[tokio::test]
 async fn a_connection_that_fails_or_is_dropped_may_be_sent_again() {
     for format in FORMATS {
         // The gateway reads the request and closes the connection.

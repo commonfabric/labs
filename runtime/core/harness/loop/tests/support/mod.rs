@@ -93,6 +93,18 @@ pub fn fails(class: Class, retry: bool) -> Reply {
     })
 }
 
+/// A failure of the gateway after which the request may be sent again once
+/// `wait` milliseconds have passed.
+pub fn fails_for(wait: u64) -> Reply {
+    let Reply::Fail(failure) = fails(Class::gateway(), true) else {
+        unreachable!()
+    };
+    Reply::Fail(GatewayFailure {
+        retry_after_ms: Some(wait),
+        ..failure
+    })
+}
+
 /// One attempt the scripted gateway received.
 #[derive(Clone, Debug)]
 pub struct Seen {

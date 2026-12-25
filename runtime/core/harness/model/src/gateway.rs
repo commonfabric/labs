@@ -535,17 +535,12 @@ fn refusal(status: u16, reply: &crate::http::Reply, body: &[u8], wait: u64) -> F
         detail.push_str(&format!(" to the request `{request}`"));
     }
     detail.push('.');
-    let stated = payload.as_ref().and_then(Stated::of);
-    if let Some(stated) = &stated {
+    if let Some(stated) = payload.as_ref().and_then(Stated::of) {
         detail.push_str(&format!(" The model service stated: {}", stated.describe()));
     }
     let detail = Some(detail);
     let failure = match status {
         401 | 403 => failure::credential_refused(detail),
-        // The wait this refusal states can be most of a day.
-        429 if stated.is_some_and(|stated| stated.code.as_deref() == Some("token_ceiling")) => {
-            failure::fails("The model gateway's token ceiling is reached.", detail)
-        }
         _ if failure::status_is_retried(status) => failure::retried(
             format!("The model gateway returned the status {status}."),
             detail,

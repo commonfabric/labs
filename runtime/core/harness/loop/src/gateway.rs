@@ -245,7 +245,8 @@ pub struct GatewayFailure {
     /// The operator's detail, which no model and no caller is shown.
     pub detail: Option<Box<str>>,
     /// Whether the request may be sent again, and after how many
-    /// milliseconds. An adapter states it where the connection failed,
+    /// milliseconds. The run fails at once where it has no more time left
+    /// than that. An adapter states it where the connection failed,
     /// where the stream ended before its last event, and where the service
     /// answered with status 408, 429, or 500 or above. Any other failure
     /// states `None` and fails the run at once (AGENT-17). A response cut at
