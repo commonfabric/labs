@@ -7,6 +7,7 @@ use super::{
     part_lookups::call,
     *,
 };
+use commonfabric_core_abi::session::Closing;
 use commonfabric_core_protocol::argument::Argument;
 
 const NOTES: &str = r#"
@@ -27,16 +28,40 @@ export const Page = pattern((s:PatternState<{list:InstanceRef<Notes>}>)=>({
 }));
 "#;
 
+/// An open page. A save in its space can end it, and it then connects again,
+/// as the browser does.
 struct Tab {
+    url: String,
+    request: Vec<u8>,
     socket: Socket,
     lists: Lists,
 }
 
 impl Tab {
+    async fn open(url: String, request: Vec<u8>) -> Self {
+        let mut socket = socket::authenticate_url(url.clone(), 1).await;
+        let ServerMessage::First(first) = open_view(&mut socket, request.clone()).await else {
+            panic!("The page is refused")
+        };
+        let mut lists = Lists::default();
+        lists.apply(&first.rows, false);
+        Self {
+            url,
+            request,
+            socket,
+            lists,
+        }
+    }
+
     /// Follows the page until it shows these texts.
     async fn until(&mut self, texts: &[&str]) {
         while self.lists.texts() != texts {
             let bytes = receive(&mut self.socket).await;
+            if let Some(Control::Closing { reason, .. }) = Control::decode(&bytes) {
+                assert_eq!(reason, Closing::Restart);
+                *self = Self::open(self.url.clone(), self.request.clone()).await;
+                continue;
+            }
             let (frame, ended) = FrameMessage::decode_batch(&bytes).unwrap();
             assert!(ended.is_empty(), "{:?}", self.lists.texts());
             for delta in &frame.deltas {
@@ -47,8 +72,8 @@ impl Tab {
 }
 
 /// A page that shows the whole list and one that shows the first three rows
-/// were open during the save. Both go on with the new order, without a gap and
-/// without a row twice.
+/// were open during the save. Both show the new order after it, without a gap
+/// and without a row twice.
 #[tokio::test]
 async fn an_open_reader_follows_a_save_that_changes_the_order_of_its_list() {
     let dir = tempfile::tempdir().unwrap();
@@ -73,15 +98,9 @@ async fn an_open_reader_follows_a_save_that_changes_the_order_of_its_list() {
         let bindings = [("list", Value::Ref(list.1))];
         let page = instance(&mut owner, space, &lock, n + 1, &bindings).await;
         let url = format!("ws://{}/ws", server.addr);
-        let mut socket = socket::authenticate_url(url, 1).await;
         let request = subscription(page.0, page.1, lock.views.active["entry#Page.[UI]"]);
-        let ServerMessage::First(first) = open_view(&mut socket, request).await else {
-            panic!("The page is refused")
-        };
-        let mut lists = Lists::default();
-        lists.apply(&first.rows, false);
         let shown = if shown.is_empty() { 8 } else { 3 };
-        tabs.push((shown, Tab { socket, lists }));
+        tabs.push((shown, Tab::open(url, request).await));
     }
     let mut texts = vec!["one", "two", "three", "four", "five"];
     for (shown, tab) in &mut tabs {
