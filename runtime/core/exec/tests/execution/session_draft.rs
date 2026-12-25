@@ -872,7 +872,7 @@ fn a_tab_learns_of_a_new_row_only_if_its_list_declares_what_decided_it() {
         let [(REL, list)] = &changes.lists.unwrap()[..] else {
             panic!("one list");
         };
-        assert_eq!(list.withheld, !told, "{label:?} in {declared:?}");
+        assert_eq!(list.withheld.is_none(), told, "{label:?} in {declared:?}");
         if told {
             let [ListStep::Put { place, fields, .. }, ListStep::Remove { .. }] = &list.steps[..]
             else {
@@ -880,13 +880,11 @@ fn a_tab_learns_of_a_new_row_only_if_its_list_declares_what_decided_it() {
             };
             assert_eq!((*place, fields.len()), (ListPlace::New(made), 1));
         } else {
-            assert_eq!(
-                *list,
-                ListChange {
-                    withheld: true,
-                    ..Default::default()
-                }
-            );
+            // Who may not know the condition does not learn of the change either.
+            let cause = labels.resolve(label).unwrap();
+            let withheld = list.withheld.as_ref().unwrap();
+            assert_eq!(withheld.confidentiality, cause.confidentiality());
+            assert_eq!((&list.label, &list.steps[..]), (&Label::default(), &[][..]));
         }
         // A session with limits does not learn on what the handler branched.
         let limited = tab_changes(&plan, HANDLER, &world, &run, owner, &mut labels, Told::Rows);
@@ -912,4 +910,120 @@ fn a_tab_learns_of_a_new_row_only_if_its_list_declares_what_decided_it() {
         );
         assert!(older.is_none_or(|changes| changes.lists.is_none()));
     }
+}
+
+/// CLIENT-143: a value carries the label of what decided to set it, also if it
+/// is a constant. Two lists that one place in the handler fills count their rows
+/// together.
+#[test]
+fn a_private_condition_shows_neither_in_a_constant_nor_in_another_list() {
+    use commonfabric_core_exec::runtime::{Change, Run, Staged};
+    const OTHER: RelationId = RelationId(0x7777);
+    let mut plan = fixture();
+    plan.relations.get_mut(&REL).unwrap().scope = Scope::PerSession;
+    let other = plan.relations[&REL].clone();
+    plan.relations.insert(OTHER, other);
+    let effects = &mut plan.handlers.get_mut(&HANDLER).unwrap().effects;
+    effects.creates.insert(OTHER);
+    let mut labels = LabelDictionary::new();
+    let public = labels.public();
+    let ada = Label {
+        confidentiality: vec![vec![Atom::User("Ada".into())]],
+        ..Default::default()
+    };
+    let private = labels.intern(ada.clone()).unwrap();
+    let mut world = world(&labels);
+    world.existence.insert(OTHER, private.clone());
+    for field in plan.relations[&OTHER].fields.keys() {
+        world.field_labels.insert((OTHER, *field), public.clone());
+    }
+    let site = SiteId([4; 32]);
+    let key = |relation, ordinal| RowKey {
+        relation,
+        id: mint(
+            &SpaceIdentity::new(&[7; 32]),
+            &Cause::Created {
+                ingress: 1,
+                ordinal,
+                site,
+            },
+        ),
+    };
+    let staged = |relation, change, label: &commonfabric_core_kernel::TimedLabel| Staged {
+        bound_verbs: Default::default(),
+        text: None,
+        change,
+        destination: Destination::Membership(relation),
+        site: InstructionSite {
+            function: FunctionId(0),
+            block_path: vec![],
+            instruction: 0,
+        },
+        label: label.clone(),
+    };
+    let run = |changes| Run {
+        branch_label: private.clone(),
+        result: Ok(Datum::new(Value::Undefined, public.clone())),
+        changes,
+        observations: Default::default(),
+        fuel_used: 0,
+        fuel_label: public.clone(),
+        bound: None,
+    };
+    let mut told = |run: &Run| {
+        let owner = ([9; 32], 0);
+        let changes = tab_changes(&plan, HANDLER, &world, run, owner, &mut labels, Told::Rows);
+        changes.unwrap().lists.unwrap()
+    };
+    let of = |lists: &ListChanges, id| lists.iter().find(|(of, _)| *of == id).unwrap().1.clone();
+
+    let constant = Datum::new(Value::Int(1), private.clone());
+    let set = Change::Set(key(REL, 0), KEY, constant);
+    let list = of(&told(&run(vec![staged(REL, set, &private)])), REL);
+    let withheld = vec![(KEY, ListValue::Withheld(ada.clone()))];
+    let [ListStep::Put { place, fields, .. }] = &list.steps[..] else {
+        panic!("{:?}", list.steps);
+    };
+    assert_eq!((*place, fields), (ListPlace::Kept, &withheld));
+
+    // The list that everybody may count gets a row only by a private condition.
+    // The other one declares it, but its ordinals would tell the number.
+    let row = Row {
+        existence: public.clone(),
+        fields: [(KEY, Datum::new(Value::Int(3), public.clone()))].into(),
+    };
+    let mut both = run(vec![
+        staged(REL, Change::Create(key(REL, 0), row.clone()), &private),
+        staged(OTHER, Change::Create(key(OTHER, 1), row), &private),
+    ]);
+    for (relation, ordinal) in [(REL, 0), (OTHER, 1)] {
+        let made = Creation {
+            site,
+            ordinal,
+            place: None,
+        };
+        let id = key(relation, ordinal).id;
+        both.observations.allocations.insert(id, made);
+    }
+    let lists = told(&both);
+    for id in [REL, OTHER] {
+        let list = of(&lists, id);
+        assert_eq!(list.withheld.as_ref(), Some(&ada), "{id:?}");
+        assert!(list.steps.is_empty() && list.label == Label::default());
+    }
+
+    // An answer above the limit states no lists, and the page keeps its own run.
+    let long = Value::Text("x".repeat(300_000).as_str().into());
+    let set = Change::Set(key(REL, 0), KEY, Datum::new(long, public.clone()));
+    let much = run(vec![staged(REL, set, &public)]);
+    let changes = tab_changes(
+        &plan,
+        HANDLER,
+        &world,
+        &much,
+        ([9; 32], 0),
+        &mut labels,
+        Told::Rows,
+    );
+    assert!(changes.is_none_or(|changes| changes.lists.is_none()));
 }

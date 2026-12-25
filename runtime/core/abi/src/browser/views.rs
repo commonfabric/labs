@@ -2,7 +2,7 @@
 
 use super::*;
 use commonfabric_core_exec::client::{
-    ListChange, ListChanges, ListPlace, ListStep, SessionResult, TabChanges,
+    ListChange, ListChanges, ListPlace, ListStep, ListValue, SessionResult, TabChanges,
     views::{Changes, Edit, Field},
 };
 use commonfabric_core_ir::identity::SiteId;
@@ -165,7 +165,7 @@ fn write_lists(
     for (relation, list) in lists {
         out.u32(relation.0)?;
         evidence::encode(out, &expose(&list.label))?;
-        out.byte(u8::from(list.withheld))?;
+        out.byte(u8::from(list.withheld.is_some()))?;
         count(out, list.steps.len())?;
         for step in &list.steps {
             let (id, place, fields) = match step {
@@ -193,7 +193,13 @@ fn write_lists(
             count(out, fields.len())?;
             for (field, value) in fields {
                 out.u32(field.0)?;
-                tab_value(out, value, expose)?;
+                match value {
+                    ListValue::Withheld(_) => out.byte(0)?,
+                    ListValue::Stated(value) => {
+                        out.byte(1)?;
+                        tab_value(out, value, expose)?;
+                    }
+                }
             }
         }
     }
@@ -249,8 +255,8 @@ fn read_lists(input: &mut Reader) -> Result<ListChanges> {
         let relation = RelationId(input.u32()?);
         let label = evidence::decode(input)?;
         let withheld = match input.byte()? {
-            0 => false,
-            1 => true,
+            0 => None,
+            1 => Some(Label::default()),
             _ => return Err(Error::Encoding),
         };
         let steps = payload::entries(input, 33, |input| {
@@ -272,11 +278,17 @@ fn read_lists(input: &mut Reader) -> Result<ListChanges> {
                 _ => return Err(Error::Encoding),
             };
             let fields = ascending(input, 5, |input| {
-                Ok((FieldId(input.u32()?), read_tab_value(input)?))
+                let field = FieldId(input.u32()?);
+                let value = match input.byte()? {
+                    0 => ListValue::Withheld(Label::default()),
+                    1 => ListValue::Stated(read_tab_value(input)?),
+                    _ => return Err(Error::Encoding),
+                };
+                Ok((field, value))
             })?;
             Ok(ListStep::Put { id, place, fields })
         })?;
-        if withheld && !steps.is_empty() {
+        if withheld.is_some() && !steps.is_empty() {
             return Err(Error::Encoding);
         }
         let list = ListChange {
@@ -514,12 +526,9 @@ fn a_session_result_keeps_the_changes_of_the_lists_in_their_order() {
         labels: vec![Label::default()],
         references: Default::default(),
     };
-    let missing = Field {
-        reason: Some(UnavailableReason::Error),
-        value: None,
-        ..title.clone()
-    };
-    let put = |id, place, fields: &[(u32, &Field)]| ListStep::Put {
+    let title = ListValue::Stated(title);
+    let missing = ListValue::Withheld(Label::default());
+    let put = |id, place, fields: &[(u32, &ListValue)]| ListStep::Put {
         id: [id; 32],
         place,
         fields: (fields.iter())
@@ -555,7 +564,10 @@ fn a_session_result_keeps_the_changes_of_the_lists_in_their_order() {
         plan: PlanHash([5; 32]),
         changes: TabChanges {
             fields: None,
-            lists: Some(vec![list(3, steps, false), list(5, vec![], true)]),
+            lists: Some(vec![
+                list(3, steps, None),
+                list(5, vec![], Some(Label::default())),
+            ]),
         },
     };
     let bytes = encoded(&result);
@@ -566,7 +578,7 @@ fn a_session_result_keeps_the_changes_of_the_lists_in_their_order() {
     assert!(matches!(decoded(&encoded(&turned)), Err(Error::Encoding)));
     // A withheld list says nothing about its rows.
     let mut told = result.clone();
-    told.changes.lists.as_mut().unwrap()[0].1.withheld = true;
+    told.changes.lists.as_mut().unwrap()[0].1.withheld = Some(private.clone());
     assert!(matches!(decoded(&encoded(&told)), Err(Error::Encoding)));
     // The server allows the tab to name these rows from now on.
     #[cfg(feature = "tooling")]

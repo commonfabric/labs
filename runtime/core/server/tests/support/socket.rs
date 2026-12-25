@@ -212,7 +212,19 @@ pub(super) async fn open_with_features(
     reads_for: Option<&[u8]>,
     understands: Vec<String>,
 ) -> (Socket, [u8; 32]) {
-    let (socket, token, _) = open_session(url, signer, kind, reads_for, understands).await;
+    let (socket, token, _) = open_session(url, signer, kind, reads_for, None, understands).await;
+    (socket, token)
+}
+
+/// Opens a page whose session reads no more than `scope` allows.
+#[allow(dead_code)]
+pub(super) async fn open_limited(url: String, signer: u8, scope: Vec<u8>) -> (Socket, [u8; 32]) {
+    let understands = vec![
+        "base".into(),
+        commonfabric_core_protocol::session::TAB_LIST_CHANGES.into(),
+    ];
+    let (socket, token, _) =
+        open_session(url, signer, browser(), None, Some(scope), understands).await;
     (socket, token)
 }
 
@@ -221,6 +233,7 @@ async fn open_session(
     signer: u8,
     kind: ClientKind,
     reads_for: Option<&[u8]>,
+    scope: Option<Vec<u8>>,
     understands: Vec<String>,
 ) -> (
     Socket,
@@ -256,7 +269,7 @@ async fn open_session(
         signing_key: key(signer).public_key().to_vec(),
         signature: open_proof(&key(signer), &nonce, &identity, &authority).unwrap(),
         chain: vec![],
-        scope: None,
+        scope,
         client: None,
     });
     let mut bytes = open.encode().unwrap();
@@ -295,6 +308,7 @@ pub(super) async fn signed_view(
         format!("ws://{addr}/ws"),
         signer,
         browser(),
+        None,
         None,
         vec!["base".into(), "d52".into(), "d52-compact".into()],
     )

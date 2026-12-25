@@ -377,7 +377,11 @@ impl Identifiers {
                 }
                 for _ in 0..r.count(65536, 5)? {
                     r.take(4)?;
-                    self.tab_value(r)?;
+                    match r.byte()? {
+                        0 => {}
+                        1 => self.tab_value(r)?,
+                        _ => return Err(Error::Encoding),
+                    }
                 }
             }
         }

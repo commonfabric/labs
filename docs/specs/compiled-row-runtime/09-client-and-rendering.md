@@ -961,9 +961,15 @@ server's durable store (DATA-24).
   nor to a session with limits, because a place tells what the handler branched
   on. The site, the ordinal and all values have to be equal then.
   A value that a later event could not restore the confidentiality of stays on
-  the server, and the row has an unavailable value there. If the declaration of
-  the list does not add the confidentiality of what decided a step, the outcome
-  says only that the list has changes which the tab does not learn, and the
+  the server. The step says that there is one, and the client keeps the value
+  that its own run gave the row or that the row has. The value is unavailable
+  if the client has none. If the declaration of the list does not add the
+  confidentiality of what decided a step, the outcome says only that the list
+  has changes which the tab does not learn, and the client keeps what its own
+  run did. The same holds for another list with rows from the same site, because
+  the ordinals count the rows of both. Only a session that may know what decided
+  a change gets such a note, and the note does not state the confidentiality. An
+  outcome whose changes take more than 262,144 bytes states no lists, and the
   client keeps what its own run did.
 - **CLIENT-55.** The last stage of a view, which reads session-scope rows, is
   evaluated by the core in the browser. A value that stage computes for a

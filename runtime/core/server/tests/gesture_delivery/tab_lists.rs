@@ -253,6 +253,77 @@ async fn an_older_page_keeps_no_line_that_depends_on_the_space() {
     }
 }
 
+/// The list accepts a private text, and its declaration does not say who may
+/// read it. `ADD` is what the press does with it.
+const PRIVATE: &str = r#"
+import { type Confidential, type CurrentPrincipal, type Default, handler, type MaxConfidentiality, pattern, type PatternState, type PerSession, type PerUser, UI } from "@commonfabric/pattern-language";
+type Me = { type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal };
+interface Line { text: string }
+interface State {
+  secret: PerUser<Confidential<Default<string, "">, readonly [Me]>>;
+  lines: PerSession<MaxConfidentiality<Default<Line[], []>, readonly [Me]>>;
+  saved: Default<number, 0>;
+}
+const type = handler<{ detail: { value: string } }, State>(({ detail }, s) => { s.secret = detail.value; });
+const add = handler<void, State>((_, s) => { s.saved = s.saved + 1; ADD });
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <cf-input value={s.secret} oncf-input={type(s)} /><button onClick={add(s)}>Add</button>
+  <p>{s.saved}</p>{s.lines.map((line) => <b>{line.text}</b>)}
+</main> }));"#;
+
+/// The answer to a press does not repeat a text whose readers the list does not
+/// declare. The page keeps the one that its own run put there.
+#[tokio::test]
+async fn a_private_text_stays_on_the_page_after_the_answer() {
+    for (add, shown) in [
+        ("s.lines.push({ text: s.secret });", "secret"),
+        (
+            "if (s.secret !== \"\") s.lines.push({ text: \"found\" });",
+            "found",
+        ),
+    ] {
+        let mut app = Harness::install(compile(&PRIVATE.replace("ADD", add)), &[1, 2]).await;
+        let secret = on("cf-input", "cf-input", json!({ "value": "secret" }));
+        committed(&app.fire(0, secret).await);
+        // The second session may read this person's texts, and no more.
+        for limited in [false, true] {
+            if limited {
+                app.reopen_limited(0, &[1]).await;
+            }
+            committed(&app.fire(0, click("Add")).await);
+            assert_eq!(texts(app.view(0), "b"), [shown], "{limited}");
+            // Another person's press brings a new state of the page.
+            committed(&app.fire(1, click("Add")).await);
+            assert_eq!(texts(app.view(0), "b"), [shown], "{limited}");
+        }
+        app.shutdown().await;
+    }
+}
+
+/// A session that may read public values alone sees no difference between a
+/// private text that decides a change of a list and an empty one.
+#[tokio::test]
+async fn a_limited_session_learns_nothing_of_a_private_condition() {
+    let add = "if (s.secret !== \"\") s.lines.push({ text: \"found\" });";
+    let mut seen = vec![];
+    for value in ["", "secret"] {
+        let mut app = Harness::install(compile(&PRIVATE.replace("ADD", add)), &[1, 2]).await;
+        let secret = on("cf-input", "cf-input", json!({ "value": value }));
+        app.fire(0, secret).await;
+        app.reopen_limited(0, &[]).await;
+        let answer = app.fire(0, click("Add")).await;
+        let outcome = answer.outcome.map(|outcome| match outcome {
+            Outcome::Committed { .. } => "committed".to_string(),
+            other => format!("{other:?}"),
+        });
+        let view = app.view(0);
+        seen.push((outcome, texts(view, "p"), texts(view, "b")));
+        app.shutdown().await;
+    }
+    assert_eq!(seen[0], seen[1]);
+    assert!(seen[1].2.is_empty(), "{seen:?}");
+}
+
 /// A page from before the update states no list, and a modified page can state
 /// anything.
 #[tokio::test]
