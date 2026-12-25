@@ -227,5 +227,19 @@ async fn a_text_editor_does_not_change_which_instances_a_page_draws() {
         (2, "no editor", vec![UNDRAWN, UNDRAWN], true),
     ];
     assert_eq!(seen, expected);
+
+    // The identifier tells the second person nothing more: a lookup answers as it
+    // does for one that no instance has (LABEL-38).
+    let mut answers = vec![];
+    for (viewer, instance) in [(1, ann.1), (2, ann.1), (2, [7; 32])] {
+        let url = format!("ws://{}/ws", server.addr);
+        let mut socket = socket::authenticate_url(url, viewer).await;
+        let Value::Text(found) = address(&server, (near.0, instance)) else {
+            panic!("an address is a text")
+        };
+        answers.push(lookup_address(&mut socket, String::from_utf8(found).unwrap()).await);
+    }
+    assert!(matches!(answers[0], Resolved::Found { .. }), "{answers:?}");
+    assert_eq!(answers[1], answers[2]);
     server.stop().await;
 }
