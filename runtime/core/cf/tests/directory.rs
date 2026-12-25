@@ -3815,6 +3815,11 @@ fn a_recovering_session_replaces_a_lost_connection_and_reopens_its_follows() {
     append_item(&s, &app, "one");
     let count = format!("{}/count", relay.through(&s, &app));
     let space = relay.through(&s, &space);
+    // An entry that cannot be read concerns its own event alone.
+    let damaged = "61".repeat(32);
+    let journal = s.dir.path().join("journal");
+    std::fs::create_dir_all(&journal).unwrap();
+    std::fs::write(journal.join(format!("{damaged}.entry")), "").unwrap();
     let mut session = Session::start(&s, &relay.origin, &["--recover"]);
     assert_eq!(
         session.receive(),
@@ -3853,6 +3858,17 @@ fn a_recovering_session_replaces_a_lost_connection_and_reopens_its_follows() {
     let first = &line["reply"];
     assert_eq!(first["status"], "first", "{first}");
 
+    // Asking whom the session acts as leaves the follow alone. A new
+    // connection interrupts it.
+    let kept = session.ask(json!({"id":5,"op":"connect","keep":true}));
+    assert_eq!(kept, connected);
+    session.send(json!({"id":6,"op":"connect"}));
+    let mut lines = [session.receive(), session.receive(), session.receive()];
+    lines.sort_by_key(|line| line["id"].as_u64());
+    assert_eq!(lines[0]["reply"]["status"], "interrupted", "{lines:?}");
+    assert_eq!(lines[1]["reply"]["edits"], first["edits"], "{lines:?}");
+    assert_eq!(lines[2]["reply"], connected, "{lines:?}");
+
     // The connection comes back at once.
     relay.cut();
     let line = session.receive();
@@ -3867,13 +3883,13 @@ fn a_recovering_session_replaces_a_lost_connection_and_reopens_its_follows() {
     relay.cut();
     let line = session.receive();
     assert_eq!(line["reply"]["status"], "interrupted", "{line}");
-    let read = session.fail(json!({"id":5,"op":"read","address":count}));
+    let read = session.fail(json!({"id":7,"op":"read","address":count}));
     assert_eq!(read["status"], "unreachable", "{read}");
     relay.admit(true);
-    session.send(json!({"id":6,"op":"read","address":count}));
+    session.send(json!({"id":9,"op":"read","address":count}));
     let mut lines = [session.receive(), session.receive()];
     lines.sort_by_key(|line| line["id"].as_u64());
-    assert_eq!((&lines[0]["id"], &lines[1]["id"]), (&json!(4), &json!(6)));
+    assert_eq!((&lines[0]["id"], &lines[1]["id"]), (&json!(4), &json!(9)));
     for line in &lines {
         assert_eq!(line["reply"]["edits"], first["edits"], "{line}");
     }

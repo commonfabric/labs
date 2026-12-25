@@ -142,6 +142,7 @@ fn described(statement: &PublicationStatement) -> Value {
         }
     };
     value["number"] = statement.number.into();
+    value["previous"] = json!(statement.previous.map(hex::encode));
     value["publisher"] = statement.publisher.as_str().into();
     value["delegations"] = statement.chain.iter().map(delegation).collect();
     value
@@ -378,7 +379,8 @@ mod tests {
             json!([{
                 "action":"release","plan_hash":"cc".repeat(32),"subplans":["dd".repeat(32)],
                 "lock":"ee".repeat(32),"bundle":"ff".repeat(32),"revision":1,"base":0,
-                "issued_at_ms":100,"number":1,"publisher":owner.did().as_str(),"delegations":[]
+                "issued_at_ms":100,"number":1,"previous":null,"publisher":owner.did().as_str(),
+                "delegations":[]
             },{
                 "action":"deprecate","note":"moved","replacement":{
                     "space":key(5).did().as_str(),"lineage":"aa".repeat(32),
@@ -387,7 +389,8 @@ mod tests {
                         "sinks":[[1,2]],"verbs":[[4,5]]
                     }
                 },
-                "number":1,"publisher":owner.did().as_str(),"delegations":[]
+                "number":1,"previous":hex::encode(first.digest().unwrap()),
+                "publisher":owner.did().as_str(),"delegations":[]
             }])
         );
     }

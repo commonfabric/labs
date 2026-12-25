@@ -252,13 +252,15 @@ async fn run(cli: Cli) -> Result<Value> {
     {
         return Err(usage("This command does not accept --branch").into());
     }
-    for pending in journal.list(true)? {
-        eprintln!("Pending event {}", pending["client_event_id"])
-    }
+    // The host of a session asks with `pending`. One entry that cannot be read
+    // must not keep the session from starting.
     if let Session(options) = cli.command {
         return tokio::task::LocalSet::new()
             .run_until(session::run(cli, options, journal))
             .await;
+    }
+    for pending in journal.list(true)? {
+        eprintln!("Pending event {}", pending["client_event_id"])
     }
     let endpoint = cli
         .server

@@ -304,8 +304,13 @@ impl Session {
             .transpose()?;
         match name {
             "connect" => {
+                let keep = flag(message, "keep")?;
                 let client = if self.options.recover {
-                    let lease = self.open(&mut *self.lease.lock().await).await?;
+                    let mut slot = self.lease.lock().await;
+                    let lease = match &*slot {
+                        Some(lease) if keep && lease.is_connected() => lease.clone(),
+                        _ => self.open(&mut slot).await?,
+                    };
                     self.reached();
                     lease.client
                 } else {
@@ -672,7 +677,8 @@ fn requested_view(message: &Value) -> Result<View> {
         count: message
             .get("count")
             .map(|n| serde_json::from_value(n.clone()))
-            .transpose()?,
+            .transpose()
+            .map_err(|_| usage("Expected a row count"))?,
         after: optional(message, "after")?.map(str::to_owned),
     };
     if view.named && flag(message, "labeled")? {
