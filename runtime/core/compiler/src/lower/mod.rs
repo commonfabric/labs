@@ -396,9 +396,10 @@ pub(crate) fn build(
                 lock::LockError::Changes(diff) => {
                     let numbered = req.lock.as_ref().is_some_and(PlanLock::numbers_sites);
                     format!(
-                        "lock differs by {} additions and {} retirements{}",
+                        "lock differs by {} additions, {} retirements and {} renames{}",
                         diff.added.len(),
                         diff.retired.len(),
+                        diff.renamed.len(),
                         if numbered {
                             ". It numbers requests, children or other calls by their order. \
                              Update it once, so that it names them"

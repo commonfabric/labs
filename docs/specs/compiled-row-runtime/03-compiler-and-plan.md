@@ -162,7 +162,16 @@ with it.
   unchanged pattern fails the same check. A lock can list an input for the
   response of a request that is not a dialog, `response:` and the request's
   name, which the compiler does not make. The input keeps its number while
-  the source has a request of that name.
+  the source has a request of that name. A contract with another pattern,
+  such as the type of an `InstanceRef`, is named by a hash of its fields, so
+  its name changes with them, and with those of a contract inside it. Where
+  one such name is gone and one is new, the new contract takes the identifier
+  of the earlier one, which stored references have. That holds also where the
+  source replaced one contract by an unrelated one. What the contract declares
+  goes with it by name. Where more names are gone or new, each new contract
+  takes a new identifier. The compiler never asks which contract continues
+  which, because a save writes these identifiers anew wherever they are
+  stored (LIFE-3).
 - **PLAN-12.** A site has a permanent identifier that the lock records
   ([LIFE-4](13-lifecycle-and-migration.md)). The compiler matches a site to
   its entry by the declaration that contains it and by what the site
