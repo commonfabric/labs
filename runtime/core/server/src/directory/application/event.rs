@@ -878,8 +878,8 @@ impl Live {
         if branch.is_some() {
             self = self.prepare_actor(actor, instance, &installed, settings)?;
         } else {
-            let mut labels = LabelStore::open(self.core.store())?;
-            certificates = self.policy_labels(actor, instance, &installed.plan, &mut labels)?;
+            let labels = LabelStore::open(self.core.store())?;
+            certificates = self.policy_labels(actor, instance, &installed.plan, &labels)?;
             for label in crate::exec_core::certification_labels(&installed.plan, actor)
                 .chain(crate::exec_core::principal_labels(actor))
                 .chain(

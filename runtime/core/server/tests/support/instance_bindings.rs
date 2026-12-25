@@ -39,34 +39,47 @@ pub(super) async fn pattern(owner: &mut Socket, target: Space, source: &str, n: 
 
 /// Saves a pattern, with the lineage that `space_for_root` names if it is for
 /// the root.
-async fn save_as(owner: &mut Socket, target: Space, source: &str, n: u8, root: bool) -> PlanLock {
-    let (saved, _) = if root {
-        let bundle = SourceBundle {
-            entry: "main.tsx".into(),
-            modules: [("main.tsx".into(), source.into())].into(),
-            lock: Some(
-                PlanLock::new(hex::encode([42; 32]))
-                    .unwrap()
-                    .to_json()
-                    .unwrap()
-                    .into_bytes(),
-            ),
-        };
-        save_message(
-            owner,
-            SourceMessage::SavePattern {
-                request_id: 4,
-                space: target.0.to_vec(),
-                expected_plan_hash: None,
-                lock_mode: LockMode::Update,
-                bundle,
-            },
-            options(n, Condition::First),
-        )
-        .await
-    } else {
-        save(owner, target, source, None, options(n, Condition::First)).await
+pub(super) async fn save_as(
+    owner: &mut Socket,
+    target: Space,
+    source: &str,
+    n: u8,
+    root: bool,
+) -> PlanLock {
+    if root {
+        let lock = PlanLock::new(hex::encode([42; 32])).unwrap();
+        return save_with(owner, target, source, n, lock).await;
+    }
+    let (saved, _) = save(owner, target, source, None, options(n, Condition::First)).await;
+    accepted(saved)
+}
+
+/// Saves a pattern with a lock of the author's choice.
+pub(super) async fn save_with(
+    owner: &mut Socket,
+    target: Space,
+    source: &str,
+    n: u8,
+    lock: PlanLock,
+) -> PlanLock {
+    let bundle = SourceBundle {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.into())].into(),
+        lock: Some(lock.to_json().unwrap().into_bytes()),
     };
+    let message = SourceMessage::SavePattern {
+        request_id: 4,
+        space: target.0.to_vec(),
+        expected_plan_hash: None,
+        lock_mode: LockMode::Update,
+        bundle,
+    };
+    let (saved, _) = save_message(owner, message, options(n, Condition::First)).await;
+    accepted(saved)
+}
+
+#[track_caller]
+fn accepted(saved: SaveResult) -> PlanLock {
     let SaveResult::Accepted { lock, .. } = saved else {
         panic!("{saved:?}")
     };
@@ -120,7 +133,7 @@ fn items(lock: &PlanLock, title: &str) -> Value {
 }
 
 /// Makes an instance the root of its space, whose genesis names its lineage.
-async fn designate(owner: &mut Socket, root: Space) {
+pub(super) async fn designate(owner: &mut Socket, root: Space) {
     let designate = ClientMessage::DesignateRoot {
         space: root.0.to_vec(),
         instance: Some(root.1.to_vec()),
@@ -150,7 +163,12 @@ pub(super) async fn open_view(tab: &mut Socket, request: Vec<u8>) -> ServerMessa
     }
 }
 
-async fn open(server: &Server, viewer: u8, app: Space, lock: &PlanLock) -> ServerMessage {
+pub(super) async fn open(
+    server: &Server,
+    viewer: u8,
+    app: Space,
+    lock: &PlanLock,
+) -> ServerMessage {
     let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), viewer).await;
     let view = lock.views.active["entry#Page.[UI]"];
     open_view(&mut tab, subscription(app.0, app.1, view)).await
@@ -266,7 +284,7 @@ fn alice() -> Label {
 }
 
 /// Creates a space whose root is an instance of `CARD`.
-async fn space_for_root(owner: &mut Socket) -> Space {
+pub(super) async fn space_for_root(owner: &mut Socket) -> Space {
     let mut space = genesis(10, 1, 7);
     space.genesis.root = Some(commonfabric_core_ir::plan::LineageId([42; 32]));
     space.genesis.sign(&key(10)).unwrap();

@@ -91,8 +91,8 @@ impl Ui {
         Some(())
     }
 
-    /// Resolves principal-dependent classes from the live catalog. A branch
-    /// cannot install new authority to satisfy a missing binding.
+    /// Finds the label classes that the plan's policies have for the acting person.
+    /// It adds none. An event adds its own before this, on a branch too.
     pub(super) fn bind(
         &self,
         plan: &ExecutablePlan,

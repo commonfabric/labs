@@ -105,7 +105,7 @@ use crate::{
 };
 use commonfabric_core_exec::{
     Value,
-    cfc::with_release_reader,
+    cfc::{integrity_floor, unwrap_singleton, with_release_reader},
     client::{
         self, BrowserPolicy, BrowserSession, BrowserSubscription, ConfirmedRow,
         release::{CheckedFirst, CheckedFrame, Recipient, Release},
@@ -119,7 +119,7 @@ use commonfabric_core_ir::{
     identity::{Cause, Id, Partition, SpaceIdentity, mint},
     plan::*,
 };
-use commonfabric_core_kernel::{Atom, FactoredLabel, IntegrityAtom, IntegrityPattern, Label};
+use commonfabric_core_kernel::{Atom, FactoredLabel, IntegrityAtom, Label};
 use commonfabric_core_store::{
     binding::{self, Row, Store},
     events::PrincipalId,
@@ -301,78 +301,6 @@ fn class(labels: &LabelStore, label: Label) -> HostResult<u32> {
     labels
         .find_class(&FactoredLabel::new(label, vec![])?)
         .ok_or_else(|| "Uninstalled class".into())
-}
-
-/// Reads a singleton conjunction or disjunction as its sole requirement
-/// without changing the installed plan or its hash.
-fn unwrap_singleton(mut expr: &IntegrityExpr) -> &IntegrityExpr {
-    while let IntegrityExpr::All { terms } | IntegrityExpr::Any { terms } = expr {
-        let [term] = terms.as_slice() else { break };
-        expr = term;
-    }
-    expr
-}
-
-pub(crate) fn integrity_floor(
-    expr: &IntegrityExpr,
-    name: &str,
-) -> HostResult<Vec<IntegrityPattern>> {
-    // The kernel requires every pattern in the floor. Only a
-    // conjunction of bound atoms can be represented by this list.
-    if matches!(expr, IntegrityExpr::None) {
-        return Ok(Vec::new());
-    }
-    let expr = unwrap_singleton(expr);
-    let terms = match expr {
-        IntegrityExpr::Atom { .. } => std::slice::from_ref(expr),
-        IntegrityExpr::All { terms } if !terms.is_empty() => terms.as_slice(),
-        _ => return Err("Unsupported integrity expression".into()),
-    };
-    let mut floors = Vec::with_capacity(terms.len());
-    for term in terms {
-        let IntegrityExpr::Atom { atom } = unwrap_singleton(term) else {
-            return Err("Unsupported integrity term".into());
-        };
-        if !atom.guards.is_empty() || !atom.evidence.is_empty() {
-            return Err("Unsupported integrity constraints".into());
-        }
-        if atom.kind == commonfabric_core_compiler::POLICY_CERTIFIED {
-            let [AtomParameter::Text { value }] = atom.parameters.as_slice() else {
-                return Err("Unbound certification policy".into());
-            };
-            let policy = String::from_utf16(&value.to_utf16())?;
-            if policy.is_empty() {
-                return Err("Empty certification policy".into());
-            }
-            floors.push(IntegrityPattern::PolicyCertified {
-                policy_id: Some(policy),
-                enforcer: None,
-            });
-            continue;
-        }
-        let who = match atom.parameters.as_slice() {
-            [
-                AtomParameter::Context {
-                    value: ContextValue::Principal,
-                },
-            ] => name.to_owned(),
-            [AtomParameter::Principal { value }] => String::from_utf16(&value.to_utf16())?,
-            _ => return Err("Unbound integrity subject".into()),
-        };
-        let floor = match atom.kind {
-            atom_kind::REPRESENTS_PRINCIPAL => {
-                IntegrityPattern::RepresentsPrincipal { subject: who }
-            }
-            atom_kind::AUTHORED_BY => IntegrityPattern::AuthoredBy {
-                sender: Some(who),
-                message_id: None,
-            },
-            atom_kind::AUTHORED_FOR => IntegrityPattern::AuthoredFor { principal: who },
-            _ => return Err("Unbound integrity atom".into()),
-        };
-        floors.push(floor);
-    }
-    Ok(floors)
 }
 
 fn confidentiality(def: &PolicyDef, name: &str) -> HostResult<Label> {
@@ -886,7 +814,7 @@ impl BrowserBindings {
             for (&id, def) in &plan.policies {
                 let binding = class(labels, self.policy_label(plan, def, &name)?)?;
                 policy.bindings.insert(id, binding);
-                let floors = integrity_floor(&def.integrity, &name)?;
+                let floors = checked(integrity_floor(&def.integrity, &name))?;
                 if !floors.is_empty() {
                     policy.floors.insert(id, floors);
                 }

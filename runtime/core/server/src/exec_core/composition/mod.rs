@@ -367,7 +367,7 @@ impl State {
                 labels.intern(audience(def, &actor.principal, &roles)?)?,
             );
             policy.bindings.insert(id, class);
-            let floor = integrity_floor(&def.integrity, &actor.principal)?;
+            let floor = checked(integrity_floor(&def.integrity, &actor.principal))?;
             if !floor.is_empty() {
                 policy.floors.insert(id, floor);
             }
