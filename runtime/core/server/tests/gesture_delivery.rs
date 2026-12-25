@@ -636,7 +636,7 @@ const Memo = pattern((s: PatternState<MemoState & { TAKES }>) => ({
   [UI]: <section>
     <h4>Memo: {s.text}</h4>
     <i>{s.presses} presses</i>
-    <button onClick={use(s)}>Use</button>
+    <button onClick={() => use(s)({ text: s.text })}>Use</button>
     <button onClick={skip(s)}>Skip</button>
   </section>,
 }));
@@ -667,9 +667,9 @@ export default pattern((s: PatternState<State>) => ({
             let view = app.view(viewer);
             assert_eq!(view.one("h2").text, "Pear", "{takes}");
             assert_eq!(view.one("h4").text, format!("Memo: {shown}"), "{takes}");
-            // `Loose` holds a text that nobody vouches for.
             assert_eq!(texts(view, "h5"), ["Pear"], "{takes} {viewer}");
-            assert_eq!(texts(view, "b"), [shown], "{takes} {viewer}");
+            // Nobody vouches for this text.
+            assert!(texts(view, "h6").is_empty(), "{takes} {viewer}");
 
             let used = app.fire(viewer, click("Use")).await.outcome;
             let refused = matches!(used, Some(Outcome::Refused { .. }));

@@ -102,9 +102,7 @@ async fn an_output_reads_alike_in_every_place() {
     let more = json!({ "notes": [{ "text": "two", "bold": true }, { "text": "three" }] });
     let steps = [
         read(Owner, "secret", json!("for the owner")),
-        read(Writer, "secret", json!(null))
-            .missing(UnavailableReason::Refused)
-            .until(Refused(ReasonClass::NotFound), "1.5"),
+        read(Writer, "secret", json!(null)).missing(UnavailableReason::Refused),
         far_call(call(
             Writer,
             "write",
@@ -113,7 +111,7 @@ async fn an_output_reads_alike_in_every_place() {
         far_call(call(Agent, "write", more)).except(OneSpace, Refused(ReasonClass::Policy), "5.4a"),
         read(Reader, "notes", json!(["one", "**two**", "three"])).except(
             TwoServers,
-            Refused(ReasonClass::NotFound),
+            Missing(UnavailableReason::Refused),
             "9.8",
         ),
         look(Reader, "**two**")
