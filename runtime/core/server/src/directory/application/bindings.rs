@@ -297,28 +297,29 @@ fn slots(
     assets: Option<&crate::http::PlanAssets>,
     opens_parts: bool,
 ) -> Option<Slots> {
-    if draws_parts(installed, assets)? {
-        return Some(Slots::Drawn);
-    }
     // Only the server has the address of an instance that a row names.
     let names = |plan: &ExecutablePlan| {
         let mut templates = plan.templates.values();
-        templates.any(|t| client::projected::member_holes(t).next().is_some())
+        opens_parts && templates.any(|t| client::projected::member_holes(t).next().is_some())
     };
-    let mut named = opens_parts && names(&installed.plan);
-    let mut keep_field = false;
+    let mut named = names(&installed.plan);
     if let Some(assets) = assets {
-        keep_field = assets.entries.get(&installed.hash)?.parts.keep_field;
-        if opens_parts && !named {
-            for hash in assets.delivery_hashes([installed.hash]).ok()? {
-                named |= names(&assets.entries.get(&hash)?.installed.verified());
-            }
+        let mut needs_window = false;
+        for hash in assets.delivery_hashes([installed.hash]).ok()? {
+            let part = assets.entries.get(&hash)?.installed.verified();
+            named |= names(&part);
+            needs_window |=
+                hash != installed.hash && crate::exec_core::demand::needs_mounted_window(&part);
+        }
+        let keep_field = assets.entries.get(&installed.hash)?.parts.keep_field;
+        if named && keep_field && !needs_window {
+            return Some(Slots::Named);
         }
     }
-    Some(match (named, keep_field) {
-        (false, _) => Slots::Browser,
-        (true, true) => Slots::Named,
-        (true, false) => Slots::Drawn,
+    Some(if named || draws_parts(installed, assets)? {
+        Slots::Drawn
+    } else {
+        Slots::Browser
     })
 }
 
