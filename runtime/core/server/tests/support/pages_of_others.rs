@@ -1,8 +1,8 @@
-//! What a press on something personal costs the open pages of other people. The
-//! pages are not the main page of their space.
+//! What a press on something personal costs the open pages of other people. Each
+//! page reads another instance, so the directory computes it.
 
 use super::{
-    instance_bindings::{address, instance, open_view, pattern},
+    instance_bindings::{address, instance, open_view, pattern, text},
     part_lookups::{paint, paints},
     *,
 };
@@ -11,12 +11,17 @@ use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_server::directory::measurement::{OBSERVER, Observation};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
-/// A poll, of which each page shows all votes. Each person also has a number
-/// and a list of their own.
+const TOPIC: &str = r#"
+import {pattern,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{title:string}>)=>({title:s.title}));
+"#;
+
+/// A poll, of which each page shows the topic and all votes. Each person also
+/// has a number and a list of their own.
 const POLL: &str = r#"
-import {pattern,handler,UI,type Default,type PatternState,type PerUser} from "@commonfabric/pattern-language";
+import {pattern,handler,isUnavailable,UI,type Default,type InstanceRef,type PatternState,type PerUser} from "@commonfabric/pattern-language";
 type State = {
-    votes:Default<{text:string}[],[]>;
+    topic:InstanceRef<{title:string}>; votes:Default<{text:string}[],[]>;
     mine:PerUser<Default<number,0>>; own:PerUser<Default<{text:string}[],[]>>;
 };
 const vote = handler<void,State>((_,s)=>{s.votes.push({text:"yes"});});
@@ -25,7 +30,7 @@ const keep = handler<void,State>((_,s)=>{s.own.push({text:"kept"});});
 const both = handler<void,State>((_,s)=>{s.mine += 1; s.votes.push({text:"no"});});
 export const Page = pattern((s:PatternState<State>)=>({
     vote:vote(s), count:count(s), keep:keep(s), both:both(s), shown:`mine ${s.mine}`,
-    [UI]:<main><b>{`${s.votes.length} votes`}</b><i>{`mine ${s.mine}`}</i>
+    [UI]:<main><u>{isUnavailable(s.topic.title)?"no topic":s.topic.title}</u><b>{`${s.votes.length} votes`}</b><i>{`mine ${s.mine}`}</i>
         <i>{`own ${s.own.length}`}</i></main>
 }));
 "#;
@@ -94,8 +99,12 @@ async fn poll(server: &Server) -> (Socket, Space, Space, PlanLock) {
         let grant = SpaceVerb::Grant(person(member), Role::Writer);
         commit(&mut owner, space, 100 + member, grant).await;
     }
-    let lock = pattern(&mut owner, space, POLL, 1).await;
-    let app = instance(&mut owner, space, &lock, 2, &[]).await;
+    let lock = pattern(&mut owner, space, TOPIC, 1).await;
+    let title = [("title", text("Lunch"))];
+    let topic = instance(&mut owner, space, &lock, 2, &title).await;
+    let lock = pattern(&mut owner, space, POLL, 3).await;
+    let topic = [("topic", address(server, topic))];
+    let app = instance(&mut owner, space, &lock, 4, &topic).await;
     (owner, space, app, lock)
 }
 
@@ -137,10 +146,14 @@ async fn a_personal_press_computes_only_the_pages_of_that_person() {
             tab.shows(&format!("{votes} votes")).await;
         }
         let computed = COMPUTED.load(SeqCst) - before;
-        // With `CF_CHECK_LOADS`, the server computes each page and compares it.
-        if std::env::var_os("CF_CHECK_LOADS").is_none() {
-            assert!(computed <= 3 * 2 + 5, "{verb}: {computed} pages");
-        }
+        // The two tabs of one person can share a computed page. With
+        // `CF_CHECK_LOADS`, the server computes each page and compares it.
+        let expected = if std::env::var_os("CF_CHECK_LOADS").is_some() {
+            4 * 4..=4 * 5
+        } else {
+            3 + 4..=3 * 2 + 5
+        };
+        assert!(expected.contains(&computed), "{verb}: {computed} pages");
     }
     // One press changes something personal and something that all may see.
     invoke_unit(&mut owner, app, "both", 50).await;
@@ -165,9 +178,9 @@ async fn a_personal_press_reaches_a_page_that_reads_the_instance() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let (mut owner, space, app, _) = poll(&server).await;
-    let lock = pattern(&mut owner, space, READER, 3).await;
+    let lock = pattern(&mut owner, space, READER, 5).await;
     let there = [("poll", address(&server, app))];
-    let reader = instance(&mut owner, space, &lock, 4, &there).await;
+    let reader = instance(&mut owner, space, &lock, 6, &there).await;
     let mut tabs = vec![];
     for person in [1, 3] {
         let mut tab = Tab::open(&server, person, reader, &lock).await;
