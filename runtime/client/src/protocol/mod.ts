@@ -161,6 +161,7 @@ export {
   type EditorRequest,
   encodeTextEdit,
   maxEditors,
+  maxPath,
   type PatternStep,
   type Peer,
   type Presence,

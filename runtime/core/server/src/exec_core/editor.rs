@@ -80,6 +80,59 @@ impl BrowserBindings {
         }
         addressed(&self.assets.root(hash)?.installed.verified(), editor)
     }
+
+    /// Finds the text that an address names, before any of its rows is loaded.
+    /// Only a person who may see the instance learns more about an address
+    /// than that no text is there.
+    fn place_editor(
+        &self,
+        store: &Store,
+        labels: &LabelStore,
+        actor: ActingSession,
+        editor: &Editor,
+    ) -> HostResult<Result<Place, End>> {
+        let (instance, plan) = match &editor.at {
+            Some(at) => match self.resolve_root(store, &at.instance) {
+                Ok(row) => (at.instance, row.plan),
+                Err(_) => return Ok(Err(End::Withheld)),
+            },
+            None => {
+                let Some(demand) =
+                    (self.event_demands(actor)).and_then(|demands| demands.get(&editor.sub_id))
+                else {
+                    return Ok(Err(End::Changed));
+                };
+                let shown = &demand.subscription;
+                (shown.instance.as_slice().try_into()?, shown.plan)
+            }
+        };
+        let id = Id::from_bytes(instance);
+        if !self.roots.can_read(actor)
+            || !crate::describe::visible(store, actor.principal, labels, id)
+        {
+            return Ok(Err(End::Withheld));
+        }
+        let Some(input) = self.editor_input(actor, editor, plan, &instance) else {
+            let nested = editor.at.as_ref().is_some_and(|at| !at.path.is_empty());
+            return Ok(Err(if nested {
+                End::Unsupported
+            } else {
+                End::Changed
+            }));
+        };
+        Ok(Ok(Place {
+            instance,
+            plan,
+            input,
+        }))
+    }
+}
+
+/// The text of an editor: an input of an instance and the plan that it runs.
+struct Place {
+    instance: [u8; 32],
+    plan: PlanHash,
+    input: InputId,
 }
 
 /// The current address and permitted steps for one subscriber.
@@ -101,26 +154,27 @@ impl ExecSpaceCore {
     /// Loads the row of the text that an address names. A subscription on this
     /// writer has loaded the rows of its own instance, but not those of an
     /// instance that its page shows.
-    pub(crate) fn load_editor(&mut self, store: &Store, editor: &Editor) -> HostResult<()> {
-        let Some(at) = &editor.at else {
+    pub(crate) fn load_editor(
+        &mut self,
+        store: &Store,
+        labels: &LabelStore,
+        actor: ActingSession,
+        editor: &Editor,
+    ) -> HostResult<()> {
+        if editor.at.is_none() {
             return Ok(());
-        };
+        }
         let host = &self.bindings;
-        let hash = PlanHash(at.plan);
-        let Some(row) = (host.resolve_root(store, &at.instance).ok()).filter(|r| r.plan == hash)
-        else {
+        let Ok(place) = host.place_editor(store, labels, actor, editor)? else {
             return Ok(());
         };
-        let inputs = &host.installations[row.id.as_bytes()].inputs;
+        let inputs = &host.installations[&place.instance].inputs;
         let relations = inputs.values().map(|field| field.relation).collect();
-        self.load_relations(store, hash, relations)
+        self.load_relations(store, place.plan, relations)
     }
 
     /// RULING-PENDING(LABEL-95) Check the current field before consulting
     /// its version. A withheld history step requires a fresh baseline.
-    ///
-    /// Only a person who may see the instance learns more about an address
-    /// than that no text is there.
     pub(crate) fn editor_stream(
         &self,
         read: CoreRead,
@@ -129,38 +183,10 @@ impl ExecSpaceCore {
         cursor: Cursor<'_>,
     ) -> HostResult<Result<Stream, End>> {
         let host = &self.bindings;
-        let (instance, hash) = match &editor.at {
-            Some(at) => match host.resolve_root(read.store(), &at.instance) {
-                Ok(row) => (at.instance, row.plan),
-                Err(_) => return Ok(Err(End::Withheld)),
-            },
-            None => {
-                let Some(demand) =
-                    (host.event_demands(actor)).and_then(|demands| demands.get(&editor.sub_id))
-                else {
-                    return Ok(Err(End::Changed));
-                };
-                let shown = &demand.subscription;
-                (shown.instance.as_slice().try_into()?, shown.plan)
-            }
-        };
-        if !host.roots.can_read(actor)
-            || !crate::describe::visible(
-                read.store(),
-                actor.principal,
-                read.labels,
-                Id::from_bytes(instance),
-            )
-        {
-            return Ok(Err(End::Withheld));
-        }
-        let Some(input) = host.editor_input(actor, editor, hash, &instance) else {
-            let nested = editor.at.as_ref().is_some_and(|at| !at.path.is_empty());
-            return Ok(Err(if nested {
-                End::Unsupported
-            } else {
-                End::Changed
-            }));
+        let place = host.place_editor(read.store(), read.labels, actor, editor)?;
+        let (instance, hash, input) = match place {
+            Ok(place) => (place.instance, place.plan, place.input),
+            Err(end) => return Ok(Err(end)),
         };
         let verified = self.assets.entries[&hash].installed.verified();
         let plan = verified.executable();

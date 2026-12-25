@@ -674,10 +674,18 @@ impl Running {
 
             Turn::View(request, mode) => worker.view(queue, request, mode)?,
         }
-        worker.recheck_editors();
         if pattern {
             core.refresh_indexes(store, worlds)?;
         }
+        // The streams are read with the plans that are installed now.
+        Worker {
+            core,
+            worlds,
+            sequencer: &mut Sequencer::resume(store, sequencing),
+            labels,
+            subscribed,
+        }
+        .recheck_editors();
 
         Ok(true)
     }

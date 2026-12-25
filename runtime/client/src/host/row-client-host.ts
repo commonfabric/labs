@@ -37,6 +37,7 @@ import {
   type KnownClientMessage,
   type KnownServerMessage,
   type LockMode,
+  maxPath,
   type OutcomeQuery,
   outcomeQuery,
   type Positions,
@@ -1442,7 +1443,9 @@ export class RowClientHost {
     const { view, positions } = this.#subscriptions.get(place.subId) ?? {};
     if (!view) return editor.close("changed");
     bound.generation = positions?.generation ?? bound.generation;
-    if (view.branch !== undefined) return editor.close("unsupported");
+    if (view.branch !== undefined || place.path.length > maxPath) {
+      return editor.close("unsupported");
+    }
     const address = editorAddress(bound, place);
     const { offers } = this.#options.transport.welcome ?? {};
     if (offers?.includes(editorOccurrence)) return editor.connect(address);

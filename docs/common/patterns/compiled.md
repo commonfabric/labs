@@ -1221,9 +1221,10 @@ A page can show another instance whose view has a
 [shared editor](../../specs/compiled-row-runtime/02-pattern-language.md#views),
 `<cf-code-editor $value={note.body} />`. A person can type in it there, and the
 text is saved in that instance. One browser tab can have 1,024 editors of one space open. An
-editor past that number shows the text, is read-only, and says why. For a page
-that shows more notes than that, show the text of each note as plain text and
-link to the note's own page.
+editor past that number shows the text that was there when it opened, does not
+show later changes, is read-only, and says why. For a page that shows more notes
+than that, show the text of each note as plain text and link to the note's own
+page.
 
 **Browser limitation for tab fields in a shown instance.**
 The `PerSession` fields of an instance do not work where a page shows it from a

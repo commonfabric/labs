@@ -499,7 +499,7 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
       };
     }
     return { ...message, ...route };
-  } else if ("hole" in message) {
+  } else if ("hole" in message && "view" in message) {
     let at: ReturnType<typeof editorField> | undefined;
     const route = reader.endMessage((tag, value) => {
       const field = editorField(tag, value);
