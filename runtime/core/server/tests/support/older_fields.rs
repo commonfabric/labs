@@ -539,12 +539,25 @@ async fn an_older_instance_keeps_a_later_private_field_from_its_readers() {
 /// because the page could then add a line without the value.
 #[tokio::test]
 async fn a_field_that_an_older_instance_requires_can_become_optional() {
-    let required = page("; note:string", r#", note:"kept""#);
-    let optional = page("; note?:string", "");
+    // The card shows the field.
+    let source = |field: &str, value: &str, shown: &str| {
+        page(field, value)
+            .replace(
+                "lines:{text:string; rank:number}[]",
+                "lines:{text:string; rank:number; note:string}[]",
+            )
+            .replace(
+                "rank:line.rank}))",
+                &format!("rank:line.rank, note:{shown}}}))"),
+            )
+    };
+    let required = source("; note:string", r#", note:"kept""#, "line.note");
+    let optional = source("; note?:string", "", r#"line.note ?? "none""#);
+    assert!(required.contains("note:line.note}"));
     let mut older = Older::new(&required).await;
     older.save(optional.clone()).await;
     for nonce in [70, 80] {
-        older.shows("whole", text("kept")).await;
+        older.shows("lines", text("kept")).await;
         older.call("add", nonce).await;
         older.shows("lines", text("added")).await;
         older.call("change", nonce + 1).await;
