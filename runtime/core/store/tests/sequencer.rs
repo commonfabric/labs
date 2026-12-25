@@ -2761,16 +2761,16 @@ fn a_short_gap_gives_the_changes_of_the_index_without_reading_its_range() {
         submit(overlay)
     };
     let [space, person] = positions(&mut reader);
-    for key in 0..64 {
+    for key in 0..32 {
         reader = of_person(key);
     }
     let (log, index) = compare(&mut reader, 7, 8, person);
-    assert!(log * 2 < index, "64 batches: {log} of {index} steps");
+    assert!(log * 2 < index, "32 batches: {log} of {index} steps");
     let (log, index) = compare(&mut reader, 7, 8, person - 1);
-    assert!(log >= index, "65 batches: {log} of {index} steps");
-    // 64 batches of the person came after the last one of the space.
+    assert!(log >= index, "33 batches: {log} of {index} steps");
+    // 32 batches of the person came after the last one of the space.
     let (log, index) = compare(&mut reader, 0, 8, space - 1);
-    assert!(log >= index, "65 batches: {log} of {index} steps");
+    assert!(log >= index, "33 batches: {log} of {index} steps");
 
     // The log still holds one missed batch, and then not all of them.
     let head = reader.read(|s| Ok(s.image_positions()?.batch)).unwrap();

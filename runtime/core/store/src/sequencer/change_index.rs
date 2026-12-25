@@ -249,9 +249,14 @@ fn read_log(
     if positions > recent::BATCHES || !worth(positions)? {
         return Ok(None);
     }
-    recent::missed_batches(snapshot, window, positions, worth)?
-        .map(|batches| recent::recent_changes(snapshot, relation, window, batches))
-        .transpose()
+    // Asking costs up to as much as it saves, so ask once for the whole sum.
+    let Some((batches, steps)) = recent::missed_batches(snapshot, window)? else {
+        return Ok(None);
+    };
+    if !worth(steps)? {
+        return Ok(None);
+    }
+    recent::recent_changes(snapshot, relation, window, batches).map(Some)
 }
 
 impl Snapshot<'_> {

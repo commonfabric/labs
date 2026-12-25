@@ -18,7 +18,7 @@ use super::{
 };
 
 /// The most batches that a reader takes from the log.
-pub(crate) const BATCHES: u64 = 64;
+pub(crate) const BATCHES: u64 = 32;
 
 /// Reading the header of a batch costs about as much as this many bytes of its
 /// record. They name about ten new rows, and the reader looks up each of them.
@@ -31,15 +31,13 @@ fn position(header: &Header, partition: u32) -> Option<u64> {
     }
 }
 
-/// Finds the batches after `window.after` by their headers. Returns `None` if
-/// they are too many, if the log no longer holds them all, or if reading them
-/// takes more steps than `allowed` and `worth` denies a larger number.
+/// Finds the batches after `window.after` by their headers, and the steps that
+/// reading them takes. Returns `None` if they are too many or if the log no
+/// longer holds them all.
 pub(crate) fn missed_batches(
     snapshot: &Snapshot<'_>,
     window: &ChangeWindow<'_>,
-    mut allowed: u64,
-    worth: impl Fn(u64) -> Result<bool>,
-) -> Result<Option<RangeInclusive<u64>>> {
+) -> Result<Option<(RangeInclusive<u64>, u64)>> {
     let db = snapshot.db();
     let (floor, head) = (meta(db, "history_floor")?, head_batch(db)?);
     let (mut first, mut steps) = (head + 1, 0);
@@ -47,20 +45,13 @@ pub(crate) fn missed_batches(
         let (header, bytes) = read_sized_header(db, first - 1)?;
         // Batches of other partitions leave the position as it is.
         if position(&header, window.partition).is_some_and(|at| at <= window.after) {
-            return Ok(Some(first..=head));
+            return Ok(Some((first..=head, steps)));
         }
         if head + 1 - first == BATCHES {
             return Ok(None);
         }
         first -= 1;
         steps += 1 + bytes / BYTES_PER_STEP;
-        if steps > allowed {
-            // Grows quickly, because each question costs what it asks for.
-            allowed = steps * 4;
-            if !worth(allowed)? {
-                return Ok(None);
-            }
-        }
     }
     Ok(None)
 }
