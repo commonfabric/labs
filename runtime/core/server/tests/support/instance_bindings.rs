@@ -1957,7 +1957,7 @@ const tagged = handler<void,State>((_,s)=>{
 });
 export const Page = pattern((s:PatternState<State>)=>({
     add:add(s), keep:keep(s), save:save(s), reversed:reversed(s), compared:compared(s), extended:extended(s), tagged:tagged(s), prices:s.items.map(item=>({price:item.price})),
-    [UI]: <div>{s.items.map(item=><p>{item.title}</p>)}</div>
+    titles:s.items.map(item=>({title:item.title})), [UI]: <p>{s.items.length}</p>
 }));
 "#;
     let page = pattern(&mut owner, target, source, 1).await;
@@ -1966,7 +1966,7 @@ export const Page = pattern((s:PatternState<State>)=>({
     invoke_unit(&mut owner, app, "add", 3).await;
     // This value brings its own label.
     invoke_unit(&mut owner, app, "keep", 6).await;
-    let titles = page.views.active["entry#Page.[UI]"];
+    let titles = page.views.active["entry#Page.titles"];
     let prices = page.views.active["entry#Page.prices"];
     let mut reader = server.connect(2).await;
     for (verb, nonce, order) in [("save", 7, "second"), ("reversed", 9, "third")] {

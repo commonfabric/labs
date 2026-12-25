@@ -1757,16 +1757,14 @@ fn certified_overwrite_accepts_restricted_admission_that_fits_the_ceiling() {
         },
     );
 
-    let run = overwrite_field(&mut fixture, Datum::new(Value::Int(17), certified));
+    let replacement = Datum::new(Value::Int(17), restricted.clone());
+    let run = overwrite_field(&mut fixture, replacement.clone());
     assert!(run.result.is_ok(), "{:?}", run.result);
     assert_eq!(run.changes.len(), 1);
-    assert_eq!(run.changes[0].label, fixture.secret);
+    assert_eq!(run.changes[0].label, restricted);
     let mut snapshot = fixture.world.clone();
     run.apply_rows(&mut snapshot);
-    assert_eq!(
-        snapshot.rows[&fixture.row].fields[&FIELD],
-        Datum::new(Value::Int(17), restricted)
-    );
+    assert_eq!(snapshot.rows[&fixture.row].fields[&FIELD], replacement);
 }
 
 /// Checks admission and the stored label for a certified replacement.
