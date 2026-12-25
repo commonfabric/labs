@@ -1761,7 +1761,13 @@ fn gives(answer: &ServerMessage, title: &str) -> bool {
 }
 
 /// Calls a verb whose only argument is a text.
-async fn send_text(socket: &mut Socket, target: Space, verb: &str, value: &str, nonce: u8) {
+pub(super) async fn send_text(
+    socket: &mut Socket,
+    target: Space,
+    verb: &str,
+    value: &str,
+    nonce: u8,
+) {
     use commonfabric_core_protocol::{
         argument::{Argument, encode_arguments},
         describe::Type,
