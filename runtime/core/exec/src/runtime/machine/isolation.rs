@@ -60,7 +60,9 @@ impl Machine<'_, '_, '_> {
                 held[index] = false;
             }
         }
-        let mut locals = frame.locals.borrow_mut();
+        let mut held_locals = frame.locals.as_ref().map(|locals| locals.borrow_mut());
+        let locals = held_locals.as_deref_mut().map(Vec::as_mut_slice);
+        let locals = locals.unwrap_or_default();
         for (index, local) in locals.iter().enumerate() {
             if let Some(slot) = local
                 && slot.has_collections()
@@ -73,7 +75,7 @@ impl Machine<'_, '_, '_> {
         for local in &assigned {
             locals[local.0 as usize] = Some(reason.clone());
         }
-        drop(locals);
+        drop(held_locals);
         self.charge(changes.steps)?;
         for slot in &found {
             self.spoil(slot, &reason.datum)?;

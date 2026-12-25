@@ -352,7 +352,7 @@ impl Machine<'_, '_, '_> {
         let label = self.operation_label()?;
         self.observe(&label)?;
         let Outcome::Position { last } = search.found else {
-            let mut inputs = self.branch_arguments(frame, initial)?;
+            let mut inputs = self.branch_arguments(frame, initial, None)?;
             inputs[search.cursor] =
                 Slot::immutable(Datum::new(Value::Int(read as i64), label.clone()));
             return Ok(Searched::Resumes(inputs));
