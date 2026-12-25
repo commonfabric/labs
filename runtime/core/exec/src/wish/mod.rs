@@ -379,7 +379,10 @@ impl Evaluator<'_> {
                     row.record
                 }
             }
-            _ => return Err(Unavailable::Shape),
+            _ => {
+                labels.note(&output.existence);
+                return Err(Unavailable::Shape);
+            }
         };
         // LABEL-98: The root supplies the evidence. The reader cannot release
         // confidentiality or assert integrity here.
@@ -412,7 +415,10 @@ impl Evaluator<'_> {
         if shape.optional && !matches!(*value.value, Value::Some(_) | Value::Undefined) {
             value = Datum::new(Value::Some(value.clone()), value.label);
         }
-        types::check(self.plan, def.ty, &value).map_err(|_| Unavailable::Shape)?;
+        types::check(self.plan, def.ty, &value).map_err(|_| {
+            labels.note(&value.label);
+            Unavailable::Shape
+        })?;
         Ok(value)
     }
 
@@ -456,7 +462,10 @@ impl Evaluator<'_> {
             .integrity
             .get(&policy)
             .ok_or(Unavailable::Integrity)?;
-        if observations.all(|l| labels.satisfies_integrity_id(floor, l).unwrap_or(false)) {
+        if observations.all(|label| {
+            labels.note(label);
+            labels.satisfies_integrity_id(floor, label).unwrap_or(false)
+        }) {
             Ok(())
         } else {
             Err(Unavailable::Integrity)

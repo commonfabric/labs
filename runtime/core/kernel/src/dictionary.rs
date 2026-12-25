@@ -236,8 +236,8 @@ impl LabelDictionary {
         result
     }
 
-    /// Records a label that a computation uses.
-    fn note(&mut self, _label: &TimedLabel) {
+    /// Records a label that a computation uses without joining it to another one.
+    pub fn note(&mut self, _label: &TimedLabel) {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(trace) = &mut self.trace {
             trace.note(_label);
