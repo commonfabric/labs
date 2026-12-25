@@ -1,0 +1,53 @@
+# Repeats one test for #11112. This file is on a branch of its own and is not for main.
+name: Repeat a follow test
+
+on:
+  push:
+    branches: [claude/measure-browser-start]
+    paths: [.github/workflows/repeat-follow.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  repeat:
+    name: repeat ${{ matrix.version.name }} ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
+        version:
+          - { name: main, ref: 7592a929f40b9b933f8cce636368ce49d929c2ce }
+          - { name: "11112", ref: f5dc1dda7d7533d248cdcc027bb0e1a66234fe63 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.version.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: runtime/core
+          shared-key: lanes
+          cache-bin: "false"
+          save-if: "false"
+      - name: Repeat
+        working-directory: runtime/core
+        run: |
+          cargo test --locked -p commonfabric-core-server --test follow_migration --no-run
+          one() {
+            if cargo test --locked -p commonfabric-core-server --test follow_migration -- \
+              --exact t_follow_5_idle_limit_does_not_interrupt_upgrades > "$RUNNER_TEMP/$1.txt" 2>&1
+            then echo "RESULT ok"; else echo "RESULT failed: $(grep -m1 -E '^Error|left != right' "$RUNNER_TEMP/$1.txt")"; fi
+          }
+          export -f one
+          end=$((SECONDS + 1500))
+          for load in 4 8; do
+            n=0
+            while [ $n -lt 160 ] && [ $SECONDS -lt $end ]; do
+              seq "$n" $((n + load - 1)) | sed "s/^/$load-/" | xargs -P "$load" -I{} bash -c 'one {}' | sed "s/^/$load at once: /"
+              n=$((n + load))
+            done
+          done
