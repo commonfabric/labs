@@ -992,6 +992,63 @@ fn private_types() -> String {
     TYPES.replace("type Verb}", "type Verb,type Confidential}") + &owner
 }
 
+const TABLE: &str = r#"
+import {handler,pattern,UI,type Default,type InstanceRef,type JSX,type PatternRef,type PatternState,type Verb} from "@commonfabric/pattern-language";
+type Named = {name:string};
+type Label = PatternRef<{who:InstanceRef<Named>},{title:string}>;
+"#;
+
+/// Has a card for each row, and gives it to a label of another source.
+const TABLE_PAGE: &str = r#"
+const Card = pattern((s:PatternState<{name:string}>)=>({name:s.name,[UI]:<p>{s.name}</p>}));
+type State = {rows:Default<{who:InstanceRef<Named>}[],[]>;label?:Label};
+const fill = handler<{names:string[]},State>(({names},s)=>{
+    for (const name of names) { const who:InstanceRef<Named> = Card({name}); s.rows.push({who}); }
+});
+const use = handler<{label:Label},State>(({label},s)=>{s.label=label;});
+export const Page = pattern((s:PatternState<State>)=>({
+    fill:fill(s), use:use(s), [UI]:<ul>{s.rows.map(r=>s.label===undefined ? null : <s.label who={r.who}/>)}</ul>
+}));
+"#;
+
+const TABLE_LABEL: &str = r#"
+type State = {table:InstanceRef<{use:Verb<{label:Label}>}>};
+const Here = pattern((s:PatternState<{who:InstanceRef<Named>}>)=>({title:s.who.name,[UI]:<b>{s.who.name+" is here"}</b>}));
+const offer = handler<void,State>((_,s)=>{s.table.use({label:Here.bind({})});});
+export const Page = pattern((s:PatternState<State>)=>({offer:offer(s)}));
+"#;
+
+/// Each row gives a part of another source an instance that the page does not read.
+/// The page keeps what it read only for a limited number of them.
+#[tokio::test]
+async fn each_row_shows_a_field_of_its_own_instance() {
+    let mut room = Room::new().await;
+    let n = room.next();
+    let source = format!("{TABLE}{TABLE_PAGE}");
+    let lock = pattern(&mut room.owner, room.space, &source, n).await;
+    let n = room.next();
+    let table = instance(&mut room.owner, room.space, &lock, n, &[]).await;
+    let n = room.next();
+    let source = format!("{TABLE}{TABLE_LABEL}");
+    let label = pattern(&mut room.owner, room.space, &source, n).await;
+    let n = room.next();
+    let bound = [("table", Value::Ref(table.1))];
+    let label = instance(&mut room.owner, room.space, &label, n, &bound).await;
+    let n = room.next();
+    call(&mut room.owner, label, "offer", n, vec![]).await;
+    let names: Vec<_> = (100..140).map(|n| format!("Card {n}")).collect();
+    for some in names.chunks(10) {
+        let n = room.next();
+        let some = some.iter().map(|name| Argument::Text(name.as_str().into()));
+        let arguments = vec![("names", Argument::Array(some.collect()))];
+        call(&mut room.owner, table, "fill", n, arguments).await;
+    }
+    let (_, render) = Tab::open(&room.server, "the table", table, &lock).await;
+    for name in &names {
+        assert_eq!(times(&render, &format!("{name} is here")), 1, "{name}");
+    }
+}
+
 /// A person who may not read which pattern was offered gets no page that shows it,
 /// as with any other private value. The names of the offers stay readable.
 #[tokio::test]
