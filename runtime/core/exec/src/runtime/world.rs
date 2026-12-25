@@ -544,7 +544,7 @@ pub struct World {
     pub tombstones: Versioned<RowTable<TimedLabel>>,
     /// The fields of a tab in which a reference to a missing row reads as absent
     /// (DATA-15), each with the value in `rows` and the one that the tab holds.
-    pub(crate) held: PlanTable<(RowKey, FieldId), (Datum, Datum)>,
+    pub held: PlanTable<(RowKey, FieldId), (Datum, Datum)>,
     /// The image has only the rows that a host sent. A view then shows what it
     /// reads from any other row as unavailable.
     pub partial: bool,
