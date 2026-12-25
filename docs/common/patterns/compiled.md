@@ -294,6 +294,13 @@ with `policy`. Neither pattern may give that collection a default, and both
 declare it as a list of the same `interface`. The creating pattern can have only
 one list of that `interface`.
 
+You can add a field to that `interface` later if the field is optional or has a
+default, unless the `interface` refers to itself. An instance that exists does
+not see the new field. For each other field, the version of the pattern that the
+instance runs decides. While the instance shares the list, a save is refused if
+it removes a field that this version has or changes the field's type or scope,
+and also if the scope of the list changes.
+
 A view can also pass a collection to a child, as in
 `<Reviews reviews={s.reviews} />`. Both then declare a list of the same
 `interface`, and the child gives it no default. To share the rows, neither list
@@ -390,7 +397,9 @@ rest of the page. Without the test, the whole page is unavailable to a reader
 who has no access. If the provider failed, only what shows the title is empty.
 The same holds for the result of a query, and
 `isUnavailable(state.board.detail(page))` tells when the provider failed to
-supply it. A rule does not run on a value that is missing.
+supply it. A rule does not run on a value that is missing. The
+[counter list example](../../../patterns/examples/counter/list.tsx) stores
+references to counters in other spaces and shows which of them it cannot read.
 
 The provider can be in a space on another server, whose value takes a moment to
 arrive. `isSyncing(state.board.title)` is true while the value is loading and
@@ -1160,6 +1169,16 @@ menu while each tab keeps separate notes. Leave the notes out of the request.
 If the question or answer needs to stay in one tab, these calls do not
 support that. Moving the question to `PerUser` makes it follow the person
 across tabs. Scope alone does not set confidentiality.
+
+A request can read what another instance exports, as in
+`generateText({ prompt: s.menu.title })`. That instance can be in another space.
+If that space is on another server, this is not supported yet, and the request
+stays pending. The values keep their labels. A value from another space is also
+labeled with the people who may read that space, unless everyone may. If a label
+does not let the service have the value, nothing is sent, and the `error` of the
+request is `Denied`. A viewer who may not read the value causes no request, and
+the view that shows the answer is unavailable to them. The compiler does not
+support `isUnavailable` inside a request yet.
 
 **Model requests for each row.** Call `generateText` or `generateObject` in a
 `map` over stored rows to ask one question for each row. To keep the answers,
