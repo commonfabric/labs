@@ -2354,6 +2354,11 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
     app.fire(older, click("Ask")).await;
     assert_eq!(app.view(older).one("span").text, "3");
 
+    // CLIENT-7: a new session takes no value that names a row from the tab.
+    app.reconnect(1).await;
+    assert_eq!(texts(&app, 1), [none; 3]);
+    assert_eq!(app.view(1).one("strong").text, none);
+
     // Pages that open after the removal show the same.
     let app = app.restart(compiled, &signers).await;
     for viewer in 0..2 {

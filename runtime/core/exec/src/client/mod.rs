@@ -721,13 +721,17 @@ impl BrowserCore {
             if views::guarded_editor(&evaluator, &policy, &input, &mut self.labels) {
                 continue;
             }
+            // The new session does not know that a row which the tab names is
+            // missing.
+            let mut value = value.clone();
+            world.restore_reference(&key, field, &mut value);
             // The message carries no labels. A row that the value names has not
             // been sent to the new session yet.
-            let label = views::joined(value, &self.labels)?;
-            if refers_to_row(value) || !label.confidentiality.is_empty() {
+            let label = views::joined(&value, &self.labels)?;
+            if refers_to_row(&value) || !label.confidentiality.is_empty() {
                 lost.insert((key, field));
             } else {
-                values.insert((key, field), value.clone());
+                values.insert((key, field), value);
             }
         }
         if !lost.is_empty() {
