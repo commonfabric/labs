@@ -1,38 +1,16 @@
 [
     {
         "pulls": [
-            11292
+            "linked-notes-1"
         ],
+        "commit": "66417c6cdbab214975ee4c2d7b5cacccba0e4449",
         "kinds": [
             "previous deployment",
             "rust 1/2",
-            "rust 2/2",
-            "clippy",
-            "own checks"
+            "rust 2/2"
         ],
         "previous": [
-            "a9e73e4a30",
-            "57846c0882"
-        ],
-        "extra": [
-            "index-change@a9e73e4a30",
-            "index-change@57846c0882"
-        ]
-    },
-    {
-        "pulls": [
-            11255
-        ],
-        "kinds": [
-            "own checks"
-        ],
-        "previous": [
-            "a9e73e4a30",
-            "57846c0882"
-        ],
-        "extra": [
-            "index-change@a9e73e4a30",
-            "index-change@57846c0882"
+            "a9e73e4a30"
         ]
     }
 ]
