@@ -21,6 +21,7 @@ export const Page = pattern((s:PatternState<State>)=>({
     add:add(s),
     [UI]:<main><h1>page</h1><Named/><Filled text="set" item={undefined}/>{s.kinds.map(row=>{const Bare=row.kind;const Given=row.kind;return <section><Bare/><Given text="given" item={undefined}/></section>;})}</main>
 }));
+export default Page;
 "#;
 
 /// Another program, which sends the page a part. `GIVEN` declares the input of
@@ -33,6 +34,7 @@ export const Part = pattern((s:PatternState<Given>)=>({[UI]:<p><b>part</b>{s.tex
 type State = {page:InstanceRef<{add:Verb<{kind:Kind}>}>};
 const send = handler<void,State>((_,s)=>{s.page.add({kind:Part.bind({})});});
 export const Page = pattern((s:PatternState<State>)=>({send:send(s)}));
+export default Page;
 "#;
 
 #[tokio::test]
