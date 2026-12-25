@@ -3110,6 +3110,22 @@ pub(super) fn withholds(rows: &[u8], delta: bool) -> bool {
     })
 }
 
+/// Whether any part of a page that a session received has the text.
+fn received(page: &FirstMessage, text: &str) -> bool {
+    let wide: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    [
+        &page.rows,
+        &page.support_rows,
+        &page.dictionaries.identifiers,
+    ]
+    .iter()
+    .any(|part| {
+        [&wide[..], text.as_bytes()]
+            .iter()
+            .any(|bytes| part.windows(bytes.len()).any(|at| at == *bytes))
+    })
+}
+
 /// A page opens for a reader who may not read `value`, and says that it is
 /// withheld (VIEW-83).
 pub(super) fn assert_withheld(reply: ServerMessage, value: &str) {
@@ -3117,16 +3133,7 @@ pub(super) fn assert_withheld(reply: ServerMessage, value: &str) {
         panic!("{value} refuses the page: {reply:?}")
     };
     assert!(withholds(&first.rows, false), "{:?}", first.rows);
-    let wide: Vec<_> = value.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    for part in [
-        &first.rows,
-        &first.support_rows,
-        &first.dictionaries.identifiers,
-    ] {
-        for bytes in [&wide[..], value.as_bytes()] {
-            assert!(!part.windows(bytes.len()).any(|at| at == bytes));
-        }
-    }
+    assert!(!received(&first, value), "{first:?}");
 }
 
 #[tokio::test]
@@ -9686,13 +9693,8 @@ async fn a_text_for_one_person_reaches_the_sessions_of_that_person() {
             let reply = open_view(&mut tab, subscription(app.0, app.1, view)).await;
             shown.push(match reply {
                 ServerMessage::First(page) => {
-                    let has = |text: &&str| {
-                        let text: Vec<u8> =
-                            text.encode_utf16().flat_map(u16::to_le_bytes).collect();
-                        [&page.rows, &page.support_rows]
-                            .iter()
-                            .any(|rows| rows.windows(text.len()).any(|part| part == text))
-                    };
+                    // Anything but "secret" means that no received byte has it.
+                    let has = |text: &&str| received(&page, text);
                     let texts = ["secret", "withheld", "none"];
                     let other = if withholds(&page.rows, false) {
                         "unshown"

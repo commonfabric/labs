@@ -6003,7 +6003,8 @@ export const Book = pattern((s:PatternState<State>)=>({
             _ => None,
         });
         let mut fields = fields.flatten().peekable();
-        fields.peek().is_some()
+        first.support_rows.is_empty()
+            && fields.peek().is_some()
             && fields.all(|field| field.reason == Some(Refused) && field.value.is_none())
     }
 
