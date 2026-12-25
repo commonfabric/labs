@@ -1038,13 +1038,13 @@ async fn mixed_subscriptions_receive_the_directory_write_and_receipt_together() 
     send(&mut browser, &event).await;
     expect_subscription_update(&mut browser, &[2], Some(8), "Filed").await;
 
-    // The Inbox wish depends on the space root. A root write advances
-    // both subscriptions and settles the event once (CLIENT-16).
+    // The Inbox finds the root by a wish and shows nothing that this write
+    // changes. An empty update would show the write (CLIENT-15).
     let mut root = socket::browser_event(&browser, 7, root_hash, &[9; 32]);
     root.arguments.clear();
     root.handler = HandlerId(root_lock.exports.active["verb:entry#Topics.file"]);
     send(&mut browser, &root).await;
-    expect_subscription_update(&mut browser, &[1, 2], Some(9), "Filed").await;
+    expect_subscription_update(&mut browser, &[1], Some(9), "Filed").await;
 
     // Any extra delivery for either write would arrive before the retry.
     send(&mut browser, &event).await;
@@ -1123,9 +1123,8 @@ async fn engine_ui_and_exported_view_advance_with_one_retryable_receipt() {
     root.arguments.clear();
     root.handler = HandlerId(root_lock.exports.active["verb:entry#Topics.file"]);
     send(&mut browser, &root).await;
-    let frame = expect_subscription_update(&mut browser, &[1, 2], Some(9), "Filed").await;
-    assert!(listing(&frame).is_empty());
-
+    // The write changes no row of the exported list, so the list gets no update.
+    let frame = expect_subscription_update(&mut browser, &[1], Some(9), "Filed").await;
     deliver(ui, frame.clone());
 
     send(&mut browser, &root).await;

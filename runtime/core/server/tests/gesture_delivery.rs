@@ -1486,9 +1486,9 @@ export const People = pattern((s: PatternState<State>) => ({{
 /// another one has no connection. Both must show `[after the save, after one
 /// more press]`.
 ///
-/// A page keeps its rows and their positions while it has no connection
-/// (CLIENT-7). The changes since then belong to the version that runs now, so a
-/// page that shows another version gets the whole view (SERVER-18).
+/// A page keeps its rows while it has no connection (CLIENT-7). After a save they
+/// belong to a version that no longer runs. The page gets the whole view when it
+/// connects again (SERVER-18), and that is the view of the new version.
 async fn pages_show_saves(first: &str, before: &str, saves: &[(&str, [&str; 2])]) -> Harness {
     let compiled = compile(first);
     let lock = compiled.updated_lock.clone();

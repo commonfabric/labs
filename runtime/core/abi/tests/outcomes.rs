@@ -2,6 +2,12 @@
 
 use commonfabric_core_abi::outcome::*;
 
+/// The positions that a client gets with every receipt (CLIENT-15).
+const TOLD: Positions = Positions {
+    space: TOLD_POSITION,
+    user: None,
+};
+
 #[test]
 fn t_call_8_closed_classes_and_separate_observations() {
     use ReasonClass::*;
@@ -10,12 +16,12 @@ fn t_call_8_closed_classes_and_separate_observations() {
         Disposition::PlanChanged,
         Disposition::Undisclosed,
         Disposition::Committed {
-            positions: Positions::default(),
+            positions: TOLD,
             result: Shown::Withheld,
             minted: vec![],
         },
         Disposition::Committed {
-            positions: Positions::default(),
+            positions: TOLD,
             result: Shown::Value(Value::Unit),
             minted: vec![Minted {
                 site: [1; 32],
@@ -84,11 +90,11 @@ fn t_call_13_no_position_and_no_sequencer_identifiers() {
             minted: vec![],
         },
     });
-    // Tag, generation, absent request, space, absent user, shown unit, empty names and extensions.
+    // Tag, generation, absent request, told position, absent user, shown unit, empty names and extensions.
     let mut expected = vec![0];
     expected.extend(2u64.to_le_bytes());
     expected.push(0);
-    expected.extend(0u64.to_le_bytes());
+    expected.extend(TOLD_POSITION.to_le_bytes());
     expected.extend([0, 1, 0]);
     expected.extend([0; 8]);
     assert_eq!(reply.encode().unwrap(), expected);
@@ -155,7 +161,7 @@ fn t_call_18_shared_outcome_envelopes() {
                                     result,
                                     minted,
                                 } => {
-                                    assert_eq!(*positions, Positions::default());
+                                    assert_eq!(*positions, TOLD);
                                     assert_eq!(
                                         minted,
                                         &[Minted {

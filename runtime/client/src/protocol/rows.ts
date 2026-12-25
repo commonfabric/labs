@@ -123,6 +123,25 @@ function skipPredictionRow(r: FrameReader) {
   });
 }
 
+/** Marks what an event left in this tab, among the entries of a delta. */
+const TAB_VALUE = 4;
+
+/**
+ * Returns true if a delta brings values of this tab and no rows. The server
+ * sends one while another space that the page reads is in use, and the rows
+ * follow later (CLIENT-16).
+ */
+export function hasOnlyTabValues(delta: Bytes): boolean {
+  if (!delta.length) return false;
+  const r = new FrameReader(delta, "payload");
+  const entries = r.u32();
+  for (let n = 0; n < entries; n++) {
+    if (r.u8() !== TAB_VALUE) return false;
+    r.blob();
+  }
+  return entries > 0;
+}
+
 /** Resolves the packet-local label table shared by all delivered windows. */
 export function projectionEdits(
   bytes: Bytes,
@@ -145,7 +164,7 @@ export function projectionEdits(
     const tag = r.u8();
     if (tag === 3 && !windows) windows = readWindows(r);
     // Only the browser core reads what an event left in this tab.
-    else if (tag === 4) {
+    else if (tag === TAB_VALUE) {
       r.blob();
       left = true;
     } else if (mode === "review" && (tag === 0 || tag === 2)) {

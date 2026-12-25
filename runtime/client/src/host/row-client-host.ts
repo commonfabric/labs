@@ -12,6 +12,7 @@ import {
 import type { SubmitGuest } from "../guest/compiled.ts";
 import { PresenceBridge } from "../presence/bridge.ts";
 import type { Bound } from "../protocol/outcome.ts";
+import { hasOnlyTabValues } from "../protocol/rows.ts";
 import { encodeSpaceMessage, type SpaceReply } from "../protocol/space.ts";
 import {
   encodeSignedGestureEvidence,
@@ -250,6 +251,9 @@ interface Subscription {
   confirmedWindow?: ViewWindow;
   positions?: Positions;
 
+  /** Counts the deliveries that can hold the rows of an event (CLIENT-16). */
+  rowDeliveries: number;
+
   /**
    * The plans that the core held at the last baseline of this view. Of the
    * view's own pattern, only the version that it shows is one of them.
@@ -484,6 +488,7 @@ export class RowClientHost {
     const sub: Subscription = {
       view: { ...view, parameters: view.parameters.slice() },
       window: copyWindow(view.window),
+      rowDeliveries: 0,
       loading: false,
       includeChanges: view.includeChanges,
     };
@@ -2083,6 +2088,7 @@ export class RowClientHost {
           sub.render = render(message.rows);
           this.#renderer.validateReviewPresses();
           sub.positions = message.positions;
+          sub.rowDeliveries++;
           sub.heldPlanHashes = this.#heldPlanHashes;
           sub.includeChanges = false;
           if (
@@ -2096,6 +2102,7 @@ export class RowClientHost {
         break;
       }
       case "frame": {
+        const withRows = new Set<Subscription>();
         for (const delta of message.deltas) {
           const sub = this.#subscriptions.get(delta.subId);
           if (!sub) continue;
@@ -2110,6 +2117,10 @@ export class RowClientHost {
           sub.render = render(delta.delta, sub.render?.labels);
           this.#renderer.validateReviewPresses();
           sub.positions = delta.positions;
+          if (!hasOnlyTabValues(delta.delta)) {
+            sub.rowDeliveries++;
+            withRows.add(sub);
+          }
           if (
             delta.requestId !== undefined &&
             epoch === this.#recoveryEpoch &&
@@ -2129,15 +2140,14 @@ export class RowClientHost {
             this.#pending.subscriptionOf(id) ?? 0,
           );
           if (!sub || sub.view.space !== this.#pending.spaceFor(id)) continue;
-          // The rows of an event come with its outcome or after it. Each
-          // delivery to a view brings a positions object of its own.
-          const { positions } = sub;
-          const came = message.deltas.some((d) => d.subId === sub.view.subId);
+          // The rows of an event come with its outcome or after it.
+          const came = withRows.has(sub);
+          const { rowDeliveries } = sub;
           this.#renderer.pendingEdits.committed(
             id,
             () =>
               came || epoch !== this.#recoveryEpoch ||
-              sub.positions !== positions,
+              sub.rowDeliveries !== rowDeliveries,
           );
         }
         const reloads = this.#pending.settle(

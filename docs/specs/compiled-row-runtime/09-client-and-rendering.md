@@ -309,15 +309,18 @@ the lineage's revision (LIFE-63). An `event` may name a branch.
   real position: a page of an earlier version that gets a smaller number than
   its last one takes the space for a restored one, and drops what a person
   typed and the server does not have yet. A client does not compare positions.
-  Only the generation shows a restore (CONN-16). The server does not use the
-  numbers in a position field that a client sends. It keeps the positions of
-  each delivery itself, for as long as an action can name the delivery
-  (CLIENT-80).
+  Only the generation shows a restore (CONN-16). The server takes no position
+  from a client. The evidence of a reviewed action has to repeat the number that
+  the client was told (CLIENT-68), and the server keeps the positions of each
+  delivery itself, for as long as an action can name the delivery (CLIENT-80).
 - **CLIENT-16.** The outcome of an event and the delta that holds its writes
   arrive in one `frame`. The client removes the pending event and applies its
   confirmed writes in one step, so no row is counted twice and none is
-  missing between the two. While another space that the page reads is in
-  use, the outcome comes first and the delta follows.
+  missing between the two. If the writes change nothing that the view holds, no
+  delta comes, for the sender as for everybody else (VIEW-50). While another
+  space that the page reads is in use, the outcome comes first and the delta
+  follows. A delta that comes with such an outcome has only the values that the
+  event left in the tab (CLIENT-54).
 - **CLIENT-17.** The client event identifier is the retry key of
   [Store and commit](06-store-and-commit.md#events). Independent cores on
   one session use distinct subscription identifiers in their event
@@ -1146,9 +1149,11 @@ collaboration were compared against the real-time targets:
   refused: nothing is sent, and no confirmation surface opens. A disclosed
   field then shows what the core made of the person's entry, so that another
   activation can succeed. It keeps a text that the server refused. If the view
-  got no delivery with the outcome of an event or after it, the rows of the event
-  can still come (CLIENT-16), and the field keeps the text at the first refusal,
-  unless the core gave the field an older text before. The message of a refusal stays until something
+  got no delta with the outcome of an event or after it, or only values of the
+  tab, the rows of the event can still come (CLIENT-16). The field then keeps the
+  text at the first refusal, unless the core gave the field an older text before.
+  The page cannot tell this from an event that changed nothing in the view, so
+  the text also stays once after such an event. The message of a refusal stays until something
   that the person did after it commits. A repeated activation ends without a
   message if that answer commits or refuses the first one, and the control is
   then gone or discloses something else. After any other answer it is refused.

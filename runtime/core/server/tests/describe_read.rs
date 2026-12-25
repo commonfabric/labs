@@ -968,7 +968,8 @@ async fn t_read_5_listings_are_indistinguishable_across_hidden_values() {
             match ServerMessage::decode(&bytes).unwrap() {
                 ServerMessage::First(read) if skip => {
                     assert_eq!(read.dictionaries.identifiers.last(), Some(&1));
-                    assert_eq!(read.positions, Positions::default());
+                    assert_eq!(read.positions.space, Positions::TOLD);
+                    assert_eq!(read.positions.user, None);
                 }
                 ServerMessage::Refusal(_) if !skip => {}
                 result => panic!("Unexpected listing {result:?} skip={skip} private={secret:?}"),

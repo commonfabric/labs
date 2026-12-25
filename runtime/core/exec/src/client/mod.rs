@@ -507,7 +507,7 @@ impl BrowserCore {
 
     /// Returns the digests of the plans admitted to this core. Of the pattern
     /// that the subscription `shown` shows, only the version it shows is one of
-    /// them: changes for another version would not fit its view.
+    /// them, because the values of the tab belong to that version (CLIENT-7).
     pub fn held_plan_hashes(&self, shown: Option<u32>) -> impl Iterator<Item = PlanHash> + '_ {
         let lineage = |plan: &InstalledPlan| plan.verified().executable().header.lineage;
         let shown = shown.and_then(|id| self.snapshots.get(&id)).map(|view| {

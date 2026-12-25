@@ -6656,8 +6656,9 @@ export const Heading = pattern((s:PatternState<{item:Item}>)=>({[UI]:<h1>{s.item
     );
 }
 
-/// Everything that a member is sent while the owner of a space sends an event
-/// whose write, or whose refusal, depends on a value the member may not read.
+/// Everything that a member is sent while the owner of a space, and then the
+/// member, sends an event whose write, or whose refusal, depends on a value the
+/// member may not read.
 /// A first save gets a random lineage. The lock files of the first run, which
 /// `locks` collects, give the next runs the same ones.
 async fn sent_beside_a_hidden_event(
@@ -6679,10 +6680,10 @@ type State = {
 };
 const yes = handler<void,State>((_,s)=>{s.secret="yes";});
 const no = handler<void,State>((_,s)=>{s.secret="no";});
-const mark = handler<void,State>((_,s)=>{if(s.secret==="yes"){s.marks=1;}});
+const mark = handler<void,State>((_,s)=>{if(s.secret==="yes"){s.marks=s.marks+1;}});
 const refuse = handler<void,State>((_,s)=>{
     if(s.secret!=="yes"){throw new Error("no");}
-    s.marks=1;
+    s.marks=s.marks+1;
 });
 const note = handler<void,State>((_,s)=>{s.notes.push({text:"hello"});});
 export const Page = pattern((s: PatternState<State>) => ({
@@ -6829,6 +6830,13 @@ export const Page = pattern((s: PatternState<State>) => ({
         minted(&invoke(&mut owner, verb).await);
     }
     seen.push(("a change of the list", receive(&mut list).await));
+    // The list is open on the connection that sends the event.
+    let verb = unit_event(&mut list, hidden, act, 10).await;
+    let event = ClientMessage::Event(verb).encode().unwrap();
+    seen.push((
+        "the outcome beside an open list",
+        exchange(&mut list, event).await,
+    ));
     seen.push(("a change of the page", receive(&mut browser).await));
     let verb = unit_event(&mut member, hidden, "note", 9).await;
     let bytes = exchange(&mut member, ClientMessage::Event(verb).encode().unwrap()).await;

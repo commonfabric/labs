@@ -5854,8 +5854,9 @@ impl Live {
                         demand.release(self, &peer, sub, &mut tables, true)
                     };
                     if let Some(delta) = released {
-                        // Do not announce writes that changed no visible row.
-                        if outcome.is_none() && demand.suppress_unchanged(self, &peer, sub) {
+                        // Do not announce writes that changed no visible row,
+                        // not even to the sender of the event (VIEW-50).
+                        if demand.suppress_unchanged(self, &peer, sub) {
                             return true;
                         }
                         let deltas = if demand.application.as_ref().is_some_and(|r| r.is_browser())

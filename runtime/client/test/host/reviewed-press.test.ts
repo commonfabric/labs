@@ -594,6 +594,27 @@ async function page(
       if (painted) paint();
     },
 
+    /** Delivers what an event left in the tab, whose rows follow later. */
+    deliverTabValues(outcomes: EventOutcome[] = []) {
+      const w = new FrameWriter("payload");
+      w.u32(1);
+      w.u8(4);
+      w.blob(none);
+      held = { seq: ++seq, positions: { ...told } };
+      listener!.receive(encodeMessage({
+        kind: "frame",
+        seq,
+        deltas: [{
+          subId: 1,
+          positions: held.positions,
+          delta: w.finish(),
+        }],
+        outcomes,
+        ...tables,
+      }));
+      paint();
+    },
+
     /**
      * Expects the evidence of an event to cover exactly these texts, as the
      * newest delivery held them when the event was sent.
@@ -1087,6 +1108,19 @@ describe("a press on a reviewed control", () => {
       f.deliver({}, [committed(1)]);
       await f.press();
       expect(f.sent).toHaveLength(1);
+      expect(f.refusals).toHaveLength(1);
+      expect(f.field.value).toBe("Hello");
+      f.deliver({ 0: "Hello" });
+      await f.press();
+      f.expectSigned(f.sent[1], { 0: "Hello" });
+    });
+
+    it("does not take the values of the tab for them", async () => {
+      await using f = await page();
+      f.type("Hello");
+      f.deliverTabValues([committed(1)]);
+      f.deliverTabValues();
+      await f.press();
       expect(f.refusals).toHaveLength(1);
       expect(f.field.value).toBe("Hello");
       f.deliver({ 0: "Hello" });
