@@ -1141,25 +1141,40 @@ mod visibility_tests {
                     .compact(&policy(&old), &ranges(&old), moves)
                     .is_none()
             );
-            let table = policy(&new);
-            let patch = visible.compact(&table, &ranges(&new), moves).unwrap();
-            let part = |n: usize| table[8 + n * SIZE..][..SIZE].to_vec();
+            let part = |table: &[u8], n: usize| table[8 + n * SIZE..][..SIZE].to_vec();
             let same = |index| words(&[u32::MAX, index]);
-            let moved = |n: usize, parent, index| match moves {
+            let moved = |table: &[u8], n: usize, parent, index| match moves {
                 true => words(&[u32::MAX - 1, parent, index]),
-                false => part(n),
+                false => part(table, n),
             };
+            let mut patch = |rows: &[u8]| {
+                let table = policy(rows);
+                let patch = visible.compact(&table, &ranges(rows), moves).unwrap();
+                (table, patch)
+            };
+            // A row comes first, and then it goes again.
+            let (table, added) = patch(&new);
             let expected: Vec<Vec<u8>> = vec![
                 table[..8].to_vec(),
-                part(0),
-                part(1),
+                part(&table, 0),
+                part(&table, 1),
                 same(0),
-                moved(3, 3, 1),
+                moved(&table, 3, 3, 1),
                 same(2),
-                moved(5, 5, 3),
+                moved(&table, 5, 5, 3),
                 vec![0; 4],
             ];
-            assert_eq!(patch, expected.concat(), "{moves}");
+            assert_eq!(added, expected.concat(), "{moves}");
+            let (table, removed) = patch(&old);
+            let expected: Vec<Vec<u8>> = vec![
+                table[..8].to_vec(),
+                same(2),
+                moved(&table, 1, 1, 3),
+                same(4),
+                moved(&table, 3, 3, 5),
+                vec![0; 4],
+            ];
+            assert_eq!(removed, expected.concat(), "{moves}");
         }
     }
 
