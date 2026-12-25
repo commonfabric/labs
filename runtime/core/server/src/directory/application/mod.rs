@@ -1064,9 +1064,31 @@ impl Execution<'_> {
                 bytes.and_then(|b| plans.declared_in_snapshot(hash, &b)),
             )
         };
+        // The readers that the plan of a relation's owner declares and the plan
+        // that this projection evaluates does not.
+        let owner_readers = |snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
+                             owner: &commonfabric_core_store::instances::Instance,
+                             relation| {
+            if owner.plan == installed.hash {
+                return commonfabric_core_store::binding::Result::Ok(None);
+            }
+            let readers = declared(snapshot, owner.plan)?
+                .map(|current| {
+                    let reader = did(&actor.0);
+                    inputs::OwnerReaders::resolve(
+                        snapshot, owner, relation, &reader, &store, &current, plan,
+                    )
+                })
+                .transpose()?
+                .flatten()
+                .ok_or(commonfabric_core_store::binding::Error::Format(
+                    "Unavailable declarations",
+                ))?;
+            Ok(Some(readers).filter(|readers| !readers.is_empty()))
+        };
         let mut dependencies = std::collections::BTreeSet::new();
         let mut borrowed = std::collections::BTreeSet::new();
-        let mut lent = BTreeMap::new();
+        let mut restricted = BTreeMap::new();
         let mut member_branch = None;
         let mut branch_keys = None;
         let mut contextual = context::Rows::new();
@@ -1078,6 +1100,24 @@ impl Execution<'_> {
         let mut loaded = None;
 
         let (bindings, positions) = if let Some((view, image)) = &installed.branch {
+            // A branch keeps the version that it was made with. Its rows are
+            // also under the labels of the version that the instance runs now
+            // (LIFE-100).
+            restricted = reader
+                .read(|snapshot| {
+                    let mut restricted = BTreeMap::new();
+                    if let Some(owner) = snapshot.instance(Id::from_bytes(instance))? {
+                        for (&relation, def) in &plan.relations {
+                            if def.scope != Scope::PerSession
+                                && let Some(readers) = owner_readers(snapshot, &owner, relation)?
+                            {
+                                restricted.insert(relation, readers);
+                            }
+                        }
+                    }
+                    Ok(restricted)
+                })
+                .ok()?;
             // The store offers checked point reads on a branch. Enumerate
             // candidates from the retained base and the staged overlay keys.
             let mut base = reader
@@ -1128,8 +1168,9 @@ impl Execution<'_> {
                 keys.retain(|(key, _)| !context::contextual(plan, key.relation));
             }
             let clearance = crate::describe::clearance_at(actor, &store, time);
+            let mut reader = branch.reader(core.store(), actor, &clearance).ok()?;
             for (key, id) in keys {
-                if let Some(row) = branch.get(core.store(), actor, &clearance, key, &id).ok()? {
+                if let Some(row) = reader.get(key, &id).ok()? {
                     collect(key, row.clone().into());
                 }
             }
@@ -1241,23 +1282,9 @@ impl Execution<'_> {
                             dependencies.insert(id);
                             borrowed.insert(relation);
                             if let Some(owner) = snapshot.instance(Id::from_bytes(id))?
-                                && owner.plan != installed.hash
+                                && let Some(readers) = owner_readers(snapshot, &owner, relation)?
                             {
-                                let readers = declared(snapshot, owner.plan)?
-                                    .map(|plan| {
-                                        let reader = did(&actor.0);
-                                        inputs::LentReaders::resolve(
-                                            snapshot, &owner, relation, &reader, &store, &plan,
-                                        )
-                                    })
-                                    .transpose()?
-                                    .flatten()
-                                    .ok_or(commonfabric_core_store::binding::Error::Format(
-                                        "Unavailable collection",
-                                    ))?;
-                                if !readers.is_empty() {
-                                    lent.insert(relation, readers);
-                                }
+                                restricted.insert(relation, readers);
                             }
                         }
                         // The bundled queue verbs select exactly one request by ID.
@@ -1703,43 +1730,26 @@ impl Execution<'_> {
                 }
             }
         }
-        let local =
-            if installed.branch.is_some() && installed.ui.is_some() && skip {
-                bindings::local_rows(plan, &policy, &rows)
-            } else if installed.branch.is_none() && skip && configured && installed.ui.is_some() {
-                // Pin candidates before materialization consumes the page. Only
-                // a fully released row may enter the recipient's prediction set.
-                rows.iter()
-                    .filter(|entry| {
-                        let row = &entry.row;
-                        self.windows
-                            .is_some_and(|keys| keys.contains(&entry.relation))
-                            && row.partition == 0
-                            && row.labels.declared == 0
-                            && row.labels.integrity == 0
-                            && row.labels.link == 0
-                            && row.reference_labels.is_empty()
-                            && std::iter::once(&row.labels.existence)
-                                .chain(row.field_labels.values())
-                                .chain(row.fields.keys().map(|f| {
-                                    row.field_labels.get(f).unwrap_or(&row.labels.derived)
-                                }))
-                                .all(|&id| {
-                                    cursor::resolved_class(&store, id).is_some_and(|shape| {
-                                        clearance.allows(shape)
-                                            || delegated.is_some_and(|p| {
-                                                crate::describe::clearance_at(p, &store, time)
-                                                    .allows(shape)
-                                            })
-                                    })
-                                })
-                            && cursor::local_fields(plan, entry.relation)
-                    })
-                    .cloned()
-                    .collect()
-            } else {
-                vec![]
-            };
+        let local = if installed.branch.is_some() && installed.ui.is_some() && skip {
+            // The choice of rows for prediction knows only the labels of `plan`.
+            bindings::local_rows(plan, &policy, &rows, |entry| {
+                !restricted.contains_key(&entry.relation)
+            })
+        } else if installed.branch.is_none() && skip && configured && installed.ui.is_some() {
+            // Pin candidates before materialization consumes the page. The
+            // checked page then says which of them the viewer gets.
+            rows.iter()
+                .filter(|entry| {
+                    self.windows
+                        .is_some_and(|keys| keys.contains(&entry.relation))
+                        && entry.row.partition == 0
+                        && cursor::local_fields(plan, entry.relation)
+                })
+                .cloned()
+                .collect()
+        } else {
+            vec![]
+        };
         labels.advance_positions(store.position()).ok()?;
         let mut classes = BTreeMap::new();
         for &id in policy
@@ -1885,7 +1895,7 @@ impl Execution<'_> {
         let mut preview_rows = None;
         if let Some(capture) = &self.capture
             && references.is_empty()
-            && lent.is_empty()
+            && restricted.is_empty()
             && patterns.is_empty()
             && grouped_labels.is_empty()
             && withheld_membership.is_empty()
@@ -1921,7 +1931,7 @@ impl Execution<'_> {
             && self.application.directory.strong_count() > 0
             && delegated.is_none()
             && references.is_empty()
-            && lent.is_empty()
+            && restricted.is_empty()
             && patterns.is_empty()
             && grouped_labels.is_empty()
             && withheld_membership.is_empty()
@@ -1954,7 +1964,7 @@ impl Execution<'_> {
         } else {
             let mut world = client::materialize(&policy, plan, rows, labels, &classes).ok()?;
             inputs::apply_references(plan, &references, &did(&actor.0), &mut world, labels)?;
-            for (&relation, readers) in &lent {
+            for (&relation, readers) in &restricted {
                 readers.restrict(relation, &mut world, labels)?;
             }
             world.issue_instance = Some(Id::from_bytes(instance));
@@ -2138,7 +2148,7 @@ impl Execution<'_> {
                 for reference in references.values() {
                     admitted(&reference.label(&did(&actor.0))?)?;
                 }
-                for label in lent.values().flat_map(inputs::LentReaders::labels) {
+                for label in restricted.values().flat_map(inputs::OwnerReaders::labels) {
                     admitted(&label.clone().try_into().ok()?)?;
                 }
                 let fact = commonfabric_core_kernel::Atom::User(did(&person.0));

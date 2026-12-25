@@ -234,6 +234,13 @@ impl Shelf {
         }
     }
 
+    /// Lets the other person fork branches, which only an owner of the space can.
+    /// A label still names the first person alone.
+    async fn promote(&mut self) {
+        let promote = SpaceVerb::Grant(person(OTHER), Role::Owner);
+        commit(&mut self.owner, self.space, 19, promote).await;
+    }
+
     /// Forks a branch. Only this person can open its pages.
     async fn fork(&self, person: u8, n: u8) -> u64 {
         let mut socket = self.server.connect(person).await;
@@ -346,10 +353,7 @@ async fn a_stricter_label_closes_stored_rows() {
         let mut shelf = Shelf::start(page).await;
         // A window over one item compares no texts.
         invoke_unit(&mut shelf.owner, shelf.shelf, "add", 6).await;
-        // Only an owner of the space forks a branch. The label still names the
-        // first person alone.
-        let promote = SpaceVerb::Grant(person(OTHER), Role::Owner);
-        commit(&mut shelf.owner, shelf.space, 19, promote).await;
+        shelf.promote().await;
         let mut places = [(OWNER, vec![None]), (OTHER, vec![None])];
         for (person, branches) in &mut places {
             branches.push(Some(shelf.fork(*person, 20 + *person).await));
@@ -369,6 +373,37 @@ async fn a_stricter_label_closes_stored_rows() {
         }
         shelf.server.stop().await;
     }
+}
+
+/// A branch from before the save runs the version without the label. The page of
+/// the other person opens there as well, and none of its bytes hold the title.
+#[tokio::test]
+async fn a_stricter_label_leaves_the_rest_of_a_page_on_a_branch() {
+    // Each browser gets the plan with the constants of its handlers, so the title
+    // is a text that no constant holds.
+    let source = SHELF.replace("PAGE", LIST);
+    let source = source.replace(r#""alpha";"#, r#"`secret ${s.items.length}`;"#);
+    let mut shelf = Shelf::open(source, false).await;
+    shelf.promote().await;
+    let mut branches = Vec::new();
+    for person in [OWNER, OTHER] {
+        branches.push((person, shelf.fork(person, 20 + person).await));
+    }
+    shelf.restrict(&["Title"], &[]).await;
+    for person in [OWNER, OTHER] {
+        branches.push((person, shelf.fork(person, 22 + person).await));
+    }
+    let view = shelf.view("[UI]");
+    for (person, branch) in branches {
+        let case = format!("person {person}, branch {branch}");
+        let page = shelf.page(person, Some(branch), shelf.shelf, view).await;
+        let page = page.unwrap_or_else(|| panic!("{case}"));
+        assert!(holds(&page, "list alpha"), "{case}");
+        assert!(person == OWNER || !holds(&page, "secret 0"), "{case}");
+        let title = shelf.shows(person, Some(branch), "title", "secret 0").await;
+        assert_eq!(title, person == OWNER, "{case}");
+    }
+    shelf.server.stop().await;
 }
 
 #[tokio::test]
@@ -452,12 +487,16 @@ async fn a_stricter_label_closes_the_rows_that_a_page_gave_to_an_instance() {
         let open = shelf.receives(OTHER, None, target, view, "alpha").await;
         assert!(open, "view {view} before the save");
     }
+    shelf.promote().await;
+    let branch = shelf.fork(OTHER, 21).await;
     shelf.restrict(&["Words"], &[]).await;
     for (target, view) in places {
         let open = shelf.receives(OWNER, None, target, view, "alpha").await;
         assert!(open, "view {view} for the owner after the save");
-        let open = shelf.receives(OTHER, None, target, view, "alpha").await;
-        assert!(!open, "view {view} after the save");
+        for branch in [None, Some(branch)] {
+            let open = shelf.receives(OTHER, branch, target, view, "alpha").await;
+            assert!(!open, "view {view} after the save, branch {branch:?}");
+        }
     }
     shelf.server.stop().await;
 }

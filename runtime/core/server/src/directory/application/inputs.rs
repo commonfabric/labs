@@ -975,18 +975,20 @@ pub(crate) fn bind_roster(
     Some(())
 }
 
-/// The readers that the owner of a list declares for it. An instance that was
-/// given the list can run an earlier version, so its own plan can lack a rule that
-/// the owner's plan has now.
+/// The readers that the plan of a relation's owner declares, where the plan that
+/// reads the relation does not. That plan can be an earlier version: an instance
+/// keeps its version and can have a list of another one, and a branch keeps the
+/// versions that it was made with.
 #[derive(Default)]
-pub(crate) struct LentReaders {
+pub(crate) struct OwnerReaders {
     rows: Option<Label>,
     fields: BTreeMap<FieldId, Label>,
 }
 
-impl LentReaders {
-    /// Resolves the rules of `plan`, which the owner runs, for one reader. Gives
-    /// nothing if a rule cannot be resolved.
+impl OwnerReaders {
+    /// Resolves the rules of `plan`, which the owner runs, for one reader. Leaves
+    /// out those that the plan `reads` has as well. Gives nothing if a rule cannot
+    /// be resolved.
     pub fn resolve(
         snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
         owner: &Instance,
@@ -994,36 +996,55 @@ impl LentReaders {
         reader: &str,
         labels: &LabelStore,
         plan: &ExecutablePlan,
+        reads: &ExecutablePlan,
     ) -> commonfabric_core_store::binding::Result<Option<Self>> {
-        // The owner's plan no longer has the list, so it declares nothing.
-        let Some(def) = plan.relations.get(&relation) else {
+        // The owner's plan no longer has the relation, so it declares nothing.
+        let (Some(_), Some(def)) = (
+            plan.relations.get(&relation),
+            reads.relations.get(&relation),
+        ) else {
             return Ok(Some(Self::default()));
         };
         let bindings = snapshot.bindings(owner.id)?;
-        let readers = |rules: Vec<PolicyDef>| {
+        // The rules for the presence of a row, or for one field. A field that a
+        // plan no longer has still has those of its relation.
+        let rules = |plan: &ExecutablePlan, field: Option<FieldId>| {
+            let def = plan.relations.get(&relation)?;
+            let row = &def.policies;
+            let floor = field.and_then(|id| def.fields.get(&id)?.floor);
+            let relation = field.and(row.declared_floor);
+            [row.existence, row.write_ceiling, relation, floor]
+                .into_iter()
+                .flatten()
+                .map(|id| plan.policies.get(&id).cloned())
+                .collect::<Option<Vec<_>>>()
+        };
+        let resolve = |field| {
+            let own = rules(reads, field);
+            let rules = rules(plan, field)?;
+            let mut label = Label::default();
+            if own.as_ref() == Some(&rules) {
+                return Some(label);
+            }
             let parameters = policy_parameters(rules.iter());
             let roles = resolve_roles(parameters, &bindings, &References::new(), Some(labels))?;
-            let mut label = Label::default();
             for rule in &rules {
                 let readers = exec_core::audience(rule, reader, &roles).ok()?;
                 label.confidentiality.extend(readers.confidentiality);
             }
             Some(label)
         };
-        let row = &def.policies;
-        let rows = [row.existence, row.write_ceiling].into_iter().flatten();
-        let rows: Option<Vec<_>> = rows.map(|id| plan.policies.get(&id).cloned()).collect();
+        let restricts = |label: &Label| !label.confidentiality.is_empty();
         Ok((|| {
-            let restricts = |label: &Label| !label.confidentiality.is_empty();
             let mut fields = BTreeMap::new();
             for &field in def.fields.keys() {
-                let label = readers(reader_rules(plan, &FieldUse { relation, field })?)?;
+                let label = resolve(Some(field))?;
                 if restricts(&label) {
                     fields.insert(field, label);
                 }
             }
             Some(Self {
-                rows: Some(readers(rows?)?).filter(restricts),
+                rows: Some(resolve(None)?).filter(restricts),
                 fields,
             })
         })())
@@ -1051,10 +1072,7 @@ impl LentReaders {
             world.existence.insert(relation, joined);
         }
         for (&field, readers) in &self.fields {
-            // The earlier version can lack a field that the owner's plan has.
-            let Some(declared) = world.field_labels.get(&(relation, field)) else {
-                continue;
-            };
+            let declared = world.field_labels.get(&(relation, field))?;
             let readers = labels.intern(readers.clone()).ok()?;
             let joined = labels.join_ids(declared, &readers).ok()?;
             world.field_labels.insert((relation, field), joined);
