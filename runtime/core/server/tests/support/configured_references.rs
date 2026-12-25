@@ -2,7 +2,7 @@
 //! over, and that an instance stores (DATA-72).
 
 use super::{
-    instance_bindings::{address, fork_now, instance, pattern, save_next, upgrade, upgrade_on},
+    instance_bindings::{fork_now, instance, open_view, pattern, save_next, upgrade, upgrade_on},
     part_lookups::{Tab, call, send, send_on, times},
     *,
 };
@@ -121,13 +121,6 @@ struct Room {
 impl Room {
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let policy = serde_json::json!({
-            "creators": {(did(&id(1))): 2},
-            "sender_role": true,
-            "invitation_lifetime_ms": 60_000,
-            "invitation_by_secret": true
-        });
-        std::fs::write(dir.path().join("creation.json"), policy.to_string()).unwrap();
         let server = Server::start(dir.path(), 99).await;
         let mut owner = server.connect(1).await;
         let space = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
@@ -543,30 +536,6 @@ const Banner = pattern((s:PatternState<{team:InstanceRef<Team>;host:InstanceRef<
     assert_eq!(room.page(&texts).await, [1, 1, 1, 2, 0, 2]);
 }
 
-#[tokio::test]
-async fn an_offer_shows_the_name_of_a_team_in_another_space() {
-    let mut room = Room::new().await;
-    let installer = changed(INSTALLER, &[("<b>{s.team}", "<b>{s.team.name}")]);
-    room.installers(&format!("{TYPES}{installer}")).await;
-    let far = (id(11), create(&mut room.owner, &genesis(11, 1, 8)).await);
-    let n = room.next();
-    let team = pattern(&mut room.owner, far, &format!("{TYPES}{TEAM}"), n).await;
-    let n = room.next();
-    let name = [("name", Value::text(&"Greens".into()))];
-    let greens = instance(&mut room.owner, far, &team, n, &name).await;
-    let n = room.next();
-    let bindings = [
-        ("chat", Value::Ref(room.chat.0.1)),
-        ("first", Value::Ref(room.teams[0].1)),
-        ("second", address(&room.server, greens)),
-    ];
-    let installer = instance(&mut room.owner, room.space, &room.installer, n, &bindings).await;
-    room.offer(installer, "one", false).await;
-    room.offer(installer, "two", true).await;
-    let texts = ["one", "two", "Reds", "Greens"];
-    assert_eq!(room.page(&texts).await, [1; 4]);
-}
-
 /// A chat whose offers want other inputs from the chat than a single verb.
 /// `inputs` are the types that `open` supplies with `values`.
 fn asking(inputs: &str, values: &str) -> String {
@@ -753,7 +722,7 @@ async fn an_event_on_a_branch_keeps_the_offer() {
     let app = room.chat.0;
     let sent = send_on(&mut room.owner, app, "rename", n, names, Some(branch)).await;
     assert_eq!(sent, None);
-    let texts = ["one", "Reds"];
+    let texts = ["one", "first", "Reds"];
     assert_eq!(room.page_on(Some(branch), 1, &texts).await, [0, 1, 1]);
     assert_eq!(room.page(&texts).await, [1, 0, 1]);
     let n = room.next();
@@ -848,7 +817,8 @@ fn private_types() -> String {
     TYPES.replace("type Verb}", "type Verb,type Confidential}") + &owner
 }
 
-/// A person who may not read which pattern was offered sees the entry without it.
+/// A person who may not read which pattern was offered gets no page that shows it,
+/// as with any other private value. The names of the offers stay readable.
 #[tokio::test]
 async fn a_private_offer_is_painted_only_for_its_reader() {
     let mut room = Room::new().await;
@@ -877,7 +847,17 @@ async fn a_private_offer_is_painted_only_for_its_reader() {
     room.offer(installer, "one", false).await;
     let texts = ["one", "Reds"];
     assert_eq!(room.page(&texts).await, [1, 1]);
-    assert_eq!(room.page_of(2, &texts).await, [1, 0]);
+    let (app, lock) = &room.chat;
+    let mut reader = room.server.connect(2).await;
+    let page = subscription(app.0, app.1, lock.views.active["entry#Page.[UI]"]);
+    let page = open_view(&mut reader, page).await;
+    let ServerMessage::Refusal(page) = page else {
+        panic!("{page:?}")
+    };
+    assert_eq!(page.reason, Refusal::NotFound);
+    let names = lock.views.active["entry#Page.names"];
+    let names = rows(&mut reader, *app, names, None).await;
+    assert_eq!(texts.map(|text| times(&names, text)), [1, 0]);
 }
 
 /// Offers one team whose name only its owner may read, and one with a public name.

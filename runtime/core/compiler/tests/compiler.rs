@@ -10,7 +10,10 @@ use commonfabric_core_compiler::{
     *,
 };
 use commonfabric_core_ir::bundle as ir_bundle;
-use commonfabric_core_ir::plan::{LineageId, TypeDef, decode_executable, executable_hash};
+use commonfabric_core_ir::plan::{
+    ExportFieldId, InputId, LineageId, TypeDef, decode_executable, executable_hash,
+};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     process::{Command, Stdio},
@@ -849,6 +852,27 @@ fn a_changed_contract_needs_no_decision() {
     retired.sort();
     assert_eq!(next.handlers.retired, retired);
     assert_eq!(next.handlers.active["add"], lock.handlers.active["add"]);
+}
+
+/// A contract numbers an input by its name, and each pattern has a number of its own
+/// for it.
+#[test]
+fn a_lock_finds_the_input_that_a_contract_names() {
+    let inputs = ["entry#Card.team", "entry#Card.title", "entry#Page.team"];
+    let lock = initial(&Declarations {
+        exports: inputs.map(|input| format!("input:{input}")).to_vec(),
+        ..Default::default()
+    });
+    let number = |name: &str| {
+        let hash = Sha256::digest(name);
+        ExportFieldId(u32::from_be_bytes(hash[..4].try_into().unwrap()))
+    };
+    for input in inputs {
+        let (pattern, name) = input.split_once('.').unwrap();
+        let own = InputId(lock.exports.active[&format!("input:{input}")]);
+        assert_eq!(lock.contract_input(pattern, number(name)), Some(own));
+    }
+    assert_eq!(lock.contract_input("entry#Page", number("title")), None);
 }
 
 #[test]
