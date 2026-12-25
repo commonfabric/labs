@@ -2162,7 +2162,7 @@ fn a_function_computes_with_null() {
 }
 
 #[test]
-fn a_view_shows_no_text_for_null_and_refuses_a_list_that_holds_it() {
+fn a_view_shows_no_text_for_null_also_in_a_list() {
     let source = |shown: &str| {
         request(&format!(
             r#"
@@ -2181,15 +2181,12 @@ export default pattern((s: PatternState<State>) => ({{ [UI]: <p>{{{shown}}}</p> 
         "s.text === '' ? null : <b>some</b>",
         "known(s.text)",
         "nothing(s.text)",
+        "[known(s.text)]",
+        "[nothing(s.text), nothing(s.text)]",
         "null",
     ] {
         accepted(&source(shown));
     }
-    let error = refused(&source("[known(s.text)]"), "Type error");
-    assert!(
-        error.message.contains("a list that holds `null`"),
-        "{error:?}"
-    );
 }
 
 #[path = "fixtures/composites.rs"]
@@ -3348,6 +3345,232 @@ fn row_snapshot_helpers_can_read_through_a_captured_reference() {
     function count(items:readonly Entry[], parent:Entry):number{return items.filter(i=>i.parent===parent).length}
     export const App=pattern((s:PatternState<{rows:Default<Entry[],[]>}>)=>({[UI]:<div>{s.rows.map(r=><p>{count(s.rows,r)}</p>)}</div>}));"#,
     ));
+}
+
+#[test]
+fn a_page_shows_a_child_or_the_compiler_says_what_to_write() {
+    use commonfabric_core_ir::plan::TemplateNode;
+    let source = |shown: &str| {
+        request(&format!(
+            r#"
+import {{pattern,UI,type Default,type InstanceRef,type PatternState}} from '@commonfabric/pattern-language';
+type Notes = InstanceRef<{{ count: number }}>;
+type Tasks = InstanceRef<{{ open: number }}>;
+type One = InstanceRef<{{ kind: "one"; count: number }}>;
+type Two = InstanceRef<{{ kind: "two"; count: number }}>;
+type Row = {{ name: string; nick?: string; both?: string | null; notes?: Notes; sure: Notes; words: Default<string[], []> }};
+type State = {{
+  notes: Notes; tasks: Tasks; maybe?: Notes; other?: Tasks; empty: Notes | null; one: One; two: Two;
+  rows: Default<Row[], []>; show: Default<boolean, false>; tags: Default<string[], []>;
+  marks?: (string | number)[]; bytes: Uint8Array; title: Default<string, "">;
+}};
+export default pattern((s: PatternState<State>) => ({{ [UI]: <main>{{{shown}}}</main> }}));"#
+        ))
+    };
+    let mut wrong = vec![];
+    // How many places for an instance the page has, and how many conditions.
+    for (shown, instances, regions) in [
+        ("s.notes", 1, 0),
+        ("s.maybe", 1, 0),
+        ("s.empty", 1, 0),
+        ("s.show ? s.maybe : null", 1, 0),
+        ("s.show && s.maybe", 1, 1),
+        ("s.show ? s.maybe : <b>closed</b>", 1, 1),
+        ("s.show ? <b>closed</b> : s.empty", 1, 1),
+        ("s.show ? s.notes : s.tasks", 2, 1),
+        ("s.show ? s.one : s.two", 2, 1),
+        ("s.maybe ?? <b>none</b>", 1, 1),
+        ("s.empty || <b>none</b>", 1, 1),
+        ("s.rows.map((row) => row.notes)", 1, 0),
+        (
+            "s.rows.map((row) => <li>{row.notes ?? <b>{row.name}</b>}</li>)",
+            1,
+            1,
+        ),
+        ("s.tags", 0, 0),
+        ("s.marks", 0, 0),
+        ("s.show ? s.tags : null", 0, 0),
+        ("s.rows.map((row) => row.name)", 0, 0),
+        ("s.rows.map((row) => row.words)", 0, 0),
+        // An absent item or `null` adds nothing.
+        ("s.rows.map((row) => row.nick)", 0, 0),
+        ("s.rows.map((row) => row.both)", 0, 0),
+        ("s.rows.map((row) => [row.name, row.nick])", 0, 0),
+        // Each arm shows its own kind of value.
+        ("s.show && s.title", 0, 1),
+        ("s.show && s.tags", 0, 1),
+        ("s.show && s.tags.length", 0, 1),
+        ("s.title && s.title", 0, 0),
+        ("s.show ? s.title : <b>none</b>", 0, 1),
+        ("s.show ? s.tags : s.title", 0, 1),
+        ("s.show ? <b>open</b> : undefined", 0, 1),
+        ("s.title || <b>none</b>", 0, 1),
+        ("s.rows.at(0)?.nick ?? <b>none</b>", 0, 1),
+        ("s.maybe ?? \"none\"", 1, 1),
+        ("s.maybe ?? (s.show ? <b>none</b> : null)", 1, 2),
+        ("s.tags.length || \"none\"", 0, 1),
+        ("s.title || s.tags.length", 0, 1),
+        ("s.rows.at(0)?.nick ?? s.tags.length", 0, 1),
+        ("s.show && s.title && <b>open</b>", 0, 1),
+        ("s.title && s.tags.length && s.show", 0, 1),
+        ("s.title && s.tags.length && s.show && s.show", 0, 1),
+        ("s.maybe ?? (s.other ?? <b>none</b>)", 2, 2),
+        ("s.rows.at(0) && (s.show ? <b>open</b> : null)", 0, 2),
+        ("(s.show && s.tags) && s.notes && <b>open</b>", 0, 1),
+        ("(s.title || s.tags.length) && <b>open</b>", 0, 1),
+        ("s.show ? (s.title ? s.title : <b>none</b>) : null", 0, 2),
+        (
+            "s.show ? s.rows.map((row) => <li>{row.name}</li>) : null",
+            0,
+            1,
+        ),
+        (
+            "s.show ? s.rows.map((row) => row.notes) : <b>none</b>",
+            1,
+            1,
+        ),
+        ("s.show ? s.rows.map((row) => row.notes) : []", 1, 1),
+        (
+            "s.show ? [] : s.rows.map((row) => <li>{row.name}</li>)",
+            0,
+            1,
+        ),
+        ("s.show && s.rows.map((row) => row.sure)", 1, 1),
+        // Each row shows what the callback returns.
+        ("s.rows.map((row) => row.nick ?? <b>none</b>)", 0, 1),
+        ("s.rows.map((row) => s.show && row.name)", 0, 1),
+        (
+            "s.rows.map((row) => s.show ? <b>open</b> : undefined)",
+            0,
+            1,
+        ),
+        (
+            "s.rows.map((row) => { const name = row.name; return s.show ? <b>open</b> : name; })",
+            0,
+            1,
+        ),
+        ("s.rows.map((row) => row.notes ?? <b>none</b>)", 1, 1),
+        ("s.rows.map((row) => s.show && row.sure)", 1, 1),
+        ("s.show && s.maybe ? s.maybe : <b>none</b>", 1, 1),
+        // Only a `map` that stands as a child makes places.
+        ("s.rows.map((row) => row.notes).length", 0, 0),
+        ("s.rows.map((row) => row.sure).length", 0, 0),
+        ("s.rows.map((row) => [row.sure]).length", 0, 0),
+        ("s.rows.map((row) => [[row.sure], [row.sure]]).length", 0, 0),
+        ("s.rows.flatMap((row) => [row.sure]).length", 0, 0),
+        ("s.rows.flatMap((row) => [[row.sure]]).length", 0, 0),
+        ("s.rows.map((row) => [row.notes]).length", 0, 0),
+        (
+            "s.rows.flatMap((row) => [row.sure]).map((card) => card.count).length",
+            0,
+            0,
+        ),
+        ("s.rows.map((row) => row.notes).at(0)?.count", 0, 0),
+        (
+            "s.rows.map((row) => row.notes).some((n) => n !== undefined) ? \"yes\" : \"no\"",
+            0,
+            0,
+        ),
+        ("(s.maybe && s.notes)?.count", 0, 0),
+    ] {
+        let response = parity(&source(shown));
+        let CompileResponse::Analyzed {
+            executable: Some(compiled),
+            ..
+        } = response
+        else {
+            wrong.push(format!("{shown}: {response:?}"));
+            continue;
+        };
+        let (plan, _) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
+        let (mut places, mut conditions) = (0, 0);
+        let mut nodes = plan.templates.values().map(|t| &t.root).collect::<Vec<_>>();
+        while let Some(node) = nodes.pop() {
+            match node {
+                TemplateNode::MemberView { .. } => places += 1,
+                TemplateNode::Region { .. } => conditions += 1,
+                TemplateNode::Element { children, .. }
+                | TemplateNode::Component { children, .. }
+                | TemplateNode::Fragment { children } => nodes.extend(children),
+                _ => {}
+            }
+        }
+        if (places, conditions) != (instances, regions) {
+            wrong.push(format!("{shown}: {places} places, {conditions} conditions"));
+        }
+    }
+    for (shown, message) in [
+        ("s.rows", "items.map((item) => <li>{item.title}</li>)"),
+        ("s.rows.at(0)", "Write the field to show"),
+        (
+            "s.rows.map((row) => row.notes).slice(1)",
+            "Write where each instance goes",
+        ),
+        ("new Set<string>()", "[...tags].map((tag)"),
+        (
+            "new Map<string, number>()",
+            "[...counts].map(([name, count])",
+        ),
+        (
+            "s.maybe ?? s.other ?? <b>none</b>",
+            "Put what stands after the first `??` or `||` in parentheses",
+        ),
+        ("s.empty ?? <b>none</b>", "Write `||` to replace both"),
+        (
+            "s.rows.map((row) => <li>{row.name}</li>) || <b>none</b>",
+            "Ask for the length",
+        ),
+        (
+            "s.rows.map((row) => row.sure) ?? <b>none</b>",
+            "Ask for the length",
+        ),
+        (
+            "s.show && s.rows",
+            "items.map((item) => <li>{item.title}</li>)",
+        ),
+        (
+            "s.show ? s.title : s.bytes",
+            "Write a text, a number or an element",
+        ),
+        (
+            "(s.show && s.maybe) || <b>none</b>",
+            "Put the whole condition before `?`",
+        ),
+        (
+            "s.title || s.tags.length || <b>none</b>",
+            "Put what stands after the first `??` or `||` in parentheses",
+        ),
+        (
+            "<svg>{s.title || <circle r=\"1\" />}</svg>",
+            "A drawing holds only the shapes",
+        ),
+        ("s.bytes", "Write a text, a number or an element"),
+    ] {
+        match parity(&source(shown)) {
+            CompileResponse::Rejected(errors) if errors[0].message.contains(message) => (),
+            CompileResponse::Rejected(errors) => wrong.push(format!("{shown}: {errors:?}")),
+            _ => wrong.push(format!("{shown}: accepted")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A choice between instances keeps its type where no page shows it.
+#[test]
+fn a_choice_between_instances_is_a_value_outside_of_a_page() {
+    for body in [
+        "const card = s.show ? s.maybe : s.empty; return { shown: card?.count ?? 0 };",
+        "const card: Notes | null | undefined = s.show ? s.maybe : s.empty; return { shown: card?.count ?? 0 };",
+        "const card = s.maybe && s.empty; return { shown: card?.count ?? 0 };",
+    ] {
+        accepted(&request(&format!(
+            r#"
+import {{pattern,type Default,type InstanceRef,type PatternState}} from '@commonfabric/pattern-language';
+type Notes = InstanceRef<{{ count: number }}>;
+type State = {{ maybe?: Notes; empty: Notes | null; show: Default<boolean, false> }};
+export default pattern((s: PatternState<State>) => {{ {body} }});"#
+        )));
+    }
 }
 
 #[test]
@@ -4527,7 +4750,7 @@ fn a_literal_null_view_arm_reuses_the_empty_fragment_plan_and_lock() {
 }
 
 #[test]
-fn a_text_child_can_be_null_and_a_conditional_view_needs_a_literal_null() {
+fn a_side_of_a_conditional_view_can_be_null_or_undefined() {
     let source = r#"
         import { pattern, type PatternState, UI } from "@commonfabric/pattern-language";
         export const App = pattern((s: PatternState<{ ready: boolean }>) => ({
@@ -4541,7 +4764,8 @@ fn a_text_child_can_be_null_and_a_conditional_view_needs_a_literal_null() {
         accepted(&request(&source));
     }
     let view = source.replace("\"Ready\"", "<span>Ready</span>");
-    refused(&request(&view.replace("null", "undefined")), "PLAN-14");
+    accepted(&request(&view));
+    accepted(&request(&view.replace("null", "undefined")));
     refused(&request(&view.replace("null", "(null as null)")), "PLAN-14");
 }
 
