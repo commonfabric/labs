@@ -214,12 +214,17 @@ impl FactoredLabel {
         }
     }
 
-    /// Whether access depends only on the reader, and on no time and no policy
-    /// that is evaluated for each read.
+    /// Whether access depends only on the reader, and on no time, no list and
+    /// no policy that is evaluated for each read.
     pub fn is_static(&self) -> bool {
         self.static_label().is_some_and(|label| {
             let mut atoms = label.confidentiality.iter().flatten();
-            !atoms.any(|a| matches!(a, Atom::ModulePolicy(_) | Atom::SpaceReader { .. }))
+            !atoms.any(|atom| {
+                matches!(
+                    atom,
+                    Atom::ModulePolicy(_) | Atom::SpaceReader { .. } | Atom::Group(_)
+                )
+            })
         })
     }
 
@@ -431,11 +436,17 @@ mod tests {
             digest: [2; 32],
             space: [3; 32],
         }));
+        let group = Atom::Group(Box::new(crate::Group {
+            space: [3; 32],
+            instance: [4; 32],
+            list: 5,
+        }));
         for (atom, expected) in [
             (person, true),
             (Atom::Expires(5), false),
             (reader, false),
             (policy, false),
+            (group, false),
         ] {
             let label = Label {
                 confidentiality: vec![vec![atom]],

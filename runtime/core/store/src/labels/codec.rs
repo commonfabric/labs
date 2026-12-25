@@ -83,7 +83,7 @@ impl Record<'_> {
 
 fn invalid_atom(atom: &StoredAtom) -> Option<&'static str> {
     match atom {
-        StoredAtom::Confidentiality(Atom::SpaceReader { .. }) => {
+        StoredAtom::Confidentiality(Atom::SpaceReader { .. } | Atom::InGroups { .. }) => {
             return Some("access evidence in a stored label");
         }
         StoredAtom::Confidentiality(Atom::ModulePolicy(reference))
@@ -556,12 +556,18 @@ mod exchange_tests {
                 atom
             );
         }
-        assert!(
-            encode_atom(&StoredAtom::Confidentiality(Atom::SpaceReader {
+        let facts = [
+            Atom::SpaceReader {
                 space: [3; 32],
-                principal: "ada".into()
-            }))
-            .is_err()
-        );
+                principal: "ada".into(),
+            },
+            Atom::InGroups {
+                principal: "ada".into(),
+                groups: Default::default(),
+            },
+        ];
+        for fact in facts {
+            assert!(encode_atom(&StoredAtom::Confidentiality(fact)).is_err());
+        }
     }
 }

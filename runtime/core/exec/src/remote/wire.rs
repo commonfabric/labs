@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use commonfabric_core_kernel::{
-    Atom, CommandCapture, ExchangeUnit, ExternalIngest, IngestKind, IntegrityAtom, Label,
+    Atom, CommandCapture, ExchangeUnit, ExternalIngest, Group, IngestKind, IntegrityAtom, Label,
     PinnedSource, RuntimeEnvironment,
 };
 use commonfabric_core_store::schema::{key::Kind, packed::Layout};
@@ -466,6 +466,7 @@ impl Wire for Atom {
             Self::Redacted { .. }
             | Self::ModulePolicy(_)
             | Self::SpaceReader { .. }
+            | Self::InGroups { .. }
             | Self::CustodySeal => Err(Refusal),
             Self::User(x) => {
                 w.put(&[0])?;
@@ -491,6 +492,12 @@ impl Wire for Atom {
                 w.put(&[5])?;
                 environment.write(w)
             }
+            Self::Group(group) => {
+                w.put(&[6])?;
+                group.space.write(w)?;
+                group.instance.write(w)?;
+                group.list.write(w)
+            }
         }
     }
     fn read(r: &mut Reader<'_>) -> Outcome<Self> {
@@ -503,6 +510,11 @@ impl Wire for Atom {
             5 => Self::Runtime {
                 environment: Wire::read(r)?,
             },
+            6 => Self::Group(Box::new(Group {
+                space: Wire::read(r)?,
+                instance: Wire::read(r)?,
+                list: Wire::read(r)?,
+            })),
             _ => return Err(Refusal),
         })
     }
@@ -692,6 +704,11 @@ fn every_claim_that_may_travel_arrives_unchanged() {
                 attestation: Some(text()),
             },
         },
+        Atom::Group(Box::new(Group {
+            space: [1; 32],
+            instance: [2; 32],
+            list: 3,
+        })),
     ];
     let label = Label {
         confidentiality: readers.map(|atom| vec![atom]).into(),
@@ -720,6 +737,10 @@ fn a_claim_that_only_its_own_server_can_check_does_not_travel() {
         Atom::SpaceReader {
             space: [1; 32],
             principal: "did:alice".into(),
+        },
+        Atom::InGroups {
+            principal: "did:alice".into(),
+            groups: Default::default(),
         },
     ] {
         assert_eq!(atom.write(&mut Writer::default()), Err(Refusal));

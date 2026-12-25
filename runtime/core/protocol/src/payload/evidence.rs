@@ -183,9 +183,13 @@ impl Binary for Atom {
     }
     fn write(&self, out: &mut Writer) -> Result<()> {
         match self {
-            Self::ModulePolicy(_) | Self::CustodySeal | Self::SpaceReader { .. } => {
-                Err(Error::Encoding)
-            }
+            // A page gets a commitment, or the name of its own reader, in place
+            // of a list (CLIENT-89).
+            Self::ModulePolicy(_)
+            | Self::CustodySeal
+            | Self::SpaceReader { .. }
+            | Self::Group(_)
+            | Self::InGroups { .. } => Err(Error::Encoding),
             Self::Redacted { digest } => {
                 out.byte(6)?;
                 out.bytes(digest)

@@ -4,6 +4,7 @@
 
 #[cfg(any(feature = "serde", test, not(target_arch = "wasm32")))]
 use serde::{Deserialize, Serialize};
+use std::{collections::BTreeSet, sync::Arc};
 
 pub mod clearance;
 mod command;
@@ -94,6 +95,34 @@ pub enum Atom {
     Redacted {
         digest: [u8; 32],
     },
+    /// Whoever a list names at the time of the read.
+    // SPEC-PENDING https://github.com/commonfabric/specs/pull/174
+    Group(Box<Group>),
+    /// The lists that name `principal`, looked up for one read. It is a fact
+    /// about a reader and never part of a label.
+    #[cfg_attr(any(feature = "serde", test, not(target_arch = "wasm32")), serde(skip))]
+    InGroups {
+        principal: String,
+        groups: Arc<BTreeSet<Group>>,
+    },
+}
+
+/// A list of people that an instance holds in one of its inputs.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[cfg_attr(
+    any(feature = "serde", test, not(target_arch = "wasm32")),
+    derive(Deserialize, Serialize)
+)]
+#[cfg_attr(
+    any(feature = "serde", test, not(target_arch = "wasm32")),
+    serde(deny_unknown_fields)
+)]
+pub struct Group {
+    pub space: [u8; 32],
+    pub instance: [u8; 32],
+
+    /// The number of the input, which it keeps when its name changes.
+    pub list: u32,
 }
 
 /// Standard runtime principal environments from §4.1.2.
@@ -320,6 +349,51 @@ mod vectors;
 mod tests {
     use super::*;
     use crate::decisions::verify_required_integrity_coherent;
+
+    #[test]
+    fn whoever_a_list_names_reads_what_is_for_the_list() {
+        let group = Group {
+            space: [1; 32],
+            instance: [2; 32],
+            list: 3,
+        };
+        let named = |principal: &str, groups: &[Group]| Atom::InGroups {
+            principal: principal.into(),
+            groups: Arc::new(groups.iter().copied().collect()),
+        };
+        let user = |name: &str| Atom::User(name.into());
+        let label = |clause: Clause| Label {
+            confidentiality: vec![clause],
+            ..Default::default()
+        };
+        let team = label(vec![Atom::Group(group.into())]);
+        let ada_or_team = label(vec![user("ada"), Atom::Group(group.into())]);
+        let reads = |facts: &[Atom], label| can_access(&make_principal(0, facts), label);
+
+        assert!(reads(&[user("bea"), named("bea", &[group])], &team));
+        assert!(!reads(&[user("bea")], &team));
+        // The fact is about Bea, and Cy has no name on the list.
+        assert!(!reads(&[user("cy"), named("bea", &[group])], &team));
+        for other in [
+            Group {
+                space: [9; 32],
+                ..group
+            },
+            Group {
+                instance: [9; 32],
+                ..group
+            },
+            Group { list: 9, ..group },
+        ] {
+            assert!(!reads(&[user("bea"), named("bea", &[other])], &team));
+        }
+        // Whoever else the clause names does not need the list.
+        assert!(reads(&[user("ada")], &ada_or_team));
+        assert!(reads(&[user("ada"), named("ada", &[])], &ada_or_team));
+        // A fact is not a reader that a label can name.
+        let fact = named("bea", &[group]);
+        assert!(!reads(&[user("bea"), fact.clone()], &label(vec![fact])));
+    }
 
     #[test]
     fn writer_reauthorization_preserves_field_and_symbol_gestures() {

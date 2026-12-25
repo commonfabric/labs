@@ -2,7 +2,7 @@
 
 pub mod exchange;
 
-use super::{Atom, Clause, Confidentiality, IntegrityAtom, Label, Principal};
+use super::{Atom, Clause, Confidentiality, Group, IntegrityAtom, Label, Principal};
 use super::{IntegrityCheck, IntegrityPattern, Writer};
 
 /// Joins confidentiality by concatenating the two conjunctions.
@@ -67,9 +67,25 @@ pub fn can_access(principal: &Principal<'_>, label: &Label) -> bool {
         clause.iter().any(|atom| match atom {
             Atom::Redacted { .. } => false,
             Atom::Expires(timestamp) => principal.now <= *timestamp,
-            Atom::Ttl(_) | Atom::ModulePolicy(_) | Atom::SpaceReader { .. } => false,
+            Atom::Ttl(_)
+            | Atom::ModulePolicy(_)
+            | Atom::SpaceReader { .. }
+            | Atom::InGroups { .. } => false,
+            Atom::Group(group) => in_group(principal.facts, group),
             _ => principal.facts.contains(atom),
         })
+    })
+}
+
+/// Whether a list names one of the people whom the facts authenticate.
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/174
+fn in_group(facts: &[Atom], group: &Group) -> bool {
+    facts.iter().any(|fact| match fact {
+        Atom::InGroups { principal, groups } => {
+            let user = |fact: &Atom| matches!(fact, Atom::User(user) if user == principal);
+            groups.contains(group) && facts.iter().any(user)
+        }
+        _ => false,
     })
 }
 

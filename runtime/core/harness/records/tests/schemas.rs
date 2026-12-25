@@ -265,6 +265,11 @@ fn atoms() -> Vec<kernel::Atom> {
             },
         },
         Atom::Redacted { digest: [5; 32] },
+        Atom::Group(Box::new(kernel::Group {
+            space: [6; 32],
+            instance: [7; 32],
+            list: 8,
+        })),
     ]
 }
 
@@ -284,6 +289,8 @@ fn atom_variant(atom: &kernel::Atom) -> &'static str {
         Atom::CustodySeal => "custody_seal",
         Atom::Runtime { .. } => "runtime",
         Atom::Redacted { .. } => "redacted",
+        Atom::Group(_) => "group",
+        Atom::InGroups { .. } => unreachable!("a fact of one read is not part of a label"),
     }
 }
 

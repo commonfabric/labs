@@ -160,6 +160,51 @@
             "redacted"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "group": {
+              "additionalProperties": false,
+              "properties": {
+                "instance": {
+                  "items": {
+                    "maximum": 255,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "maxItems": 32,
+                  "minItems": 32,
+                  "type": "array"
+                },
+                "list": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "space": {
+                  "items": {
+                    "maximum": 255,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "maxItems": 32,
+                  "minItems": 32,
+                  "type": "array"
+                }
+              },
+              "required": [
+                "space",
+                "instance",
+                "list"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "group"
+          ],
+          "type": "object"
         }
       ]
     },
