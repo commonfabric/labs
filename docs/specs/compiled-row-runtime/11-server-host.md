@@ -412,7 +412,10 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
   other in the order of their identifiers. One evaluation at a time waits for
   the turn of a space, so its next writer waits for at most one, however many
   spaces watch or are watched. These evaluations have workers of their own,
-  half as many as the host has for its pages. If somebody changes the watching
+  half as many as the host has for its pages. If an evaluation fails, for
+  example because the watching space cannot be opened, the host logs it and
+  evaluates the rules again after a delay, which grows to 30 seconds. The other
+  work of the watching space goes on meanwhile. If somebody changes the watching
   space while its rules wait for a cause, and the rules have to read that
   source again because of it, that person's act takes the place of the cause.
   The `WatchingRule` edges of a rule are the spaces that the server read when

@@ -205,8 +205,8 @@ impl Live {
                 generation,
                 position,
             };
-            let id = directory.catalog.queue_later(space, cut, chain)?;
-            directory.watch_run(space, (id, cut), self.application.writer.upgrade());
+            directory.catalog.queue_later(space, cut, chain)?;
+            directory.watch_run(space, cut, self.application.writer.upgrade());
         }
         Ok(())
     }
