@@ -718,7 +718,7 @@ fn mount(
         instance,
         plan: hash,
         view,
-        changes: views::diff(&Default::default(), &image),
+        changes: views::diff(&Default::default(), &image).into(),
     })?;
     if verified.views[&view].template.is_none() || !has_slots(&verified) {
         return Some(());

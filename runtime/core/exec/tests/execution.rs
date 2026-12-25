@@ -3444,7 +3444,7 @@ fn tick_composed_removes_only_the_expired_child() {
             instance: Id::from_bytes([4; 32]),
             plan: hash,
             view: VIEW,
-            changes: views::diff(&Default::default(), &[((VIEW, 0), output)].into()),
+            changes: views::diff(&Default::default(), &[((VIEW, 0), output)].into()).into(),
         }
     };
     first.policy.mounts = Some(vec![
@@ -3540,7 +3540,7 @@ fn mounted_labels_schedule_refreshes_for_existence_rows_and_nested_fields() {
         instance: id,
         plan: first.subscription.plan,
         view: first.subscription.view,
-        changes: [((first.subscription.view, 0), edits)].into(),
+        changes: views::Changes::from([((first.subscription.view, 0), edits)]).into(),
     }]);
     let mut core = BrowserCore::default();
     core.first(first).unwrap();
