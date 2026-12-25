@@ -46,6 +46,7 @@ pub const RESULT: u32 = 3;
 pub const PROGRESS: u32 = 4;
 pub const PROMPT: &str = "Order two loaves.";
 const INSTANCE: [u8; 32] = [9; 32];
+const SPACE: [u8; 32] = [8; 32];
 const PLAN: PlanHash = PlanHash([7; 32]);
 
 fn key(n: u8) -> SigningKey {
@@ -66,6 +67,8 @@ pub struct Pattern {
     pub author: Option<u8>,
     pub response: Option<Label>,
     trigger: Option<Label>,
+    /// The label the server states for the space of the queue.
+    pub space: Label,
     pub progress: bool,
     pub history: Vec<(u8, u64)>,
     pub until: u64,
@@ -86,6 +89,7 @@ impl Pattern {
             author: Some(1),
             response: None,
             trigger: None,
+            space: Label::default(),
             progress: false,
             history: vec![],
             until: 0,
@@ -186,6 +190,7 @@ impl Pattern {
             anchor,
             seq: 0,
             sub: 0,
+            space: self.space.clone(),
         };
         worker.subscribe(self);
         if self.trigger.is_some() {
@@ -546,6 +551,7 @@ pub struct Worker {
     anchor: [u8; 32],
     seq: u64,
     sub: u32,
+    space: Label,
 }
 
 impl Drop for Worker {
@@ -630,7 +636,11 @@ impl Worker {
                             plan: PLAN,
                         },
                         space: key(1).did().digest(),
-                        entity: INSTANCE,
+                        entity: if r.address.ends_with("/~space") {
+                            SPACE
+                        } else {
+                            INSTANCE
+                        },
                         canonical: r.address,
                     },
                 }
@@ -647,7 +657,11 @@ impl Worker {
                     exports: exports(),
                     existence: Some(ObservationLabel {
                         id: 1,
-                        label: Default::default(),
+                        label: if d.instance == SPACE {
+                            self.space.clone()
+                        } else {
+                            Default::default()
+                        },
                     }),
                     indexes: vec![],
                 }
