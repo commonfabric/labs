@@ -249,6 +249,38 @@ fn a_value_keeps_the_acting_person_as_the_reader_of_its_place() {
     assert_eq!(fields["hint"], only(ACTOR));
 }
 
+/// A copy belongs to whoever writes it, and keeps the readers of the original
+/// as a further limit. A value without readers, as one stored before places kept
+/// them, gives its copy no other limit.
+#[test]
+fn a_copy_belongs_to_whoever_writes_it_and_keeps_the_limits_of_the_original() {
+    let pair = vec![Atom::User(ACTOR.into()), Atom::User("bob".into())];
+    let shared = Label {
+        confidentiality: vec![pair.clone()],
+        ..Default::default()
+    };
+    let limited = [vec![pair], only(ACTOR)].concat();
+    let copies = [
+        "s.list.push({size: s.own});",
+        "for (const size of [s.own].map(size => size)) s.list.push({size});",
+    ];
+    for body in copies {
+        for (original, expected) in [
+            (shared.clone(), limited.clone()),
+            (Label::default(), only(ACTOR)),
+        ] {
+            let stored = store(body, original);
+            let mut readers = stored.rows[0].1["size"].clone();
+            let mut expected = expected.clone();
+            readers.sort();
+            expected.sort();
+            assert_eq!(readers, expected, "{body}");
+        }
+        // Whoever may not read the original cannot copy it.
+        assert!(run(body, user("bob")).is_none(), "{body}");
+    }
+}
+
 /// Each read adds a reader who is a constant. In a place of one person, whoever
 /// reads a value also stored it.
 #[test]
