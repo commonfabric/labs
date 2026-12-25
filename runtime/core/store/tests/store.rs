@@ -1064,6 +1064,47 @@ fn an_append_position_follows_the_rows_of_its_owner_and_partition() {
     assert_eq!(next(12, 0), None, "a row can expire");
 }
 
+/// A page may load a part of a list only while every reference in the list names
+/// a row that is there, and that no clock can remove.
+#[test]
+fn the_references_of_a_list_resolve_until_a_row_that_they_name_is_removed() {
+    let mut store = Store::open_in_memory().unwrap();
+    store.install_plan(&plan()).unwrap();
+    let owner = id(99);
+    let resolve = |store: &Store, field| {
+        store
+            .read(|read| read.collection_references(RELATION, &owner, field, RELATION, &owner))
+            .unwrap()
+    };
+    let size = |store: &Store| {
+        let ids = store.read(|read| read.collection_ids(RELATION, &owner));
+        let len = store.read(|read| read.collection_len(RELATION, &owner));
+        assert_eq!(ids.unwrap().len(), len.unwrap());
+        store.read(|read| read.collection_len(RELATION, &owner))
+    };
+    // Each row names row 74.
+    let rows = [1, 2, 74].map(|number| row(number, 0));
+    store
+        .write(|write| rows.iter().try_for_each(|row| write.upsert(RELATION, row)))
+        .unwrap();
+    assert!(resolve(&store, 25));
+    assert!(!resolve(&store, 2), "a number is not a reference");
+    assert_eq!(size(&store).unwrap(), 3);
+
+    store
+        .write(|write| write.delete(RELATION, &id(74)))
+        .unwrap();
+    assert!(!resolve(&store, 25));
+    assert_eq!(size(&store).unwrap(), 2);
+
+    let mut expiring = row(74, 0);
+    expiring.expiry = Some(commonfabric_core_store::TimestampSecs(63));
+    store
+        .write(|write| write.upsert(RELATION, &expiring))
+        .unwrap();
+    assert!(!resolve(&store, 25), "the row can expire");
+}
+
 fn append_fallback(position: Option<u64>, expiry: Option<i64>) {
     let mut store = Store::open_in_memory().unwrap();
     store.install_plan(&plan()).unwrap();
