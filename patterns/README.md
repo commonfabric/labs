@@ -61,8 +61,7 @@ originals remains open.
   [interactive board](apps/topics/ui.tsx) entries. The
   [Topics client](../tasks/topics/README.md) uses the interactive board.
 - [FabriChat](system/fabrichat/main.tsx) includes message rows and attachment
-  providers. See the
-  [delivery limits](../base/pattern-language/fabrichat/GAPS.md).
+  providers.
 - [FabriFile](system/fabrifile/main.tsx) stores file references, previews
   images, audio, and video, and offers each file for download. Run its
   [native tests](system/fabrifile/main.test.ts) with
