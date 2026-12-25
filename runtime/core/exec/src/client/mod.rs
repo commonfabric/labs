@@ -2834,7 +2834,8 @@ impl BrowserCore {
                         }
                         result.include_fields(fields.values().flatten());
                     }
-                    views::Edit::Remove(_) | views::Edit::Place { .. } => {}
+                    views::Edit::Reason(_) | views::Edit::Remove(_) | views::Edit::Place { .. } => {
+                    }
                 }
             }
         }

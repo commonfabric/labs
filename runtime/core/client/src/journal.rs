@@ -13,6 +13,7 @@ use commonfabric_core_protocol::outcome::{self, Disposition};
 use commonfabric_core_protocol::protocol::{ClientMessage, EventMessage, FrameMessage, Outcome};
 use commonfabric_core_protocol::{
     MAX_FRAME_BYTES,
+    administration::Options,
     outcome_query::{OutcomeQuery, Settled, SettledState, branch_target},
     payload::{blob, boolean, optional},
     source::SourceMessage,
@@ -23,6 +24,7 @@ use tempfile::NamedTempFile;
 
 use crate::retry::{BusyKind, Outage, busy_after, retry_after};
 use crate::session::Key;
+use crate::source::EarlierSave;
 use crate::{
     Address, Client, ClientError, ClientResult, Entity, Id, Json, Label, Result, at, fixed, json,
     now, parse_lenient, space, usage, values,
@@ -493,12 +495,12 @@ impl Journal {
         Ok(removed)
     }
 
-    /// Lists receipts and pending requests without exposing arguments or proofs.
-    pub fn list(&self, pending_only: bool) -> Result<Vec<Json>> {
+    /// The event IDs of the requests, or only of those without a receipt.
+    fn ids(&self, pending_only: bool) -> Result<Vec<Id>> {
         if !self.0.try_exists()? {
             return Ok(vec![]);
         }
-        let mut entries = Vec::new();
+        let mut ids = Vec::new();
         for file in fs::read_dir(&self.0)? {
             let path = file?.path();
             if path.extension().is_none_or(|ext| ext != "entry") {
@@ -511,10 +513,19 @@ impl Journal {
             else {
                 continue;
             };
-            let receipt = self.0.join(format!("{}.receipt", hex::encode(id)));
-            if pending_only && receipt.try_exists()? {
+            if pending_only && path.with_extension("receipt").try_exists()? {
                 continue;
             }
+            ids.push(id);
+        }
+        Ok(ids)
+    }
+
+    /// Lists receipts and pending requests without exposing arguments or proofs.
+    pub fn list(&self, pending_only: bool) -> Result<Vec<Json>> {
+        let mut entries = Vec::new();
+        for id in self.ids(pending_only)? {
+            let receipt = self.0.join(format!("{}.receipt", hex::encode(id)));
             let entry = self.load(id)?;
             let outcome: Json = if receipt.try_exists()? {
                 serde_json::from_reader(File::open(receipt)?)?
@@ -636,6 +647,53 @@ impl Client {
             Err(e) if matches!(e.downcast_ref(), Some(ClientError::JournalUnknown(_))) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    /// The journaled saves that are `request` under another event, oldest first.
+    pub(crate) fn same_saves(
+        &self,
+        address: &Address,
+        request: &(SourceMessage, Options),
+        pending_only: bool,
+    ) -> Result<Vec<EarlierSave>> {
+        let mut found = Vec::new();
+        for id in self.journal.ids(pending_only)? {
+            // Another process can clear an entry, and a damaged one is no save.
+            let Ok(entry) = self.entry(id) else { continue };
+            if id.as_slice() == request.1.client_event_id.as_deref().unwrap_or_default()
+                || entry.verb != "save"
+                || entry.target != address.to_string()
+                || entry.branch != self.branch
+            {
+                continue;
+            }
+            let Some((mut message, mut options)) = SourceMessage::decode_with(&entry.request)
+            else {
+                continue;
+            };
+            if let (
+                SourceMessage::SavePattern { request_id, .. },
+                SourceMessage::SavePattern {
+                    request_id: other, ..
+                },
+            ) = (&mut message, &request.0)
+            {
+                *request_id = *other;
+            }
+            options
+                .client_event_id
+                .clone_from(&request.1.client_event_id);
+            if (&message, &options) == (&request.0, &request.1) {
+                let earlier = EarlierSave {
+                    event_id: id,
+                    expired: now().saturating_sub(entry.timestamp) >= self.retry_window_ms,
+                    receipt: self.journal.receipt(&entry)?,
+                };
+                found.push((entry.timestamp, earlier));
+            }
+        }
+        found.sort_by_key(|(timestamp, _)| *timestamp);
+        Ok(found.into_iter().map(|(_, earlier)| earlier).collect())
     }
 
     /// Returns the original creation time and arguments for recovery on

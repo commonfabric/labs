@@ -1477,6 +1477,15 @@ export default pattern((s: PatternState<State>)=>({
         )
         .await;
         assert!(matches!(frame.outcomes[0].kind, Outcome::Committed { .. }));
+        // The edit can still be on its way to the browser. The server takes the
+        // owner's next request once it has sent the edit to every page.
+        let describe = commonfabric_core_protocol::describe::Describe {
+            request_id: 43,
+            instance,
+            space: target.0,
+        };
+        let reply = exchange(&mut owner, describe.encode().unwrap()).await;
+        assert!(commonfabric_core_protocol::describe::Described::decode(&reply).is_some());
     }
     let path = commonfabric_core_server::directory::sharded_path(
         &dir.path().join("directory/data"),

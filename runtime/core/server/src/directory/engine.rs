@@ -3916,14 +3916,21 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
         })?;
         if editor.is_some() {
             use crate::queue::SpaceCore;
-            let assets = PlanAssets::from_store(&store, hash)?;
             let mut seed = crate::exec_core::Bootstrap::default();
             let (&relation, def) = plan.relations.iter().next().unwrap();
             let field = def.fields.keys().next().unwrap();
             for input in plan.inputs.keys() {
                 seed.inputs.push([input.0, relation.0, field.0]);
             }
-            ExecSpaceCore::new(assets, vec![principal], seed).open(&mut store)?;
+            let open = |store: &mut Store| {
+                let assets = PlanAssets::from_store(store, hash)?;
+                ExecSpaceCore::new(assets, vec![principal], seed.clone()).open(store)
+            };
+            open(&mut store)?;
+            // Opening a space again finds everything that it would write.
+            let unchanged = store.unchanged();
+            open(&mut store)?;
+            assert!(unchanged(&store));
         }
         store.park()?;
         let shared = &directory.shared;

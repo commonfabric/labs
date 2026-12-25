@@ -661,6 +661,52 @@ describe("browserCoreCodec.decodeSubmit", () => {
   });
 });
 
+describe("browserCoreCodec.decodeChanges", () => {
+  it("gives the reason of a list that has no rows", () => {
+    // A list that is pending or syncing still loads. The others failed.
+    for (
+      const [code, reason] of [
+        [undefined, undefined],
+        [0, "loading"],
+        [1, "loading"],
+        [2, "failed"],
+        [3, "failed"],
+      ] as const
+    ) {
+      const write = new FrameWriter("payload");
+      write.u32(0);
+      write.u32(1);
+      write.u8(14);
+      write.u8(0);
+      write.u32(7);
+      write.u32(2);
+      write.u8(code === undefined ? 0 : 1);
+      if (code !== undefined) write.u8(code);
+      const { changes } = abi.browserCoreCodec.decodeChanges(write.finish());
+      expect(changes).toEqual([{
+        kind: "ListReason",
+        list: { instance: 7, list: 2 },
+        reason,
+      }]);
+    }
+  });
+
+  it("refuses a list reason that it does not know", () => {
+    const write = new FrameWriter("payload");
+    write.u32(0);
+    write.u32(1);
+    write.u8(14);
+    write.u8(0);
+    write.u32(7);
+    write.u32(2);
+    write.u8(1);
+    write.u8(5);
+    expect(() => abi.browserCoreCodec.decodeChanges(write.finish())).toThrow(
+      "Invalid list reason",
+    );
+  });
+});
+
 describe("browserCoreCodec.encodeGesture", () => {
   const gesture = (payload: Record<string, unknown>) =>
     ({

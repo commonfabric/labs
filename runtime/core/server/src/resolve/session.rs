@@ -715,7 +715,7 @@ impl Visible {
             let source = Source::View(view, slot);
             for edit in edits {
                 match edit {
-                    Edit::Existence(_) => (),
+                    Edit::Existence(_) | Edit::Reason(_) => (),
                     Edit::Remove(id) => {
                         self.remove((source, *id.as_bytes()));
                     }
