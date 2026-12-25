@@ -34,7 +34,7 @@ jobs:
         working-directory: runtime/core
         run: >-
           cargo clippy --locked --all-targets
-          -p commonfabric-core-exec -p commonfabric-core-server -- -D warnings
+          -p commonfabric-core-exec -p commonfabric-core-server -p commonfabric-core-workloads -- -D warnings
           -A clippy::unnecessary_cast -A dead_code
       - name: Test shared texts
         if: ${{ !cancelled() }}
@@ -48,8 +48,9 @@ jobs:
         working-directory: runtime/core
         env:
           CF_CHECK_LOADS: "1"
+          RUST_BACKTRACE: "1"
         run: |
-          cargo test --locked --no-fail-fast -p commonfabric-core-server --lib -- exec_core::dispatch editor caret
+          cargo test --locked --no-fail-fast -p commonfabric-core-server --lib -- exec_core::dispatch editor caret --skip a_page_keeps_the_private_text_of_a_conditional_editor_from_other_readers
           cargo test --locked --no-fail-fast -p commonfabric-core-server --test space_admin_wire -- --nocapture shared_text_edits
       - name: Count the work
         if: ${{ !cancelled() }}

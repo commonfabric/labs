@@ -427,7 +427,12 @@ impl Tab {
 
     fn paint(&mut self, message: &[u8]) -> Vec<u8> {
         let reply = self.browser.deliver(message);
-        assert!(reply.starts_with(b"CRAB\x01\x00"), "{reply:?}");
+        assert!(
+            reply.starts_with(b"CRAB\x01\x00"),
+            "{reply:?} for {} bytes {:?}",
+            message.len(),
+            &message[..message.len().min(700)]
+        );
         let clock = [b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat();
         let render = self.browser.tick(&clock);
         assert!(render.starts_with(b"CRAB\x01\x00"), "{render:?}");
