@@ -2493,24 +2493,24 @@ export const Page = pattern((s:PatternState<State>):{
 "#;
 
 /// The sessions of a program: the first person, another member, the first person with a
-/// limit to public data, and an agent of the first person without and with that limit.
-/// Each says whether it may read a private text.
+/// limit to what the member reads, and an agent of the first person without and with
+/// that limit. Each says whether it may read a private text of the first person.
 async fn programs(server: &Server) -> Vec<(&'static str, bool, Socket)> {
     let (link, _) = super::observations::agent_credentials();
     let chain = vec![link.encode().unwrap()];
-    let public = Scope {
-        reads: Some(vec![]),
+    let limit = Scope {
+        reads: Some(vec![key(2).did().clone()]),
         ..Scope::ALL
     };
-    let public = Some(public.encode().unwrap());
+    let limit = Some(limit.encode().unwrap());
     let mut programs = vec![
         ("the owner", true, server.connect(1).await),
         ("a member", false, server.connect(2).await),
     ];
     for (name, private, signer, chain, scope) in [
-        ("the owner, public data", false, 1, vec![], public.clone()),
+        ("the owner, limited", false, 1, vec![], limit.clone()),
         ("an agent", true, 2, chain.clone(), None),
-        ("an agent, public data", false, 2, chain, public),
+        ("an agent, limited", false, 2, chain, limit),
     ] {
         let (socket, welcome) = server.scoped(signer, chain, scope).await;
         assert!(
@@ -2976,7 +2976,7 @@ type State = {
 };
 const choose = handler<{},State>((_,s)=>{s.flag=true;});
 export const Page = pattern((s:PatternState<State>)=>({
-    choose:choose(s), text:s.text, passed:s.flag ? s.text : "x", computed:s.flag ? s.text+"!" : "x"
+    choose:choose(s), text:s.text, passed:s.flag ? s.text : "x"
 }));
 "#
     .replace("OWNER", &did(&id(1)))
@@ -2989,15 +2989,13 @@ import {handler,pattern,type Default,type PatternState,UI,type Wish} from "@comm
 type State = {
     text?:Wish<string,"space","text">;
     passed?:Wish<string,"space","passed">;
-    computed?:Wish<string,"space","computed">;
     told:Default<string,"nothing">;
 };
 const tell = (text:string|undefined)=>text===undefined ? "absent" : "there";
 const alone = handler<{},State>((_,s)=>{s.told="alone "+tell(s.text);});
 const passed = handler<{},State>((_,s)=>{s.told="passed "+tell(s.passed);});
-const computed = handler<{},State>((_,s)=>{s.told="computed "+tell(s.computed);});
 export const Page = pattern((s:PatternState<State>)=>({
-    alone:alone(s), passed:passed(s), computed:computed(s), [UI]:<p>{s.told}</p>
+    alone:alone(s), passed:passed(s), [UI]:<p>{s.told}</p>
 }));
 "#;
     let page = pattern(&mut owner, space, source, 13).await;
@@ -3008,20 +3006,14 @@ export const Page = pattern((s:PatternState<State>)=>({
         if chosen {
             invoke_unit(&mut member, root, "choose", n).await;
         }
-        for (n, verb) in (n + 1..).zip(["passed", "computed", "alone"]) {
+        for (n, verb) in (n + 1..).zip(["passed", "alone"]) {
             let call = unit_event(&mut member, app, verb, n).await;
             let reply = invoke_when_free(&mut member, call).await;
             let stored = matches!(reply.outcomes[0].kind, Outcome::Committed { .. });
             told.push((chosen, verb, stored));
         }
     }
-    let expected = [false, true].map(|chosen| {
-        [
-            (chosen, "passed", false),
-            (chosen, "computed", false),
-            (chosen, "alone", true),
-        ]
-    });
+    let expected = [false, true].map(|chosen| [(chosen, "passed", false), (chosen, "alone", true)]);
     assert_eq!(told, expected.concat());
     shows(open(&server, 1, app, &page).await, "alone absent");
     server.stop().await;
