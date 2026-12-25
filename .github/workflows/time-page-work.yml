@@ -1,0 +1,54 @@
+# Times the change against main on one machine. This file is on a branch of its
+# own and is not for main.
+name: Time page work
+
+on:
+  push:
+    branches: [claude/time-page-work]
+
+permissions:
+  contents: read
+
+jobs:
+  time:
+    runs-on: ubuntu-latest
+    timeout-minutes: 170
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - timeout-minutes: 10
+        uses: ./.github/actions/deno-setup
+        with:
+          cache: "false"
+      - timeout-minutes: 10
+        uses: ./.github/actions/deno-install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: runtime/core
+          shared-key: compiled-row-release
+          cache-bin: "false"
+          save-if: "false"
+      - name: Build both versions
+        run: |
+          git fetch -q --depth 1 origin claude/count-page-work-main
+          git worktree add ../main FETCH_HEAD
+          build() {
+            cargo test --release --locked --no-run -p commonfabric-core-server --test space_admin_wire
+          }
+          (cd runtime/core && build)
+          (cd ../main/runtime/core && build)
+      - name: Time both versions in turn
+        run: |
+          here=$PWD
+          for round in 1 2 3; do
+            for version in main change; do
+              dir=$here
+              if [ "$version" = main ]; then dir=$here/../main; fi
+              echo "VERSION $version round $round"
+              (cd "$dir/runtime/core" &&
+                cargo test --release --locked -p commonfabric-core-server --test space_admin_wire -- \
+                  --nocapture --test-threads=1 count_page_work::time_ |
+                grep -E "TIME|MEMORY|panicked|test result|FAILED" | sed "s/^/$version $round /")
+            done
+          done
