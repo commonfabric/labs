@@ -3745,7 +3745,7 @@ async fn a_changed_key_asks_again_for_its_own_row_only() {
         service,
         site,
         ..
-    } = serve_demand(dir.path(), &source, &compiled, "model", model()).await;
+    } = serve_demand(dir.path(), &source, &compiled, "model").await;
     let launch::Ready {
         address: addr,
         stop,

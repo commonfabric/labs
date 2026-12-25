@@ -518,8 +518,6 @@ export function connectorTypes(active: boolean) {
   const request = { prompt, context: { items: [1, 2] }, model: "small" };
   generateText(request);
   generateText({ ...request, key: { of: "rating", attempt: 2 } });
-  // @ts-expect-error A list is not a key.
-  generateText({ ...request, key: ["rating"] });
   // @ts-expect-error A fetch has no key.
   fetchText({ url: "/ratings", key: 2 });
   generateObject<ConnectorRating>(request);
