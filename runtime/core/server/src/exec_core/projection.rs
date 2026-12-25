@@ -381,7 +381,9 @@ impl Read<'_> {
             None,
         )?;
         demand.begin(self.policy.time);
-        if self.host.has_instances(self.policy.instance) {
+        if self.host.has_instances(self.policy.instance)
+            || self.host.lists_absent(verified.hash()).is_some()
+        {
             demand.cache.park();
             self.host.compose_inputs(
                 &mut projection,

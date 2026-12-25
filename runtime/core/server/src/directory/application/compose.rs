@@ -12,7 +12,7 @@ use commonfabric_core_exec::{Reference, Value};
 
 use crate::directory::remote::{ExportImage, ImageKey, RemoteLookup, SourceCut};
 use crate::exec_core::{
-    Handles, PublishedSpaceHead, columns::flag_key, readable_field, wished_handles,
+    Handles, PublishedSpaceHead, columns::flag_key, names_absent, readable_field, wished_handles,
 };
 use commonfabric_core_kernel::Label;
 use std::sync::Weak;
@@ -2012,7 +2012,27 @@ impl Live {
         trail: &Trail,
     ) -> Option<Projection> {
         self.compose_handles(peer, installed, skip, &mut current, trail)?;
+        self.compose_absent(installed, &mut current)?;
         Some(current)
+    }
+
+    /// Supplies the lists that `current` reads from instances that are absent.
+    fn compose_absent(&self, installed: &InstancePlan, current: &mut Projection) -> Option<()> {
+        if !names_absent(&installed.plan) {
+            return Some(());
+        }
+        let program = Program::load(self, installed)?;
+        let (caller, _) = current
+            .policy
+            .session(&current.session, 0, &current.labels)
+            .ok()?;
+        let absent = program.declaration().absent_arguments(
+            caller.clearance(),
+            &mut current.labels,
+            &mut current.world,
+        );
+        current.home_inputs.extend(absent.ok()?);
+        Some(())
     }
 
     /// Reads the values that `current` takes from the instances it refers to.

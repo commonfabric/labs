@@ -930,6 +930,30 @@ impl BrowserBindings {
         }
     }
 
+    /// The program of a plan that reads a list of an instance that can be absent.
+    pub(super) fn lists_absent(&self, plan: PlanHash) -> Option<&Program> {
+        let program = self.programs.get(&plan)?;
+        program.declaration().lists_absent().then_some(program)
+    }
+
+    /// Supplies the lists that `parent` reads from instances that are absent.
+    fn absent_inputs(
+        &self,
+        parent: &mut world::Projection,
+        browser: &BrowserSession,
+        policy: &BrowserPolicy,
+    ) -> HostResult<BTreeMap<InputId, Datum>> {
+        let Some(program) = parent.plan.and_then(|hash| self.lists_absent(hash)) else {
+            return Ok(BTreeMap::new());
+        };
+        let (caller, _) = checked(policy.session(browser, 0, &parent.dictionary))?;
+        program.declaration().absent_arguments(
+            caller.clearance(),
+            &mut parent.dictionary,
+            &mut parent.world,
+        )
+    }
+
     /// Follows authenticated input edges in the reader's image. The provider
     /// gets its own policies and dictionary, including the accepted event prefix.
     #[allow(clippy::too_many_arguments)]
@@ -945,11 +969,11 @@ impl BrowserBindings {
         mut demand: Option<&mut Demand>,
         depth: usize,
     ) -> HostResult<BTreeMap<InputId, Datum>> {
-        let mut arguments = BTreeMap::new();
+        let (parent, worlds) = projection.split();
+        let mut arguments = self.absent_inputs(parent, browser, policy)?;
         if !self.has_instances(policy.instance) {
             return Ok(arguments);
         }
-        let (parent, worlds) = projection.split();
         let root = self.root.as_ref().ok_or("Missing image")?;
         let identity = self.identity.as_ref().ok_or("Missing identity")?;
         let (caller, _) = checked(policy.session(browser, 0, &parent.dictionary))?;
@@ -1341,6 +1365,13 @@ pub(super) fn declares_instances(plan: &ExecutablePlan) -> bool {
     let instance = commonfabric_core_exec::space_instance::instance_interface;
     let mut slots = plan.inputs.values();
     slots.any(|slot| instance(plan, slot).is_some())
+}
+
+/// Whether a plan has an input that names an instance or nothing.
+pub(crate) fn names_absent(plan: &ExecutablePlan) -> bool {
+    super::composition::optional_instances(plan)
+        .next()
+        .is_some()
 }
 
 /// Whether a plan declares an instance input that this reader may not read. The

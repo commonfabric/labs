@@ -689,6 +689,13 @@ impl BrowserBindings {
                 d.instances()
                     .flat_map(|e| [PlanHash(e.consumer), PlanHash(e.provider)])
             })
+            // A page shows the list of an instance also where none is bound.
+            .chain(
+                self.assets
+                    .installed_plans()
+                    .filter(|(_, asset)| names_absent(&asset.installed.verified()))
+                    .map(|(&hash, _)| hash),
+            )
             .collect::<BTreeSet<_>>();
         for hash in plans {
             if let Some(asset) = self.assets.root(hash)

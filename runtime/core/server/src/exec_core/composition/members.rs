@@ -4,8 +4,9 @@ use super::*;
 use crate::{directory::application::passed_on, exec_core::diagnostics};
 use commonfabric_core_exec::availability::Reason;
 use commonfabric_core_exec::eval::member::FailedRead;
-use commonfabric_core_exec::runtime::{ListingOmission, Staged, WithheldSource};
-use commonfabric_core_kernel::{Label, TimedLabel};
+use commonfabric_core_exec::eval::with_presence;
+use commonfabric_core_exec::runtime::{ArraySource, ListingOmission, Staged, WithheldSource};
+use commonfabric_core_kernel::{Clearance, Label, TimedLabel};
 use commonfabric_core_verify::MemberResult;
 
 /// An export resolved at the same policy position as its reader.
@@ -211,7 +212,7 @@ impl Declaration<'_> {
             {
                 world.member_arrays.insert(
                     input,
-                    commonfabric_core_exec::runtime::ArraySource::Member(
+                    ArraySource::Member(
                         id,
                         interface,
                         export,
@@ -221,6 +222,13 @@ impl Declaration<'_> {
             }
             match value {
                 Some(value) if !matches!(*value.value, Value::Reason(_)) => {
+                    let ty = self.plan.inputs[&input].ty;
+                    // An optional instance makes the input for a field that its
+                    // contract requires optional.
+                    let value = match required.ty.optional {
+                        true => value,
+                        false => with_presence(&self.plan, ty, value),
+                    };
                     arguments.insert(input, value);
                 }
                 reason => {
@@ -249,6 +257,99 @@ impl Declaration<'_> {
         }
         Ok(arguments)
     }
+}
+
+impl Declaration<'_> {
+    /// Its inputs that name an instance or nothing, with the contract and name.
+    fn optional_instances(&self) -> impl Iterator<Item = (InputId, InterfaceId, &str)> {
+        optional_instances(&self.plan).filter_map(|(input, interface)| {
+            let mut names = self.lock.exports.active.iter();
+            let name = names.find_map(|(path, &id)| {
+                let name = path.strip_prefix("input:")?.strip_prefix(self.name)?;
+                name.strip_prefix('.').filter(|_| id == input.0)
+            });
+            Some((input, interface, name?))
+        })
+    }
+
+    /// The inputs that hold members of the instance that the input `name` names.
+    fn member_inputs(
+        &self,
+        name: &str,
+        interface: InterfaceId,
+    ) -> impl Iterator<Item = (InputId, &InputDef)> {
+        let fields = self.plan.interface.requires[&interface].outputs.values();
+        fields.filter_map(move |field| {
+            let field = String::from_utf16(&field.name.current.to_utf16()).ok()?;
+            let path = format!("member:{}.{name}.{field}", self.name);
+            let input = InputId(*self.lock.exports.active.get(&path)?);
+            Some((input, self.plan.inputs.get(&input)?))
+        })
+    }
+
+    /// Whether it reads a list of an instance that can be absent.
+    pub(crate) fn lists_absent(&self) -> bool {
+        let mut instances = self.optional_instances();
+        instances.any(|(_, interface, name)| self.member_inputs(name, interface).next().is_some())
+    }
+
+    /// Supplies the lists of instances that are absent: `undefined`, with the
+    /// label of the reference, because its absence tells as much as its value.
+    /// A reference that this person may not read counts as empty.
+    pub fn absent_arguments(
+        &self,
+        clearance: &Clearance,
+        labels: &mut LabelDictionary,
+        world: &mut World,
+    ) -> HostResult<BTreeMap<InputId, Datum>> {
+        let mut arguments = BTreeMap::new();
+        for (instance, interface, name) in self.optional_instances() {
+            let Some((key, field)) = world.inputs.get(&instance).cloned() else {
+                continue;
+            };
+            let Some(label) = checked(world.place_label(&key, field, labels))? else {
+                continue;
+            };
+            let named = world.rows[&key].fields.get(&field);
+            let named = named.is_some_and(|datum| !matches!(*datum.value, Value::Undefined));
+            if named && labels.can_access_id(clearance, &label)? {
+                continue;
+            }
+            for (input, slot) in self.member_inputs(name, interface) {
+                let value = Datum::new(Value::Undefined, label.clone());
+                if self.plan.is_list(slot.ty) {
+                    let source = ArraySource::Capture(key.id, value.clone());
+                    world.member_arrays.insert(input, source);
+                }
+                for (&query, def) in &self.plan.queries {
+                    for param in &def.parameters {
+                        if matches!(param.source, ParameterSource::Input { input: i } if i == input)
+                        {
+                            world
+                                .query_parameters
+                                .insert((query, param.id), value.clone());
+                        }
+                    }
+                }
+                arguments.insert(input, value);
+            }
+        }
+        Ok(arguments)
+    }
+}
+
+/// The inputs of a plan that name an instance or nothing, with its contract. A
+/// lookup supplies its own instance.
+pub(crate) fn optional_instances(
+    plan: &ExecutablePlan,
+) -> impl Iterator<Item = (InputId, InterfaceId)> + '_ {
+    plan.inputs.iter().filter_map(|(&input, slot)| {
+        let optional = matches!(plan.types[slot.ty.0 as usize], TypeDef::Optional { .. });
+        let interface = commonfabric_core_exec::space_instance::instance_interface(plan, slot);
+        interface
+            .filter(|_| optional && slot.wish.is_none())
+            .map(|interface| (input, interface))
+    })
 }
 
 /// The argument for an input that reads one projected member. VIEW-80 has a
