@@ -2741,13 +2741,6 @@ impl Shared {
         }
         let mut retry = BTreeSet::new();
         let mut waits = vec![];
-        #[cfg(test)]
-        let reads = if tests::creator::DROP.load(std::sync::atomic::Ordering::Relaxed) {
-            Default::default()
-        } else {
-            live.creator_reads()
-        };
-        #[cfg(not(test))]
         let reads = live.creator_reads();
         let foreign = live.application.foreign.get_mut();
         foreign.retain(|&(peer, handle, ..), entry| {
@@ -6323,7 +6316,7 @@ fn install_pre_select_refused_hook(
 
 #[cfg(test)]
 pub(super) mod tests {
-    pub(super) mod creator;
+    mod creator;
 
     use super::*;
     use crate::{
