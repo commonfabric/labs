@@ -802,7 +802,7 @@ pub(crate) fn lenders(
     plan: &ExecutablePlan,
     bindings: &BTreeMap<InputId, Binding>,
 ) -> BTreeSet<Id> {
-    let collection = |input| {
+    let collection = |input: &InputId| {
         plan.inputs.get(input).is_some_and(|def| {
             matches!(
                 plan.types[def.ty.0 as usize],
