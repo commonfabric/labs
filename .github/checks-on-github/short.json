@@ -1,20 +1,23 @@
 [
     {
         "pulls": [
-            "main"
-        ],
-        "commit": "5ced4e4f89da33d93c199248f8d507a949ed33e1",
-        "kinds": [
-            "servers"
-        ]
-    },
-    {
-        "pulls": [
-            11208
+            11204
         ],
         "kinds": [
+            "previous deployment",
+            "rust 1/2",
+            "rust 2/2",
+            "own checks",
             "servers",
-            "loads"
+            "clippy"
+        ],
+        "previous": [
+            "0a67dce3e0"
+        ],
+        "extra": [
+            "removed",
+            "removed-search",
+            "open-tab"
         ]
     }
 ]
