@@ -201,6 +201,7 @@ pub(super) async fn open_with_reader(
     let mut understands = vec!["base".into()];
     if matches!(kind, ClientKind::Engine(_)) {
         understands.push("removed-rows".into());
+        understands.push("list-reason".into());
     }
     open_with_features(url, signer, kind, reads_for, understands).await
 }
