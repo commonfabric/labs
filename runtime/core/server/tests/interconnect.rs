@@ -2800,7 +2800,7 @@ async fn a_removed_request_is_acknowledged_after_the_write_permit() {
         "SELECT (SELECT count(*) FROM outbox_leases),length(payload),
             instr(response,'private') FROM outbox JOIN outbox_responses USING(request_id)",
         [],
-        |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?]),
+        |r| Ok([r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?]),
     );
     assert_eq!(left.unwrap(), [0, 0, 0]);
 }
