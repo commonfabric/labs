@@ -65,6 +65,20 @@ async fn space_for_all(server: &Server) -> (Socket, Space) {
     (ana, space)
 }
 
+/// Everything that a view brings its reader. A drawn instance has its text
+/// outside of the rows of the page.
+async fn page(socket: &mut Socket, app: Space, view: u32, branch: Option<u64>) -> Vec<u8> {
+    let ServerMessage::First(first) = read(socket, app, view, vec![], branch).await else {
+        return vec![];
+    };
+    [
+        first.rows,
+        first.support_rows,
+        first.dictionaries.identifiers,
+    ]
+    .concat()
+}
+
 /// The label of a pair is new to the space in each case, because the second
 /// person of each pair is another one.
 #[tokio::test]
@@ -212,11 +226,11 @@ export const Page = pattern((s: PatternState<{items: {title: Principal}[]}>) => 
 /// What a page shows of another instance does not depend on who opened that
 /// instance before.
 #[tokio::test]
-async fn a_page_shows_a_value_of_an_instance_that_nobody_opened() {
+async fn a_page_shows_an_instance_that_nobody_opened() {
     const PAGE: &str = r#"
 import {pattern, UI, type InstanceRef, type PatternState} from "@commonfabric/pattern-language";
 type State = {board: InstanceRef<{name: string}>};
-export const Page = pattern((s: PatternState<State>) => ({[UI]: <p>{s.board.name}</p>}));
+export const Page = pattern((s: PatternState<State>) => ({[UI]: <div>SHOWN</div>}));
 "#;
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
@@ -224,35 +238,38 @@ export const Page = pattern((s: PatternState<State>) => ({[UI]: <p>{s.board.name
     let readers = pair("CurrentPrincipal", 2);
     let board = format!(
         r#"
-import {{pattern, type AnyOf, type Confidential, type CurrentPrincipal, type Default,
+import {{pattern, UI, type AnyOf, type Confidential, type CurrentPrincipal, type Default,
     type PatternState}} from "@commonfabric/pattern-language";
 type Person<P> = {{type: "https://commonfabric.org/cfc/atom/User"; subject: P}};
 type State = {{
     secret: Confidential<Default<string, "hidden">, readonly [{readers}]>;
     name: Default<string, "Board">;
 }};
-export const Page = pattern((s: PatternState<State>) => ({{name: s.name, secret: s.secret}}));
+export const Page = pattern((s: PatternState<State>) => ({{
+    name: s.name, secret: s.secret, [UI]: <p>{{s.name}}</p>
+}}));
 "#
     );
     let lock = pattern(&mut ana, space, &board, 30).await;
     let board = instance(&mut ana, space, &lock, 31, &[]).await;
-    let page = pattern(&mut ana, space, PAGE, 32).await;
-    let app = instance(
-        &mut ana,
-        space,
-        &page,
-        33,
-        &[("board", Value::Ref(board.1))],
-    )
-    .await;
-    let branch = fork_now(&mut ana, space, 34).await;
-    let view = page.views.active["entry#Page.[UI]"];
-    for who in [ANA, 2, OUTSIDER] {
-        let mut reader = server.connect(who).await;
-        for branch in [None, (who == ANA).then_some(branch)] {
-            let shown = rows(&mut reader, app, view, branch).await;
-            assert!(holds(&shown, "Board"), "{who} {branch:?}");
-            assert!(!holds(&shown, "hidden"), "{who} {branch:?}");
+    // The page shows a value of the board, or draws the board's own view.
+    for (nonce, shown) in [(32, "{s.board.name}"), (42, "{s.board}")] {
+        let drawing = PAGE.replace("SHOWN", shown);
+        let lock = pattern(&mut ana, space, &drawing, nonce).await;
+        let input = [("board", Value::Ref(board.1))];
+        let app = instance(&mut ana, space, &lock, nonce + 1, &input).await;
+        let branch = fork_now(&mut ana, space, nonce + 2).await;
+        let view = lock.views.active["entry#Page.[UI]"];
+        for (who, scope) in [
+            (ANA, None),
+            (ANA, Some(branch)),
+            (2, None),
+            (OUTSIDER, None),
+        ] {
+            let mut reader = server.connect(who).await;
+            let found = page(&mut reader, app, view, scope).await;
+            assert!(holds(&found, "Board"), "{who} {shown} {scope:?}");
+            assert!(!holds(&found, "hidden"), "{who} {shown} {scope:?}");
         }
     }
     server.stop().await;

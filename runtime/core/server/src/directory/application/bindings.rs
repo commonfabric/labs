@@ -585,6 +585,7 @@ pub(super) fn collection<'a>(
                             );
                             let mut execution = live.execution();
                             execution.member_asset = asset;
+                            execution.capture = Some(super::Capture::Member);
                             let mut data = execution
                                 .project_for(principal, Some(peer), row.instance, &child, false)
                                 .ok_or_else(unavailable)?;
@@ -666,6 +667,7 @@ pub(super) fn collection<'a>(
                 child.ui = Some(ui);
                 let mut execution = live.execution();
                 execution.member_asset = Some(asset);
+                execution.capture = Some(super::Capture::Member);
                 execution.render_positions = render_positions;
                 let mut data = execution.project_for(principal, Some(peer), id, &child, true)?;
                 // Publications identify the instance owning the relation. Keep
