@@ -2240,10 +2240,11 @@ describe("row-assets", () => {
       const heading = page.getByRole("heading", { name: /no root instance/i });
       await heading.or(page.getByText(/Device registration failed/)).waitFor();
       expect(await heading.isVisible()).toBe(true);
-      expect(submissions).toBe(2);
+      // The page finds the delegation in Home, so it does not send it again.
+      expect(submissions).toBe(1);
       await page.reload();
       await heading.waitFor();
-      expect(submissions).toBe(2);
+      expect(submissions).toBe(1);
     }));
 
   it("files the full title at zero key delay in a rootless Topics instance", () =>
