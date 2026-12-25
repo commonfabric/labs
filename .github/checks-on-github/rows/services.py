@@ -127,6 +127,7 @@ for direction, first, second in (("NEW, then OLD, then NEW", NEW, OLD), ("OLD, t
     print("-- the other server"); h.serve(second); h.outbox("at its start"); look(h, made, 1); use(h, made, "Two?", 2); h.outbox("after a question"); h.stop()
     print("-- the first server again"); h.serve(first); look(h, made, 2); use(h, made, "Three?", 3); h.outbox("at the end"); h.stop()
 print("the model received", requests)
-for asked in ("Two?", "Three?"): check(f"the model received {asked} once", requests.count(asked) == 1, requests)
+# Each scenario asks "Two?", and only the first one asks "Three?" where NEW runs.
+for asked, times in (("Two?", 2), ("Three?", 1)): check(f"the model received {asked} {times} times", requests.count(asked) == times, requests)
 print("FAILED:" if failed else "ALL OK", *failed)
 sys.exit(bool(failed))

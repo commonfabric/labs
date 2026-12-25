@@ -8,6 +8,11 @@ shift
 failed=0
 for commit in "$@"; do
   echo "## Going on with a deployment of $commit" >> "$GITHUB_STEP_SUMMARY"
+  # A release from before this field does not start with it.
+  unset CHECK_WITHOUT_SERVICES
+  if ! git show "$commit:runtime/core/server/src/launch.rs" | grep -q '^    services: '; then
+    export CHECK_WITHOUT_SERVICES=1
+  fi
   deno task -q open-previous-deployment --previous "$commit" --next "$cf"
   code=$?
   case $code in

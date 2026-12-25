@@ -1,183 +1,67 @@
 [
   {
-    "pull": 11204,
+    "pulls": [
+      11225,
+      11267,
+      11224
+    ],
     "kinds": [
-      "own checks",
-      "suites"
+      "rust 1/2",
+      "rust 2/2"
     ],
-    "extra": [
-      "removed",
-      "removed-tests"
-    ],
-    "suites": [
-      "CF_CHECK_LOADS=1 gesture_delivery ui_windows engine_verb_routing d50_directory_cutover",
-      "testgen/tests"
+    "without": [
+      "exec",
+      "server"
+    ]
+  },
+  {
+    "pulls": [
+      11207,
+      11205,
+      11252
     ],
     "previous": [
       "57846c0882",
-      "89ba795313"
-    ],
-    "seconds": 2400
+      "c0487abfc2"
+    ]
   },
   {
-    "pull": 11170,
+    "pulls": [
+      11222
+    ],
     "kinds": [
-      "previous deployment",
-      "suites",
-      "tests"
-    ],
-    "suites": [
-      "libraries space_admin_wire source stock_effects peer_protocol",
-      "exec/tests"
+      "clippy"
+    ]
+  },
+  {
+    "pulls": [
+      11185,
+      11147,
+      11188,
+      11163
     ],
     "previous": [
       "57846c0882"
-    ],
-    "seconds": 2400
+    ]
   },
   {
-    "pull": 10988,
+    "pulls": [
+      11155,
+      11168
+    ],
+    "previous": [
+      "57846c0882"
+    ]
+  },
+  {
+    "pulls": [
+      11276,
+      11277
+    ],
     "kinds": [
-      "previous deployment",
-      "suites"
-    ],
-    "suites": [
-      "libraries space_admin_wire source stock_effects"
-    ],
-    "previous": [
-      "57846c0882"
-    ],
-    "seconds": 2400
-  },
-  {
-    "pull": 11205,
-    "kinds": [
-      "previous deployment",
-      "suites"
-    ],
-    "suites": [
-      "libraries space_admin_wire source stock_effects gesture_delivery"
-    ],
-    "previous": [
-      "57846c0882"
-    ],
-    "seconds": 2400
-  },
-  {
-    "pull": 11260,
-    "kinds": [
-      "previous deployment",
-      "suites",
-      "tests"
-    ],
-    "suites": [
-      "CF_CHECK_LOADS=1 gesture_delivery ui_windows engine_verb_routing d50_directory_cutover",
-      "testgen/tests"
-    ],
-    "previous": [
-      "57846c0882"
-    ],
-    "seconds": 2400
-  },
-  {
-    "pull": 11187,
-    "kinds": [
-      "previous deployment",
-      "own checks",
-      "suites",
-      "tests"
-    ],
-    "extra": [
-      "services",
-      "spaces"
-    ],
-    "suites": [
-      "testgen/tests"
-    ],
-    "previous": [
-      "57846c0882",
-      "89ba795313"
-    ],
-    "seconds": 2400
-  },
-  {
-    "pull": 11186,
-    "kinds": [
-      "previous deployment"
-    ],
-    "previous": [
-      "57846c0882"
-    ],
-    "seconds": 2400
-  },
-  {
-    "pull": 11239,
-    "previous": [
-      "57846c0882"
-    ],
-    "seconds": 2400
-  },
-  {
-    "pull": 11149,
-    "previous": [
-      "57846c0882"
-    ],
-    "seconds": 2400
-  },
-  {
-    "pull": 11224,
-    "previous": [
-      "57846c0882"
-    ],
-    "seconds": 2400
-  },
-  {
-    "pull": 11222,
-    "previous": [
-      "57846c0882"
-    ],
-    "seconds": 2400
-  },
-  {
-    "pull": 11223,
-    "previous": [
-      "57846c0882"
-    ],
-    "seconds": 2400
-  },
-  {
-    "pull": 11267,
-    "previous": [
-      "57846c0882"
-    ],
-    "seconds": 2400
-  },
-  {
-    "pull": 11192,
-    "previous": [
-      "57846c0882"
-    ],
-    "seconds": 2400
-  },
-  {
-    "pull": 11228,
-    "previous": [
-      "57846c0882"
-    ],
-    "seconds": 2400
-  },
-  {
-    "pull": 11248,
-    "previous": [
-      "57846c0882"
-    ],
-    "seconds": 2400
-  },
-  {
-    "pull": 11225,
-    "previous": [
-      "57846c0882"
-    ],
-    "seconds": 2400
+      "rust 1/2",
+      "rust 2/2",
+      "typescript"
+    ]
   }
 ]

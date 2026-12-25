@@ -39,20 +39,26 @@ jobs:
         run: |
           main=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY" refs/heads/main | cut -f1)
           echo "main=$main" >> "$GITHUB_OUTPUT"
-          jobs=$(jq -c '[.[] | (.kinds // ["previous deployment", "tests"]) as $kinds
-            | . + {
+          jobs=$(jq -c '[.[]
+            | (.kinds // ["previous deployment", "rust 1/2", "rust 2/2", "typescript"]) as $kinds
+            | {
               kind: $kinds[],
-              previous: (.previous | join(" ")),
-              suites: ((.suites // []) | join(" + "))
+              name: (.pulls | map("#\(.)") | join(" ")),
+              first: .pulls[0],
+              pulls: (.pulls | join(" ")),
+              previous: ((.previous // []) | join(" ")),
+              suites: ((.suites // []) | join(" + ")),
+              extra: ((.extra // []) | join(" ")),
+              without: ((.without // []) | join(" "))
             }
             # A job of its own runs the checks of the pull request, if it has one.
-            | .extra = if ($kinds | index("own checks")) and .kind != "own checks"
-              then "" else ((.extra // []) | join(" ")) end
+            | if ($kinds | index("own checks")) and .kind != "own checks"
+              then .extra = "" else . end
             ]' .github/checks-on-github/entries.json)
           echo "jobs=$jobs" >> "$GITHUB_OUTPUT"
 
   check:
-    name: "#${{ matrix.entry.pull }}: ${{ matrix.entry.kind }}"
+    name: "${{ matrix.entry.name }}: ${{ matrix.entry.kind }}"
     needs: plan
     runs-on: ubuntu-latest
     timeout-minutes: *job-timeout
@@ -63,23 +69,24 @@ jobs:
     strategy:
       fail-fast: false
       # The organization's runners are shared with every pull request.
-      max-parallel: 4
+      max-parallel: 8
       matrix:
         entry: ${{ fromJSON(needs.plan.outputs.jobs) }}
     env:
       MAIN: ${{ needs.plan.outputs.main }}
-      NAME: "#${{ matrix.entry.pull }}"
+      PULLS: ${{ matrix.entry.pulls }}
       PREVIOUS: ${{ matrix.entry.previous }}
       EXTRA: ${{ matrix.entry.extra }}
       SUITES: ${{ matrix.entry.suites }}
-      SECONDS_OF_TESTS: ${{ matrix.entry.seconds }}
+      KIND: ${{ matrix.entry.kind }}
+      LEAVE_OUT: ${{ matrix.entry.without }}
     steps:
-      # The head at this moment, so that no job checks an earlier state. The
-      # summary names it.
+      # The heads at this moment, so that no job checks an earlier state. The
+      # summary names them.
       - name: 📥 Check out the pull request
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/pull/${{ matrix.entry.pull }}/head
+          ref: refs/pull/${{ matrix.entry.first }}/head
           fetch-depth: 0
           persist-credentials: false
 
@@ -91,11 +98,12 @@ jobs:
           persist-credentials: false
 
       # Outside the tree, so that the tree has only the files of the commit.
-      - name: 📥 Merge main
+      - name: 📥 Merge main and the other pull requests
         run: |
           mv checks-on-github "$RUNNER_TEMP/tools"
           echo "CHECKS=$RUNNER_TEMP/tools/.github/checks-on-github" >> "$GITHUB_ENV"
-          "$RUNNER_TEMP/tools/.github/checks-on-github/tree.sh" "$(git rev-parse HEAD)" "$MAIN" "$NAME"
+          # shellcheck disable=SC2086
+          "$RUNNER_TEMP/tools/.github/checks-on-github/tree.sh" "$MAIN" $PULLS
 
       - name: 🦕 Set up Deno
         timeout-minutes: *install-timeout
@@ -105,7 +113,7 @@ jobs:
 
       # As compiled-row-publish.yml builds the program of a publication.
       - name: 🔧 Install the toolchain and the browser build tools
-        if: contains(fromJSON('["previous deployment", "own checks"]'), matrix.entry.kind)
+        if: contains(fromJSON('["previous deployment", "own checks", "clippy"]'), matrix.entry.kind)
         timeout-minutes: *install-timeout
         working-directory: runtime/core
         run: |
@@ -114,7 +122,7 @@ jobs:
           echo "$GITHUB_WORKSPACE/.github/row-binaryen/node_modules/.bin" >> "$GITHUB_PATH"
 
       - name: 🏗️ Build the browser assets
-        if: contains(fromJSON('["previous deployment", "own checks"]'), matrix.entry.kind)
+        if: contains(fromJSON('["previous deployment", "own checks", "clippy"]'), matrix.entry.kind)
         timeout-minutes: *build-timeout
         run: deno task row-assets
 
@@ -148,24 +156,24 @@ jobs:
 
       # It reports a finding and does not fail the job.
       - name: 🔎 Run Clippy
-        if: ${{ !cancelled() && matrix.entry.kind == 'previous deployment' }}
-        continue-on-error: true
+        if: ${{ !cancelled() && contains(fromJSON('["previous deployment", "clippy"]'), matrix.entry.kind) }}
+        continue-on-error: ${{ matrix.entry.kind != 'clippy' }}
         timeout-minutes: *build-timeout
         run: '"$CHECKS/clippy.sh" "$MAIN"'
 
       # As a lane of deno.yml.
       - name: 🔍 Install the dependencies
-        if: contains(fromJSON('["tests", "suites", "counter-check"]'), matrix.entry.kind)
+        if: contains(fromJSON('["rust 1/1", "rust 1/2", "rust 2/2", "rust 1/3", "rust 2/3", "rust 3/3", "typescript", "suites", "counter-check"]'), matrix.entry.kind)
         timeout-minutes: *install-timeout
         uses: ./.github/actions/deno-install
 
       - name: 🔧 Prepare the runner for every kind of test
-        if: contains(fromJSON('["tests", "suites", "counter-check"]'), matrix.entry.kind)
+        if: contains(fromJSON('["rust 1/1", "rust 1/2", "rust 2/2", "rust 1/3", "rust 2/3", "rust 3/3", "typescript", "suites", "counter-check"]'), matrix.entry.kind)
         timeout-minutes: *build-timeout
         run: deno run -A --no-check --config deno.jsonc "$CHECKS/runner.ts"
 
       - name: ♻️ Restore the runtime's Rust dependencies
-        if: contains(fromJSON('["tests", "suites", "counter-check"]'), matrix.entry.kind)
+        if: contains(fromJSON('["rust 1/1", "rust 1/2", "rust 2/2", "rust 1/3", "rust 2/3", "rust 3/3", "typescript", "suites", "counter-check"]'), matrix.entry.kind)
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: runtime/core
@@ -175,14 +183,38 @@ jobs:
 
       # The script replaces the shell, so that a run past the bound still ends
       # its tests and writes its report.
-      - name: 🧪 Run the tests that the pull request's CI leaves out
-        if: matrix.entry.kind == 'tests'
+      - name: 🧪 Run the TypeScript tests that the pull request's CI leaves out
+        if: matrix.entry.kind == 'typescript'
         timeout-minutes: *work-timeout
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           exec deno run -A --no-check --unstable-lazy-dynamic-imports \
-            --config deno.jsonc "$CHECKS/tests.ts" "$MAIN" "$SECONDS_OF_TESTS"
+            --config deno.jsonc "$CHECKS/tests.ts" typescript "$MAIN" 2400
+
+      - name: 🧪 Run the Rust tests of the changed crates and their users
+        id: rust
+        if: startsWith(matrix.entry.kind, 'rust ')
+        timeout-minutes: *work-timeout
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          echo "FAILED_TESTS=$RUNNER_TEMP/failed.json" >> "$GITHUB_ENV"
+          export FAILED_TESTS="$RUNNER_TEMP/failed.json"
+          exec deno run -A --no-check --unstable-lazy-dynamic-imports \
+            --config deno.jsonc "$CHECKS/tests.ts" rust "$MAIN" "${KIND#rust }"
+
+      # A failure that main has too is no failure of the pull request.
+      - name: 🧪 Run the failed tests on main
+        if: ${{ !cancelled() && steps.rust.outcome == 'failure' }}
+        timeout-minutes: *build-timeout
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          [ -f "$FAILED_TESTS" ] || exit 0
+          git checkout --quiet --force --detach "$MAIN"
+          exec deno run -A --no-check --unstable-lazy-dynamic-imports \
+            --config deno.jsonc "$CHECKS/tests.ts" again "$MAIN" "$FAILED_TESTS"
 
       - name: 🧪 Run the complete Rust suites
         if: matrix.entry.kind == 'suites'
