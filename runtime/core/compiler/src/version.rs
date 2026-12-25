@@ -49,6 +49,7 @@ const PLAN_CHANGES: &[&str] = &[
     "A name in the lock keeps every character of an identifier.",
     "A handler can add to one list in several places.",
     "A plan states the names of the arguments of its verbs and of the verbs it calls.",
+    "A choice between a row and nothing keeps the row where its type does not name the list.",
 ];
 
 /// The compiler's version. A higher one is a later compiler.
