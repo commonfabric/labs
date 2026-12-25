@@ -20430,3 +20430,7 @@ export const Work=pattern((s:PatternState<State>)=>{
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/support/answers.rs"]
+mod answers;
