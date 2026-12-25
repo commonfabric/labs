@@ -761,7 +761,7 @@ fn a_kept_list_equals_a_loaded_one_after_each_change() -> HostResult<()> {
             row.version = version;
             row.expiry = expiry;
             row.labels.existence = label;
-            row.fields.insert(KEY.0, Stored::Int(version as i64));
+            row.fields.insert(KEY.0, Stored::Int(version));
             w.upsert(relation, &row)
         })
     };
