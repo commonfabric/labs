@@ -110,7 +110,7 @@ pub(super) async fn instance(
 
 /// Sends an event again for as long as another turn holds a provider's space.
 /// The server says when.
-async fn invoke_when_free(owner: &mut Socket, request: EventMessage) -> FrameMessage {
+pub(super) async fn invoke_when_free(owner: &mut Socket, request: EventMessage) -> FrameMessage {
     loop {
         let reply = invoke(owner, request.clone()).await;
         let Outcome::Busy { retry_after_ms } = reply.outcomes[0].kind else {
@@ -519,6 +519,231 @@ async fn a_read_only_field_recovers_after_the_provider_restores_it() {
     link.write(&mut writer, 9, "entry#rename").await;
     shows(link.read(1).await, "updated");
     link.server.stop().await;
+}
+
+/// What the server sends to a new session that continues a page from `positions`.
+async fn resumed(
+    server: &Server,
+    viewer: u8,
+    app: Space,
+    lock: &PlanLock,
+    (positions, plan): (Positions, [u8; 32]),
+) -> ServerMessage {
+    let request = subscription(app.0, app.1, lock.views.active["entry#Page.[UI]"]);
+    let ClientMessage::Subscribe(mut request) = ClientMessage::decode(&request).unwrap() else {
+        panic!("Expected a subscribe")
+    };
+    request.positions = Some(positions);
+    request.held_plan_hashes = vec![plan];
+    let request = ClientMessage::Subscribe(request).encode().unwrap();
+    let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), viewer).await;
+    open_view(&mut tab, request).await
+}
+
+/// The plan that the first message of a page brought.
+fn drawn_by(page: &FirstMessage) -> [u8; 32] {
+    page.dictionaries.plans[4..36].try_into().unwrap()
+}
+
+/// The rows of a whole page, or the changes to them.
+fn delivered(reply: ServerMessage) -> Vec<u8> {
+    match reply {
+        ServerMessage::First(first) => first.rows,
+        ServerMessage::Frame(mut frame) => frame.deltas.remove(0).delta,
+        reply => panic!("{reply:?}"),
+    }
+}
+
+/// SERVER-18: a page that a person creates stores no value for a field of its own
+/// before the first change to that field.
+#[tokio::test]
+async fn a_page_that_reconnects_shows_each_kind_of_field_of_its_own() {
+    const SOURCE: &str = r#"
+import {pattern,handler,type PatternState,type Default,type SCOPE,UI} from "@commonfabric/pattern-language";
+type State = {
+    text:SCOPE<Default<string,"empty">>; count:SCOPE<Default<number,0>>;
+    open:SCOPE<Default<boolean,true>>; note?:SCOPE<string>;
+};
+const set = handler<void,State>((_,s)=>{s.text="full"; s.count=5; s.open=false; s.note="written";});
+const clear = handler<void,State>((_,s)=>{s.text="empty"; s.count=0; s.open=true; s.note=undefined;});
+export const Page = pattern((s:PatternState<State>)=>({set:set(s), clear:clear(s), [UI]: <div>
+    <p>{`text ${s.text}`}</p>
+    <p>{`count ${s.count}`}</p>
+    <p>{`shop ${s.open ? "open" : "closed"}`}</p>
+    <p>{`note ${s.note ?? "missing"}`}</p>
+</div>}));
+"#;
+    let cleared = ["text empty", "count 0", "shop open", "note missing"];
+    let set = ["text full", "count 5", "shop closed", "note written"];
+    let mut wrong = Vec::new();
+    for scope in ["PerSpace", "PerUser"] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let (mut owner, target) = setup(&server).await;
+        let page = pattern(&mut owner, target, &SOURCE.replace("SCOPE", scope), 1).await;
+        let app = instance(&mut owner, target, &page, 2, &[]).await;
+        let first = shows(open(&server, 1, app, &page).await, cleared[0]);
+        let plan = drawn_by(&first);
+        let mut positions = first.positions;
+        let mut nonce = 3;
+        for (missed, expected) in [
+            (&["set"][..], &set[..]),
+            (&["clear"][..], &cleared[..]),
+            (&["set"][..], &set[..]),
+            // The page shows these values already.
+            (&["clear", "set"][..], &[] as &[&str]),
+        ] {
+            for name in missed {
+                invoke_unit(&mut owner, app, name, nonce).await;
+                nonce += 1;
+            }
+            let change = match resumed(&server, 1, app, &page, (positions, plan)).await {
+                ServerMessage::Frame(mut frame) => frame.deltas.remove(0),
+                whole => panic!("{scope} {missed:?}: {whole:?}"),
+            };
+            positions = change.positions;
+            let rows = change.delta;
+            let absent: Vec<_> = expected
+                .iter()
+                .filter(|shown| !contains_value(&rows, text(shown)))
+                .collect();
+            if !absent.is_empty() || expected.is_empty() && !rows.is_empty() {
+                wrong.push(format!("{scope} {missed:?}: no {absent:?} in {rows:?}"));
+            }
+        }
+        server.stop().await;
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// SERVER-18: the history of the page's own rows does not hold the old value of
+/// a field that belongs to another instance.
+#[tokio::test]
+async fn a_page_that_reconnects_shows_the_new_value_of_a_linked_field() {
+    for label in [alice(), Label::default()] {
+        let dir = tempfile::tempdir().unwrap();
+        let link = field_reference(dir.path(), label.clone(), None).await;
+        let page = shows(link.read(1).await, "bound");
+        let mut writer = link.writer().await;
+        link.write(&mut writer, 8, "entry#rename").await;
+        let held = (page.positions, drawn_by(&page));
+        let reply = resumed(&link.server, 1, link.consumer, &link.page, held).await;
+        let debug = format!("{label:?}: {reply:?}");
+        assert!(
+            contains_value(&delivered(reply), text("updated")),
+            "{debug}"
+        );
+        link.server.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_page_that_reconnects_shows_the_value_that_an_input_was_bound_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let card = pattern(&mut owner, target, CARD, 11).await;
+    let app = instance(&mut owner, target, &card, 12, &[("title", text("bound"))]).await;
+    let page = shows(open(&server, 1, app, &card).await, "bound");
+    let plan = drawn_by(&page);
+    bind_title(&mut owner, target, app.1, &card, 13, text("updated")).await;
+    let page = shows(
+        resumed(&server, 1, app, &card, (page.positions, plan)).await,
+        "updated",
+    );
+    // Only a page from before that change gets everything again.
+    instance(&mut owner, target, &card, 14, &[("title", text("other"))]).await;
+    match resumed(&server, 1, app, &card, (page.positions, plan)).await {
+        ServerMessage::Frame(frame) => assert!(frame.deltas[0].delta.is_empty(), "{frame:?}"),
+        whole => panic!("{whole:?}"),
+    }
+    server.stop().await;
+}
+
+/// An update that makes a field personal leaves the owner of a home without a
+/// value of their own. Until their first change, they see the bound one.
+#[tokio::test]
+async fn a_home_that_reconnects_shows_the_value_that_an_input_was_bound_to() {
+    use super::root_upgrades::{FIRST_SAVE, upgrade};
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let bindings = |lock: &PlanLock| {
+        let title = lock.exports.active["input:entry#Page.title"];
+        [(title, text("bound"))].into()
+    };
+    let (frame, card, space) = set_up_home(&server, &[("main.tsx", CARD)], bindings).await;
+    let Value::Bytes(root) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let home: Space = (space.0, root.as_slice().try_into().unwrap());
+    let mut owner = server.connect(1).await;
+    let personal = CARD
+        .replace("type PatternState", "type PatternState,type PerUser")
+        .replace("title:string", "title:PerUser<string>");
+    let retired = [("relations", "entry#Page/PerSpace")];
+    let card = upgrade(&mut owner, home.0, personal, &card, &retired, FIRST_SAVE).await;
+    let page = shows(open(&server, 1, home, &card).await, "bound");
+    bind_title(&mut owner, space, home.1, &card, 42, text("updated")).await;
+    shows(open(&server, 1, home, &card).await, "updated");
+    let held = (page.positions, drawn_by(&page));
+    let reply = resumed(&server, 1, home, &card, held).await;
+    assert_value(&delivered(reply), text("updated"));
+    server.stop().await;
+}
+
+/// Changes to rows belong to the version of the pattern that drew the page. An
+/// update leaves the space at its position, so another change has to follow it.
+#[tokio::test]
+async fn a_page_that_reconnects_after_an_update_gets_the_new_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let card = pattern(&mut owner, target, CARD, 11).await;
+    let app = instance(&mut owner, target, &card, 12, &[("title", text("bound"))]).await;
+    let page = shows(open(&server, 1, app, &card).await, "bound");
+    let source = CARD.replace("<p>{s.title}</p>", "<p>{`new ${s.title}`}</p>");
+    let updated = upgrade(&mut owner, target, &source, &card, 13, 1).await;
+    assert!(
+        matches!(updated, SaveResult::Accepted { .. }),
+        "{updated:?}"
+    );
+    instance(&mut owner, target, &card, 14, &[("title", text("other"))]).await;
+    let held = (page.positions, drawn_by(&page));
+    let reply = resumed(&server, 1, app, &card, held).await;
+    shows(reply, "new bound");
+    server.stop().await;
+}
+
+/// A page holds a text from before its person left the team. It gets nothing
+/// that was written while they were away from it.
+#[tokio::test]
+async fn a_page_that_reconnects_follows_who_is_in_the_team() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let reader = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, target, 10, reader).await;
+    let card = pattern(&mut owner, target, TEAM_CARD, 11).await;
+    let bindings = [("team", team(2)), ("title", text("protected"))];
+    let app = instance(&mut owner, target, &card, 12, &bindings).await;
+    let page = shows(open(&server, 2, app, &card).await, "protected");
+    let held = (page.positions, drawn_by(&page));
+
+    let roster = card.exports.active["input:entry#Page.team"];
+    bind_input(&mut owner, target, app.1, roster, 13, team(1)).await;
+    bind_title(&mut owner, target, app.1, &card, 14, text("secret")).await;
+    assert!(matches!(
+        resumed(&server, 2, app, &card, held).await,
+        ServerMessage::Refusal(_)
+    ));
+
+    bind_title(&mut owner, target, app.1, &card, 15, text("new title")).await;
+    bind_input(&mut owner, target, app.1, roster, 16, team(2)).await;
+    let rows = delivered(resumed(&server, 2, app, &card, held).await);
+    assert_value(&rows, text("new title"));
+    assert!(!contains_value(&rows, text("secret")));
+    server.stop().await;
 }
 
 fn bound_labels(first: &FirstMessage) -> Vec<Label> {
@@ -4225,7 +4450,7 @@ export const Page = pattern((s:PatternState<{{card:InstanceRef<{contract}>}}>)=>
 }
 
 /// Reads frames until one satisfies the test.
-async fn until(reader: &mut Socket, test: impl Fn(&FrameMessage, usize) -> bool) {
+pub(super) async fn until(reader: &mut Socket, test: impl Fn(&FrameMessage, usize) -> bool) {
     loop {
         let bytes = receive(reader).await;
         let (frame, ended) =
