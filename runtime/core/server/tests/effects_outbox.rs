@@ -1142,10 +1142,7 @@ fn an_event_that_does_not_fit_takes_only_its_own_requests_with_it() {
     setup(dir.path());
     let mut d = open(dir.path(), spec(true));
     let sinks = BTreeMap::from([(SINK, spec(true))]);
-    let check = OutboxCheck {
-        sinks: &sinks,
-        subject: did,
-    };
+    let check = OutboxCheck { sinks: &sinks };
     let mut seq = Sequencer::open(d.store_mut(), BatchLimits::default()).unwrap();
     let report = check
         .submit(
