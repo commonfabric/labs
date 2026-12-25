@@ -5145,3 +5145,39 @@ async fn a_control_that_edits_a_private_text_keeps_it_beside_one_that_shows_it()
         }
     }
 }
+
+/// Temporary: whether a control with a conditional handler shows a stored text.
+#[tokio::test]
+async fn probe_private_text_of_a_control_with_a_conditional_handler() {
+    let mut wrong = 0;
+    for scope in ["PerSession", "PerUser"] {
+        for field in [
+            "string, Mine> | undefined>",
+            "Default<string, \"\">, Mine>>",
+        ] {
+            let source = PRIVATE_DRAFT
+                .replace("SCOPE", scope)
+                .replace("VALUE", "s.draft")
+                .replace("string, Mine> | undefined>", field)
+                .replace("s.draft = undefined;", "s.draft = \"\";")
+                .replace(
+                    "oncf-input={edit(s)}",
+                    "oncf-input={s.turns > 5 ? undefined : edit(s)}",
+                )
+                .replace("ANSWER", "");
+            let case = std::panic::AssertUnwindSafe(async {
+                let mut app = Harness::install(compile(&source), &[1]).await;
+                app.fire(0, edit("Milk")).await;
+                let typed = app.view(0).one("cf-input").value.clone();
+                app.reconnect(0).await;
+                let after = app.view(0).one("cf-input").value.clone();
+                app.shutdown().await;
+                (typed, after)
+            });
+            let result = futures_util::FutureExt::catch_unwind(case).await.ok();
+            println!("PROBE {scope} {field}: {result:?}");
+            wrong += usize::from(result != Some(("Milk".into(), "Milk".into())));
+        }
+    }
+    assert_eq!(wrong, 0);
+}
