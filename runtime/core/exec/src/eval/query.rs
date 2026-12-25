@@ -2743,7 +2743,12 @@ impl Read<'_, '_> {
     }
 
     fn derive(&mut self, site: SiteId, value: &Datum, derive: DerivedKey) -> Result<Id, Refusal> {
-        self.value(value)?;
+        // Which rows share a key depends on everything in it (LABEL-117).
+        let mut whole = value.clone();
+        whole.label = value
+            .joined_label(self.labels)
+            .map_err(|_| Refusal::Refused)?;
+        self.value(&whole)?;
         Ok(Key::new(&value.value)?.with(|key| {
             let from = match derive {
                 DerivedKey::Group => Derivation::Group(key),
