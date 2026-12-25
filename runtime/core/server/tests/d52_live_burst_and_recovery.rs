@@ -2127,14 +2127,14 @@ async fn t_client_24_a_press_is_judged_by_what_is_true_when_it_commits() {
             ..Default::default()
         })
     };
-    let changed = after(&[Change::Title("Hall")]).await;
+    let changed = after(&[Meanwhile::Title("Hall")]).await;
     assert_refused(&changed.unwrap(), ReasonClass::Evidence);
     // The button showed what is true again.
-    let returned = after(&[Change::Title("Hall"), Change::Title("Room")]).await;
+    let returned = after(&[Meanwhile::Title("Hall"), Meanwhile::Title("Room")]).await;
     assert_committed(&returned.unwrap());
-    let reader = after(&[Change::Role(Some(Role::Reader))]).await;
+    let reader = after(&[Meanwhile::Role(Some(Role::Reader))]).await;
     assert_refused(&reader.unwrap(), ReasonClass::Policy);
-    let removed = after(&[Change::Role(None)]).await;
+    let removed = after(&[Meanwhile::Role(None)]).await;
     assert_refused(&removed.unwrap(), ReasonClass::NotFound);
 }
 
@@ -2142,14 +2142,14 @@ async fn t_client_24_a_press_is_judged_by_what_is_true_when_it_commits() {
 async fn t_client_24_a_press_cannot_name_a_delivery_replaced_before_the_validity() {
     let reply = press_template(Press {
         validity_ms: 1,
-        meanwhile: &[Change::Title("Hall"), Change::Title("Room")],
+        meanwhile: &[Meanwhile::Title("Hall"), Meanwhile::Title("Room")],
         ..Default::default()
     });
     assert_eq!(reply.await.unwrap_err(), wire::Reason::StaleRender);
 }
 
 /// What another person does between the delivery and the press.
-enum Change {
+enum Meanwhile {
     /// Gives the disclosed title another text.
     Title(&'static str),
 
@@ -2166,7 +2166,7 @@ struct Press {
     validity_ms: u64,
 
     /// What happens before the press. The page still shows what it showed.
-    meanwhile: &'static [Change],
+    meanwhile: &'static [Meanwhile],
 }
 
 impl Default for Press {
@@ -2313,10 +2313,10 @@ export default pattern((s: PatternState<State>) => ({
     commit(&mut owner, target, 45, reader).await;
     for (n, change) in (46..).zip(press.meanwhile) {
         match change {
-            Change::Title(title) => {
+            Meanwhile::Title(title) => {
                 assert_committed(&invoke(&mut owner, rename(n, title)).await);
             }
-            Change::Role(role) => {
+            Meanwhile::Role(role) => {
                 let verb = match role {
                     Some(role) => SpaceVerb::Grant(person(2), *role),
                     None => SpaceVerb::Revoke(person(2)),
