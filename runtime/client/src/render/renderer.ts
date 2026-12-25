@@ -447,8 +447,16 @@ export class Renderer {
   ) {
     if (document === globalThis.document) options.components?.register?.();
     this.#document = document;
-    this.#pendingDisplays = new PendingDisplays(document, root);
-    this.#pendingSigns = new PendingSigns(document, root);
+    this.#pendingDisplays = new PendingDisplays(
+      document,
+      root,
+      () => this.#pendingSigns.update(),
+    );
+    this.#pendingSigns = new PendingSigns(
+      document,
+      root,
+      (key) => this.#pendingDisplays.shows(key),
+    );
     this.#pendingEdits = new PendingEdits(
       () => this.#writeDeferred(),
       (element) => this.#text(element),

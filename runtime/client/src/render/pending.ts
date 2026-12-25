@@ -50,10 +50,13 @@ export class PendingDisplays {
   readonly #outputs = new Set<Display>();
   readonly #origins = new WeakMap<RenderEvent, Capture>();
   readonly #pending = new Map<RenderEvent | string, Preview>();
+  readonly #changed: () => void;
 
-  constructor(document: DomHost, root: DomNode) {
+  /** Calls `changed` when what `shows` returns can be different. */
+  constructor(document: DomHost, root: DomNode, changed: () => void) {
     this.#document = document;
     this.#root = root;
+    this.#changed = changed;
   }
 
   /** Limits matching to one mounted pattern, including its lists and regions. */
@@ -124,28 +127,38 @@ export class PendingDisplays {
    */
   renew(event: RenderEvent) {
     const origin = this.#origins.get(event);
-    if (origin) this.capture(event, origin.source.element);
+    if (origin && !this.capture(event, origin.source.element)) {
+      this.#origins.delete(event);
+    }
   }
 
   /**
    * Shows a dispatched gesture and adopts its event ID when the core replies.
-   * Returns whether the page shows it now.
    */
-  start(event: RenderEvent, id?: string): boolean {
+  start(event: RenderEvent, id?: string) {
+    this.#start(event, id);
+    this.#changed();
+  }
+
+  /** Whether the page shows the display of a gesture or an event now. */
+  shows(key: RenderEvent | string) {
+    return !!this.#pending.get(key)?.restore;
+  }
+
+  #start(event: RenderEvent, id?: string) {
     const capture = this.#origins.get(event);
-    if (!capture) return false;
+    if (!capture) return;
     const early = this.#pending.get(event);
     if (
       !this.#matches(capture) ||
       capture.source.read("data-pending-text") !== capture.text
     ) {
-      this.discard(event);
-      return false;
+      return this.discard(event);
     }
     if (early) {
       this.#pending.delete(event);
       this.#pending.set(id ?? event, early);
-      return !!early.restore;
+      return;
     }
     const preview: Preview = { ...capture, conflict: false };
     // Two gestures from one confirmed state may compose differently.
@@ -153,20 +166,20 @@ export class PendingDisplays {
     for (const other of this.#pending.values()) {
       if (other.output !== capture.output) continue;
       // A gesture the core declines must leave the first preview intact.
-      if (id === undefined) return false;
+      if (id === undefined) return;
       other.restore?.();
       other.restore = undefined;
       other.conflict = preview.conflict = true;
     }
     this.#pending.set(id ?? event, preview);
     if (!preview.conflict) preview.restore = this.#paint(preview);
-    return !!preview.restore;
   }
 
   /** Restores the display when a dispatch produces no event. */
   discard(event: RenderEvent) {
     this.#pending.get(event)?.restore?.();
     this.#pending.delete(event);
+    this.#changed();
   }
 
   /** Drops matching events and any dispatch still awaiting its owner. */
@@ -178,6 +191,7 @@ export class PendingDisplays {
       preview.restore?.();
       this.#pending.delete(id);
     }
+    this.#changed();
   }
 
   /** Gives an incoming batch the unmodified rendered nodes. */
@@ -199,6 +213,7 @@ export class PendingDisplays {
         p.restore = this.#paint(p);
       }
     }
+    this.#changed();
   }
 
   #ordinary(element: DomElement) {

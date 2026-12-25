@@ -712,15 +712,15 @@ to typed text (CLIENT-65) or behind another gesture, and has no event yet. The
 control pulses, or fades under the reduced motion preference, and gets
 `aria-busy`. A form's gesture marks the button or the field that submitted it.
 The control gets no mark if the core's reply to the gesture contained a change
-of the page, if the page shows the gesture's pending display value, if its
-template sets `aria-busy`, or if the component already shows the change, as a
-text field and a set of tabs do. The mark ends with a reply of the core that
-changes the page, the start of the pending display, the outcome of the event,
-the end of a gesture that made no event, a refusal by the page or the core, or
-the end of the view. A busy reply and a lost connection keep the mark of an
-event, because it is still open. A reviewed control gets it only from its own
-event, after a separate confirmation if it needs one. The mark says that a
-gesture has no answer yet and nothing about its result, so CLIENT-51 holds.
+of the page, if its template sets `aria-busy`, or if the component already shows
+the change, as a text field and a set of tabs do. The mark ends with a reply of
+the core that changes the page, the outcome of the event, the end of a gesture
+that made no event, a refusal by the page or the core, or the end of the view.
+The control shows no mark while the page shows the gesture's pending display
+value. A busy reply and a lost connection keep the mark of an event, because it
+is still open. A reviewed control gets it only from its own event, after a
+separate confirmation if it needs one. The mark says that a gesture has no
+answer yet and nothing about its result, so CLIENT-51 holds.
 
 ### Pending display values
 
@@ -728,19 +728,19 @@ An ordinary template can supply [pending display
 values](../../common/patterns/compiled.md#show-a-pending-action) for a
 submission that needs the server. The host selects only the strings already
 supplied by the template and its checked holes. The scope is the mounted
-pattern, excluding nested pattern slots. A preview can replace ordinary text
-and the declared pressed states. It cannot affect a trusted surface, event
-arguments, editor contents, or the state used to run a subsequent handler.
-After any required confirmation the host may show the preview as soon as it
-posts the gesture to the worker. The preview has the values that the view shows
-at that moment, after the effects of the person's earlier gestures that the
-core has applied. A gesture that was confirmed separately keeps the values of
-the moment of the gesture, and gets no preview if they have changed since. A
-gesture whose preview has not started has the ordinary sign, also while it
-waits for the core's first frame (CLIENT-59). The sign does not come back if
-the preview is removed before the outcome of the event. If the worker returns no event, the host
-removes the preview. A second gesture conflicts with a pending preview only
-once it has an event ID. A busy reply keeps the submission pending. Settlement,
+pattern, excluding nested pattern slots. A preview can replace ordinary text and
+the declared pressed states. It cannot affect a trusted surface, event
+arguments, editor contents, or the state used to run a subsequent handler. After
+any required confirmation the host may show the preview as soon as it posts the
+gesture to the worker. The preview has the values that the view shows at that
+moment, after the effects of the person's earlier gestures that the core has
+applied. A gesture that was confirmed separately keeps the values of the moment
+of the gesture, and gets no preview if they have changed since. A gesture whose
+preview has not started has the ordinary sign, also while it waits for the
+core's first frame (CLIENT-59). The sign appears again if the preview is removed
+before the outcome of the event. If the worker returns no event, the host
+removes the preview. A second gesture conflicts with a pending preview only once
+it has an event ID. A busy reply keeps the submission pending. Settlement,
 unmount, or session interruption removes the preview. Ordinary handler
 prediction and dependency tracking still follow CLIENT-42 through CLIENT-51.
 

@@ -48,6 +48,9 @@ function showsChange(element: DomElement, { type }: Pick<Event, "type">) {
 interface Wait {
   readonly element: DomElement;
   readonly cancel: () => void;
+
+  /** Whether the time without a mark is over. */
+  due: boolean;
 }
 
 /**
@@ -58,6 +61,7 @@ interface Wait {
 export class PendingSigns {
   readonly #document: DomHost;
   readonly #root: DomNode;
+  readonly #replaced: (key: RenderEvent | string) => boolean;
 
   /** Controls whose template sets `aria-busy` itself. */
   readonly #declared = new WeakSet<DomElement>();
@@ -70,9 +74,15 @@ export class PendingSigns {
     { waits: Set<Wait>; pulse?: Pick<Animation, "cancel"> }
   >();
 
-  constructor(document: DomHost, root: DomNode) {
+  /** A wait for which `replaced` is true shows no mark. */
+  constructor(
+    document: DomHost,
+    root: DomNode,
+    replaced: (key: RenderEvent | string) => boolean,
+  ) {
     this.#document = document;
     this.#root = root;
+    this.#replaced = replaced;
   }
 
   /** Leaves the state of `element` to its template. */
@@ -117,7 +127,11 @@ export class PendingSigns {
     if (!element) return;
     const wait: Wait = {
       element,
-      cancel: delay(() => this.#show(wait), signDelayMs),
+      cancel: delay(() => {
+        wait.due = true;
+        this.update();
+      }, signDelayMs),
+      due: false,
     };
     this.#open.set(gesture, wait);
   }
@@ -136,6 +150,18 @@ export class PendingSigns {
     if (!wait) return;
     this.#open.delete(key);
     wait.cancel();
+    this.#hide(wait);
+  }
+
+  /** Adjusts the marks after `replaced` changed for a wait. */
+  update() {
+    for (const [key, wait] of this.#open) {
+      if (wait.due && !this.#replaced(key)) this.#show(wait);
+      else this.#hide(wait);
+    }
+  }
+
+  #hide(wait: Wait) {
     const shown = this.#shown.get(wait.element);
     if (!shown?.waits.delete(wait) || shown.waits.size) return;
     this.#shown.delete(wait.element);

@@ -4,7 +4,7 @@ import { expect } from "@std/expect";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { UploadedFile } from "../../src/protocol/blob.ts";
-import type { RenderEvent } from "../../src/render/change.ts";
+import type { Change, RenderEvent } from "../../src/render/change.ts";
 import type { TemplateNode } from "../../src/render/ir.ts";
 import {
   binding,
@@ -12,6 +12,7 @@ import {
   fixture,
   key,
   mount,
+  setHole,
   template,
 } from "../fixtures.ts";
 
@@ -24,8 +25,12 @@ const uploaded = new UploadedFile("notes.txt", {
 }, new Uint8Array());
 
 /** Mounts `node` and starts a sign for each gesture it reports. */
-function page(node: TemplateNode) {
-  let presses = 0;
+function page(
+  node: TemplateNode,
+  sinks: Parameters<typeof template>[1] = [],
+  changes: Change[] = [],
+) {
+  const gestures: RenderEvent[] = [];
   const timers = new Set<() => void>();
   const { document, root, renderer } = fixture({
     files: {
@@ -38,20 +43,22 @@ function page(node: TemplateNode) {
         timers.add(callback);
         return () => timers.delete(callback);
       });
-      signs.sent(gesture, `${++presses}`);
+      signs.sent(gesture, `${gestures.push(gesture)}`);
     },
   });
   renderer.registerTemplate(
     key(1),
-    template(node),
+    template(node, sinks),
     new Map([[0, "checkbox"], [1, "false"]]),
   );
-  expect(renderer.apply([mount(1, 1)])).toEqual([]);
+  expect(renderer.apply([mount(1, 1), ...changes])).toEqual([]);
   return {
+    root,
     document,
     renderer,
     signs: renderer.pendingSigns,
     timers,
+    gestures,
     control: (tag: string) => root.descendants(tag)[0]!,
     wait() {
       for (const timer of [...timers]) if (timers.delete(timer)) timer();
@@ -238,6 +245,52 @@ describe("signs", () => {
     renderer.apply([{ kind: "Unmount", instance: 1 }]);
     wait();
     expect(button.getAttribute("aria-busy")).toBe(null);
+  });
+
+  it("marks a control while the page does not show its pending text", () => {
+    const button = (hole: number) =>
+      element("button", [], [
+        ["data-pending-group", { kind: "Constant", value: 0 }],
+        ["data-pending-text", { kind: "Hole", hole }],
+      ], [["click", binding()]]);
+    const output = element("span", [], [
+      ["data-pending-output", { kind: "Constant", value: 0 }],
+    ]);
+    const change = (hole: number, value: string) =>
+      renderer.apply([setHole(1, hole, value)]);
+    const { gestures, renderer, root, wait } = page(
+      element("div", [button(0), button(1), output]),
+      [{ kind: "Attribute" }, { kind: "Attribute" }],
+      [setHole(1, 0, "Yes"), setHole(1, 1, "No")],
+    );
+    const displays = renderer.pendingDisplays;
+    const [first, second] = root.descendants("button");
+    const [text] = root.descendants("span");
+    const shown = () => [
+      text.textContent,
+      first.getAttribute("aria-busy"),
+      second.getAttribute("aria-busy"),
+    ];
+    first.dispatch(new Event("click"));
+    displays.start(gestures[0], "1");
+    wait();
+    expect(shown()).toEqual(["Yes", null, null]);
+    // A change of another control leaves the text in place.
+    change(1, "Maybe");
+    expect(shown()).toEqual(["Yes", null, null]);
+
+    // Two presses of one group hide both texts.
+    second.dispatch(new Event("click"));
+    displays.start(gestures[1], "2");
+    expect(shown()).toEqual(["", "true", null]);
+    wait();
+    expect(shown()).toEqual(["", "true", "true"]);
+    renderer.pendingSigns.clear((id) => id !== "1");
+    displays.clear((id) => id === "1");
+    expect(shown()).toEqual(["", null, "true"]);
+    renderer.pendingSigns.finish("2");
+    displays.clear();
+    expect(shown()).toEqual(["", null, null]);
   });
 
   it("stops waiting when the page closes", () => {

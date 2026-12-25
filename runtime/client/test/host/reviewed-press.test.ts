@@ -1025,6 +1025,19 @@ describe("a press on a reviewed control", () => {
     });
   }
 
+  it("is marked when a cut connection removes the text that it shows", async () => {
+    await using f = await page([1], "input", { withPending: true });
+    f.predictions.push([setHole(1, 0, "Hello"), setHole(1, 2, "Hello")]);
+    f.type("Hello");
+    await f.press();
+    expect(f.pending).toBe("Hello");
+    expect(f.marked()).toBe(false);
+    f.connected(false);
+    await f.settled();
+    expect(f.pending).toBeUndefined();
+    expect(f.marked()).toBe(true);
+  });
+
   it("is refused when another text took the place of the typed one", async () => {
     await using f = await page();
     f.type("Hello");

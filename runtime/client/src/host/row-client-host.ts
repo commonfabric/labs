@@ -1139,9 +1139,7 @@ export class RowClientHost {
         );
         signs.sent(event, invocation.clientEventId);
         if (epoch === this.#recoveryEpoch && this.#connected) {
-          if (displays.start(event, invocation.clientEventId)) {
-            signs.finish(invocation.clientEventId);
-          }
+          displays.start(event, invocation.clientEventId);
         }
       };
       // The same published cut, clock second and gesture yield the same
@@ -1177,6 +1175,7 @@ export class RowClientHost {
           } else if (result.event && this.#subscriptions.has(result.subId)) {
             register(result.subId, result.event);
           } else {
+            signs.finish(event);
             displays.discard(event);
             if (result.event) {
               edits.finish(event);
@@ -1204,7 +1203,7 @@ export class RowClientHost {
         epoch === this.#recoveryEpoch && (!mounted || mounted())
       ) {
         // Show only the captured display until the worker creates an event.
-        if (displays.start(event)) signs.finish(event);
+        displays.start(event);
       }
       return reply;
     };
@@ -2739,8 +2738,8 @@ export class RowClientHost {
 
   #clearInactiveDisplays(): void {
     const waits = (id: string) => this.#pending.hasTransmission(id);
-    this.#renderer.pendingDisplays.clear((id) => !waits(id));
     this.#renderer.pendingSigns.clear(waits);
+    this.#renderer.pendingDisplays.clear((id) => !waits(id));
   }
 
   #cancel(id: string): void {

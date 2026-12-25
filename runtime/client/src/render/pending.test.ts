@@ -175,7 +175,8 @@ describe("pending", () => {
     const event = capture();
     edit("later");
     pending.renew(event);
-    expect(pending.start(event, "post")).toBe(true);
+    pending.start(event, "post");
+    expect(pending.shows("post")).toBe(true);
     expect(target.textContent).toBe("later");
   });
 
