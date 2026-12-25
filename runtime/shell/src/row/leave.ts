@@ -145,6 +145,28 @@ export async function leaveRowSpace(
   return resumeRun(directory, target, id);
 }
 
+/**
+ * Ends a run that cannot leave its space, and lists the space again. If the
+ * space cannot be asked now, Home lists it on the person's next visit.
+ */
+export async function dismissLeave(
+  directory: MembershipDirectory,
+  run: Awaited<ReturnType<MembershipDirectory["pending"]>>[number],
+  open: () => Promise<MembershipTarget>,
+) {
+  await directory.remove(
+    run,
+    deriveProtocolEventId(Uint8Array.fromHex(run.id), "removeMembership")
+      .toHex(),
+  );
+  try {
+    const target = await open();
+    if (await target.me()) await joinRowSpace(target, directory);
+  } catch {
+    // The run is over either way.
+  }
+}
+
 /** A link can omit the instance, which a pending Home run already names. */
 interface InvitationTarget {
   /** Space DID from the link. */

@@ -31,8 +31,9 @@ import {
   verifyStatement,
 } from "../../../client/src/identity/mod.ts";
 import { writeValue } from "../../../client/src/protocol/outcome.ts";
+import { action, element } from "./controls.ts";
 import type { PersonalDirectory } from "./directory.ts";
-import { joinRowSpace, leaveRowSpace } from "./leave.ts";
+import { joinRowSpace, leaveRowSpace, type MembershipTarget } from "./leave.ts";
 import { committed, reviewMembership, reviewRows } from "./members.ts";
 import {
   type Connect,
@@ -840,13 +841,7 @@ async function driveChange(
         if ((await target.me())?.membershipId !== change.membership) {
           throw new Error("Membership changed");
         }
-        if (
-          (await home.spaces()).some((s) =>
-            s.did === did && s.membershipId === change.membership
-          )
-        ) {
-          await leaveRowSpace(target, home, event);
-        } else committed(await target.send(spaceVerbs.leave, fields(), event));
+        await leave(target, home, change.membership, event);
       } else {
         const [proof] = proofs;
         committed(await connection.driver.invokeReviewed(proof, event));
@@ -857,6 +852,120 @@ async function driveChange(
   } finally {
     proofs?.forEach((proof) => proof.dispose());
   }
+}
+
+/** Gives up a membership, and removes it from Home if Home lists it. */
+async function leave(
+  target: MembershipTarget,
+  home: PersonalDirectory,
+  membership: string | undefined,
+  event: string,
+) {
+  if (
+    (await home.spaces()).some((s) =>
+      s.did === target.did && s.membershipId === membership
+    )
+  ) await leaveRowSpace(target, home, event);
+  else committed(await target.send(spaceVerbs.leave, fields(), event));
+}
+
+/**
+ * Finishes a Leave that the person has confirmed, without asking again.
+ * With `resume` unset it only completes the run of a person who has left.
+ * Returns whether the run is complete.
+ */
+async function finishLeave(
+  connect: Connect,
+  home: PersonalDirectory,
+  runId: string,
+  change: Change,
+  resume: boolean,
+) {
+  const { did, membership, origin } = change;
+  const { driver } = await connect(did);
+  const space = await driver.resolve(`cf://${location.host}/${did}/~space`);
+  if (space.kind !== "found" && space.kind !== "notFound") {
+    throw new Error("Space unavailable");
+  }
+  const target = space.kind === "found"
+    ? membershipTarget(driver, home.principal, location.host, did, space.entity)
+    : undefined;
+  const entry = await target?.me();
+  // A later membership is not the one that the person gave up.
+  const member = entry !== undefined && entry.membershipId === membership;
+  if (member && !resume) return false;
+  const run = await spaceRun(home, runId);
+  // The leave does not depend on its result verb, which can be gone or refuse
+  // a person who has left.
+  const tell = () =>
+    run.once(
+      "callback",
+      async (event) => await (await callback(connect, change))(event),
+    ).catch(() => {});
+  const inside = localSpace(origin.address) === did;
+  if (member) {
+    if (inside) await tell();
+    await leave(target!, home, membership, run.id("change"));
+  }
+  if (!inside) await tell();
+  await run.complete();
+  return true;
+}
+
+/** Reads a stored proposal, which can come from another release of the shell. */
+function readProposal(proposal: string): Room | Change {
+  return JSON.parse(
+    proposal,
+    (key, value) => key === "createdAtMs" ? BigInt(value) : value,
+  );
+}
+
+/** Returns the stored proposal if it is a Leave. */
+function storedLeave(proposal: string): Change | undefined {
+  try {
+    const stored = readProposal(proposal);
+    return stored.act === "leave" ? stored : undefined;
+  } catch {
+    // The person can still dismiss a proposal that nothing can read.
+  }
+}
+
+/**
+ * Shows an interrupted action with a way to finish it and one to dismiss it.
+ * A Leave needs no notice once the person has left.
+ */
+export async function showSpaceAct(
+  parent: HTMLElement,
+  device: DeviceIdentity,
+  connect: Connect,
+  home: PersonalDirectory,
+  run: { runId: string; proposal: string },
+) {
+  const leaving = storedLeave(run.proposal);
+  if (leaving) {
+    try {
+      if (await finishLeave(connect, home, run.runId, leaving, false)) return;
+    } catch {
+      // The space cannot be asked now. The person can try again or dismiss it.
+    }
+  }
+  const notice = element(
+    "p",
+    leaving ? "Leaving was interrupted · " + leaving.did + " " : "",
+  );
+  action(
+    notice,
+    leaving ? "Finish leaving" : "Resume space action",
+    async () => {
+      await resumeSpaceAct(device, connect, home, run);
+      location.reload();
+    },
+  );
+  action(notice, "Dismiss", async () => {
+    await (await spaceRun(home, run.runId)).complete();
+    notice.remove();
+  });
+  parent.append(notice);
 }
 
 function encode(proposal: Room | Change) {
@@ -922,10 +1031,7 @@ export async function resumeSpaceAct(
   run: { runId: string; proposal: string },
 ) {
   if (self !== top || home.principal !== device.principal) return;
-  const proposal: Room | Change = JSON.parse(
-    run.proposal,
-    (key, value) => key === "createdAtMs" ? BigInt(value) : value,
-  );
+  const proposal = readProposal(run.proposal);
   if (
     !/^[0-9a-f]{64}$/.test(run.runId) ||
     typeof proposal.origin?.verb !== "string"
@@ -957,6 +1063,10 @@ export async function resumeSpaceAct(
       throw new Error("Unknown space act");
     }
     spaceDigest(proposal.did);
+    if (proposal.act === "leave") {
+      await finishLeave(connect, home, run.runId, proposal, true);
+      return;
+    }
     grant(proposal.subject, proposal.role);
     await device.reviewBatch(
       [],

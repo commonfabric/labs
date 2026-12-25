@@ -442,6 +442,11 @@ from, and what the engine does not hold for it.
   needs a secret the client does not hold, such as the redemption of an open
   invitation that the person opened on another device, is left as begun, and
   the client says so.
+  The client does not ask again for a leave that the person has confirmed, and
+  a result verb that cannot be reached does not hold the leave up. A person
+  can dismiss a leave that has not finished, and any interrupted action of a
+  control ([CLIENT-93](09-client-and-rendering.md#trusted-actions)). That ends
+  the run and takes back none of its steps.
 - **SHARE-21.** The row in a home space that records a space records the
   membership as well: the identifier of the principal's own entry, read from
   `me` ([SPACE-16](21-spaces-and-membership.md#the-space-instance)). The

@@ -28,6 +28,7 @@ import {
 } from "./history-scrubber.ts";
 import {
   acceptRowOffer,
+  dismissLeave,
   joinRowSpace,
   leaveRowSpace,
   resumeRun,
@@ -49,7 +50,7 @@ import {
   projectionFor,
 } from "./pattern-history.ts";
 import { proposalsPanel } from "./proposals.ts";
-import { resumeSpaceAct } from "./space-act.ts";
+import { showSpaceAct } from "./space-act.ts";
 
 export { type Connect, directoryFor, localSpace } from "./membership.ts";
 
@@ -632,10 +633,10 @@ async function drawPanels(
       const personal = await directory();
       if (!state.embed && self === top) {
         for (const pending of await personal.pendingSpaceActs()) {
-          action(messages, "Resume space action", async () => {
-            await resumeSpaceAct(device, connect, personal, pending);
-            location.reload();
-          });
+          // A space that answers slowly does not hold up the lists.
+          showSpaceAct(messages, device, connect, personal, pending).catch(
+            (error) => messages.append(element("p", String(error))),
+          );
         }
       }
       const pending = await personal.pending();
@@ -658,9 +659,21 @@ async function drawPanels(
             );
           }
         } catch (error) {
-          messages.append(
-            element("p", run.kind + " pending · " + String(error)),
+          const line = element(
+            "p",
+            run.kind + " pending · " + String(error) + " ",
           );
+          if (run.kind === "leave") {
+            action(line, "Dismiss", async () => {
+              await dismissLeave(
+                personal,
+                run,
+                () => target(run.did, run.instance),
+              );
+              line.remove();
+            });
+          }
+          messages.append(line);
         }
       }
       const spaces = await personal.spaces();
