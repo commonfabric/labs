@@ -1391,6 +1391,7 @@ impl BrowserBindings {
             } else {
                 sources.insert(edge.instance, (edge, Label::default(), None));
             }
+            let mut supplied = BTreeMap::new();
             for (edge, path, selected) in sources.into_values() {
                 let unavailable = |parent: &mut world::Projection| {
                     if let Some(members) = &selected {
@@ -1458,7 +1459,7 @@ impl BrowserBindings {
                     interface,
                     selected,
                     audience: audience.clone(),
-                    path,
+                    path: path.clone(),
                     role,
                 };
                 // A query may run after this projection returns. Its dictionary
@@ -1470,7 +1471,7 @@ impl BrowserBindings {
                 } else {
                     &mut guard.dictionary
                 };
-                arguments.extend(reader.project_input(
+                let projected = reader.project_input(
                     name,
                     &mark,
                     site,
@@ -1481,8 +1482,30 @@ impl BrowserBindings {
                     Some(dictionary),
                     &mut parent.world,
                     &caller,
-                )?);
+                );
+                match projected {
+                    Ok(projected) => supplied.extend(projected),
+                    Err(error) => {
+                        let Some(unfit) = error.downcast_ref() else {
+                            return Err(error);
+                        };
+                        // The other providers of a spread do not count then.
+                        supplied.clear();
+                        diagnostics::unfit(unfit);
+                        let known = passed_on(&mut parent.dictionary, &audience, path)?;
+                        crate::directory::application::unavailable_instance(
+                            &mut parent.world,
+                            &consumer,
+                            id,
+                            interface,
+                            known,
+                            UnavailableReason::Error,
+                        );
+                        break;
+                    }
+                }
             }
+            arguments.extend(supplied);
             // Members withheld above still need their reasons.
             reader.declaration().input_arguments(
                 name,
@@ -1842,7 +1865,16 @@ impl<'a, 'r> Neighbors<'a, 'r> {
             };
             vec![(&edge, Label::default(), members)]
         } else {
-            return Err("Mismatched instance".into());
+            diagnostics::unfit(&composition::Unfit::new(reader, &plan));
+            crate::directory::application::unavailable_instance(
+                world,
+                reader,
+                id,
+                interface,
+                existence,
+                UnavailableReason::Error,
+            );
+            return Ok(true);
         };
         world.member_queries.remove(&(id, interface));
         for (owner, path, members) in owners {
@@ -1898,7 +1930,7 @@ impl<'a, 'r> Neighbors<'a, 'r> {
                 interface,
                 selected: Some(members),
                 audience: existence.clone(),
-                path,
+                path: path.clone(),
                 role,
             };
             // A member query can run after this projection returns and needs
@@ -1910,7 +1942,7 @@ impl<'a, 'r> Neighbors<'a, 'r> {
             } else {
                 &mut guard.split().0.dictionary
             };
-            frame.project_reference(
+            let projected = frame.project_reference(
                 reader,
                 site,
                 &declaration,
@@ -1920,7 +1952,24 @@ impl<'a, 'r> Neighbors<'a, 'r> {
                 Some(dictionary),
                 world,
                 session,
-            )?;
+            );
+            if let Err(error) = projected {
+                let Some(unfit) = error.downcast_ref() else {
+                    return Err(error);
+                };
+                // The other providers of a wrapper do not count then.
+                diagnostics::unfit(unfit);
+                let known = passed_on(labels, &existence, path)?;
+                crate::directory::application::unavailable_instance(
+                    world,
+                    reader,
+                    id,
+                    interface,
+                    known,
+                    UnavailableReason::Error,
+                );
+                return Ok(true);
+            }
         }
         for (field, path) in missing {
             let slot = (id, interface, Some(field));
