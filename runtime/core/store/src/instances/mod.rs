@@ -252,8 +252,8 @@ impl Store {
                length(owner)=0 AND ? AND NOT EXISTS(SELECT 1 FROM root_events))",
             [owner.is_some()],
             |_| Ok(()),
-        )?;
-        if initialized.is_empty() {
+        );
+        if initialized?.is_empty() {
             return Ok(false);
         }
         for candidate in candidates {
@@ -267,8 +267,8 @@ impl Store {
                     candidate.lineage.0
                 ],
                 |_| Ok(()),
-            )?;
-            if installed.is_empty() {
+            );
+            if installed?.is_empty() {
                 return Ok(false);
             }
         }
