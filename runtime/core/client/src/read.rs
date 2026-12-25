@@ -1108,4 +1108,26 @@ mod tests {
         }
         Ok(())
     }
+
+    // VIEW-79. A list without a reason would look as if it had no rows.
+    #[test]
+    fn a_list_that_failed_is_an_error_and_not_an_empty_list() {
+        let reason = Edit::Reason(Some(UnavailableReason::Error));
+        assert_eq!(sent(0, reason, None).unwrap_err().to_string(), FAILED_LIST);
+
+        // One view with one edit: its tag, that it has a reason, and the reason.
+        let [one, view, slot] = [1u32, VIEW, 0].map(u32::to_le_bytes);
+        let baseline = 0u32.to_le_bytes();
+        let edit = [5, 1, 3];
+        let packet = Packet {
+            binding: None,
+            rows: [&baseline[..], &one, &view, &slot, &one, &edit].concat(),
+            delta: false,
+            positions: Default::default(),
+            generation: None,
+            dictionaries: Default::default(),
+        };
+        let typed = crate::typed::TypedDelivery::decode(packet, None);
+        assert_eq!(typed.unwrap_err().to_string(), FAILED_LIST);
+    }
 }
