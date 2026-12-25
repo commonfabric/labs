@@ -335,10 +335,13 @@ async fn a_card_writes_an_owners_list_for_the_owner_of_the_page_only() {
                 let n = desk.next();
                 let mut caller = desk.server.connect(person).await;
                 // An event can name only an instance that its sender has looked up.
-                let Value::Text(address) = address(&desk.server, page) else {
-                    unreachable!()
-                };
-                let found = lookup_address(&mut caller, address.as_str().into()).await;
+                let address = format!(
+                    "cf://{}/{}/cfrow1:{}",
+                    desk.server.addr,
+                    did(&page.0),
+                    hex::encode(page.1)
+                );
+                let found = lookup_address(&mut caller, address).await;
                 assert!(matches!(found, Resolved::Found { .. }), "{found:?}");
                 let passed = vec![
                     ("text", Argument::Text("Bread".into())),
