@@ -3628,6 +3628,11 @@ fn a_recovering_session_replaces_a_lost_connection_and_reopens_its_follows() {
     append_item(&s, &app, "one");
     let count = format!("{}/count", relay.through(&s, &app));
     let space = relay.through(&s, &space);
+    // An entry that cannot be read concerns its own event alone.
+    let damaged = "61".repeat(32);
+    let journal = s.dir.path().join("journal");
+    std::fs::create_dir_all(&journal).unwrap();
+    std::fs::write(journal.join(format!("{damaged}.entry")), "").unwrap();
     let mut session = Session::start(&s, &relay.origin, &["--recover"]);
     assert_eq!(
         session.receive(),
@@ -3666,6 +3671,17 @@ fn a_recovering_session_replaces_a_lost_connection_and_reopens_its_follows() {
     let first = &line["reply"];
     assert_eq!(first["status"], "first", "{first}");
 
+    // Asking whom the session acts as leaves the follow alone. A new
+    // connection interrupts it.
+    let kept = session.ask(json!({"id":5,"op":"connect","keep":true}));
+    assert_eq!(kept, connected);
+    session.send(json!({"id":6,"op":"connect"}));
+    let mut lines = [session.receive(), session.receive(), session.receive()];
+    lines.sort_by_key(|line| line["id"].as_u64());
+    assert_eq!(lines[0]["reply"]["status"], "interrupted", "{lines:?}");
+    assert_eq!(lines[1]["reply"]["edits"], first["edits"], "{lines:?}");
+    assert_eq!(lines[2]["reply"], connected, "{lines:?}");
+
     // The connection comes back at once.
     relay.cut();
     let line = session.receive();
@@ -3680,16 +3696,99 @@ fn a_recovering_session_replaces_a_lost_connection_and_reopens_its_follows() {
     relay.cut();
     let line = session.receive();
     assert_eq!(line["reply"]["status"], "interrupted", "{line}");
-    let read = session.fail(json!({"id":5,"op":"read","address":count}));
+    let read = session.fail(json!({"id":7,"op":"read","address":count}));
     assert_eq!(read["status"], "unreachable", "{read}");
     relay.admit(true);
-    session.send(json!({"id":6,"op":"read","address":count}));
+    session.send(json!({"id":9,"op":"read","address":count}));
     let mut lines = [session.receive(), session.receive()];
     lines.sort_by_key(|line| line["id"].as_u64());
-    assert_eq!((&lines[0]["id"], &lines[1]["id"]), (&json!(4), &json!(6)));
+    assert_eq!((&lines[0]["id"], &lines[1]["id"]), (&json!(4), &json!(9)));
     for line in &lines {
         assert_eq!(line["reply"]["edits"], first["edits"], "{line}");
     }
+    session.close();
+}
+
+#[test]
+fn a_follow_goes_on_through_a_pattern_update_and_ends_with_its_instance() {
+    let s = Server::start();
+    let (space, app, saved) = install_newest(&s, NEWEST);
+    let newest = format!("{app}/newest");
+    let mut session = Session::start(&s, &s.origin, &["--recover"]);
+    assert_eq!(session.receive()["reply"]["status"], "ready");
+    session.send(json!({"id":1,"op":"follow","address":newest,"compact":true}));
+    let first = session.receive();
+    assert_eq!(first["reply"]["status"], "first", "{first}");
+    assert_eq!(first["reply"]["plan_hash"], saved["plan_hash"], "{first}");
+
+    let mut lock = saved["lock"].as_str().unwrap().to_owned();
+    let mut upgrade = |revision: &str, more: &str| {
+        fs::write(s.dir.path().join("lock"), &lock).unwrap();
+        let next = NEWEST.replace(
+            "  count:s.items.length,",
+            &format!("  count:s.items.length,\n{more}"),
+        );
+        assert_ne!(next, NEWEST);
+        fs::write(s.dir.path().join("main.tsx"), next).unwrap();
+        let saved = s.ok(&[
+            "save",
+            &space,
+            "main.tsx",
+            "--lock",
+            "lock",
+            "--update-lock",
+            "--revision",
+            revision,
+        ]);
+        lock = saved["lock"].as_str().unwrap().to_owned();
+        let again = session.receive();
+        assert_eq!(again["id"], 1);
+        assert_eq!(again["reply"]["status"], "first", "{again}");
+        assert_eq!(again["reply"]["plan_hash"], saved["plan_hash"], "{again}");
+    };
+    upgrade("1", "  twice:s.items.length * 2,");
+    upgrade(
+        "2",
+        "  twice:s.items.length * 2,\n  thrice:s.items.length * 3,",
+    );
+
+    s.ok(&["remove", &space, &app]);
+    let ended = session.receive();
+    assert_eq!(ended["failed"], true, "{ended}");
+    assert_eq!(ended["reply"]["status"], "not-found", "{ended}");
+    assert_eq!(ended["reply"]["connected"], true, "{ended}");
+    session.close();
+}
+
+/// A server allows one session 64 subscriptions by default.
+#[test]
+fn a_session_follows_more_views_than_one_server_session_allows() {
+    const FOLLOWS: u64 = 100;
+    let s = Server::start();
+    let (space, saved) = release_fixture(&s);
+    let app = s.ok(&["instantiate", &space, saved["lineage"].as_str().unwrap()])["instance"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let count = format!("{app}/count");
+    let mut session = Session::start(&s, &s.origin, &[]);
+    for id in 1..=FOLLOWS {
+        session.send(json!({"id":id,"op":"follow","address":count}));
+    }
+    for _ in 1..=FOLLOWS {
+        let line = session.receive();
+        assert_eq!(line["reply"]["status"], "first", "{line}");
+    }
+    session.ask(json!({"id":FOLLOWS + 1,"op":"read","address":count}));
+    append_item(&s, &app, "one");
+    let changed: std::collections::BTreeSet<_> = (1..=FOLLOWS)
+        .map(|_| {
+            let line = session.receive();
+            assert_eq!(line["reply"]["status"], "delta", "{line}");
+            line["id"].as_u64().unwrap()
+        })
+        .collect();
+    assert_eq!(changed.len() as u64, FOLLOWS);
     session.close();
 }
 

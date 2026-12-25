@@ -247,7 +247,10 @@ declares one.
   it, and exactly these people read its answer.
 - **EFFECT-23.** Whoever reads the value has to be allowed to send its request
   to the sink (EFFECT-2). Otherwise the request is not issued, and the value
-  reads as an error that says so.
+  reads as an error that says so. A session that reads for another person
+  (IDENT-24) can ask with the access of either of the two. The request has the
+  access of its own principal if that is enough, and otherwise that of the
+  person. A page and the service check the same facts about them.
 - **EFFECT-24.** The response row is an input. It is logged, it is not
   recomputed, and reading it again issues nothing. Opening a view a second
   time does not repeat a generation.
