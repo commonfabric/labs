@@ -5919,12 +5919,16 @@ interface ChildInput {
 const toggle = handler<void, Pick<ChildInput, "open" | "items">>((_, s) => {
   s.open = s.items.length > 0;
 });
+const invert = handler<void, Pick<ChildInput, "open">>((_, s) => {
+  s.open = !s.open;
+});
 const Controls = pattern((s: PatternState<ChildInput>) => ({
   [UI]: (
     <div>
       <em>{s.items.length}</em>
       <span>{s.open ? (s.items.length === 0 ? "empty" : "populated") : "closed"}</span>
       <button type="button" onClick={toggle(s)}>Toggle</button>
+      <button type="button" onClick={invert(s)}>Invert</button>
       <button type="button" onClick={() => s.add({ text: "hello" })}>Add</button>
     </div>
   ),
@@ -5977,7 +5981,23 @@ export default pattern((s: PatternState<Root>) => ({
     assert_eq!(app.view(0).one("span").text, "populated");
     assert_eq!(app.view(1).one("span").text, "closed");
 
-    // Reload resets session state cleanly.
+    // Socket reconnect preserves the server-committed child session edit on viewer 0
+    // while viewer 1 stays closed.
+    app.reconnect(0).await;
+    assert_eq!(app.view(0).one("em").text, "1");
+    assert_eq!(app.view(0).one("span").text, "populated");
+    assert_eq!(app.view(1).one("span").text, "closed");
+
+    // A subsequent local Invert reads the reconciled `open = true` value and closes viewer 0.
+    let closed = app.fire(0, click("Invert")).await;
+    assert!(matches!(closed.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(0).one("span").text, "closed");
+    assert_eq!(app.view(1).one("span").text, "closed");
+
+    // Invert again re-opens viewer 0; full reload resets session state cleanly.
+    let reopened = app.fire(0, click("Invert")).await;
+    assert!(matches!(reopened.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(0).one("span").text, "populated");
     app.reload(0).await;
     assert_eq!(app.view(0).one("span").text, "closed");
     app.shutdown().await;
@@ -6239,5 +6259,128 @@ export default pattern((s: PatternState<Root>) => ({
     assert_eq!(app.view(0).one("em").text, "custom");
     assert_eq!(app.view(1).one("span").text, "flag-closed");
     assert_eq!(app.view(1).one("em").text, "init");
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn projected_only_root_keeps_server_child_session_across_unrelated_root_edit_and_prior_local_invert()
+ {
+    let source = r#"
+import {
+  handler,
+  pattern,
+  TITLE,
+  UI,
+  type Default,
+  type PatternState,
+  type PerSession,
+  type PerSpace,
+  type PerUser,
+  type Verb,
+} from "@commonfabric/pattern-language";
+
+interface Row {
+  text: string;
+}
+
+interface ChildInput {
+  add: Verb<{ text: string }>;
+  items: Row[];
+  open: PerSession<Default<boolean, false>>;
+}
+const toggle = handler<void, Pick<ChildInput, "open" | "items">>((_, s) => {
+  s.open = s.items.length > 0;
+});
+const invert = handler<void, Pick<ChildInput, "open">>((_, s) => {
+  s.open = !s.open;
+});
+const Controls = pattern((s: PatternState<ChildInput>) => ({
+  [UI]: (
+    <div>
+      <span>{s.open ? "open" : "closed"}</span>
+      <button type="button" onClick={toggle(s)}>Toggle</button>
+      <button type="button" onClick={invert(s)}>Invert</button>
+      <button type="button" onClick={() => s.add({ text: "hello" })}>Add</button>
+    </div>
+  ),
+}));
+
+interface Root {
+  title: PerSpace<Default<string, "Board">>;
+  note: PerUser<Default<string, "private">>;
+  items: PerSpace<Default<Row[], []>>;
+  other: PerSession<Default<boolean, false>>;
+}
+const seed = handler<{ text: string }, Pick<Root, "items">>(({ text }, s) => {
+  s.items.push({ text });
+});
+const flipOther = handler<void, Pick<Root, "other">>((_, s) => {
+  s.other = !s.other;
+});
+
+export default pattern((s: PatternState<Root>) => ({
+  [TITLE]: s.title,
+  note: s.note,
+  [UI]: (
+    <main>
+      <p>{s.other ? "yes" : "no"}</p>
+      <button type="button" onClick={flipOther(s)}>Change</button>
+      <Controls add={seed(s)} items={s.items} />
+    </main>
+  ),
+}));
+"#;
+
+    // Sequence A: server Toggle followed by an unrelated root PerSession edit
+    // must keep the server-confirmed child display "open".
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    assert_eq!(app.view(0).one("p").text, "no");
+    assert_eq!(app.view(0).one("span").text, "closed");
+
+    let empty = app.fire(0, click("Toggle")).await;
+    assert!(matches!(empty.outcome, Some(Outcome::Committed { .. })));
+    let added = app.fire(0, click("Add")).await;
+    assert!(matches!(added.outcome, Some(Outcome::Committed { .. })));
+    let opened = app.fire(0, click("Toggle")).await;
+    assert!(matches!(opened.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(0).one("span").text, "open");
+    assert_eq!(app.view(1).one("span").text, "closed");
+
+    let changed = app.fire(0, click("Change")).await;
+    assert!(matches!(changed.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(0).one("p").text, "yes");
+    assert_eq!(app.view(0).one("span").text, "open");
+    assert_eq!(app.view(1).one("p").text, "no");
+    assert_eq!(app.view(1).one("span").text, "closed");
+    app.shutdown().await;
+
+    // Sequence B: local Invert twice (creating a local open=false overlay)
+    // followed by server Toggle must supersede the older local overlay and show "open".
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    let empty = app.fire(0, click("Toggle")).await;
+    assert!(matches!(empty.outcome, Some(Outcome::Committed { .. })));
+    let added = app.fire(0, click("Add")).await;
+    assert!(matches!(added.outcome, Some(Outcome::Committed { .. })));
+
+    let first_invert = app.fire(0, click("Invert")).await;
+    assert!(first_invert.submission.event.is_none());
+    assert_eq!(app.view(0).one("span").text, "open");
+    let second_invert = app.fire(0, click("Invert")).await;
+    assert!(second_invert.submission.event.is_none());
+    assert_eq!(app.view(0).one("span").text, "closed");
+
+    let opened = app.fire(0, click("Toggle")).await;
+    assert!(matches!(opened.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(0).one("span").text, "open");
+    assert_eq!(app.view(1).one("span").text, "closed");
+
+    let changed = app.fire(0, click("Change")).await;
+    assert!(matches!(changed.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(0).one("p").text, "yes");
+    assert_eq!(app.view(0).one("span").text, "open");
+
+    app.reload(0).await;
+    assert_eq!(app.view(0).one("p").text, "no");
+    assert_eq!(app.view(0).one("span").text, "closed");
     app.shutdown().await;
 }

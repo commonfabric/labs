@@ -790,6 +790,7 @@ impl Windows {
             }
             let mut verbs = PlanTable::new();
             let mut captured = PlanTable::new();
+            let mut captured_root_fields = PlanSet::new();
             let (key, host_instance) = match site {
                 TemplateNode::Application { sub_plan, bindings } => {
                     let site = &host.sub_plans[sub_plan];
@@ -811,7 +812,16 @@ impl Windows {
                     captures.extend(bindings.clone());
                     for (input, binding) in captures {
                         let value = match (&binding, owner_entry) {
-                            (Binding::Column { field }, _) => fields.get(&field.0).cloned(),
+                            (Binding::Column { field }, owner) => {
+                                if owner.is_none() {
+                                    captured_root_fields.extend(views::session_fields(
+                                        host.executable(),
+                                        policy,
+                                        [definition.view].into_iter(),
+                                    ));
+                                }
+                                fields.get(&field.0).cloned()
+                            }
                             (Binding::Constant { constant }, _) => {
                                 match host.constants.get(constant.0 as usize) {
                                     Some(Constant::Value { value, .. }) => {
@@ -827,6 +837,9 @@ impl Windows {
                                 row.record.label.clone(),
                             )),
                             (Binding::Input { input: parent_in }, None) => {
+                                if let Some(field_use) = policy.inputs.get(parent_in) {
+                                    captured_root_fields.insert(field_use.clone());
+                                }
                                 evaluator.input(*parent_in, labels).ok().and_then(|value| {
                                     if let Value::Reference(Reference::Field {
                                         row: src_row,
@@ -834,6 +847,10 @@ impl Windows {
                                         ..
                                     }) = &*value.value
                                     {
+                                        captured_root_fields.insert(FieldUse {
+                                            relation: src_row.relation,
+                                            field: *src_field,
+                                        });
                                         let mut datum = evaluator
                                             .world
                                             .rows
@@ -964,6 +981,7 @@ impl Windows {
                     &child,
                     &mut world,
                     captured,
+                    &captured_root_fields,
                     &mut delivered,
                     &mut server_session_fields,
                     policy,
@@ -1441,6 +1459,7 @@ fn refresh_session_views(
     child: &VerifiedPlan,
     world: &mut World,
     mut captured: PlanTable<InputId, Datum>,
+    captured_root_fields: &PlanSet<FieldUse>,
     delivered: &mut views::Delivered,
     server_session_fields: &mut PlanSet<FieldUse>,
     policy: &BrowserPolicy,
@@ -1484,11 +1503,25 @@ fn refresh_session_views(
         .keys()
         .filter_map(|&(query_id, window)| (window == 0).then_some(query_id))
         .collect();
-    let has_local_overlay = overlays.iter().any(|o| {
-        o.space == root.space
-            && ((o.instance == host_instance.as_bytes() && o.plan == plan)
-                || (o.instance == root.instance && o.plan == root.plan))
-    });
+    let overlay_touches = |o: &SessionOverlay, fields: &PlanSet<FieldUse>| {
+        o.edits.iter().any(|edit| {
+            matches!(
+                &edit.change,
+                RowChange::Set(key, field, _)
+                    if fields.contains(&FieldUse {
+                        relation: key.relation,
+                        field: *field,
+                    })
+            )
+        })
+    };
+    let root_touched = !captured_root_fields.is_empty()
+        && overlays.iter().any(|o| {
+            o.space == root.space
+                && o.instance == root.instance
+                && o.plan == root.plan
+                && overlay_touches(o, captured_root_fields)
+        });
     for query_id in keys {
         let Some(query) = executable.queries.get(&query_id) else {
             continue;
@@ -1566,7 +1599,13 @@ fn refresh_session_views(
             _ => true,
         });
         if params_ready && nodes_ready {
-            if !has_local_overlay {
+            let child_touched = overlays.iter().any(|o| {
+                o.space == root.space
+                    && o.instance == host_instance.as_bytes()
+                    && o.plan == plan
+                    && overlay_touches(o, &session_used)
+            });
+            if !child_touched && !root_touched {
                 continue;
             }
             match local_eval

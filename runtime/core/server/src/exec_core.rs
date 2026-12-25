@@ -1365,6 +1365,25 @@ impl BrowserBindings {
             self.child_session_edits
                 .insert(request.ingress(), child_edits);
         }
+        let returned = client::session_values(
+            child_plan,
+            handler,
+            &child_world,
+            &run,
+            child_owner,
+            root_policy.partition,
+            dictionary,
+        );
+        if let Some(values) = returned {
+            self.session_results.insert(
+                request.ingress(),
+                client::SessionResult {
+                    event: request.message.client_event_id.clone(),
+                    plan: verified.hash(),
+                    values,
+                },
+            );
+        }
         finish(Disposition::Committed {
             positions: call::Positions {
                 space: head.space_position,
