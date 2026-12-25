@@ -68,8 +68,8 @@ handlers and the key of an absent field. This plan covers the filters of views.
    reference to an instance, which the loader decodes from the row alone. A
    reference to a row does, also one inside a record or an array: the loader
    fails if the row that it names is not loaded. So the page also loads the rows
-   that the selected rows name, and not those of the whole list. The labels of the reference and of the row that it names count as they
-   do today.
+   that the selected rows name, and not those of the whole list. The labels of
+   the reference and of the row that it names count as they do today.
 
    `sorted_window_for` has two more limits. It needs a window with constant
    bounds, and FabriChat's window grows with a value of the page. It also
