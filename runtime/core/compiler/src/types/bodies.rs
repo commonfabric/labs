@@ -499,7 +499,7 @@ impl<'a> Checker<'a, '_> {
             && let [Statement::ExpressionStatement(st)] = body.statements.as_slice()
         {
             let ty = self.expr(&st.expression, expected.as_ref())?;
-            results.push((ty, is_literal(&st.expression)));
+            results.push((ty, written(&st.expression)));
             true
         } else {
             self.block(&body.statements, expected.as_ref(), &mut results)?
@@ -518,7 +518,7 @@ impl<'a> Checker<'a, '_> {
                      cannot be `undefined`. Return a value on every path.",
                 ));
             }
-            results.push((T::Undefined, false))
+            results.push((T::Undefined, vec![]))
         }
         let result = if let Some(t) = expected {
             for (x, _) in results {
@@ -527,11 +527,11 @@ impl<'a> Checker<'a, '_> {
             t
         } else {
             let mut it = results.into_iter();
-            let (first, mut literal) = it.next().unwrap_or((T::Void, false));
+            let (first, mut all) = it.next().unwrap_or((T::Void, vec![]));
             let mut t = first.wide();
             for (x, written) in it {
-                t = self.join_values((t, literal), (x.wide(), written), body.span)?;
-                literal &= written;
+                t = self.join_values((t, &all), (x.wide(), &written), body.span)?;
+                all = both(all, written);
             }
             t
         };
@@ -557,7 +557,7 @@ impl<'a> Checker<'a, '_> {
         &mut self,
         stmts: &'a [Statement<'a>],
         expected: Option<&Ty>,
-        results: &mut Results,
+        results: &mut Results<'a>,
     ) -> Result<bool> {
         let mut ends = false;
         for st in stmts {
@@ -654,7 +654,7 @@ impl<'a> Checker<'a, '_> {
         &mut self,
         sw: &'a SwitchStatement<'a>,
         expected: Option<&Ty>,
-        results: &mut Results,
+        results: &mut Results<'a>,
     ) -> Result<bool> {
         let ty = self.expr(&sw.discriminant, None)?;
         let mut left = alternatives(&ty);
@@ -750,7 +750,7 @@ impl<'a> Checker<'a, '_> {
         &mut self,
         st: &'a Statement<'a>,
         expected: Option<&Ty>,
-        results: &mut Results,
+        results: &mut Results<'a>,
     ) -> Result<bool> {
         use Statement::*;
         self.step(|c| {
@@ -787,7 +787,7 @@ impl<'a> Checker<'a, '_> {
                     if let Some(w) = expected {
                         c.require(&t, w, r.span)?
                     }
-                    results.push((t, r.argument.as_ref().is_some_and(is_literal)));
+                    results.push((t, r.argument.as_ref().map(written).unwrap_or_default()));
                     return Ok(true);
                 }
                 ThrowStatement(t) => {
@@ -933,9 +933,9 @@ fn single(ty: &Ty) -> bool {
     )
 }
 
-/// What the `return` statements of a function give, each with whether it is a
-/// record that is written there.
-type Results = Vec<(Ty, bool)>;
+/// What the `return` statements of a function give, each with the expressions
+/// that write it there.
+type Results<'a> = Vec<(Ty, Written<'a, 'a>)>;
 
 /// The type of a default. A text that is written in it does not limit the
 /// parameter, or a field of it, to that text.

@@ -102,6 +102,9 @@ struct Lower<'a, 'b> {
     /// The optional fields that a conversion took to be absent from a record type
     /// that does not name them.
     filled: Set<(TypeId, String)>,
+    /// Whether the copies that are made now go to `JSON.stringify`, so that
+    /// nothing reads a field of them.
+    unread: bool,
     variants: Map<TypeId, Vec<Ty>>,
     /// The types of matches, with the groups of their regular expressions.
     matches: Map<TypeId, Rc<[Group]>>,
@@ -497,6 +500,7 @@ pub(crate) fn build(
             dropped: Set::new(),
             copied_into: Map::new(),
             filled: Set::new(),
+            unread: false,
             variants: Map::new(),
             matches: Map::new(),
             named_groups: Map::new(),

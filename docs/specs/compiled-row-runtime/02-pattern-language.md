@@ -564,7 +564,11 @@ ends.
   that the type of the value names, the compiler refuses the record. In a
   spread, or where neither type names the field, the copy leaves it out. The
   compiler then refuses to read the copy, or any copy of the copy, through a
-  type that names the field, since the value would seem to lack it.
+  type that names the field, since the value would seem to lack it. It tells
+  types apart by their fields, so it refuses this for every record that has
+  the fields of the copy. A stored row is different. It keeps only the fields
+  that the type of the pushed or assigned value names, and lacks the others
+  without a refusal, as the result of `JSON.parse` does (LANG-141).
   `Object.keys`, `Object.values`, `Object.entries` and `JSON.stringify` give
   only the fields that the type names. A field that a
   handler takes from its event, or that a callback takes from a row, can have

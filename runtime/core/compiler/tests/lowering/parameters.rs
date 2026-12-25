@@ -114,6 +114,43 @@ fn a_call_can_leave_out_the_last_arguments_that_admit_undefined() {
              const top = [row].map((r) => strip(r)).reduce((m, x) => x.up > m.up ? x : m, { size: 0, up: 0 }); \
              s.size = box.best.up + out.length + best.up + top.up; s.text = JSON.stringify(strip(row));",
         ),
+        // TypeScript knows that a record written in place lacks the field, at
+        // any depth, and names the field in the joined type.
+        (
+            "type Row = { size: number; note?: string }; type Box = { a: Row }; \
+             const pick = (first: boolean, row: Row) => { if (first) return { a: { size: 1 } }; return { a: row }; }; \
+             const note = (box: Box) => box.a.note ?? \"\";",
+            "const row: Row = { size: 1, note: t }; \
+             const list = [{ a: { size: 1 } }, { a: row }]; \
+             const deep = i > 1 ? { a: { b: { size: 1 } } } : { a: { b: row } }; \
+             const lists = i > 1 ? { a: [{ size: 1 }] } : { a: [row] }; \
+             const either = i > 1 ? { a: i > 2 ? { size: 1 } : { size: 2 } } : { a: row }; \
+             const c: Box = i > 1 ? { a: { size: 1 } } : { a: row }; \
+             s.text = list.map((x) => x.a.note ?? \"\").join() + (deep.a.b.note ?? \"\") \
+               + (lists.a.at(0)?.note ?? \"\") + (either.a.note ?? \"\") + (c.a.note ?? \"\") \
+               + (pick(i > 1, row).a.note ?? \"\") + note(i > 1 ? { a: { size: 1 } } : { a: row }) \
+               + ns.map((n) => n > 1 ? { a: { size: n } } : { a: row }).map((x) => x.a.note ?? \"\").join(); \
+             s.size = [{ a: { size: 1 } }, { a: row }].length;",
+        ),
+        // `null` beside a record that is written in place changes nothing.
+        (
+            "type Row = { size: number; note?: string };",
+            "const row: Row | null = i > 3 ? { size: 1, note: t } : null; \
+             const either = i > 2 ? { a: i > 1 ? null : { size: 1 } } : { a: row }; \
+             s.text = either.a?.note ?? \"\";",
+        ),
+        // Nothing reads the copy that `JSON.stringify` gets.
+        (
+            "type Row = { size: number; note?: string }; \
+             const save = (r: { size: number }) => JSON.stringify(r); const note = (r: Row) => r.note ?? \"\";",
+            "const row: Row = { size: 1, note: t }; s.text = save(row) + note({ size: 1 });",
+        ),
+        // The declared type names a field that the joined type would leave out.
+        (
+            "type Row = { size: number; note?: string };",
+            "const row: Row = { size: 1, note: t }; const plain = { size: 2 }; \
+             const c: { a: Row } = i > 1 ? { a: plain } : { a: row }; s.text = c.a.note ?? \"\";",
+        ),
         // The later field decides, whatever the first record has lost.
         (
             "type Row = { size: number; note?: string }; const note = (row: Row) => row.note ?? \"\";",
@@ -256,7 +293,7 @@ fn a_call_or_a_default_that_cannot_work_says_why() {
             "type Row = { size: number; note?: string }; const note = (row: Row) => row.note ?? \"\";",
             "const row: Row = { size: 1, note: t }; const list: { size: number }[] = []; \
              list.push({ ...row }); s.text = list.map(note).join();",
-            "A spread makes a record of this type",
+            "a type with only `size`",
         ),
         (
             "type Row = { size: number; note?: string }; const note = (row: Row) => row.note ?? \"\";",
@@ -273,6 +310,20 @@ fn a_call_or_a_default_that_cannot_work_says_why() {
             "const name = (t: string, size: number | undefined, unit?: string) => `${t}${size ?? 0}${unit ?? \"\"}`;",
             "s.text = name(t);",
             "no `?` and no default",
+        ),
+        (
+            "const name = (t: string, size: number | undefined) => `${t}${size ?? 0}`; const alias = name;",
+            "s.text = alias(t);",
+            "no `?` and no default",
+        ),
+        // The rule goes by the fields of a type, and `plain` has those of the
+        // records in the list.
+        (
+            "type Row = { size: number; note?: string };",
+            "const row: Row = { size: 1, note: t }; const plain = { size: i }; \
+             const filled = { note: \"none\", ...plain }; const list: { size: number }[] = []; \
+             list.push({ ...row }); s.text = filled.note; s.size = list.length;",
+            "also has the field `note`",
         ),
     ] {
         let found = problem(declarations, body);

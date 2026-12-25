@@ -13,11 +13,20 @@ fn extra_field(name: &str) -> String {
     )
 }
 
-/// Says why a type without the field `name` cannot be read as one that has it.
-fn lost_field(name: &str) -> String {
+/// Says why a type that names only the fields `held` cannot be read as one that
+/// has the field `name`.
+fn lost_field(name: &str, held: &[String]) -> String {
+    let mut fields: Vec<_> = held.iter().take(4).map(|f| format!("`{f}`")).collect();
+    if held.len() > 4 {
+        fields.push("…".into());
+    }
+    let fields = match fields.is_empty() {
+        true => "no fields".into(),
+        false => format!("only {}", fields.join(", ")),
+    };
     format!(
-        "A spread makes a record of this type from one with the field `{name}`, and the type \
-         does not have that field. JavaScript keeps it. Declare the type with `{name}?`."
+        "A record with the field `{name}` is copied into a type with {fields}. JavaScript keeps \
+         `{name}`, and the copy here leaves it out. Declare that type with `{name}?`."
     )
 }
 
@@ -514,11 +523,11 @@ impl<'a> Lower<'a, '_> {
         for name in absent {
             let field = (from, name);
             if self.dropped.contains(&field) {
-                return Err(f.fail(&lost_field(&field.1)));
+                return Err(f.fail(&lost_field(&field.1, held)));
             }
             self.filled.insert(field);
         }
-        if self.copied_into.entry(from).or_default().insert(to) {
+        if !self.unread && self.copied_into.entry(from).or_default().insert(to) {
             let lost = self.dropped.range((from, String::new())..);
             let lost = lost.take_while(|(ty, _)| *ty == from);
             let lost: Vec<_> = lost.map(|(_, name)| name.clone()).collect();
@@ -532,7 +541,7 @@ impl<'a> Lower<'a, '_> {
     /// Notes that a value of the record type `ty`, which does not name the field
     /// `name`, has lost it, and so has each copy of the value.
     fn lose(&mut self, f: &Frame, ty: TypeId, name: &str) -> Result<()> {
-        let mut types = vec![ty];
+        let mut types = if self.unread { vec![] } else { vec![ty] };
         while let Some(ty) = types.pop() {
             self.graph.budget.charge(&f.file, 64)?;
             let field = (ty, name.to_owned());

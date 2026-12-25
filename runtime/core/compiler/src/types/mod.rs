@@ -1096,30 +1096,141 @@ pub(crate) fn check<'a>(
     }
     Ok(c.facts)
 }
-/// Whether `all` names a field, at any depth, that `some` leaves out. One of the
-/// two types is assignable to the other.
-fn leaves_out(some: &Ty, all: &Ty) -> bool {
+/// The expressions that write a value in place. None are given for a value that
+/// comes from somewhere else, such as a variable or a call.
+type Written<'e, 'a> = Vec<&'e Expression<'a>>;
+
+/// The expressions of which `e` gives one. `null` and `undefined` count too.
+fn written<'e, 'a>(e: &'e Expression<'a>) -> Written<'e, 'a> {
+    let mut found = vec![];
+    let mut open = vec![e];
+    while let Some(e) = open.pop() {
+        match e.get_inner_expression() {
+            Expression::ConditionalExpression(c) => open.extend([&c.consequent, &c.alternate]),
+            e => found.push(e),
+        }
+    }
+    found
+}
+
+/// The expressions that write one of two values in place.
+fn both<'e, 'a>(mut some: Written<'e, 'a>, others: Written<'e, 'a>) -> Written<'e, 'a> {
+    if some.is_empty() || others.is_empty() {
+        return vec![];
+    }
+    some.extend(others);
+    some
+}
+
+/// Whether `e` writes `null` or `undefined`.
+fn writes_nothing(e: &Expression) -> bool {
+    match e {
+        Expression::NullLiteral(_) => true,
+        Expression::Identifier(id) => id.name == "undefined",
+        _ => false,
+    }
+}
+
+/// Whether each record that the expressions give is written there.
+fn writes_record(written: &[&Expression]) -> bool {
+    let mut values = written.iter().filter(|e| !writes_nothing(e)).peekable();
+    values.peek().is_some() && values.all(|e| matches!(e, Expression::ObjectExpression(_)))
+}
+
+/// What each of the expressions, which write records, writes for the field
+/// `name`.
+fn field_of<'e, 'a>(records: &[&'e Expression<'a>], name: &str) -> Written<'e, 'a> {
+    let mut found = vec![];
+    for &record in records.iter().filter(|e| !writes_nothing(e)) {
+        let Expression::ObjectExpression(record) = record else {
+            return vec![];
+        };
+        let last = record.properties.iter().rev().find(|p| match p {
+            ObjectPropertyKind::ObjectProperty(p) => p.key.static_name().is_some_and(|n| n == name),
+            ObjectPropertyKind::SpreadProperty(_) => true,
+        });
+        let Some(ObjectPropertyKind::ObjectProperty(property)) = last else {
+            return vec![];
+        };
+        found.extend(written(&property.value));
+    }
+    found
+}
+
+/// What each of the expressions, which write lists, writes for the item at
+/// `place`, or for all items.
+fn items_of<'e, 'a>(lists: &[&'e Expression<'a>], place: Option<usize>) -> Written<'e, 'a> {
+    let mut found = vec![];
+    for &list in lists.iter().filter(|e| !writes_nothing(e)) {
+        let Expression::ArrayExpression(list) = list else {
+            return vec![];
+        };
+        for (n, item) in list.elements.iter().enumerate() {
+            let Some(item) = item.as_expression() else {
+                return vec![];
+            };
+            if place.is_none_or(|place| place == n) {
+                found.extend(written(item));
+            }
+        }
+    }
+    found
+}
+
+/// Whether `all` names a field, at any depth, that a value of type `some` could
+/// have although `some` does not name it. TypeScript knows that a record lacks
+/// the field if the record is written in place. One of the two types is
+/// assignable to the other.
+fn leaves_out(some: &Ty, all: &Ty, given: &[&Expression]) -> bool {
     let (some, all) = (some.present(), all.present());
+    if some == all {
+        return false;
+    }
     match (&some, &all) {
         (T::Row(..), T::Row(..)) => false,
-        (T::Array(some, _), T::Array(all, _)) => leaves_out(some, all),
-        (T::Tuple(some), T::Tuple(all)) => some
-            .iter()
-            .zip(all.iter())
-            .any(|(some, all)| leaves_out(some, all)),
+        (T::Array(some, _), T::Array(all, _)) => leaves_out(some, all, &items_of(given, None)),
+        (T::Tuple(some), T::Tuple(all)) => {
+            let mut items = some.iter().zip(all.iter()).enumerate();
+            items.any(|(n, (some, all))| leaves_out(some, all, &items_of(given, Some(n))))
+        }
         (T::Record(some) | T::Row(_, some), T::Record(all) | T::Row(_, all)) => {
-            all.iter().any(|(name, field)| {
-                some.get(name)
-                    .is_none_or(|own| leaves_out(&own.ty, &field.ty))
+            let absent = writes_record(given);
+            all.iter().any(|(name, field)| match some.get(name) {
+                None => !absent,
+                Some(own) if own.ty == field.ty => false,
+                Some(own) => leaves_out(&own.ty, &field.ty, &field_of(given, name)),
             })
         }
         _ => false,
     }
 }
 
-/// Whether `e` writes a record.
-fn is_literal(e: &Expression) -> bool {
-    matches!(e.get_inner_expression(), Expression::ObjectExpression(_))
+/// Whether `joined` leaves out a field of `declared`, at any depth, that `value`
+/// has.
+fn loses(joined: &Ty, declared: &Ty, value: &Ty) -> bool {
+    match (joined.present(), declared.present(), value.present()) {
+        (T::Array(joined, _), T::Array(declared, _), T::Array(value, _)) => {
+            loses(&joined, &declared, &value)
+        }
+        (T::Tuple(joined), T::Tuple(declared), T::Tuple(value)) => joined
+            .iter()
+            .zip(declared.iter().zip(value.iter()))
+            .any(|(joined, (declared, value))| loses(joined, declared, value)),
+        (joined, declared, value) => {
+            let (Some(joined), Some(declared), Some(value)) =
+                (joined.fields(), declared.fields(), value.fields())
+            else {
+                return false;
+            };
+            declared
+                .iter()
+                .any(|(name, field)| match (joined.get(name), value.get(name)) {
+                    (None, Some(_)) => true,
+                    (Some(joined), Some(value)) => loses(&joined.ty, &field.ty, &value.ty),
+                    _ => false,
+                })
+        }
+    }
 }
 
 impl<'a> Checker<'a, '_> {
@@ -1168,12 +1279,17 @@ impl<'a> Checker<'a, '_> {
         self.source().symbol(&self.file, id)
     }
     fn origin(&self, id: &IdentifierReference) -> Option<Origin> {
-        let (file, s) = self.symbol(id)?;
+        self.origin_in(&self.file, id)
+    }
+    /// What the name `id` in the module `file` stands for.
+    fn origin_in(&self, file: &str, id: &IdentifierReference) -> Option<Origin> {
+        let source = &self.sources[file];
+        let (file, s) = source.symbol(file, id)?;
         Some(
-            self.source()
+            source
                 .origins
                 .get(&s)
-                .filter(|o| !matches!(o, Origin::Other) && !self.source().decls.contains_key(&s))
+                .filter(|o| !matches!(o, Origin::Other) && !source.decls.contains_key(&s))
                 .cloned()
                 .unwrap_or(Origin::Local(file, s)),
         )
@@ -1454,27 +1570,22 @@ impl<'a> Checker<'a, '_> {
     /// record that `expected` declares.
     fn one_of(
         &mut self,
-        (left, a): (&Expression, Ty),
-        (right, b): (&Expression, Ty),
+        (left, a): (&Expression<'a>, Ty),
+        (right, b): (&Expression<'a>, Ty),
         expected: Option<&Ty>,
         s: Span,
     ) -> Result<Ty> {
-        let literal = [is_literal(left), is_literal(right)];
-        let joined = self.join_values((a.clone(), literal[0]), (b.clone(), literal[1]), s);
+        let (wrote_a, wrote_b) = (written(left), written(right));
+        let joined = self.join_values((a.clone(), &wrote_a), (b.clone(), &wrote_b), s);
         let Some(declared) = expected else {
             return joined;
         };
         // Without a declared type, a field that only one record has is lost.
-        let loses = |joined: &Ty| {
-            let named = |ty: &Ty, name: &String| ty.fields().is_some_and(|f| f.contains_key(name));
-            let fields = declared.present();
-            fields.fields().is_some_and(|fields| {
-                let mut names = fields.keys();
-                names.any(|name| !named(joined, name) && (named(&a, name) || named(&b, name)))
-            })
-        };
         let reads_declared = match &joined {
-            Ok(joined) => matches!(joined, T::Record(_)) && loses(joined),
+            Ok(joined) => {
+                matches!(joined, T::Record(_) | T::Array(..) | T::Tuple(_))
+                    && [&a, &b].iter().any(|value| loses(joined, declared, value))
+            }
             // Two records can differ in a field that the declared type allows
             // both to have, such as one that can be `null`.
             Err(_) => true,
@@ -1489,15 +1600,15 @@ impl<'a> Checker<'a, '_> {
     }
 
     fn join(&mut self, a: Ty, b: Ty, s: Span) -> Result<Ty> {
-        self.join_values((a, false), (b, false), s)
+        self.join_values((a, &[]), (b, &[]), s)
     }
 
-    /// The type of a value that has the type `a` or `b`. Each comes with whether
-    /// it is the type of a record that is written in this place.
+    /// The type of a value that has the type `a` or `b`. Each comes with the
+    /// expressions that write such a value in this place.
     fn join_values(
         &mut self,
-        (a, wrote_a): (Ty, bool),
-        (b, wrote_b): (Ty, bool),
+        (a, wrote_a): (Ty, &[&Expression<'a>]),
+        (b, wrote_b): (Ty, &[&Expression<'a>]),
         s: Span,
     ) -> Result<Ty> {
         // If one of two records can leave out optional fields of the other,
@@ -1510,7 +1621,7 @@ impl<'a> Checker<'a, '_> {
                 && self.assignable(some, all)?
                 && self.assignable(all, some)?
             {
-                let joined = if written { all } else { some };
+                let joined = if writes_record(written) { all } else { some };
                 let ty = match a.admits_null() || b.admits_null() {
                     true => T::Nullable(joined.clone().into()),
                     false => joined.clone(),
@@ -1521,16 +1632,10 @@ impl<'a> Checker<'a, '_> {
         }
         // TypeScript reads no field through the joined type that one of the two
         // leaves out.
-        let given = |some: &Ty, all: &Ty, written: bool| {
-            written
-                && matches!((some, all), (T::Record(some), T::Record(all)) if all.iter().all(|(name, field)| {
-                    some.get(name).is_none_or(|own| !leaves_out(&own.ty, &field.ty))
-                }))
-        };
-        if self.assignable(&a, &b)? && (!leaves_out(&a, &b) || given(&x, &y, wrote_a)) {
+        if self.assignable(&a, &b)? && !leaves_out(&a, &b, wrote_a) {
             return Ok(b);
         }
-        if self.assignable(&b, &a)? && (!leaves_out(&b, &a) || given(&y, &x, wrote_b)) {
+        if self.assignable(&b, &a)? && !leaves_out(&b, &a, wrote_b) {
             return Ok(a);
         }
         if a == T::Undefined {

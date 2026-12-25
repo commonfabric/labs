@@ -20,7 +20,16 @@ impl<'a> Lower<'a, '_> {
         } else {
             (LibraryOpId::JSON_STRINGIFY, ty, string)
         };
-        let value = self.expected(f, argument, operand)?;
+        // The text has only the fields that the type names. No other code reads
+        // this copy of a value that already exists.
+        self.unread = !parse
+            && matches!(
+                argument.get_inner_expression(),
+                Expression::Identifier(_) | Expression::StaticMemberExpression(_)
+            );
+        let value = self.expected(f, argument, operand);
+        self.unread = false;
+        let value = value?;
         let result = f.push(
             result,
             Operation::Library {

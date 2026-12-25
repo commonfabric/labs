@@ -447,20 +447,32 @@ impl<'a> Checker<'a, '_> {
         let Expression::Identifier(id) = call.callee.get_inner_expression() else {
             return Ok(());
         };
-        let Some(Origin::Local(file, symbol)) = self.origin(id) else {
-            return Ok(());
-        };
-        let parameters = match self.sources[file.as_str()].decls.get(&symbol) {
-            Some(AstKind::Function(function)) => &function.params,
-            // The annotation of a variable declares the parameters instead.
-            Some(AstKind::VariableDeclarator(v)) if v.type_annotation.is_none() => {
-                match v.init.as_ref().map(Expression::get_inner_expression) {
-                    Some(Expression::ArrowFunctionExpression(function)) => &function.params,
-                    Some(Expression::FunctionExpression(function)) => &function.params,
-                    _ => return Ok(()),
+        let mut origin = self.origin(id);
+        let mut names = 0;
+        let parameters = loop {
+            names += 1;
+            let Some(Origin::Local(file, symbol)) = origin else {
+                return Ok(());
+            };
+            let source = &self.sources[file.as_str()];
+            match source.decls.get(&symbol) {
+                Some(AstKind::Function(function)) => break &function.params,
+                // The annotation of a variable declares the parameters instead.
+                Some(AstKind::VariableDeclarator(v)) if v.type_annotation.is_none() => {
+                    match v.init.as_ref().map(Expression::get_inner_expression) {
+                        Some(Expression::ArrowFunctionExpression(function)) => {
+                            break &function.params;
+                        }
+                        Some(Expression::FunctionExpression(function)) => break &function.params,
+                        // Another name of the function.
+                        Some(Expression::Identifier(id)) if names < 32 => {
+                            origin = self.origin_in(&file, id);
+                        }
+                        _ => return Ok(()),
+                    }
                 }
+                _ => return Ok(()),
             }
-            _ => return Ok(()),
         };
         let mut left_out = parameters.items.iter().skip(given);
         if left_out.all(|p| p.optional || p.initializer.is_some()) {

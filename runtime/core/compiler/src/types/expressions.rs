@@ -1197,7 +1197,7 @@ impl<'a> Checker<'a, '_> {
                 T::Optional(item) => item.wide().optional(),
                 t => t.wide(),
             };
-            types.push((ty, el.as_expression().is_some_and(is_literal)));
+            types.push((ty, el.as_expression().map(written).unwrap_or_default()));
         }
         if let Some(T::Tuple(ts)) = expected {
             if ts.len() != types.len() {
@@ -1212,11 +1212,12 @@ impl<'a> Checker<'a, '_> {
         let mut t = ts
             .next()
             .ok_or_else(|| self.bad(a.span, "write an element type for the empty array"))?;
-        for (ty, literal) in ts {
-            t = (
-                self.join_values(t.clone(), (ty, literal), a.span)?,
-                t.1 && literal,
-            )
+        for (ty, written) in ts {
+            // Entries of one type are the common case.
+            if t.0 != ty {
+                t.0 = self.join_values((t.0, &t.1), (ty, &written), a.span)?;
+            }
+            t.1 = both(t.1, written);
         }
         Ok(t.0.array())
     }
