@@ -1249,7 +1249,15 @@ impl Live {
                     {
                         Err(ReasonClass::Unavailable)
                     }
-                    Err(class @ (ReasonClass::Invalid | ReasonClass::NotFound)) => Err(class),
+                    // Such a refusal can depend on what the handler read, or on the
+                    // instance that it sent the event to. A session whose bound hides
+                    // the space is not told the reason (IDENT-17): the refusal is
+                    // recorded, and its outcome is then undisclosed.
+                    Err(class @ (ReasonClass::Invalid | ReasonClass::NotFound))
+                        if peer.direct_read(&self).is_some() =>
+                    {
+                        Err(class)
+                    }
                     Err(class) => Ok((
                         EventOverlay::new(invocation(
                             self.generation,
