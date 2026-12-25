@@ -429,9 +429,9 @@ leaves from a handler's commit.
   passes it into another run's prompt passes context.
 - **EFFECT-64.** Each request to the harness's sink is announced in its
   requester's home space. In the commit that writes a request's row, the
-  connector writes an event for the `HarnessRequests` instance of the
-  requester's home space ([XSPACE-10](12-across-spaces-and-servers.md)), with
-  the requester as its acting principal. The event adds a _notice_: the
+  connector writes an event for the root instance of the requester's home
+  space ([XSPACE-10](12-across-spaces-and-servers.md)), with the requester as
+  its acting principal. The event adds a _notice_: the
   request's identifier and a reference to the request's row (DATA-16). A
   notice holds no part of the prompt, no input, and no result. A person's home
   space is found from their principal alone (DATA-90), so a harness that
@@ -445,8 +445,23 @@ leaves from a handler's commit.
   identifier, the addresses of its space and its queue, and its status, so
   that the person can find a request that has ended. A third event removes the
   run when the request's row is removed. A notice or a run is a row of the
-  requester's home and is read by nobody else. Where the requester has no home
-  space, no notice is written and the request waits.
+  requester's home and is read by nobody else: its values, and the fact that
+  the event ran, carry the requester's private label, whatever the home's
+  pattern declares. A home can run another version of the server's pattern, or
+  a pattern of its owner's. The server sends the event to the verb
+  `announceAgent` of the installed plan and finds the arguments `queue`,
+  `requestId`, `space` and `status` by name in the lock that the plan was saved
+  with. Where the requester has no home space, or its pattern has no such verb
+  that takes these texts and needs no other argument and no reviewed press, no
+  notice is written. The request waits in its queue, and a verb that the home
+  gets later does not learn of it. An event that the home does not take stays
+  with the request. That happens for example while this build refuses the
+  home's plan, or where the pattern writes the notices to a field that does not
+  declare the requester as its only reader. Such a field admits neither the
+  notice nor the fact that a request was made in another space (PLAN-87). The
+  server sends the event again, with the request's latest status, when the
+  space of the request next delivers effects or is opened. A change of the
+  home alone does not send it.
 
 ### Streaming
 
@@ -808,7 +823,8 @@ to them.
   for bytes that no row ever held. Removing the last row that holds a
   file therefore removes the file's bytes. A row brought back by an undo
   or a recovery after its bytes were removed holds a reference whose
-  fetch is refused (EFFECT-59).
+  fetch is refused (EFFECT-59). The retention time is not shorter than the
+  history window (STORE-64), so an undo also brings back a file.
 
 ## Failure modes this design rules out
 
