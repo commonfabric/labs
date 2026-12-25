@@ -926,7 +926,8 @@ async fn t_search_5_commits_go_on_while_a_large_list_gets_an_index() {
             return {"#)
         .replace(
             "<div>{s.items.length}</div>\n}));",
-            r#"<div>{isSyncing(shown)?"preparing":shown.map(title=><p>{title}</p>)}</div>
+            r#"<div>{isSyncing(shown)?"preparing":shown.map(title=><p>{title}</p>)}
+                {shown.length===0?"nothing":"some"}</div>
             };});"#,
         );
     let (_, hash) = save_source(&mut owner, app.0, lock, 2, source).await;
@@ -935,6 +936,8 @@ async fn t_search_5_commits_go_on_while_a_large_list_gets_an_index() {
     let (mut page, first) = search_view(&server, app, &desc).await;
     assert!(!shows_result(&first.rows));
     assert!(shows(&first.rows, "preparing"), "{:?}", first.rows);
+    // A value that is on its way is no empty list.
+    assert!(!shows(&first.rows, "nothing"), "{:?}", first.rows);
     let mut hits = server.connect(1).await;
     let waiting = subscribe(&mut hits, app, export(&desc, "hits")).await;
     assert!(!shows_result(&waiting.rows));
