@@ -27,7 +27,7 @@ export default pattern((s:PatternState<Room>)=>{
   <strong>{s.title}</strong>
   <cf-submit-input discloses={[s.title]} data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="AddNote" onSubmit={addNote(s)}/>
   <cf-message-input data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Send" discloses={[s.title]}
-    oncf-send={(event:{detail:{message:string}})=>post(event.detail)}/>
+    oncf-send={(event)=>post({message:event.message})}/>
   <form data-ui-pattern="Room" data-ui-event-integrity="Room">
     <input aria-label="Native input" />
     <button type="submit" discloses={[s.title]} data-ui-action="AddNote" onClick={()=>submit({text:"Water herbs"})}>Water herbs</button>
