@@ -30,10 +30,10 @@ const Part = pattern((s:PatternState<{amount:number}>)=>({[UI]:<b>{s.amount}</b>
 const Card = pattern((_:PatternState<{}>)=>({count:1, [UI]:<i>Card</i>}));
 type CardRef = InstanceRef<{count:number}>;
 type State = {items:Default<{title:string}[],[]>; cards:Default<{card:CardRef}[],[]>};
-const note = handler<void,State>((_,s)=>{s.items.push({title:"noted"});});
+const add = handler<void,State>((_,s)=>{s.items.push({title:"noted"});});
 const open = handler<void,State>((_,s)=>{const card:CardRef = Card({}); s.cards.push({card});});
 export const Page = pattern((s:PatternState<State>)=>({
-    note:note(s), open:open(s), count:s.items.length, [UI]:<p><Part amount={s.items.length}/></p>
+    add:add(s), open:open(s), count:s.items.length, [UI]:<p><Part amount={s.items.length}/></p>
 }));
 "#;
 
@@ -124,9 +124,9 @@ async fn undone(desk: &mut Desk, n: u8) {
 async fn a_merge_keeps_what_was_done_on_a_page_with_parts_and_cards() {
     let (mut desk, _) = Desk::rooted(&PAGE.replace("NAME", "root")).await;
     let page = desk.install(PARTS).await.address;
-    press(&mut desk, page, "note").await;
+    press(&mut desk, page, "add").await;
     let branch = desk.branch().await;
-    press_on_branch(&mut desk, page, "note", branch).await;
+    press_on_branch(&mut desk, page, "add", branch).await;
     shows(&mut desk, page, "count", Some(branch), 2).await;
     shows(&mut desk, page, "count", None, 1).await;
     // The new process has not loaded the plan yet.
