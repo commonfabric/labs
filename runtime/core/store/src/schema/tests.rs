@@ -377,3 +377,29 @@ fn the_log_keeps_no_notice_of_a_dropped_value() {
     let read = rmp_serde::from_slice::<Outcome>(&plain).unwrap();
     assert!(read.not_kept.is_empty());
 }
+
+#[test]
+fn a_withheld_outcome_tells_only_that_the_event_has_one() {
+    use super::outcome::{Disposition, NotKept, ObservationLabel, Outcome};
+    let mut outcome = Outcome {
+        event: Some(vec![1]),
+        request: Some(3),
+        generation: 2,
+        disposition: Disposition::PlanChanged,
+        not_kept: vec![NotKept::Named("note".into())],
+        observation: Some(Box::new(ObservationLabel {
+            id: 4,
+            label: commonfabric_core_kernel::Label::default(),
+        })),
+    };
+    outcome.withhold();
+    let told = Outcome {
+        event: Some(vec![1]),
+        request: Some(3),
+        generation: 2,
+        disposition: Disposition::Undisclosed,
+        not_kept: vec![],
+        observation: None,
+    };
+    assert_eq!(outcome, told);
+}
